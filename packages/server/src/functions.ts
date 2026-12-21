@@ -32,7 +32,7 @@ import {
   type Visibility,
 } from "@freecorps/ember-values";
 import { EmberError, isErrorFactory, type AnyErrorFactory, type ErrorFactory, type ErrorSpecsOf } from "./errors.ts";
-import { checkLimits, QUERY_LIMIT_KEYS, type Limits } from "./limits.ts";
+import { checkLimits, QUERY_LIMIT_KEYS, type Limits, type MutationMeta, type QueryMeta } from "./limits.ts";
 import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
 import type { StorageReader, StorageWriter } from "./files.ts";
@@ -187,6 +187,11 @@ export interface QueryCtx<DM extends GenericDataModel = AnyDataModel, Claims = A
    * reads join this query's read set (reactivity).
    */
   runQuery<F extends FunctionReference<"query", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
+  /**
+   * This transaction's usage against its limits: `ctx.meta.getTransactionMetrics()` (Convex's shape, synchronous).
+   * Nested `ctx.runQuery` calls share it.
+   */
+  meta: QueryMeta;
   /** Set inside component functions. */
   component?: ComponentInfo;
 }
@@ -207,6 +212,11 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
    * targets as `runQuery`: own scope, a direct child component's public functions, or a function handle.
    */
   runMutation<F extends FunctionReference<"mutation", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
+  /**
+   * This transaction's usage against its limits: `ctx.meta.getTransactionMetrics()` (Convex's shape, synchronous).
+   * Nested `ctx.runQuery`/`ctx.runMutation` calls and triggers share it.
+   */
+  meta: MutationMeta;
   /** Set inside component functions. */
   component?: ComponentInfo;
   /**
@@ -531,7 +541,7 @@ type SensitiveDef = { sensitive?: boolean };
  * Limits of this function's top-level calls, over the project's (`defineApp({ limits })`) and at most `MAX_LIMITS`.
  * Nested `ctx.runQuery`/`ctx.runMutation` share the caller's budget (their own `limits` apply only when called directly).
  */
-type QueryLimitsDef = { limits?: Partial<Pick<Limits, "rowsRead" | "documentsRead">> };
+type QueryLimitsDef = { limits?: Partial<Pick<Limits, "rowsRead" | "documentsRead" | "bytesRead">> };
 type MutationLimitsDef = { limits?: Partial<Limits> };
 /** How a scheduled run of an action is dispatched (see `RegisteredFunction.dispatch` and `leaseMs`). */
 type DispatchDef = { dispatch?: "queue" | "shard"; leaseMs?: number };

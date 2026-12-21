@@ -297,6 +297,8 @@ export const paginationOptsValidator = v.object({
   numItems: v.number(),
   cursor: v.nullable(v.string()),
   endCursor: v.optional(v.nullable(v.string())),
+  maximumRowsRead: v.optional(v.number()),
+  maximumBytesRead: v.optional(v.number()),
 });
 
 /** What `.paginate()` returns, for a `returns:` validator. */

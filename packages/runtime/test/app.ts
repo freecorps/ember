@@ -278,6 +278,28 @@ const misc = {
   noop: mutation({ handler: () => null }),
   /** Writes nothing and answers with its argument (large effect-free outcomes). */
   echo: mutation({ args: { s: v.string() }, handler: (_ctx, { s }) => s }),
+  /** `ctx.meta.getTransactionMetrics()` after a write, two reads and a scheduled job (transaction-metrics.test.ts). */
+  metered: mutation({
+    args: { channel: v.string(), body: v.string() },
+    handler: (ctx: M, { channel, body }: { channel: string; body: string }) => {
+      const id = ctx.db.insert("messages", { channel, body });
+      ctx.db.get(id);
+      const rows = ctx.db.query("messages").withIndex("by_channel", (q: any) => q.eq("channel", channel)).collect().length;
+      ctx.scheduler.runAfter(60_000, "jobs:record" as any, { label: body } as any);
+      return { rows, metrics: ctx.meta.getTransactionMetrics() };
+    },
+  }),
+  /** Over 70% of a byte limit (`ember dev` warns, transaction-metrics.test.ts). */
+  bigWrite: mutation({
+    limits: { bytesWritten: 1000 },
+    args: { channel: v.string() },
+    handler: (ctx: M, { channel }: { channel: string }) => ctx.db.insert("messages", { channel, body: "w".repeat(800) }),
+  }),
+  bigRead: query({
+    limits: { bytesRead: 1000 },
+    args: { channel: v.string() },
+    handler: (ctx: Q, { channel }: { channel: string }) => ctx.db.query("messages").withIndex("by_channel", (q: any) => q.eq("channel", channel)).collect().length,
+  }),
   /** Writes a row and answers with its argument (a commit with large outcomes of its own). */
   echoWrite: mutation({
     args: { s: v.string() },

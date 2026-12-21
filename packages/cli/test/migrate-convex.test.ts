@@ -227,6 +227,47 @@ export const status = query({
     expect(r.findings.find((f) => f.code === "system-table")!.severity).toBe("manual");
   });
 
+  it("ctx.meta.getTransactionMetrics is synchronous: a helper sizing a batch on bytesRead.remaining converts, no manual item", () => {
+    const r = snippet("meta", {
+      "imports.ts": `${SERVER_IMPORTS}import type { MutationCtx } from "./_generated/server";
+export async function batchSize(ctx: MutationCtx, rowBytes: number): Promise<number> {
+  const { bytesRead, documentsRead } = await ctx.meta.getTransactionMetrics();
+  return Math.min(documentsRead.remaining, Math.floor(bytesRead.remaining / rowBytes));
+}
+export const importRows = mutation({
+  args: { rows: v.array(v.string()) },
+  handler: async (ctx, { rows }) => {
+    const n = await batchSize(ctx, 512);
+    for (const body of rows.slice(0, n)) await ctx.db.insert("rows", { body });
+    return n;
+  },
+});
+`,
+    });
+    const text = r.outputs["imports.ts"]!;
+    expect(text).toContain("export function batchSize(ctx: MutationCtx, rowBytes: number): number {\n  const { bytesRead, documentsRead } = ctx.meta.getTransactionMetrics();");
+    expect(text).toContain("  handler: (ctx, { rows }) => {\n    const n = batchSize(ctx, 512);");
+    expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    expect(r.sync.blocked).toBe(0);
+  });
+
+  it("paginate options carrying maximumBytesRead / maximumRowsRead pass through unchanged (#465)", () => {
+    const r = snippet("paginate-budget", {
+      "list.ts": `${SERVER_IMPORTS}import { paginationOptsValidator } from "convex/server";
+export const list = query({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { paginationOpts }) => {
+    return await ctx.db.query("messages").order("desc").paginate({ ...paginationOpts, maximumBytesRead: 4_000_000, maximumRowsRead: 500 });
+  },
+});
+`,
+    });
+    const text = r.outputs["list.ts"]!;
+    expect(text).toContain(`.paginate({ ...paginationOpts, maximumBytesRead: 4_000_000, maximumRowsRead: 500 })`);
+    expect(text).not.toContain("await ctx.db");
+    expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  });
+
   it("leaves helpers that do I/O or await unknown promises, and reports them", () => {
     const r = snippet("blocked", {
       "a.ts": `${SERVER_IMPORTS}import type { QueryCtx, ActionCtx } from "./_generated/server";

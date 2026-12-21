@@ -207,7 +207,10 @@ export async function toResult<T, E = unknown>(p: Promise<T>): Promise<Result<T,
 
 // ------------------------------------------------------------------------------------------------ pagination
 
-/** What a paginated query receives in `args.paginationOpts`. */
-export type PaginationOptions = { numItems: number; cursor: string | null; endCursor?: string | null };
+/**
+ * What a paginated query receives in `args.paginationOpts`. `maximumRowsRead`/`maximumBytesRead` (Convex's) end a page
+ * early, as does the transaction's remaining `bytesRead`: the page then has fewer than `numItems` items.
+ */
+export type PaginationOptions = { numItems: number; cursor: string | null; endCursor?: string | null; maximumRowsRead?: number; maximumBytesRead?: number };
 /** What a paginated query returns (`.paginate()`). */
 export type PaginationResult<T> = { page: T[]; isDone: boolean; continueCursor: string };

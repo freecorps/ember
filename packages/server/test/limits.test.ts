@@ -62,7 +62,7 @@ describe("documents read", () => {
   });
 
   test("defaults: 16 384 documents (Convex), 4× that in SQLite rows", () => {
-    expect(DEFAULT_LIMITS).toEqual({ rowsRead: 65_536, documentsRead: 16_384, rowsWritten: 8_192, documentSize: 2 * 1024 * 1024, triggerRuns: 10_000 });
+    expect(DEFAULT_LIMITS).toEqual({ rowsRead: 65_536, documentsRead: 16_384, rowsWritten: 8_192, bytesRead: 16 * 1024 * 1024, bytesWritten: 16 * 1024 * 1024, documentSize: 2 * 1024 * 1024, triggerRuns: 10_000 });
     const r = seeded(3).run((db) => db.query("messages").collect()) as unknown as { usage: { limits: unknown } };
     expect(r.usage.limits).toEqual(DEFAULT_LIMITS);
   });

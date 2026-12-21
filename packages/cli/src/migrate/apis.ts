@@ -130,6 +130,7 @@ export function isSyncCtxCall(segs: readonly string[]): boolean {
   if (a === "storage") return b !== undefined && ["getUrl", "getMetadata", "delete", "generateUploadUrl"].includes(b) && segs.length === 3;
   if (a === "scheduler") return b !== undefined && ["runAfter", "runAt", "cancel", "get", "list"].includes(b) && segs.length === 3;
   if (a === "auth") return b === "getUserIdentity" && segs.length === 3;
+  if (a === "meta") return b === "getTransactionMetrics" && segs.length === 3;
   return false;
 }
 

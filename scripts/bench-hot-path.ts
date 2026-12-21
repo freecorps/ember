@@ -22,8 +22,10 @@ import { compileSql, createEngine, createMatchIndex, defineSchema, defineTable, 
 import { createNodeSqliteDriver } from "../packages/server/src/testing.ts";
 
 const filter = process.argv[2];
+// The timed window per bench, in ms (default 400). Longer windows steady A/A comparisons (#236).
+const windowMs = Number(process.env.EMBER_BENCH_MS) || 400;
 
-function bench(name: string, fn: () => unknown, ms = 400): void {
+function bench(name: string, fn: () => unknown, ms = windowMs): void {
   if (filter && !name.includes(filter)) return;
   let sink: unknown;
   // Warm-up (JIT), then as many batches as fit in `ms`.
@@ -133,6 +135,8 @@ bench("engine query filter take(10) (1 in 10 match)", () => query((ctx) => ctx.d
 bench("engine query filter collect (1000 rows, 12 match)", () => query((ctx) => ctx.db.query("items").filter((q: any) => q.and(q.eq(q.field("done"), true), q.gt(q.field("n"), 960))).collect()));
 bench("engine query withIndex + filter collect", () => query((ctx) => ctx.db.query("items").withIndex("by_kind", (q: any) => q.eq("kind", "c")).filter((q: any) => q.lt(q.field("n"), 100)).collect()));
 bench("engine mutation filter first (scan 1000)", () => mutate((ctx) => ctx.db.query("items").filter((q: any) => q.eq(q.field("n"), 999)).first()));
+// A page of small documents (#465: paginate's read budget), public API only, so the same file measures any commit.
+bench("engine query paginate(50) (1000 small docs)", () => query((ctx) => ctx.db.query("items").paginate({ numItems: 50, cursor: null })));
 bench("engine query db.sql", () => query((ctx) => ctx.db.sql`SELECT count(*) AS n FROM messages WHERE likes > ${5}`));
 bench("compileSql (no cache)", () => compileSql(["SELECT channel, count(*) AS n FROM messages WHERE likes > ", " GROUP BY channel"], [5], ["messages"]));
 const rowShape = v.object({ channel: v.string(), n: v.number(), ok: v.boolean(), big: v.int64() }).shape;

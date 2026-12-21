@@ -46,7 +46,7 @@ import {
   type E2eeAllow,
   type PlanOptions,
 } from "./migrate.ts";
-import { QueryImpl, sqlPluginQuery, sqlScan, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
+import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
 import type { PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
@@ -66,7 +66,7 @@ import {
 import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_INSERT, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
-import { checkLimits, DEFAULT_LIMITS, type Limits, type Usage } from "./limits.ts";
+import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 
 export interface CreateEngineOptions {
   schema: SchemaDefinition<any, any>;
@@ -1019,7 +1019,7 @@ class EngineImpl implements Engine {
   /** One transaction's counters, shared by the nested calls it makes (they spend the outer call's budget). */
   private tx(readSet: ReadSet | null, limits: Limits = this.limits) {
     const { driver } = this;
-    const usage: Usage = { rowsRead: 0, documentsRead: 0, rowsWritten: 0, limits };
+    const usage = newUsage(limits);
     const exec = (sql: string, ...params: SqlValue[]): SqlRow[] => {
       const r = driver.exec(sql, ...params);
       usage.rowsRead += r.rowsRead;
@@ -1049,7 +1049,9 @@ class EngineImpl implements Engine {
     // A mutation's documents as last read (by id or a small scan), until it writes them: a read-modify-write reads
     // its document once. Queries keep none (they never write).
     const rows: Map<string, SqlRow> | undefined = readSet ? undefined : new Map();
-    return { exec, execRaw, docs, readSet, rows, usage, limits };
+    // `ctx.meta`: one per transaction, shared by the nested calls and triggers that spend its budget.
+    const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
+    return { exec, execRaw, docs, readSet, rows, usage, limits, meta };
   }
 
   private reader(tx: TxState, touched?: Set<string>, scope: Scope = this.scopes.root, profile?: QueryProfile) {
@@ -1063,6 +1065,7 @@ class EngineImpl implements Engine {
       // A cached row's bytes are never handed out: the document gets its own copies.
       if (cached) {
         tx.docs(1);
+        readBytes(tx.usage, rowBytes(cached, t.layout.dataColumns));
         return { t, row: cached, doc: t.decode(cloneBytes(cached, t.layout.bytesColumns)) };
       }
       // A query keeps no rows (it never writes): only the columns its document needs. A mutation also reads
@@ -1070,6 +1073,7 @@ class EngineImpl implements Engine {
       const row = selectById(tx.exec, table, t.storage, id, cache ? t.rowColumnsSql : t.dataColumnsSql);
       if (!row) return null;
       tx.docs(1);
+      readBytes(tx.usage, rowBytes(row, t.layout.dataColumns));
       if (cache) remember(cache, id, cloneBytes(row, t.layout.bytesColumns));
       return { t, row, doc: t.decode(row) };
     };
@@ -1091,6 +1095,9 @@ class EngineImpl implements Engine {
         const vals = selectById(raw, table, t.storage, id, t.dataColumnsSql);
         if (!vals) return null;
         tx.docs(1);
+        let n = 0;
+        for (let i = 0; i < vals.length; i++) n += sqlValueBytes(vals[i]);
+        readBytes(tx.usage, n);
         return decodeValues(t.layout, vals, 0);
       }
       return getRaw(id)?.doc ?? null;
@@ -1107,10 +1114,18 @@ class EngineImpl implements Engine {
         return rows;
       },
       pluginQuery: (kind, t, spec, arg, limit) => {
-        const out = sqlPluginQuery(tx.exec, kind, t, spec, arg, limit);
+        // The bytes of the documents the kind returns (the rows it decoded and dropped are not).
+        const sizes = new Map<Doc, number>();
+        const columns = t.layout.dataColumns;
+        const out = sqlPluginQuery(tx.exec, kind, t, spec, arg, limit, (row, doc) => sizes.set(doc, rowBytes(row, columns)));
         tx.docs(out.docs.length);
+        let n = 0;
+        for (const d of out.docs) n += sizes.get(d) ?? 0;
+        readBytes(tx.usage, n);
         return out;
       },
+      // `bytesRead`: the rows a scan keeps (`QueryEnv.usage`).
+      usage: tx.usage,
       readSet: tx.readSet,
       table: (name) => this.table(name),
       isStaged: (table, index) => this.staged.has(`${table}\u0000${index}`),
@@ -1119,9 +1134,15 @@ class EngineImpl implements Engine {
       ...(profile ? { profile } : {}),
     };
     const scoped = this.scoped(scope);
+    const { usage } = tx;
     const db = {
-      get: getById,
+      // `databaseQueries`: each `get`, each `query(...)` and each `sql` statement the function asks for.
+      get: (id: string): Doc | null => {
+        usage.databaseQueries++;
+        return getById(id);
+      },
       query: (logical: string) => {
+        usage.databaseQueries++;
         const table = this.phys(scope, logical);
         touched?.add(table);
         return QueryImpl.of(env, this.table(table));
@@ -1166,7 +1187,12 @@ class EngineImpl implements Engine {
             touched?.add(table);
             tx.readSet?.push({ table, index: "by_creation_time", lo, hi, kind: "db" });
           }
-          return tx.exec(scope.path.length ? scopedSql(c.sql, c.tables, scope) : c.sql, ...c.params);
+          usage.databaseQueries++;
+          const rows = tx.exec(scope.path.length ? scopedSql(c.sql, c.tables, scope) : c.sql, ...c.params);
+          let n = 0;
+          for (const r of rows) for (const k in r) n += sqlValueBytes(r[k]);
+          readBytes(tx.usage, n);
+          return rows;
         },
         scoped.sql,
         scoped.validate.tableOfId,
@@ -1300,7 +1326,8 @@ class EngineImpl implements Engine {
       }
       return out;
     };
-    const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>) => {
+    /** Checks a document about to be written; returns its encoded size (`bytesWritten` counts it when it is written). */
+    const checkDoc = (t: ReturnType<EngineImpl["table"]>, fields: Record<string, unknown>): number => {
       if (t.e2ee) {
         // `.e2ee()` (e2ee.ts): no covered field beside `_e2ee`, the envelope's structure, then the schema. Always run,
         // whatever `schemaValidation` says (invariant §2.2.1).
@@ -1314,6 +1341,7 @@ class EngineImpl implements Engine {
       if (size > tx.limits.documentSize) {
         throw new EmberError("DocumentTooLarge", `Document for ${t.name} is ${size} bytes (limit ${tx.limits.documentSize})`);
       }
+      return size;
     };
     const normalize = (t: ReturnType<EngineImpl["table"]>, id: string, ct: number, fields: Record<string, unknown>): Doc => {
       const doc: Record<string, unknown> = { _id: id, _creationTime: ct };
@@ -1494,11 +1522,12 @@ class EngineImpl implements Engine {
         if (x === undefined) delete fields[k];
         else fields[k] = x;
       }
-      checkDoc(cur.t, fields);
+      const size = checkDoc(cur.t, fields);
       const doc = normalize(cur.t, before._id, before._creationTime, fields);
       const changed = changedValues(cur.row, patchValues(cur.t, before, doc, keys, storedOf(cur)));
       // Nothing changed: no write, no change (no version, change-log row, fan-out or trigger).
       if (!changed.length) return;
+      wroteDocument(tx.usage, size);
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, before, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
@@ -1536,10 +1565,11 @@ class EngineImpl implements Engine {
     };
     const replaceRaw = (cur: NonNullable<ReturnType<typeof getRaw>>, id: string, value: unknown): void => {
       const fields = Object.fromEntries(Object.entries(checkFields(value, cur.doc, cur.t.e2ee)).filter(([, x]) => x !== undefined));
-      checkDoc(cur.t, fields);
+      const size = checkDoc(cur.t, fields);
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
       if (!changed.length) return;
+      wroteDocument(tx.usage, size);
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
@@ -1556,9 +1586,11 @@ class EngineImpl implements Engine {
         const op = () => fire(table, () => {
           const t = writable(this.table(table));
           const build = typeof value === "function" ? (value as (id: string) => unknown) : undefined;
+          // The encoded size of the document written (`checkDoc`'s, for `bytesWritten`).
+          let size = 0;
           const fieldsOf = (x: unknown) => {
             const f = checkFields(x, undefined, t.e2ee);
-            checkDoc(t, f);
+            size = checkDoc(t, f);
             return f;
           };
           // `{ id }`: an id the caller generated (an `.e2ee()` envelope binds it in its AAD before the insert).
@@ -1574,6 +1606,7 @@ class EngineImpl implements Engine {
             doc = normalize(t, id, ct, fieldsOf(build ? build(id) : value));
             // The callback may have written: still free?
             if (build) idFree(t, id, micros);
+            wroteDocument(tx.usage, size);
             if (t.storage.compact) {
               rowid = micros;
               // Only a cached top moves: with none, the next generated insert reads max("_rowid"), this row included
@@ -1595,12 +1628,14 @@ class EngineImpl implements Engine {
             const ct = (this.lastCreationTime = rowid / 1000);
             id = makeIdMicros(t.manifest.idPrefix, rowid, random);
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
+            wroteDocument(tx.usage, size);
             values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
             insertRow(t, values, false);
           } else {
             const ct = (this.lastCreationTime = Math.max(now, this.lastCreationTime + 0.001));
             id = makeId(t.manifest.idPrefix, ct, random);
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
+            wroteDocument(tx.usage, size);
             values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
             rowid = insertRow(t, values, true)!;
           }
@@ -1626,6 +1661,7 @@ class EngineImpl implements Engine {
       delete: (id: string) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
         const cur = getRaw(id);
         if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
+        wroteDocument(tx.usage, 0);
         tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
         record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
       }),
@@ -1638,8 +1674,9 @@ class EngineImpl implements Engine {
                 if (this.tableOfId(id) !== table) throw new EmberError("ValidationError", `replicaApply: ${id} is not an id of ${table}`);
                 if (typeof ct !== "number" || !Number.isFinite(ct)) throw new EmberError("ValidationError", `replicaApply: ${id} has no _creationTime`);
                 const fields = checkFields(value);
-                checkDoc(t, fields);
+                const size = checkDoc(t, fields);
                 const doc = normalize(t, id, ct, fields);
+                wroteDocument(tx.usage, size);
                 let rowid: number;
                 let values: Array<[string, SqlValue]>;
                 if (t.storage.compact) {
@@ -1813,7 +1850,7 @@ class EngineImpl implements Engine {
       return this.nestedQuery(target.name, target.fn, a ?? {}, st, memo);
     };
     const scheduler = this.schedulerReader(st.tx.readSet, st.touched);
-    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, st.track), now: st.now, storage, scheduler, runQuery, fail: failApi(fn) };
+    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
@@ -2086,6 +2123,7 @@ class EngineImpl implements Engine {
         return this.savepoint(st, () => this.mutateIn(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1 }));
       },
       sql: this.privateSqlCtx(st),
+      meta: st.tx.meta,
     };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
@@ -2133,6 +2171,9 @@ class EngineImpl implements Engine {
       if (f.type !== "mutation" && f.type !== "action") throw new EmberError("InvalidFunction", `Cannot schedule ${target}: only mutations and actions can be scheduled`);
       this.checkArgs(target, f.e2ee ? this.e2eeArgs(target, f, jobArgs) : f.args, jobArgs ?? {});
       if (!Number.isFinite(runAt)) throw new EmberError("ValidationError", "Scheduled time must be a finite number");
+      const usage = st.tx.usage;
+      usage.functionsScheduled++;
+      usage.scheduledFunctionArgsBytes += valueSize(jobArgs ?? {});
       const id = makeId("job", now, random);
       scheduled.push({ id, fn: target, args: jobArgs ?? {}, runAt, kind: f.type });
       return id;

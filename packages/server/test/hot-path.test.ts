@@ -201,7 +201,7 @@ describe("queries", () => {
       }) as any,
       {},
     ) as { value: { keys: string[]; spread: boolean; same: boolean; replaced: string } }).value;
-    expect(seen.keys).toEqual(["db", "auth", "now", "storage", "scheduler", "runQuery", "fail"]);
+    expect(seen.keys).toEqual(["db", "auth", "now", "storage", "scheduler", "runQuery", "meta", "fail"]);
     expect(seen).toMatchObject({ spread: true, same: true, replaced: "replaced" });
   });
 
@@ -225,7 +225,7 @@ describe("queries", () => {
       {},
     ) as { value: unknown }).value;
     expect(out).toEqual({
-      keys: ["db", "auth", "now", "random", "scheduler", "storage", "runQuery", "runMutation", "sql", "fail"],
+      keys: ["db", "auth", "now", "random", "scheduler", "storage", "runQuery", "runMutation", "sql", "meta", "fail"],
       refused: "FunctionNotFound",
       upload: "function",
       sameSql: true,

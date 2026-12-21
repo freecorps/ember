@@ -410,7 +410,9 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   const call = (what: string) => () => {
     throw unsupported(what);
   };
-  const value = fn.handler({ db, auth: authApi(identity), fail: failApi(fn), now, random, scheduler, storage, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation") }, a);
+  // The server's transaction budget: a replica has none.
+  const meta = { getTransactionMetrics: call("ctx.meta.getTransactionMetrics") };
+  const value = fn.handler({ db, auth: authApi(identity), fail: failApi(fn), now, random, scheduler, storage, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta }, a);
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});
     throw new EmberError("AsyncHandler", "mutation handlers must be synchronous");

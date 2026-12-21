@@ -20,6 +20,9 @@
 //             mutation carries its own to its commit point (singletons.ts "Attribution").
 //   double13 = RPCs to the directory root (`root`, #218 slice 8): a bucket's `_dir.reassert` point carries its one
 //             `dirOccupy`; 0 on every sharded operation (PLAN D16) and on points written before it existed.
+//   double14 / double15 = 0 (the positions queue send events use, below).
+//   double16 / double17 = fraction of the call's limit used: bytesRead / bytesWritten (#236; like double7..9). Written
+//             only when one of them is above 0 (the point has 13 doubles otherwise): a missing double reads 0.
 //
 // Queue sends (#219, `recordQueueEvent`): a point with `blob5 = "queue"` per send that fell back to partition 0 or
 // failed (no point on a successful send to its own partition), not sampled. Execution queries exclude it (as RUM's `blob5 = "rum"`):
@@ -37,7 +40,7 @@
 // one tiny upsert per shard per hour needs no consumer, no extra queue per account, and the DO can await it in its
 // alarm (failures are logged and retried on the next report).
 
-import { usageFractions, type LimitCounter, type Usage } from "@freecorps/ember-server";
+import { usageFractions, type LimitCounter, type UsageCounts } from "@freecorps/ember-server";
 import { addSingletonCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
 
 export interface AnalyticsEngineDatasetLike {
@@ -87,7 +90,7 @@ export interface CallMetrics {
 export type LimitPeaks = Partial<Record<LimitCounter, number>>;
 
 /** `documentsRead` and `peaks` of a call from the engine's `usage` and its error (TooMany* → 1 on that limit). */
-export function usageMetrics(usage: Usage | undefined, error?: { code: string } | null): Pick<CallMetrics, "documentsRead" | "peaks"> {
+export function usageMetrics(usage: UsageCounts | undefined, error?: { code: string } | null): Pick<CallMetrics, "documentsRead" | "peaks"> {
   const failed = error ? LIMIT_ERRORS[error.code] : undefined;
   if (!usage && !failed) return {};
   const peaks: LimitPeaks = usage ? usageFractions(usage) : {};
@@ -95,7 +98,13 @@ export function usageMetrics(usage: Usage | undefined, error?: { code: string } 
   return { ...(usage ? { documentsRead: usage.documentsRead } : {}), peaks };
 }
 
-const LIMIT_ERRORS: Record<string, LimitCounter> = { TooManyReads: "rowsRead", TooManyDocumentsRead: "documentsRead", TooManyWrites: "rowsWritten" };
+const LIMIT_ERRORS: Record<string, LimitCounter> = {
+  TooManyReads: "rowsRead",
+  TooManyDocumentsRead: "documentsRead",
+  TooManyWrites: "rowsWritten",
+  TooManyBytesRead: "bytesRead",
+  TooManyBytesWritten: "bytesWritten",
+};
 
 export interface Execution {
   fn: string;
@@ -216,17 +225,28 @@ export function recordExecution(env: TelemetryEnv, e: Execution, random: () => n
       bytesOut,
       timing: e.timing ?? "",
       documentsRead: e.documentsRead ?? 0,
-      peaks: { rowsRead: peak(e.peaks?.rowsRead), documentsRead: peak(e.peaks?.documentsRead), rowsWritten: peak(e.peaks?.rowsWritten) },
+      peaks: {
+        rowsRead: peak(e.peaks?.rowsRead),
+        documentsRead: peak(e.peaks?.documentsRead),
+        rowsWritten: peak(e.peaks?.rowsWritten),
+        bytesRead: peak(e.peaks?.bytesRead),
+        bytesWritten: peak(e.peaks?.bytesWritten),
+      },
       singletons,
     };
     if (trace) console.log(`ember:exec ${JSON.stringify(row)}`);
     if (!ds || !sampled) return false;
     const weight = e.status === "error" || rate === 0 ? 1 : 1 / rate;
+    const { peaks } = row;
+    // Append-only: new doubles go at the end (dashboards read the existing ones by position).
+    const doubles = [row.durationMs, row.rowsRead, row.rowsWritten, bytesOut, weight, row.documentsRead, peaks.rowsRead, peaks.documentsRead, peaks.rowsWritten, singletons.global, singletons.system, singletons.auth, singletons.root ?? 0];
+    // The byte peaks only when the call used some of a byte limit: a missing double reads 0, like a point written
+    // before they existed (double14/15 stay 0: queue send events use those positions).
+    if (peaks.bytesRead > 0 || peaks.bytesWritten > 0) doubles.push(0, 0, peaks.bytesRead, peaks.bytesWritten);
     ds.writeDataPoint({
       indexes: [`${project}/${envName}`],
       blobs: [project, envName, shardKind, e.fn, e.kind, e.status, row.errorCode, shard, row.timing],
-      // Append-only: new doubles go at the end (dashboards read the existing ones by position).
-      doubles: [row.durationMs, row.rowsRead, row.rowsWritten, bytesOut, weight, row.documentsRead, row.peaks.rowsRead, row.peaks.documentsRead, row.peaks.rowsWritten, singletons.global, singletons.system, singletons.auth, singletons.root ?? 0],
+      doubles,
     });
     return true;
   } catch (err) {
