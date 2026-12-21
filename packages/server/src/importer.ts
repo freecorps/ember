@@ -7,6 +7,7 @@
 
 import { encodeJsonStable, validate, valueSize, type ObjectShape } from "@freecorps/ember-values";
 import { aggregatesOf, AGGREGATE_KIND } from "./aggregate.ts";
+import { writeShapeOf } from "./variants.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
@@ -108,6 +109,8 @@ export function checkImportDoc(
   o: { tableOfId: (id: string) => string | undefined; documentSize: number },
   /** The table's `.e2ee()` (`shape` is then its plaintext document): `_e2ee` and `_bi_*` are imported, with the engine's checks. */
   e2ee?: E2eeManifest,
+  /** A union table's variants (docs/design/union-tables.md): the document must match one. */
+  variants?: ObjectShape[],
 ): Doc | string {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "expected a document object";
   const { _id: id, _creationTime: ct, ...rest } = raw as Record<string, unknown>;
@@ -127,7 +130,7 @@ export function checkImportDoc(
     fields = storedDocument(shape, e2ee).fields;
   } else {
     for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;
-    const r = validate(shape, rest, { tableOfId: o.tableOfId });
+    const r = validate(writeShapeOf({ document: shape, ...(variants ? { variants } : {}) }), rest, { tableOfId: o.tableOfId });
     if (!r.ok) return `${r.path}: ${r.message}`;
   }
   const size = valueSize(rest);
@@ -213,7 +216,7 @@ export class Importer {
     const invalid: ImportInvalid[] = [];
     const good: Doc[] = [];
     docs.forEach((raw, index) => {
-      const r = checkImportDoc(table, t.document, raw, this.d, t.e2ee);
+      const r = checkImportDoc(table, t.document, raw, this.d, t.e2ee, t.variants);
       if (typeof r === "string") {
         const id = raw && typeof raw === "object" && typeof (raw as { _id?: unknown })._id === "string" ? ((raw as { _id: string })._id) : null;
         invalid.push({ index, id, message: r });

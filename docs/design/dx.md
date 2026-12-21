@@ -351,6 +351,7 @@ export default defineTriggers({
 
 - **Composition:** `v.object(f).pick("a")`, `.omit()`, `.partial()`, `.extend({…})`, `.fields`; `schema.doc("messages")`, `schema.input("messages")`; `v.record(keys, values)`.
 - **Pagination:** `paginationOptsValidator`, `paginationResultValidator(item)`.
+- **Union tables** (#245, [union-tables.md](union-tables.md)): `defineTable(v.union(v.object(A), v.object(B)))`, as on Convex. `Doc<"t">` is the union of the variants, narrowed by a discriminator, and printed by name in return types. A write must match one variant, so a document mixing two is refused, both at compile time and at run time. Indexes take any variant's fields, sparse or not.
 - **Refinements in Shape** (serializable, so they reach the client, JSON Schema, and OpenAPI):
   - `v.string().min(1).max(200).email().url().regex(/…/)`;
   - `v.number().int().min(0)`;

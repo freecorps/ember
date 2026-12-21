@@ -8,6 +8,7 @@
 
 import {
   shapeAtPath,
+  storageShape,
   toJSONValue,
   v,
   type Expand,
@@ -15,15 +16,20 @@ import {
   type GenericValidator,
   type Infer,
   type JSONValue,
+  type FieldShape,
   type ObjectShape,
   type ObjectValidator,
   type PropertyValidators,
-  type Shape, hasDefaults } from "@freecorps/ember-values";
+  type Shape,
+  type Validator,
+  hasDefaults,
+} from "@freecorps/ember-values";
 import { aggregateKind } from "./aggregate.ts";
 import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocument, type E2eeManifest, type E2eeTableConfig } from "./e2ee.ts";
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { layoutOf } from "./layout.ts";
+export { writeShapeOf } from "./variants.ts";
 import { searchIndexKind } from "./search.ts";
 import { vectorIndexKind } from "./vector.ts";
 import { aiSearchIndexKind } from "./aiSearch.ts";
@@ -212,13 +218,65 @@ export type IndexOptions = {
 /** Type-level description of an aggregate (`TableInfo["ext"]["aggregates"][name]`). */
 export type AggregateTypeInfo<B extends string[], S extends string, Mn extends string, Mx extends string> = { by: B; sum: S; min: Mn; max: Mx };
 
-export function defineTable<F extends PropertyValidators>(
-  fields: F | ObjectValidator<F>,
-  options?: { idPrefix?: string },
-): TableDefinition<ObjectValidator<F>> {
-  const validator = (isValidatorLike(fields) ? fields : v.object(fields as F)) as ObjectValidator<F>;
-  if (validator.shape.kind !== "object") throw new Error("defineTable needs an object of validators or v.object()");
+/**
+ * A table: an object of validators or `v.object(...)`, or a union of objects (`v.union(v.object(A), v.object(B))`,
+ * docs/design/union-tables.md): its documents are any one variant, stored as the variants' merged fields.
+ */
+export function defineTable<F extends PropertyValidators>(fields: F | ObjectValidator<F>, options?: { idPrefix?: string }): TableDefinition<ObjectValidator<F>>;
+export function defineTable<T, P extends string>(union: Validator<T, "required", P>, options?: { idPrefix?: string }): TableDefinition<Validator<T, "required", P>>;
+export function defineTable(fields: unknown, options?: { idPrefix?: string }): TableDefinition<GenericValidator> {
+  const validator = (isValidatorLike(fields) ? fields : v.object(fields as PropertyValidators)) as GenericValidator;
+  const kind = validator.shape.kind;
+  if (kind === "union") {
+    if (validator.isOptional === "optional") throw new Error("defineTable: a union table is required (no v.optional around the union)");
+    variantsOf(validator.shape, "defineTable");
+  } else if (kind !== "object") throw new Error("defineTable needs an object of validators, v.object(), or a union of v.object()");
   return new TableDefinition(validator, options ?? {});
+}
+
+/** The variants of a union table's shape (nested unions flattened); throws when a member is not an object. */
+function variantsOf(shape: Shape, where: string): ObjectShape[] {
+  if (shape.kind === "object") return [shape];
+  if (shape.kind !== "union") throw new Error(`${where}: a union table's members must be v.object() (got ${shape.kind})`);
+  return shape.members.flatMap((m) => variantsOf(m, where));
+}
+
+const isLiteralSet = (s: Shape): boolean => s.kind === "literal" || (s.kind === "union" && s.members.every((m) => m.kind === "literal"));
+const literalsOf = (s: Shape): Shape[] => (s.kind === "union" ? s.members : [s]);
+
+/**
+ * The merged document of a union table (docs/design/union-tables.md "Column derivation"): every field of any variant,
+ * optional unless every variant requires it, one type per name (storage shape; literal sets merge into their union).
+ */
+export function mergeVariants(table: string, variants: readonly ObjectShape[]): ObjectShape {
+  const fields: Record<string, FieldShape> = {};
+  const from: Record<string, number> = {};
+  variants.forEach((variant, i) => {
+    for (const [name, f] of Object.entries(variant.fields)) {
+      const prev = Object.hasOwn(fields, name) ? fields[name]! : undefined;
+      if (!prev) {
+        fields[name] = { shape: f.shape, optional: f.optional };
+        from[name] = i;
+        continue;
+      }
+      let shape: Shape;
+      if (JSON.stringify(prev.shape) === JSON.stringify(f.shape)) shape = prev.shape;
+      else if (JSON.stringify(storageShape(prev.shape)) === JSON.stringify(storageShape(f.shape))) shape = storageShape(f.shape);
+      else if (isLiteralSet(prev.shape) && isLiteralSet(f.shape)) {
+        const members = [...literalsOf(prev.shape)];
+        for (const m of literalsOf(f.shape)) if (!members.some((x) => JSON.stringify(x) === JSON.stringify(m))) members.push(m);
+        shape = members.length === 1 ? members[0]! : { kind: "union", members };
+      } else {
+        throw new Error(
+          `Table ${table}: field ${name} has one type in variant ${from[name]} and another in variant ${i} (a union table stores one type per field: give it the same validator in both, or rename one)`,
+        );
+      }
+      fields[name] = { shape, optional: prev.optional || f.optional };
+    }
+  });
+  // Absent from some variant: optional.
+  for (const name of Object.keys(fields)) if (variants.some((v) => !Object.hasOwn(v.fields, name))) fields[name]!.optional = true;
+  return { kind: "object", fields };
 }
 
 const isValidatorLike = (x: unknown): x is GenericValidator =>
@@ -270,7 +328,14 @@ export function resolveLocationHint(hint: unknown, key: string): string | undefi
 
 export type TableManifest = {
   idPrefix: string;
+  /** The document's fields as stored; a union table's merged fields (`variants`). */
   document: ObjectShape;
+  /**
+   * A union table (`defineTable(v.union(v.object(...), ...))`, docs/design/union-tables.md): its variants, in order.
+   * Writes match one of them (`writeShapeOf`); storage, indexes and the planner's field rules read `document`.
+   * Absent on an object table (so those schemas hash as before).
+   */
+  variants?: ObjectShape[];
   shard?: { name: string; field: string };
   indexes: IndexSpec[];
   /** A replica table (replica.ts): written only by its source's deliveries, read-only for app code. */
@@ -345,8 +410,10 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       if (!NAME.test(name) || name.startsWith("_") || name.includes("__")) {
         throw new Error(`Invalid table name ${name}: use [A-Za-z][A-Za-z0-9_]*, no leading "_" and no "__"`);
       }
-      const document = def.validator.shape as ObjectShape;
-      if (hasDefaults(document)) throw new Error(`Table ${name}: .default() is for function arguments (a document stores what was written)`);
+      const variants = def.validator.shape.kind === "union" ? variantsOf(def.validator.shape, `Table ${name}`) : undefined;
+      if (variants && def.e2eeConfig !== undefined) throw new Error(`Table ${name}: .e2ee() is not supported on a union table yet`);
+      const document = variants ? mergeVariants(name, variants) : (def.validator.shape as ObjectShape);
+      if (variants?.some(hasDefaults) || hasDefaults(document)) throw new Error(`Table ${name}: .default() is for function arguments (a document stores what was written)`);
       for (const f of Object.keys(document.fields)) {
         if (f.startsWith("_")) throw new Error(`Table ${name}: field ${f} is reserved (fields may not start with "_")`);
       }
@@ -407,7 +474,7 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
         }
         replicated = def.replicatedRef.to ? { to: [...def.replicatedRef.to] } : {};
       }
-      tableManifests[name] = { idPrefix, document, ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}), ...(e2ee ? { e2ee } : {}) };
+      tableManifests[name] = { idPrefix, document, ...(variants ? { variants } : {}), ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}), ...(e2ee ? { e2ee } : {}) };
     }
 
     if (options.privateSql) {

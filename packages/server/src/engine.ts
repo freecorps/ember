@@ -5,6 +5,7 @@
 import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toSqlValue, valueSize, validate, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
+import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, STORAGE_FORMAT_SUPPORTED, storageConverted } from "./storage.ts";
 import { EmberError, errorInfo, type WireError } from "./errors.ts";
@@ -1334,7 +1335,7 @@ class EngineImpl implements Engine {
         const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation : null);
         if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
       } else if (this.manifest.schemaValidation) {
-        const r = validate(t.manifest.document, fields, this.docValidation);
+        const r = validate(writeShapeOf(t.manifest), fields, this.docValidation);
         if (!r.ok) throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
       }
       const size = valueSize(fields);

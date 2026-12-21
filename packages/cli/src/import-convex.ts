@@ -251,7 +251,7 @@ export function documentShape(m: SchemaManifest, table: string): ObjectShape {
  */
 function importShapes(m: SchemaManifest, table: string) {
   const t = m.tables[table]!;
-  return { shape: t.document, e2ee: t.e2ee, files: storedShape(m, table) };
+  return { shape: t.document, variants: t.variants, e2ee: t.e2ee, files: storedShape(m, table) };
 }
 
 /** The document a shard stores for `table` (`storedDocument`): its plaintext one without `.e2ee()`. */
@@ -558,7 +558,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     for (const table of pipe.order) {
       const tr = report.tables[table]!;
       const ts = state ? (state.tables[table] ??= { line: 0, done: false, imported: 0, invalid: 0 }) : null;
-      const { shape, e2ee, files: filesShape } = importShapes(manifest, table);
+      const { shape, variants, e2ee, files: filesShape } = importShapes(manifest, table);
       const sending = upload.has(table) && !o.dryRun;
       // Lines up to the last checkpoint were sent by an earlier run: read again (routes, file references), not sent.
       const resumeAt = ts?.line ?? 0;
@@ -610,7 +610,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         }
         if (o.dryRun) {
           // The shard's own check (`checkImportDoc`): what it would refuse is reported as invalid here.
-          const c = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize }, e2ee);
+          const c = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize }, e2ee, variants);
           if (typeof c === "string") {
             tr.invalid++;
             recordInvalid(table, r.shard, typeof r.doc._id === "string" ? r.doc._id : null, c);

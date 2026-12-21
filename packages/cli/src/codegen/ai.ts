@@ -24,10 +24,10 @@ const RULES = `## Rules of Ember (read before writing functions)
 - After changing \`ember/\`, run \`ember codegen\` (the dev server does it) and fix its warnings: \`any\`/\`unknown\` results and undeclared errors.
 `;
 
-function table(name: string, t: { document: Shape; indexes?: Array<{ kind: string; name: string; fields: string[]; sparse?: boolean }> }): string {
+function table(name: string, t: { document: Shape; variants?: Shape[]; indexes?: Array<{ kind: string; name: string; fields: string[]; sparse?: boolean }> }): string {
   // Sparse: a scan of it only sees documents with every field present.
   const idx = (t.indexes ?? []).map((i) => `- \`${i.name}\` (${i.kind === "db" ? "" : `${i.kind}: `}${i.fields.join(", ")}${i.sparse ? "; sparse: only documents with every field" : ""})`);
-  return `### \`${name}\`\n\n\`\`\`ts\n${shapeToTs(t.document)}\n\`\`\`\n${idx.length ? `\nIndexes:\n${idx.join("\n")}\n` : ""}`;
+  return `### \`${name}\`\n\n\`\`\`ts\n${shapeToTs(t.variants ? { kind: "union", members: t.variants } : t.document)}\n\`\`\`\n${idx.length ? `\nIndexes:\n${idx.join("\n")}\n` : ""}`;
 }
 
 export function aiGuidelines(manifest: EmberManifest, contracts: Map<string, string>): string {

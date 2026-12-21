@@ -666,18 +666,47 @@ class TypePrinter {
     this.inline = inline;
   }
 
-  /** `t` is exactly the document type of a table (both ways assignable). */
-  private documentOf(t: ts.Type): string | undefined {
+  /** The table whose id `t._id` is (with `_creationTime`): a candidate document of it. */
+  private tableOfDoc(t: ts.Type): string | undefined {
     const id = t.getProperty("_id");
     if (!id || !t.getProperty("_creationTime")) return undefined;
     const brand = this.checker.getTypeOfSymbol(id);
     const parts = brand.isIntersection() ? brand.types : [brand];
     const tag = parts.find((m) => m.getProperty("__tableName"));
     const table = tag && this.checker.getTypeOfSymbol(tag.getProperty("__tableName")!);
-    if (!table?.isStringLiteral()) return undefined;
-    const doc = this.docs().get(table.value);
+    return table?.isStringLiteral() ? table.value : undefined;
+  }
+
+  /** `t` is exactly the document type of a table (both ways assignable). */
+  private documentOf(t: ts.Type): string | undefined {
+    const table = this.tableOfDoc(t);
+    const doc = table === undefined ? undefined : this.docs().get(table);
     if (!doc) return undefined;
-    return this.checker.isTypeAssignableTo(t, doc) && this.checker.isTypeAssignableTo(doc, t) ? table.value : undefined;
+    return this.checker.isTypeAssignableTo(t, doc) && this.checker.isTypeAssignableTo(doc, t) ? table : undefined;
+  }
+
+  /**
+   * Members of a union that together are exactly a union table's document (docs/design/union-tables.md): one per
+   * variant, as `Doc<"t"> | null` flattens. Each is the table's, and each variant of the document is one of them.
+   */
+  private unionDocuments(types: readonly ts.Type[]): Map<ts.Type, string> {
+    const out = new Map<ts.Type, string>();
+    if (this.inline) return out;
+    const byTable = new Map<string, ts.Type[]>();
+    for (const m of types) {
+      if (!(m.flags & ts.TypeFlags.Object)) continue;
+      const table = this.tableOfDoc(m);
+      if (table !== undefined) byTable.set(table, [...(byTable.get(table) ?? []), m]);
+    }
+    const c = this.checker;
+    for (const [table, members] of byTable) {
+      const doc = this.docs().get(table);
+      if (!doc?.isUnion() || members.length < 2) continue;
+      if (!members.every((m) => c.isTypeAssignableTo(m, doc))) continue;
+      if (!doc.types.every((d) => members.some((m) => c.isTypeAssignableTo(d, m)))) continue;
+      for (const m of members) out.set(m, table);
+    }
+    return out;
   }
 
   /** The document type of each table (resolved on first use: a pass that infers nothing does not check the schema). */
@@ -888,8 +917,11 @@ class TypePrinter {
   private printUnion(types: readonly ts.Type[], indent: string, top: boolean): string {
     const parts: string[] = [];
     const bools = types.filter((m) => m.flags & ts.TypeFlags.BooleanLiteral);
+    const docs = this.unionDocuments(types);
     for (const m of types) {
-      if (m.flags & ts.TypeFlags.BooleanLiteral) {
+      const table = docs.get(m);
+      if (table !== undefined) parts.push(`Doc<${JSON.stringify(table)}>`);
+      else if (m.flags & ts.TypeFlags.BooleanLiteral) {
         if (bools.length === 2) {
           if (m === bools[0]) parts.push("boolean");
         } else parts.push(this.print(m, indent));

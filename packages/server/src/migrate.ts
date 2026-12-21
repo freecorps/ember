@@ -17,7 +17,7 @@
 //   removed index                          dropIndex
 //   removed table                          keepTable (data kept)
 
-import { columnSpecFor, type FieldShape, type Shape, storageShape } from "@freecorps/ember-values";
+import { columnSpecFor, type FieldShape, type Shape, storageShape, validate } from "@freecorps/ember-values";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import {
   createTableDdl,
@@ -43,6 +43,7 @@ import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamily
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, keyColumn, tableLayout, type Layout, projectLayout } from "./layout.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
+import { writeShapeOf } from "./variants.ts";
 import type { IndexSpec, OwnedObject } from "./types.ts";
 
 export type MigrationStep =
@@ -388,6 +389,27 @@ function countMissing(driver: SqlDriver, table: string, field: string, isColumn:
   return Number(rows(driver, `SELECT COUNT(*) AS n FROM ${q(table)} WHERE ${where}`)[0]!.n);
 }
 
+/**
+ * Documents of a union table (or one becoming one) that match no shape of `write`: every document decoded with the
+ * table's stored layout (the previous manifest's) and validated, in `_rowid` batches. Encrypted documents are the
+ * `.e2ee()` rules' (a union table has none). Ids are not resolved: they were checked when written.
+ */
+function countOutsideVariants(driver: SqlDriver, table: string, prev: TableManifest, have: IntrospectedTable, write: Shape): number {
+  const stored = tableLayout(table, prev);
+  const { layout } = projectLayout(stored, Object.keys(stored.document.fields).filter((f) => !stored.column(f) || have.columns.has(f)));
+  const cols = ["_rowid", ...layout.dataColumns].map(q).join(", ");
+  let off = 0;
+  for (let cursor = Number.MIN_SAFE_INTEGER; ; ) {
+    const batch = rows(driver, `SELECT ${cols} FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT 1000`, cursor);
+    if (!batch.length) return off;
+    for (const row of batch) {
+      const { _id: _, _creationTime: __, ...fields } = decodeRow(layout, row) as Record<string, unknown>;
+      if (fields._e2ee === undefined && !validate(write, fields).ok) off++;
+    }
+    cursor = Number(batch[batch.length - 1]!._rowid);
+  }
+}
+
 function planTable(
   driver: SqlDriver,
   table: string,
@@ -562,6 +584,9 @@ function planTable(
   // `_e2ee` with documents in clear is refused with their count; `_e2ee` removed with encrypted documents too).
   const doc = storedDocument(t.document, t.e2ee);
   const prevDoc = prevStored;
+  // Union tables (docs/design/union-tables.md): fields narrowed in place, left to the variants' check below.
+  const union = !!(prev?.variants || t.variants);
+  const narrowed: string[] = [];
   for (const [field, f] of Object.entries(doc.fields)) {
     const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
@@ -595,6 +620,10 @@ function planTable(
           continue;
         }
         notes.push({ op: "noop", table, field, reason: `${field} becomes required (every document has it)` });
+      } else if (union && layoutKey(pf) === layoutKey(f)) {
+        // A union table's merged field narrowed in place (a variant removed, a literal dropped): what each stored
+        // document holds is checked below, against the new variants (a document matching one fits every merged field).
+        narrowed.push(field);
       } else typeChange(field, `field ${field} changes type`);
     }
     if (col) {
@@ -633,6 +662,17 @@ function planTable(
     }
     if (isColumn) columnSteps.push({ op: "dropColumn", table, field, sql: [`ALTER TABLE ${q(table)} DROP COLUMN ${q(field)}`] });
     else notes.push({ op: "noop", table, field, reason: `field ${field} removed` });
+  }
+
+  // Union tables (docs/design/union-tables.md "Migration planner"): the field rules above see the merged document, not
+  // which combinations of fields a document may hold. Adding a variant (or widening one) accepts every document the
+  // old schema accepted; a write shape that does not (a variant removed or narrowed, an object table becoming a union)
+  // is checked against the stored documents themselves, and refused with the count of those matching no variant.
+  if (prev && union && (narrowed.length || !shapeAccepts(writeShapeOf(prev), writeShapeOf(t)))) {
+    const off = have.hasData ? countOutsideVariants(driver, table, prev, have, writeShapeOf(t)) : 0;
+    if (off && replica) rebuild ??= `the table's variants change and ${off} document(s) match none of them (replica: refilled by a resync)`;
+    else if (off) refuse.push({ op: "refuse", table, reason: `the table's variants change but ${off} document(s) match none of the new ones (keep the old variant until a data migration, @freecorps/ember-migrations, rewrites or deletes them)` });
+    else notes.push({ op: "noop", table, reason: `the table's variants change (every document matches one of the new ones${narrowed.length ? `; narrowed: ${narrowed.join(", ")}` : ""})` });
   }
 
   if (e2eeAllow && refuse.length) {
