@@ -10,9 +10,11 @@ const I1 = /^I1: /;
 const I2 = /^I2: /;
 const I3 = /^I3: /;
 const I4 = /^I4: /;
+const I5 = /^I5: /;
 const I6 = /^I6: /;
 const I7 = /^I7: /;
 const I8 = /^I8: /;
+const I9 = /^I9: /;
 const LOOP = /^liveness: a cycle with every budget fixed \(busy loop\)$/;
 const QUIESCENT = /^liveness: a quiescent shard leaves a due row undelivered$/;
 
@@ -55,7 +57,7 @@ describe("due indexes: seeded bugs", () => {
     // B1: the handler's write of a row outside `ids` keeps that row's entry: its next episode is charged for nothing.
     ["outside-ids-kept", "mover+good, deploy none", I4],
     // B2: a write that does not change the due field (the handler's scheduled patch) resets the budget.
-    ["write-resets-budget", "good+good, deploy none", I3],
+    ["write-resets-budget", "good+leave, deploy none", I3],
     // M1: such a write drops the lease: the row is delivered again while its job runs.
     ["write-drops-lease", "patch+lease, deploy none", I7],
     // M2: no fallback alarm: a turn that fails past the platform's retries loses the alarm.
@@ -75,8 +77,20 @@ describe("due indexes: seeded bugs", () => {
     // The ambiguity is the batch count the marker was written with: a write that removes the killer's row from the
     // marker leaves one batch, which the marker's length alone would charge for the other binding's crash.
     ["ambiguity-by-length", "kill+good, deploy none, multi", I8],
+    // Review of #478, m1: a death during step 2's `sync()` is charged like a crash of the handler; with maxAttempts 1, one
+    // deploy at the wrong moment would park a row whose handler never ran.
+    ["crash-parks-first", "good+leave, deploy none, maxAttempts 1", I4],
+    // m2: the same rule at the level of rows: a batch of two crashes, a write takes the killer out of the marker, and the
+    // row left is charged for it.
+    ["rows-by-length", "good+good, deploy none", I8],
+    // M2: a rollback and forward again. Kept entries describe rows that moved and jobs that ended meanwhile: a parked row
+    // whose time changed stays parked, and a lease whose job ended is never released.
+    ["rollback-kept", "good+leave, deploy rollback", I5],
+    ["rollback-kept", "lease+good, deploy rollback", I9],
+    // Dropping them all delivers a row again while its lease's job still runs.
+    ["rollback-drops-lease", "lease+good, deploy rollback", I7],
   ];
-  test.each(BUGS)("%s", (bug, job, property) => {
+  test.each(BUGS)("%s, in %s", (bug, job, property) => {
     const found = violation([bug], job, true);
     expect(found, `seeded bug ${bug} produced no counterexample: the model is too weak`).not.toBeNull();
     expect(found!.property).toMatch(property);
