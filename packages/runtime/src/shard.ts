@@ -1085,6 +1085,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private pending: Pending[] = [];
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
   private lastArmed: number | null | undefined = undefined;
+  /**
+   * The alarm storage holds, null for none or one already spent (`alarm`): read once, at boot, then kept by every write of
+   * it (`writeAlarm`). `lastArmed` is what this instance armed, unknown until it does; this one is known from the boot, so
+   * `armAlarm` stays synchronous when it must not lose an alarm an earlier instance set (#482).
+   */
+  private storedAlarm: number | null = null;
   /** Last commit with changes (shard catalog `lastWrite`; persisted at report time). */
   private lastWrite: number | null = null;
   private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
@@ -1298,6 +1304,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const schemaVersion = this.cfg.schema.manifest.version;
     const idKey = this.ctx.id.toString();
     const cached = verifiedInIsolate.get(idKey) === schemaVersion;
+    // Before anything here arms, and inside `blockConcurrencyWhile`: no call and no alarm runs during the read.
+    this.storedAlarm = await this.ctx.storage.getAlarm();
     const rtValue = stored?.get("rt_schema") ?? null;
     const raw = rtValue === null || rtValue.trim() === "" ? null : rtValue;
     // `global:main`'s W5 marker (`open`): upgraded from its `n`, kept as a suffix.
@@ -1474,26 +1482,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // After a migration (possibly fixing an earlier refusal, during which the alarm stood down) re-arm for jobs too.
     // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
     // boot after a crash finds the marker.
-    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) await this.armEarlier(migrated || this.getMeta("backfill") !== null);
+    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) this.armEarlier(migrated || this.getMeta("backfill") !== null);
   }
 
   /**
-   * The arm of an instance that has not armed yet (its boot, `dueArm`): only ever moves the stored alarm earlier. Not every subsystem's next time is known yet (a target's
-   * puller is made by the shard's first request, `global:main`'s publisher boots in its first turn), so a later or absent
-   * target here says nothing about an alarm one of them set: overwritten, its subscribers would wait for the hourly tick.
-   * An alarm nobody needs any more fires once and its turn arms from the tables. `all`: every known candidate (a
-   * migration, a backfill), else the due bindings' alone.
+   * The arm of an instance that has not armed yet (its boot, `dueArm`): only ever moves the stored alarm earlier. Not
+   * every subsystem's next time is known yet (`pullUnknown`), nor read here: a boot for due rows reads theirs alone. An
+   * alarm nobody needs any more fires once and its turn arms from the tables. `all`: every known candidate (a migration,
+   * a backfill), else the due bindings' alone.
    */
-  private async armEarlier(all: boolean): Promise<void> {
+  private armEarlier(all: boolean): void {
     const now = Date.now();
     const candidates = all ? this.alarmCandidates(now) : this.due.candidates(now);
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
-    const stored = await this.ctx.storage.getAlarm();
-    // Another call armed meanwhile, from every subsystem it knows.
-    if (this.lastArmed !== undefined) return this.armAlarm();
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
-    if (stored === null || stored > target) await this.ctx.storage.setAlarm(target);
+    if (this.storedAlarm === null || this.storedAlarm > target) this.writeAlarm(target);
   }
 
   private openDue(): DueIndexes {
@@ -2048,7 +2052,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.pullerMemo !== undefined) return this.pullerMemo;
     if (!this.shardName || !this.replicated.size || this.isReplicatedSource) return null;
     const bucket = (this.env as EmberEnv).EMBER_REPLICAS;
-    const group = bucket && this.replicasLayout !== null ? replicatedGroupOf(this.cfg.schema.manifest, shardKindOf(this.shardName)) : null;
+    const group = this.pullGroup;
     const t = REPLICAS_TEST_FLAG ? replicasTest : {};
     this.pullerMemo =
       bucket && group
@@ -2073,6 +2077,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.pullerMemo;
   }
 
+  /** The group of `.replicated()` tables this shard pulls (null: it has no puller). */
+  private get pullGroup(): ReturnType<typeof replicatedGroupOf> {
+    if (!this.shardName || !this.replicated.size || this.isReplicatedSource || !(this.env as EmberEnv).EMBER_REPLICAS || this.replicasLayout === null) return null;
+    return replicatedGroupOf(this.cfg.schema.manifest, shardKindOf(this.shardName));
+  }
+
+  /**
+   * A live subscription needs the pull's alarm (D-55) and this instance cannot say when: no request made its puller yet
+   * (`enter`), or the puller's check still runs (its end arms, `settled`). Every other time `armAlarm` takes comes from the
+   * tables, `global:main`'s publisher included: naming the object schedules its boot turn for now (`catalogBoot`).
+   */
+  private pullUnknown(): boolean {
+    const pl = this.pullerMemo;
+    if (pl === null || (pl && !pl.checking)) return false;
+    const group = this.pullGroup;
+    return group !== null && this.pullLive(group);
+  }
+
   /** D-r8's per-colo layer over `caches.default` (null where the runtime has none); tests may wrap or drop it. */
   private replicasCache(): HeadCacheLayer | null {
     const edge = (globalThis as { caches?: { default?: Cache } }).caches?.default;
@@ -2089,8 +2111,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * D-55: a live subscription reads a `.replicated()` table this shard receives. Exact for the subscriptions that ran
    * (their read sets); a dormant one (restored by a wake, not run yet) counts when its function ever ran such a read here.
    */
-  private pullLive(p: Puller): boolean {
-    const tables = p.tables;
+  private pullLive({ tables }: { tables: readonly string[] }): boolean {
     // Every live function is recorded (not only the first): after a hibernation each one's dormant subscriptions count.
     let live = false;
     for (const e of this.queries.values()) {
@@ -4999,28 +5020,33 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * than that (a refused shard, `alarm`). Each subsystem's next time comes from the in-memory cache unless a write
    * dropped it (see `nextJobAt`): an arm after a commit that scheduled a job reads `_jobs` only. `jobsOnly`: the caller
    * wrote nothing but `_jobs` (scheduler RPCs), so the outbox and the broadcast log are taken from the cache too when
-   * known (other arms read them again, as they may be written without a commit: acks, the catalog).
+   * known (other arms read them again, as they may be written without a commit: acks, the catalog). While the pull's next
+   * time is unknown the stored alarm may be its own: it is only moved earlier (#482). An alarm turn's own arm is not
+   * held back: the alarm that woke it is spent.
    */
   private armAlarm(notBefore?: number, jobsOnly = false): void {
     // Refused by RuntimeSchemaTooNew: nothing is read from the newer runtime's tables, no alarm is set or deleted.
     if (this.runtimeAhead) return;
     const now = Date.now();
     const candidates = this.alarmCandidates(now, jobsOnly);
-    if (!candidates.length) {
-      if (this.lastArmed !== null) {
-        this.lastArmed = null;
-        void this.ctx.storage.deleteAlarm();
-      }
-      return;
-    }
     // A refused shard runs nothing in its alarm, so every arm keeps the floor its alarm uses: without it, a call in
     // between (a settled action, a file operation) would bring the alarm back to an overdue job for a turn that does nothing.
     const floor = notBefore ?? (this.refused ? now + REFUSED_ALARM_MS : 0);
-    const target = Math.max(Math.min(Math.min(...candidates), now + MAX_ALARM_AHEAD_MS), floor);
+    const target = candidates.length ? Math.max(Math.min(Math.min(...candidates), now + MAX_ALARM_AHEAD_MS), floor) : null;
+    const stored = this.storedAlarm;
+    if (stored !== null && (target === null || target > stored) && this.pullUnknown()) {
+      this.lastArmed = stored;
+      return;
+    }
     if (this.lastArmed === target) return;
     this.lastArmed = target;
-    // Issued in program order: the last call reflects the latest table state.
-    void this.ctx.storage.setAlarm(target);
+    this.writeAlarm(target);
+  }
+
+  /** Every write of the app shard's alarm (null: none). Issued in program order: the last call reflects the latest table state. */
+  private writeAlarm(at: number | null): void {
+    this.storedAlarm = at;
+    void (at === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(at));
   }
 
   /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). */
@@ -5781,8 +5807,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   override async alarm(): Promise<void> {
     // Never throw: retries are counted per job, not by the platform's 6 alarm retries.
     // The alarm that woke us is spent: nothing is armed until this turn arms it, so no armAlarm() in it may skip
-    // setAlarm because its target equals the one that just fired.
+    // setAlarm because its target equals the one that just fired, nor keep that one (`storedAlarm`).
     this.lastArmed = undefined;
+    this.storedAlarm = null;
     this.resetAlarmCache();
     this.alarmBudget = invocationBudget();
     let ran = 0;
@@ -5793,7 +5820,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // Runtime tables of a newer runtime: the alarm that fired was theirs (jobs, leases, maintenance). It is armed
         // again, a little later, without reading anything: after a roll-forward that runtime's alarm turn runs and
         // arms itself from its tables; after a restore, `restoreFinish` arms it.
-        if (this.runtimeAhead) void this.ctx.storage.setAlarm(Date.now() + REFUSED_ALARM_MS);
+        if (this.runtimeAhead) this.writeAlarm(Date.now() + REFUSED_ALARM_MS);
         // A refused migration: the runtime tables are this runtime's, so the alarm follows them (due jobs, leases,
         // maintenance), never sooner than REFUSED_ALARM_MS. Without it, a fixed deploy that does not migrate (back to the
         // schema the shard holds) would arm nothing at boot, and due jobs would wait for the next commit.
@@ -5867,7 +5894,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       console.error("ember: alarm failed", e);
     }
     this.alarmBudget = null;
+    // The turn's own arm replaces whatever it, or a call meanwhile, armed.
     this.lastArmed = undefined;
+    this.storedAlarm = null;
     this.resetAlarmCache();
     this.armAlarm();
   }
@@ -5898,7 +5927,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const fallback = t + dueFallbackMs(crashes);
     this.driver.transaction(() => due.writeMarker(items, crashes));
     this.lastArmed = fallback;
-    void this.ctx.storage.setAlarm(fallback);
+    this.writeAlarm(fallback);
     if (DUE_TEST_FLAG) dueTest.onFallback?.(t, fallback);
     const synced = DUE_TEST_FLAG && dueTest.skipSync ? undefined : this.ctx.storage.sync();
     if (DUE_TEST_FLAG && dueTest.duringSync) await dueTest.duringSync();
@@ -7060,7 +7089,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.driver.transaction(() => this.due.releaseEnded(now));
     this.due.reset();
     const next = this.due.candidates(now);
-    if (this.lastArmed === undefined) await this.armEarlier(false);
+    if (this.lastArmed === undefined) this.armEarlier(false);
     else this.armAlarm();
     return { bindings, armed: next.length ? Math.max(now, Math.min(...next)) : null, refused: null };
   }

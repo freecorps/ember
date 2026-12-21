@@ -435,6 +435,11 @@ export class Puller {
     return this.checkedAt === null ? Number.NEGATIVE_INFINITY : this.checkedAt + this.staleness;
   }
 
+  /** A check runs: when the next one is due is not known before its end, which re-arms (`settled`). */
+  get checking(): boolean {
+    return this.running !== null;
+  }
+
   /** The live-subscription alarm's time (D-55), with at least one such subscription; null without one. */
   alarmAt(live: boolean): number | null {
     // While a check runs, its end re-arms (`settled`).

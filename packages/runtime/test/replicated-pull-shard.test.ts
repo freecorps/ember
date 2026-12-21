@@ -5,7 +5,7 @@
 // the backoff) is a fake one (`replicasTest.pullNow`), so every freshness bound below is exact, never a wall-clock
 // threshold. The protocol's restores and losses over a fake R2: replicated-pull.test.ts.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { action, defineSchema, defineShard, defineTable, dueArgs, internalMutation, mutation, query, unsafeRef, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, type Publisher, type ReplicaBucket } from "../src/replicated-publish.ts";
@@ -70,11 +70,12 @@ const advance = (ms: number) => void (fake += ms);
 const clock = () => fake;
 
 /** The bucket targets read, wrapped: head GETs counted, and `failGets` makes every GET throw (an R2 outage). */
-const r2 = { headGets: 0, objectGets: 0, failGets: false };
+const r2 = { headGets: 0, objectGets: 0, failGets: false, holdHead: null as Promise<void> | null };
 const wrap = (b: ReplicaBucket): ReplicaBucket => ({
   get: async (key) => {
     if (key === HEAD_KEY) r2.headGets++;
     else r2.objectGets++;
+    if (key === HEAD_KEY && r2.holdHead) await r2.holdHead;
     if (r2.failGets) throw new Error("r2: 503 service unavailable");
     return b.get(key);
   },
@@ -491,6 +492,132 @@ describe("targets pull under the test flag", () => {
     } finally {
       replicasTest.pullNow = clock;
     }
+  });
+
+  // #482: a new instance that no request gave a puller does not know when the pull is due: it keeps the stored alarm.
+  describe("the first arm of a new instance", () => {
+    const DAY = 86_400_000;
+    const alarm = (t: string) => runInDurableObject(stub(t), (_i: Shard, s) => s.storage.getAlarm());
+    const rpc = (t: string) => stub(t) as unknown as Shard;
+    /** A shard with a live subscription to `rates` (its alarm is the pull's), and what the RPCs below act on. */
+    const subscribed = async () => {
+      replicasTest.pullNow = undefined; // the pull's times on the real clock, so its alarm is the shard's earliest
+      const t = target();
+      const c = await connect(t);
+      await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "t:rates", args: {} });
+      await c.waitFor(is("snap", (m) => m.qid === 1));
+      await idle(t);
+      const { id: job } = await rpc(t).enqueueJob(t, { fn: "t:task", args: { at: 0 }, runAt: Date.now() + DAY });
+      const { id: leased } = await rpc(t).enqueueJob(t, { fn: "t:env", args: {}, kind: "action", runAt: Date.now() + DAY });
+      await runInDurableObject(stub(t), (_i, s) => s.storage.sql.exec("UPDATE _jobs SET state = 'claimed' WHERE job_id = ?", leased));
+      const pull = (await alarm(t))!;
+      expect(pull - Date.now()).toBeLessThanOrEqual(STALENESS_MS);
+      return { t, c, pull, job: job!, leased: leased! };
+    };
+    afterEach(() => {
+      replicasTest.pullNow = clock;
+    });
+
+    it.each([
+      ["enqueueJob", (s: Shard, t: string) => s.enqueueJob(t, { fn: "t:task", args: { at: 0 }, runAt: Date.now() + DAY })],
+      ["cancelJob", (s: Shard, t: string, o: { job: string }) => s.cancelJob(t, o.job)],
+      ["settleActionJobs", (s: Shard, t: string, o: { leased: string }) => s.settleActionJobs(t, [{ jobId: o.leased, error: null }])],
+    ])("%s keeps the pull's alarm, and so does the next arm of that instance", async (_name, call) => {
+      const o = await subscribed();
+      await evictDurableObject(stub(o.t));
+      const jobs = () => runInDurableObject(stub(o.t), (_i, s) => JSON.stringify(s.storage.sql.exec("SELECT job_id, state FROM _jobs ORDER BY id").toArray()));
+      const before = await jobs();
+      await call(rpc(o.t), o.t, o);
+      expect(await jobs()).not.toBe(before); // it did its work, so it armed
+      expect(await puller(o.t)).toBeNull();
+      expect(await alarm(o.t)).toBe(o.pull);
+      await rpc(o.t).enqueueJob(o.t, { fn: "t:task", args: { at: 0 }, runAt: Date.now() + DAY });
+      expect(await puller(o.t)).toBeNull();
+      expect(await alarm(o.t)).toBe(o.pull);
+      o.c.close();
+    });
+
+    it("a sooner job moves it earlier; cancelled, that alarm fires once and its turn arms the pull's again", async () => {
+      const { t, c, pull } = await subscribed();
+      await evictDurableObject(stub(t));
+      const soon = pull - 5_000;
+      const { id } = await rpc(t).enqueueJob(t, { fn: "t:task", args: { at: 0 }, runAt: soon });
+      expect(await alarm(t)).toBe(soon);
+      await evictDurableObject(stub(t));
+      expect(await rpc(t).cancelJob(t, id!)).toBe(true);
+      expect(await puller(t)).toBeNull();
+      expect(await alarm(t)).toBe(soon);
+      expect(await runDurableObjectAlarm(stub(t))).toBe(true);
+      await idle(t);
+      expect((await alarm(t))!).toBeGreaterThanOrEqual(pull);
+      expect((await alarm(t))! - Date.now()).toBeLessThanOrEqual(STALENESS_MS);
+      c.close();
+    });
+
+    it("without a live subscription nothing is kept: the alarm of a cancelled job goes at once", async () => {
+      replicasTest.pullNow = undefined;
+      const t = target();
+      expect(await q<string[]>(t, "t:rates")).toBeDefined();
+      const soon = Date.now() + 60_000;
+      const { id } = await rpc(t).enqueueJob(t, { fn: "t:task", args: { at: 0 }, runAt: soon });
+      expect(await alarm(t)).toBe(soon);
+      await evictDurableObject(stub(t));
+      expect(await rpc(t).cancelJob(t, id!)).toBe(true);
+      expect(await puller(t)).toBeNull();
+      expect((await alarm(t)) ?? Infinity).toBeGreaterThan(soon);
+    });
+
+    /** Runs `f` on a new instance while R2 holds every head read: its check does not end before `f` does. */
+    const checking = async (t: string, waitMs: number, f: () => Promise<void>) => {
+      await evictDurableObject(stub(t));
+      resetPullHeads();
+      let release!: () => void;
+      r2.holdHead = new Promise((resolve) => (release = resolve));
+      const before = { waitMs: replicasTest.waitMs, pullCache: replicasTest.pullCache };
+      Object.assign(replicasTest, { waitMs, pullCache: () => null }); // the check goes to R2
+      try {
+        await f();
+        expect(await puller(t)).toMatchObject({ checkedAt: null });
+      } finally {
+        r2.holdHead = null;
+        Object.assign(replicasTest, before);
+        release();
+      }
+      await idle(t);
+    };
+
+    it("an alarm turn starts from no alarm (its own is spent), and its end replaces what a call armed meanwhile", async () => {
+      const { t, c } = await subscribed();
+      await checking(t, 100, () =>
+        runInDurableObject(stub(t), async (i: Shard, s) => {
+          await s.storage.deleteAlarm(); // as the platform does before it calls `alarm()`
+          let ended = false;
+          const turn = i.alarm().then(() => (ended = true)); // waits up to `waitMs` for the check
+          const soon = Date.now() + 60_000;
+          const { id } = await i.enqueueJob(t, { fn: "t:task", args: { at: 0 }, runAt: soon });
+          expect(await s.storage.getAlarm()).toBe(soon);
+          await i.cancelJob(t, id!);
+          expect(ended).toBe(false);
+          await turn;
+          expect((await s.storage.getAlarm())!).toBeGreaterThan(soon);
+        }),
+      );
+      expect(await alarm(t)).toBe((await puller(t))!.dueAt);
+      c.close();
+    });
+
+    it("a commit while the instance's first check still reads the head keeps it too; the check's end arms its own", async () => {
+      const { t, c, pull } = await subscribed();
+      await checking(t, 1, async () => {
+        expect(await rpc(t).mutation(t, "t:task", { at: Date.now() + DAY }, null)).toMatchObject({ ok: true });
+        expect(await alarm(t)).toBe(pull);
+      });
+      const p = await puller(t);
+      expect(p!.checkedAt).not.toBeNull();
+      expect(await alarm(t)).toBe(p!.dueAt);
+      c.close();
+    });
   });
 
   it("EMBER_REPLICAS is absent from ctx.env (D-r18)", async () => {

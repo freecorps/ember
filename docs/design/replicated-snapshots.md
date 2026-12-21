@@ -234,6 +234,7 @@ Catalog C10's resync epoch and V13's `bcast_floor` keep serving environments sti
   - While the shard holds at least one live subscription whose read set includes a `.replicated()` table it receives, it keeps an alarm at the last check + `staleness`. The engine already records read sets, so this is exact.
   - A check that finds new rows applies them, and the subscriptions see ordinary `RowChange`s, as they do with today's push.
   - The alarm is disarmed when the last such subscription closes or the shard hibernates with none left. Hibernated WebSocket subscriptions still count, because their subscriptions are restored from storage.
+  - A new instance (after an eviction) does not know this time until a request makes its puller and the first check ends. Until then, with such a subscription, `armAlarm` only moves the stored alarm earlier: it never postpones or deletes it (#482). The boot reads the stored alarm once for this. An alarm turn's own arm is not held back, because the alarm that woke it is spent.
   - Shards with live subscriptions to other tables only, and idle shards, are not woken.
   - Cost: ≈ 3,456 wake-ups per such shard per day, ≈ $0.57/day per 1,000 such shards with duration (§9). An opt-out `.replicated({ live: false })` is follow-up F5.
 - **The wait:**

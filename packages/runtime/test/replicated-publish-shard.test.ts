@@ -310,6 +310,20 @@ describe("global:main publishes under the test flag", () => {
     }
   });
 
+  // #482: a new instance's publisher has not read R2, but its boot turn is scheduled for now as soon as the object has its
+  // name, so no first call can arm later than that turn.
+  it("the first call of a new instance leaves the publisher's boot turn armed", async () => {
+    expect(await gm().mutation("global:main", "t:putRate", { base: "first" }, null)).toMatchObject({ ok: true });
+    await evictDurableObject(gm());
+    const r = await runInDurableObject(gm(), async (i: Shard, s) => {
+      await i.enqueueJob("global:main", { fn: "t:note", args: { body: "later" }, runAt: Date.now() + 86_400_000 });
+      const p = (i as unknown as { publisher: { isBooted: boolean; running: unknown } }).publisher;
+      return { booted: p.isBooted, running: p.running !== null, alarm: await s.storage.getAlarm(), now: Date.now() };
+    });
+    // Its alarm is due, or it fired already: the turn runs (its end arms) or is done.
+    expect(r.booted || r.running || (r.alarm !== null && r.alarm <= r.now), JSON.stringify(r)).toBe(true);
+  });
+
   it("the admin status answers `publish`, and capabilities advertise it (level 27; level 31 lists it without the flag)", async () => {
     // Through the Worker's admin route, which reaches the object named global:main.
     source = named();
