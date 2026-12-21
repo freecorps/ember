@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { ROOT, detectChanges, readWorkspaces } from "./ci-changes.mjs";
 import { shardWorkspaces } from "./run-rest-tests.mjs";
@@ -69,6 +69,34 @@ describe("ci-changes", () => {
     expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_convex_corpus).toBe(true);
     expect(detectChanges(null, workspaces).test_convex_corpus).toBe(true);
     expect(detectChanges(["docs/PLAN.md"], workspaces).test_convex_corpus).toBe(false);
+  });
+
+  test("the Convex corpus ratchet runs on every packages/cli/src file the codemod and codegen import (#246)", () => {
+    // Walks relative imports from packages/cli/src/{migrate,codegen}/ and build.ts: a file the codemod's output or
+    // its --verify depends on must start the corpus job, or the ratchet cannot see a regression made there.
+    const src = path.join(ROOT, "packages", "cli", "src");
+    const start = [
+      ...["migrate", "codegen"].flatMap((d) => readdirSync(path.join(src, d)).filter((f) => f.endsWith(".ts")).map((f) => path.join(src, d, f))),
+      path.join(src, "build.ts"),
+    ];
+    const seen = new Set<string>();
+    const queue = [...start];
+    while (queue.length) {
+      const file = queue.pop()!;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      for (const m of readFileSync(file, "utf8").matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+        let target = path.resolve(path.dirname(file), m[1]!);
+        if (target.endsWith(".js")) target = `${target.slice(0, -3)}.ts`;
+        if (!target.endsWith(".ts")) target = existsSync(`${target}.ts`) ? `${target}.ts` : path.join(target, "index.ts");
+        if (target.startsWith(src + path.sep) && existsSync(target)) queue.push(target);
+      }
+    }
+    expect(seen.size).toBeGreaterThan(start.length);
+    for (const file of seen) {
+      const rel = path.relative(ROOT, file).split(path.sep).join("/");
+      expect(detectChanges([rel], workspaces).test_convex_corpus, rel).toBe(true);
+    }
   });
 
   test("the directory model check runs on its own paths, not on the runtime gate (#218, D-25)", () => {
