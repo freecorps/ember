@@ -146,6 +146,12 @@ export const AUTH_LINEAGE_MODEL_PATHS = [
 ];
 
 /**
+ * Auth commands and Auth triggers' model (#235, docs/design/auth-commands.md §14; `packages/auth/test/commands-model/`),
+ * which `test:model` runs too. The code it describes lands in #235's slices, which add their paths here.
+ */
+export const AUTH_COMMANDS_MODEL_PATHS = [/^packages\/auth\/test\/commands-model\//];
+
+/**
  * The auth uniqueness-directory model check (#217 c2, docs/design/auth-sharding.md §5.4;
  * `bun run --cwd packages/auth test:model:directory ci`) runs on its own paths (the models, the shared checker,
  * and the sharded auth / reservation protocol files they describe).
@@ -384,7 +390,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
   const convexCorpus = normalized.some((f) => CONVEX_CORPUS_PATHS.some((re) => re.test(f)));
-  const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
+  const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS, AUTH_COMMANDS_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
   const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))
