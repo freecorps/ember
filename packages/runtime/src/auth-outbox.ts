@@ -144,11 +144,71 @@ function hasJournal(sql: SqlStorage): boolean {
   return has;
 }
 
+/** Where the outbox's lineage epoch is kept (#396): the Auth DO's small key-value table (`replicate` uses it too). */
+const OUTBOX_META = "_ember_replication_meta";
+const EPOCH_KEY = "outbox_epoch";
+/** Per instance: the epoch checked by `outboxEpoch` (a new instance checks again). */
+const epochs = new WeakMap<SqlStorage, string>();
+
+/**
+ * The platform's bookmark generation: the first field of `getCurrentBookmark()` (`00000001-…`), which a point-in-time
+ * restore increments (evidence R6, docs/spikes/remote/RESULTS.md). Null when the bookmark has another shape.
+ */
+function bookmarkGeneration(bookmark: string): string | null {
+  const m = /^([0-9a-f]+)-/i.exec(bookmark);
+  return m ? m[1]!.toLowerCase() : null;
+}
+
+/**
+ * #396: the lineage epoch of this Auth shard's outbox, stamped on every profile row it sends at N > 1 (`drainTargets`).
+ * An app shard orders a source's rows by `seq` and `uver` within one epoch only; a new epoch restarts its mark and
+ * reconciles the users it holds from this shard (`auth-inbox.ts`' `inboxLineage`). A new epoch (random) is minted, once
+ * per instance before its first send, when:
+ * - none is stored (the first send, or the rebuild of the outbox cleared it: `ensureOutbox`, whose AUTOINCREMENT may
+ *   restart);
+ * - the platform's bookmark generation is not the one stored with it: the object was restored to a point in time,
+ *   which rewinds `sqlite_sequence` and every user's `uver` with the epoch stored here. Nothing else in the object
+ *   survives a restore, so this is how it is noticed; a tool that restores an Auth shard need do nothing more. The
+ *   generation also moves on its own now and then (R6): each such epoch costs one reconcile of the users the next
+ *   deliveries reach, never a lost row.
+ * A bookmark that cannot be read keeps the stored epoch (a restore is then noticed by the next instance that reads one).
+ */
+async function outboxEpoch(storage: DurableObjectStorage): Promise<string> {
+  const sql = storage.sql;
+  const known = epochs.get(sql);
+  if (known !== undefined) return known;
+  let gen: string | null = null;
+  try {
+    gen = bookmarkGeneration(await storage.getCurrentBookmark());
+  } catch (e) {
+    console.error("ember: auth outbox: could not read the object's bookmark (the outbox's lineage is checked again by the next instance)", e);
+  }
+  sql.exec(`CREATE TABLE IF NOT EXISTS ${OUTBOX_META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  let stored: { epoch: string; gen: string | null } | null = null;
+  const v = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, EPOCH_KEY).toArray()[0]?.value;
+  try {
+    const p: unknown = typeof v === "string" ? JSON.parse(v) : null;
+    if (p && typeof p === "object" && typeof (p as { epoch?: unknown }).epoch === "string") stored = p as { epoch: string; gen: string | null };
+  } catch {
+    stored = null;
+  }
+  let epoch = stored?.epoch;
+  if (epoch === undefined || (gen !== null && stored!.gen !== gen)) {
+    epoch = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, EPOCH_KEY, JSON.stringify({ epoch, gen }));
+    if (stored) console.warn(`ember: auth outbox: a new lineage epoch ${epoch} (the object's bookmark generation moved from ${stored.gen ?? "none"} to ${gen}: a point-in-time restore, or the platform's own); app shards reconcile the users they hold from this shard`);
+  }
+  epochs.set(sql, epoch);
+  return epoch;
+}
+
 /**
  * `_ember_outbox`, once per instance (outside any transaction: a DDL rolled back with one would be remembered as done).
  * A table from an older runtime with the UNIQUE index on `key` is rebuilt without it, rows kept (one transaction). The
  * rebuild is best effort: if it fails it rolls back whole, the old table keeps working (its keys are unique by
- * construction) and the next instance tries again; delivery is never blocked on it.
+ * construction) and the next instance tries again; delivery is never blocked on it. Its AUTOINCREMENT may restart (an
+ * empty table's does, at 1), so it clears the outbox's lineage epoch in the same transaction (#396): the next send
+ * mints a new one.
  */
 function ensureOutbox(storage: DurableObjectStorage): void {
   const sql = storage.sql;
@@ -163,7 +223,9 @@ function ensureOutbox(storage: DurableObjectStorage): void {
         sql.exec(`INSERT INTO _ember_outbox_new (${OUTBOX_COLUMNS}) SELECT ${OUTBOX_COLUMNS} FROM _ember_outbox`);
         sql.exec("DROP TABLE _ember_outbox");
         sql.exec("ALTER TABLE _ember_outbox_new RENAME TO _ember_outbox");
+        if (sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${OUTBOX_META}'`).toArray().length) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, EPOCH_KEY);
       });
+      epochs.delete(sql);
     } catch (e) {
       console.error("ember: auth outbox rebuild (dropping the old UNIQUE on key) failed; kept the old table", e);
     }
@@ -364,6 +426,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       // N > 1 (#217 c5c, §5.2): per target app shard, never parked, into its per-user inbox (`Shard.authInbox`).
       sql.exec(SYNC_OUT_DDL);
       const counts = { delivered: 0, failed: 0 };
+      const epoch = await outboxEpoch(storage);
       let next = await drainTargets({
         sql,
         tx: (f) => storage.transactionSync(f),
@@ -374,6 +437,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         send: (target, rows) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows),
         timeoutMs: sendTimeout,
         counts,
+        epoch,
       });
       if (hasJournal(sql)) {
         const j = sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];

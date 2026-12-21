@@ -15,6 +15,9 @@
 //   reported (`inboxStuck`) until it succeeds, a newer row supersedes it, or an operator skips it (`inboxSkip`).
 // - **A row it cannot order** (no `uver`: review A B1) is recorded for its user to be reconciled; nothing behind waits.
 // - **After a restore** the audit is owed from the marks recorded with the bookmark restored (`inboxAuditOwed`, B2).
+// - **The source's lineage** (#396): a row carries its Auth shard's outbox epoch. A row of another epoch than the mark's
+//   (the Auth shard was restored, or its outbox rebuilt: its `seq` and `uver` may have gone backwards) restarts the mark
+//   in that epoch and reconciles every user held from that source through its home (`inboxLineage`).
 
 import type { SqlDriver } from "@freecorps/ember-server";
 
@@ -33,6 +36,11 @@ export interface InboxDelivery {
   pseq: number;
   fn: string;
   args: SyncRowArgs;
+  /**
+   * #396: the source's outbox lineage epoch, stamped by its sender on every row (`drainTargets`). Absent from an Auth
+   * shard before it: the row is ordered by `pseq` against the mark as before.
+   */
+  epoch?: string;
 }
 /** An inbox row, as `inboxPick` answers it. */
 export interface InboxRow extends InboxDelivery {
@@ -49,19 +57,30 @@ export const STUCK_AFTER = 10;
 
 /**
  * The inbox's tables, created whole the first time an Auth shard delivers (`Shard.hasInbox` checks only
- * `_ember_auth_inbox`, so a table or column added here later reaches no inbox that already exists). N > 1 has not
- * shipped, so no inbox predates this shape; once it ships, a change here needs a real migration (review B nit 6).
+ * `_ember_auth_inbox`, so a table or column added here later reaches no inbox that already exists: `inboxUpgrade` adds
+ * the columns #396 added to an inbox created before them).
  */
 export const INBOX_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_auth_inbox" ("source" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, "userId" TEXT NOT NULL, "uver" INTEGER NOT NULL, "fn" TEXT NOT NULL, "args" TEXT NOT NULL, "attempts" INTEGER NOT NULL DEFAULT 0, "next_at" INTEGER NOT NULL DEFAULT 0, "failing_since" INTEGER, "error" TEXT, PRIMARY KEY ("source", "pseq")) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_inbox_user" ON "_ember_auth_inbox" ("userId", "uver")`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_inbox_due" ON "_ember_auth_inbox" ("next_at")`,
-  `CREATE TABLE IF NOT EXISTS "_ember_auth_inbox_hw" ("source" INTEGER PRIMARY KEY, "pseq" INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS "_ember_auth_sync" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "at" INTEGER NOT NULL) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_inbox_hw" ("source" INTEGER PRIMARY KEY, "pseq" INTEGER NOT NULL, "epoch" TEXT)`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_sync" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "at" INTEGER NOT NULL, "source" INTEGER) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sync_deleted" ON "_ember_auth_sync" ("at") WHERE "deleted" = 1`,
   `CREATE TABLE IF NOT EXISTS "_ember_auth_bookmark_marks" ("bookmark" TEXT PRIMARY KEY, "at" INTEGER NOT NULL, "marks" TEXT NOT NULL) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS "_ember_auth_skips" ("userId" TEXT NOT NULL, "kind" TEXT NOT NULL, "event" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "error" TEXT)`,
 ];
+
+/**
+ * #396's columns on an inbox created before them (v0.11.0): the mark's epoch (`_ember_auth_inbox_hw.epoch`, null: no
+ * epoch seen yet) and the source a user's applied row came from (`_ember_auth_sync.source`, null: applied before, so
+ * reconciled at any source's new epoch until a row of its own applies). Idempotent; run outside a transaction.
+ */
+export function inboxUpgrade(sql: Sql): void {
+  const has = (table: string, column: string) => sql.exec(`SELECT 1 AS x FROM pragma_table_info('${table}') WHERE "name" = ?`, column).rows.length > 0;
+  if (!has("_ember_auth_inbox_hw", "epoch")) sql.exec(`ALTER TABLE "_ember_auth_inbox_hw" ADD COLUMN "epoch" TEXT`);
+  if (!has("_ember_auth_sync", "source")) sql.exec(`ALTER TABLE "_ember_auth_sync" ADD COLUMN "source" INTEGER`);
+}
 
 /**
  * The `uver` of a row recorded to be reconciled (#217 c5c review A B1): a row whose user is known but whose content is
@@ -102,12 +121,24 @@ function checkedRow(source: number, r: InboxDelivery): { userId: string; uver: n
  * names no user (or is no row at all) is reported and passed over, so nothing behind it waits (#217 c5c review A B1).
  * `rows` come in ascending `pseq`, as the only sender sends them (`drainTargets`: ascending `seq`): a row at or below
  * the mark is one already recorded (a resend), so a lower `pseq` after a higher one in one delivery would be passed
- * over (review B nit 2).
+ * over (review B nit 2). That holds within one lineage of the source's outbox: a row of another epoch than the mark's
+ * switches to it first (`inboxLineage`), and the mark answered is that epoch's (#396). A row without an epoch (an Auth
+ * shard before #396) is ordered against the mark whatever its epoch.
  */
 export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[]): number {
-  let mark = Number(sql.exec(`SELECT "pseq" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0]?.pseq ?? 0);
+  const hw = sql.exec(`SELECT "pseq", "epoch" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0];
+  let mark = Number(hw?.pseq ?? 0);
+  let epoch = typeof hw?.epoch === "string" ? hw.epoch : null;
   for (const r of rows) {
-    if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq) || r.pseq <= mark) continue;
+    if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq)) continue;
+    const e = typeof r.epoch === "string" && r.epoch !== "" ? r.epoch : null;
+    if (e !== null && e !== epoch) {
+      // The first row from this source here starts its lineage; any other mark was another lineage's (#396).
+      if (hw) inboxLineage(sql, source, epoch, e, typeof r.fn === "string" ? r.fn : "");
+      epoch = e;
+      mark = 0;
+    }
+    if (r.pseq <= mark) continue;
     mark = r.pseq;
     const c = checkedRow(source, r);
     if (!c) {
@@ -121,8 +152,39 @@ export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelive
       source, r.pseq, c.userId, c.uver, c.fn, c.json, c.userId,
     );
   }
-  sql.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq") VALUES (?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = MAX("pseq", excluded."pseq")`, source, mark);
+  // Read in this transaction: the mark only rises in one epoch, and restarts with a new one.
+  sql.exec(`INSERT INTO "_ember_auth_inbox_hw" ("source", "pseq", "epoch") VALUES (?, ?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = excluded."pseq", "epoch" = excluded."epoch"`, source, mark, epoch);
   return mark;
+}
+
+/**
+ * #396: a new lineage epoch of `source`'s outbox (a point-in-time restore of that Auth shard, or its outbox rebuilt):
+ * its `seq` and its users' `uver` may have gone backwards, so neither the mark nor the applied `uver` of a user it sent
+ * can be trusted any more. In the transaction that records the row:
+ * - the mark restarts at 0 in the new epoch (the caller);
+ * - every user held from `source` (with rows waiting from it, or applied from it, or applied before the source was
+ *   recorded: `source` null) gets one row to be reconciled through its home (`RECONCILE_UVER`, dated 0, as a row this
+ *   shard cannot order), in place of the rows from `source` waiting (their numbers are the old lineage's);
+ * - their applied `uver` is reset to 0, so the home's answer applies whatever the old lineage had applied (a delete
+ *   keeps its tombstone, `deleted` = 1: a reconciled delete then applies without running the app again, `inboxPick`).
+ * Each row's key names this switch (`lineage:<source>:<nonce>:<userId>`): an answer read for an earlier one is not
+ * applied to it (`inboxReconciled`). Markers are numbered below every `pseq` from `source` waiting here (the rows they replace are the rest).
+ */
+function inboxLineage(sql: Sql, source: number, from: string | null, to: string, fn: string): void {
+  const base = Math.min(0, Number(sql.exec(`SELECT MIN("pseq") AS m FROM "_ember_auth_inbox" WHERE "source" = ?`, source).rows[0]?.m ?? 0));
+  const key = `lineage:${source}:${crypto.randomUUID()}:`;
+  sql.exec(
+    `INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args", "next_at")
+     SELECT ?1, ?2 - ROW_NUMBER() OVER (ORDER BY u."userId"), u."userId", ?3, ?4,
+       json_object('event', 'update', 'user', json_object('id', u."userId"), 'key', ?5 || u."userId", 'uver', ?3, 'at', 0),
+       COALESCE((SELECT MAX(i."next_at") FROM "_ember_auth_inbox" i WHERE i."userId" = u."userId"), 0)
+     FROM (SELECT "userId" FROM "_ember_auth_inbox" WHERE "source" = ?1 UNION SELECT "userId" FROM "_ember_auth_sync" WHERE "source" = ?1 OR "source" IS NULL) u`,
+    source, base, RECONCILE_UVER, fn, key,
+  );
+  sql.exec(`DELETE FROM "_ember_auth_inbox" WHERE "source" = ? AND "pseq" >= ?`, source, base);
+  sql.exec(`UPDATE "_ember_auth_sync" SET "uver" = 0 WHERE "source" = ? OR "source" IS NULL`, source);
+  const n = Number(sql.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_inbox" WHERE "source" = ?`, source).rows[0]?.n ?? 0);
+  console.warn(`ember: auth inbox: Auth shard ${source}'s outbox has a new lineage (epoch ${from ?? "none"} → ${to}: a restore of that shard, or its outbox rebuilt); its mark restarts and the ${n} users held from it are reconciled through their homes`);
 }
 
 /** The marks per source (what an audit after a restore sends). */
@@ -271,6 +333,12 @@ export function inboxPick(sql: Sql, userId: string, now: number): { row: InboxRo
   const r = sql.exec(`SELECT * FROM "_ember_auth_inbox" WHERE "userId" = ? ORDER BY "uver" DESC, "pseq" DESC LIMIT 1`, userId).rows[0];
   if (!r) return null;
   const row = rowOf(r);
+  // #396: a delete of a user this shard holds as deleted, whose `uver` a new lineage reset (`inboxLineage`): applied
+  // without running the app again (it holds no copy), its `uver` recorded.
+  if (row.args.event === "delete" && row.args.uver !== RECONCILE_UVER && sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ? AND "deleted" = 1 AND "uver" = 0`, userId).rows.length) {
+    inboxApplied(sql, row, now);
+    return inboxPick(sql, userId, now);
+  }
   // The newest row may supersede the user's `create` (or follow a restore that lost it): the event says what this shard
   // holds, a `create` unless a live copy was applied here, so the app's `users.sync` sees N = 1's sequence of events.
   if (row.args.event !== "delete") row.args.event = sql.exec(`SELECT 1 AS x FROM "_ember_auth_sync" WHERE "userId" = ? AND "deleted" = 0`, userId).rows.length ? "update" : "create";
@@ -285,9 +353,10 @@ export function inboxPick(sql: Sql, userId: string, now: number): { row: InboxRo
  */
 export function inboxApplied(sql: Sql, row: InboxRow, now: number): void {
   const deleted = row.args.event === "delete";
+  // The source it came from (#396): a row a new lineage wrote to be reconciled (`pseq` < 0) keeps the one recorded.
   sql.exec(
-    `INSERT INTO "_ember_auth_sync" ("userId", "uver", "deleted", "at") VALUES (?, ?, ?, ?) ON CONFLICT ("userId") DO UPDATE SET "uver" = excluded."uver", "deleted" = excluded."deleted", "at" = excluded."at" WHERE excluded."uver" > "uver"`,
-    row.args.user.id, row.args.uver, deleted ? 1 : 0, deleted ? Math.min(row.args.at, now) : now,
+    `INSERT INTO "_ember_auth_sync" ("userId", "uver", "deleted", "at", "source") VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT ("userId") DO UPDATE SET "uver" = excluded."uver", "deleted" = excluded."deleted", "at" = excluded."at", "source" = CASE WHEN ?6 THEN "source" ELSE excluded."source" END WHERE excluded."uver" > "uver"`,
+    row.args.user.id, row.args.uver, deleted ? 1 : 0, deleted ? Math.min(row.args.at, now) : now, row.source, row.pseq < 0 ? 1 : 0,
   );
   sql.exec(`DELETE FROM "_ember_auth_inbox" WHERE "userId" = ? AND "uver" <= ?`, row.args.user.id, row.args.uver);
 }
@@ -307,7 +376,8 @@ export function inboxReconciled(sql: Sql, row: InboxRow, answer: { user: Record<
     "deleted" in answer
       ? { event: "delete", user: { id }, key: `${row.args.key}:reconciled`, uver: answer.uver ?? own, at: now }
       : { event: known ? "update" : "create", user: answer.user, key: `${row.args.key}:reconciled`, uver: answer.uver, at: now };
-  sql.exec(`UPDATE "_ember_auth_inbox" SET "uver" = ?, "args" = ? WHERE "source" = ? AND "pseq" = ?`, args.uver, JSON.stringify(args), row.source, row.pseq);
+  // Only into the row the answer was read for (#396): a new lineage may have replaced it under the same number.
+  sql.exec(`UPDATE "_ember_auth_inbox" SET "uver" = ?, "args" = ? WHERE "source" = ? AND "pseq" = ? AND json_extract("args", '$.key') = ?`, args.uver, JSON.stringify(args), row.source, row.pseq, row.args.key);
 }
 
 /** A failed attempt: that user's rows back off; answers the newest row's attempts (`STUCK_AFTER`: report it). */

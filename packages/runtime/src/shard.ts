@@ -143,7 +143,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
-import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, STUCK_AFTER, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, inboxUpgrade, STUCK_AFTER, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
@@ -5194,10 +5194,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   // ------------------------------------------------------------------ auth inbox (#217 c5c, auth-sharding.md §5.2)
 
-  /** Whether `_ember_auth_inbox` exists here: only at N Auth shards, probed once per instance. */
+  /**
+   * Whether `_ember_auth_inbox` exists here: only at N Auth shards, probed once per instance; an inbox found is given
+   * #396's columns if it predates them (`inboxUpgrade`). Called outside a transaction (`authInbox` asks before its own).
+   */
   private hasInbox(): boolean {
     if (!this.cfg.auth?.appSync || this.runtimeAhead) return false;
-    return (this.inboxTables ??= this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_inbox'").rows.length > 0);
+    if (this.inboxTables === undefined) {
+      const found = this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_inbox'").rows.length > 0;
+      if (found) inboxUpgrade(this.driver);
+      this.inboxTables = found;
+    }
+    return this.inboxTables;
   }
 
   /** The inbox's next due user, or the restore audit's next try. */
@@ -5212,8 +5220,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const n = this.cfg.auth?.appSync?.shards;
     if (!n || this.runtimeAhead) throw new Error("authInbox: this deployment has no Auth shards (N = 1), or the shard's runtime tables are newer");
     if (!Number.isSafeInteger(source) || source < 0 || source >= n || !Array.isArray(rows)) throw new Error(`authInbox: source ${source} is not an Auth shard of ${n}, or no rows`);
+    const had = this.hasInbox();
     const mark = this.driver.transaction(() => {
-      if (!this.hasInbox()) for (const q of INBOX_DDL) this.driver.exec(q);
+      if (!had) {
+        for (const q of INBOX_DDL) this.driver.exec(q);
+        inboxUpgrade(this.driver);
+      }
       return inboxRecord(this.driver, source, rows);
     });
     this.inboxTables = true;
@@ -7197,6 +7209,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.inboxTables = undefined;
         if (this.cfg.auth?.appSync) {
           for (const q of INBOX_DDL) this.driver.exec(q);
+          // A bookmark taken before #396's columns restores an inbox without them.
+          inboxUpgrade(this.driver);
           this.inboxTables = true;
           for (const r of info.rows) if (r.inbox) inboxNoteBookmark(this.driver, r.bookmark, r.at, r.inbox);
           const pre = info.rows.filter((r) => r.reason === `pre-restore:${info.label}` && r.inbox).at(-1);

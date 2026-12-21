@@ -6,7 +6,8 @@
 //   the `_ember_auth_user_sev` row naming the queue it travels in (this shard, its outbox `seq`).
 // - **Delivery** (`drainTargets`): per target app shard, in order, never parked: a target that fails backs off (up to
 //   the outbox's cap) and is retried for as long as its rows exist, and holds only its own rows. The app shard answers
-//   the highest `seq` it recorded from this shard; the rows up to it go. A send past its timeout is a failure.
+//   the highest `seq` it recorded from this shard; the rows up to it go. A send past its timeout is a failure. Every
+//   row carries the outbox's lineage epoch (#396), which the app shard's mark belongs to.
 // - **The restore audit** (`auditUsers`): one page at a time, under a ceiling (review A M2).
 
 import type { InboxDelivery, SyncRowArgs } from "./auth-inbox.ts";
@@ -126,6 +127,11 @@ export async function drainTargets(o: {
   timeoutMs?: number;
   /** Rows acknowledged and sends failed in this pass, added to (`drain`'s report). */
   counts?: { delivered: number; failed: number };
+  /**
+   * #396: the outbox's lineage epoch (`auth-outbox.ts`' `outboxEpoch`), stamped on every row sent. The `seq` numbers
+   * are this lineage's: a restore of the Auth shard or a rebuild of its outbox starts another one.
+   */
+  epoch?: string;
 }): Promise<number | null> {
   const { sql } = o;
   const headsSql = `SELECT o."shard", o."seq", o."attempts", o."next_at" FROM _ember_outbox o WHERE o."seq" = (SELECT MIN("seq") FROM _ember_outbox WHERE "shard" = o."shard")`;
@@ -137,7 +143,7 @@ export async function drainTargets(o: {
       const rows = sql.exec(`SELECT seq, fn, args FROM _ember_outbox WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const sent = o.send(target, rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SyncRowArgs })));
+        const sent = o.send(target, rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SyncRowArgs, ...(o.epoch === undefined ? {} : { epoch: o.epoch }) })));
         const ack = o.timeoutMs === undefined ? await sent : await Promise.race([sent, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
         if (o.counts) o.counts.delivered += rows.filter((r) => Number(r.seq) <= ack).length;
         o.tx(() => {
