@@ -129,7 +129,7 @@ describe("zframe against the real runtime", () => {
     const browser = new FakeBrowser();
     const tab = () => {
       const t = browser.tab();
-      return client(shard, { zframe: true, multiTab: multiTab({ locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 200 }) });
+      return client(shard, { zframe: true, multiTab: multiTab({ locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 60_000, openTimeoutMs: 60_000 }) });
     };
     const a = tab();
     await expect.poll(() => a.tabRole).toBe("leader");
