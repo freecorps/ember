@@ -22,8 +22,10 @@ import { compileSql, createEngine, createMatchIndex, defineSchema, defineTable, 
 import { createNodeSqliteDriver } from "../packages/server/src/testing.ts";
 
 const filter = process.argv[2];
+// The timed window per bench, in ms (default 400). Longer windows steady A/A comparisons (#236).
+const windowMs = Number(process.env.EMBER_BENCH_MS) || 400;
 
-function bench(name: string, fn: () => unknown, ms = 400): void {
+function bench(name: string, fn: () => unknown, ms = windowMs): void {
   if (filter && !name.includes(filter)) return;
   let sink: unknown;
   // Warm-up (JIT), then as many batches as fit in `ms`.
