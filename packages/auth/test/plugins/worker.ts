@@ -3,6 +3,7 @@
 import { env } from "cloudflare:workers";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
+import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { withTestShards } from "../../src/shards/flag.ts";
 import { emberAuthLazy } from "../../src/lazy.ts";
@@ -24,7 +25,23 @@ export const SHARD = "global:main";
 const outbox = authOutbox({ shard: SHARD, fn: "users:sync", journalGraceMs: 500, backoffBaseMs: 20, backoffMaxMs: 100 });
 // The feed (#217 b2) on, behind the internal test flag: `feed.test.ts` runs the plugins' rows of §3.1's table.
 export const auth = emberAuth(authConfig, withInternalRefreshForTests({ project: "plug", strictHashing: true, apiKeys: true, onUserChange: outbox.onUserChange }));
-export const Auth = outbox.wrap(auth.Auth);
+/**
+ * Auth commands (#235, `commands.test.ts`): on, each `applyCommands` call goes through it, to lose an answer, delay a
+ * call past its timeout, or abort the Auth DO at a chosen point (`abort`: the object is reset, its storage kept).
+ */
+export interface CommandCall {
+  source: string;
+  batch: AuthCommandIn[];
+  run(): Promise<AuthCommandOut[]>;
+  abort(): void;
+}
+export const commandGate: { on?: ((call: CommandCall) => Promise<AuthCommandOut[]>) | undefined } = {};
+export class Auth extends outbox.wrap(auth.Auth) {
+  override applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
+    const run = () => super.applyCommands(source, batch);
+    return commandGate.on ? commandGate.on({ source, batch, run, abort: () => this.ctx.abort("test: the Auth DO crashes") }) : run();
+  }
+}
 
 /**
  * #217 c2, review A-2: Auth shards (N = 2, the `testShards` flag) wrapped by `authOutbox`, as D-c16 runs them with
@@ -83,10 +100,13 @@ export class ShardsHookAuth extends shardsHook.Auth {
   }
 }
 
+/** #235: the commands' sender, with short waits (`commands.test.ts`). */
+export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMaxMs: 100 };
+
 // One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
 // `global:main`'s inbox (#217 c5c), which a deployment's app Worker accepts from its own `emberAuth`'s `appSync`. The
 // N = 1 deliveries are unchanged by it (they never use the inbox).
-const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, createEngine });
+const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
 export default worker;
