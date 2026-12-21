@@ -20,9 +20,10 @@
 // writes the raw report, findings, verify output and the child's log there, for the maintainer.
 //
 // What it touches in the app, removed afterwards: the converted folder `.ember-corpus/` next to the source folder (a
-// sibling, so the source's relative imports outside it still resolve; replaced if a previous run left it), the
-// codegen state `.ember/` next to it when it was not there, and links `node_modules/@freecorps/<pkg>` to this
-// workspace's packages (so the converted code resolves `@freecorps/ember-*` with the sources, under the
+// sibling, so the source's relative imports outside it still resolve; a run refuses with `error=setup` when one is
+// already there, so it never removes what it did not create), the codegen state `.ember/` next to it when it was not
+// there, and links `node_modules/@freecorps/<pkg>` to this workspace's packages (so the converted code resolves
+// `@freecorps/ember-*` with the sources, under the
 // "@freecorps/ember-source" condition). An app inside this repository is refused: nothing is written into the repo.
 
 import { spawn } from "node:child_process";
@@ -160,9 +161,12 @@ interface Touched {
   remove: string[];
 }
 
-function prepare(app: string, out: string): Touched {
-  const t: Touched = { dirs: [], links: [], remove: [] };
-  rmSync(out, { recursive: true, force: true });
+/**
+ * Makes the app ready, recording each change in `t` as it is made: a throw halfway leaves `t` describing exactly what
+ * to undo. A `.ember-corpus/` already there is refused, never removed (it may not be ours).
+ */
+function prepare(app: string, out: string, t: Touched): void {
+  if (existsSync(out) || isLink(out)) throw new Refused("setup");
   t.remove.push(out);
   const state = join(dirname(out), ".ember");
   if (!existsSync(state)) t.remove.push(state);
@@ -179,12 +183,12 @@ function prepare(app: string, out: string): Touched {
     if (existsSync(path) || isLink(path)) {
       if (!isLink(path)) continue; // the app's own copy: kept
       previous = readlinkSync(path);
-      unlinkSync(path);
     }
-    symlinkSync(p.dir, path, "dir");
+    // Recorded before the old link goes, so restore() puts it back whatever happens next.
     t.links.push({ path, previous });
+    if (previous !== null) unlinkSync(path);
+    symlinkSync(p.dir, path, "dir");
   }
-  return t;
 }
 
 function isLink(p: string): boolean {
@@ -199,7 +203,7 @@ function restore(t: Touched): void {
   for (const p of t.remove) rmSync(p, { recursive: true, force: true });
   for (const l of t.links) {
     try {
-      unlinkSync(l.path);
+      if (isLink(l.path)) unlinkSync(l.path);
       if (l.previous !== null) symlinkSync(l.previous, l.path, "dir");
     } catch {
       // best effort
@@ -282,10 +286,10 @@ async function parent(argv: string[]): Promise<{ text: string; code: number }> {
     }
     const out = join(dirname(src), OUT_NAME);
     const tmp = mkdtempSync(join(tmpdir(), "ember-corpus-"));
-    let touched: Touched | null = null;
+    const touched: Touched = { dirs: [], links: [], remove: [] };
     try {
       try {
-        touched = prepare(app, out);
+        prepare(app, out, touched);
       } catch {
         throw new Refused("setup");
       }
@@ -304,7 +308,7 @@ async function parent(argv: string[]): Promise<{ text: string; code: number }> {
       const reason = (parsed as { error?: unknown })?.error;
       throw new Refused(REASONS.includes(reason as Reason) ? (reason as Reason) : "internal");
     } finally {
-      if (touched) restore(touched);
+      restore(touched);
       rmSync(tmp, { recursive: true, force: true });
     }
   } catch (e) {

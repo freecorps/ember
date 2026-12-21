@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { checkMeasure, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
 
@@ -238,6 +238,8 @@ async function main(argv: string[]): Promise<number> {
     }
   } else {
     const work = resolve(values.work ?? join(tmpdir(), "ember-convex-corpus"));
+    const rel = relative(REPO, work);
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) throw new Error("--work must be outside this repository (scripts/convex-corpus.ts refuses an app inside it)");
     const reports = resolve(values.reports ?? join(work, "reports"));
     mkdirSync(work, { recursive: true });
     mkdirSync(reports, { recursive: true });

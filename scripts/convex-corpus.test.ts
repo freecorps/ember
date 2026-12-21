@@ -2,7 +2,7 @@
 // (the ratchet), #246.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { compare, readBaselines, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
@@ -148,6 +148,38 @@ describe("convex-corpus: no leaks (sentinel app)", () => {
     expectClean(app);
   }, 60_000);
 
+  test("a .ember-corpus/ already in the app is refused and left alone; an app's own @freecorps link is put back", () => {
+    const app = sentinelApp("existing");
+    mkdirSync(join(app, ".ember-corpus"));
+    writeFileSync(join(app, ".ember-corpus", "keep.txt"), S.LIT);
+    const refused = corpus(["--app", app]);
+    expect(refused).toMatchObject({ stdout: "error=setup\n", status: 2 });
+    expectNoLeak(refused);
+    expect(readFileSync(join(app, ".ember-corpus", "keep.txt"), "utf8")).toBe(S.LIT);
+    expect(readdirSync(app).sort()).toEqual([".ember-corpus", "convex"]);
+    rmSync(join(app, ".ember-corpus"), { recursive: true });
+
+    mkdirSync(join(app, "node_modules", "@freecorps"), { recursive: true });
+    symlinkSync(join(TMP, "elsewhere"), join(app, "node_modules", "@freecorps", "ember-server"));
+    const out = corpus(["--app", app]);
+    expect(out.stdout).toMatch(FIELDS);
+    expectNoLeak(out);
+    expect(readlinkSync(join(app, "node_modules", "@freecorps", "ember-server"))).toBe(join(TMP, "elsewhere"));
+    expect(readdirSync(join(app, "node_modules", "@freecorps"))).toEqual(["ember-server"]);
+  }, 60_000);
+
+  test("a setup that fails is undone: one fixed reason, nothing left in the app", () => {
+    const app = sentinelApp("setup");
+    // node_modules/@freecorps is a file: linking a package into it fails.
+    mkdirSync(join(app, "node_modules"));
+    writeFileSync(join(app, "node_modules", "@freecorps"), S.LIT);
+    const out = corpus(["--app", app]);
+    expect(out).toMatchObject({ stdout: "error=setup\n", status: 2 });
+    expectNoLeak(out);
+    expect(readdirSync(app).sort()).toEqual(["convex", "node_modules"]);
+    expect(readdirSync(join(app, "node_modules"))).toEqual(["@freecorps"]);
+  }, 60_000);
+
   test("--report-dir gets the raw report (names included); stdout still only the fields", () => {
     const app = sentinelApp("report");
     const dir = join(TMP, "report-dir");
@@ -234,6 +266,12 @@ describe("convex-corpus-ci: the ratchet", () => {
       expect(run(failed(5, 4)).status).toBe(0);
       expect(run(ok(5, 4, 1000)).status).toBe(0);
     }, 30_000);
+  });
+
+  test("--work inside this repository is refused", () => {
+    const r = spawnSync(process.execPath, [CI, "--app", "fixture", "--work", join(REPO, ".tmp", "corpus")], { encoding: "utf8" });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("--work must be outside this repository");
   });
 
   test("the committed baselines cover the manifest and are measures", () => {
