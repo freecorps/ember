@@ -67,6 +67,38 @@ function wiring(src: string): string[] {
   return problems;
 }
 
+/**
+ * #482: the app shard's alarm is written by `Shard.writeAlarm` alone, which keeps `storedAlarm` (what `armAlarm` compares
+ * with) equal to storage: a `setAlarm` or `deleteAlarm` elsewhere would let it drift. The directory's objects (catalog
+ * §4.5, §7.1) have alarms of their own and never run `armAlarm`. Returns the other writers, by method.
+ */
+const DIRECTORY_ALARMS = ["armDirAlarm", "rootAlarm", "bucketAlarm"];
+function alarmWriters(src: string): string[] {
+  const file = ts.createSourceFile("shard.ts", src, ts.ScriptTarget.Latest, true);
+  const out: string[] = [];
+  const visit = (n: ts.Node, member: string): void => {
+    const inside = ts.isClassElement(n) && n.name ? n.name.getText(file) : member;
+    if (ts.isPropertyAccessExpression(n) && /^(set|delete)Alarm$/.test(n.name.text)) out.push(inside);
+    ts.forEachChild(n, (c) => visit(c, inside));
+  };
+  visit(file, "outside a class");
+  return [...new Set(out)].filter((m) => !DIRECTORY_ALARMS.includes(m)).sort();
+}
+
+describe("the app shard's alarm writes (#482)", () => {
+  const src = readFileSync(SHARD, "utf8");
+
+  it("only writeAlarm sets or deletes it", () => {
+    expect(alarmWriters(src)).toEqual(["writeAlarm"]);
+  });
+
+  it("seeded: the due turn's fallback written straight to storage", () => {
+    const from = "this.writeAlarm(fallback);";
+    expect(src.includes(from)).toBe(true);
+    expect(alarmWriters(src.replace(from, "void this.ctx.storage.setAlarm(fallback);"))).toEqual(["dueTurn", "writeAlarm"]);
+  });
+});
+
 describe("the auth inbox's alarm wiring in Shard (review A m6)", () => {
   const src = readFileSync(SHARD, "utf8");
 

@@ -26,9 +26,12 @@ type Db = {
 };
 const db = (ctx: QueryCtx | MutationCtx) => ctx.db as unknown as Db;
 const byBase = (ctx: MutationCtx, base: string) => db(ctx).query("rates").collect().find((r) => r.base === base);
+/** The calls the stand-in Auth DO got (`t:command`, #235): how many commands each carried. */
+const sent: number[] = [];
 const cfg: EmberConfig = {
   ...base,
   app: appWithoutScreens,
+  auth: { ...base.auth!, commands: { apply: async (_env, _target, _source, batch) => (sent.push(batch.length), batch.map((c) => ({ id: c.id, ok: true as const }))) } },
   schema: defineSchema({
     shards: { team: defineShard({ key: v.string() }) },
     tables: { rates: defineTable({ base: v.string(), rate: v.number() }).replicated(), notes: defineTable({ body: v.string() }), tasks: defineTable({ at: v.number() }).index("by_at", ["at"]).due("at", unsafeRef<"mutation">("t:sweep")) },
@@ -50,6 +53,7 @@ const cfg: EmberConfig = {
       notes: query({ handler: (ctx: QueryCtx) => db(ctx).query("notes").collect().length }),
       task: mutation({ args: { at: v.number() }, handler: (ctx: MutationCtx, a: { at: number }) => void db(ctx).insert("tasks", a) }),
       sweep: internalMutation({ args: dueArgs("tasks"), handler: (ctx, a) => a.ids.forEach((id) => db(ctx as MutationCtx).delete(id)) }),
+      command: mutation({ args: {}, handler: (ctx: MutationCtx) => void ctx.authCommands.user.update([{ field: "id", value: "u1" }], { name: "n" }) }),
       env: action({ handler: async (ctx: ActionCtx) => Object.keys(ctx.env as Record<string, unknown>).filter((k) => k.startsWith("EMBER_")).sort() }),
     },
   },
@@ -604,6 +608,21 @@ describe("targets pull under the test flag", () => {
         }),
       );
       expect(await alarm(t)).toBe((await puller(t))!.dueAt);
+      c.close();
+    });
+
+    it("an Auth command written then is due at once: sent by an alarm turn, which gives the alarm back to the pull (#235)", async () => {
+      const { t, c } = await subscribed();
+      sent.length = 0;
+      await checking(t, 1, async () => {
+        expect(await rpc(t).mutation(t, "t:command", {}, null)).toMatchObject({ ok: true });
+        await expect.poll(() => sent, { timeout: 5_000 }).toEqual([1]);
+      });
+      await expect.poll(() => runInDurableObject(stub(t), (_i, s) => s.storage.sql.exec("SELECT COUNT(*) AS n FROM _ember_auth_commands").one().n)).toBe(0);
+      const p = (await puller(t))!;
+      await expect.poll(() => alarm(t)).toBe(p.dueAt);
+      // What the instance holds in memory is what storage has, after a turn, a send and a check's end.
+      expect(await runInDurableObject(stub(t), (i: Shard) => (i as unknown as { storedAlarm: number | null }).storedAlarm)).toBe(p.dueAt);
       c.close();
     });
 
