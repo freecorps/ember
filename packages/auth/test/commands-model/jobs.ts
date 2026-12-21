@@ -14,6 +14,10 @@ export const COMMANDS = {
   exact: { script: ["A", "A"], batch: 2, sends: 4, crashS: 1, crashAuth: 1, lose: 1, transient: 1 },
   /** The same pair with a bookmark of the app shard and a restore to it anywhere (the restored timeline writes anew). */
   restore: { script: ["A", "A"], batch: 1, sends: 4, restore: true, lose: 1, crashAuth: 1 },
+  /** The app's hook throws, up to three times over two commands, next to an Auth crash and a transient failure: `HookFailed`. */
+  hook: { script: ["A", "A"], batch: 2, sends: 4, crashAuth: 1, transient: 1, throws: 3 },
+  /** The same for one command, with the app shard restored anywhere and a lost answer: the count is the Auth shard's. */
+  hookRestore: { script: ["A"], batch: 1, sends: 5, restore: true, lose: 1, throws: 3 },
   /** A command by a directory key (D redirects it to its holder H), then one to A; the crashes and a lost answer. */
   redirect: { script: ["D", "A"], batch: 2, sends: 4, crashS: 1, crashAuth: 1, lose: 1 },
   /** Two keyed commands, redirected, with the app shard's restore anywhere. */

@@ -20,7 +20,11 @@
  * authority read answered no. It is enabled here exactly when the command's own effect already committed on that
  * shard (another applier of the same command won the race): the one way a permanent failure can contradict the
  * command's own result. Its transaction checks `seen` again and answers the stored result. A transient failure
- * answers `retry` for that command and ends the batch. A crash drops the shard's appliers; its SQLite (`seen`,
+ * answers `retry` for that command and ends the batch. With `throws`, a commit's transaction may also roll back because
+ * the app's own hook threw (`hook`), only where it had found nothing in `seen`; a later transaction (`count`) checks
+ * `seen` again, counts the throw on that shard, and answers `retry`, or `HookFailed` for good from the HOOKS-th on
+ * (§4.4 step 3; the 10 minutes it must also last are not modeled: they only delay it; the count is never cleared here,
+ * so nothing rests on the code clearing it with the result). A crash drops the shard's appliers; its SQLite (`seen`,
  * effects) stays. The shards are never restored here (no Auth restore path exists: auth-sharding.md "Known open
  * points", H5).
  *
@@ -38,7 +42,7 @@
  * terminal `CommandExpired` to a command CUTOFF ticks old that it has no entry for (the row's issuance time).
  *
  * Faults, each bounded per job: S crashes (memory lost), an Auth shard crashes (mid-batch, mid-command), an answer is
- * lost, a transient failure, a bookmark of S and a restore to it anywhere (the restored timeline re-runs its
+ * lost, a transient failure, a hook that throws, a bookmark of S and a restore to it anywhere (the restored timeline re-runs its
  * script: new mutations, new ids; the erased timeline's calls still in flight may land), the key's binding released
  * by its holder (the release then reaches D as the system's own step; D's entry is then pending, then bound to the
  * other home under a new `bid`), and time passing (`ticks`). There is no Auth restore: "at most one effect" holds only
@@ -51,10 +55,12 @@
  * - **C-order** (every step): on each Auth shard, the commands of one pair that S's current timeline still has (or
  *   had) are applied in `seq` order (commands erased by a restore are exempt: their late calls are the residual);
  * - **C-final** (from every state, completed with every fault off): S's table and jobs are empty, and every command of
- *   S's current timeline was applied exactly once (none after `KeyUnstable`, at most once after `CommandExpired`) and
+ *   S's current timeline was applied exactly once (none after `KeyUnstable` or `HookFailed`, at most once after `CommandExpired`) and
  *   its `onComplete` ran exactly once;
  * - **C-term** (every step): D redirects a command to at most N + 1 bindings;
- * - **C-unstable** (every step): D caches `KeyUnstable` only after redirecting the command to N + 1 bindings.
+ * - **C-unstable** (every step): D caches `KeyUnstable` only after redirecting the command to N + 1 bindings;
+ * - **C-hook** (every step): `HookFailed` is written only after the command's own hook threw HOOKS times, over every
+ *   timeline of S: no other failure counts, and an app shard's restore does not start the count over.
  * `CommandExpired` is exempt from C-result: it claims only that this delivery applied nothing.
  */
 import { clone, complete, type Counts, type Model, type Step, type Violation } from "./checker.ts";
@@ -80,6 +86,10 @@ export type CommandsSeed = {
   redirectDeleteFirst?: boolean;
   /** A permanent failure's transaction writes its result without checking `seen` again (M1 on PR #468). */
   failNoRecheck?: boolean;
+  /** `HookFailed`'s transaction counts and writes without checking `seen` again. */
+  hookNoRecheck?: boolean;
+  /** Every transient failure counts towards `HookFailed`, not only what a hook threw. */
+  transientCounts?: boolean;
   /** D does not cache its redirect: every send of a keyed command is resolved afresh. */
   noRedirectCache?: boolean;
   /** D answers its cached redirect even to a row sent back by `notHeld` (M2 on PR #468: the loop). */
@@ -108,6 +118,8 @@ export interface CommandsOptions {
   crashAuth?: number;
   lose?: number;
   transient?: number;
+  /** How many times the app's hook may throw. */
+  throws?: number;
   /** A bookmark of S and a restore to it, each once, anywhere. */
   restore?: boolean;
   /** Changes of the key's binding (release, then bind to the other home), at most. */
@@ -121,6 +133,8 @@ export interface CommandsOptions {
 /** `seen`'s retention, and the age past which every target refuses a command (the retention minus a margin). */
 const RETENTION = 2;
 const CUTOFF = 1;
+/** A command whose hook threw this often fails for good (10 in the design). */
+const HOOKS = 2;
 
 type Target = "A" | "D" | "H" | "G";
 type Home = "H" | "G";
@@ -131,6 +145,7 @@ type Res =
   | { k: "notHeld" }
   | { k: "retry" }
   | { k: "unstable" }
+  | { k: "hookFailed" }
   | { k: "expired" };
 /**
  * `origin`: the command's identity for the invariants alone (never sent); `id`: what is sent (0: not drawn yet);
@@ -141,8 +156,8 @@ type Row = { origin: number; id: number; seq: number; to: Target; byKey: boolean
 type Job = { origin: number; res: Res };
 type S = { rows: Row[]; seq: number; jobs: Job[]; done: Record<string, Res[]>; script: number; ins: number[] };
 type Call = { call: number; to: Target; rows: Row[] };
-type Applier = { call: number; rows: Row[]; i: number; prepared: boolean; results: Array<{ seq: number; id: number; res: Res }>; pendingSeen: Array<{ id: number; res: Res }> };
-type Auth = { seen: Record<string, Res>; at: Record<string, number>; bySeq: Record<string, Res>; mark: number; n: number; appliers: Applier[]; made: Record<string, true> };
+type Applier = { call: number; rows: Row[]; i: number; prepared: boolean; threw?: true; results: Array<{ seq: number; id: number; res: Res }>; pendingSeen: Array<{ id: number; res: Res }> };
+type Auth = { seen: Record<string, Res>; at: Record<string, number>; bySeq: Record<string, Res>; mark: number; n: number; appliers: Applier[]; made: Record<string, true>; fails: Record<string, number> };
 type Answer = { call: number; to: Target; results: Applier["results"] };
 
 export interface State {
@@ -165,7 +180,7 @@ export interface State {
   nextId: number;
   nextCall: number;
   sends: number;
-  budget: { crashS: number; crashAuth: number; lose: number; transient: number; moves: number; ticks: number };
+  budget: { crashS: number; crashAuth: number; lose: number; transient: number; throws: number; moves: number; ticks: number };
   bookmark: S | null;
   restored: boolean;
   /** D's entry for the key: its home and bid, or pending (released, not yet bound again). */
@@ -177,11 +192,14 @@ export interface State {
   redirected: Record<string, number[]>;
   /** The number of bindings D had redirected a command to when it cached `KeyUnstable` for it. */
   unstableAfter: Record<string, number>;
+  /** How often each command's hook threw, and how often it had when `HookFailed` was written (for the invariants alone). */
+  threw: Record<string, number>;
+  hookFailedAfter: Record<string, number>;
   clock: number;
 }
 
 const TARGETS: Target[] = ["A", "D", "H", "G"];
-const emptyAuth = (): Auth => ({ seen: {}, at: {}, bySeq: {}, mark: 0, n: 0, appliers: [], made: {} });
+const emptyAuth = (): Auth => ({ seen: {}, at: {}, bySeq: {}, mark: 0, n: 0, appliers: [], made: {}, fails: {} });
 
 export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Model<State> {
   const inflight = o.inflight ?? 2;
@@ -201,7 +219,7 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     nextId: 1,
     nextCall: 1,
     sends: 0,
-    budget: { crashS: o.crashS ?? 0, crashAuth: o.crashAuth ?? 0, lose: o.lose ?? 0, transient: o.transient ?? 0, moves: o.moves ?? 0, ticks: o.ticks ?? 0 },
+    budget: { crashS: o.crashS ?? 0, crashAuth: o.crashAuth ?? 0, lose: o.lose ?? 0, transient: o.transient ?? 0, throws: o.throws ?? 0, moves: o.moves ?? 0, ticks: o.ticks ?? 0 },
     bookmark: null,
     restored: false,
     bind: { at: "H", bid: 1, pending: false },
@@ -209,9 +227,11 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     releasing: false,
     redirected: {},
     unstableAfter: {},
+    threw: {},
+    hookFailedAfter: {},
     clock: 0,
   });
-  const terminal = (r: Res | undefined) => r?.k === "unstable" || r?.k === "expired";
+  const terminal = (r: Res | undefined) => r?.k === "unstable" || r?.k === "expired" || r?.k === "hookFailed";
 
   const check = (st: State, out: Violation[]) => {
     for (const [origin, n] of Object.entries(st.eff)) if (n > 1) out.push(`C-once: command ${origin} applied ${n} times`);
@@ -226,6 +246,9 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     }
     for (const [origin, n] of Object.entries(st.unstableAfter)) {
       if (n < N + 1) out.push(`C-unstable: command ${origin} failed KeyUnstable after ${n} binding(s) of its key, fewer than N + 1 = ${N + 1}`);
+    }
+    for (const [origin, n] of Object.entries(st.hookFailedAfter)) {
+      if (n < HOOKS) out.push(`C-hook: command ${origin} failed HookFailed after its hook threw ${n} time(s), fewer than ${HOOKS}`);
     }
     const erased = new Set(st.restored ? st.all.filter((x) => !st.s.ins.includes(x) && !(st.bookmark?.ins.includes(x) ?? false)) : []);
     for (const t of TARGETS) {
@@ -330,6 +353,45 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
           }));
           return;
         }
+        /** In a transaction that found nothing in `seen`: the failure counted, then `retry` or `HookFailed` for good. */
+        const count = (x: State, a: Applier, c: Counts): void => {
+          const au = x.auth[t];
+          const n = (au.fails[row.id] = (au.fails[row.id] ?? 0) + 1);
+          if (n < HOOKS) {
+            a.results.push({ seq: row.seq, id: row.id, res: { k: "retry" } });
+            a.i = a.rows.length;
+            return;
+          }
+          const res: Res = { k: "hookFailed" };
+          au.seen[row.id] = res;
+          x.truth[row.origin] ??= res;
+          x.hookFailedAfter[row.origin] = x.threw[row.origin] ?? 0;
+          a.results.push({ seq: row.seq, id: row.id, res });
+          a.i++;
+          c["hookFailed"] = 1;
+        };
+        if (ap.threw) {
+          steps.push(step(`count ${tag}`, (x, c) => {
+            const a = x.auth[t].appliers[k]!;
+            const hit = seed.hookNoRecheck ? undefined : cached(x.auth[t]);
+            if (hit) {
+              a.results.push({ seq: row.seq, id: row.id, res: hit });
+              a.i++;
+              c["duplicates:hook"] = 1;
+            } else count(x, a, c);
+            a.prepared = false;
+            delete a.threw;
+          }));
+          return;
+        }
+        if (st.budget.throws > 0 && cached(st.auth[t]) === undefined) {
+          steps.push(step(`hook ${tag}`, (x, c) => {
+            x.auth[t].appliers[k]!.threw = true;
+            x.threw[row.origin] = (x.threw[row.origin] ?? 0) + 1;
+            x.budget.throws--;
+            c["hookThrows"] = 1;
+          }, true));
+        }
         steps.push(step(`commit ${tag}`, (x, c) => {
           const au = x.auth[t];
           const a = au.appliers[k]!;
@@ -430,10 +492,13 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
         if (st.budget.transient > 0) {
           steps.push(step(`transient ${tag}`, (x, c) => {
             const a = x.auth[t].appliers[k]!;
-            a.results.push({ seq: row.seq, id: row.id, res: { k: "retry" } });
             a.prepared = false;
-            if (seed.skipTransient) a.i++;
-            else a.i = a.rows.length;
+            if (seed.transientCounts) count(x, a, c);
+            else {
+              a.results.push({ seq: row.seq, id: row.id, res: { k: "retry" } });
+              if (seed.skipTransient) a.i++;
+              else a.i = a.rows.length;
+            }
             x.budget.transient--;
             c["transient"] = 1;
           }, true));
@@ -545,7 +610,7 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     return steps;
   };
 
-  const ORDER = ["bind", "released", "expire", "seen", "reply", "commit", "prepare", "deliver", "recv", "later", "job", "insert", "send", "timeout"];
+  const ORDER = ["bind", "released", "expire", "seen", "reply", "count", "commit", "prepare", "deliver", "recv", "later", "job", "insert", "send", "timeout"];
   const finish = (st0: State): Violation[] => {
     const st = clone(st0);
     const out = complete({ enabled: (x: State) => enabled(x, true) }, st, ORDER);
@@ -553,8 +618,8 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     if (st.s.rows.length || st.s.jobs.length) return [`C-final: S still holds ${st.s.rows.length} rows and ${st.s.jobs.length} jobs`];
     for (const origin of st.s.ins) {
       const r = st.s.done[origin]?.[0];
-      // A terminal failure: `unstable` applied nothing, `expired` at most once (an earlier delivery's effect).
-      const want = r?.k === "unstable" ? [0] : r?.k === "expired" ? [0, 1] : [1];
+      // A terminal failure: `unstable` and `hookFailed` applied nothing, `expired` at most once (an earlier delivery's effect).
+      const want = r?.k === "unstable" || r?.k === "hookFailed" ? [0] : r?.k === "expired" ? [0, 1] : [1];
       if (!want.includes(st.eff[origin] ?? 0)) return [`C-final: command ${origin} applied ${st.eff[origin] ?? 0} times${terminal(r) ? ` (result ${r!.k})` : ""}`];
       if ((st.s.done[origin]?.length ?? 0) !== 1) return [`C-final: onComplete of command ${origin} ran ${st.s.done[origin]?.length ?? 0} times`];
     }
