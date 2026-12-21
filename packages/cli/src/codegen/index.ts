@@ -15,7 +15,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authModeOf, loadProjectCode, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -426,6 +426,7 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   }
   functions.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const names = new Set(functions.map((f) => f.name));
+  checkDueHandlers(composed.schema.manifest.tables, functions);
   // Component crons (hooks) are composed with absolute function names; they run like the app's.
   const crons = [...loaded.crons, ...composed.crons].map((c, i) => {
     const cron = c as Record<string | symbol, unknown>;
@@ -448,6 +449,35 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
     ...(routes.length ? { routes } : {}),
     ...(composed.dashboards.length ? { dashboards: composed.dashboards } : {}),
   };
+}
+
+/**
+ * Due handlers (docs/design/due-indexes.md §2.2): each `.due()` names a function that exists, is an internal mutation
+ * and takes exactly `dueArgs(table)` (`{ ids: array(id(table)), now: number }`; any other argument optional).
+ */
+export function checkDueHandlers(tables: Record<string, TableManifest>, functions: readonly FunctionManifest[]): void {
+  const byName = new Map(functions.map((f) => [f.name, f]));
+  for (const [table, t] of Object.entries(tables)) {
+    for (const d of t.due ?? []) {
+      const where = `schema.ts: table ${table}, index ${d.index}: .due()`;
+      const f = byName.get(d.fn);
+      if (!f) throw new Error(`${where} runs unknown function "${d.fn}"`);
+      if (f.type !== "mutation" || f.visibility !== "internal") throw new Error(`${where} runs ${d.fn} (${f.visibility} ${f.type}): a due handler is an internalMutation`);
+      // A component's function names its own (logical) table.
+      const logical = f.component === undefined ? table : table.slice(table.lastIndexOf("$") + 1);
+      const problem = dueArgsProblem(f.args, logical);
+      if (problem) throw new Error(`${where} runs ${d.fn}, which must take exactly dueArgs("${logical}") ({ ids: Id<"${logical}">[]; now: number }), but ${problem}`);
+    }
+  }
+}
+
+function dueArgsProblem(args: ObjectShape | undefined, table: string): string | null {
+  if (!args || !Object.keys(args.fields).length) return "it declares no args";
+  const { ids, now } = args.fields;
+  if (!ids || ids.optional || ids.shape.kind !== "array" || ids.shape.item.kind !== "id" || ids.shape.item.table !== table) return `its ids is ${ids ? `${shapeToTs(ids.shape)}${ids.optional ? " (optional)" : ""}` : "missing"}`;
+  if (!now || now.optional || now.shape.kind !== "number") return `its now is ${now ? `${shapeToTs(now.shape)}${now.optional ? " (optional)" : ""}` : "missing"}`;
+  const extra = Object.entries(args.fields).filter(([k, f]) => k !== "ids" && k !== "now" && !f.optional && f.default === undefined);
+  return extra.length ? `it also requires ${extra.map(([k]) => k).join(", ")}` : null;
 }
 
 /**
@@ -550,6 +580,7 @@ export {
   httpActionGeneric as httpAction,
   anyComponents as components,
   defineTriggers,
+  dueArgs,
   fromAuth,
 } from "@freecorps/ember-server";
 `;
@@ -572,6 +603,7 @@ import type {
   ActionCtx as GenericActionCtx,
   DataModelFromSchema,
   DefineTriggers,
+  DueArgsBuilder,
   Change as GenericChange,
   FromAuth,
   TriggerCtx as GenericTriggerCtx,
@@ -620,6 +652,11 @@ export declare const httpAction: HttpActionBuilder<DataModel, EnvCtx, Claims>;
  * mutation's transaction after every write of a row of its table (contracts.md "Triggers").
  */
 export declare const defineTriggers: DefineTriggers<DataModel>;
+/**
+ * \`args: dueArgs("sessions")\`: the arguments of a \`.due()\` handler of that table (\`{ ids: Id<"sessions">[]; now: number }\`,
+ * docs/design/due-indexes.md §2.2). Codegen checks that every handler named by a \`.due()\` takes exactly these.
+ */
+export declare const dueArgs: DueArgsBuilder<DataModel>;
 /**
  * \`shard: { org: fromAuth("org") }\`: the shard key is a claim of the caller's verified identity. With
  * ember/auth.config.ts the name is one of its claims (./claims): another is a type error.

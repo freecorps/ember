@@ -32,6 +32,7 @@ import type { IndexKind } from "./indexKinds.ts";
 import { canonicalJson, manifestHash, SchemaDefinition, type SchemaManifest, type TableManifest } from "./schema.ts";
 import { assertNotReserved, mountPath, type HttpRouter, type HttpRoute } from "./http.ts";
 import { cronFunctionName, cronList, type CronDef, type CronsExport } from "./crons.ts";
+import { rewriteComponentDue } from "./due.ts";
 import type { ActionCtx } from "./functions.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
 import { checkDashboardShape, mountDashboard, prefixDashboard, resolveDashboard, type DashboardManifest, type DashboardSpec, type DashboardSpecInput } from "./dashboard.ts";
@@ -799,6 +800,18 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
       for (const [name, f] of ownFns) {
         if (name.startsWith("@") || name.startsWith("&")) throw new Error(`Component ${key}: function name ${name} is reserved`);
         functions[scopePrefix(p) + name] = f;
+      }
+      // Due bindings (due.ts, §7.3): the handler is the component's own function, the binding keyed by the physical table.
+      for (const [t, tm] of Object.entries(m?.tables ?? {})) {
+        if (!tm.due?.length) continue;
+        const physical = own[t]!;
+        const { due: _old, ...rest } = tables[physical]!;
+        const ownFn = (fn: string) => {
+          const r = resolveReference(p, fn);
+          return r.via === "own" && ownFns.has(r.name.slice(scopePrefix(p).length)) ? r.name : null;
+        };
+        const due = rewriteComponentDue(tm.due, physical, rest.indexes, ownFn, `Component ${key}: table ${t}`);
+        tables[physical] = due.length ? { ...rest, due } : rest;
       }
       for (const cron of c.crons ? cronList(c.crons(inst.config, key.replace(/\//g, "_"))) : []) {
         const fn = resolveReference(p, cronFunctionName(cron));

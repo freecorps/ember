@@ -3,6 +3,20 @@ export * from "./errors.ts";
 export * from "./types.ts";
 export * from "./schema.ts";
 export {
+  dueBinding,
+  DUE_BATCH_DEFAULT,
+  DUE_BATCH_MAX,
+  DUE_COALESCE_MAX_MS,
+  DUE_MAX_ATTEMPTS_MAX,
+  type CheckDueHandlers,
+  type DueArgs,
+  type DueHandlerCheck,
+  type DueHandlerReference,
+  type DueOptions,
+  type DueResult,
+  type DueSpec,
+} from "./due.ts";
+export {
   BLIND_INDEX_PREFIX,
   blindIndexField,
   E2EE_FIELD,
