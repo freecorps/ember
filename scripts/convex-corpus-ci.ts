@@ -152,9 +152,14 @@ export function summary(verdicts: Verdict[]): string {
 
 // ------------------------------------------------------------------------------------------ fetching and measuring
 
+/** A fetch step (extract, install) that hangs fails the job instead of blocking it. */
+const STEP_TIMEOUT_MS = 10 * 60_000;
+
 function run(cmd: string, args: string[], cwd: string, what: string): void {
-  const r = spawnSync(cmd, args, { cwd, stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, CI: "1" } });
-  if (r.status !== 0) throw new Error(`${what}: \`${cmd} ${args.join(" ")}\` exited with ${r.status ?? r.signal}`);
+  const r = spawnSync(cmd, args, { cwd, stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, CI: "1" }, timeout: STEP_TIMEOUT_MS, killSignal: "SIGKILL" });
+  const line = `${what}: \`${cmd} ${args.join(" ")}\``;
+  if (r.error) throw new Error(`${line} ${(r.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `timed out after ${STEP_TIMEOUT_MS / 60_000} min` : `failed: ${r.error.message}`}`);
+  if (r.status !== 0) throw new Error(`${line} exited with ${r.status ?? r.signal}`);
 }
 
 /** Download, check and install one GitHub app into `<work>/<name>`; skipped when a previous run left it ready. */
