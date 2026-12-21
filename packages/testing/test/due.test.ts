@@ -228,13 +228,14 @@ describe("due turns in the harness", () => {
     expect(still.t.due.rows()).toEqual([]);
   });
 
-  it("run refuses to spin on a handler that always adds rows already due", async () => {
+  it("finishScheduled and t.due.run refuse to spin on a handler that always adds rows already due", async () => {
     const { t, db } = harness((ctx, ids, now) => {
       ids.forEach((id) => ctx.db.delete(id));
       ctx.db.insert("sessions", { expiresAt: now });
     });
     await db(add(T0));
     await expect(t.finishScheduled(50)).rejects.toThrow(/more than 50 due turns before the next job/);
+    await expect(t.due.run()).rejects.toThrow(/more than 10000 due batches at one time/);
   });
 
   it("a shard the catalog gate holds waits 30 s, uncharged", async () => {
