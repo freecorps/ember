@@ -2169,6 +2169,7 @@ class EngineImpl implements Engine {
     if (scope !== this.scopes.root) return unavailableAuthCommands("outside the app's own mutations: not in component functions (v1, docs/design/auth-commands.md §2)");
     return authCommandsCtx(() => ({
       // The source the key's hash is bound to (§6.3): the shard's own name (the runtime sends the same with the rows).
+      // A shard that does not know its name yet refuses a keyed command (`prepareAuthCommand`).
       source: this.shardName() ?? "",
       now: st.now,
       resolveOnComplete: (ref) => this.onCompleteName(scope, ref),
@@ -2198,7 +2199,7 @@ class EngineImpl implements Engine {
     }
     const usage = st.tx.usage;
     // The row's bytes count against the transaction's limit, like a document's (§4.1); its rows through `exec`.
-    usage.bytesWritten += c.dataJson.length + c.whereJson.length;
+    usage.bytesWritten += c.bytes;
     if (usage.bytesWritten > usage.limits.bytesWritten) throw new EmberError("TooManyBytesWritten", `Too many bytes written in one transaction (limit ${usage.limits.bytesWritten})`);
     // At N = 1 every command targets Auth shard 0 (§4.2). §15 row 2: at N > 1 the target comes from the tag (rule 1),
     // the root create's bucket (rule 2), or stays NULL until the alarm resolves D(key) (rule 3, `key_kind`/`key`).

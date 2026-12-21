@@ -29,7 +29,8 @@ export interface AuthCommandOptions {
   onComplete?: FunctionReference<"mutation", "internal"> | string;
   /**
    * Replaces the random id with `sha256(source ‖ key)` (§6.3): the app's re-issues of "the same" command get one effect
-   * and the first result. At most 128 characters.
+   * and the first result. **For 31 days only**: the Auth DO forgets a result 31 days after it wrote it, and a re-issue
+   * after that runs again. For a "once ever", keep your own row. At most 128 characters.
    */
   key?: string;
 }
@@ -69,7 +70,7 @@ export type AuthCommandOp = "create" | "update" | "delete" | "deleteMany";
 const OPS: ReadonlySet<string> = new Set<AuthCommandOp>(["create", "update", "delete", "deleteMany"]);
 const OPERATORS: ReadonlySet<string> = new Set(["eq", "ne", "lt", "lte", "gt", "gte", "in", "not_in", "contains", "starts_with", "ends_with"]);
 
-/** A command's `data`, at most (UTF-8 bytes of its JSON, §4.1). */
+/** A command's `data`, and its `where`, at most (UTF-8 bytes of the JSON of each, §4.1). */
 export const AUTH_COMMAND_DATA_MAX_BYTES = 64 * 1024;
 /** `opts.key`, at most (characters, §2). */
 export const AUTH_COMMAND_KEY_MAX = 128;
@@ -194,6 +195,8 @@ function checkData(data: unknown, op: AuthCommandOp): Record<string, AuthCommand
 }
 
 const UTF8 = new TextEncoder();
+/** The UTF-8 bytes of a command's JSON. */
+const utf8Bytes = (s: string): number => UTF8.encode(s).byteLength;
 
 /** 128 random bits as 32 hex digits (`crypto.getRandomValues`: workerd, browsers, React Native and Node). */
 export function randomCommandId(): string {
@@ -226,6 +229,8 @@ export interface PreparedAuthCommand {
   /** `where` and `data` as stored (JSON). */
   whereJson: string;
   dataJson: string;
+  /** The UTF-8 bytes of both. */
+  bytes: number;
 }
 
 /** Checks one call of `ctx.authCommands.<model>.<op>` and draws its ids (§2, §4.1). Throws ValidationError. */
@@ -237,13 +242,18 @@ export function prepareAuthCommand(source: string, model: string, op: AuthComman
   if (key !== undefined && (typeof key !== "string" || key.length === 0 || key.length > AUTH_COMMAND_KEY_MAX)) {
     throw new EmberError("ValidationError", `authCommands: opts.key must be a string of 1 to ${AUTH_COMMAND_KEY_MAX} characters`);
   }
+  // The key's hash is bound to the source (§6.3): two shards hashing the same key without it would share one id.
+  if (key !== undefined && !source) throw new EmberError("InvalidFunction", "authCommands: opts.key needs the shard's name, which this shard does not know yet");
   const w = op === "create" ? [] : checkWhere(where, op);
   const d = op === "create" || op === "update" ? checkData(data, op) : {};
   const ids = authCommandIds(source, key);
   const stored = op === "create" ? { ...d, id: ids.rowId } : d;
   const dataJson = JSON.stringify(stored);
-  if (dataJson.length > AUTH_COMMAND_DATA_MAX_BYTES / 3 && UTF8.encode(dataJson).byteLength > AUTH_COMMAND_DATA_MAX_BYTES) {
-    throw new EmberError("ValidationError", `authCommands: a command's data is at most ${AUTH_COMMAND_DATA_MAX_BYTES} bytes`);
+  const whereJson = JSON.stringify(w);
+  const dataBytes = utf8Bytes(dataJson);
+  const whereBytes = utf8Bytes(whereJson);
+  for (const [what, n] of [["data", dataBytes], ["where", whereBytes]] as const) {
+    if (n > AUTH_COMMAND_DATA_MAX_BYTES) throw new EmberError("ValidationError", `authCommands: a command's ${what} is at most ${AUTH_COMMAND_DATA_MAX_BYTES} bytes`);
   }
   return {
     id: ids.id,
@@ -254,8 +264,9 @@ export function prepareAuthCommand(source: string, model: string, op: AuthComman
     data: stored,
     key,
     route: authCommandRoute(model, op, w, op === "create" ? d : null),
-    whereJson: JSON.stringify(w),
+    whereJson,
     dataJson,
+    bytes: dataBytes + whereBytes,
   };
 }
 

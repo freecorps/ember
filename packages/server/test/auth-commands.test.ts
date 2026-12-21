@@ -49,9 +49,9 @@ const fns = {
   aQuery: internalQueryGeneric({ args: {}, handler: () => null }),
 };
 
-function engine() {
+function engine(shardName: () => string | null = () => SHARD) {
   const driver = createNodeSqliteDriver();
-  const e = createEngine({ schema, driver, functions: { c: fns }, shardName: () => SHARD });
+  const e = createEngine({ schema, driver, functions: { c: fns }, shardName });
   e.migrate();
   const rows = () => {
     try {
@@ -200,8 +200,26 @@ describe("the row (§4.1)", () => {
     expect(call({ model: "user", op: "update", where: [{ field: "id", value: "u" }], data: {} })).toThrow(/at least one field/);
     expect(call({ model: "user", op: "update", where: [{ field: "id", value: "u", operator: "like" }], data: { name: "x" } })).toThrow(/operator/);
     expect(call({ model: "bad model", op: "delete", where: [{ field: "id", value: "u" }] })).toThrow(/not a model name/);
-    expect(call({ model: "user", op: "update", where: [{ field: "id", value: "u" }], data: { name: "x".repeat(AUTH_COMMAND_DATA_MAX_BYTES) } })).toThrow(/at most 65536 bytes/);
+    expect(call({ model: "user", op: "update", where: [{ field: "id", value: "u" }], data: { name: "x".repeat(AUTH_COMMAND_DATA_MAX_BYTES) } })).toThrow(/data is at most 65536 bytes/);
+    // `where` too, both in UTF-8 bytes.
+    for (const op of ["update", "delete", "deleteMany"]) {
+      expect(call({ model: "user", op, where: [{ field: "id", operator: "in", value: ["é".repeat(AUTH_COMMAND_DATA_MAX_BYTES / 2)] }], data: { name: "x" } })).toThrow(/where is at most 65536 bytes/);
+    }
     expect(rows()).toEqual([]);
+  });
+
+  test("the row's bytes count against the transaction as UTF-8", () => {
+    const { e } = engine();
+    const written = (name: string) => e.runMutation("c:rename", { orgId: "o1", name }).usage!.bytesWritten;
+    expect(written("é".repeat(1000)) - written("e".repeat(1000))).toBe(1000);
+  });
+
+  test("opts.key is refused where the shard does not know its name: its hash is bound to it (§6.3)", () => {
+    const { e, rows } = engine(() => null);
+    expect(() => e.runMutation("c:rename", { orgId: "o1", name: "x", key: "k" })).toThrow(/needs the shard's name/);
+    expect(rows()).toEqual([]);
+    e.runMutation("c:rename", { orgId: "o1", name: "x" });
+    expect(rows()).toHaveLength(1);
   });
 
   test("a local run (offline, optimistic) records nothing and returns placeholder ids (§2)", () => {
