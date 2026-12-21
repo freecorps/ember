@@ -40,6 +40,12 @@ export const ALLOWED = {
     reason: "a Worker isolate without an embedded JWKS (EMBER_AUTH_JWKS) fetches the Auth DO's keys on its first JWT (then every 15 min, or on an unknown kid)",
     removedBy: "by design (D-b3); one Auth DO at N = 1, the token's Auth shard at N > 1 (#217 c)",
   },
+  authCommands: {
+    expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.applyCommands"] },
+    reason:
+      "a mutation that issued Auth commands (ctx.authCommands): the shard's alarm sends them to the Auth DO, one call per batch of up to 32 per Auth shard, off the mutation's own ack path; a mutation that issues none adds no call",
+    removedBy: "by design (#235, docs/design/auth-commands.md §11, decision 13); one Auth DO at N = 1, the target's own Auth shard at N > 1 (#235 slice 2)",
+  },
   routedToGlobal: {
     expect: { counts: { global: 1, system: 0, auth: 0 }, calls: ["global.query"] },
     reason: "a function explicitly routed to global:main runs there",

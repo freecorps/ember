@@ -1,0 +1,236 @@
+// Auth commands on the app shard (#235, docs/design/auth-commands.md §4.3, §5, §6.1; slice 1): the Shard alarm's
+// sender. Pure SQL over the shard's driver (no Cloudflare API): `shard.ts` runs it around the RPC.
+//
+// - **Rows**: `ctx.authCommands` writes them to `_ember_auth_commands` in the mutation's transaction (server
+//   `auth-commands.ts`), one FIFO per (this shard, Auth shard) pair, in `seq` order.
+// - **Send**: the alarm sends a pair's first `batch` rows (32, or 1 MiB of them) as one `applyCommands(source, rows)` call, one call per
+//   pair at a time. A call past its timeout (10 s) is a failed call: its rows are sent again and the Auth shard
+//   answers them from `seen` (§5).
+// - **Record** (`cmdRecord`): the answer, one result per command up to the first `retry`, in ONE transaction. A result
+//   (`ok` true or false) deletes its row and schedules its `onComplete`; the first `retry` backs that row off (its own
+//   `attempts`/`next_at`) and keeps it and the rows behind it: the FIFO holds.
+// - **Backoff and report**: a failed call backs the pair off (1 s, doubling, capped at 5 minutes); a pair is never
+//   parked. A pair whose head has failed for 10 minutes is reported (`stuckAuthCommands`).
+// - §15 row 2 (N > 1) adds `redirect` and `notHeld` answers here: a row moved to another pair with its `bid`.
+
+import type { SqlDriver } from "@freecorps/ember-server";
+
+type Sql = Pick<SqlDriver, "exec">;
+
+/** Commands per call (§4.3). */
+export const AUTH_COMMANDS_BATCH = 32;
+/** The `where` and `data` bytes of one call, at most (a call carries one row whatever its size): far below the RPC's 32 MiB. */
+export const AUTH_COMMANDS_BATCH_BYTES = 1024 * 1024;
+/** A call not answered within this is a failed call (§4.3). */
+export const AUTH_COMMANDS_TIMEOUT_MS = 10_000;
+export const AUTH_COMMANDS_BACKOFF_BASE_MS = 1000;
+export const AUTH_COMMANDS_BACKOFF_MAX_MS = 5 * 60_000;
+/** A pair whose head has failed this long is reported (§4.3). */
+export const AUTH_COMMANDS_STUCK_MS = 10 * 60_000;
+
+/** One command as the Auth shard receives it (`applyCommands`, §4.3, §4.4). */
+export interface AuthCommandSend {
+  id: string;
+  model: string;
+  op: string;
+  where: unknown[];
+  data: Record<string, unknown>;
+  /** The issuance time (§5.2): every target refuses a command older than the cutoff that it has no `seen` entry for. */
+  createdAt: number;
+  /** When the command first got `retry` (§4.2's create-then-reference wait, slice 2). */
+  retrySince?: number;
+}
+
+/** The Auth shard's answer for one command (§4.3): a result, or `retry` (transient: the batch stops there). */
+export type AuthCommandAnswer =
+  | { id: string; ok: true; result?: unknown }
+  | { id: string; ok: false; error: { code: string; message: string } }
+  | { id: string; retry: string };
+
+/** A row of `_ember_auth_commands`, read for a send. */
+export interface CmdRow {
+  seq: number;
+  id: string;
+  target: number;
+  model: string;
+  op: string;
+  where: string;
+  data: string;
+  onComplete: string | null;
+  createdAt: number;
+  attempts: number;
+  nextAt: number;
+  retrySince: number | null;
+}
+
+/** Whether the command tables exist (the first command a shard writes creates them). */
+export function cmdTablesExist(sql: Sql): boolean {
+  return sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_commands'`).rows.length > 0;
+}
+
+/**
+ * Each pair: its head and when it is due, the later of its head's own backoff and the pair's call backoff. Read after
+ * every commit that wrote a command, so it looks up each pair's first row through the `(target, seq)` index and never
+ * scans the rows behind it: a constant number of reads per pair, however many commands wait.
+ */
+export function cmdPairs(sql: Sql): Array<{ target: number; head: string; dueAt: number }> {
+  return sql
+    .exec(
+      `WITH RECURSIVE h(target) AS (` +
+        `SELECT (SELECT "target" FROM "_ember_auth_commands" WHERE "target" IS NOT NULL ORDER BY "target" LIMIT 1) ` +
+        `UNION ALL SELECT (SELECT c."target" FROM "_ember_auth_commands" c WHERE c."target" > h.target ORDER BY c."target" LIMIT 1) FROM h WHERE h.target IS NOT NULL) ` +
+        `SELECT h.target AS target, c."id" AS head, MAX(c."next_at", COALESCE(p."next_at", 0)) AS due FROM h ` +
+        `CROSS JOIN "_ember_auth_commands" c ON c."seq" = (SELECT f."seq" FROM "_ember_auth_commands" f WHERE f."target" = h.target ORDER BY f."seq" LIMIT 1) ` +
+        `LEFT JOIN "_ember_auth_cmd_pairs" p ON p."target" = h.target WHERE h.target IS NOT NULL`,
+    )
+    .rows.map((r) => ({ target: Number(r.target), head: String(r.head), dueAt: Number(r.due) }));
+}
+
+/** The earliest pair due (null: no command waits). */
+export function cmdNextAt(sql: Sql): number | null {
+  let at: number | null = null;
+  for (const p of cmdPairs(sql)) if (at === null || p.dueAt < at) at = p.dueAt;
+  return at;
+}
+
+/** A pair's first rows, in `seq` order: at most `limit`, and as many as hold `maxBytes` of `where` and `data` (at least one). */
+export function cmdBatch(sql: Sql, target: number, limit: number, maxBytes = AUTH_COMMANDS_BATCH_BYTES): CmdRow[] {
+  let bytes = 0;
+  const rows = sql
+    .exec(
+      `SELECT "seq", "id", "target", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at", "retry_since", LENGTH(CAST("where" AS BLOB)) + LENGTH(CAST("data" AS BLOB)) AS bytes FROM "_ember_auth_commands" WHERE "target" = ? ORDER BY "seq" LIMIT ?`,
+      target,
+      limit,
+    )
+    .rows;
+  const cut = rows.findIndex((r) => (bytes += Number(r.bytes)) > maxBytes);
+  return rows
+    .slice(0, cut < 0 ? rows.length : Math.max(cut, 1))
+    .map((r) => ({
+      seq: Number(r.seq),
+      id: String(r.id),
+      target: Number(r.target),
+      model: String(r.model),
+      op: String(r.op),
+      where: String(r.where),
+      data: String(r.data),
+      onComplete: r.on_complete === null || r.on_complete === undefined ? null : String(r.on_complete),
+      createdAt: Number(r.created_at),
+      attempts: Number(r.attempts),
+      nextAt: Number(r.next_at),
+      retrySince: r.retry_since === null || r.retry_since === undefined ? null : Number(r.retry_since),
+    }));
+}
+
+/** A row as `applyCommands` takes it. */
+export function cmdSend(r: CmdRow): AuthCommandSend {
+  return { id: r.id, model: r.model, op: r.op, where: JSON.parse(r.where) as unknown[], data: JSON.parse(r.data) as Record<string, unknown>, createdAt: r.createdAt, ...(r.retrySince !== null ? { retrySince: r.retrySince } : {}) };
+}
+
+/** Whether `a` is an answer `applyCommands` may give (an older or broken Auth DO answers something else). */
+function isAnswer(a: unknown): a is AuthCommandAnswer {
+  if (!a || typeof a !== "object") return false;
+  const x = a as Record<string, unknown>;
+  if (typeof x.id !== "string") return false;
+  if (typeof x.retry === "string") return true;
+  if (x.ok === true) return true;
+  const e = x.error as Record<string, unknown> | undefined;
+  return x.ok === false && !!e && typeof e.code === "string" && typeof e.message === "string";
+}
+
+/**
+ * The answer is one result per command, in order, up to the first `retry` included, and nothing past it. Anything
+ * else (more answers than rows, an id out of order, a malformed one) is refused whole: the call is a failed call and
+ * the rows are sent again, so nothing is recorded from an answer the alarm cannot match row by row.
+ */
+export function cmdCheckAnswer(sent: readonly CmdRow[], answers: unknown): string | null {
+  if (!Array.isArray(answers) || (sent.length > 0 && answers.length === 0)) return "applyCommands answered no result";
+  if (answers.length > sent.length) return `applyCommands answered ${answers.length} results for ${sent.length} commands`;
+  for (let i = 0; i < answers.length; i++) {
+    const a: unknown = answers[i];
+    if (!isAnswer(a)) return `applyCommands answered a malformed result at ${i}`;
+    if (a.id !== sent[i]!.id) return `applyCommands answered ${a.id} where ${sent[i]!.id} was sent`;
+    if ("retry" in a && i !== answers.length - 1) return "applyCommands answered past a retry";
+  }
+  return null;
+}
+
+/** What recording an answer does besides its own rows (the shard's). */
+export interface CmdRecordHost {
+  backoff(attempts: number): number;
+  /** Schedules the row's `onComplete` with the result, in this transaction (a `_jobs` row due now). */
+  onComplete(fn: string, args: { id: string; ok: boolean; result?: unknown; error?: { code: string; message: string } }): void;
+  /** A failure with no `onComplete` (§6.1): logged as `AuthCommandFailed`, and counted. */
+  failed(row: CmdRow, error: { code: string; message: string }): void;
+}
+
+/**
+ * Records a checked answer (`cmdCheckAnswer`) in the caller's transaction (§4.3): the results delete their rows and
+ * schedule their `onComplete`; the first `retry` backs its row off and holds the pair. Answers how many rows it ended.
+ */
+export function cmdRecord(sql: Sql, target: number, sent: readonly CmdRow[], answers: readonly AuthCommandAnswer[], now: number, host: CmdRecordHost): number {
+  let ended = 0;
+  for (let i = 0; i < answers.length; i++) {
+    const a = answers[i]!;
+    const row = sent[i]!;
+    if ("retry" in a) {
+      // A transient failure (§4.4 step 3): the command's own attempt, backed off with its row; its pair waits for it.
+      const attempts = row.attempts + 1;
+      sql.exec(`UPDATE "_ember_auth_commands" SET "attempts" = ?, "next_at" = ?, "retry_since" = COALESCE("retry_since", ?) WHERE "seq" = ?`, attempts, now + host.backoff(attempts), now, row.seq);
+      if (i > 0) sql.exec(`DELETE FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, target);
+      // The head is failing since its first retry (the report's `since`); the call itself answered, so the pair's
+      // call backoff is over.
+      sql.exec(
+        `INSERT INTO "_ember_auth_cmd_pairs" ("target", "attempts", "next_at", "failing_since", "error") VALUES (?, 0, 0, ?, ?) ` +
+          `ON CONFLICT ("target") DO UPDATE SET "attempts" = 0, "next_at" = 0, "failing_since" = COALESCE("failing_since", excluded."failing_since"), "error" = excluded."error"`,
+        target,
+        now,
+        `retry: ${a.retry}`.slice(0, 500),
+      );
+      return ended;
+    }
+    // A result: the row goes and its onComplete is scheduled, in this one transaction (§5.4: recorded once).
+    sql.exec(`DELETE FROM "_ember_auth_commands" WHERE "seq" = ?`, row.seq);
+    ended++;
+    const args = a.ok ? { id: a.id, ok: true, ...(a.result === undefined ? {} : { result: a.result }) } : { id: a.id, ok: false, error: { code: a.error.code, message: a.error.message } };
+    if (row.onComplete) host.onComplete(row.onComplete, args);
+    else if (!a.ok) host.failed(row, a.error);
+  }
+  // Every command sent answered (no retry): the pair is healthy again.
+  sql.exec(`DELETE FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, target);
+  return ended;
+}
+
+/** A failed call (an error, a timeout, an answer refused): the pair backs off; its head is failing since the first. */
+export function cmdCallFailed(sql: Sql, target: number, error: string, now: number, backoff: (attempts: number) => number): number {
+  const prev = sql.exec(`SELECT "attempts" FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, target).rows[0];
+  const attempts = Number(prev?.attempts ?? 0) + 1;
+  sql.exec(
+    `INSERT INTO "_ember_auth_cmd_pairs" ("target", "attempts", "next_at", "failing_since", "error") VALUES (?, ?, ?, ?, ?) ` +
+      `ON CONFLICT ("target") DO UPDATE SET "attempts" = excluded."attempts", "next_at" = excluded."next_at", "failing_since" = COALESCE("failing_since", excluded."failing_since"), "error" = excluded."error"`,
+    target,
+    attempts,
+    now + backoff(attempts),
+    now,
+    error.slice(0, 500),
+  );
+  return attempts;
+}
+
+/** `stuckAuthCommands` (§4.3): each pair whose head has failed for `stuckMs` or more. */
+export function cmdStuck(sql: Sql, now: number, stuckMs = AUTH_COMMANDS_STUCK_MS): Array<{ target: number; since: number; head: string; error: string | null }> {
+  const heads = new Map(cmdPairs(sql).map((p) => [p.target, p.head] as const));
+  const out: Array<{ target: number; since: number; head: string; error: string | null }> = [];
+  for (const r of sql.exec(`SELECT "target", "failing_since", "error" FROM "_ember_auth_cmd_pairs" WHERE "failing_since" IS NOT NULL AND "failing_since" <= ? ORDER BY "target"`, now - stuckMs).rows) {
+    const head = heads.get(Number(r.target));
+    // A pair with no command left is not stuck (its row goes with its next healthy call).
+    if (head === undefined) continue;
+    out.push({ target: Number(r.target), since: Number(r.failing_since), head, error: r.error === null || r.error === undefined ? null : String(r.error) });
+  }
+  return out;
+}
+
+/** Commands waiting, for the status page. */
+export function cmdPending(sql: Sql): number {
+  return Number(sql.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_commands"`).rows[0]?.n ?? 0);
+}

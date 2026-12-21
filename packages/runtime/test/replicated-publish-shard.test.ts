@@ -23,6 +23,21 @@ type Db = { insert(table: string, doc: Record<string, unknown>): unknown };
 const functions = {
   t: {
     putRate: mutation({ args: { base: v.string() }, handler: (ctx: MutationCtx, a: { base: string }) => (ctx.db as unknown as Db).insert("rates", { base: a.base, rate: 1 }) }),
+    // An Auth command (#235) and a rate, in one mutation.
+    command: mutation({
+      args: { base: v.string() },
+      handler: (ctx: MutationCtx, a: { base: string }) => {
+        ctx.authCommands.user.update([{ field: "id", value: "u1" }], { name: a.base });
+        (ctx.db as unknown as Db).insert("rates", { base: a.base, rate: 1 });
+      },
+    }),
+    laterCommand: mutation({
+      args: { base: v.string() },
+      handler: (ctx: MutationCtx, a: { base: string }) => {
+        ctx.scheduler.runAfter(0, unsafeRef<"mutation">("t:note"), { body: "due together" });
+        ctx.scheduler.runAfter(0, unsafeRef<"mutation">("t:command"), { base: a.base });
+      },
+    }),
     note: mutation({ args: { body: v.string() }, handler: (ctx: MutationCtx, a: { body: string }) => (ctx.db as unknown as Db).insert("notes", { body: a.body }) }),
     // Scheduled jobs due together run as one job batch (runMutationJobs).
     later: mutation({
@@ -322,6 +337,25 @@ describe("global:main publishes under the test flag", () => {
     });
     // Its alarm is due, or it fired already: the turn runs (its end arms) or is done.
     expect(r.booted || r.running || (r.alarm !== null && r.alarm <= r.now), JSON.stringify(r)).toBe(true);
+  });
+
+  // M1 on PR #477: the first command of a shard creates its tables in the job's transaction. Rolled back, they are gone,
+  // and the shard must not go on as if it had them (every later alarm and commit then failed until an eviction).
+  it("jobs whose transaction rolls back after writing the shard's first Auth command leave it serving (#235)", async () => {
+    replicasTest.maxRows = 1;
+    try {
+      await restart(v1);
+      expect((await write("t:putRate", { base: "a" })).ok).toBe(true);
+      expect((await write("t:laterCommand", { base: "past the cap" })).ok).toBe(true);
+      await expect.poll(async () => (await sql("SELECT last_error FROM _jobs WHERE last_error IS NOT NULL")).map((r) => String(r.last_error)), { timeout: 6000 }).toEqual([expect.stringMatching(/^LimitExceeded: /)]);
+      expect(await sql("SELECT name FROM sqlite_master WHERE name LIKE '_ember_auth_c%'")).toEqual([]);
+      const answer = await Promise.race([write("t:note", { body: "after" }), new Promise((r) => setTimeout(r, 3000, "no answer"))]);
+      expect(answer).toMatchObject({ ok: true });
+      expect((await sql("SELECT body FROM notes ORDER BY body")).map((r) => r.body)).toEqual(["after", "due together"]);
+    } finally {
+      delete replicasTest.maxRows;
+      await restart(v1);
+    }
   });
 
   it("the admin status answers `publish`, and capabilities advertise it (level 27; level 31 lists it without the flag)", async () => {

@@ -73,6 +73,8 @@ export const ember = {
    */
   readSession: false,
   sessionReads: 0,
+  /** Set: the app's `user` hooks (`databaseHooks`), which run inside a write's transaction (#235's command tests). */
+  userHook: null as null | ((op: "create" | "update" | "delete", user: Record<string, unknown>, ctx: unknown) => Promise<false | void>),
 };
 
 export const stripeClient = new Stripe("sk_test_ember_fake", { httpClient: Stripe.createFetchHttpClient(stripeApi.fetch), maxNetworkRetries: 0 });
@@ -107,6 +109,11 @@ export default defineAuth((env) => ({
     }),
   },
   databaseHooks: {
+    user: {
+      create: { before: async (user: Record<string, unknown>, ctx: unknown) => ember.userHook?.("create", user, ctx) },
+      update: { before: async (user: Record<string, unknown>, ctx: unknown) => ember.userHook?.("update", user, ctx) },
+      delete: { before: async (user: Record<string, unknown>, ctx: unknown) => ember.userHook?.("delete", user, ctx) },
+    },
     session: {
       delete: {
         async after(session: { id: string }) {

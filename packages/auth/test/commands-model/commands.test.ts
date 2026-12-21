@@ -17,6 +17,8 @@
  *   is taken for an old one and gets its result (C-result);
  * - a permanent failure written to `seen` without re-checking it (M1): a timed-out call's re-send prepares while the
  *   first commits, fails at its commit, and reports the command's own applied effect as its failure (C-result).
+ * - `HookFailed` written without re-checking `seen`: it contradicts the effect a call timed out had made (C-result);
+ * - a transient failure counted as a hook's: the command fails for good before its hook threw often enough (C-hook).
  * Under a minute.
  */
 import { describe, expect, it } from "vitest";
@@ -39,6 +41,18 @@ describe("#235 model C: commands to one Auth shard", () => {
     expect(r.states).toBe(138_939);
     expect(r.counts).toEqual({ "answers": 5_470, "applied": 8_767, "crash:A": 2_720, "duplicates": 8_793, "lost": 5_867, "restore": 9_270, "sends": 4_769, "staleAnswers": 3_076, "timeouts": 3_996 });
   }, 120_000);
+  it("the app's hook throws: retried, then HookFailed with nothing applied, and the pair goes on; never against an effect made", () => {
+    const r = run(COMMANDS.hook);
+    expect(r.failing).toBeNull();
+    expect(r.states).toBe(216_600);
+    expect(r.counts).toEqual({ "answers": 9_124, "applied": 18_137, "crash:A": 4_209, "duplicates": 16_032, "duplicates:hook": 1_764, "hookFailed": 5_493, "hookThrows": 12_270, "sends": 4_970, "staleAnswers": 11_129, "timeouts": 5_414, "transient": 8_969 });
+  }, 120_000);
+  it("the app shard restored between the throws: the count is the Auth shard's, and goes on", () => {
+    const r = run(COMMANDS.hookRestore);
+    expect(r.failing).toBeNull();
+    expect(r.states).toBe(93_724);
+    expect(r.counts).toEqual({ "answers": 6_146, "applied": 4_044, "duplicates": 8_513, "duplicates:hook": 414, "hookFailed": 1_571, "hookThrows": 2_870, "lost": 6_174, "restore": 7_551, "sends": 4_239, "staleAnswers": 3_242, "timeouts": 3_746 });
+  }, 120_000);
 });
 
 describe("#235 model C: seeded bugs, each caught at its shortest path", () => {
@@ -57,6 +71,10 @@ describe("#235 model C: seeded bugs, each caught at its shortest path", () => {
       ["bookmark S", "insert A", "send A", "restore S"]],
     ["a permanent failure written without re-checking seen", { failNoRecheck: true }, COMMANDS.exact, 'C-result: onComplete of command 1 got {"k":"fail"}, the effect recorded {"k":"ok","at":"A","n":1} (completion)',
       ["insert A", "send A", "timeout A", "send A", "deliver 1", "deliver 2", "prepare A#1", "prepare A#2", "commit A#1", "fail A#2"]],
+    ["HookFailed written without re-checking seen", { hookNoRecheck: true }, COMMANDS.hook, 'C-result: onComplete of command 1 got {"k":"hookFailed"}, the effect recorded {"k":"ok","at":"A","n":1} (completion)',
+      ["insert A", "send A", "timeout A", "send A", "timeout A", "deliver 1", "prepare A#1", "hook A#1", "count A#1", "crash A", "send A", "deliver 2", "deliver 3", "prepare A#2", "prepare A#3", "hook A#3", "commit A#2"]],
+    ["a transient failure counted as a hook's", { transientCounts: true }, COMMANDS.hook, "C-hook: command 1 failed HookFailed after its hook threw 1 time(s), fewer than 2",
+      ["insert A", "send A", "timeout A", "send A", "deliver 1", "deliver 2", "prepare A#1", "hook A#1", "count A#1", "prepare A#2", "transient A#2"]],
   ];
   for (const [name, seed, job, want, path] of cases) {
     it(name, () => {

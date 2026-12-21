@@ -69,6 +69,7 @@ import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_INSERT
 import { idMicros } from "./ids.ts";
 
 import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
+import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMANDS_DDL, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
 
 export interface CreateEngineOptions {
   schema: SchemaDefinition<any, any>;
@@ -139,7 +140,11 @@ export type QueryResult = { value: unknown; readSet: ReadSet; usage?: Usage };
  * Absent (an engine that does not say) means "maybe".
  */
 export type MutationBatchOptions = { savepointEach?: boolean; afterEach?: (result: MutationBatchResult, index: number) => void };
-export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: Job[]; cancelled: string[]; files?: boolean; usage?: Usage };
+/**
+ * `authCommands`: how many `ctx.authCommands` calls the mutation made (#235; absent when none). Their rows are already
+ * in `_ember_auth_commands`, written in its transaction: the runtime arms its alarm to send them.
+ */
+export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: Job[]; cancelled: string[]; files?: boolean; usage?: Usage; authCommands?: number };
 /**
  * `touched`: filled with every table the query opened (db.query / db.get), even when it throws.
  * `identity`: set to `read: true` when any part of the run (middlewares, `authorize`, the handler, nested
@@ -350,6 +355,11 @@ type MutationState = {
   files: { touched: boolean };
   /** Set when the engine has triggers (shared by nested calls like `files`). */
   trig: TriggerState | undefined;
+  /**
+   * `ctx.authCommands` (#235): calls written so far (`n`, restored by a savepoint that rolls back), and whether this
+   * transaction already ran the tables' `CREATE … IF NOT EXISTS` (`ready`). Shared by nested calls like `files`.
+   */
+  cmds: { n: number; ready: boolean };
 };
 
 export interface Engine {
@@ -1999,6 +2009,7 @@ class EngineImpl implements Engine {
       depth: 0,
       files: { touched: false },
       trig: this.triggers.size ? { queue: [], draining: false, runs: 0, ctx: null } : undefined,
+      cmds: { n: 0, ready: false },
     };
     // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
     const value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
@@ -2006,7 +2017,7 @@ class EngineImpl implements Engine {
     const out = [...st.changes.values()].filter(
       (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),
     );
-    return { value, changes: out, scheduled: st.scheduled, cancelled: st.cancelled, files: st.files.touched, usage: st.tx.usage };
+    return { value, changes: out, scheduled: st.scheduled, cancelled: st.cancelled, files: st.files.touched, usage: st.tx.usage, ...(st.cmds.n ? { authCommands: st.cmds.n } : {}) };
   }
 
   /** Runs one mutation handler on the shared state (top-level or nested through `ctx.runMutation`). */
@@ -2041,11 +2052,15 @@ class EngineImpl implements Engine {
     const scheduled = st.scheduled.length ? [...st.scheduled] : [];
     const cancelled = st.cancelled.length ? [...st.cancelled] : [];
     const queued = st.trig?.queue.length ?? 0;
+    const cmds = st.cmds.n;
     try {
       return this.driver.transaction(fn);
     } catch (e) {
       // The savepoint undid the writes: rows read after writing them are stale.
       st.tx.rows?.clear();
+      // Its commands' rows went with them (and the tables, if it created them: the next command creates them again).
+      st.cmds.n = cmds;
+      st.cmds.ready = false;
       changes.rollback(mark);
       st.scheduled.splice(0, st.scheduled.length, ...scheduled);
       st.cancelled.splice(0, st.cancelled.length, ...cancelled);
@@ -2133,6 +2148,7 @@ class EngineImpl implements Engine {
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,
+      authCommands: this.authCommandsOf(scope, st),
     };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
@@ -2149,6 +2165,64 @@ class EngineImpl implements Engine {
     // (Replica tables too: their changes fire the app's triggers when the applier writes them.)
     return this.writer(st.tx, st.now, st.random, st.changes, scope, filesExec, scope === this.scopes.root || scope === this.scopes.applier ? this.triggerHooks(st) : undefined, applier, (op) => this.savepoint(st, op));
   }
+
+  /**
+   * `ctx.authCommands` of a mutation (#235, docs/design/auth-commands.md §2, §4.1): each call writes its row to
+   * `_ember_auth_commands` in this transaction (a savepoint that rolls back takes it away), counted in the
+   * transaction's rows and bytes. The app's own functions only: not in component functions in v1.
+   */
+  private authCommandsOf(scope: Scope, st: MutationState): AuthCommands {
+    if (scope !== this.scopes.root) return unavailableAuthCommands("outside the app's own mutations: not in component functions (v1, docs/design/auth-commands.md §2)");
+    return authCommandsCtx(() => ({
+      // The source the key's hash is bound to (§6.3): the shard's own name (the runtime sends the same with the rows).
+      // A shard that does not know its name yet refuses a keyed command (`prepareAuthCommand`).
+      source: this.shardName() ?? "",
+      now: st.now,
+      resolveOnComplete: (ref) => this.onCompleteName(scope, ref),
+      insert: (c, onComplete) => this.insertAuthCommand(st, c, onComplete),
+      warnNotRoutable: (c, why) => this.warnNotRoutable(c, why),
+    }));
+  }
+
+  /** `opts.onComplete`: an internal mutation of the app, by its absolute name (the job runs it with the result, §6.1). */
+  private onCompleteName(scope: Scope, ref: unknown): string {
+    let r: ReturnType<typeof resolveReference>;
+    let f: AnyRegisteredFunction | RegisteredHttpAction;
+    try {
+      r = resolveReference(scope.path, ref as AnyFunctionReference);
+      f = checkAccess(this.functions, r);
+    } catch {
+      throw new EmberError("FunctionNotFound", `authCommands: onComplete ${String(ref)} is not a function of this app`);
+    }
+    if (f.type !== "mutation" || f.visibility !== "internal") throw new EmberError("InvalidFunction", `authCommands: onComplete ${r.name} must be an internal mutation`);
+    return r.name;
+  }
+
+  private insertAuthCommand(st: MutationState, c: PreparedAuthCommand, onComplete: string | null): void {
+    if (!st.cmds.ready) {
+      for (const ddl of AUTH_COMMANDS_DDL) this.driver.exec(ddl);
+      st.cmds.ready = true;
+    }
+    const usage = st.tx.usage;
+    // The row's bytes count against the transaction's limit, like a document's (§4.1); its rows through `exec`.
+    usage.bytesWritten += c.bytes;
+    if (usage.bytesWritten > usage.limits.bytesWritten) throw new EmberError("TooManyBytesWritten", `Too many bytes written in one transaction (limit ${usage.limits.bytesWritten})`);
+    // At N = 1 every command targets Auth shard 0 (§4.2). §15 row 2: at N > 1 the target comes from the tag (rule 1),
+    // the root create's bucket (rule 2), or stays NULL until the alarm resolves D(key) (rule 3, `key_kind`/`key`).
+    const key = c.route.rule === "key" ? c.route : null;
+    st.tx.exec(AUTH_COMMAND_INSERT_SQL, c.id, 0, key?.kind ?? null, key?.key ?? null, c.model, c.op, c.whereJson, c.dataJson, onComplete, st.now, st.now);
+    st.cmds.n++;
+  }
+
+  /** Rule 4 at N = 1 (§4.2, auth-sharding.md §10.1 Q9): a dev-time warning, once per (model, op, fields) per engine. */
+  private warnNotRoutable(c: PreparedAuthCommand, why: string): void {
+    const k = `${c.model}.${c.op}(${c.where.map((w) => w.field).join(",")})`;
+    if (this.notRoutableWarned.has(k) || this.notRoutableWarned.size >= 64) return;
+    this.notRoutableWarned.add(k);
+    console.warn(`ember: CommandNotRoutable: authCommands.${c.model}.${c.op}: ${why}. It runs with one Auth shard; with ember.shards > 1 it throws (docs/design/auth-commands.md §4.2).`);
+  }
+
+  private readonly notRoutableWarned = new Set<string>();
 
   /** `ctx.storage` of a mutation (its `FileStore` on first use). */
   private mutationStorage(st: MutationState, filesExec: Tx["exec"]): StorageWriter {

@@ -1,0 +1,241 @@
+// `ctx.authCommands` on the app shard (#235, docs/design/auth-commands.md §2, §4.1, §4.2, §6.3, slice 1): the row a
+// call writes in the mutation's transaction, its routability, its ids and a pending duplicate key.
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { authCommandResult, authCommandRoute, AUTH_COMMAND_DATA_MAX_BYTES, createEngine, defineSchema, defineTable, internalMutationGeneric, internalQueryGeneric, mutationGeneric, v, type MutationCtx } from "../src/index.ts";
+import { authCommandIds, randomCommandId } from "../src/auth-commands.ts";
+import { overlayReader, runLocalMutation } from "../src/local-mutation.ts";
+import { createNodeSqliteDriver } from "../src/testing.ts";
+
+const schema = defineSchema({ tables: { notes: defineTable({ text: v.string() }) } });
+const SHARD = "org:acme";
+
+const fns = {
+  rename: internalMutationGeneric({
+    args: { orgId: v.string(), name: v.string(), key: v.optional(v.string()) },
+    handler: (ctx: MutationCtx, a: { orgId: string; name: string; key?: string }) =>
+      ctx.authCommands.organization.update([{ field: "id", value: a.orgId }], { name: a.name }, { onComplete: "c:renamed", ...(a.key ? { key: a.key } : {}) }),
+  }),
+  invite: internalMutationGeneric({
+    args: { email: v.string(), key: v.optional(v.string()), fail: v.optional(v.boolean()) },
+    handler: (ctx: MutationCtx, a: { email: string; key?: string; fail?: boolean }) => {
+      const user = ctx.authCommands.user.create({ email: a.email, name: "Synthetic User" }, a.key ? { key: a.key } : undefined);
+      const member = ctx.authCommands.member.create({ organizationId: "org_1", userId: user.rowId, role: "member" });
+      ctx.db.insert("notes", { text: a.email });
+      if (a.fail) throw new Error("rolled back");
+      return { user, member };
+    },
+  }),
+  nested: internalMutationGeneric({
+    args: {},
+    handler: (ctx: MutationCtx) => {
+      ctx.authCommands.session.deleteMany([{ field: "userId", value: "u_kept" }]);
+      try {
+        (ctx.runMutation as (fn: string, args: unknown) => unknown)("c:invite", { email: "undone@example.test", fail: true });
+      } catch {
+        // its savepoint rolled back, its two commands with it
+      }
+      return null;
+    },
+  }),
+  call: internalMutationGeneric({
+    args: { model: v.string(), op: v.string(), where: v.optional(v.any()), data: v.optional(v.any()), opts: v.optional(v.any()) },
+    handler: (ctx: MutationCtx, a: { model: string; op: string; where?: unknown; data?: unknown; opts?: unknown }) => {
+      const m = (ctx.authCommands as unknown as Record<string, Record<string, (...x: unknown[]) => unknown>>)[a.model]!;
+      return a.op === "create" ? m.create!(a.data, a.opts) : a.op === "update" ? m.update!(a.where, a.data, a.opts) : m[a.op]!(a.where, a.opts);
+    },
+  }),
+  renamed: internalMutationGeneric({ args: authCommandResult, handler: () => null }),
+  publicDone: mutationGeneric({ args: authCommandResult, handler: () => null }),
+  aQuery: internalQueryGeneric({ args: {}, handler: () => null }),
+};
+
+function engine(shardName: () => string | null = () => SHARD) {
+  const driver = createNodeSqliteDriver();
+  const e = createEngine({ schema, driver, functions: { c: fns }, shardName });
+  e.migrate();
+  const rows = () => {
+    try {
+      return driver.exec(`SELECT * FROM "_ember_auth_commands" ORDER BY "seq"`).rows;
+    } catch {
+      return [];
+    }
+  };
+  return { e, driver, rows };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe("routability (§4.2)", () => {
+  test("rule 1: a tagged id in where, or a create's placement field (a teamMember's teamId)", () => {
+    expect(authCommandRoute("organization", "update", [{ field: "id", value: "o1" }], null)).toEqual({ rule: "tag", field: "id" });
+    expect(authCommandRoute("member", "delete", [{ field: "id", value: "m1" }, { field: "role", value: "owner", connector: "AND" }], null)).toEqual({ rule: "tag", field: "id" });
+    expect(authCommandRoute("member", "create", [], { organizationId: "o1", userId: "u1" })).toEqual({ rule: "tag", field: "organizationId" });
+    expect(authCommandRoute("subscription", "create", [], { referenceId: "o1" })).toEqual({ rule: "tag", field: "referenceId" });
+    expect(authCommandRoute("session", "create", [], { userId: "u1" })).toEqual({ rule: "tag", field: "userId" });
+    expect(authCommandRoute("teamMember", "create", [], { teamId: "t1", userId: "u1" })).toEqual({ rule: "tag", field: "teamId" });
+    expect(authCommandRoute("teamMember", "create", [], { userId: "u1" }).rule).toBe("none");
+  });
+
+  test("rule 2: a root create (user, organization)", () => {
+    expect(authCommandRoute("user", "create", [], { email: "a@example.test" })).toEqual({ rule: "root" });
+    expect(authCommandRoute("organization", "create", [], { slug: "acme" })).toEqual({ rule: "root" });
+  });
+
+  test("rule 3: a directory key in where (email, slug, Stripe ids)", () => {
+    expect(authCommandRoute("user", "update", [{ field: "email", value: "a@example.test" }], null)).toEqual({ rule: "key", kind: "email", key: "a@example.test" });
+    expect(authCommandRoute("user", "update", [{ field: "stripeCustomerId", value: "cus_1" }], null)).toEqual({ rule: "key", kind: "stripeCustomerId", key: "cus_1" });
+    expect(authCommandRoute("organization", "delete", [{ field: "slug", value: "acme" }], null)).toEqual({ rule: "key", kind: "slug", key: "acme" });
+    expect(authCommandRoute("subscription", "update", [{ field: "stripeSubscriptionId", value: "sub_1" }], null)).toEqual({ rule: "key", kind: "stripeSubscriptionId", key: "sub_1" });
+    // A key of another model is not a directory key.
+    expect(authCommandRoute("member", "update", [{ field: "email", value: "a@example.test" }], null).rule).toBe("none");
+  });
+
+  test("rule 4: anything else names no owner", () => {
+    expect(authCommandRoute("member", "update", [{ field: "role", value: "x" }], null).rule).toBe("none");
+    expect(authCommandRoute("member", "deleteMany", [{ field: "createdAt", value: 1, operator: "lt" }], null).rule).toBe("none");
+    expect(authCommandRoute("user", "update", [{ field: "id", value: "u1" }, { field: "id", value: "u2", connector: "OR" }], null).rule).toBe("none");
+    expect(authCommandRoute("user", "update", [{ field: "id", value: "u1", operator: "ne" }], null).rule).toBe("none");
+    // deleteMany: by a placement field only (one owner), never by id alone.
+    expect(authCommandRoute("session", "deleteMany", [{ field: "userId", value: "u1" }], null)).toEqual({ rule: "tag", field: "userId" });
+    expect(authCommandRoute("member", "deleteMany", [{ field: "id", value: "m1" }], null).rule).toBe("none");
+  });
+
+  test("at N = 1 rule 4 is a dev-time warning, once per (model, op, fields), and the command is written", () => {
+    const { e, rows } = engine();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (let i = 0; i < 3; i++) e.runMutation("c:call", { model: "member", op: "update", where: [{ field: "role", value: "admin" }], data: { role: "member" } });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toMatch(/CommandNotRoutable: authCommands\.member\.update/);
+    expect(rows()).toHaveLength(3);
+  });
+});
+
+describe("ids (§4.1, §6.3)", () => {
+  test("a random id is 128 bits as 32 hex digits; a create's rowId is drawn with it", () => {
+    const ids = new Set(Array.from({ length: 2000 }, () => randomCommandId()));
+    expect(ids.size).toBe(2000);
+    for (const id of ids) expect(id).toMatch(/^[0-9a-f]{32}$/);
+    const { id, rowId } = authCommandIds(SHARD, undefined);
+    expect(id).not.toBe(rowId);
+  });
+
+  test("opts.key: id and rowId from sha256(source ‖ key), each its own, the same for every issue", () => {
+    const a = authCommandIds(SHARD, "invite:42");
+    expect(authCommandIds(SHARD, "invite:42")).toEqual(a);
+    expect(a.id).toMatch(/^[0-9a-f]{32}$/);
+    expect(a.rowId).toMatch(/^[0-9a-f]{32}$/);
+    expect(a.id).not.toBe(a.rowId);
+    // Bound to the source: another shard's key is another command.
+    expect(authCommandIds("org:other", "invite:42").id).not.toBe(a.id);
+    expect(authCommandIds(SHARD, "invite:43").id).not.toBe(a.id);
+  });
+});
+
+describe("the row (§4.1)", () => {
+  test("written in the mutation's transaction, with the issuance time, target 0 and onComplete's name", () => {
+    const { e, rows } = engine();
+    const r = e.runMutation("c:rename", { orgId: "org_1", name: "Acme" });
+    expect(r.authCommands).toBe(1);
+    const [row] = rows();
+    expect(row).toMatchObject({ id: (r.value as { id: string }).id, target: 0, model: "organization", op: "update", on_complete: "c:renamed", attempts: 0, retry_since: null, bid: null, not_held: null, key_kind: null, key: null });
+    expect(JSON.parse(row!.where as string)).toEqual([{ field: "id", value: "org_1" }]);
+    expect(JSON.parse(row!.data as string)).toEqual({ name: "Acme" });
+    expect(row!.created_at).toBe(row!.next_at);
+    expect(typeof row!.created_at).toBe("number");
+  });
+
+  test("a create stores its rowId as the row's id; a later command of the mutation names it; a directory key is kept", () => {
+    const { e, rows } = engine();
+    const { user, member } = e.runMutation("c:invite", { email: "ana@example.test" }).value as { user: { id: string; rowId: string }; member: { id: string; rowId: string } };
+    const [u, m] = rows();
+    expect(JSON.parse(u!.data as string)).toEqual({ email: "ana@example.test", name: "Synthetic User", id: user.rowId });
+    expect(JSON.parse(m!.data as string)).toMatchObject({ userId: user.rowId, id: member.rowId });
+    expect([u!.id, m!.id]).toEqual([user.id, member.id]);
+    e.runMutation("c:call", { model: "user", op: "update", where: [{ field: "email", value: "ana@example.test" }], data: { name: "Ana" } });
+    expect(rows()[2]).toMatchObject({ key_kind: "email", key: "ana@example.test" });
+  });
+
+  test("a rolled-back mutation leaves no command; a savepoint that rolls back takes its own away", () => {
+    const { e, rows } = engine();
+    expect(() => e.runMutation("c:invite", { email: "x@example.test", fail: true })).toThrow("rolled back");
+    expect(rows()).toEqual([]);
+    const r = e.runMutation("c:nested", {});
+    expect(r.authCommands).toBe(1);
+    expect(rows().map((row) => row.model)).toEqual(["session"]);
+  });
+
+  test("a pending duplicate key is a no-op that returns the same { id, rowId } (§6.3)", () => {
+    const { e, driver, rows } = engine();
+    const first = e.runMutation("c:invite", { email: "dup@example.test", key: "invite:dup" }).value as { user: { id: string; rowId: string } };
+    const again = e.runMutation("c:invite", { email: "dup@example.test", key: "invite:dup" }).value as { user: { id: string; rowId: string } };
+    expect(again.user).toEqual(first.user);
+    // One user command (the members, unkeyed, are two).
+    expect(rows().filter((r) => r.model === "user")).toHaveLength(1);
+    expect(rows().filter((r) => r.model === "member")).toHaveLength(2);
+    // Once answered and deleted, the same key writes a new row with the same id (the Auth side answers it from `seen`).
+    driver.exec(`DELETE FROM "_ember_auth_commands" WHERE "model" = 'user'`);
+    const third = e.runMutation("c:invite", { email: "dup@example.test", key: "invite:dup" }).value as { user: { id: string } };
+    expect(third.user.id).toBe(first.user.id);
+    expect(rows().filter((r) => r.model === "user")).toHaveLength(1);
+  });
+
+  test("bid and not_held are TEXT: a 32-digit all-numeric bid reads back as written (§4.1)", () => {
+    const { e, driver } = engine();
+    e.runMutation("c:rename", { orgId: "org_1", name: "Acme" });
+    const bid = "12345678901234567890123456789012";
+    driver.exec(`UPDATE "_ember_auth_commands" SET "bid" = ?, "not_held" = ?`, bid, bid);
+    const row = driver.exec(`SELECT "bid", "not_held", typeof("bid") AS t FROM "_ember_auth_commands"`).rows[0]!;
+    expect(row).toEqual({ bid, not_held: bid, t: "text" });
+  });
+
+  test("checked at insert: options, onComplete, data and where", () => {
+    const { e, rows } = engine();
+    const call = (a: Record<string, unknown>) => () => e.runMutation("c:call", a);
+    expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { onComplete: "c:publicDone" } })).toThrow(/must be an internal mutation/);
+    expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { onComplete: "c:aQuery" } })).toThrow(/must be an internal mutation/);
+    expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { onComplete: "c:nope" } })).toThrow(/not a function of this app/);
+    expect(call({ model: "organization", op: "update", where: [{ field: "id", value: "o" }], data: { name: "x" }, opts: { key: "k".repeat(129) } })).toThrow(/opts.key/);
+    expect(call({ model: "user", op: "create", data: { id: "mine", email: "a@example.test" } })).toThrow(/draws its row's id/);
+    expect(call({ model: "user", op: "update", where: [], data: { name: "x" } })).toThrow(/needs a where/);
+    expect(call({ model: "user", op: "update", where: [{ field: "id", value: "u" }], data: {} })).toThrow(/at least one field/);
+    expect(call({ model: "user", op: "update", where: [{ field: "id", value: "u", operator: "like" }], data: { name: "x" } })).toThrow(/operator/);
+    expect(call({ model: "bad model", op: "delete", where: [{ field: "id", value: "u" }] })).toThrow(/not a model name/);
+    expect(call({ model: "user", op: "update", where: [{ field: "id", value: "u" }], data: { name: "x".repeat(AUTH_COMMAND_DATA_MAX_BYTES) } })).toThrow(/data is at most 65536 bytes/);
+    // `where` too, both in UTF-8 bytes.
+    for (const op of ["update", "delete", "deleteMany"]) {
+      expect(call({ model: "user", op, where: [{ field: "id", operator: "in", value: ["é".repeat(AUTH_COMMAND_DATA_MAX_BYTES / 2)] }], data: { name: "x" } })).toThrow(/where is at most 65536 bytes/);
+    }
+    expect(rows()).toEqual([]);
+  });
+
+  test("the row's bytes count against the transaction as UTF-8", () => {
+    const { e } = engine();
+    const written = (name: string) => e.runMutation("c:rename", { orgId: "o1", name }).usage!.bytesWritten;
+    expect(written("é".repeat(1000)) - written("e".repeat(1000))).toBe(1000);
+  });
+
+  test("opts.key is refused where the shard does not know its name: its hash is bound to it (§6.3)", () => {
+    const { e, rows } = engine(() => null);
+    expect(() => e.runMutation("c:rename", { orgId: "o1", name: "x", key: "k" })).toThrow(/needs the shard's name/);
+    expect(rows()).toEqual([]);
+    e.runMutation("c:rename", { orgId: "o1", name: "x" });
+    expect(rows()).toHaveLength(1);
+  });
+
+  test("a local run (offline, optimistic) records nothing and returns placeholder ids (§2)", () => {
+    const reader = overlayReader({ scan: () => [], get: () => null }, schema);
+    // The client runs public mutations only: the same handlers, public.
+    const invite = mutationGeneric({ args: { email: v.string() }, handler: fns.invite.handler as never });
+    const call = mutationGeneric({ args: { model: v.string(), op: v.string(), data: v.optional(v.any()) }, handler: fns.call.handler as never });
+    const out = runLocalMutation(invite as never, { email: "local@example.test" }, { schema, reader });
+    const { user, member } = out.value as { user: { id: string; rowId: string }; member: { id: string } };
+    expect(user.id).toMatch(/^[0-9a-f]{32}$/);
+    expect(user.rowId).toMatch(/^[0-9a-f]{32}$/);
+    expect(member.id).toMatch(/^[0-9a-f]{32}$/);
+    // Only the note: no command row, no job.
+    expect(out.changes.map((c) => c.table)).toEqual(["notes"]);
+    expect(out.jobs).toEqual([]);
+    // Checked like the server's run.
+    expect(() => runLocalMutation(call as never, { model: "user", op: "create", data: { id: "x" } }, { schema, reader })).toThrow(/draws its row's id/);
+  });
+});

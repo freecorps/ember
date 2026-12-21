@@ -2,7 +2,7 @@
 // the due turns of the test's shards over the runtime's own statements (`DueStore`). The alarm, crashes and the marker
 // are the runtime's tests (packages/runtime/test/due-indexes.test.ts).
 import { describe, expect, it, vi } from "vitest";
-import { anyComponents as components, componentBuilders, defineApp, defineComponent, defineSchema, defineShard, defineTable, dueArgs, internalMutation, unsafeRef, v } from "@freecorps/ember-server";
+import { anyComponents as components, componentBuilders, defineApp, defineComponent, defineSchema, defineShard, defineTable, dueArgs, internalMutation, unsafeRef, v, type MutationCtx } from "@freecorps/ember-server";
 import { harnessCatalog } from "../src/catalog-layout.ts";
 import { emberTest, type EmberTest, type EmberTestOptions } from "../src/index.ts";
 
@@ -251,6 +251,33 @@ describe("due turns in the harness", () => {
     } finally {
       harnessCatalog.layout = "global";
     }
+  });
+
+  // #235 slice 1: the harness has no Auth DO, so a command is written as in a shard and waits there.
+  it("a handler's Auth commands commit with its batch; a batch that fails leaves none", async () => {
+    let fails: "throws" | "lease" | null = "throws";
+    const { t, db } = harness((ctx, ids) => {
+      const { user } = (ctx as unknown as MutationCtx).authCommands;
+      for (const id of ids) user.update([{ field: "id", value: id }], { name: "expired" });
+      if (fails === "throws") throw new Error("after its commands");
+      if (fails === "lease") return { leaseJob: "no such job" };
+      ids.forEach((id) => ctx.db.delete(id));
+    });
+    const { driver } = t.engine() as unknown as { driver: { exec(sql: string): { rows: Array<Record<string, unknown>> } } };
+    /** The users the waiting commands name; null while the shard has no table for them. */
+    const waiting = () =>
+      driver.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_auth_commands'").rows.length
+        ? driver.exec('SELECT "where" FROM _ember_auth_commands ORDER BY seq').rows.map((r) => (JSON.parse(String(r.where)) as Array<{ value: string }>)[0]!.value)
+        : null;
+    const id = await db(add(T0));
+    for (const [attempts, next] of [[1, "lease"], [2, null]] as const) {
+      while (t.due.rows()[0]?.attempts !== attempts) await t.advance(500);
+      expect(waiting()).toBeNull();
+      fails = next;
+    }
+    await t.advance(60_000);
+    expect(t.due.rows()).toEqual([]);
+    expect(waiting()).toEqual([id]);
   });
 
   it("a component's due rows reach its own handler", async () => {
