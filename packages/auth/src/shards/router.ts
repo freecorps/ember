@@ -524,6 +524,8 @@ type Resolution = "here" | "none" | { home: number } | { dir: number };
 
 /** A request's state (the scope of `inRequest`): its outcome, and what lives across its transactions' runs. */
 interface RequestState extends RouterOutcome {
+  /** #235: it applies one Auth command, which never relies on a write to another shard (auth-commands.md §4.4). */
+  command: boolean;
   /** What the request is (`GET /path`), for the logs. */
   flow: string | undefined;
   /** Transactions the request opened: a transaction's index pins its ids. */
@@ -648,8 +650,9 @@ export function createRouter(h: RouterHost) {
   /** The base inner adapter (no transaction) and its field names: what `serve` runs a remote operation with. */
   let base: { inner: InnerAdapter; names: FieldNames } | null = null;
   const dirOf = async (kind: string, key: string) => (await place(await h.placeKey(), `${kind}:${key}`)) % n;
-  const newState = (o: { apiKeyShard?: number | undefined; flow?: string | undefined } = {}): RequestState => ({
+  const newState = (o: { apiKeyShard?: number | undefined; flow?: string | undefined; command?: boolean } = {}): RequestState => ({
     failure: null,
+    command: o.command === true,
     apiKeyShard: o.apiKeyShard,
     flow: o.flow,
     txs: 0,
@@ -945,6 +948,8 @@ export function createRouter(h: RouterHost) {
     if (!t) throw refuse(`${what}: no transaction scope`);
     // A read: what a need read outside the transaction, else the need (c3a's refusal, lifted by the re-run).
     if (READS.has(op.op)) return kept(t, { kind: "read", id: `${shard}\0${keyOfOp(op)}`, shard, op });
+    // Neither deferred nor written first: nothing makes either durable with the command's effect and its result.
+    if (getRequest()?.command) throw refuse(`${what}: an Auth command writes its own shard only (auth-commands.md §4.4)`);
     const update = (op.args.update as Record<string, unknown> | undefined) ?? {};
     // The row an update leaves, read outside the transaction as a need (once per transaction, then kept).
     let row: Record<string, unknown> | null | undefined;
@@ -1526,8 +1531,9 @@ export function createRouter(h: RouterHost) {
   /**
    * Runs one request (a `handle`, an `api()` call, a session lookup or a `remote`): what failed in it, whatever Better
    * Auth caught. `routed.apiKeyShard`: the shard its API keys name (`apiKeyShardOf`); `routed.flow`: what it is, for logs.
+   * `routed.command` (#235): `fn` applies one Auth command.
    */
-  async function inRequest<R>(fn: () => Promise<R>, routed: { apiKeyShard?: number | undefined; flow?: string | undefined } = {}): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
+  async function inRequest<R>(fn: () => Promise<R>, routed: { apiKeyShard?: number | undefined; flow?: string | undefined; command?: boolean } = {}): Promise<{ value: R; failure: Error | null } | { error: unknown; failure: Error | null }> {
     const r = newState(routed);
     const frame = {
       owner: routerId,

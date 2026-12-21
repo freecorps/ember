@@ -35,7 +35,10 @@ export interface AuthCommandOptions {
   key?: string;
 }
 
-/** The commands of one Better Auth model (`ctx.authCommands.<model>`, §2). Synchronous: they write a row, nothing else. */
+/**
+ * The commands of one Better Auth model (`ctx.authCommands.<model>`, §2). Synchronous: they write a row, nothing else. At
+ * `ember.shards` > 1 a command that names no single owner (§4.2) throws `CommandNotRoutable`.
+ */
 export interface AuthCommandModel {
   /** Creates a row. `rowId` is the new row's id, drawn now, so later commands of this mutation can name it. */
   create(data: Record<string, AuthCommandValue>, opts?: AuthCommandOptions): { id: string; rowId: string };
@@ -43,7 +46,7 @@ export interface AuthCommandModel {
   update(where: AuthCommandWhere[], data: Record<string, AuthCommandValue>, opts?: AuthCommandOptions): { id: string };
   /** Better Auth's `deleteOne`. */
   delete(where: AuthCommandWhere[], opts?: AuthCommandOptions): { id: string };
-  /** Better Auth's `deleteMany`, by a placement field only (`userId`, `organizationId`, `referenceId`): one owner (§8). */
+  /** Better Auth's `deleteMany`, by the field that places the model's rows only (`userId`, `organizationId`, `teamId`, `referenceId`): one owner (§8). */
   deleteMany(where: AuthCommandWhere[], opts?: AuthCommandOptions): { id: string };
 }
 
@@ -98,25 +101,56 @@ export const AUTH_COMMAND_INSERT_SQL =
   `VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT ("id") DO NOTHING`;
 
 /**
- * How a command reaches its Auth shard (§4.2, auth-sharding.md §4.1's owner rule). At N = 1 every command targets
- * shard 0 and this only decides the dev-time warning (rule 4) and the directory key the row stores (rule 3).
+ * How a command reaches its Auth shard (§4.2, auth-sharding.md §4.1's owner rule): by a tagged id (`owner`), as a new
+ * root, by a directory key (`kind` as the directory names it), or not at all. At N = 1 every command targets shard 0 and
+ * this only decides the dev-time warning (rule 4).
  */
 export type AuthCommandRoute =
-  | { rule: "tag"; field: string }
+  | { rule: "tag"; field: string; owner: string }
   | { rule: "root" }
   | { rule: "key"; kind: string; key: string }
   | { rule: "none"; why: string };
 
-/** The directory keys a `where` may name (§4.2 rule 3): model, then field. */
-const DIRECTORY_KEYS: Readonly<Record<string, readonly string[]>> = {
-  user: ["email", "stripeCustomerId"],
-  organization: ["slug"],
-  subscription: ["stripeSubscriptionId"],
+/** The directory keys a `where` may name (§4.2 rule 3): model, then field, then the directory's kind. */
+const DIRECTORY_KEYS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  user: { email: "email", stripeCustomerId: "stripeCustomer" },
+  organization: { slug: "slug" },
+  subscription: { stripeSubscriptionId: "stripeSubscription" },
 };
-/** The placement fields of a create (§4.2 rule 1); a `teamMember`'s is its `teamId` (its team carries O's tag). */
-const PLACEMENT = ["organizationId", "referenceId", "userId"] as const;
-/** The fields `deleteMany` may name (one owner, one shard: §2, §8). */
-const DELETE_MANY_BY = ["userId", "organizationId", "referenceId"] as const;
+/**
+ * The field that places a model's rows (§4.2 rule 1; auth-sharding.md §2.3): what a create must name, and what
+ * `deleteMany` may (one owner, one shard: §2, §8). A `teamMember`'s is its `teamId`: its team carries its organization's
+ * tag, its user's names another shard. A model of the app's plugins: the first of the owner rule's fields it names.
+ */
+const PLACED_BY: Readonly<Record<string, readonly string[]>> = {
+  session: ["userId"],
+  member: ["organizationId"],
+  invitation: ["organizationId"],
+  team: ["organizationId"],
+  organizationRole: ["organizationId"],
+  teamMember: ["teamId"],
+  subscription: ["referenceId"],
+  user: [],
+  organization: [],
+};
+const placedBy = (model: string): readonly string[] => (Object.hasOwn(PLACED_BY, model) ? PLACED_BY[model]! : ["organizationId", "referenceId", "userId"]);
+
+/**
+ * Tagged ids (auth-sharding.md §2.2, `packages/auth/src/routing.ts`, which this package cannot import: a test there
+ * holds the two equal): 33 characters, `e` + the bucket in 3 base-36 digits + 29 more; the shard is the bucket mod N.
+ */
+export const AUTH_ID_BUCKETS = 4096;
+const TAGGED = /^e([0-9a-z]{3}).{29}$/s;
+/** The bucket of a tagged id; 0 for any other (legacy ids live on shard 0). */
+export function authIdBucket(id: string): number {
+  const m = TAGGED.exec(id);
+  const v = m ? parseInt(m[1]!, 36) : 0;
+  return v < AUTH_ID_BUCKETS ? v : 0;
+}
+/** `hex` (32 hex digits) as an id in `bucket`: 116 of its random bits after the tag. */
+export const taggedAuthId = (bucket: number, hex: string): string => `e${bucket.toString(36).padStart(3, "0")}${hex.slice(0, 29)}`;
+/** A root create's bucket (§4.2 rule 2), from bits of `hex` its id does not carry otherwise. */
+const rootBucket = (hex: string): number => parseInt(hex.slice(29, 32), 16);
 
 const eqString = (w: AuthCommandWhere, field: string): boolean => w.field === field && (w.operator ?? "eq") === "eq" && typeof w.value === "string" && w.value !== "";
 
@@ -124,19 +158,27 @@ const eqString = (w: AuthCommandWhere, field: string): boolean => w.field === fi
 export function authCommandRoute(model: string, op: AuthCommandOp, where: readonly AuthCommandWhere[], data: Readonly<Record<string, AuthCommandValue>> | null): AuthCommandRoute {
   if (op === "create") {
     if (model === "user" || model === "organization") return { rule: "root" };
-    const fields = model === "teamMember" ? ["teamId"] : PLACEMENT;
-    for (const f of fields) if (typeof data?.[f] === "string" && data[f] !== "") return { rule: "tag", field: f };
-    return { rule: "none", why: `a ${model} create names no placement field (${fields.join(", ")})` };
+    for (const field of placedBy(model)) {
+      const owner = data?.[field];
+      if (typeof owner === "string" && owner !== "") return { rule: "tag", field, owner };
+    }
+    return { rule: "none", why: `a ${model} create names no placement field (${placedBy(model).join(", ")})` };
   }
   if (where.some((w) => w.connector === "OR")) return { rule: "none", why: "a where joined by OR names no single owner" };
+  const tags = ["id", ...placedBy(model)].flatMap((f) => where.filter((w) => eqString(w, f)));
+  // Two owners in one `where` (`id` of one shard, `organizationId` of another) match no row anywhere.
+  if (new Set(tags.map((w) => authIdBucket(w.value as string))).size > 1) return { rule: "none", why: `a where by ${tags.map((w) => w.field).join(" and ")} names two owners` };
   if (op === "deleteMany") {
-    for (const f of DELETE_MANY_BY) if (where.some((w) => eqString(w, f))) return { rule: "tag", field: f };
-    return { rule: "none", why: `deleteMany names one owner only by ${DELETE_MANY_BY.join(", ")}` };
+    const w = tags.find((t) => t.field !== "id");
+    if (w) return { rule: "tag", field: w.field, owner: w.value as string };
+    return { rule: "none", why: placedBy(model).length ? `deleteMany of ${model} rows names one owner only by ${placedBy(model).join(", ")}` : `${model} rows have no owner to delete them by: delete them one at a time` };
   }
-  if (where.some((w) => eqString(w, "id"))) return { rule: "tag", field: "id" };
-  for (const kind of DIRECTORY_KEYS[model] ?? []) {
-    const w = where.find((c) => eqString(c, kind));
-    if (w) return { rule: "key", kind, key: w.value as string };
+  const byId = tags.find((w) => w.field === "id");
+  if (byId) return { rule: "tag", field: "id", owner: byId.value as string };
+  for (const [field, kind] of Object.entries(Object.hasOwn(DIRECTORY_KEYS, model) ? DIRECTORY_KEYS[model]! : {})) {
+    const w = where.find((c) => eqString(c, field));
+    // The key as Better Auth stores it, and so as the directory holds it: an email in lower case.
+    if (w) return { rule: "key", kind, key: kind === "email" ? (w.value as string).toLowerCase() : (w.value as string) };
   }
   return { rule: "none", why: `a ${model} ${op} by ${where.map((w) => w.field).join(", ") || "nothing"} names neither an id nor a directory key` };
 }
@@ -209,7 +251,7 @@ export function randomCommandId(): string {
 /**
  * A command's id and a create's `rowId` (§4.1, §6.3): 128 random bits each, or, with `opts.key`, both from
  * `sha256(source ‖ key)` (each with its own label), so a re-issue names the same command and the same row. 32 hex
- * digits, a valid Better Auth id. At N > 1 the `rowId` also carries its home's tag (§15 row 2).
+ * digits, a valid Better Auth id; at N > 1 `prepareAuthCommand` puts the `rowId` in its home's bucket.
  */
 export function authCommandIds(source: string, key: string | undefined): { id: string; rowId: string } {
   if (key === undefined) return { id: randomCommandId(), rowId: randomCommandId() };
@@ -226,6 +268,8 @@ export interface PreparedAuthCommand {
   data: Record<string, AuthCommandValue>;
   key: string | undefined;
   route: AuthCommandRoute;
+  /** The Auth shard, or null until the alarm resolves the route's directory key (§4.2). */
+  target: number | null;
   /** `where` and `data` as stored (JSON). */
   whereJson: string;
   dataJson: string;
@@ -233,8 +277,23 @@ export interface PreparedAuthCommand {
   bytes: number;
 }
 
-/** Checks one call of `ctx.authCommands.<model>.<op>` and draws its ids (§2, §4.1). Throws ValidationError. */
-export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined): PreparedAuthCommand {
+/**
+ * §4.2: the Auth shard of a routed command at `shards` Auth shards, and a create's `rowId` in the bucket that shard
+ * holds: its owner's (its row lives with its owner), or, a root, one of its own (so its home is random, and the same for
+ * a re-issue under one `opts.key`). At N = 1 every command goes to shard 0 and ids stay untagged.
+ */
+function placeCommand(route: AuthCommandRoute, shards: number, rowId: string): { target: number | null; rowId: string } {
+  if (shards === 1) return { target: 0, rowId };
+  if (route.rule === "key" || route.rule === "none") return { target: null, rowId };
+  const bucket = route.rule === "tag" ? authIdBucket(route.owner) : rootBucket(rowId);
+  return { target: bucket % shards, rowId: taggedAuthId(bucket, rowId) };
+}
+
+/**
+ * Checks one call of `ctx.authCommands.<model>.<op>`, draws its ids and routes it at `shards` Auth shards (§2, §4.1,
+ * §4.2). Throws ValidationError, and at N > 1 CommandNotRoutable for a command that names no single owner (rule 4).
+ */
+export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined, shards = 1): PreparedAuthCommand {
   if (!MODEL_NAME.test(model)) throw new EmberError("ValidationError", `authCommands: ${JSON.stringify(model)} is not a model name`);
   if (!OPS.has(op)) throw new EmberError("ValidationError", `authCommands: unknown operation ${op}`);
   if (opts !== undefined && (opts === null || typeof opts !== "object")) throw new EmberError("ValidationError", "authCommands: options must be an object ({ onComplete?, key? })");
@@ -246,7 +305,11 @@ export function prepareAuthCommand(source: string, model: string, op: AuthComman
   if (key !== undefined && !source) throw new EmberError("InvalidFunction", "authCommands: opts.key needs the shard's name, which this shard does not know yet");
   const w = op === "create" ? [] : checkWhere(where, op);
   const d = op === "create" || op === "update" ? checkData(data, op) : {};
-  const ids = authCommandIds(source, key);
+  const route = authCommandRoute(model, op, w, op === "create" ? d : null);
+  if (route.rule === "none" && shards > 1) throw new EmberError("CommandNotRoutable", `authCommands.${model}.${op}: ${route.why} (docs/design/auth-commands.md §4.2)`);
+  const drawn = authCommandIds(source, key);
+  const { target, rowId } = placeCommand(route, shards, drawn.rowId);
+  const ids = { id: drawn.id, rowId };
   const stored = op === "create" ? { ...d, id: ids.rowId } : d;
   const dataJson = JSON.stringify(stored);
   const whereJson = JSON.stringify(w);
@@ -263,7 +326,8 @@ export function prepareAuthCommand(source: string, model: string, op: AuthComman
     where: w,
     data: stored,
     key,
-    route: authCommandRoute(model, op, w, op === "create" ? d : null),
+    route,
+    target,
     whereJson,
     dataJson,
     bytes: dataBytes + whereBytes,
@@ -276,11 +340,13 @@ export interface AuthCommandsHost {
   source: string;
   /** The mutation's `now`: the command's issuance time (`created_at`, §5.2). */
   now: number;
+  /** Auth shards (`ember.shards`; default 1): a command is routed at insert (§4.2). */
+  shards?: number;
   /** The absolute name of `onComplete`, checked to be a mutation of this app; throws otherwise. */
   resolveOnComplete(ref: unknown): string;
   /** Writes the row in the mutation's transaction (and counts it). */
   insert(c: PreparedAuthCommand, onComplete: string | null): void;
-  /** Rule 4 at N = 1 (§4.2): a dev-time warning, the command still runs. */
+  /** Rule 4 at N = 1 (§4.2): a dev-time warning, the command still runs (at N > 1 it throws). */
   warnNotRoutable(c: PreparedAuthCommand, why: string): void;
 }
 
@@ -294,7 +360,7 @@ export function authCommandsCtx(hostOf: () => AuthCommandsHost): AuthCommands {
   let h: AuthCommandsHost | undefined;
   const issue = (model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined) => {
     const host = (h ??= hostOf());
-    const c = prepareAuthCommand(host.source, model, op, where, data, opts);
+    const c = prepareAuthCommand(host.source, model, op, where, data, opts, host.shards);
     const onComplete = opts?.onComplete === undefined ? null : host.resolveOnComplete(opts.onComplete);
     if (c.route.rule === "none") host.warnNotRoutable(c, c.route.why);
     host.insert(c, onComplete);

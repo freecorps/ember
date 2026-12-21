@@ -156,7 +156,8 @@ export function directoryTriggersDDL(specs: readonly TableSpec[], self: number):
 
 // ---------------------------------------------------------------------------------------------------- D's side
 
-export type ReserveAnswer = "grant" | "conflict" | "stale";
+/** `active` and `pending`: the conflicting entry's state, for a reserve that asks for it (`state`); else `conflict`. */
+export type ReserveAnswer = "grant" | "conflict" | "active" | "pending" | "stale";
 export interface ReserveMsg {
   kind: string;
   key: string;
@@ -166,6 +167,8 @@ export interface ReserveMsg {
   owner: string | null;
   /** Fixed when `r` was drawn; every re-send carries it (§5.2 step 2.1). */
   sentAt: number;
+  /** #235 (auth-commands.md §6.2): a command's reserve asks for a conflicting entry's state: only an active one is a result. */
+  state?: true;
 }
 interface Entry {
   home: number;
@@ -194,7 +197,7 @@ export function dirReserve(sql: SqlLike, m: ReserveMsg, now: number): ReserveAns
   }
   // Only an active entry is disputed: a pending one is asked after its timeout (B14).
   if (e.state === 2) sql.exec(`UPDATE "${DIR}" SET "disputed" = 1 WHERE "kind" = ? AND "key" = ? AND "state" = 2`, m.kind, m.key);
-  return "conflict";
+  return !m.state ? "conflict" : e.state === 2 ? "active" : "pending";
 }
 
 /** The directory's queued messages at D (§5.2 steps 3, 4, 6). Answers false for a message that is not one of them. */
@@ -305,6 +308,17 @@ export const activeElsewhere = (sql: SqlLike, self: number, kind: string, key: s
 export const dirHome = (sql: SqlLike, self: number, kind: string, key: string): number | undefined => {
   const row = sql.exec(`SELECT "home" FROM "${DIR}" WHERE "kind" = ? AND "key" = ? AND "state" = 2`, kind, key).toArray()[0];
   return row !== undefined && Number(row.home) !== self ? Number(row.home) : undefined;
+};
+
+/** #235: K's entry here, as D answers a command by the key: its state, its home and its binding (`req`). */
+export const dirEntry = (sql: SqlLike, kind: string, key: string): { active: boolean; home: number; bid: string } | null => {
+  const e = entryOf(sql, kind, key);
+  return e ? { active: e.state === 2, home: Number(e.home), bid: e.req } : null;
+};
+/** #235: whether this shard holds K, under the binding `bid` when one is named. */
+export const holds = (sql: SqlLike, kind: string, key: string, bid?: string): boolean => {
+  const b = sql.exec(`SELECT "bid" FROM "${BINDINGS}" WHERE "kind" = ? AND "key" = ?`, kind, key).toArray()[0];
+  return !!b && (bid === undefined || b.bid === bid);
 };
 
 /** Marks K's active entry disputed, so D asks its holder (§5.2 step 2.2, for a co-located create's conflict). */

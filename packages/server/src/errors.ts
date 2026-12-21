@@ -52,6 +52,8 @@ export type EmberErrorCode =
   | "ImportNotBegun"
   /** A write to a replica table (`auth:member`, ...): only its source's replication writes it. */
   | "ReadOnlyTable"
+  /** `ctx.authCommands` at more than one Auth shard, with a `where` or `data` that names no single owner (#235). */
+  | "CommandNotRoutable"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**

@@ -13,7 +13,7 @@ import { APIError } from "better-auth/api";
 import type { SqlLike, TableSpec } from "../ddl.ts";
 import { notRoutable, place, type PlaceKey } from "../routing.ts";
 import {
-  activeElsewhere, answerQuery, bind, boundTo, colocate, dirAnswer, dirApply, dirDue, dirNextCheck, dirReserve, dirSample, dispute, fence,
+  activeElsewhere, answerQuery, bind, boundTo, colocate, dirAnswer, dirApply, dirDue, dirEntry, dirNextCheck, dirReserve, dirSample, dispute, fence,
   keyOf, keySpecsOf, ownerOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
 import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, queuedTargets, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
@@ -39,6 +39,19 @@ export const authBusy = (message: string): APIError => {
   requestFrame.getStore()?.onBusy?.(e);
   return e;
 };
+
+/**
+ * #235 (auth-commands.md §6.2): a key a command would set is another row's, for good: D's entry for it is active. Never an
+ * `APIError`, so a hook's own conflicting write stays that hook's failure, as at N = 1. A pending entry is AUTH_BUSY.
+ */
+export class KeyTaken extends Error {
+  constructor(
+    readonly kind: string,
+    key: string,
+  ) {
+    super(`the ${kind} ${key} is another row's`);
+  }
+}
 
 /** The RPCs one Auth shard serves to the others (§12: counted per operation like every Auth RPC). */
 export interface DirectoryRpc {
@@ -177,6 +190,8 @@ interface Scope {
   flush: boolean | number;
   /** The queue's sequence ranges `(after, upTo]` its own statements appended (`own`): what its flush sends. */
   own: Array<[number, number]> | null;
+  /** #235: an Auth command's scope: a conflict is a result only when the key's entry is active (`KeyTaken`). */
+  command: boolean;
 }
 
 export type Directory = ReturnType<typeof createDirectory>;
@@ -306,6 +321,10 @@ export function createDirectory(h: DirectoryHost) {
     return new APIError(kind === "email" && h.genericDuplicates ? "FORBIDDEN" : status, { code, message });
   };
 
+  /** The refusal of a key D (or this shard) says another row has: the request's conflict, or a command's by its state. */
+  const taken = (s: Scope | undefined, kind: string, key: string, a: ReserveAnswer): Error =>
+    !s?.command ? conflict(kind, key) : a === "active" ? new KeyTaken(kind, key) : authBusy(`the ${kind} is being taken or released (${a})`);
+
   /** Re-sends the same reserve (same id, same `sentAt`) until it is answered or the deadline passes. */
   async function send(dir: number, m: ReserveMsg): Promise<ReserveAnswer | "unavailable"> {
     noTx(`a reserve of a ${m.kind} to Auth shard ${dir}`);
@@ -329,7 +348,7 @@ export function createDirectory(h: DirectoryHost) {
         if (attempt) await (h.sleep ?? sleep)(RETRY_MS[attempt - 1]!);
         const r = newRequestId();
         (s.sent ??= new Map()).set(r, { kind, key, dir });
-        last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now() });
+        last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now(), ...(s.command ? { state: true } : {}) });
         if (last === "grant") {
           if (await h.tx(() => recordGrant(sql, r, kind, key, h.now()))) return void (s.got ??= new Map()).set(k, { answer: "grant", r });
           last = "stale"; // fenced meanwhile (D's check asked about it): a new id
@@ -462,9 +481,10 @@ export function createDirectory(h: DirectoryHost) {
      * transaction; when `fn` ends, by an answer or a throw, every grant no commit used is fenced and cancelled, and
      * (`flush`: true in a request's own scope, the HTTP request or the API call; shard k's index for a write served for
      * k, that pair only) the membership mirror's pairs it queued to are sent. Any other scope (an import) never flushes.
+     * `command` (#235): `fn` applies one Auth command, whose conflicts read the entry's state (`taken`).
      */
-    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush: boolean | number = false): Promise<R> {
-      const s: Scope = { sent: null, got: null, disputes: null, pending: null, queued: null, flush, own: null };
+    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush: boolean | number = false, command = false): Promise<R> {
+      const s: Scope = { sent: null, got: null, disputes: null, pending: null, queued: null, flush, own: null, command };
       try {
         // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began. Every
         // worker is done before the request runs or ends: a failed one does not leave the others recording grants
@@ -562,9 +582,9 @@ export function createDirectory(h: DirectoryHost) {
             const r = newRequestId();
             if (!colocate(sql, self, spec.kind, key, owner, r, h.now())) {
               if (activeElsewhere(sql, self, spec.kind, key) && s) (s.disputes ??= []).push([spec.kind, key]);
-              throw conflict(spec.kind, key);
+              throw taken(s, spec.kind, key, dirEntry(sql, spec.kind, key)?.active ? "active" : "pending");
             }
-            if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw conflict(spec.kind, key);
+            if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw taken(s, spec.kind, key, "active");
           });
           continue;
         }
@@ -580,11 +600,11 @@ export function createDirectory(h: DirectoryHost) {
           const rerun = s && o?.inTransaction ? h.need?.(spec.kind, key, owner) : null;
           throw rerun ?? notRoutable(`a ${spec.kind} set on Auth shard ${self} needs its reservation at shard ${dir} before the transaction`);
         }
-        if (g.answer === "conflict") throw conflict(spec.kind, key);
+        if (g.answer === "conflict" || g.answer === "active" || g.answer === "pending") throw taken(s, spec.kind, key, g.answer);
         if (g.answer !== "grant") throw authBusy(`the ${spec.kind} could not be reserved (${g.answer})`);
         enqueues = true;
         steps.push(() => {
-          if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw conflict(spec.kind, key);
+          if (!bind(sql, { self, kind: spec.kind, key, owner, bid: g.r!, dir, now: h.now() })) throw taken(s, spec.kind, key, "active");
         });
       }
       // D-99: a provider's domain, posted to the SSO domain index in the same transaction (no reservation: not unique).
@@ -614,6 +634,8 @@ export function createDirectory(h: DirectoryHost) {
       if (at !== null) await h.arm(at);
       return a;
     },
+    /** Whether this shard is `key`'s directory shard. */
+    isDirOf: async (kind: string, key: string): Promise<boolean> => (await dirOf(kind, key)) === self,
     /** The holder's answer to D's query (§5.2 step 7), one atomic step. */
     queryKey: async (m: { kind: string; key: string; r: string }): Promise<QueryAnswer> => h.tx(() => answerQuery(sql, keys, m, h.now())),
     /**

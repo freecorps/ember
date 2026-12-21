@@ -1,17 +1,20 @@
-// Auth commands on the app shard (#235, docs/design/auth-commands.md §4.3, §5, §6.1; slice 1): the Shard alarm's
-// sender. Pure SQL over the shard's driver (no Cloudflare API): `shard.ts` runs it around the RPC.
+// Auth commands on the app shard (#235, docs/design/auth-commands.md §4.2, §4.3, §5, §6.1): the Shard alarm's sender.
+// Pure SQL over the shard's driver (no Cloudflare API): `shard.ts` runs it around the RPC.
 //
 // - **Rows**: `ctx.authCommands` writes them to `_ember_auth_commands` in the mutation's transaction (server
 //   `auth-commands.ts`), one FIFO per (this shard, Auth shard) pair, in `seq` order.
+// - **Resolve** (N > 1): a command by a directory key has no target until the alarm computes its directory shard D(key)
+//   (`cmdResolveKeys`). Every such row is resolved before any pair is read, so no pair ever skips one of its rows.
 // - **Send**: the alarm sends a pair's first `batch` rows (32, or 1 MiB of them) as one `applyCommands(source, rows)` call, one call per
 //   pair at a time. A call past its timeout (10 s) is a failed call: its rows are sent again and the Auth shard
 //   answers them from `seen` (§5).
 // - **Record** (`cmdRecord`): the answer, one result per command up to the first `retry`, in ONE transaction. A result
 //   (`ok` true or false) deletes its row and schedules its `onComplete`; the first `retry` backs that row off (its own
-//   `attempts`/`next_at`) and keeps it and the rows behind it: the FIFO holds.
+//   `attempts`/`next_at`) and keeps it and the rows behind it: the FIFO holds. D's `redirect` moves its row to the
+//   holder's pair with the binding's `bid`; the holder's `notHeld` moves it back to D with the `bid` that failed, one
+//   more attempt of the command. A moved row keeps its id, its issuance time and its backoff, and goes last in its pair.
 // - **Backoff and report**: a failed call backs the pair off (1 s, doubling, capped at 5 minutes); a pair is never
 //   parked. A pair whose head has failed for 10 minutes is reported (`stuckAuthCommands`).
-// - §15 row 2 (N > 1) adds `redirect` and `notHeld` answers here: a row moved to another pair with its `bid`.
 
 import type { SqlDriver } from "@freecorps/ember-server";
 
@@ -37,15 +40,27 @@ export interface AuthCommandSend {
   data: Record<string, unknown>;
   /** The issuance time (§5.2): every target refuses a command older than the cutoff that it has no `seen` entry for. */
   createdAt: number;
-  /** When the command first got `retry` (§4.2's create-then-reference wait, slice 2). */
+  /** When the command first got `retry` (§4.2's create-then-reference wait). */
   retrySince?: number;
+  /** N > 1: the directory key the command names its row by (§4.2 rule 3), so its target is the key's directory shard. */
+  key?: { kind: string; key: string };
+  /** The binding a redirect named: the target is that key's holder, and applies only under it (§4.3). */
+  bid?: string;
+  /** The binding a holder no longer had: D resolves the key again (§4.3's compare-and-set). */
+  notHeld?: string;
 }
 
-/** The Auth shard's answer for one command (§4.3): a result, or `retry` (transient: the batch stops there). */
+/**
+ * The Auth shard's answer for one command (§4.3): a result, `retry` (transient: the batch stops there), or, for a
+ * command by a directory key at N > 1, where it goes next: D's `redirect` to the key's holder, or that holder's
+ * `notHeld`, naming the `bid` it was sent.
+ */
 export type AuthCommandAnswer =
   | { id: string; ok: true; result?: unknown }
   | { id: string; ok: false; error: { code: string; message: string } }
-  | { id: string; retry: string };
+  | { id: string; retry: string }
+  | { id: string; redirect: { holder: number; bid: string } }
+  | { id: string; notHeld: string };
 
 /** A row of `_ember_auth_commands`, read for a send. */
 export interface CmdRow {
@@ -61,7 +76,14 @@ export interface CmdRow {
   attempts: number;
   nextAt: number;
   retrySince: number | null;
+  keyKind: string | null;
+  key: string | null;
+  bid: string | null;
+  notHeld: string | null;
 }
+
+/** The backoff's row in `_ember_auth_cmd_pairs` of the keys the alarm cannot resolve (no pair is −1). */
+export const CMD_KEYS_PAIR = -1;
 
 /** Whether the command tables exist (the first command a shard writes creates them). */
 export function cmdTablesExist(sql: Sql): boolean {
@@ -86,8 +108,39 @@ export function cmdPairs(sql: Sql): Array<{ target: number; head: string; dueAt:
     .rows.map((r) => ({ target: Number(r.target), head: String(r.head), dueAt: Number(r.due) }));
 }
 
-/** The earliest pair due (null: no command waits). */
+/** When the rows waiting for D(key) are due (null: none waits). */
+export function cmdKeysAt(sql: Sql): number | null {
+  if (!sql.exec(`SELECT 1 AS x FROM "_ember_auth_commands" WHERE "target" IS NULL LIMIT 1`).rows.length) return null;
+  return Number(sql.exec(`SELECT "next_at" FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, CMD_KEYS_PAIR).rows[0]?.next_at ?? 0);
+}
+
+/**
+ * §4.2 rule 3: gives every row waiting for its directory shard its target, `resolve`'s, in a transaction per page.
+ * Until no such row is left (a mutation may add one while `resolve` runs): the caller then reads its batches in the same
+ * turn, so a pair is never sent past a row of its own that had no target yet.
+ */
+export async function cmdResolveKeys(sql: Sql & Pick<SqlDriver, "transaction">, shards: number, resolve: (kind: string, key: string) => Promise<number>): Promise<void> {
+  for (let resolved = false; ; resolved = true) {
+    const rows = sql.exec(`SELECT "seq", "key_kind", "key" FROM "_ember_auth_commands" WHERE "target" IS NULL ORDER BY "seq" LIMIT 256`).rows;
+    if (!rows.length) {
+      if (resolved) sql.exec(`DELETE FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, CMD_KEYS_PAIR);
+      return;
+    }
+    const targets = await Promise.all(rows.map((r) => resolve(String(r.key_kind), String(r.key))));
+    const bad = targets.find((t) => !isShard(t, shards));
+    if (bad !== undefined) throw new Error(`the directory shard of a key is ${bad}, not one of ${shards} Auth shards`);
+    sql.transaction(() => rows.forEach((r, i) => sql.exec(`UPDATE "_ember_auth_commands" SET "target" = ? WHERE "seq" = ?`, targets[i]!, Number(r.seq))));
+  }
+}
+const isShard = (k: unknown, shards: number): k is number => Number.isInteger(k) && (k as number) >= 0 && (k as number) < shards;
+
+/**
+ * The earliest pair due (null: no command waits). While a key waits for its directory shard, that comes first: nothing
+ * is sent until it is resolved.
+ */
 export function cmdNextAt(sql: Sql): number | null {
+  const keys = cmdKeysAt(sql);
+  if (keys !== null) return keys;
   let at: number | null = null;
   for (const p of cmdPairs(sql)) if (at === null || p.dueAt < at) at = p.dueAt;
   return at;
@@ -98,7 +151,7 @@ export function cmdBatch(sql: Sql, target: number, limit: number, maxBytes = AUT
   let bytes = 0;
   const rows = sql
     .exec(
-      `SELECT "seq", "id", "target", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at", "retry_since", LENGTH(CAST("where" AS BLOB)) + LENGTH(CAST("data" AS BLOB)) AS bytes FROM "_ember_auth_commands" WHERE "target" = ? ORDER BY "seq" LIMIT ?`,
+      `SELECT "seq", "id", "target", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at", "retry_since", "key_kind", "key", "bid", "not_held", LENGTH(CAST("where" AS BLOB)) + LENGTH(CAST("data" AS BLOB)) AS bytes FROM "_ember_auth_commands" WHERE "target" = ? ORDER BY "seq" LIMIT ?`,
       target,
       limit,
     )
@@ -119,12 +172,28 @@ export function cmdBatch(sql: Sql, target: number, limit: number, maxBytes = AUT
       attempts: Number(r.attempts),
       nextAt: Number(r.next_at),
       retrySince: r.retry_since === null || r.retry_since === undefined ? null : Number(r.retry_since),
+      keyKind: text(r.key_kind),
+      key: text(r.key),
+      bid: text(r.bid),
+      notHeld: text(r.not_held),
     }));
 }
+const text = (x: unknown): string | null => (x === null || x === undefined ? null : String(x));
 
 /** A row as `applyCommands` takes it. */
 export function cmdSend(r: CmdRow): AuthCommandSend {
-  return { id: r.id, model: r.model, op: r.op, where: JSON.parse(r.where) as unknown[], data: JSON.parse(r.data) as Record<string, unknown>, createdAt: r.createdAt, ...(r.retrySince !== null ? { retrySince: r.retrySince } : {}) };
+  return {
+    id: r.id,
+    model: r.model,
+    op: r.op,
+    where: JSON.parse(r.where) as unknown[],
+    data: JSON.parse(r.data) as Record<string, unknown>,
+    createdAt: r.createdAt,
+    ...(r.retrySince !== null ? { retrySince: r.retrySince } : {}),
+    ...(r.keyKind !== null && r.key !== null ? { key: { kind: r.keyKind, key: r.key } } : {}),
+    ...(r.bid !== null ? { bid: r.bid } : {}),
+    ...(r.notHeld !== null ? { notHeld: r.notHeld } : {}),
+  };
 }
 
 /** Whether `a` is an answer `applyCommands` may give (an older or broken Auth DO answers something else). */
@@ -132,7 +201,8 @@ function isAnswer(a: unknown): a is AuthCommandAnswer {
   if (!a || typeof a !== "object") return false;
   const x = a as Record<string, unknown>;
   if (typeof x.id !== "string") return false;
-  if (typeof x.retry === "string") return true;
+  if (typeof x.retry === "string" || typeof x.notHeld === "string") return true;
+  if (x.redirect !== undefined) return !!x.redirect && typeof (x.redirect as { bid?: unknown }).bid === "string" && (x.redirect as { bid: string }).bid !== "";
   if (x.ok === true) return true;
   const e = x.error as Record<string, unknown> | undefined;
   return x.ok === false && !!e && typeof e.code === "string" && typeof e.message === "string";
@@ -141,9 +211,11 @@ function isAnswer(a: unknown): a is AuthCommandAnswer {
 /**
  * The answer is one result per command, in order, up to the first `retry` included, and nothing past it. Anything
  * else (more answers than rows, an id out of order, a malformed one) is refused whole: the call is a failed call and
- * the rows are sent again, so nothing is recorded from an answer the alarm cannot match row by row.
+ * the rows are sent again, so nothing is recorded from an answer the alarm cannot match row by row. A `redirect` only
+ * answers a row by key sent to D, naming another of the `shards` Auth shards; a `notHeld` only a row sent under a `bid`,
+ * naming that `bid`.
  */
-export function cmdCheckAnswer(sent: readonly CmdRow[], answers: unknown): string | null {
+export function cmdCheckAnswer(sent: readonly CmdRow[], answers: unknown, shards = 1): string | null {
   if (!Array.isArray(answers) || (sent.length > 0 && answers.length === 0)) return "applyCommands answered no result";
   if (answers.length > sent.length) return `applyCommands answered ${answers.length} results for ${sent.length} commands`;
   for (let i = 0; i < answers.length; i++) {
@@ -151,6 +223,11 @@ export function cmdCheckAnswer(sent: readonly CmdRow[], answers: unknown): strin
     if (!isAnswer(a)) return `applyCommands answered a malformed result at ${i}`;
     if (a.id !== sent[i]!.id) return `applyCommands answered ${a.id} where ${sent[i]!.id} was sent`;
     if ("retry" in a && i !== answers.length - 1) return "applyCommands answered past a retry";
+    const row = sent[i]!;
+    if ("redirect" in a && (row.key === null || row.bid !== null || !isShard(a.redirect.holder, shards) || a.redirect.holder === row.target)) {
+      return `applyCommands redirected ${a.id} to ${String(a.redirect.holder)}, not another holder of a key it was sent`;
+    }
+    if ("notHeld" in a && (row.bid === null || a.notHeld !== row.bid)) return `applyCommands answered notHeld for ${a.id} under a binding it was not sent`;
   }
   return null;
 }
@@ -165,8 +242,21 @@ export interface CmdRecordHost {
 }
 
 /**
+ * §4.3: the row goes to another pair, behind its rows (a new `seq`), as the same command: its id, issuance time and
+ * `retry_since` stay. `target` null: back to D, resolved again (D(key) is a function of the key).
+ */
+function cmdMove(sql: Sql, row: CmdRow, to: { target: number | null; bid: string | null; notHeld: string | null; attempts: number; nextAt: number }): void {
+  sql.exec(`DELETE FROM "_ember_auth_commands" WHERE "seq" = ?`, row.seq);
+  sql.exec(
+    `INSERT INTO "_ember_auth_commands" ("id", "target", "key_kind", "key", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at", "retry_since", "bid", "not_held") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.id, to.target, row.keyKind, row.key, row.model, row.op, row.where, row.data, row.onComplete, row.createdAt, to.attempts, to.nextAt, row.retrySince, to.bid, to.notHeld,
+  );
+}
+
+/**
  * Records a checked answer (`cmdCheckAnswer`) in the caller's transaction (§4.3): the results delete their rows and
- * schedule their `onComplete`; the first `retry` backs its row off and holds the pair. Answers how many rows it ended.
+ * schedule their `onComplete`; a `redirect` or a `notHeld` moves its row to another pair; the first `retry` backs its
+ * row off and holds the pair. Answers how many rows it ended.
  */
 export function cmdRecord(sql: Sql, target: number, sent: readonly CmdRow[], answers: readonly AuthCommandAnswer[], now: number, host: CmdRecordHost): number {
   let ended = 0;
@@ -188,6 +278,17 @@ export function cmdRecord(sql: Sql, target: number, sent: readonly CmdRow[], ans
         `retry: ${a.retry}`.slice(0, 500),
       );
       return ended;
+    }
+    if ("redirect" in a) {
+      // Not an attempt: the holder is tried as soon as its pair is.
+      cmdMove(sql, row, { target: a.redirect.holder, bid: a.redirect.bid, notHeld: null, attempts: row.attempts, nextAt: row.nextAt });
+      continue;
+    }
+    if ("notHeld" in a) {
+      // The command's own attempt, as a `retry` is: going back and forth is paced by the command's backoff, not per hop.
+      const attempts = row.attempts + 1;
+      cmdMove(sql, row, { target: null, bid: null, notHeld: a.notHeld, attempts, nextAt: now + host.backoff(attempts) });
+      continue;
     }
     // A result: the row goes and its onComplete is scheduled, in this one transaction (§5.4: recorded once).
     sql.exec(`DELETE FROM "_ember_auth_commands" WHERE "seq" = ?`, row.seq);
@@ -217,9 +318,14 @@ export function cmdCallFailed(sql: Sql, target: number, error: string, now: numb
   return attempts;
 }
 
-/** `stuckAuthCommands` (§4.3): each pair whose head has failed for `stuckMs` or more. */
+/**
+ * `stuckAuthCommands` (§4.3): each pair whose head has failed for `stuckMs` or more; `CMD_KEYS_PAIR` as the target of
+ * the commands whose directory shard cannot be computed.
+ */
 export function cmdStuck(sql: Sql, now: number, stuckMs = AUTH_COMMANDS_STUCK_MS): Array<{ target: number; since: number; head: string; error: string | null }> {
   const heads = new Map(cmdPairs(sql).map((p) => [p.target, p.head] as const));
+  const waiting = sql.exec(`SELECT "id" FROM "_ember_auth_commands" WHERE "target" IS NULL ORDER BY "seq" LIMIT 1`).rows[0];
+  if (waiting) heads.set(CMD_KEYS_PAIR, String(waiting.id));
   const out: Array<{ target: number; since: number; head: string; error: string | null }> = [];
   for (const r of sql.exec(`SELECT "target", "failing_since", "error" FROM "_ember_auth_cmd_pairs" WHERE "failing_since" IS NOT NULL AND "failing_since" <= ? ORDER BY "target"`, now - stuckMs).rows) {
     const head = heads.get(Number(r.target));

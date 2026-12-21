@@ -145,7 +145,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
-import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
+import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
@@ -1386,6 +1386,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       random: Math.random,
       storage: this.storageOpts,
       ...(this.cfg.triggers !== undefined ? { triggers: this.cfg.triggers } : {}),
+      // #235: `ctx.authCommands` routes by the app's Auth shards.
+      ...(this.cfg.auth?.commands?.shards !== undefined ? { authShards: this.cfg.auth.commands.shards } : {}),
       // `ctx.scheduler.get/list` read `_jobs` in the same transaction (PLAN §8).
       scheduledFunctions: { get: (id) => this.scheduledJob(id), list: (o) => this.scheduledJobs(o) },
       // `defineApp({ limits })` (PLAN §3): the project's limits; each function may set its own.
@@ -5285,14 +5287,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async authCommandsTurn(): Promise<void> {
     try {
-      const now = Date.now();
-      const due = cmdPairs(this.driver).filter((p) => p.dueAt <= now);
-      await Promise.all(due.map((p) => this.sendAuthCommands(p.target).catch((e: unknown) => this.authCommandsFailed(p.target, e))));
+      let resolved = true;
+      while (resolved && cmdKeysAt(this.driver) !== null) resolved = await this.resolveAuthCommands();
+      if (resolved) {
+        // From that check to each batch's read nothing awaits, so no row without a target was written in between.
+        const now = Date.now();
+        const due = cmdPairs(this.driver).filter((p) => p.dueAt <= now);
+        await Promise.all(due.map((p) => this.sendAuthCommands(p.target).catch((e: unknown) => this.authCommandsFailed(p.target, e))));
+      }
       for (const s of cmdStuck(this.driver, Date.now())) {
         const k = `${s.target}:${s.since}`;
         if (this.cmdStuckWarned.has(k) || this.cmdStuckWarned.size >= 64) continue;
         this.cmdStuckWarned.add(k);
-        console.warn(`ember: stuckAuthCommands: the commands to Auth shard ${s.target} have been failing since ${new Date(s.since).toISOString()} (head ${s.head}; retried, never parked): ${s.error ?? "?"}`);
+        console.warn(`ember: stuckAuthCommands: the commands to Auth shard ${s.target === CMD_KEYS_PAIR ? "? (their directory shard cannot be computed)" : s.target} have been failing since ${new Date(s.since).toISOString()} (head ${s.head}; retried, never parked): ${s.error ?? "?"}`);
       }
     } catch (e) {
       console.error("ember: the Auth commands turn failed", e);
@@ -5301,9 +5308,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /**
+   * #235 (§4.2): the directory shard of each key a command names. False when one cannot be computed (no `K_place`): backed
+   * off and reported like a pair, and nothing is sent meanwhile, since the rows of any pair may be behind it.
+   */
+  private async resolveAuthCommands(): Promise<boolean> {
+    if ((cmdKeysAt(this.driver) ?? 0) > Date.now()) return false;
+    try {
+      const hook = this.cfg.auth?.commands;
+      if (!hook?.resolve) throw new Error("no @freecorps/ember-auth that resolves directory keys: the commands by email, slug or Stripe id wait");
+      await cmdResolveKeys(this.driver, hook.shards ?? 1, (kind, key) => hook.resolve!(this.env, kind, key));
+      return true;
+    } catch (e) {
+      this.authCommandsFailed(CMD_KEYS_PAIR, e);
+      return false;
+    }
+  }
+
   /** #235: one pair's send threw (its answer could not be recorded, §4.3): backed off as a failed call. */
   private authCommandsFailed(target: number, e: unknown): void {
-    console.error(`ember: the commands to Auth shard ${target} could not be sent or recorded (retried)`, e);
+    console.error(`ember: the commands to Auth shard ${target === CMD_KEYS_PAIR ? "?" : target} could not be sent or recorded (retried)`, e);
     try {
       this.driver.transaction(() => cmdCallFailed(this.driver, target, errInfo(e, "internal").message, Date.now(), (a) => this.cmdBackoff(a)));
     } catch (again) {
@@ -5335,7 +5359,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // The call may still answer after the timeout: dropped, never unhandled.
         call.catch(() => {});
         answers = await Promise.race([call, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`applyCommands: no answer within ${timeoutMs} ms`)), timeoutMs)))]);
-        failure = cmdCheckAnswer(rows, answers);
+        failure = cmdCheckAnswer(rows, answers, hook.shards);
       } catch (e) {
         failure = e instanceof Error ? e.message : String(e);
       } finally {

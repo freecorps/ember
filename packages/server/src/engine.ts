@@ -101,6 +101,8 @@ export interface CreateEngineOptions {
   compactFormat?: CompactFormat;
   /** The shard this engine serves (`<kind>:<key>`), for functions declared with `shard:`; unknown = not checked. */
   shardName?: () => string | null | undefined;
+  /** The app's Auth shards (`ember.shards`, default 1): `ctx.authCommands` routes each command at insert (#235, §4.2). */
+  authShards?: number;
   /**
    * The deploy's `--allow-e2ee-*` flags (`EMBER_E2EE_ALLOW`, `parseE2eeAllow`): `.e2ee()` refusals `migrate()` relaxes,
    * only while the schema being migrated to is `version` (the allowance never carries over to another schema).
@@ -694,6 +696,7 @@ class EngineImpl implements Engine {
   private readonly e2eeAllow: CreateEngineOptions["e2eeAllow"];
   private readonly scopes: ComponentScopes;
   private readonly shardName: () => string | null | undefined;
+  private readonly authShards: number;
   /** Physical table -> its triggers (app tables only). */
   private readonly triggers: ReadonlyMap<string, readonly TriggerFn[]>;
   private readonly jobs: ScheduledReader | undefined;
@@ -719,6 +722,7 @@ class EngineImpl implements Engine {
     this.limits = Object.freeze({ ...DEFAULT_LIMITS, ...checkLimits(o.limits, "createEngine") });
     this.storageOpts = { shard: () => null, ...o.storage };
     this.shardName = o.shardName ?? (() => this.storageOpts.shard());
+    this.authShards = o.authShards ?? 1;
     this.jobs = o.scheduledFunctions;
     this.scopes = scopesOf(o.schema);
     this.compact = (o.tableStorage ?? "compact") === "compact";
@@ -2172,6 +2176,7 @@ class EngineImpl implements Engine {
       // A shard that does not know its name yet refuses a keyed command (`prepareAuthCommand`).
       source: this.shardName() ?? "",
       now: st.now,
+      shards: this.authShards,
       resolveOnComplete: (ref) => this.onCompleteName(scope, ref),
       insert: (c, onComplete) => this.insertAuthCommand(st, c, onComplete),
       warnNotRoutable: (c, why) => this.warnNotRoutable(c, why),
@@ -2201,10 +2206,10 @@ class EngineImpl implements Engine {
     // The row's bytes count against the transaction's limit, like a document's (§4.1); its rows through `exec`.
     usage.bytesWritten += c.bytes;
     if (usage.bytesWritten > usage.limits.bytesWritten) throw new EmberError("TooManyBytesWritten", `Too many bytes written in one transaction (limit ${usage.limits.bytesWritten})`);
-    // At N = 1 every command targets Auth shard 0 (§4.2). §15 row 2: at N > 1 the target comes from the tag (rule 1),
-    // the root create's bucket (rule 2), or stays NULL until the alarm resolves D(key) (rule 3, `key_kind`/`key`).
+    // The target (§4.2): 0 at N = 1; the tag's or the root create's bucket; NULL while the alarm has a directory key to
+    // resolve (`key_kind`/`key`, D(key) needs an async HMAC).
     const key = c.route.rule === "key" ? c.route : null;
-    st.tx.exec(AUTH_COMMAND_INSERT_SQL, c.id, 0, key?.kind ?? null, key?.key ?? null, c.model, c.op, c.whereJson, c.dataJson, onComplete, st.now, st.now);
+    st.tx.exec(AUTH_COMMAND_INSERT_SQL, c.id, c.target, key?.kind ?? null, key?.key ?? null, c.model, c.op, c.whereJson, c.dataJson, onComplete, st.now, st.now);
     st.cmds.n++;
   }
 
