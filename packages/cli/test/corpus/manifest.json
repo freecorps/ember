@@ -1,0 +1,96 @@
+{
+  "$comment": "The public Convex corpus of scripts/convex-corpus-ci.ts (#246). Each GitHub app is fetched from codeload by full commit SHA and its tarball checked against sha256; `app` is the app root inside it (the --app of scripts/convex-corpus.ts), `src` its Convex functions folder, `install` the folders whose dependencies are installed (scripts disabled, frozen lockfile). Moving a SHA is a deliberate change: update sha, sha256 and the baseline in the same commit.",
+  "apps": [
+    {
+      "name": "fixture",
+      "path": "packages/cli/test/fixtures/convex-app",
+      "src": "convex",
+      "license": "MIT (this repository)",
+      "shape": "the codemod's own synthetic fixture: teams, convex-helpers triggers and custom functions, ConvexError, crons, \"use node\""
+    },
+    {
+      "name": "ai-town",
+      "repo": "convex/ai-town",
+      "sha": "936c3f5912f9b46efdfd70bc438ef073143b9ce5",
+      "sha256": "b5caee92222fe83f2780bba61b12749c3c929a498744a6ef2d4f2d9aca84c470",
+      "app": ".",
+      "src": "convex",
+      "install": [
+        {
+          "dir": ".",
+          "pm": "npm"
+        }
+      ],
+      "license": "MIT",
+      "shape": "single tenant game engine: scheduler- and action-heavy, crons, vector search"
+    },
+    {
+      "name": "chef",
+      "repo": "convex/chef",
+      "sha": "d8a6cb6a6f226133fdc63ed5f59d04cacb9b06cc",
+      "sha256": "9961a6cdd93ed97a5cf3eccc038529b58dd21dcf2e265e6d3b559a76541e460c",
+      "app": ".",
+      "src": "convex",
+      "install": [
+        {
+          "dir": ".",
+          "pm": "pnpm@9.5.0"
+        }
+      ],
+      "license": "Apache-2.0",
+      "shape": "pnpm monorepo: components (rate limiter, migrations) in convex.config.ts, crons, http actions, ConvexError, tests and configs inside convex/"
+    },
+    {
+      "name": "convex-helpers",
+      "repo": "convex/convex-helpers",
+      "sha": "d7a2b73d2c6c07eac7cbb0b101bc95a59917778b",
+      "sha256": "0e83d63b104f1d8b5dfab000370dec80f6dc300293aeaf8c0145470d2a6773d2",
+      "app": ".",
+      "src": "convex",
+      "install": [
+        {
+          "dir": ".",
+          "pm": "npm"
+        }
+      ],
+      "license": "Apache-2.0",
+      "shape": "convex-helpers patterns: triggers, custom functions, RLS, relationships, migrations, sessions (imports the unbuilt package by self-reference)"
+    },
+    {
+      "name": "agent",
+      "repo": "convex/agent",
+      "sha": "f0eb948d35194b8fb7404799708b2caaad781188",
+      "sha256": "fe2a856ad0a3eab9b06837b946298fb646e44b6bc63431e7ab3a399618e04150",
+      "app": ".",
+      "src": "example/convex",
+      "install": [
+        {
+          "dir": ".",
+          "pm": "npm"
+        }
+      ],
+      "license": "Apache-2.0",
+      "shape": "the agent component's example: nested components (agent, workflow, rag, rate limiter), tools, streaming, crons"
+    },
+    {
+      "name": "better-auth-react",
+      "repo": "convex/better-auth",
+      "sha": "e6bbde4ee1498c298799976919d9efbf1a09e723",
+      "sha256": "65c132b5db2df1ed122e4ce950b1b226d7d04f1c19b8ff002539580cf25eb717",
+      "app": "examples/react",
+      "src": "convex",
+      "install": [
+        {
+          "dir": ".",
+          "pm": "npm"
+        },
+        {
+          "dir": "examples/react",
+          "pm": "npm"
+        }
+      ],
+      "license": "Apache-2.0",
+      "shape": "Better Auth as a Convex component (auth.config.ts, http routes, email), the example app of the component"
+    }
+  ]
+}

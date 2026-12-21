@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { ROOT, detectChanges, readWorkspaces } from "./ci-changes.mjs";
 import { shardWorkspaces } from "./run-rest-tests.mjs";
@@ -24,6 +24,7 @@ describe("ci-changes", () => {
     expect(r.test_rest).toBe(false);
     expect(r.test_directory_model).toBe(false);
     expect(r.test_replicated_model).toBe(false);
+    expect(r.test_convex_corpus).toBe(false);
   });
 
   test("the replicated tables' model check runs on its own paths (#220)", () => {
@@ -45,6 +46,57 @@ describe("ci-changes", () => {
     expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_replicated_model).toBe(true);
     expect(detectChanges(["docs/design/replicated-snapshots.md"], workspaces).test_replicated_model).toBe(false);
     expect(detectChanges(null, workspaces).test_replicated_model).toBe(true);
+  });
+
+  test("the Convex corpus ratchet runs on its own paths (#246)", () => {
+    for (const f of [
+      "packages/cli/src/migrate/analyze.ts",
+      "packages/cli/src/codegen/index.ts",
+      "packages/cli/src/build.ts",
+      "packages/cli/test/corpus/baselines.json",
+      "packages/cli/test/corpus/manifest.json",
+      "packages/cli/test/fixtures/convex-app/convex/notes.ts",
+      "packages/server/src/index.ts",
+      "packages/values/src/index.ts",
+    ]) {
+      expect(detectChanges([f], workspaces).test_convex_corpus, f).toBe(true);
+    }
+    for (const f of ["packages/cli/src/deploy/preflight.ts", "packages/cli/test/migrate-convex.test.ts", "packages/runtime/src/shard.ts", "docs/migrate-from-convex.md"]) {
+      expect(detectChanges([f], workspaces).test_convex_corpus, f).toBe(false);
+    }
+    // scripts/convex-corpus*.ts and the workflow have no workspace owner: every job runs.
+    expect(detectChanges(["scripts/convex-corpus.ts"], workspaces).test_convex_corpus).toBe(true);
+    expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_convex_corpus).toBe(true);
+    expect(detectChanges(null, workspaces).test_convex_corpus).toBe(true);
+    expect(detectChanges(["docs/PLAN.md"], workspaces).test_convex_corpus).toBe(false);
+  });
+
+  test("the Convex corpus ratchet runs on every packages/cli/src file the codemod and codegen import (#246)", () => {
+    // Walks relative imports from packages/cli/src/{migrate,codegen}/ and build.ts: a file the codemod's output or
+    // its --verify depends on must start the corpus job, or the ratchet cannot see a regression made there.
+    const src = path.join(ROOT, "packages", "cli", "src");
+    const start = [
+      ...["migrate", "codegen"].flatMap((d) => readdirSync(path.join(src, d)).filter((f) => f.endsWith(".ts")).map((f) => path.join(src, d, f))),
+      path.join(src, "build.ts"),
+    ];
+    const seen = new Set<string>();
+    const queue = [...start];
+    while (queue.length) {
+      const file = queue.pop()!;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      for (const m of readFileSync(file, "utf8").matchAll(/(?:from|import)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+        let target = path.resolve(path.dirname(file), m[1]!);
+        if (target.endsWith(".js")) target = `${target.slice(0, -3)}.ts`;
+        if (!target.endsWith(".ts")) target = existsSync(`${target}.ts`) ? `${target}.ts` : path.join(target, "index.ts");
+        if (target.startsWith(src + path.sep) && existsSync(target)) queue.push(target);
+      }
+    }
+    expect(seen.size).toBeGreaterThan(start.length);
+    for (const file of seen) {
+      const rel = path.relative(ROOT, file).split(path.sep).join("/");
+      expect(detectChanges([rel], workspaces).test_convex_corpus, rel).toBe(true);
+    }
   });
 
   test("the directory model check runs on its own paths, not on the runtime gate (#218, D-25)", () => {

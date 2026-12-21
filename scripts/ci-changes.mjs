@@ -159,6 +159,26 @@ export const AUTH_DIRECTORY_MODEL_PATHS = [
   /^packages\/auth\/src\/adapter\.ts$/,
 ];
 
+/**
+ * The Convex corpus ratchet (#246, docs/migrate-from-convex.md "Measuring the codemod on a corpus";
+ * `bun scripts/convex-corpus-ci.ts`) on its own paths: the codemod, what its `--verify` runs (codegen and the bundle
+ * it evaluates, the server and values packages the converted code imports), the scripts, the corpus manifest and
+ * baselines, and the fixture it measures. A file under scripts/ or .github/ has no workspace owner, so
+ * `detectChanges` runs every job for it before this list is consulted.
+ */
+export const CONVEX_CORPUS_PATHS = [
+  /^packages\/cli\/src\/migrate\//,
+  /^packages\/cli\/src\/codegen\//,
+  // Every packages/cli/src file the two directories above import, directly or not (scripts/ci-changes.test.ts
+  // walks the imports and fails when one is missing).
+  /^packages\/cli\/src\/(build|config|modules|secure-url|source|worker-bundle)\.ts$/,
+  /^packages\/cli\/src\/deploy\/claims\.ts$/,
+  /^packages\/cli\/test\/corpus\//,
+  /^packages\/cli\/test\/fixtures\/convex-app\//,
+  /^packages\/server\/src\//,
+  /^packages\/values\/src\//,
+];
+
 /** Workspaces that have dedicated CI jobs outside `rest`. */
 export const DEDICATED_TEST_PACKAGES = new Set([
   "@freecorps/ember-runtime",
@@ -237,6 +257,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_runtime: true,
     test_directory_model: true,
     test_replicated_model: true,
+    test_convex_corpus: true,
     test_cli: true,
     test_auth: true,
     test_auth_model: true,
@@ -264,6 +285,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_runtime: false,
       test_directory_model: false,
       test_replicated_model: false,
+      test_convex_corpus: false,
       test_cli: false,
       test_auth: false,
       test_auth_model: false,
@@ -305,6 +327,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_runtime: false,
       test_directory_model: false,
       test_replicated_model: false,
+      test_convex_corpus: false,
       test_cli: false,
       test_auth: false,
       test_auth_model: false,
@@ -360,6 +383,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
+  const convexCorpus = normalized.some((f) => CONVEX_CORPUS_PATHS.some((re) => re.test(f)));
   const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
   const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages
@@ -374,6 +398,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_runtime: has("@freecorps/ember-runtime"),
     test_directory_model: model,
     test_replicated_model: replicatedModel,
+    test_convex_corpus: convexCorpus,
     test_cli: has("@freecorps/ember-cli"),
     test_auth: has("@freecorps/ember-auth"),
     test_auth_model: authModel,
@@ -433,6 +458,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     test_runtime: String(result.test_runtime),
     test_directory_model: String(result.test_directory_model),
     test_replicated_model: String(result.test_replicated_model),
+    test_convex_corpus: String(result.test_convex_corpus),
     test_cli: String(result.test_cli),
     test_auth: String(result.test_auth),
     test_auth_model: String(result.test_auth_model),
