@@ -133,9 +133,11 @@ next to the index it drives, and the dashboard and codegen can show the binding 
 safe in Ember. What the schema cannot do alone is type the handler's argument against the table: `TableDefinition`
 does not know its table's name until `defineSchema` assigns it. So the check is in two layers:
 - `.due` accepts `FunctionReference<"mutation", "internal", { ids: GenericId<string>[]; now: number }, DueResult>`
-  with `type DueResult = void | { leaseJob: Id<"_scheduled_functions"> }` (the return type is pinned: a handler that
-  returns anything else fails `tsc`), and `defineSchema`'s parameter type maps each table's due bindings to
-  `{ ids: Id<thatTable>[]; now: number }`, so a handler of another table fails `tsc` at the table's entry.
+  with `type DueResult = void | null | { leaseJob: string }` (the return type is pinned: a handler that returns
+  anything else fails `tsc`; `null` because `_generated/api.d.ts` types a handler returning nothing as `null`, and
+  `string` because that is what `ctx.scheduler.runAfter` returns), and `defineSchema`'s parameter type maps each
+  table's due bindings to `{ ids: Id<thatTable>[]; now: number }`, so a handler of another table fails `tsc` on the
+  `defineSchema` call (its two overloads make it "No overload matches"), with a message naming the table and the index.
 - `ember codegen` checks the exact shape from the manifest (`args` = `{ ids: array(id(table)), now: number }`, nothing
   else required) and fails with a message naming both sides.
 
