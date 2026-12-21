@@ -224,9 +224,11 @@ function runChild(args: ChildArgs, cwd: string, timeoutMs: number): Promise<"don
       env: { ...process.env, EMBER_CORPUS_CHILD: JSON.stringify(args), NO_COLOR: "1" },
       stdio: ["ignore", log ?? "ignore", log ?? "ignore"],
     });
+    // Killed on timeout; settled on exit either way, so the cleanup never races a child still writing.
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       p.kill("SIGKILL");
-      settle("timeout");
     }, timeoutMs);
     let settled = false;
     const settle = (r: "done" | "timeout" | Error) => {
@@ -238,7 +240,7 @@ function runChild(args: ChildArgs, cwd: string, timeoutMs: number): Promise<"don
       else done(r);
     };
     p.on("error", (e) => settle(e));
-    p.on("exit", () => settle("done"));
+    p.on("exit", () => settle(timedOut ? "timeout" : "done"));
   });
 }
 
