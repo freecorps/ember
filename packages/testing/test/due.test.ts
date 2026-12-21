@@ -1,7 +1,7 @@
 // Due indexes in the Node harness (docs/design/due-indexes.md §7.4): `advance`, `finishScheduled` and `t.due.run()` run
 // the due turns of the test's shards over the runtime's own statements (`DueStore`). The alarm, crashes and the marker
 // are the runtime's tests (packages/runtime/test/due-indexes.test.ts).
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { anyComponents as components, componentBuilders, defineApp, defineComponent, defineSchema, defineShard, defineTable, dueArgs, internalMutation, unsafeRef, v } from "@freecorps/ember-server";
 import { harnessCatalog } from "../src/catalog-layout.ts";
 import { emberTest, type EmberTest, type EmberTestOptions } from "../src/index.ts";
@@ -88,14 +88,49 @@ describe("due turns in the harness", () => {
     expect(calls).toEqual([{ fn: "slow", ids: [a, b], at: 1_500 }]);
   });
 
-  it("finishScheduled delivers what is due by the clock its jobs reach, and never jumps to a row's time", async () => {
+  it("finishScheduled delivers the rows due before each job at their own time, and never goes past its last job", async () => {
     const { t, calls, db } = harness();
     const due = await db(add(T0 + 3_000));
     await db(add(T0 + 86_400_000));
     await db((ctx) => ctx.scheduler.runAfter(5_000, ref("t:job"), { what: "x" }));
     expect(await t.finishScheduled()).toBe(1);
-    expect(calls).toEqual([{ fn: "sessions", ids: [due], at: 5_000 }]);
+    expect(calls).toEqual([{ fn: "sessions", ids: [due], at: 3_000 }]);
     expect(t.now()).toBe(T0 + 5_000);
+  });
+
+  it("finishScheduled at a tie: the job first, so a row it frees is not delivered; as advance", async () => {
+    for (const run of [(t: EmberTest) => t.finishScheduled(), (t: EmberTest) => t.advance(2_000)]) {
+      const { t, calls, db } = harness();
+      const [first, tied, freed] = await db((ctx) => [1_000, 2_000, 2_000].map((ms) => ctx.db.insert("sessions", { expiresAt: T0 + ms })));
+      await db((ctx) => ctx.scheduler.runAfter(2_000, ref("t:free"), { id: freed! }));
+      expect(await run(t)).toBe(1);
+      expect(calls).toEqual([{ fn: "sessions", ids: [first], at: 1_000 }, { fn: "sessions", ids: [tied], at: 2_000 }]);
+    }
+  });
+
+  it("finishScheduled stops at a due handler that reschedules its row without end before the next job", async () => {
+    const { t, db } = harness((ctx, ids, now) => ids.forEach((id) => ctx.db.patch(id, { expiresAt: now + 1 })));
+    await db(add(T0));
+    await db((ctx) => ctx.scheduler.runAfter(86_400_000, ref("t:job"), { what: "x" }));
+    await expect(t.finishScheduled(20)).rejects.toThrow(/more than 20 due turns before the next job/);
+  });
+
+  it("warns once when a handler moves a row to Date.now(): in a shard that row is left due", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { t, db } = harness((ctx, ids) => ids.forEach((id) => ctx.db.patch(id, { expiresAt: Date.now() })));
+      await db(add(T0));
+      await db(add(T0 + 1_000));
+      await t.advance(2_000);
+      expect(warn.mock.calls).toEqual([[expect.stringMatching(/t:sessions moved a due row's expiresAt to Date\.now\(\)/)]]);
+      warn.mockClear();
+      const ahead = harness((ctx, ids, now) => ids.forEach((id) => ctx.db.patch(id, { expiresAt: now + 60_000 })));
+      await ahead.db(add(T0));
+      await ahead.t.advance(1_000);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("a row left due is charged with the scheduler's backoff and parks after 5 attempts; a write of its due field starts again", async () => {
@@ -199,7 +234,7 @@ describe("due turns in the harness", () => {
       ctx.db.insert("sessions", { expiresAt: now });
     });
     await db(add(T0));
-    await expect(t.finishScheduled(50)).rejects.toThrow(/more than 50 due batches at one time/);
+    await expect(t.finishScheduled(50)).rejects.toThrow(/more than 50 due turns before the next job/);
   });
 
   it("a shard the catalog gate holds waits 30 s, uncharged", async () => {

@@ -170,8 +170,8 @@ export interface EmberTest {
   advance(ms: number): Promise<number>;
   /**
    * Runs every scheduled job (the clock jumps to each), until none is left (at most `maxJobs`). Returns how many ran.
-   * `.due()` rows are delivered when the clock is at or past their time, before the first job and after each one; the
-   * clock never jumps to a row's time (`advance` does).
+   * On the way it delivers the `.due()` rows due before each job, each at its own time (at a tie the job runs first), at
+   * most `maxJobs` turns between two jobs. A row due after the last job stays: the clock goes there with `advance`.
    */
   finishScheduled(maxJobs?: number): Promise<number>;
   /** Runs the scheduled job `id` now, if it is still pending (false: unknown, cancelled or already run). */
@@ -993,16 +993,25 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       },
       async finishScheduled(maxJobs = 1000) {
         let n = 0;
+        let turns = 0;
         syncReplicated();
-        await runDue(maxJobs);
-        while (jobs.length) {
+        for (;;) {
+          // As `advance`: what is due before the next job runs before it, each at its own time; at a tie the job first.
+          const d = due.next();
+          if (d && (jobs.length ? d.at < jobs[0]!.runAt && (!external || d.at <= now()) : d.at <= now())) {
+            if (turns++ >= maxJobs) throw new Error(`finishScheduled: more than ${maxJobs} due turns before the next job (a due handler that always leaves rows due, or reschedules them often?)`);
+            reach(d.at);
+            await dueTurn(d.shard);
+            syncReplicated();
+            continue;
+          }
+          if (!jobs.length) return n;
           if (n >= maxJobs) throw new Error(`finishScheduled: more than ${maxJobs} jobs (a job that always reschedules itself?)`);
           await runJob(jobs[0]!);
           syncReplicated();
-          await runDue(maxJobs);
           n++;
+          turns = 0;
         }
-        return n;
       },
       syncReplicas: async () => syncReplicated(),
       due: { run: () => runDue(10_000), rows: (shard) => due.rows(shard) },

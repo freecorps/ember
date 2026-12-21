@@ -60,6 +60,8 @@ export class HarnessDue {
   private readonly bindings: DueBinding[];
   private readonly byKey: ReadonlyMap<string, DueBinding>;
   private readonly states = new Map<string, ShardState>();
+  /** Bindings whose handler was seen moving a row to `Date.now()` (warned once each). */
+  private readonly toRealNow = new Set<string>();
 
   constructor(
     manifest: SchemaManifest,
@@ -129,6 +131,7 @@ export class HarnessDue {
       const done = driver.transaction(() => {
         const now = this.host.now();
         ran = store.selectable(b, ids, now);
+        const real = Date.now();
         if (!ran.length) return null;
         const [r] = this.host.engine(shard).runMutationBatch([{ name: b.fn, args: { ids: ran, now }, ctx: SYSTEM_AUTH }]);
         if (!r) throw new Error("engine returned no result");
@@ -136,6 +139,7 @@ export class HarnessDue {
         const lease = dueLeaseOf(r.value, r.scheduled);
         // `now` or later: a handler that moves its rows to the present while an outside clock moves leaves them due.
         store.postCheck(b, ran, now, Math.max(now, this.host.now()), lease, POLICY);
+        this.warnRealNow(b, ran, r.changes, now, real);
         this.writes(store, r.changes, { key: b.key, ids: new Set(ran) });
         return { changes: r.changes, scheduled: r.scheduled, cancelled: r.cancelled ?? [], usage: r.usage };
       });
@@ -150,6 +154,22 @@ export class HarnessDue {
       driver.transaction(() => store.recordThrown(b, ran, this.host.now(), error, POLICY));
     }
     return true;
+  }
+
+  /**
+   * A handler that moves a row to `Date.now()` leaves it due in a shard, where that is `now` (§2.3), and it parks after
+   * its attempts. Here the test's clock stands apart from the host's, so the row may look rescheduled: said once.
+   */
+  private warnRealNow(b: DueBinding, ran: readonly string[], changes: readonly RowChange[], now: number, real: number): void {
+    if (b.after > 0 || this.toRealNow.has(b.key)) return;
+    const end = Date.now();
+    for (const c of changes) {
+      const at = c.table === b.table && ran.includes(c.id) ? (c.after as Record<string, unknown> | null)?.[b.field] : undefined;
+      if (typeof at !== "number" || at <= now || at < real || at > end) continue;
+      this.toRealNow.add(b.key);
+      console.warn(`emberTest: ${b.fn} moved a due row's ${b.field} to Date.now(). In a shard that is the present: the row is left due, retried and parked. Use the handler's now, plus a delay.`);
+      return;
+    }
   }
 
   /** A commit's changes: a write of a row's due or `where` fields, or its deletion, ends its episode (§5.4). */
