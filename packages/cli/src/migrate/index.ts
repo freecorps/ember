@@ -10,11 +10,13 @@ import ts from "typescript";
 import { Analysis, type Finding } from "./analyze.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { renderReport } from "./report.ts";
+import { rootReport, type RootReport } from "./roots.ts";
 import { FileRewriter, type ErrorSite, type MigrationState } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
 export { checkLibraries, libraryLines, type LibraryCheck, type LibraryFinding } from "./deps.ts";
 export { verifyMigration, type VerifyResult } from "./verify.ts";
+export { rootsJson, type BlockerInfo, type ExplainedFinding, type RootCause, type RootCauseKind, type RootItemRef, type RootReport } from "./roots.ts";
 
 export interface MigrateOptions {
   /** The Convex functions directory (`convex/`). */
@@ -61,6 +63,8 @@ export interface MigrateResult {
   manual: number;
   /** Which libraries run in an Ember action (deps.ts). */
   libraries: LibraryCheck;
+  /** The manual items grouped by root cause (roots.ts; reporting only, what `--json` writes). */
+  roots: RootReport;
 }
 
 const CODE = /\.(ts|tsx|mts|js|mjs|jsx)$/;
@@ -207,11 +211,12 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
 
   const blocked = [...a.candidates.values()].filter((c) => !a.sync.has(c.node) && c.blockers.some((b) => !b.why.startsWith("inside ")));
   const converted = [...a.candidates.values()].filter((c) => a.sync.has(c.node) && c.role !== "nested");
+  const findings = a.findings.sort((x, y) => x.file.localeCompare(y.file) || x.line - y.line);
   const result: Omit<MigrateResult, "report"> = {
     src,
     outDir,
     files: files.sort((x, y) => x.file.localeCompare(y.file)),
-    findings: a.findings.sort((x, y) => x.file.localeCompare(y.file) || x.line - y.line),
+    findings,
     errors,
     triggers: st.triggers,
     sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
@@ -219,6 +224,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     outputs: Object.fromEntries([...outputs].sort(([x], [y]) => x.localeCompare(y))),
     manual: a.findings.filter((x) => x.severity === "manual").length,
     libraries,
+    roots: rootReport(a, findings),
   };
   return { ...result, report: renderReport(result, options) };
 }

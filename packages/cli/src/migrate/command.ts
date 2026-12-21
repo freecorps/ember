@@ -3,7 +3,7 @@
 import { writeFileSync } from "node:fs";
 import { relative } from "node:path";
 import { parseArgs } from "node:util";
-import { checkLibraries, libraryLines, migrateConvex } from "./index.ts";
+import { checkLibraries, libraryLines, migrateConvex, rootsJson } from "./index.ts";
 import { verifyMigration } from "./verify.ts";
 
 export async function migrateCommand(argv: string[]): Promise<number> {
@@ -17,12 +17,13 @@ export async function migrateCommand(argv: string[]): Promise<number> {
       "dry-run": { type: "boolean" },
       force: { type: "boolean" },
       report: { type: "string" },
+      json: { type: "string" },
       check: { type: "boolean" },
       verify: { type: "boolean" },
       strict: { type: "boolean" },
     },
   });
-  if (positionals[0] !== "convex") throw new Error("usage: ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--report file.md] [--check] [--verify] [--strict]");
+  if (positionals[0] !== "convex") throw new Error("usage: ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--report file.md] [--json file.json] [--check] [--verify] [--strict]");
   if (values["in-place"] && values.out) throw new Error("--in-place and --out are exclusive");
   if (values.verify && values["dry-run"]) throw new Error("--verify needs the converted files: drop --dry-run");
   // Before converting anything: what the functions import that may not run in an Ember action.
@@ -40,11 +41,13 @@ export async function migrateCommand(argv: string[]): Promise<number> {
     ...(values["dry-run"] ? { dryRun: true } : {}),
     ...(values.force ? { force: true } : {}),
   });
+  // The root-cause grouping as JSON (roots.ts), for scripts; the markdown still goes where --report says.
+  if (values.json) writeFileSync(values.json, rootsJson(r));
   if (values.report) {
     writeFileSync(values.report, r.report);
     const review = r.findings.filter((f) => f.severity === "review").length;
     console.log(
-      `migrate convex: ${r.sync.converted} functions made synchronous, ${r.sync.blocked} stay async; ${r.manual} manual and ${review} review items → ${values.report}` +
+      `migrate convex: ${r.sync.converted} functions made synchronous, ${r.sync.blocked} stay async; ${r.manual} manual and ${review} review items (${r.roots.rootCauses} root causes) → ${values.report}${values.json ? ` and ${values.json}` : ""}` +
         (values["dry-run"] ? " (dry run)" : ` (${r.written.length} files in ${relative(process.cwd(), r.outDir) || "."}/)`),
     );
   } else process.stdout.write(r.report);

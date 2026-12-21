@@ -60,12 +60,13 @@ Commands:
   types <module:fn>                       Print a function's contract (args, result, errors) as api.d.ts has it
   openapi [--out file] [--url URL]        OpenAPI 3.1 of the public functions (POST /api/<kind>/<fn>) and the typed
                                           routes of ember/http.ts (stdout without --out)
-  migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--force] [--report file.md] [--check] [--verify]
+  migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--force] [--report file.md] [--json file.json] [--check] [--verify]
                  [--strict]
                                           Port a Convex functions folder: queries, mutations and their helpers become
                                           synchronous, imports/validators/ConvexError/crons/convex-helpers triggers are
                                           rewritten, and a report lists what needs a decision. --check fails while
-                                          manual items remain (CI); --verify runs codegen + tsc --noEmit on the result.
+                                          manual items remain (CI); --verify runs codegen + tsc --noEmit on the result;
+                                          --json writes the manual items grouped by root cause.
                                           First checks the libraries the functions import (and package.json) against
                                           what runs in an Ember action (workerd + nodejs_compat) and warns; --strict
                                           fails, converting nothing, when a function imports one that does not run
