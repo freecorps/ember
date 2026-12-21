@@ -22,7 +22,7 @@ Run on 2026-11-04, between 16:35 and 17:20 UTC, against account `<ACCOUNT_ID>`, 
 | R8 | From Campinas, workers.dev traffic lands in **MIA** (VCP only for 1.1.1.1 and occasionally otherwise). **`locationHint:"sam"` does not place DOs in South America**: they land in MIA, ATL, ORD or EWR. HTTP query p50 148 ms / p95 197 ms. Mutation p50 178 ms. WS mutation→ack p50 161–167 ms, →patch on another socket p50 163 ms. Cold wake of an existing DO **~56–60 ms** (Worker-side). New DO creation 190–490 ms. Hibernated socket shows no wake penalty. | `evidence/r8*.json` | Latency is network-dominated (~130 ms to MIA). PLAN's "São Paulo → `sam`" assumption is wrong for now. Placement can't be pinned to BR; optimistic updates in clients are mandatory. |
 | X1 | One DO, 3 row writes/mutation: **~1.1–2.2k msgs/s with 1 mutation per WS message** (saturates; ack p50 rises to ~1 s at 2,000 in flight). **Batching 10/txn: 6.7–10.5k mut/s. Batching 100/txn: 32.5k mut/s.** CPU (GraphQL analytics): **~166 µs per single-mutation message**, **~17–20 µs per mutation** inside a batch, so ~120–150 µs is fixed per event. | `evidence/x1-*` | Group commit (many mutations per event / per `transactionSync`) is a ~15× throughput lever. Design the shard runtime to coalesce queued mutations per turn. |
 | X2 | `await ctx.storage.sync()` after a write: **32–34 ms (p50) in MIA, 22 ms in EWR**. Client RTT: mutation − query = **~30 ms** p50 (178 vs 148). WS mutation vs WS ping without write: 167 vs 133 ms = **~33 ms**. | `evidence/r8-http.json`, `r8-ws-cold.json` | The output gate adds ~30 ms to every acknowledged write. Every round trip pays it unless acks are optimistic. |
-| R20 | (2026-12-21, #247) **A failed alarm invocation keeps the alarm it set and made durable**, after a throw, a CPU kill and a memory kill: it fires at its time with `retryCount` 0 and **replaces the platform's retry**. Unsynced, a kill loses it (and the marker). The platform retries a failed invocation that set nothing 6 times (delays doubling from ~2 s after a throw, ~6 s after a kill), then drops the alarm. In an alarm turn, marker + `setAlarm` + `sync()` p50 **78 ms** (meta-only `sync()` 15 ms; the alarm write is the cost), re-fire after a re-arm at `Date.now()` p50 94 ms: **~190 ms per turn**. | [`due-alarm-r20.md`](due-alarm-r20.md), `evidence/due-alarm-r20*` | Due indexes' marker + fallback alarm stand (§4.4); one turn ≈ 190 ms, 10,000 rows at `batch: 100` ≈ 19 s (§4.3). |
+| R20 | (2026-12-21, #247) **A failed alarm invocation keeps the alarm it set and made durable**, after a throw, a CPU kill and a memory kill: it fires at its time with `retryCount` 0 and **replaces the platform's retry**. Unsynced, a kill loses it (and the marker). The platform retries a failed invocation that set nothing 6 times (delays doubling from ~2 s after a throw, ~6 s after a kill), then drops the alarm. In an alarm turn, marker + `setAlarm` + `sync()` p50 **78 ms** (from a request: meta-only `sync()` 15 ms, with the `setAlarm` 103 ms; the alarm write is the cost), re-fire after a re-arm at `Date.now()` p50 94 ms: **~190 ms per turn** plus handlers. | [`due-alarm-r20.md`](due-alarm-r20.md), `evidence/due-alarm-r20*` | Due indexes' marker + fallback alarm stand (§4.4); one turn ≈ 190 ms + handlers, 10,000 rows at `batch: 100` ≥ 19 s (the alarm floor) + handler time (§4.3). |
 
 ---
 
@@ -229,8 +229,12 @@ run), every case, the numbers and the consequences are in [`due-alarm-r20.md`](d
   9.1, 18.9, 37.7, 70.3 s apart; after a CPU kill: 6.0, 8.0, 12.7, 22.0, 37.9, 72.9 s (a new instance each time). An
   alarm that survives (synced, or kept by a throw) replaces the retry entirely.
 - **Cost of a turn.** Marker + `setAlarm(+60 s)` + `sync()` in an alarm: p50 78 ms, p95 94 ms (n = 300, MIA and EWR);
-  the same meta write without the `setAlarm` from a request: p50 15 ms; with it: 103 ms. An alarm re-armed at
-  `Date.now()` starts again p50 94 ms later. One due-index turn ≈ 190 ms of wall time.
+  from a request, the same meta write without the `setAlarm`: p50 15 ms; with it: 103 ms (a meta-only `sync()` inside
+  an alarm was not measured). An alarm re-armed at `Date.now()` starts again p50 94 ms later. One due-index turn ≈
+  190 ms of wall time plus its handlers.
+- **Not measured.** A platform retry (`retryCount` ≥ 1) that sets an alarm and then dies, and whether a fallback-fired
+  invocation that dies with no alarm set gets a fresh budget of retries; a memory kill with no alarm set. The memory
+  kill is inferred (an allocation loop and a new instance), not reported by the platform.
 
 ## Implications to fold into PLAN.md
 

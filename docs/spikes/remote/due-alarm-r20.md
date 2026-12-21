@@ -80,11 +80,10 @@ time: far below R3/R5's shape and the envelope (OPERATIONS "Remote work").
 ## Results
 
 Run on 2026-12-21, 18:15–18:34 UTC, account `<ACCOUNT_ID>`, Worker `ember-bench-due-r20-bbe578` (`*.workers.dev`), from
-`ff5c7aae` (this branch's harness commit), client in Campinas (the Worker answered from VCP; the objects ran in MIA and
-EWR). `bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/due-alarm.ts remote`, under the heavy
+`ff5c7aae` (this branch's harness commit); the objects ran in MIA and EWR. `bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/due-alarm.ts remote`, under the heavy
 lock. **Valid: 0 invalid conditions**, one run, no case split, so no rerun. (The harness as run waited up to 240 s for
-an object's two chains and did not test the 120 s rule per chain; the rule holds on the evidence, `turnsFor100` 7.8–21.0 s
-per chain, and the harness now checks it.) The Miniflare smoke (`local`) passed before
+an object's two chains and did not test the 120 s rule per chain; the rule holds on the evidence, `turnsFor100` (the sum of a chain's
+99 gaps) 7.8–21.0 s per chain, and the harness now checks it.) The Miniflare smoke (`local`) passed before
 it. Evidence: [`evidence/due-alarm-r20.json`](evidence/due-alarm-r20.json) (every invocation, poll and sample, redacted)
 and [`evidence/due-alarm-r20-log.txt`](evidence/due-alarm-r20-log.txt).
 
@@ -97,7 +96,7 @@ Times are ms after the case armed the alarm; `R<n>`: the platform's retry with `
 | `throw-set-sync` (3) | fail @≈40 (sets +F, `sync()`), fail @20,040 (`isRetry` false, `retryCount` 0), ok @40,040 | **kept**, fired at its time ±1 ms; **no platform retry** |
 | `throw-set` (3) | the same, without the `sync()` | **kept** (as R5: a throwing alarm's writes commit) |
 | `cpu-set-sync` (3) | killed by the CPU limit @≈37, again @20,039, ok @40,039; a new instance after each kill | **kept**; **no platform retry** |
-| `oom-set-sync` (3) | killed by the memory limit @≈39, ok @20,039 | **kept**; no platform retry |
+| `oom-set-sync` (3) | killed @≈39 (the memory limit, inferred: the allocation loop and a new instance in the boot count; the platform gives no reason), ok @20,039 | **kept**; no platform retry |
 | `cpu-set` (3) | killed @≈35 after an **unsynced** `setAlarm(+F)` and marker; retried @5,772–6,286 as `R1`, ok | **lost**: the alarm, the marker and the `sets` row were all gone |
 
 So an alarm the failing invocation set and made durable with `sync()` survives a throw, a CPU kill and a memory kill,
@@ -132,35 +131,52 @@ Per object (MIA, MIA, EWR); `ms`: the timed write + `sync()`, `gap`: alarm start
 | `req-meta`: meta write + `sync()` from a request (X2's method) | **15 / 17 ms** | 16 / 15 / 8 | — |
 | `req-meta-alarm`: the same + `setAlarm(+60 s)` | **103 / 121 ms** | 112 / 103 / 75 | — |
 
-The meta write alone syncs in 8–16 ms (below X2's 22–34 ms, measured in November on bigger writes). **A `setAlarm` in
-the flush makes `sync()` wait 60–100 ms longer** (103 vs 15 ms): the alarm's durable write, not the SQL, is the cost.
+From a request, the meta write alone syncs in 8–16 ms (per-object p50s; below X2's 22–34 ms, measured in November on
+bigger writes). **A `setAlarm` in the flush makes `sync()` wait 60–100 ms longer** (103 vs 15 ms, both from a
+request): the alarm's durable write, not the SQL, is the cost. Inside an alarm turn only the full write was timed
+(marker + `setAlarm` + `sync()`, p50 78 ms); a meta-only `sync()` inside an alarm was not measured.
 And an alarm that re-arms at `Date.now()` fires again 76–106 ms later (the floor of a turn, as #413's `rearmSameTime`
 found once: 98 ms). So one turn of the design (§4.2: marker + fallback alarm + `sync()`, a batch, the re-arm) costs
-about **190 ms of wall time** at p50: 100 turns ≈ **16–21 s**, not §4.3's 5–7 s.
+about **190 ms of wall time** at p50: 100 turns ≈ **16–21 s** with empty handlers, not §4.3's 5–7 s. That is a floor;
+the handlers add their own time. Every sync object's boot id differs between the `/where` reads before and after the
+chains (`sync.objects` vs `sync.after` in the evidence): each got a new instance during the run, which likely explains
+the outliers (187 ms in the alarm, 298 ms gaps).
 
 ## Consequences for the design (`docs/design/due-indexes.md`)
 
-- **§4.4 stands as written.** The decision rule's first branch holds: the synced fallback alarm is kept after a throw,
-  a CPU kill and a memory kill, and fires at its time. It does better than §4.4 assumed: the platform does not retry an
-  invocation whose alarm survived it, which a `sync()`ed one always does (an unsynced one is lost with a kill and the
-  platform retries, `cpu-set`), so with §4.2's `sync()` the fallback is not a backstop "after the platform's retries
-  are spent" but the only wake after a crash, and each fallback-fired turn starts with a fresh retry budget. The maintenance fallback path
-  ("a meta time read by the hourly maintenance's arm") is not needed and is removed from §4.4.
+- **§4.4 stands.** The decision rule's first branch holds: the synced fallback alarm is kept after a throw, a CPU kill
+  and a memory kill, and fires at its time. It does better than §4.4 assumed: with an alarm present in storage after
+  the failed invocation (a `sync()`ed one always is; an unsynced one is lost with a kill and the platform retries,
+  `cpu-set`), the platform does not retry, so with §4.2's `sync()` the fallback is not a backstop "after the platform's
+  retries are spent" but the only wake after a crash. The maintenance fallback path ("a meta time read by the hourly
+  maintenance's arm") is not needed and is removed from §4.4.
+- **Not measured, inferred** (question 2's last part included): that a platform retry (`retryCount` ≥ 1) that sets and
+  syncs an alarm and then dies behaves the same, and that a fallback-fired invocation that dies with no alarm set gets
+  a fresh budget of 6 retries (its `retryCount` 0 suggests it). Probes for a later spike: that retry case, and a memory
+  kill with no alarm set.
 - **The `sync()` before any handler is required** (§4.2 step 2 already says so): without it, a kill loses the marker
   and the fallback alarm, and the crash is redelivered uncharged by the platform's retry (`cpu-set`).
-- **A crash now costs `DUE_FALLBACK_MS`** (60 s) before the next turn, not the platform's 2–6 s. A row that always
-  kills the isolate parks after at most ⌈log₂ batch⌉ + `maxAttempts` crashes (§5.3), about 12 min at the defaults.
+- **A crash costs the fallback's delay** before the next turn, not the platform's 2–6 s. At a flat `DUE_FALLBACK_MS`
+  (60 s), a row that always kills the isolate parks after up to ⌈log₂ batch⌉ + `maxAttempts` crashes (§5.3), about 12
+  min at the defaults; the design's revision 5 (from this spike's review) backs the fallback off instead, 2 s doubling
+  per consecutive crash up to 60 s.
 - **§4.3's numbers are replaced** (the decision rule's second branch: the in-alarm `sync()` p50 is 78 ms > 40 ms, and
   100 turns take 16–21 s > 7 s): a turn costs ~190 ms of wall time, half of it the alarm's own re-fire and half the
-  fallback alarm's write in the `sync()`; 10,000 due rows at `batch: 100` drain in about 19 s. §14's expected value
-  changes with it.
-- **An alternative this measurement makes cheaper, for the owner (approval point 4):** keep the marker in every turn
-  (a meta-only `sync()`, ~15 ms) but write the fallback alarm only in a turn that starts by finding a marker, i.e. the
-  turn after a crash. The first crash is then woken by the platform's retry (~6 s, measured), whose turn charges it and
-  sets the fallback before running anything, so every later crash in the chain is woken by the fallback. It would cut
-  a healthy turn to ~110 ms (100 turns ≈ 11 s) at the price of a second protocol path and one measurement it would
-  still need (a memory kill without an alarm set: is it retried like a CPU kill?). Not adopted here: §4.4 stays as
-  decided.
+  fallback alarm's write in the `sync()`; 10,000 due rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler
+  time. §14's expected value changes with it.
+- **A cheaper variant, deferred, not rejected (approval point 4's alternative, design §4.4):** keep the marker in every
+  turn (a meta-only `sync()`, 15 ms from a request) but write the fallback alarm only in a turn that starts by finding
+  a marker, i.e. the turn after a crash. The first crash is then woken by the platform's retry (~6 s, measured), whose
+  turn charges it and sets the fallback before running anything, and later crashes by the fallback. An estimated
+  ~110 ms per healthy turn (100 turns ≈ 11 s; not measured as such) at the price of a second protocol path. It changes
+  no format; before it: measure the meta-only `sync()` inside an alarm turn, a memory kill with no alarm set (retried
+  like a CPU kill?), and `setAlarm` at `retryCount` ≥ 1, and add the two-path protocol to the model with a seed.
+- **The bigger lever (approval point 3's measured alternative, after slice 2):** loop several batches inside one alarm
+  invocation; every batch after the first skips the re-fire and the fallback's write, about 170 of the 190 ms, at the
+  price of longer holds and a wider rollback on a crash.
+- **From this spike's review (the design's revision 5):** a kill rolls back every unsynced write (`cpu-set`), so a turn
+  with several batches loses all of them and the marker holds them all; the design charges nothing for such a marker
+  and runs its batches alone until one crashes alone.
 
 ## Resources created and deleted
 
