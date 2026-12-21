@@ -355,7 +355,7 @@ handler runs, it survives the crash (R5: writes made during a failing alarm are 
 set and made durable with `sync()` is kept after a thrown error, a kill by the CPU limit and a kill by the memory limit,
 and fires at its own time as a fresh invocation (`retryCount` 0). It replaces the platform's retry: the platform retries
 a failed invocation (6 times, the delay doubling from ~2 s after a throw and ~6 s after a kill, then it drops the
-alarm) only when the invocation set no alarm. So after a crash the fallback is the shard's one wake, `DUE_FALLBACK_MS`
+alarm) only when no alarm the invocation set survived it; a synced one always does. So, with step 2's `sync()`, after a crash the fallback is the shard's one wake, `DUE_FALLBACK_MS`
 later, each time with a fresh retry budget. Without the `sync()`, a kill loses the marker and the fallback alarm with
 every other unsynced write, and the platform's retry redelivers the batch uncharged: step 2's `sync()` before any
 handler is required, as §4.2 has it.

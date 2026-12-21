@@ -82,7 +82,9 @@ time: far below R3/R5's shape and the envelope (OPERATIONS "Remote work").
 Run on 2026-12-21, 18:15–18:34 UTC, account `<ACCOUNT_ID>`, Worker `ember-bench-due-r20-bbe578` (`*.workers.dev`), from
 `ff5c7aae` (this branch's harness commit), client in Campinas (the Worker answered from VCP; the objects ran in MIA and
 EWR). `bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/due-alarm.ts remote`, under the heavy
-lock. **Valid: 0 invalid conditions**, one run, no case split, so no rerun. The Miniflare smoke (`local`) passed before
+lock. **Valid: 0 invalid conditions**, one run, no case split, so no rerun. (The harness as run waited up to 240 s for
+an object's two chains and did not test the 120 s rule per chain; the rule holds on the evidence, `turnsFor100` 7.8–21.0 s
+per chain, and the harness now checks it.) The Miniflare smoke (`local`) passed before
 it. Evidence: [`evidence/due-alarm-r20.json`](evidence/due-alarm-r20.json) (every invocation, poll and sample, redacted)
 and [`evidence/due-alarm-r20-log.txt`](evidence/due-alarm-r20-log.txt).
 
@@ -98,9 +100,9 @@ Times are ms after the case armed the alarm; `R<n>`: the platform's retry with `
 | `oom-set-sync` (3) | killed by the memory limit @≈39, ok @20,039 | **kept**; no platform retry |
 | `cpu-set` (3) | killed @≈35 after an **unsynced** `setAlarm(+F)` and marker; retried @5,772–6,286 as `R1`, ok | **lost**: the alarm, the marker and the `sets` row were all gone |
 
-So an alarm the failing invocation set and made durable survives a throw, a CPU kill and a memory kill, fires at its
-own time as a fresh invocation (`isRetry` false, `retryCount` 0), and **replaces** the platform's retry: none of those
-twelve objects saw a retry. Without the `sync()`, a throw still keeps it (the writes commit as the handler returns), but
+So an alarm the failing invocation set and made durable with `sync()` survives a throw, a CPU kill and a memory kill,
+fires at its own time as a fresh invocation (`isRetry` false, `retryCount` 0), and **replaces** the platform's retry:
+none of those nine objects saw a retry (nor did the three `throw-set` objects, whose alarm a throw keeps unsynced). Without the `sync()`, a throw still keeps it (the writes commit as the handler returns), but
 a kill loses it with every other unsynced write, and the platform's retry is what comes back.
 
 ### 2. The platform's retries (nothing set by the failing invocation)
@@ -140,8 +142,9 @@ about **190 ms of wall time** at p50: 100 turns ≈ **16–21 s**, not §4.3's 5
 
 - **§4.4 stands as written.** The decision rule's first branch holds: the synced fallback alarm is kept after a throw,
   a CPU kill and a memory kill, and fires at its time. It does better than §4.4 assumed: the platform does not retry an
-  invocation that set an alarm, so the fallback is not a backstop "after the platform's retries are spent" but the only
-  wake after a crash, and each fallback-fired turn starts with a fresh retry budget. The maintenance fallback path
+  invocation whose alarm survived it, which a `sync()`ed one always does (an unsynced one is lost with a kill and the
+  platform retries, `cpu-set`), so with §4.2's `sync()` the fallback is not a backstop "after the platform's retries
+  are spent" but the only wake after a crash, and each fallback-fired turn starts with a fresh retry budget. The maintenance fallback path
   ("a meta time read by the hourly maintenance's arm") is not needed and is removed from §4.4.
 - **The `sync()` before any handler is required** (§4.2 step 2 already says so): without it, a kill loses the marker
   and the fallback alarm, and the crash is redelivered uncharged by the platform's retry (`cpu-set`).

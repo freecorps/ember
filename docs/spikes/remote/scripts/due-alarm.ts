@@ -77,6 +77,8 @@ async function syncCost() {
   for (const o of objs) where[o] = LOCAL ? { colo: "local" } : await call(`/where?o=${o}`);
   say("sync objects:", where);
   await Promise.all(objs.map((o, i) => call(`/arm?o=${o}`, { method: "POST", body: { kind: "turns", turns: TURNS, order: i % 2 ? ["turn-nosync", "turn-sync"] : ["turn-sync", "turn-nosync"] } })));
+  // Each object runs two chains (turn-sync, turn-nosync) of TURNS turns: the wait covers both at the plan's 120 s each;
+  // the plan's rule itself (100 turns within 120 s) is checked per chain below, from the samples.
   const deadline = Date.now() + 120_000 * 2;
   for (const o of objs) {
     for (;;) {
@@ -102,6 +104,7 @@ async function syncCost() {
     for (const v of ["turn-sync", "turn-nosync", "req-meta", "req-meta-alarm"]) {
       const rows = raw[o]!.filter((r) => r.variant === v);
       out.perObject[`${o}/${v}`] = { ms: summary(rows.filter((r) => r.ms !== null).map((r) => r.ms)), gap: summary(rows.filter((r) => r.gap !== null).map((r) => r.gap)), turnsFor100: rows.filter((r) => r.gap !== null).reduce((a, r) => a + r.gap, 0) };
+      if (v.startsWith("turn-") && out.perObject[`${o}/${v}`].turnsFor100 > 120_000) invalid(`sync chain ${o}/${v} took ${out.perObject[`${o}/${v}`].turnsFor100} ms for its turns (> 120 s)`);
     }
   }
   for (const v of ["turn-sync", "turn-nosync", "req-meta", "req-meta-alarm"]) {

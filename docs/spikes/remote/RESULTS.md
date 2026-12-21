@@ -224,9 +224,10 @@ run), every case, the numbers and the consequences are in [`due-alarm-r20.md`](d
   `setAlarm` the failing invocation made and synced survives a throw (synced or not), a CPU kill and a memory kill,
   and fires at its own time as a fresh invocation (`isRetry` false, `retryCount` 0). Unsynced, it is lost with a kill,
   with every other unsynced write.
-- **Retries.** The platform retries a failed invocation only when it set no alarm: 6 retries, then the alarm is
-  dropped (`getAlarm()` null). After a throw: 2.2, 4.4, 9.1, 18.9, 37.7, 70.3 s apart; after a CPU kill: 6.0, 8.0,
-  12.7, 22.0, 37.9, 72.9 s (a new instance each time). An alarm the invocation set replaces the retry entirely.
+- **Retries.** The platform retries a failed invocation only when no alarm it set survived it (none set, or an
+  unsynced one lost with a kill): 6 retries, then the alarm is dropped (`getAlarm()` null). After a throw: 2.2, 4.4,
+  9.1, 18.9, 37.7, 70.3 s apart; after a CPU kill: 6.0, 8.0, 12.7, 22.0, 37.9, 72.9 s (a new instance each time). An
+  alarm that survives (synced, or kept by a throw) replaces the retry entirely.
 - **Cost of a turn.** Marker + `setAlarm(+60 s)` + `sync()` in an alarm: p50 78 ms, p95 94 ms (n = 300, MIA and EWR);
   the same meta write without the `setAlarm` from a request: p50 15 ms; with it: 103 ms. An alarm re-armed at
   `Date.now()` starts again p50 94 ms later. One due-index turn ≈ 190 ms of wall time.
