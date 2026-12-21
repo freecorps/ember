@@ -392,6 +392,43 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     }
   });
 
+  it(`Auth commands (${ALLOWED.authCommands.removedBy}): one applyCommands per batch, from the alarm; 0 for a mutation that issues none`, async () => {
+    const hook = (globalThis as unknown as Record<symbol, unknown>)[SINGLETON_HOOK] as (kind: string, method: string) => unknown;
+    const issue = mutation({
+      args: { n: v.number() },
+      handler: (ctx: MutationCtx, a: { n: number }) => {
+        for (let i = 0; i < a.n; i++) ctx.authCommands.user.update([{ field: "id", value: `u${i}` }], { name: "x" });
+      },
+    });
+    const sent: Array<{ target: number; source: string; ids: string[] }> = [];
+    const commands: NonNullable<NonNullable<EmberConfig["auth"]>["commands"]> = {
+      // What `authStub` (packages/auth/src/stub.ts) does on the RPC; the real Auth DO's is counted in
+      // examples/files-auth-jobs/test/singletons.test.ts.
+      apply: async (_env, target, source, batch) => {
+        hook("auth", "applyCommands");
+        sent.push({ target, source, ids: batch.map((c) => c.id) });
+        return batch.map((c) => ({ id: c.id, ok: true as const }));
+      },
+    };
+    setEmberConfig({ ...config, functions: { ...(config.functions as Record<string, unknown>), guard: { issue } }, auth: { ...config.auth!, commands } });
+    try {
+      const shard = newShard();
+      await registered(shard);
+      const run = (k: number) => async () => expect((await api("mutation", { fn: "guard:issue", args: { n: k }, shard })).body).toMatchObject({ ok: true });
+      expect(await singletonCalls(run(3)), "3 commands: one batch").toEqual(ALLOWED.authCommands.expect);
+      expect(sent).toEqual([{ target: 0, source: shard, ids: [expect.any(String), expect.any(String), expect.any(String)] }]);
+      expect(await singletonCalls(run(0)), "warm, no command").toEqual(NONE);
+      await evict(shard);
+      expect(await singletonCalls(run(0)), "cold, the tables there and empty").toEqual(NONE);
+      // 33 commands: two batches of the pair, one after the other.
+      const one = ALLOWED.authCommands.expect;
+      expect(await singletonCalls(run(33)), "33 commands").toEqual({ counts: { ...one.counts, auth: 2 }, calls: [...one.calls, ...one.calls] });
+      expect(sent.map((s) => s.ids.length)).toEqual([3, 32, 1]);
+    } finally {
+      setEmberConfig(config);
+    }
+  });
+
   it(`admin endpoints (${ALLOWED.admin.removedBy})`, async () => {
     const res = await singletonCalls(async () => expect((await SELF.fetch("http://ember/api/_ember/crons", { headers: { authorization: "Bearer admin-secret" } })).status).toBe(200));
     expect(res).toEqual(ALLOWED.admin.expect);
