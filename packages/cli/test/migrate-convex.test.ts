@@ -114,6 +114,13 @@ describe("ember migrate convex: the fixture app", () => {
     }
   });
 
+  it("leaves no unused import behind in the helpers shared with actions and their callers (noUnusedLocals)", async () => {
+    const v = await verifyMigration(out, { compilerOptions: { customConditions: ["@freecorps/ember-source"], types: ["node"], noUnusedLocals: true } });
+    expect(v.codegenError).toBeUndefined();
+    const unused = v.diagnostics.filter((d) => /^(twins|lib\/session)\.ts:/.test(d));
+    expect(unused, v.diagnostics.join("\n")).toEqual([]);
+  });
+
   it("runs the converted functions in emberTest", async () => {
     const load = async (p: string) => (await import(pathToFileURL(join(out, p)).href)) as Record<string, unknown>;
     const schema = (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>;

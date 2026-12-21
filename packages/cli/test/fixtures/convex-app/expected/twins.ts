@@ -1,7 +1,7 @@
 // #238 items 5 and 7: queries and mutations calling helpers that actions call too, and WebCrypto helpers.
 import { v } from "@freecorps/ember-server";
 import { action, mutation, query } from "./_generated/server";
-import { callerToken, requireCaller, signBody, tokenHash, callerTokenSync, requireCallerSync } from "./lib/session";
+import { requireCaller, signBody, tokenHash, callerTokenSync, requireCallerSync } from "./lib/session";
 
 export const whoami = query({
   args: {},

@@ -493,7 +493,8 @@ export const act = action(async (ctx) => await mustBe(ctx));
     expect(lib).toContain("export const need = async (ctx: QueryCtx | ActionCtx) => {\n  const id = await who(ctx);");
     expect(lib).toContain("export const needSync = (ctx: QueryCtx) => {\n  const id = whoSync(ctx);");
     const a = r.outputs["a.ts"]!;
-    expect(a).toContain('import { need as mustBe, who, whoSync, needSync as mustBeSync } from "./lib/auth";');
+    // `who` has no use left in a.ts (both calls now use the copy): it leaves the import; `need` stays for the action.
+    expect(a).toContain('import { need as mustBe, whoSync, needSync as mustBeSync } from "./lib/auth";');
     expect(a).toContain("export const q = query((ctx) => [mustBeSync(ctx), auth.whoSync(ctx)]);");
     expect(a).toContain('const ids = ["a", "b"].map(() => whoSync(ctx));');
     expect(a).toContain("export const act = action(async (ctx) => await mustBe(ctx));");
@@ -501,6 +502,69 @@ export const act = action(async (ctx) => await mustBe(ctx));
     const twins = r.findings.filter((f) => f.code === "sync-twin");
     expect(twins.map((f) => `${f.file}:${f.line}`)).toEqual(["lib/auth.ts:3", "lib/auth.ts:6"]);
     expect(twins[0]!.message).toContain("`whoSync`, a synchronous copy for queries and mutations, was added after it (3 lines duplicated) and the 3 call sites in synchronous code use it");
+  });
+
+  // Gitar on #469: the original, which actions keep running, receives only the Ember API translations every function
+  // needs (here `ConvexError` → `errors.X`); the synchronous edits (async, await, Promise<T>) go to the copy alone.
+  const LATER = `import { ConvexError } from "convex/values";
+import type { MutationCtx, ActionCtx } from "../_generated/server";
+import { internal } from "../_generated/api";
+export async function later(ctx: MutationCtx | ActionCtx, id: string): Promise<string> {
+  const who = await ctx.auth.getUserIdentity();
+  if (!who) throw new ConvexError("UNAUTHENTICATED");
+  const ticket = await ctx.storage.generateUploadUrl();
+  await ctx.scheduler.runAfter(0, internal.a.work, { id, ticket });
+  return who.subject;
+}
+`;
+  const original = (text: string) => text.slice(text.indexOf("export async function later"), text.indexOf("\n}\n", text.indexOf("export async function later")) + 3);
+  const translated = original(LATER).replace('new ConvexError("UNAUTHENTICATED")', 'errors.Unauthenticated("UNAUTHENTICATED")');
+
+  it("the original keeps its text byte for byte but for the API translations; the copy alone becomes synchronous", () => {
+    const r = snippet({
+      "lib/later.ts": LATER,
+      "a.ts": `${HEAD}import { later } from "./lib/later";
+export const m = mutation(async (ctx) => await later(ctx, "x"));
+export const act = action(async (ctx) => await later(ctx, "y"));
+`,
+    });
+    const lib = r.outputs["lib/later.ts"]!;
+    expect(original(lib)).toBe(translated);
+    expect(lib).toContain(`export function laterSync(ctx: MutationCtx, id: string): string {
+  const who = ctx.auth.getUserIdentity();
+  if (!who) throw errors.Unauthenticated("UNAUTHENTICATED");
+  const ticket = ctx.storage.generateUploadUrl();
+  ctx.scheduler.runAfter(0, internal.a.work, { id, ticket });
+  return who.subject;
+}`);
+    expect(r.outputs["a.ts"]).toContain('import { later, laterSync } from "./lib/later";');
+    expect(r.findings.filter((f) => f.code === "upload-url").map((f) => `${f.file}:${f.line}`)).toEqual(["lib/later.ts:7"]);
+  });
+
+  it("negative: with no synchronous caller the helper gets no copy and no synchronous-code finding; only the API translations", () => {
+    const r = snippet({ "lib/later.ts": LATER, "a.ts": `${HEAD}import { later } from "./lib/later";\nexport const act = action(async (ctx) => await later(ctx, "y"));\n` });
+    const lib = r.outputs["lib/later.ts"]!;
+    expect(original(lib)).toBe(translated);
+    expect(lib).not.toContain("laterSync");
+    expect(r.findings.filter((f) => f.code === "upload-url" || f.code === "sync-twin" || f.code === "mixed-ctx")).toEqual([]);
+  });
+
+  it("a name every use of which now calls its copy leaves the import; one still used, or unused before, stays", () => {
+    const r = snippet({
+      "lib/auth.ts": LIB,
+      "a.ts": `${HEAD}import { need, who } from "./lib/auth";
+import { who as again } from "./lib/auth";
+export const q = query(async (ctx) => await need(ctx));
+export const r = query(async (ctx) => await who(ctx));
+`,
+      "b.ts": `${HEAD}import { who } from "./lib/auth";
+export const q = query(async (ctx) => await who(ctx));
+`,
+    });
+    const a = r.outputs["a.ts"]!;
+    expect(a).toContain('import { whoSync, needSync } from "./lib/auth";');
+    expect(a).toContain('import { who as again } from "./lib/auth";');
+    expect(r.outputs["b.ts"]).toContain('import { whoSync } from "./lib/auth";\nexport const q = query((ctx) => whoSync(ctx));');
   });
 
   it("only actions (or async code) call it: no copy, nothing to report", () => {

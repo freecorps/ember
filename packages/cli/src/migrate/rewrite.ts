@@ -169,8 +169,15 @@ export class FileRewriter {
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) this.cronCall(n, callee);
   }
 
+  /**
+   * Inside a function the output makes synchronous: the innermost candidate around `n` converts (`Analysis.converts`:
+   * not a mixed-ctx helper left as it is, whose body actions keep running asynchronously).
+   */
   private inSyncCode(n: ts.Node): boolean {
-    for (let p: ts.Node | undefined = n; p; p = p.parent) if (isFnNode(p) && this.a.candidates.has(p)) return true;
+    for (let p: ts.Node | undefined = n; p; p = p.parent) {
+      const c = isFnNode(p) ? this.a.candidates.get(p) : undefined;
+      if (c) return this.a.converts(c);
+    }
     return false;
   }
 
@@ -583,6 +590,28 @@ export class FileRewriter {
     const specsOf = (d: ts.ImportDeclaration): Spec[] =>
       keep.get(d) ??
       ((d.importClause!.namedBindings as ts.NamedImports).elements.map((s) => ({ imported: (s.propertyName ?? s.name).text, local: s.name.text, type: s.isTypeOnly || !!d.importClause!.isTypeOnly })) as Spec[]);
+    // A name whose every use now calls its synchronous copy (#238 item 5) leaves its import (the copy's name is added
+    // below): only names the renames emptied, never one that was unused already.
+    const emptied = new Set<ts.ImportSpecifier>();
+    for (const t of this.a.twins.values()) {
+      for (const r of t.refs) {
+        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(r.id)?.declarations?.[0] : undefined;
+        const sym = spec && ts.isImportSpecifier(spec) ? this.a.symbolOf(spec.name) : undefined;
+        if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
+      }
+    }
+    for (const spec of emptied) {
+      const d = spec.parent.parent.parent;
+      if (!ts.isImportDeclaration(d) || d.importClause?.name) continue;
+      const rest = specsOf(d).filter((x) => x.local !== spec.name.text);
+      const m = (d.moduleSpecifier as ts.StringLiteral).text;
+      if (rest.length) keep.set(d, rest);
+      else {
+        keep.delete(d);
+        if (!replaced.includes(d)) replaced.push(d);
+        if (existing.get(m) === d) existing.delete(m);
+      }
+    }
     const fresh: string[] = [];
     for (const [m, adds] of this.adds) {
       const d = existing.get(m);
