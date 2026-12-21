@@ -8,8 +8,10 @@
  * - a pending entry read as a conflict: the command's own crashed try makes it report one, and no home holds the key
  *   (U-final);
  * - the commit not needing its grant (c2's trigger bug, through a command), and the holder answering `free` without
- *   fencing: two homes hold the key (U1).
- * Under fifteen seconds.
+ *   fencing: two homes hold the key (U1);
+ * - a permanent failure written without re-checking the result (M1): with two tries of one command at once, the second
+ *   reads the first's active entry as a conflict and overwrites the command's own `ok` (U-final).
+ * Under twenty seconds.
  */
 import { describe, expect, it } from "vitest";
 import { explore } from "./checker.ts";
@@ -31,6 +33,12 @@ describe("#235 model U: uniqueness results through the directory", () => {
     expect(r.states).toBe(464_057);
     expect(r.counts).toEqual({ "aborts": 5_266, "cancel": 18_868, "checks": 42_894, "commits": 19_937, "confirm": 28_808, "conflicts": 6_710, "conflicts:pending": 11_292, "crashes": 6_782, "refusals": 3_408 });
   }, 300_000);
+  it("two tries of one command at once: the second's active conflict finds the first's result and keeps it", () => {
+    const r = run(CONFLICTS.resend);
+    expect(r.failing).toBeNull();
+    expect(r.states).toBe(25_267);
+    expect(r.counts).toEqual({ "aborts": 354, "cancel": 1_042, "checks": 2_923, "commits": 658, "confirm": 1_404, "conflicts:pending": 206, "conflicts:seen": 2, "crashes": 923, "refusals": 143 });
+  }, 60_000);
 });
 
 describe("#235 model U: seeded bugs, each caught", () => {
@@ -46,5 +54,10 @@ describe("#235 model U: seeded bugs, each caught", () => {
   it("the holder answering free without fencing: two homes hold the key", () => {
     const r = run(CONFLICTS.race, { freeWithoutFence: true });
     expect(r.failing?.violations[0]).toMatch(/^U1: A and B both hold K/);
+  }, 60_000);
+  it("a permanent failure written without re-checking the result: the command reports its own row as the conflict", () => {
+    const r = run(CONFLICTS.resend, { failNoRecheck: true });
+    expect(r.failing?.violations[0]).toBe("U-final: A holds K with the result conflict");
+    expect(r.failing!.path).toEqual(["try A", "try A", "reserve A/1", "grant A/1", "commit A#1"]);
   }, 60_000);
 });

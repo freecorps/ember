@@ -7,12 +7,16 @@
  * (U1, U2, liveness) at larger bounds; this one checks how a command reads its answers.
  *
  * **A home** holds, in SQLite, its grants (`g` granted, `f` fenced, `u` used), the binding of its row (the r it
- * committed with, when it holds K) and its command's result; in memory, the try in progress (its r, and whether its
- * grant arrived). A try sends `reserve(h, r)`; on `grant` it records the grant (outside any transaction) and may
- * commit (one transaction: the commit trigger needs the grant in `g`, marks it `u`, writes the binding and the result,
- * and queues `confirm`); a trigger refusal (the grant fenced meanwhile) ends the try; an answer `conflict` names the
- * entry's state: `active` is the command's result, `pending` ends the try only (the command is tried again). An
- * exogenous abort of a granted try fences its grant and queues `cancel`. A crash drops the try (its grant stays `g`).
+ * committed with, when it holds K) and its command's result (`seen`); in memory, the tries in progress (each its r,
+ * and whether its grant arrived). With `concurrent: 2` a command has two tries at once: the app shard resent it after a
+ * timeout while the first delivery was still preparing (§4.4). A try sends `reserve(h, r)`; on `grant` it records the
+ * grant (outside any transaction) and may commit (one transaction: it re-checks the result and, when one is there,
+ * ends the try; else the commit trigger needs the grant in `g`, marks it `u`, writes the binding and the result, and
+ * queues `confirm`); a trigger refusal (the grant fenced meanwhile) ends the try; an answer `conflict` names the
+ * entry's state: `active` is a permanent failure, written in a transaction that re-checks the result first and keeps
+ * one already there (M1: the command's own applied effect is never reported as its conflict), `pending` ends the try
+ * only (the command is tried again). An exogenous abort of a granted try fences its grant and queues `cancel`. A crash
+ * drops every try (their grants stay `g`).
  *
  * **D** holds the entry: none, or `(home, r)` pending or active. It answers a reserve with a grant (no entry, or the
  * entry is this `(h, r)`) or a conflict naming the entry's state; a confirm activates its pending entry, a cancel
@@ -20,7 +24,8 @@
  * answers `free`, in one atomic step; `held` activates, `free` clears the entry if it is still `(h, r)`.
  *
  * Invariants: **U1** (every step): at most one home holds K. **U-final** (from every state, completed with every fault
- * off): every command has its result; exactly one home holds K; every other command's result is `conflict`. So a
+ * off): every command has its result; exactly one home holds K and its result is `ok`; every other command's result is
+ * `conflict`. So a
  * conflict always names a real holder, and a crashed try never makes its own command report one.
  */
 import { clone, complete, type Counts, type Model, type Step, type Violation } from "./checker.ts";
@@ -32,6 +37,8 @@ export type ConflictsSeed = {
   noGrantCheck?: boolean;
   /** The holder answers `free` without fencing r. */
   freeWithoutFence?: boolean;
+  /** A permanent failure (an active conflict) is written without re-checking the result (M1). */
+  failNoRecheck?: boolean;
 };
 
 export interface ConflictsOptions {
@@ -43,13 +50,15 @@ export interface ConflictsOptions {
   abort?: number;
   /** D's checks at most. */
   checks: number;
+  /** Tries of one command in flight at once (default 1). */
+  concurrent?: number;
 }
 
 type Home = "A" | "B";
 type Msg =
   | { t: "reserve" | "grant" | "confirm" | "cancel" | "query" | "held" | "free"; h: Home; r: number }
   | { t: "conflict"; h: Home; r: number; active: boolean };
-type HomeState = { grants: Record<string, "g" | "f" | "u">; binding: number | null; result: "ok" | "conflict" | null; tries: number; try: { r: number; granted: boolean } | null; queue: Msg[] };
+type HomeState = { grants: Record<string, "g" | "f" | "u">; binding: number | null; result: "ok" | "conflict" | null; tries: number; runs: { r: number; granted: boolean }[]; queue: Msg[] };
 export interface State {
   homes: Record<Home, HomeState>;
   entry: { h: Home; r: number; active: boolean } | null;
@@ -61,7 +70,10 @@ export interface State {
 
 export function conflictsModel(o: ConflictsOptions, seed: ConflictsSeed = {}): Model<State> {
   const homes: Home[] = o.rival ? ["A", "B"] : ["A"];
-  const home = (): HomeState => ({ grants: {}, binding: null, result: null, tries: 0, try: null, queue: [] });
+  const concurrent = o.concurrent ?? 1;
+  const home = (): HomeState => ({ grants: {}, binding: null, result: null, tries: 0, runs: [], queue: [] });
+  // One try at a time keeps the step names of the jobs pinned before concurrent tries.
+  const tag = (h: Home, r: number) => (concurrent > 1 ? `${h}#${r}` : h);
   const initial = (): State => ({ homes: { A: home(), B: { ...home(), result: o.rival ? null : "conflict" } }, entry: null, rpc: [], nextR: 1, checks: 0, budget: { crash: o.crash ?? 0, abort: o.abort ?? 0 } });
 
   const check = (st: State, out: Violation[]) => {
@@ -69,54 +81,58 @@ export function conflictsModel(o: ConflictsOptions, seed: ConflictsSeed = {}): M
     if (holders.length > 1) out.push(`U1: ${holders.join(" and ")} both hold K`);
   };
   const step = (name: string, run: (x: State, c: Counts) => void, fault = false): Step<State> => ({ name, fault, run: (x, out, c) => (run(x, c), check(x, out)) });
-  const endTry = (x: State, h: Home) => {
+  const endTry = (x: State, h: Home, r: number) => {
     const hs = x.homes[h];
-    const r = hs.try!.r;
     if (hs.grants[r] === "g") {
       hs.grants[r] = "f";
       hs.queue.push({ t: "cancel", h, r });
     }
-    hs.try = null;
+    hs.runs = hs.runs.filter((t) => t.r !== r);
   };
 
   const enabled = (st: State, completing = false): Step<State>[] => {
     const steps: Step<State>[] = [];
     for (const h of homes) {
       const hs = st.homes[h];
-      if (hs.result === null && !hs.try && (completing || hs.tries < o.tries)) {
+      if (hs.result === null && hs.runs.length < concurrent && (completing || hs.tries < o.tries)) {
         steps.push(step(`try ${h}`, (x) => {
           const r = x.nextR++;
-          x.homes[h].try = { r, granted: false };
+          x.homes[h].runs.push({ r, granted: false });
           x.homes[h].tries++;
           x.rpc.push({ t: "reserve", h, r });
         }));
       }
-      const tr = hs.try;
-      if (tr?.granted) {
-        if (seed.noGrantCheck || hs.grants[tr.r] === "g") {
-          steps.push(step(`commit ${h}`, (x, c) => {
+      for (const tr of hs.runs) {
+        if (!tr.granted) continue;
+        if (hs.result !== null) {
+          steps.push(step(`commit ${tag(h, tr.r)}`, (x, c) => {
+            endTry(x, h, tr.r);
+            c["commits:seen"] = 1;
+          }));
+        } else if (seed.noGrantCheck || hs.grants[tr.r] === "g") {
+          steps.push(step(`commit ${tag(h, tr.r)}`, (x, c) => {
             const y = x.homes[h];
             y.grants[tr.r] = "u";
             y.binding = tr.r;
             y.result = "ok";
             y.queue.push({ t: "confirm", h, r: tr.r });
-            y.try = null;
+            y.runs = y.runs.filter((t) => t.r !== tr.r);
             c["commits"] = 1;
           }));
         } else {
-          steps.push(step(`refused ${h}`, (x, c) => {
-            endTry(x, h);
+          steps.push(step(`refused ${tag(h, tr.r)}`, (x, c) => {
+            endTry(x, h, tr.r);
             c["refusals"] = 1;
           }));
         }
-        if (st.budget.abort > 0) steps.push(step(`abort ${h}`, (x, c) => {
-          endTry(x, h);
+        if (st.budget.abort > 0) steps.push(step(`abort ${tag(h, tr.r)}`, (x, c) => {
+          endTry(x, h, tr.r);
           x.budget.abort--;
           c["aborts"] = 1;
         }, true));
       }
-      if (tr && st.budget.crash > 0) steps.push(step(`crash ${h}`, (x, c) => {
-        x.homes[h].try = null;
+      if (hs.runs.length && st.budget.crash > 0) steps.push(step(`crash ${h}`, (x, c) => {
+        x.homes[h].runs = [];
         x.budget.crash--;
         c["crashes"] = 1;
       }, true));
@@ -146,19 +162,24 @@ export function conflictsModel(o: ConflictsOptions, seed: ConflictsSeed = {}): M
             else x.rpc.push({ t: "conflict", h: m.h, r: m.r, active: e.active });
             break;
           }
-          case "grant":
-            if (hs.try?.r === m.r) {
+          case "grant": {
+            const tr = hs.runs.find((t) => t.r === m.r);
+            if (tr) {
               if (hs.grants[m.r] === undefined) hs.grants[m.r] = "g";
-              hs.try.granted = true;
+              tr.granted = true;
             }
             break;
+          }
           case "conflict":
-            if (hs.try?.r === m.r) {
+            if (hs.runs.some((t) => t.r === m.r)) {
               if (m.active || seed.pendingIsConflict) {
-                hs.result = "conflict";
-                c["conflicts"] = 1;
+                // The permanent failure's transaction: the result already there (this command's own commit) stays.
+                if (hs.result === null || seed.failNoRecheck) {
+                  hs.result = "conflict";
+                  c["conflicts"] = 1;
+                } else c["conflicts:seen"] = 1;
               } else c["conflicts:pending"] = 1;
-              endTry(x, m.h);
+              endTry(x, m.h, m.r);
             }
             break;
           case "query":
@@ -196,6 +217,7 @@ export function conflictsModel(o: ConflictsOptions, seed: ConflictsSeed = {}): M
     if (out.length) return out;
     const holders = homes.filter((h) => st.homes[h].binding !== null);
     if (holders.length !== 1) return [`U-final: ${holders.length} homes hold K (results ${homes.map((h) => `${h} ${st.homes[h].result}`).join(", ")})`];
+    if (st.homes[holders[0]!].result !== "ok") return [`U-final: ${holders[0]} holds K with the result ${st.homes[holders[0]!].result}`];
     for (const h of homes) if (st.homes[h].binding === null && st.homes[h].result !== "conflict") return [`U-final: ${h} ends with ${st.homes[h].result}`];
     return [];
   };

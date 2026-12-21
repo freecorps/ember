@@ -6,6 +6,7 @@
 import type { CommandsOptions } from "./commands.ts";
 import type { ConflictsOptions } from "./conflicts.ts";
 import type { SessionsOptions } from "./sessions.ts";
+import type { TenantOptions } from "./tenant.ts";
 
 /** Model C: command delivery, exactly once and in order. */
 export const COMMANDS = {
@@ -17,6 +18,13 @@ export const COMMANDS = {
   redirect: { script: ["D", "A"], batch: 2, sends: 4, crashS: 1, crashAuth: 1, lose: 1 },
   /** Two keyed commands, redirected, with the app shard's restore anywhere. */
   redirectRestore: { script: ["D", "D"], batch: 1, sends: 4, restore: true, lose: 1 },
+  /** A keyed command while its key's binding moves H → G → H (each through pending), a lost answer: `notHeld`. */
+  move: { script: ["D"], batch: 1, sends: 5, moves: 2, lose: 1 },
+  /**
+   * A keyed command, one send in flight, the binding moving twice, the app shard restored anywhere: a stale `notHeld`
+   * against D's newer redirect (its compare-and-set), a holder without the bid, D's cache lost to the restore.
+   */
+  moveRestore: { script: ["D"], batch: 1, sends: 5, moves: 2, restore: true, inflight: 1 },
 } satisfies Record<string, CommandsOptions>;
 
 /** Model U: uniqueness results through the directory. */
@@ -25,6 +33,8 @@ export const CONFLICTS = {
   alone: { rival: false, tries: 3, crash: 1, abort: 1, checks: 2 },
   /** Two commands for one key on two homes: exactly one holds it, the other reports the conflict. */
   race: { rival: true, tries: 2, crash: 1, abort: 1, checks: 2 },
+  /** One command alone, two of its tries at once (a resend while the first delivery prepares): M1's re-check. */
+  resend: { rival: false, tries: 3, crash: 1, abort: 1, checks: 2, concurrent: 2 },
 } satisfies Record<string, ConflictsOptions>;
 
 /** Model E: session events (auth-sharding.md §10.1's R17–R19, D-89) with #396's lineage. */
@@ -44,3 +54,15 @@ export const SESSIONS = {
   /** Both restored in either order, anywhere: #396's double-restore residual (the audit's answers erased by the Auth restore). */
   doubleRestore: { script: ["V+a", "U+b"], batch: 1, appRestore: true, authRestore: true },
 } satisfies Record<string, SessionsOptions>;
+
+/** Model T: what the Auth shard checks, and against what (one job per group of commands keeps each small). */
+export const TENANT = {
+  /** Org-tier rows and their fields: X's own, Y's, a reparent, a system-only field, the same from `global:main`. */
+  rows: { commands: ["X updates mY", "X moves mX to Y", "X updates mX", "X renames X", "X sets X's stripeCustomerId", "main updates mY", "main sets X's stripeCustomerId"] },
+  /** Member and team member creates, and a user row written by org authority without the opt-in (M3). */
+  members: { commands: ["X creates member(X, W)", "X updates W", "X creates member(Y, W)", "X adds U to tY"] },
+  /** Sessions' active org and team, from the user and from org authority, against U's removal from X (B1). */
+  sessions: { commands: ["U points sU at X/tX", "U points sU at Y", "U points sU at X/tY", "X clears sU", "X clears sW", "X points sU at Y"], removal: true },
+  /** `ember.commands.orgUserWrites` on: user rows written while a member, against the removal; M3's documented consequence. */
+  optIn: { commands: ["X updates U", "X creates member(X, W)", "X updates W"], optIn: true, removal: true },
+} satisfies Record<string, TenantOptions>;

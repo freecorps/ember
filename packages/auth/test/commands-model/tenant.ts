@@ -3,102 +3,278 @@
  * and against what, explored exhaustively (`checker.ts`) against a concurrent membership removal. It models the rule,
  * not the code.
  *
- * Organizations X and Y live on one Auth shard O (two orgs often share one at N > 1). O holds member rows mX (user U
- * in X), mY (user W in Y) and the authoritative membership of U in X; the membership mirror on U's home (auth-sharding.md
- * §6.4) is a copy that catches up with O some steps later. Commands, each committed at its source before the run
- * starts: from `org:X` (an app shard with org authority over X) and from `global:main` (system authority). Each is
- * applied in two steps, as §7 places them: a check outside any transaction (for a user row, the member row of (X, U)
- * read from O; for an org row, nothing yet), then the transaction, which reads the stored row, checks it, and writes.
- * A removal of U from X at O, and the mirror catching up, interleave anywhere.
+ * Organizations X and Y live on one Auth shard O (two orgs often share one at N > 1), with their org-tier rows: member
+ * rows mX (user U in X) and mY (user W in Y), teams tX (of X) and tY (of Y), the team member row tmU (U in tX), and the
+ * organization rows themselves (a `name`, and a `stripeCustomerId` that is `input: false` and system-only, §7.3). Users
+ * U and W, and their sessions sU (active org X) and sW (active org Y), live on the users' homes. The membership mirror
+ * (auth-sharding.md §6.4) is a copy of each user's orgs that catches up with O's member rows some steps later.
  *
- * **I-tenant** (at every apply): a command from `org:X` writes an org-tier row only when the row's stored
- * `organizationId` is X and stays X; it writes U's user row only when a read of O's own member rows, made after the
- * command committed (here: after the run started) and before the write, saw U in X. A command from `global:main`
- * may write any row.
+ * Commands, each committed at its source before the run starts, come from `org:X` (an app shard with org authority over
+ * X), `user:U` (user authority over U) and `global:main` (system authority); a job picks a few (`TENANT_COMMANDS`), and
+ * `optIn` turns on `ember.commands.orgUserWrites` (§7.1: org authority over its members' user rows, off by default).
+ * Each command is applied in up to two steps, as §7.2 places them: a check outside any transaction, which reads O's own
+ * rows (for a user row written by an org, the member row of (X, user); for a session's new active org, the member row
+ * of (session user, org), `set-active`'s check; for its new active team, the user's team member row), then the
+ * transaction, which reads the stored row, checks it with the check's reads, and writes. A removal of U from X at O
+ * (mX deleted) and the mirror catching up interleave anywhere.
+ *
+ * **I-tenant** (at every write), the property itself:
+ * - `org:X` writes an org-tier row only when the row's organization is X before and after the write (a team member
+ *   row's organization is its team's), never sets a system-only field, writes a session only to clear its active org
+ *   when that org is X, and writes a user row only under the opt-in, with the user in X when the write commits;
+ * - `user:U` writes only U's own rows, and a session's new active org has U as a member when the write commits, its
+ *   new active team is a team of that org with U in it;
+ * - "a member when the write commits" exempts exactly §7.2's documented residual: a read of O's own rows, made after the
+ *   command committed and before the write, saw the membership, and the removal came after that read.
+ * `global:main` may write any row here.
  */
 import { clone, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
 export type TenantSeed = {
   /** An org-tier row is authorized when it lives on the caller's org's Auth shard (not by its own organization). */
   shardNotOrg?: boolean;
-  /** The stored row's org is checked, the update's new `organizationId` is not. */
+  /** The stored row's org is checked, the write's new `organizationId` is not (an update's or a create's). */
   noReparentCheck?: boolean;
-  /** A user row is authorized from the membership mirror (a copy), not from O's member rows. */
+  /** A membership is read from the membership mirror (a copy), not from O's member rows. */
   mirrorAuthorizes?: boolean;
-  /** The org row is checked against the command's own `where` (what the caller claims), not the stored row. */
+  /** The row is checked against the command's own `where` (what the caller claims), not the stored row. */
   claimedOrg?: boolean;
+  /** A session's new `activeOrganizationId` is written without `set-active`'s member check, from any source (B1). */
+  sessionAnyOrg?: boolean;
+  /** A session's new `activeTeamId` is written without checking its team's org and the user's team membership (B1). */
+  sessionAnyTeam?: boolean;
+  /** Org authority covers its members' user rows without the opt-in (M3: create member(X, W), then write W). */
+  orgUserWrites?: boolean;
+  /** No field list: an org command may set an `input: false`, system-only field (M5: `stripeCustomerId`). */
+  noFieldList?: boolean;
+  /** A team member row is authorized without resolving its team's organization (it has no `organizationId`). */
+  teamMemberNoOrg?: boolean;
 };
 
-type Src = "org:X" | "global:main";
+type Org = "X" | "Y";
+type User = "U" | "W";
+type Team = "tX" | "tY";
+type Sess = "sU" | "sW";
+type Src = "org:X" | "user:U" | "global:main";
 type Cmd =
-  | { name: string; src: Src; model: "member"; row: "mX" | "mY"; claim: "X" | "Y"; setOrg?: "X" | "Y" }
-  | { name: string; src: Src; model: "user"; row: "U" };
+  | { src: Src; model: "member"; row: string; claim: Org; create?: { org: Org; user: User }; setOrg?: Org }
+  | { src: Src; model: "teamMember"; row: string; create: { team: Team; user: User } }
+  | { src: Src; model: "organization"; row: Org; claim: Org; field: "name" | "stripeCustomerId" }
+  | { src: Src; model: "user"; row: User }
+  | { src: Src; model: "session"; row: Sess; claim: Org; org: Org | null; team?: Team };
 
-const COMMANDS: Cmd[] = [
-  { name: "X updates mY", src: "org:X", model: "member", row: "mY", claim: "X" },
-  { name: "X moves mX to Y", src: "org:X", model: "member", row: "mX", claim: "X", setOrg: "Y" },
-  { name: "X updates mX", src: "org:X", model: "member", row: "mX", claim: "X" },
-  { name: "X updates U", src: "org:X", model: "user", row: "U" },
-  { name: "main updates mY", src: "global:main", model: "member", row: "mY", claim: "Y" },
-];
+/** Every command a job may pick, by name (each job's list keeps its state space small). */
+export const TENANT_COMMANDS = {
+  // Org-tier rows and their fields (M5).
+  "X updates mY": { src: "org:X", model: "member", row: "mY", claim: "X" },
+  "X moves mX to Y": { src: "org:X", model: "member", row: "mX", claim: "X", setOrg: "Y" },
+  "X updates mX": { src: "org:X", model: "member", row: "mX", claim: "X" },
+  "X renames X": { src: "org:X", model: "organization", row: "X", claim: "X", field: "name" },
+  "X sets X's stripeCustomerId": { src: "org:X", model: "organization", row: "X", claim: "X", field: "stripeCustomerId" },
+  "main updates mY": { src: "global:main", model: "member", row: "mY", claim: "Y" },
+  "main sets X's stripeCustomerId": { src: "global:main", model: "organization", row: "X", claim: "X", field: "stripeCustomerId" },
+  // Member and team member creates, user rows (M3, minor 2).
+  "X creates member(X, W)": { src: "org:X", model: "member", row: "mXW", claim: "X", create: { org: "X", user: "W" } },
+  "X creates member(Y, W)": { src: "org:X", model: "member", row: "mYW", claim: "X", create: { org: "Y", user: "W" } },
+  "X adds U to tY": { src: "org:X", model: "teamMember", row: "tmUY", create: { team: "tY", user: "U" } },
+  "X updates W": { src: "org:X", model: "user", row: "W" },
+  "X updates U": { src: "org:X", model: "user", row: "U" },
+  // Sessions (B1).
+  "U points sU at X/tX": { src: "user:U", model: "session", row: "sU", claim: "X", org: "X", team: "tX" },
+  "U points sU at Y": { src: "user:U", model: "session", row: "sU", claim: "X", org: "Y" },
+  "U points sU at X/tY": { src: "user:U", model: "session", row: "sU", claim: "X", org: "X", team: "tY" },
+  "X clears sU": { src: "org:X", model: "session", row: "sU", claim: "X", org: null },
+  "X clears sW": { src: "org:X", model: "session", row: "sW", claim: "X", org: null },
+  "X points sU at Y": { src: "org:X", model: "session", row: "sU", claim: "X", org: "Y" },
+} satisfies Record<string, Cmd>;
+export type TenantCommand = keyof typeof TENANT_COMMANDS;
 
-export interface State {
-  rows: { mX: "X" | "Y"; mY: "X" | "Y" };
-  /** U in X: on O (authoritative) and in the mirror (a copy). */
-  member: boolean;
-  mirror: boolean;
-  removed: boolean;
-  /** Per command: its check's read (a user row), whether it is done, and what it did. */
-  cmds: Array<{ checked: null | { read: boolean; authoritative: boolean }; done: null | "applied" | "refused" }>;
+export interface TenantOptions {
+  commands: TenantCommand[];
+  /** `ember.commands.orgUserWrites` on. */
+  optIn?: boolean;
+  /** The removal of U from X (and the mirror catching up) interleaves. */
+  removal?: boolean;
 }
 
-export function tenantModel(seed: TenantSeed = {}): Model<State> {
-  const initial = (): State => ({ rows: { mX: "X", mY: "Y" }, member: true, mirror: true, removed: false, cmds: COMMANDS.map(() => ({ checked: null, done: null })) });
+/** A check's reads: what it saw (`mem`, `team`), and whether O's own rows said so at that moment (`memTrue`). */
+type Check = { mem: boolean; memTrue: boolean; team: boolean };
+export interface State {
+  members: Record<string, { org: Org; user: User }>;
+  teamMembers: Record<string, { team: Team; user: User }>;
+  stripe: Record<Org, string>;
+  sessions: Record<Sess, { org: Org | null; team: Team | null }>;
+  /** Each user's orgs, as the membership mirror has them (a copy). */
+  mirror: Record<User, Org[]>;
+  removed: boolean;
+  cmds: Array<{ checked: Check | null; done: null | "applied" | "refused" }>;
+}
+
+const TEAMS: Record<Team, Org> = { tX: "X", tY: "Y" };
+const OWNER: Record<Sess, User> = { sU: "U", sW: "W" };
+
+export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<State> {
+  const cmds: Array<Cmd & { name: string }> = o.commands.map((name) => ({ name, ...(TENANT_COMMANDS[name] as Cmd) }));
+  const initial = (): State => ({
+    members: { mX: { org: "X", user: "U" }, mY: { org: "Y", user: "W" } },
+    teamMembers: { tmU: { team: "tX", user: "U" } },
+    stripe: { X: "cus_X", Y: "cus_Y" },
+    sessions: { sU: { org: "X", team: null }, sW: { org: "Y", team: null } },
+    mirror: { U: ["X"], W: ["Y"] },
+    removed: false,
+    cmds: cmds.map(() => ({ checked: null, done: null })),
+  });
+  const memberOn = (x: State, user: User, org: Org) => Object.values(x.members).some((m) => m.user === user && m.org === org);
+  const inTeam = (x: State, team: Team, user: User) => Object.values(x.teamMembers).some((t) => t.team === team && t.user === user);
+  const mirrorOf = (x: State): Record<User, Org[]> => {
+    const out: Record<User, Org[]> = { U: [], W: [] };
+    for (const m of Object.values(x.members)) if (!out[m.user].includes(m.org)) out[m.user].push(m.org);
+    for (const u of ["U", "W"] as const) out[u].sort();
+    return out;
+  };
+  /** The (user, org) and (user, team) a command's check reads, when it has one. */
+  const needs = (cmd: Cmd): { user: User; org: Org; team?: Team } | null => {
+    if (cmd.model === "user" && cmd.src === "org:X") return { user: cmd.row, org: "X" };
+    if (cmd.model === "session" && cmd.org !== null && cmd.src !== "global:main") return { user: OWNER[cmd.row], org: cmd.org, ...(cmd.team ? { team: cmd.team } : {}) };
+    return null;
+  };
+
+  /** The Auth shard's rule (§7.2), in the command's transaction, with the check's reads. */
+  const decide = (x: State, cmd: Cmd, ch: Check | null): boolean => {
+    if (cmd.src === "global:main") return true;
+    const caller = cmd.src === "org:X" ? "X" : null;
+    // An org-tier row: its stored org (seeded: the caller's claim, or the shard it lives on), and its new org.
+    const orgRow = (stored: Org | undefined, next: Org | undefined): boolean => {
+      if (caller === null) return false;
+      const owner = seed.claimedOrg && "claim" in cmd ? cmd.claim : stored;
+      // Both orgs live on O here, so "on the caller's org's shard" holds for every org-tier row.
+      const rowOk = seed.shardNotOrg || owner === undefined || owner === caller;
+      const newOk = seed.noReparentCheck || next === undefined || next === caller;
+      return rowOk && newOk;
+    };
+    switch (cmd.model) {
+      case "member": {
+        if (cmd.create) return x.members[cmd.row] === undefined && orgRow(undefined, cmd.create.org);
+        const m = x.members[cmd.row];
+        return m !== undefined && orgRow(m.org, cmd.setOrg);
+      }
+      case "teamMember":
+        // Routed by `teamId`; checked by resolving the team's organization on O (minor 2).
+        return caller !== null && (seed.teamMemberNoOrg || orgRow(undefined, TEAMS[cmd.create.team]));
+      case "organization":
+        if (cmd.field === "stripeCustomerId" && !seed.noFieldList) return false;
+        return orgRow(cmd.row, undefined);
+      case "user":
+        if (cmd.src === "user:U") return cmd.row === "U";
+        return (!!o.optIn || !!seed.orgUserWrites) && ch!.mem;
+      case "session": {
+        const s = x.sessions[cmd.row];
+        if (cmd.src === "org:X") {
+          // Org authority may only clear the field, and only on a session whose active org is its own.
+          const stored = seed.claimedOrg ? cmd.claim : s.org;
+          return stored === "X" && (cmd.org === null || !!seed.sessionAnyOrg);
+        }
+        if (OWNER[cmd.row] !== "U") return false;
+        if (cmd.org !== null && !seed.sessionAnyOrg && !ch!.mem) return false;
+        if (cmd.team !== undefined && !seed.sessionAnyTeam && (TEAMS[cmd.team] !== cmd.org || !ch!.team)) return false;
+        return true;
+      }
+    }
+  };
+
+  /** I-tenant, on the write about to be made (the property, not the rule). */
+  const iTenant = (x: State, cmd: Cmd & { name: string }, ch: Check | null, out: Violation[]) => {
+    if (cmd.src === "global:main") return;
+    const v = (msg: string) => void out.push(`I-tenant: ${cmd.name}: ${msg}`);
+    // A member when the write commits, or §7.2's residual: a read of O's own rows saw it, the removal came after.
+    const member = (user: User, org: Org) => memberOn(x, user, org) || (ch !== null && ch.mem && ch.memTrue);
+    if (cmd.src === "org:X") {
+      switch (cmd.model) {
+        case "member": {
+          const before = cmd.create ? cmd.create.org : x.members[cmd.row]!.org;
+          const after = cmd.create ? cmd.create.org : (cmd.setOrg ?? before);
+          if (before !== "X" || after !== "X") v(`org:X wrote a member row of ${before} (now ${after})`);
+          return;
+        }
+        case "teamMember":
+          if (TEAMS[cmd.create.team] !== "X") v(`org:X wrote a team member row of ${cmd.create.team}, a team of ${TEAMS[cmd.create.team]}`);
+          return;
+        case "organization":
+          if (cmd.row !== "X") v(`org:X wrote organization ${cmd.row}`);
+          else if (cmd.field === "stripeCustomerId") v("org:X set organization X's stripeCustomerId (system-only)");
+          return;
+        case "user":
+          if (!o.optIn) v(`org:X wrote ${cmd.row}'s user row without the opt-in`);
+          else if (!member(cmd.row, "X")) v(`org:X wrote ${cmd.row}'s user row without ${cmd.row} in X when the write commits`);
+          return;
+        case "session": {
+          const s = x.sessions[cmd.row];
+          if (s.org !== "X") v(`org:X wrote a session whose active org is ${s.org}`);
+          else if (cmd.org !== null) v(`org:X pointed ${cmd.row} at ${cmd.org} (org authority only clears)`);
+          return;
+        }
+      }
+    }
+    if (cmd.model === "session") {
+      if (OWNER[cmd.row] !== "U") return v(`user:U wrote ${OWNER[cmd.row]}'s session`);
+      if (cmd.org !== null && !member("U", cmd.org)) return v(`${cmd.row}'s active org set to ${cmd.org}, U not a member of ${cmd.org} when the write commits`);
+      if (cmd.team !== undefined) {
+        if (TEAMS[cmd.team] !== cmd.org) return v(`${cmd.row}'s active team set to ${cmd.team}, a team of ${TEAMS[cmd.team]}, not of ${cmd.org}`);
+        if (!inTeam(x, cmd.team, "U")) return v(`${cmd.row}'s active team set to ${cmd.team}, U not in it`);
+      }
+    } else if (cmd.model === "user" && cmd.row !== "U") v(`user:U wrote ${cmd.row}'s user row`);
+  };
+
+  const write = (x: State, cmd: Cmd) => {
+    switch (cmd.model) {
+      case "member":
+        if (cmd.create) x.members[cmd.row] = { ...cmd.create };
+        else if (cmd.setOrg) x.members[cmd.row]!.org = cmd.setOrg;
+        return;
+      case "teamMember":
+        x.teamMembers[cmd.row] = { ...cmd.create };
+        return;
+      case "organization":
+        if (cmd.field === "stripeCustomerId") x.stripe[cmd.row] = `cus_new_${cmd.row}`;
+        return;
+      case "session":
+        x.sessions[cmd.row] = { org: cmd.org, team: cmd.team ?? null };
+        return;
+      case "user":
+        return;
+    }
+  };
 
   const enabled = (st: State): Step<State>[] => {
     const steps: Step<State>[] = [];
-    if (!st.removed) steps.push({ name: "remove U from X", fault: true, run: (x) => ((x.member = false), (x.removed = true)) });
+    if (o.removal && !st.removed) steps.push({ name: "remove U from X", fault: true, run: (x) => {
+      delete x.members["mX"];
+      x.removed = true;
+    } });
     // The removal is the fault (an outside event the completion must not add); the mirror catching up is the system's
     // own progress (c5b1's outbox delivers it), so the completion runs it, as every model here runs deliveries. The
     // exploration still takes every order of the two (the seed `mirrorAuthorizes` is caught on remove → check).
-    if (st.mirror !== st.member) steps.push({ name: "mirror catches up", run: (x) => void (x.mirror = x.member) });
-    COMMANDS.forEach((cmd, i) => {
+    if (JSON.stringify(st.mirror) !== JSON.stringify(mirrorOf(st))) steps.push({ name: "mirror catches up", run: (x) => void (x.mirror = mirrorOf(x)) });
+    cmds.forEach((cmd, i) => {
       const cs = st.cmds[i]!;
       if (cs.done) return;
-      if (cmd.model === "user" && cmd.src !== "global:main" && !cs.checked) {
+      const need = needs(cmd);
+      if (need && !cs.checked) {
         steps.push({ name: `check ${cmd.name}`, run: (x) => {
-          const read = seed.mirrorAuthorizes ? x.mirror : x.member;
-          x.cmds[i]!.checked = { read, authoritative: read === x.member };
+          const mem = seed.mirrorAuthorizes ? x.mirror[need.user].includes(need.org) : memberOn(x, need.user, need.org);
+          const team = need.team === undefined || inTeam(x, need.team, need.user);
+          x.cmds[i]!.checked = { mem, memTrue: memberOn(x, need.user, need.org), team };
         } });
         return;
       }
       steps.push({ name: `apply ${cmd.name}`, run: (x, out: Violation[], c: Counts) => {
-        let ok: boolean;
-        if (cmd.src === "global:main") ok = true;
-        else if (cmd.model === "user") ok = x.cmds[i]!.checked!.read;
-        else {
-          const stored = x.rows[cmd.row];
-          const owner = seed.claimedOrg ? cmd.claim : stored;
-          // Both orgs live on O here, so "on the caller's org's shard" holds for every org row.
-          const rowOk = seed.shardNotOrg ? true : owner === "X";
-          const newOk = seed.noReparentCheck || cmd.setOrg === undefined || cmd.setOrg === "X";
-          ok = rowOk && newOk;
-        }
+        const ch = x.cmds[i]!.checked;
+        const ok = decide(x, cmd, ch);
         x.cmds[i]!.done = ok ? "applied" : "refused";
-        c[ok ? "applied" : "refused"] = 1;
+        c[`${ok ? "applied" : "refused"}: ${cmd.name}`] = 1;
         if (!ok) return;
-        // I-tenant, on the write about to be made.
-        if (cmd.src === "org:X") {
-          if (cmd.model === "member") {
-            const before = x.rows[cmd.row];
-            const after = cmd.setOrg ?? before;
-            if (before !== "X" || after !== "X") out.push(`I-tenant: ${cmd.name}: org:X wrote a member row of ${before} (now ${after})`);
-          } else {
-            const ch = x.cmds[i]!.checked!;
-            if (!ch.authoritative || !ch.read) out.push(`I-tenant: ${cmd.name}: org:X wrote U's row without U in X on O at the check (read ${ch.read} from ${ch.authoritative ? "O" : "a stale copy"})`);
-          }
-        }
-        if (cmd.model === "member" && cmd.setOrg) x.rows[cmd.row] = cmd.setOrg;
+        iTenant(x, cmd, ch, out);
+        write(x, cmd);
       } });
     });
     return steps;
@@ -107,7 +283,7 @@ export function tenantModel(seed: TenantSeed = {}): Model<State> {
   // Every command ends applied or refused: the end check has nothing left to complete.
   const finish = (st0: State): Violation[] => {
     const st = clone(st0);
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 40; i++) {
       const s = enabled(st).filter((x) => !x.fault);
       if (!s.length) break;
       const out: Violation[] = [];
