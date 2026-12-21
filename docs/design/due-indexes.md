@@ -2,7 +2,8 @@
 
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
-> revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16). Slice 1 (schema and codegen, §13) is implemented, and so is slice 2's delivery in the runtime; the runtime marker and
+> revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16), revision 6 the review of slice 2's
+> delivery (rollbacks, imports, the boot's arm, §16). Slice 1 (schema and codegen, §13) is implemented, and so is slice 2's delivery in the runtime; the runtime marker and
 > the arm walk are slice 2's second PR, so `ember deploy` and `ember dev` still refuse `.due()` (§6.1). The approval points for the owner are in §15; every decision below names its alternative. The
 > protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
@@ -266,8 +267,9 @@ both directions (seeded bugs `stale-cache` and `head-kept`, §9).
 
 Cost with many due indexes: one candidate per binding in `armAlarm` (in memory) and one read per binding whose head was
 written. A bulk import drops the caches of the imported tables once per import batch: one read per due binding per
-batch. Imported rows that are already due are delivered after the import, like any other write (an operator who does
-not want that imports before deploying the `.due`).
+batch. Imported rows that are already due are delivered after the import (§6.4: every binding waits for its end), like
+any other write (an operator who does not want that imports before deploying the `.due`). A transaction that rolls back
+drops only the values it set: a mutation that throws costs the bindings it did not touch no read.
 
 ### 3.3 Time
 
@@ -283,6 +285,12 @@ again. A shard's clock is frozen inside a synchronous section (on Cloudflare, §
 `armAlarm` takes, per binding: nothing if the binding is halted (§5.4) or its index is not ready (§4.1); otherwise
 `max(at + coalesceMs, deferredUntil)` where `deferredUntil` is the binding's durable deferral (§4.1, §4.2) if any. The
 candidate is `now` only through `at`: a binding never asks for `now` merely because a turn ran.
+
+**At boot** the arm only moves the stored alarm earlier: it reads `getAlarm()` and writes only for a candidate that comes
+sooner. Other subsystems' next times are not all known yet (a target's puller is made by the shard's first request, and
+the publisher of `global:main` boots in its first turn), so a boot that wrote its own minimum would erase the alarm one of
+them set: a shard with a live subscription to a `.replicated()` table, woken by an admin read, stopped pulling until the
+hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables.
 
 ## 4. The turn
 
@@ -311,13 +319,13 @@ literally. Two kinds of binding are **not** re-armed at `now`, since their next 
    binding's retry entries whose row is gone or no longer in the binding (bounded by the entry count): a leftover can
    neither drive the alarm (the join) nor survive an empty turn.
 2. **Make the turn durable**, one write for the whole turn: the marker `due_inflight = { batches, crashes, items: [{
-   binding, ids }] }` for every batch selected (`batches`: how many it is written with; `crashes`: the consecutive
-   crashed turns before this one, §4.4) and the fallback alarm `setAlarm(t + fallback(crashes))` (§4.4: 2 s doubling
+   binding, ids, size }] }` for every batch selected (`batches`: how many it is written with; `size`: how many rows the
+   batch is written with; `crashes`: the consecutive crashed turns before this one, §4.4) and the fallback alarm `setAlarm(t + fallback(crashes))` (§4.4: 2 s doubling
    per consecutive crash, at most `DUE_FALLBACK_MS`, 60 s), then **one** `await ctx.storage.sync()`. Nothing else runs
    before it.
 3. **Per batch, one `transactionSync`**: read the batch's `now` (`Date.now()`, at or after `t`); re-check the ids: an id
-   no longer in the marker (written since the selection, §4.4) or no longer selectable at `now` is dropped, and an
-   empty batch runs no handler. Run `fn({ ids, now })` through the engine (validation, triggers, change log, reactivity
+   no longer in the marker (written since the selection, §4.4) or no longer selectable at `now` is dropped (all of them,
+   if an import began during the `sync()`, §6.4), and an empty batch runs no handler. Run `fn({ ids, now })` through the engine (validation, triggers, change log, reactivity
    as for a mutation job). Then the **post-check**: re-read each id by `_id` and decide *still due* with `dueKeys` at
    the post-check clock `max(now, Date.now())` (§2.3); delete the entries of rows no longer due; lease
    (§8.2) or charge (§5.2) the others; remove the batch from the marker. The handler's writes, the entries and the
@@ -325,8 +333,8 @@ literally. Two kinds of binding are **not** re-armed at `now`, since their next 
 4. **If the handler threw** (or exceeded a limit), the transaction is rolled back and the failure is handled like a
    mutation job's: the replicated cap (`isCapError`) retries the first half of the batch at once in the same turn (down
    to one row, which is then charged), the rest stay for the next turn uncharged; the replication pause
-   (`isPauseError`) defers the binding uncharged until the refusal's `retryAfterMs` (`due_deferred_until:<binding>` in
-   meta, its `deferredUntil`); any other error is recorded by a second transaction (§5.3) that also removes the batch
+   (`isPauseError`, tested first: it refuses any size, so halving would only run the handler again) defers the binding
+   uncharged until the refusal's `retryAfterMs` (`due_deferred_until:<binding>` in meta, its `deferredUntil`); any other error is recorded by a second transaction (§5.3) that also removes the batch
    from the marker.
 
 ### 4.3 Cost and drain time
@@ -374,6 +382,17 @@ batch would be charged for another binding's kill (the model's seed `ambiguity-b
 for the rule; a poisoned binding costs each neighbour one uncharged redelivery per ambiguous crash. Seeds
 `ambiguous-charges-all`, `ambiguity-by-length`, `no-solo-after-ambiguous` (§9).
 
+The same holds for the rows of one batch (revision 6): a batch written with several rows is never charged for its crash,
+however few of them writes have left in the marker, since the row left alone may not be the one that crashed. Its rows'
+caps become half of the size it was written with (seed `rows-by-length`).
+
+**The first crash charge never parks** (revision 6), whatever `maxAttempts` is. The marker is synced before any handler
+runs, so a turn that dies in or right after that `sync()` for a reason of its own (a deploy, an eviction, a host restart)
+looks like a handler that killed the isolate, and with `maxAttempts: 1` one deploy at the wrong moment would park a row
+whose handler never ran. The entry counts its crash charges (`crashes`, §5.1); the first one of an episode always leaves
+a retry, so a row is delivered at most once more than `maxAttempts` says, and only after a crash (seed
+`crash-parks-first`).
+
 **The fallback alarm.** Written with the marker and synced before any handler runs (§4.2 step 2), it is an alarm present
 in storage after the failed invocation, so the platform does not retry the invocation, and the fallback is the shard's
 one wake after a crash. A turn that ends normally overwrites it with its re-arm (seeded bug `no-fallback`). Without the
@@ -414,7 +433,10 @@ dies, and a memory kill with no alarm set.
 **Residual risk.** A turn that dies before step 2 (in the selection, or in the `sync()` itself) has no fallback yet:
 the platform retries it, and seven such turns in a row (the first and its 6 retries) drop the alarm. A marker an
 earlier turn left survives; the shard's next request (a boot reads the marker, a candidate at `now`) or the deploy's
-arm walk (§6.1) wakes it again.
+arm walk (§6.1) wakes it again. A second death that is not the handler's fault, in the same episode and again between
+the `sync()` and the end of the batch, is charged as a crash and can park a row at a low `maxAttempts`: the marker cannot
+tell the two apart. `last_error` says only what is known, that the isolate died while the batch was in flight, and
+`due/retry` gives the row back.
 
 **A cheaper variant, deferred (not rejected).** Keep the marker in every turn, with a meta-only `sync()`, and write the
 fallback alarm only in a turn that starts by finding a marker (the turn after a crash): the first crash is woken by the
@@ -435,6 +457,7 @@ CREATE TABLE IF NOT EXISTS _ember_due (
   id TEXT NOT NULL,          -- the row's _id
   state TEXT NOT NULL,       -- 'retry' | 'parked' | 'leased'
   attempts INTEGER NOT NULL,
+  crashes INTEGER NOT NULL DEFAULT 0, -- of `attempts`, those charged for a crash (§4.4)
   next_at REAL,              -- retry: when it is selectable again; parked, leased: null
   cap INTEGER,               -- bisection cap (§5.3), null: the binding's batch
   job_id TEXT,               -- leased: the job whose end releases it (§8.2)
@@ -455,9 +478,19 @@ has none. An in-memory count per binding makes the write-side check free when it
 **Created lazily, no `RUNTIME_SCHEMA` bump.** The table is created by the first charge, lease or bisection (and read
 only when it exists); the marker and the deferrals are meta rows. `RUNTIME_SCHEMA` stays 5, so rolling the runtime back
 to a version without due indexes does not refuse the shard (`runtimeAhead`); the older runtime ignores the table and
-the meta rows, and a roll forward finds them as it left them (a marker left by a crash is charged then, as after any
-crash). Alternative: bump the schema and create it at migration (a rollback refuses every shard that ran the new
+the meta rows. Alternative: bump the schema and create it at migration (a rollback refuses every shard that ran the new
 runtime).
+
+**What a rollback loses** (revision 6). While the older version serves the shard, rows are written and jobs end with
+nobody updating the entries: a parked row whose due time changed would stay parked, and a lease whose job ended would
+never be released, both forever. So the shard's meta records the schema version its due state was last maintained under
+(`due_schema`), and a boot that migrates from any other version drops the state of every binding: retry and parked
+entries, the marker, the suspects and the pauses. **Attempts and parked state are lost**: every row that is due is
+delivered again and starts a new episode, the ones the operator had left parked included (they park again after
+`maxAttempts` if their handler still fails). A lease is the exception while its job is still in `_jobs` and not over: the
+row stays leased, because delivering it would start a second job next to the first, and its end starts a new episode as if
+the row had been rewritten (seeds `rollback-kept`, `rollback-drops-lease`). Any boot that migrates also releases the
+leases whose job is missing or over (§8.2). A deploy that goes straight from one version to the next loses nothing.
 
 ### 5.2 Left due
 
@@ -475,10 +508,10 @@ loops: the minimum takes `next_at`, and a parked row is skipped by both selectio
 - **A batch of one** charges the row: `attempts + 1`, backoff, the error message in `last_error`, parked at
   `maxAttempts`.
 - **A crash** (the marker found by a later turn) is recorded the same way when the marker was written with one batch: a
-  multi-row batch bisects, one row is charged. A marker written with several batches is ambiguous and charges nothing
-  (§4.4).
-  A row whose handler always succeeds can therefore park only after `maxAttempts` crashes in one episode (the model's
-  I4, explored with more crashes than `maxAttempts`).
+  batch written with several rows bisects, one written with one row is charged. A marker written with several batches is
+  ambiguous and charges nothing (§4.4).
+  A row whose handler always succeeds can therefore park only after `maxAttempts` crashes in one episode, and never after
+  one (the model's I4, explored with as many crashes as that takes).
 
 ### 5.4 What ends an entry (the budget)
 
@@ -548,6 +581,13 @@ every binding, not only the added or changed ones, so a binding no walk has seen
 - **`fn`, `batch`, `maxAttempts` or `coalesceMs` changed:** same binding, entries kept. A fixed handler does not
   un-park by itself (the platform cannot tell a fix from a rename): `ember deploy` reports the parked count per binding
   it can read and points at `ember due retry`.
+- **The index's `sparse` changed:** the same binding (its hash leaves `sparse` out), entries kept, and the index is
+  rebuilt. Until it is ready its keys say nothing about a row, so a lease that ends meanwhile leaves a retry entry with
+  its attempts, due at once, instead of being decided (§8.2).
+- **A refused migration:** the shard keeps its old schema and runs nothing, due rows included. Its alarm is not lost: a
+  refused shard whose schema has due bindings re-arms every 5 minutes (`REFUSED_ALARM_MS`) without reading them, as for a
+  newer runtime's tables, so the deploy that fixes the schema is noticed by an idle shard too (no arm walk runs for a
+  binding that did not change).
 
 ### 6.3 Schema migration that adds a `.due` to a table that already has due rows
 
@@ -558,6 +598,14 @@ oldest first, in batches.
 
 A restore resets the alarm caches (as today) and restores `_ember_due` and the meta rows with the data, so the state is
 consistent with the rows. An import batch drops the caches of its tables (§3.2).
+
+**Nothing is delivered while an import runs** (revision 6). A handler reads other tables, and one that takes a missing
+reference for "delete me" would lose data if it ran before the batch that brings it. `importBegin` defers every binding,
+not only the imported tables' (meta `due_import_until`, durable, one of §3.4's deferrals); each batch renews it, and
+`importFinish` ends it. A turn whose `sync()` an import interrupts runs none of its batches. The deferral ends by itself
+15 minutes after the import's last call (`DUE_IMPORT_HOLD_MS`), so an abandoned import still wakes its rows; an import
+that pauses for longer than that between two calls loses the guarantee. Cost: one meta row per call, only with due
+bindings. A crash's marker is still recorded meanwhile.
 
 ## 7. Scope
 
@@ -613,7 +661,7 @@ binding, 0 singleton RPCs in steady state, in both projects.
 - **Atomicity:** the handler's writes (including the jobs it schedules) commit with the post-check, so each effect of
   a handler that makes its rows not due happens exactly once per episode. A handler that throws commits nothing.
 - **Bounded:** a row is delivered at most `maxAttempts` times per episode, plus at most `⌈log₂ batch⌉` times in thrown
-  multi-row batches (caps only shrink, §5.3), then parks.
+  multi-row batches (caps only shrink, §5.3) and once more if it was charged for a crash (§4.4), then parks.
 - **The handler must be idempotent per row** (a redelivery after a throw or a crash sees the same row) and must not
   rely on batch composition.
 
@@ -630,7 +678,8 @@ the action does the I/O and finishes with a mutation that makes the rows not due
   lease; seeded bug `write-drops-lease`, a second lease while the first job runs). The lease ends in the job's terminal
   transaction (success, failure past its attempts, cancel), which releases its entries: a row no longer due, or deleted,
   loses its entry; a row whose due or `where` fields changed during the lease (`rewritten`) starts a new episode; a row
-  still due and not rewritten is charged one attempt (§5.2, backoff from the release, parked at `maxAttempts`). The job
+  still due and not rewritten is charged one attempt (§5.2, backoff from the release, parked at `maxAttempts`). While the
+  binding's index is being rebuilt, whether the row is due cannot be read: the entry becomes a retry, uncharged. The job
   itself keeps the scheduler's lease and retries (PLAN §8). A `leaseJob` that is not a job scheduled by this
   transaction fails the batch (`DueLeaseInvalid`, a throw). The result is read as `DueResult` (`void | null | {
   leaseJob }`): slice 2 treats `null` as `void` (what `_generated/api.d.ts` types a handler returning nothing as) and
@@ -664,15 +713,15 @@ rows forever, so it would need its own bound).
 
 [`packages/runtime/test/due-model/model.ts`](../../packages/runtime/test/due-model/model.ts) is an explicit-state model of
 one binding on one shard (and, in the `multi` jobs, two bindings of one row each sharing a turn); `due.test.ts` and
-`due-bugs.test.ts` run it in the `runtime` Vitest project (pure TypeScript, no workerd API): 92 tests, about 40 s on
+`due-bugs.test.ts` run it in the `runtime` Vitest project (pure TypeScript, no workerd API): 100 tests, about 40 s on
 the dev laptop, so no CI row of its own yet (approval point 15).
 
 - **State:** 2 rows (due value null or 0..3, their `_ember_due` entry with attempts, `next_at`, cap and the lease's
   `rewritten` flag, their pending scheduled job), the durable marker, the persisted alarm, the platform retries used by
   the current turn, whether the last turn crashed, the catalog gate and the binding's durable deferral, the instance
   (booted, the cached minimum `{ at, head }` or unknown, the turn's phase), the clock 0..2 (it can move during the
-  turn's await, between the selection and the batch's transaction), whether the binding exists,
-  a pending arm walk after a deploy that added it. Bounds: `maxAttempts` 2, `batch` 2 (bisection reduces to "one row
+  turn's await, between the selection and the batch's transaction), whether the binding exists, whether an older runtime
+  serves the shard, a pending arm walk after a deploy that added it. Bounds: `maxAttempts` 2 (1 in one job), `batch` 2 (bisection reduces to "one row
   at a time"), backoff `n` ticks after attempt `n`, fallback alarm and gate deferral of one tick; 2 app writes, **2
   crashes** (as many as `maxAttempts`, so a good row parked by crashes is explored), 1 platform retry per turn, the
   job's deploy, one closing of the gate. The `multi` jobs add the suspects (bindings to run alone), whether the marker
@@ -683,10 +732,11 @@ the dev laptop, so no CI row of its own yet (approval point 15).
   the row due and schedules a job that patches another field: the handler-caused write of B2), `lease` (returns
   `{ leaseJob }`; the job patches the row, then makes it not due or fails), `mover` (clears its row and moves the
   other row, outside `ids`, to later or deletes it), `kill` (kills the isolate in its batch; `multi` jobs only).
-- **Jobs (62, 4,699,265 states, 16,480,578 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
+- **Jobs (65, 5,794,621 states, 20,320,959 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
   remove, add): 30; `datenow`, `mover`, `patch` and `lease` against the others: 13; the catalog gate on 3 pairs; `coalesceMs` of
   one tick on the 10 pairs; `multi` (two bindings in one turn): `kill` against `good`, `leave`, `flaky` and `kill`, and
-  `good+throw`, `flaky+flaky`: 6. `due.test.ts` asserts each job's exact state and transition counts (the exploration is
+  `good+throw`, `flaky+flaky`: 6; `maxAttempts` 1 on `good+leave`; a rollback to a runtime without due rows and forward
+  again, on `good+leave` and `lease+good`: 2. `due.test.ts` asserts each job's exact state and transition counts (the exploration is
   deterministic).
 - **Steps:** app write, in the idle and selected phases (un-park only on a due change, marker update, incremental
   cache, arm), tick, alarm fires (fallback alarm and marker first; marker → recorded as thrown; gated → deferred; else
@@ -696,19 +746,23 @@ the dev laptop, so no CI row of its own yet (approval point 15).
   the platform's retry while one is left), deploy, the arm walk.
 - **Invariants.** Per state: I1 no lost row (outside a turn, every deliverable row has the alarm at or before its due
   time, allowing `coalesceMs`, the gate's deferral and, after a crash, the fallback); I2 an idle shard arms nothing; I3
-  at most `maxAttempts` deliveries per episode plus one per thrown multi-row batch or ambiguous crash; I4 a row whose handler always
-  succeeds parks only through `maxAttempts` crash charges; I5 a parked row had `maxAttempts` deliveries in its episode.
+  at most `maxAttempts` deliveries per episode plus one per thrown multi-row batch or ambiguous crash, and one more once
+  charged for a crash; I4 a row whose handler always succeeds parks only through `maxAttempts` crash charges, and at least
+  two; I5 a parked row had `maxAttempts` deliveries in its episode; I9 a leased row's job has not ended.
   Per transition: I6 the handler receives only rows due at the batch's `now`, not parked, not leased; I7 a row is never leased
-  twice; I8 (`multi`) a row is never charged for a crash in another binding's batch. **Liveness:** no cycle in the reachable graph (all budgets are finite, so a cycle is a busy loop), and once
+  twice; I8 a row is never charged for a crash in another binding's batch (`multi`), nor for one of a batch of several
+  rows. **Liveness:** no cycle in the reachable graph (all budgets are finite, so a cycle is a busy loop), and once
   the clock is spent no quiescent state with a row due and undelivered.
-- **Seeded bugs (22, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
+- **Seeded bugs (26, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
   `head-kept` (I2), `parked-in-min` (I2), `no-park` (I3), `handler-unparks` (I3), `batch-charges-all` (I4), `no-solo`
   (I3), `no-unpark` (I4), `no-inflight` (I6), `inflight-survives-write` (I6); revision 2's `outside-ids-kept` (I4),
   `write-resets-budget` (I3), `write-drops-lease` (I7), `no-fallback` (I1), `no-recheck` (I6), `no-arm-walk` (I1),
   `gated-rearm-now` (a busy loop only), and `min-no-join` (the join and the empty-turn cleanup removed); revision 3's
   `postcheck-at-selection` (I3: the selection's clock as the batch's `now`); revision 5's `ambiguous-charges-all` (I8:
   a marker with several batches charges them all), `ambiguity-by-length` (I8: the marker's current length decides) and
-  `no-solo-after-ambiguous` (a busy loop, liveness alone). Liveness alone
+  `no-solo-after-ambiguous` (a busy loop, liveness alone); revision 6's `crash-parks-first` (I4, at `maxAttempts` 1),
+  `rows-by-length` (I8: the rows left in the marker decide), `rollback-kept` (I5 for a parked row that moved, I9 for a
+  lease whose job ended) and `rollback-drops-lease` (I7). Liveness alone
   (invariants off) finds `stale-cache`, `no-fallback` and `no-arm-walk` (a quiescent due row), `parked-in-min`,
   `no-park`, `no-solo`, `write-resets-budget` and `gated-rearm-now` (busy loops), and B1's pair `outside-ids-kept` +
   `min-no-join` (a busy loop on an entry whose row is gone). `min-no-join` alone has no counterexample: with the write
@@ -827,6 +881,11 @@ fleet-wide parked count; `.retain` (#222) and `v.blob` retention (#244) on top o
 | A handler that leaves a row due parks it after the retry budget and does not loop | "parking": a handler leaving one row due → `maxAttempts` deliveries at backoff times, then parked, no further alarm for it, listed by `due/parked`; a client write to another field keeps it parked; a write of its due field, `due/retry` or an admin edit un-parks it. "self-patch": a handler that schedules a patch of the row it leaves due still parks after `maxAttempts`. "present": a handler that sets the due field to `Date.now()` (in workerd, and in the Node harness with the clock moving during the handler) is charged and parks after `maxAttempts`; one that sets `now + 1` is not charged and is delivered again at that time. "throw": a batch of 8 with one throwing row → the others succeed within ⌈log₂ 8⌉ extra deliveries, the bad one parks. "crash": a handler that exceeds the CPU limit → charged through the marker, parks; the fallback wakes the shard with no platform retry (`retryCount` 0), after its backed-off delay (2 s, then 4 s for a second consecutive crash). "unsynced crash": the same with step 2's `sync()` skipped (a test seam) is retried by the platform and redelivered uncharged (why the `sync()` is required). "ambiguous": two bindings due in one turn, one handler killing the isolate → the other binding's rows are not charged, each binding then runs alone, and only the killer is charged and parks. "fallback kept": a commit interleaved during step 2's `await sync()` neither postpones nor deletes the fallback; `armAlarm` with a non-empty marker arms at `now`, so its `deleteAlarm()` and `next_maint` cannot replace it; a crash after such an arm re-fires at once. "outside": a handler that deletes a row outside its `ids` that had a retry entry → the entry is gone and the alarm is not armed for it. Model: I1–I8, no cycle. |
 | The codemod suggests `.due` for 38 sweeps, per-tenant schedules for the 3 fan-outs, leaves ≤ 4 global (+ read model) on `System` | `packages/cli/test/migrate-due.test.ts` over the fixture: each class reported with its snippet, negatives kept global. The reference app itself is private: the owner runs the codemod there and records the counts on #247. |
 
+From the review of #478: a boot keeps the alarm of a live pull subscription (`replicated-pull-shard.test.ts`); a rollback
+and forward again (parked row, ended lease, live lease); an import delivers nothing before its end, across a restart, and
+an abandoned one delivers at the deferral's end; a refused migration keeps an alarm; a crash charge at `maxAttempts` 1; a
+crashed batch that a write cut to one row.
+
 Also: leases ("lease": rows leased by `{ leaseJob }` are not delivered while the job runs or after its progress patch;
 released and charged when it fails, dropped when it succeeds; a `leaseJob` from another transaction fails the batch);
 gate ("gated": a gated shard defers its bindings by `CATALOG_JOB_RETRY_MS` with no turn at `now` in between, and runs
@@ -923,3 +982,18 @@ Revision 5 (the review of slice 0, #474), by finding:
 - **A floor (m7):** "≥ 19 s (the alarm floor) + handler time" wherever the drain appears; point 3 re-confirmed (m8),
   with its measured alternative (several batches per invocation).
 - **Residual risk:** seven turns in a row dying before step 2 (§4.4).
+
+Revision 6 (the independent review of slice 2's delivery, #478, and one finding of #480's), by finding:
+- **The boot's arm erased another subsystem's alarm (M1):** it only moves the stored alarm earlier (§3.4).
+- **State nobody maintained during a rollback (M2):** dropped on the way forward, except a lease whose job still runs
+  (§5.1). The model gains the `rollback` deploy, I9 and the seeds `rollback-kept` and `rollback-drops-lease`.
+- **Delivery during an import (M3):** every binding is deferred from `importBegin` to `importFinish`, or 15 minutes after
+  the last call (§6.4).
+- **A refused migration lost the due alarm (#480, M1):** the refused shard re-arms every 5 minutes (§6.2).
+- **A death before the handler (m1):** an episode's first crash charge never parks (§4.4, §5.3; `_ember_due.crashes`; I3
+  allows that one delivery more; seed `crash-parks-first`).
+- **A crashed batch cut by writes (m2):** the size it was written with decides, as for the batches of a turn (§4.4; seed
+  `rows-by-length`).
+- **A lease that ends during an index rebuild (m4):** kept as a retry (§6.2, §8.2).
+- **Nits:** the pause is tested before the cap (§4.2); a mutation's registration ends the gate's deferral in the `global`
+  layout too; a rollback keeps the cached minimums of the bindings it did not touch (§3.2).
