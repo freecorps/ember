@@ -1,0 +1,27 @@
+{
+  "name": "@freecorps/ember-example-convex-parity",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "What a Convex app ports to as is (#245): the module-level typed env of _generated/server, in actions, HTTP actions and queries (publicEnv), and a conditional cron. Tested on workerd.",
+  "scripts": {
+    "codegen": "ember codegen",
+    "typecheck": "ember codegen && tsgo -b tsconfig.json",
+    "test": "ember codegen && tsgo -b tsconfig.json && vitest run",
+    "dev": "ember dev",
+    "deploy": "ember deploy --wait"
+  },
+  "dependencies": {
+    "@freecorps/ember-server": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.5.1",
+    "@cloudflare/workers-types": "^5.20261104.1",
+    "@freecorps/ember-cli": "workspace:*",
+    "@freecorps/ember-example-testing": "workspace:*",
+    "@freecorps/ember-client": "workspace:*",
+    "@freecorps/ember-runtime": "workspace:*",
+    "wrangler": "^4.157.0"
+  }
+}

@@ -264,10 +264,26 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
       join(dir, "ember/hello.ts"),
       `import { action } from "./_generated/server";\nexport const greet = action({ args: {}, handler: async (ctx) => String(ctx.env.GREETING) });\nexport const version = action({ args: {}, handler: async (ctx) => String(ctx.env.EMBER_RUNTIME_VERSION) });\n`,
     );
+    // The module-level env (#245) through the generated entry: an action module (lazy in the split build) reading it at
+    // module scope, a query reading a publicEnv var, another reading a secret.
+    writeFileSync(
+      join(dir, "ember/ember.config.ts"),
+      `import { defineApp, v } from "@freecorps/ember-server";\nexport default defineApp({ env: { GREETING: v.string(), TURNSTILE_SECRET_KEY: v.string(), UNSET_KEY: v.optional(v.string()) }, publicEnv: ["GREETING"] });\n`,
+    );
+    writeFileSync(
+      join(dir, "ember/modenv.ts"),
+      `import { action, env } from "./_generated/server";\nconst atLoad = env.GREETING + "!";\nexport const loaded = action({ args: {}, handler: async () => ({ atLoad, unset: env.UNSET_KEY ?? null }) });\n`,
+    );
+    writeFileSync(
+      join(dir, "ember/modenvq.ts"),
+      `import { query, env } from "./_generated/server";\nexport const greeting = query({ args: {}, handler: () => env.GREETING });\nexport const secret = query({ args: {}, handler: () => env.TURNSTILE_SECRET_KEY.length });\n`,
+    );
     project = loadProject(dir);
     await codegen(project);
     const build = await buildWorker(project);
     expect(build.auth).toMatchObject({ kind: "local", turnstile: true });
+    // modenv.ts exports only actions: the entry imports it on first use (lazyActions), after the runtime installed env.
+    expect(readFileSync(build.entry, "utf8")).toMatch(/= lazyActions\(\(\) => import\("[^"]*\/modenv\.ts"\)/);
     expect(readFileSync(build.entry, "utf8")).toContain(`turnstile: true`);
     // `ember dev`'s own options (what `startLocal` runs), with the Worker's outbound requests answered by `outbound`.
     const options = miniflareOptions(project, build, { persist: false, vars: { ...loadDevVars(project).vars, EMBER_ADMIN_TOKEN: "admin-dev", BETTER_AUTH_SECRET: "legacy-auth-secret-0123456789abcdef" } });
@@ -293,6 +309,14 @@ describe("ember dev: .dev.vars + auth.turnstile + admin reveal (Miniflare)", () 
   it(".dev.vars values reach actions as env", async () => {
     const r = await call("/api/action", { fn: "hello:greet", args: {}, shard: "global:main" });
     expect(r.json).toMatchObject({ ok: true, value: "olá" });
+  });
+
+  it("the module-level env of _generated/server: module scope of a lazy action module, publicEnv in a query (#245)", async () => {
+    expect(await call("/api/action", { fn: "modenv:loaded", args: {}, shard: "global:main" })).toMatchObject({ json: { ok: true, value: { atLoad: "olá!", unset: null } } });
+    expect(await call("/api/query", { fn: "modenvq:greeting", args: {}, shard: "global:main" })).toMatchObject({ json: { ok: true, value: "olá" } });
+    const refused = await call("/api/query", { fn: "modenvq:secret", args: {}, shard: "global:main" });
+    expect(refused.json).toMatchObject({ ok: false, error: { code: "EnvNotPublic", message: expect.stringMatching(/read env TURNSTILE_SECRET_KEY/) } });
+    expect(JSON.stringify(refused.json)).not.toContain(PASS);
   });
 
   it("EMBER_RUNTIME_VERSION is the bundled runtime's version", async () => {

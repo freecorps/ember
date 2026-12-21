@@ -1,0 +1,206 @@
+// `ember migrate convex` and the app's env vars (#245): convex.config.ts's `defineApp({ env })` moves into
+// ember.config.ts, `import { env } from "./_generated/server"` is kept, and the vars queries or mutations read are
+// listed in `publicEnv` with a review finding each. End to end: the migrated folder's codegen types and checks `env`.
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { codegen } from "../src/codegen/index.ts";
+import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
+import { cleanup, sampleProject, TMP } from "./helpers.ts";
+
+let seq = 0;
+function write(dir: string, files: Record<string, string>) {
+  rmSync(dir, { recursive: true, force: true });
+  for (const [f, text] of Object.entries(files)) {
+    mkdirSync(join(dir, f, ".."), { recursive: true });
+    writeFileSync(join(dir, f), text);
+  }
+}
+function snippet(files: Record<string, string>): MigrateResult {
+  const dir = join(TMP, `migrate-env-${process.pid}-${seq++}`, "convex");
+  write(dir, files);
+  try {
+    return migrateConvex({ src: dir, dryRun: true });
+  } finally {
+    rmSync(join(dir, ".."), { recursive: true, force: true });
+  }
+}
+
+const CONFIG = `import { defineApp } from "convex/server";
+import { v } from "convex/values";
+
+const app = defineApp({
+  env: {
+    STRIPE_KEY: v.string(),
+    APP_URL: v.string(),
+    MODE: v.optional(v.union(v.literal("test"), v.literal("live"))),
+  },
+});
+
+export default app;
+`;
+const SCHEMA = `import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+export default defineSchema({ notes: defineTable({ body: v.string() }) });
+`;
+const BILLING = `import { action, env } from "./_generated/server";
+const client = { key: env.STRIPE_KEY };
+export const charge = action({ args: {}, handler: async () => client.key.length + env.APP_URL.length });
+`;
+const SETTINGS = `import { query, mutation, env } from "./_generated/server";
+export const url = query({ args: {}, handler: async () => env.APP_URL });
+export const mode = query({ args: {}, handler: async () => env["MODE"] ?? null });
+export const stamp = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("notes", { body: env.APP_URL + String(env.NODE_ENV) }); } });
+`;
+const HTTP = `import { httpRouter } from "convex/server";
+import { httpAction, env } from "./_generated/server";
+const http = httpRouter();
+http.route({ path: "/about", method: "GET", handler: httpAction(async () => new Response(env.APP_URL)) });
+export default http;
+`;
+
+describe("convex.config.ts's defineApp({ env })", () => {
+  it("moves to ember.config.ts; queries' and mutations' vars go to publicEnv, each read flagged for review", () => {
+    const r = snippet({ "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "billing.ts": BILLING, "settings.ts": SETTINGS, "http.ts": HTTP });
+    const config = r.outputs["ember.config.ts"]!;
+    expect(config).toContain('import { defineApp, v } from "@freecorps/ember-server";');
+    expect(config).toContain("STRIPE_KEY: v.string(),");
+    expect(config).toContain('MODE: v.optional(v.union(v.literal("test"), v.literal("live"))),');
+    // Read in queries/mutations: APP_URL and MODE (NODE_ENV is not declared: flagged, not listed).
+    expect(config).toContain('publicEnv: ["APP_URL", "MODE"],');
+    expect(r.files.find((f) => f.file === "ember.config.ts")).toMatchObject({ status: "generated", changes: { "env vars": 3, publicEnv: 2 } });
+    expect(r.files.find((f) => f.file === "convex.config.ts")).toMatchObject({ status: "skipped", note: "defineApp({ env }) moved to ember.config.ts" });
+    // No component: nothing left for a person in convex.config.ts.
+    expect(r.findings.filter((f) => f.file === "convex.config.ts").map((f) => [f.severity, f.code])).toEqual([["info", "app-env"]]);
+    const reads = r.findings.filter((f) => f.code === "env-in-query").map((f) => `${f.file}:${f.line} ${f.message.split(":")[0]}`);
+    expect(reads).toEqual([
+      "settings.ts:2 a query reads env.APP_URL",
+      "settings.ts:3 a query reads env.MODE",
+      "settings.ts:4 a mutation reads env.APP_URL",
+      "settings.ts:4 a mutation reads env.NODE_ENV, which defineApp({ env }) does not declare",
+    ]);
+    // The imports of env are kept as they are (Ember's _generated/server exports it).
+    expect(r.outputs["billing.ts"] ?? BILLING).toContain('import { action, env } from "./_generated/server";');
+    expect(r.outputs["settings.ts"]).toContain('import { query, mutation, env } from "./_generated/server";');
+  });
+
+  it("a Convex platform var (CONVEX_SITE_URL, in Convex's generated Env) is a manual item wherever it is read, never listed", () => {
+    const site = `import { query, action, env } from "./_generated/server";
+export const siteUrl = query({ args: {}, handler: async () => env.CONVEX_SITE_URL });
+export const cloud = action({ args: {}, handler: async () => env.CONVEX_CLOUD_URL });
+`;
+    const r = snippet({ "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "site.ts": site });
+    expect(r.outputs["ember.config.ts"]).not.toContain("publicEnv");
+    expect(r.findings.filter((f) => f.file === "site.ts").map((f) => [f.line, f.severity, f.code])).toEqual([
+      [2, "manual", "convex-platform-env"],
+      [3, "manual", "convex-platform-env"],
+    ]);
+    expect(r.findings.find((f) => f.line === 2 && f.file === "site.ts")!.message).toMatch(/env\.CONVEX_SITE_URL is set by Convex .* listed in publicEnv since a query reads it/);
+    // Without a convex.config.ts env block too (Convex's Env always has them).
+    expect(snippet({ "schema.ts": SCHEMA, "site.ts": site }).findings.filter((f) => f.code === "convex-platform-env")).toHaveLength(2);
+  });
+
+  it("with components (app.use) the file stays a manual item; a foreign helper in env is flagged", () => {
+    const withUse = CONFIG.replace("export default app;", 'import rateLimiter from "@convex-dev/rate-limiter/convex.config";\napp.use(rateLimiter);\nexport default app;').replace("APP_URL: v.string(),", "APP_URL: urlValidator,");
+    const r = snippet({ "convex.config.ts": `const urlValidator = null as any;\n${withUse}`, "schema.ts": SCHEMA });
+    expect(r.outputs["ember.config.ts"]).toContain("APP_URL: urlValidator,");
+    expect(r.findings.filter((f) => f.file === "convex.config.ts").map((f) => [f.severity, f.code])).toEqual(
+      expect.arrayContaining([
+        ["manual", "convex-config"],
+        ["info", "app-env"],
+        ["review", "app-env-helper"],
+      ]),
+    );
+    expect(r.findings.find((f) => f.code === "convex-config")!.message).toMatch(/its env moved there/);
+  });
+
+  it("without env, or next to an ember.config.ts of the app's own, nothing is generated (as before)", () => {
+    const none = snippet({ "convex.config.ts": 'import { defineApp } from "convex/server";\nexport default defineApp();\n', "schema.ts": SCHEMA });
+    expect(none.outputs["ember.config.ts"]).toBeUndefined();
+    expect(none.findings.filter((f) => f.file === "convex.config.ts").map((f) => f.code)).toEqual(["convex-config"]);
+    const taken = snippet({ "convex.config.ts": CONFIG, "ember.config.ts": "export default 1;\n", "schema.ts": SCHEMA });
+    expect(taken.outputs["ember.config.ts"]).toBeUndefined();
+    expect(taken.findings.filter((f) => f.file === "convex.config.ts").map((f) => f.code)).toEqual(["convex-config"]);
+  });
+
+  it("an env the codemod cannot read (a variable, a shorthand, a spread, a computed key) is a manual item, never dropped (Prunae, #471)", () => {
+    const head = 'import { defineApp } from "convex/server";\nimport { v } from "convex/values";\nconst env = { STRIPE_KEY: v.string() };\nconst base = { env };\n';
+    const forms = [
+      "defineApp({ env })",
+      "defineApp({ env: env })",
+      "defineApp({ ...base })",
+      'defineApp({ env: { ...env, APP_URL: v.string() } })',
+      'defineApp({ env: { ["A" + "B"]: v.string() } })',
+      "defineApp(base)",
+    ];
+    for (const call of forms) {
+      const r = snippet({ "convex.config.ts": `${head}export default ${call};\n`, "schema.ts": SCHEMA });
+      expect(r.outputs["ember.config.ts"], call).toBeUndefined();
+      const manual = r.findings.filter((f) => f.file === "convex.config.ts" && f.severity === "manual");
+      expect(manual.map((f) => f.code), call).toEqual(["convex-config"]);
+      expect(manual[0]!.message, call).toMatch(/env is not an inline object literal .* by hand/);
+    }
+  });
+
+  it("end to end: the migrated folder's codegen exports a typed, checked env from _generated/server", async () => {
+    const p = sampleProject("migrate-env-e2e");
+    const src = join(p.root, "convex");
+    try {
+      write(src, { "convex.config.ts": CONFIG, "schema.ts": SCHEMA, "billing.ts": BILLING, "settings.ts": SETTINGS, "http.ts": HTTP });
+      rmSync(p.dir, { recursive: true, force: true });
+      const r = migrateConvex({ src, out: p.dir });
+      expect(existsSync(join(p.dir, "ember.config.ts"))).toBe(true);
+      expect(r.manual).toBe(0);
+      const gen = await codegen(p);
+      expect(gen.manifest.env).toEqual([
+        { name: "STRIPE_KEY", optional: false },
+        { name: "APP_URL", optional: false, public: true },
+        { name: "MODE", optional: true, public: true },
+      ]);
+      const server = readFileSync(join(p.generatedDir, "server.js"), "utf8");
+      expect(server).toContain('export const env = moduleEnv({"env":{"STRIPE_KEY":{"shape":{"kind":"string"},"optional":false}');
+      expect(server).toContain('"publicEnv":["APP_URL","MODE"]');
+      expect(readFileSync(join(p.generatedDir, "server.d.ts"), "utf8")).toContain("export declare const env: Readonly<Env & Record<string, unknown>>;");
+    } finally {
+      cleanup(p);
+    }
+  });
+});
+
+describe("codegen evaluates the code with the shell's environment", () => {
+  it("a conditional cron on process.env (Convex style) follows the environment of the codegen that ember deploy runs", async () => {
+    const p = sampleProject("cron-env");
+    try {
+      writeFileSync(join(p.dir, "digest.ts"), 'import { internalMutation } from "./_generated/server";\nexport const run = internalMutation({ args: {}, handler: () => null });\n');
+      writeFileSync(
+        join(p.dir, "crons.ts"),
+        'import { cronJobs } from "@freecorps/ember-server";\nimport { internal } from "./_generated/api";\nconst crons = cronJobs({ shard: "global:main" });\nif (process.env.EMBER_TEST_DIGEST === "1") crons.daily("digest", { hour: 7 }, internal.digest.run);\nexport default crons;\n',
+      );
+      delete process.env.EMBER_TEST_DIGEST;
+      expect((await codegen(p)).manifest.crons).toEqual([]);
+      process.env.EMBER_TEST_DIGEST = "1";
+      expect((await codegen(p)).manifest.crons).toEqual([{ name: "digest", schedule: "0 7 * * *", shard: "global:main", fn: "digest:run" }]);
+    } finally {
+      delete process.env.EMBER_TEST_DIGEST;
+      cleanup(p);
+    }
+  });
+
+  it("module scope reading a var this machine does not have evaluates: an unset var reads as \"\" (an optional one as undefined)", async () => {
+    const p = sampleProject("env-placeholder");
+    try {
+      writeFileSync(
+        join(p.dir, "ember.config.ts"),
+        'import { defineApp, v } from "@freecorps/ember-server";\nexport default defineApp({ env: { PARITY_SECRET: v.string(), PARITY_MODE: v.optional(v.literal("x")) } });\n',
+      );
+      writeFileSync(
+        join(p.dir, "client.ts"),
+        'import { action, env } from "./_generated/server";\nexport const seen = JSON.stringify({ secret: env.PARITY_SECRET.toUpperCase(), mode: env.PARITY_MODE ?? null });\nexport const ping = action({ args: {}, handler: async () => seen });\n',
+      );
+      // Twice: the second run evaluates with the declaration the first one printed into server.js.
+      for (let i = 0; i < 2; i++) expect((await codegen(p)).manifest.functions.map((f) => f.name)).toContain("client:ping");
+    } finally {
+      cleanup(p);
+    }
+  });
+});

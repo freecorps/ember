@@ -41,7 +41,10 @@ export function aiGuidelines(manifest: EmberManifest, contracts: Map<string, str
       `## Error codes (defineErrors)\n\n${manifest.errors.map((e) => `- \`${e.code}\`${e.data ? ` — data \`${shapeToTs(e.data).replace(/\s+/g, " ")}\`` : ""}${e.message ? `: ${e.message}` : ""}`).join("\n")}\n`,
     );
   }
-  if (manifest.env?.length) out.push(`## Env (ctx.env in actions)\n\n${manifest.env.map((e) => `- \`${e.name}\`${e.optional ? " (optional)" : ""}`).join("\n")}\n`);
+  if (manifest.env?.length) {
+    const vars = manifest.env.map((e) => `- \`${e.name}\`${e.optional ? " (optional)" : ""}${e.public ? " (public: queries and mutations may read it)" : ""}`).join("\n");
+    out.push(`## Env (ctx.env in actions; \`import { env } from "./_generated/server"\` anywhere, but queries and mutations read only public vars)\n\n${vars}\n`);
+  }
   const fns = manifest.functions.filter((f) => contracts.has(f.name));
   if (fns.length) {
     out.push(
