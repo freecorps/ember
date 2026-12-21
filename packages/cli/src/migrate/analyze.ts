@@ -591,8 +591,7 @@ export class Analysis {
     }
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "map" && e.arguments[0]) {
       const f = this.functionOf(e.arguments[0]);
-      // TEMPORARY (#246): deliberate regression to show the corpus ratchet failing; reverted in the next commit.
-      if (!f || f) return false;
+      if (!f) return false;
       const c = this.candidates.get(f);
       return c ? this.sync.has(f) : !isAsync(f) && !promiseReturn(f);
     }
