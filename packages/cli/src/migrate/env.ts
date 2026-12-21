@@ -19,21 +19,34 @@ export interface ConvexAppConfig {
   foreign: string[];
   /** `app.use(...)` calls: Convex components, which still need a person. */
   uses: number;
+  /**
+   * `defineApp` may declare an `env` this reader cannot carry over (Prunae, #471): `env` given as a variable, a
+   * shorthand or a computed value, a spread in its argument, or an argument that is not an object literal. A person
+   * moves it.
+   */
+  unreadEnv: boolean;
 }
 
 /** `convex.config.ts`'s `defineApp({ env })` and components, from its text (no type information needed). */
 export function readConvexAppConfig(fileName: string, text: string): ConvexAppConfig {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
-  const out: ConvexAppConfig = { env: null, names: [], line: 1, foreign: [], uses: 0 };
+  const out: ConvexAppConfig = { env: null, names: [], line: 1, foreign: [], uses: 0, unreadEnv: false };
   const visit = (n: ts.Node): void => {
     if (ts.isCallExpression(n)) {
       const callee = n.expression;
       if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") out.uses++;
       if (ts.isIdentifier(callee) && callee.text === "defineApp" && out.env === null) {
         const arg = n.arguments[0];
-        const env = arg && ts.isObjectLiteralExpression(arg) ? arg.properties.find((p) => p.name && ts.isIdentifier(p.name) && p.name.text === "env") : undefined;
+        const isEnv = (p: ts.ObjectLiteralElementLike) => !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === "env";
+        const env = arg && ts.isObjectLiteralExpression(arg) ? arg.properties.find(isEnv) : undefined;
+        if (arg && (!ts.isObjectLiteralExpression(arg) || arg.properties.some((p) => ts.isSpreadAssignment(p) || (!!p.name && ts.isComputedPropertyName(p.name))))) out.unreadEnv = true;
+        if (env && !(ts.isPropertyAssignment(env) && ts.isObjectLiteralExpression(env.initializer))) {
+          out.unreadEnv = true;
+          out.line = sf.getLineAndCharacterOfPosition(env.getStart(sf)).line + 1;
+        }
         if (env && ts.isPropertyAssignment(env) && ts.isObjectLiteralExpression(env.initializer)) {
           const obj = env.initializer;
+          if (obj.properties.some((p) => !ts.isPropertyAssignment(p) || !p.name || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)))) out.unreadEnv = true;
           out.env = obj.getText(sf);
           out.line = sf.getLineAndCharacterOfPosition(env.getStart(sf)).line + 1;
           for (const p of obj.properties) {

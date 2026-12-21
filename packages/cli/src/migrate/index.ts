@@ -135,8 +135,12 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     } else if (/^convex\.config\.(ts|js)$/.test(f)) {
       const config = readConvexAppConfig(f, readFileSync(join(src, f), "utf8"));
       const hasEmberConfig = all.some((x) => /^ember\.config\.(ts|js|mts)$/.test(x));
-      if (config.env !== null && !hasEmberConfig) appEnv = { file: f, config };
-      if (config.env === null || config.uses > 0 || hasEmberConfig) {
+      if (config.env !== null && !hasEmberConfig && !config.unreadEnv) appEnv = { file: f, config };
+      if (config.unreadEnv) {
+        // Never dropped silently (Prunae, #471): an env the codemod cannot read is moved by a person.
+        skipped.set(f, "defineApp's env is not an inline object literal of named validators (a variable, a shorthand, a spread or a computed key): move it into ember/ember.config.ts's defineApp({ env }) by hand");
+        manualConfig.add(f);
+      } else if (config.env === null || config.uses > 0 || hasEmberConfig) {
         skipped.set(f, `Convex components: install Ember components in ember/ember.config.ts (defineApp().use(...))${appEnv ? "; its env moved there" : ""}`);
         manualConfig.add(f);
       } else skipped.set(f, "defineApp({ env }) moved to ember.config.ts");

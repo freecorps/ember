@@ -123,6 +123,25 @@ export const cloud = action({ args: {}, handler: async () => env.CONVEX_CLOUD_UR
     expect(taken.findings.filter((f) => f.file === "convex.config.ts").map((f) => f.code)).toEqual(["convex-config"]);
   });
 
+  it("an env the codemod cannot read (a variable, a shorthand, a spread, a computed key) is a manual item, never dropped (Prunae, #471)", () => {
+    const head = 'import { defineApp } from "convex/server";\nimport { v } from "convex/values";\nconst env = { STRIPE_KEY: v.string() };\nconst base = { env };\n';
+    const forms = [
+      "defineApp({ env })",
+      "defineApp({ env: env })",
+      "defineApp({ ...base })",
+      'defineApp({ env: { ...env, APP_URL: v.string() } })',
+      'defineApp({ env: { ["A" + "B"]: v.string() } })',
+      "defineApp(base)",
+    ];
+    for (const call of forms) {
+      const r = snippet({ "convex.config.ts": `${head}export default ${call};\n`, "schema.ts": SCHEMA });
+      expect(r.outputs["ember.config.ts"], call).toBeUndefined();
+      const manual = r.findings.filter((f) => f.file === "convex.config.ts" && f.severity === "manual");
+      expect(manual.map((f) => f.code), call).toEqual(["convex-config"]);
+      expect(manual[0]!.message, call).toMatch(/env is not an inline object literal .* by hand/);
+    }
+  });
+
   it("end to end: the migrated folder's codegen exports a typed, checked env from _generated/server", async () => {
     const p = sampleProject("migrate-env-e2e");
     const src = join(p.root, "convex");

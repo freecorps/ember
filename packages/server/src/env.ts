@@ -99,8 +99,10 @@ const IGNORED = new Set<PropertyKey>(["then", "toJSON", "constructor", "__proto_
  */
 export function moduleEnv(declaration: EnvDeclaration = {}): Record<string, unknown> {
   const d = declaration;
+  /** Not readable here: a query or mutation sees only its `publicEnv` vars. */
+  const hidden = (prop: string): boolean => state.section !== null && !d.publicEnv?.includes(prop);
   const read = (prop: string): unknown => {
-    if (state.section && !d.publicEnv?.includes(prop)) {
+    if (hidden(prop)) {
       throw new EmberError(
         "EnvNotPublic",
         `${state.section} ${state.fn} read env ${prop}: queries and mutations may read only the vars listed in defineApp({ publicEnv }) (read others in an action)`,
@@ -125,16 +127,26 @@ export function moduleEnv(declaration: EnvDeclaration = {}): Record<string, unkn
     {},
     {
       get: (_, prop) => (typeof prop === "symbol" || IGNORED.has(prop) ? undefined : read(prop)),
-      has: (_, prop) => typeof prop === "string" && read(prop) !== undefined,
+      // Membership answers without throwing (Gitar, #471): a var a query may not read is absent there; a declared var
+      // is present when set, valid or not (reading an invalid one throws `EnvMissing`).
+      has: (_, prop) => typeof prop === "string" && !hidden(prop) && (state.placeholders ? read(prop) : sourceEnv()[prop]) !== undefined,
       set: () => false,
       defineProperty: () => false,
       deleteProperty: () => false,
+      // What `Object.keys(env)` / `{ ...env }` list: the declared vars (in a query or mutation, its public ones) that
+      // read without an error, so enumerating never throws for a var the code does not read (Gitar, #471).
       ownKeys: () => {
         const names = state.section ? [...(d.publicEnv ?? [])] : Object.keys(d.env ?? {});
-        return names.filter((k) => sourceEnv()[k] !== undefined);
+        return names.filter((k) => {
+          try {
+            return read(k) !== undefined;
+          } catch {
+            return false;
+          }
+        });
       },
       getOwnPropertyDescriptor: (_, prop) => {
-        if (typeof prop === "symbol") return undefined;
+        if (typeof prop === "symbol" || hidden(prop)) return undefined;
         const value = read(prop);
         return value === undefined ? undefined : { value, enumerable: true, configurable: true, writable: false };
       },

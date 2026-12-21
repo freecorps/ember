@@ -33,6 +33,8 @@ const functions = {
     add: mutationGeneric({ handler: (ctx: any) => ctx.db.insert("notes", { body: String(env.APP_URL) }) }),
     leak: mutationGeneric({ handler: (ctx: any) => ctx.db.insert("notes", { body: String(env.STRIPE_KEY) }) }),
     spread: queryGeneric({ handler: () => Object.keys(env) }),
+    // Membership tests answer without throwing (Gitar, #471): a non-public var is absent in a query.
+    has: queryGeneric({ handler: () => ["STRIPE_KEY" in env, Object.hasOwn(env, "STRIPE_KEY"), "APP_URL" in env, Object.hasOwn(env, "APP_URL")] }),
   },
 };
 
@@ -90,6 +92,10 @@ describe("module-level env", () => {
     expect(() => env.STRIPE_KEY).toThrow(expect.objectContaining({ code: "EnvMissing", message: expect.stringMatching(/env STRIPE_KEY is not set: `ember env set STRIPE_KEY`/) }));
     expect(() => env.MODE).toThrow(expect.objectContaining({ code: "EnvMissing", message: expect.stringMatching(/env MODE is invalid/) }));
     expect(env.APP_URL).toBe("https://a.test");
+    // Enumerating lists what reads without an error; membership does not validate (Gitar, #471).
+    expect(Object.keys(env)).toEqual(["APP_URL"]);
+    expect({ ...env }).toEqual({ APP_URL: "https://a.test" });
+    expect(["MODE" in env, "STRIPE_KEY" in env]).toEqual([true, false]);
   });
 
   it("falls back to process.env without a source (codegen, Node)", () => {
@@ -117,6 +123,7 @@ describe("module-level env in queries and mutations", () => {
     expect(() => e.runQuery("notes:binding")).toThrow(expect.objectContaining({ code: "EnvNotPublic", data: { name: "SOME_BINDING" } }));
     expect(() => e.runQuery("notes:nested")).toThrow(expect.objectContaining({ code: "EnvNotPublic", message: expect.stringMatching(/query notes:secret/) }));
     expect(e.runQuery("notes:spread").value).toEqual(["APP_URL"]);
+    expect(e.runQuery("notes:has").value).toEqual([false, false, true, true]);
     expect(e.runMutation("notes:add").changes).toHaveLength(1);
     expect(() => e.runMutation("notes:leak")).toThrow(expect.objectContaining({ code: "EnvNotPublic", message: expect.stringMatching(/mutation notes:leak/) }));
     // Outside (an action, module scope), after a refused read: every var again.

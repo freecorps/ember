@@ -103,7 +103,8 @@ export interface EmberTestOptions {
   defaultShard?: string;
   /**
    * `ctx.env` of actions, and what the module-level `env` of `./_generated/server` reads once this harness is created
-   * (it is one per process: the last harness given `env` wins; without one it reads `process.env`).
+   * (it is one per process: the last open harness given `env` wins, and closing it gives the source back to the one
+   * before; with none it reads `process.env`).
    */
   env?: Record<string, unknown>;
   /**
@@ -235,9 +236,17 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     if (!external) own = Math.max(own, t);
   };
   const defaultShard = options.defaultShard ?? "global:main";
+  // The module-level env source is one per process: this harness's while it is open, the previous one again once it
+  // closes (Prunae, #471), unless a later harness took it meanwhile.
+  let restoreEnv: (() => void) | undefined;
   if (options.env) {
     const env = { ...options.env };
-    setEnvSource(() => env);
+    const mine = () => env;
+    const previous = setEnvSource(mine);
+    restoreEnv = () => {
+      const current = setEnvSource(previous.source, { placeholders: previous.placeholders === true });
+      if (current.source !== mine) setEnvSource(current.source, { placeholders: current.placeholders === true });
+    };
   }
   const engines = new Map<string, Engine>();
   /** Each shard's catalog `registeredAt`: the test clock's time of its first touch (deterministic, catalog W23). */
@@ -448,6 +457,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const close = () => {
     if (closed) return;
     closed = true;
+    restoreEnv?.();
     jobs.length = 0;
     rejectHeld();
     for (const d of drivers.values()) {

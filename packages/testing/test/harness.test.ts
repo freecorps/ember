@@ -489,3 +489,34 @@ describe("convexTest forwards app / triggers / replicas / limits", () => {
     await expect(t.mutation(api.notes.many, { n: 10 })).rejects.toMatchObject({ code: "TooManyWrites" });
   });
 });
+
+describe("emberTest({ env }) and the module-level env", () => {
+  it("serves the harness's env while it is open and gives the source back when it closes (Prunae, #471)", async () => {
+    const { moduleEnv } = await import("@freecorps/ember-server");
+    const env = moduleEnv();
+    const schema = defineSchema({ tables: {} });
+    const before = env.EMBER_TEST_ONLY_VAR;
+    const outer = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "outer" } });
+    expect(env.EMBER_TEST_ONLY_VAR).toBe("outer");
+    const inner = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "inner" } });
+    expect(env.EMBER_TEST_ONLY_VAR).toBe("inner");
+    // A harness without env leaves the source alone.
+    emberTest({ schema, modules: {} }).close();
+    expect(env.EMBER_TEST_ONLY_VAR).toBe("inner");
+    inner.close();
+    expect(env.EMBER_TEST_ONLY_VAR).toBe("outer");
+    outer.close();
+    expect(env.EMBER_TEST_ONLY_VAR).toBe(before);
+  });
+
+  it("closing out of order keeps the later harness's source", () => {
+    const schema = defineSchema({ tables: {} });
+    const a = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "a" } });
+    const b = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "b" } });
+    a.close();
+    return import("@freecorps/ember-server").then(({ moduleEnv }) => {
+      expect(moduleEnv().EMBER_TEST_ONLY_VAR).toBe("b");
+      b.close();
+    });
+  });
+});
