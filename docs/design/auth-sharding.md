@@ -590,7 +590,7 @@ For key K, directory shard D = D(K), and home h creating or changing a row that 
    2. D answers in this order:
       - **duplicate**: a reserve naming the entry's own `(h, r)` gets the grant again;
       - **stale**: a reserve whose r is in the tombstone set, or whose `sentAt` is more than 60 s old on D's clock, gets `stale`, and nothing changes (the `reserve-without-tombstone` seeded bug);
-      - **new**: otherwise D adds r to the tombstone set, then either writes `pending(h, r, owner)` and answers `grant` (no entry), or answers `conflict`. Only an **active** entry is marked disputed by a conflict, so D asks its holder at once. A pending entry is asked only after its timeout (B14). That keeps a competitor from fencing an in-progress create.
+      - **new**: otherwise D adds r to the tombstone set, then either writes `pending(h, r, owner)` and answers `grant` (no entry), or answers `conflict` (to an Auth command's reserve, which asks for it, `active` or `pending`: the entry's state, auth-commands.md §6.2). Only an **active** entry is marked disputed by a conflict, so D asks its holder at once. A pending entry is asked only after its timeout (B14). That keeps a competitor from fencing an in-progress create.
 
       An entry that is active for the same home h with another r is a conflict like any other. That covers a re-create whose release has not arrived yet: D asks the holder, which answers `free` once the old binding is gone, and the retry wins (freecorps-review on line 285).
    3. h records the grant (unless r is already fenced) **outside any transaction**.
@@ -884,7 +884,8 @@ A workerd test runs the same rebuild, and the boot between two rebuilt tables, o
 
      `v` is O's ref counter. H records O in `_ember_auth_refs`, in its own transaction, and answers with one of:
      - U's row and `uver`;
-     - `userDeleted`, when U's meta row is a tombstone.
+     - `userDeleted`, when U's meta row is a tombstone;
+     - `userDeleted` with `unknown` (#235), when H has no trace of U: neither a meta row nor a user. O refuses the row in the same way but keeps no tombstone, since an Auth command may yet create the user under that id.
 
      This replaces revision 2's outboxed `refAdd`, written with the member row. When H = O, the call is local (RB17).
    - It removes itself with `refDel(U, O, v)` through its queue when the last such row goes. H keeps the newest `v` per (U, O), so a late `refAdd` cannot undo a `refDel`.

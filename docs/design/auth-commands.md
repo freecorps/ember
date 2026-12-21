@@ -1,6 +1,6 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Accepted**, with the decisions of §16. This is design only. The code comes in the slices of §15.
+Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO) and 2 (N > 1 Auth shards) are built, and contracts.md's "Auth commands" says what they do.
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
@@ -103,16 +103,18 @@ export const renamed = internalMutation({
 ### 4.2 The target
 
 At N = 1 every command targets shard 0. At N > 1 the target comes from the command's own fields, in this order. This is auth-sharding.md §4.1's owner rule.
-1. **A tagged id** in `where` (`id = …`), or a create's placement field (`organizationId`, `referenceId` or `userId` in `data`; `teamId` for a `teamMember`, whose team's id carries O's tag). The target is the tag's shard, fixed at insert.
+1. **A tagged id** in `where` (`id = …`), or a create's placement field (`organizationId`, `referenceId` or `userId` in `data`; `teamId` for a `teamMember`, whose team's id carries O's tag). The target is the tag's shard, fixed at insert, and a create's `rowId` is drawn in the owner's bucket. A `deleteMany` is routed by the same placement field of its model in `where`.
 2. **A root create** (`user.create`, `organization.create`). Its `rowId` is drawn at insert, with a random bucket, so its home is a random shard, fixed at insert. The directory key (email, slug) is reserved from there by §5.2's remote path.
 3. **A directory key** in `where` (`user` by `email`, `organization` by `slug`, `subscription` by `stripeSubscriptionId`, `user` by `stripeCustomerId`). The row stores the key, and the alarm computes `D(key)` before the first send. That needs `K_place`'s HMAC, which is async WebCrypto, so it cannot run in the synchronous mutation. The target is fixed the first time it is computed, in the alarm's transaction that records it.
+   - **Order.** A keyed row belongs to no pair until then, so the alarm resolves every such row before it reads any pair, rows added meanwhile included. A command never overtakes an earlier one of its pair.
+   - **Failure.** The HMAC is local, with no call to another object. If it cannot be computed (no `K_place`), nothing is sent, since any pair may have a row among those. The wait backs off like a pair's and is reported as `stuckAuthCommands` with `target: -1`.
 4. **Anything else** (`where role = "x"`, `deleteMany member where createdAt < …`, a `where` with two clauses that name two owners) throws `CommandNotRoutable` at insert at N > 1. At N = 1 it is a dev-time warning and the command runs.
 
 **Departure from §10.1.** §10.1 fixed rule 3's target at insert as "a pure function of the key". It is a pure function, but an async one. §10.1 also homed a command-created user at `D(email)`. Rule 2 homes it on a random shard instead. Such a user pays one redirect on keyed sign-ins, the same three calls A18's pad already costs every sign-in at N > 1 (c4a-11). The alternative is a synchronous HMAC in JavaScript on the app shard, which would put `K_place` in app-shard code. Decision 4.
 
 **Create, then reference** (auth-sharding.md §10.1, kept). A mutation that creates a user, then a member naming its `rowId`, sends two commands to two targets.
-- If the member create arrives first, O does not find the user by its tag on its home. It answers `retry` for up to 60 s, measured from the command's first `retry`: the alarm sets the row's `retry_since` in the transaction that records that answer, and sends it with every later try.
-- After 60 s the result is `ok: false`, `USER_NOT_FOUND`.
+- If the member create arrives first, O does not find the user by its tag on its home. The home says it has no trace of the id (`unknown`), and O keeps no tombstone for it (auth-sharding.md §6.2). O answers `retry` for up to 60 s, measured from the command's first `retry`: the alarm sets the row's `retry_since` in the transaction that records that answer, and sends it with every later try.
+- After 60 s the result is `ok: false`, `USER_NOT_FOUND`. A user its home has deleted is not coming back: that is the result at once.
 - Counting from `created_at` instead would fail a command on its first try whenever its pair had been backed off, or held by a stuck head, for a minute: the user's create might not even have been sent yet.
 - While O answers `retry`, its pair's later commands wait behind it: the pair is a FIFO.
 
@@ -123,10 +125,11 @@ The Shard alarm, per pair:
 - **Record.** The answer is one result per command, up to the first `retry`. It is recorded in **one** transaction:
   - each result, `ok: true` or `ok: false`, deletes its row and schedules the row's `onComplete` with the result;
   - each `redirect { holder, bid }` moves its row to the holder's pair with that `bid`: same `id`, a new `seq`, so the row goes behind that pair's rows;
-  - each `notHeld` moves its row back to D's pair the same way, with `not_held` set to the `bid` that failed;
+  - each `notHeld` moves its row back to D's pair the same way, with `not_held` set to the `bid` that failed (with no target, so the alarm computes `D(key)` again: the same shard);
   - the first `retry` stops the batch, and that row and the rows after it stay as they are, so the FIFO is kept.
   An answer to a call the alarm no longer waits on, because it timed out, is dropped. The rows it answered are sent again and deduped (§5).
-- **Backoff and report.** A failed call backs the pair off: 1 s, doubling, capped at 5 minutes. A command's own failed attempts back it off the same way, through its row's `attempts` and `next_at`: every `retry` and every `notHeld` is one, and a redirect is not. The row keeps both when it moves between pairs, so a command going back and forth between D and holders is paced as a whole, not per hop, and a pair's head holds its pair until its `next_at`. The pair is never parked. An answer the app shard could not record is a failed call too. A pair whose head has failed for 10 minutes is reported on the status page as `stuckAuthCommands { target, since, head, error }`. The app's other pairs are not delayed.
+- **Backoff and report.** A failed call backs the pair off: 1 s, doubling, capped at 5 minutes. A command's own failed attempts back it off the same way, through its row's `attempts` and `next_at`: every `retry` and every `notHeld` is one, and a redirect is not. The row keeps both when it moves between pairs, so a command going back and forth between D and holders is paced as a whole, not per hop, and a pair's head holds its pair until its `next_at`. The pair is never parked. An answer the app shard could not record is a failed call too. A pair whose head has failed for 10 minutes is reported on the status page as `stuckAuthCommands { target, since, head, error }`. Another pair never waits for that pair's backoff, only for a call in the same alarm turn (next point).
+- **What a turn waits for.** `alarm()` arms the shard's next alarm after the sends, because that time depends on what they recorded. So an Auth shard that hangs delays the shard's next alarm (its next jobs, its due rows, the other pairs' next batches) by up to the call timeout, 10 s, on each attempt, with the pair's backoff between attempts. The other work of the same turn is not held up. The pairs of a turn are sent side by side, one call each, so with several Auth shards hanging a turn still waits one timeout, not one per target.
 - **Redirect.** It comes only from a directory shard D answering for a key it does not hold locally:
   - **D's answer names the binding.** D answers `redirect { holder, bid }` from its active entry, where `bid` is the binding's id (auth-sharding.md §5.2 binds with bid = r, the reservation's request id, which is never reused). D writes the redirect to `seen` like any result, so a re-send gets the same answer.
   - **The holder applies only under that `bid`.** In the command's transaction it checks that it still holds the key under that binding. If the key changed, the row was deleted, or the key was bound again under another `bid` between D's answer and the delivery, it answers `notHeld`. A `notHeld` is not cached, so a later delivery is checked against the binding again.
@@ -155,7 +158,7 @@ Ordering is per (source shard, target Auth shard) (§10.1, kept). Two commands f
    - **Restores:** a restored app shard sends the command again under its id, and the count goes on from where it was (or `seen` already holds `HookFailed`). A command its restored timeline no longer has leaves a row that is pruned with `seen` after 31 days. An Auth DO restored on its own takes the count back with `seen` (§5.5), which only delays `HookFailed`.
 4. **A permanent failure** (conflict, not found, refused, validation, not routable) is written as the result in `seen`, in a transaction of its own that first checks `seen` again, and the batch goes on. If another call carrying the same row committed the command's effect meanwhile (a re-send after a timeout), that stored result is answered instead. If `seen` has nothing and the command is past the age cutoff (§5.2), the answer is `CommandExpired`, not the failure: the command's own result may have expired. Without this, a command could report its own effect as a conflict, a refusal or `NotFound`. Seed `failNoRecheck`, in models C and U (§14).
 
-**No deferred cross-shard writes.** Inside a transaction, c3b defers a write to another shard until after the local commit, and nothing makes the deferred write durable (§4.2 there). A command never relies on one. A command whose effect needs a remote write inside its transaction fails with `CommandNotRoutable`, a permanent result. The router's write-first need (D-77: an `account` linked across shards) cannot come from a command: account creates are refused (§7.3).
+**No deferred cross-shard writes.** Inside a transaction, c3b defers a write to another shard until after the local commit, and nothing makes the deferred write durable (§4.2 there). A command never relies on one. A command whose effect, or whose hook, needs a remote write inside its transaction fails with `CommandNotRoutable`, a permanent result, even if the hook swallows the refusal. The router's write-first need (D-77: an `account` linked across shards) cannot come from a command: account creates are refused (§7.3).
 
 ### 4.5 Why not reuse an existing channel
 
@@ -244,7 +247,7 @@ The payload is `{ id, ok: true, result }` or `{ id, ok: false, error: { code, me
 The directory decides them (auth-sharding.md §5.2).
 - A create, or a key change, by command runs the reservation like any request. Its result is `conflict` only when D's entry for the key is **active**, held by another owner.
 - A pending entry is not a result: the command answers `retry`. Otherwise a command whose own earlier try crashed after its grant would see its own pending entry, for up to 30 s, and report `USER_ALREADY_EXISTS` for the row it is creating. The model's seed `pendingIsConflict` shows this (§14).
-- **This changes c2's conflict answer**, which today carries no state; a request that gets it twice answers the conflict error (§5.2 step 5 there). The answer gains `state: "pending" | "active"`. Requests keep today's behavior, and commands read the state. Decision 5.
+- **This changes c2's conflict answer**, which today carries no state; a request that gets it twice answers the conflict error (§5.2 step 5 there). The answer gains the state: a command's reserve asks for it (`state: true`), and D then answers `"active"` or `"pending"` in place of `"conflict"`. Requests keep today's behavior. A bare `"conflict"`, from an Auth shard not yet on this version, is a `retry`. Decision 5.
 - **A command's own active entry.** A re-sent call can prepare while the first call commits. Its reservation then finds the entry active, and the holder is the command's own row. The answer does not need to name the owner. The effect, its binding and its `seen` row commit in one transaction on the command's home, and an entry turns active only after that binding exists, through the confirm the commit queues or through D's check, which reads the binding. So when the active entry is the command's own, the failure's transaction (§4.4 step 4) always finds the command's `seen` row and answers `ok`. Model U's `resend` job runs two tries of one command at once. Its seed `failNoRecheck` reports the false conflict.
 
 ### 6.3 `opts.key`
@@ -540,7 +543,7 @@ S sends per pair, as §4.3 describes. It waits on one call per pair, and a timed
 - **U1** (every step): at most one home holds K.
 - **U-final** (completed): every command has a result, exactly one home holds K and its result is `ok`, and every other command's result is `conflict`.
 
-The reservation model (`../directory-model/`) checks the protocol itself at larger bounds. Slice 2 re-runs it with the state in the answer.
+The reservation model (`../directory-model/`) checks the protocol itself at larger bounds. Slice 2 re-ran it with the state in the answer (jobs `S2 …`, rows d7 and d8, up to 393,058 states), under a fourth property: a conflict answered as active names a binding its home committed (U4). Its seed `pending-as-active` is caught by U4. Slice 2 changes no rule of models C and U.
 
 | Job | Bounds | States | Result |
 |---|---|---|---|
