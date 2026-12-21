@@ -340,9 +340,9 @@ const SEAL_BATCH = 50;
  */
 const SEAL_BYTES = 8 * 1024 * 1024;
 /**
- * `turnToSeal` reads `by_thread_seal` in pages of at most this many rows (plus one peeked), not one slice of 51, and
- * fewer when the read budget is short (#236: a page of 2 MiB rows would be ~18 MiB); the scan stops as soon as the
- * batch is full by count or by bytes, or the budget holds no other page.
+ * `turnToSeal` reads `by_thread_seal` in pages of this many rows (plus one peeked), not one slice of 51: a page of
+ * 2 MiB rows is ~18 MiB decoded, which `paginate` ends early within the read budget (#465); the scan stops as soon as
+ * the batch is full by count or by bytes, or the budget holds no other message.
  */
 const SEAL_PAGE = 8;
 /**
@@ -376,35 +376,12 @@ const DOCUMENT_SIZE = DEFAULT_LIMITS.documentSize;
  * Whole messages this transaction may still read within its `bytesRead` limit (`ctx.meta`: the app's, 16 MiB by
  * default; a nested call spends its caller's), less `again` bytes the next read reads a second time. A message not read
  * yet counts at the document limit (no stored message is larger); one already read has cost its stored size, which
- * `remaining` no longer holds. The component's reads of many messages are sized against it, so a thread of large
- * messages gives shorter pages, windows or result lists, never `TooManyBytesRead`.
+ * `remaining` no longer holds. What `paginate` cannot do by itself is sized against it: a search (no cursor), deletes
+ * (each reads its row twice), whether a loop of pages goes on. `paginate` itself ends a page early within the budget
+ * (#465), so a page is one read.
  */
 const fitting = (ctx: ReadCtx, again = 0): number => Math.floor((ctx.meta.getTransactionMetrics().bytesRead.remaining - again) / DOCUMENT_SIZE);
 const bytesUsed = (ctx: ReadCtx): number => ctx.meta.getTransactionMetrics().bytesRead.used;
-
-type PageOpts = { numItems: number; cursor: string | null; endCursor?: string | null };
-type Page<T> = { page: T[]; isDone: boolean; continueCursor: string };
-/**
- * `paginate` within the read budget (`fitting`): the page is read in parts, each as large as what is left can hold (a
- * part of n messages reads n + 1: paginate's look-ahead), measured again after each part, and it ends early
- * (`isDone: false`, the cursor where it stopped) once another message might not fit, after at least one. A paginated
- * query never promised `numItems` items. With room to spare it is the one `paginate` call it was; a page re-run up to
- * its `endCursor` (a reactive page) is read whole, as before.
- */
-function pageWithin<T>(ctx: ReadCtx, q: () => { paginate(o: PageOpts): Page<T> }, opts: PageOpts): Page<T> {
-  if (opts.endCursor || opts.numItems < 1) return q().paginate(opts);
-  const page: T[] = [];
-  let cursor = opts.cursor;
-  for (;;) {
-    const n = Math.min(opts.numItems - page.length, fitting(ctx) - 1);
-    if (n < 1 && page.length && cursor !== null) return { page, isDone: false, continueCursor: cursor };
-    const r = q().paginate({ numItems: Math.max(n, 1), cursor });
-    if (!page.length && (r.isDone || r.page.length >= opts.numItems)) return r;
-    page.push(...r.page);
-    if (r.isDone || page.length >= opts.numItems) return { page, isDone: r.isDone, continueCursor: r.continueCursor };
-    cursor = r.continueCursor;
-  }
-}
 
 /**
  * `take(n)` of a search within the read budget: a search has no cursor, so it runs again for more, each run reading
@@ -682,8 +659,9 @@ function contextFor(ctx: ReadCtx, m: MessageDoc, recent: number, search: { text:
     .filter(usable);
   const earlier: MessageDoc[] = [];
   if (recent > sameTurn.length) {
-    // Within the read budget (#236): a thread of large messages gives a shorter window, newest kept.
-    const page = pageWithin(ctx, () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).lt("order", m.order)).order("desc"), { numItems: recent * 2, cursor: null });
+    // `paginate`, not `take`: within the read budget it ends early (#465), so a thread of large messages gives a shorter
+    // window, newest kept.
+    const page = ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", m.thread).lt("order", m.order)).order("desc").paginate({ numItems: recent * 2, cursor: null });
     for (const x of page.page) {
       if (!usable(x)) continue;
       earlier.push(x);
@@ -950,8 +928,14 @@ export const functions = {
           return { page: [], isDone: true, continueCursor: "", streams };
         }
         if (!tid) return { page: [], isDone: true, continueCursor: "", ...(a.streamArgs ? { streams: [] } : {}) };
-        // Within the read budget (#236): a page of large messages ends early, its cursor where it stopped.
-        const r = pageWithin(ctx, () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", tid)).order("desc"), a.paginationOpts ?? { numItems: 50, cursor: null });
+        // A page of large messages ends early within the read budget (#465), its cursor where it stopped. With
+        // `{ kind: "page" }` it leaves a document's worth of budget for its messages' deltas.
+        const opts = a.paginationOpts ?? { numItems: 50, cursor: null };
+        const r = ctx.db
+          .query("messages")
+          .withIndex("by_thread", (q) => q.eq("thread", tid))
+          .order("desc")
+          .paginate(a.streamArgs?.kind === "page" ? { ...opts, maximumBytesRead: Math.max(1, Math.min(opts.maximumBytesRead ?? Infinity, ctx.meta.getTransactionMetrics().bytesRead.remaining - DOCUMENT_SIZE)) } : opts);
         if (!r.page.length && !ctx.db.get(tid)) return { page: [], isDone: true, continueCursor: "", ...(a.streamArgs ? { streams: [] } : {}) };
         const docs = a.excludeToolMessages ? r.page.filter((m) => m.role !== "tool") : r.page;
         const out: { page: AgentMessage[]; isDone: boolean; continueCursor: string; streams?: StreamDelta[] } = { page: docs.map(publicMessage), isDone: r.isDone, continueCursor: r.continueCursor };
@@ -1173,10 +1157,9 @@ export const functions = {
           if (hi !== undefined && lo !== undefined && hi - lo <= 1) continue;
           let cursor: string | null = null;
           while (!more) {
-            // A page as large as the read budget still holds (#236); none past the first message: `more`, and the next
-            // call goes on.
-            const fit = Math.min(SEAL_PAGE, fitting(ctx) - 1);
-            if (fit < 1 && messages.length) {
+            // A page ends early within the read budget (#465); no other page once it might not hold one more message:
+            // `more`, and the next call goes on.
+            if (messages.length && fitting(ctx) < 1) {
               more = true;
               break;
             }
@@ -1188,7 +1171,7 @@ export const functions = {
                 return hi === undefined ? low : low.lt("order", hi);
               })
               .order("desc")
-              .paginate({ numItems: Math.max(fit, 1), cursor });
+              .paginate({ numItems: SEAL_PAGE, cursor });
             for (const x of r.page) {
               if (!needsSeal(x) || running.has(x.order) || skip.has(x._id)) continue;
               if (messages.length >= SEAL_BATCH || bytes >= SEAL_BYTES) {
@@ -1422,8 +1405,12 @@ const dashboardFunctions = {
     handler: (ctx, { threadId }) => {
       const t = thread(ctx, threadId);
       if (!t) return null;
-      // Within the read budget (#236): the newest messages that fit.
-      const messages = pageWithin(ctx, () => ctx.db.query("messages").withIndex("by_thread", (q) => q.eq("thread", t._id)).order("desc"), { numItems: 100, cursor: null })
+      // `paginate`, not `take`: within the read budget it ends early (#465), the newest messages that fit.
+      const messages = ctx.db
+        .query("messages")
+        .withIndex("by_thread", (q) => q.eq("thread", t._id))
+        .order("desc")
+        .paginate({ numItems: 100, cursor: null })
         .page.reverse()
         .map((m) => ({ at: m._creationTime, title: `${m.role}${m.agentName ? ` (${m.agentName})` : ""}${m.model ? ` · ${m.model}` : ""}`, status: m.status, detail: m.unsealable ? (m.unsealable === "files" ? "content dropped: its file ids cannot be sealed" : "content dropped: too large to seal") : (m.error ?? clip(m.text || toolSummary(m.parts))) }));
       return { ...publicThread(t), messages };

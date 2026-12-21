@@ -51,21 +51,26 @@ describe("agent: reads within the bytes read limit (#236)", () => {
     expect(all.flatMap((p) => p.page.map((m) => m.text.split(" ")[0]))).toEqual(ids.map((_, i) => `msg-${i}`).reverse());
   });
 
-  test("a lower project limit gives pages of one message, still to the end", () => {
+  test("a lower project limit gives smaller pages, still to the end", () => {
     const h = setup({ bytesRead: 4 * MiB });
     const threadId = h.mutate("chat:createThread", { userId: "ana" }) as string;
     const ids: string[] = [];
     for (let i = 0; i < 6; i++) ids.push((h.mutate("chat:save", { threadId, text: big(i) }) as { messageId: string }).messageId);
     const all = pages(h, threadId, 50);
     expect(all.flatMap((p) => p.page.map((m) => m._id))).toEqual([...ids].reverse());
-    expect(Math.max(...all.map((p) => p.page.length))).toBe(1);
+    // 4 MiB holds two of these messages.
+    expect(Math.max(...all.map((p) => p.page.length))).toBe(2);
   });
 
   test("small messages: the page is full, in one read, as before", () => {
     const h = setup();
     const threadId = h.mutate("chat:createThread", { userId: "ana" }) as string;
     for (let i = 0; i < 60; i++) h.mutate("chat:save", { threadId, text: `small ${i}` });
-    const first = h.query("chat:messages", { threadId, paginationOpts: { numItems: 50, cursor: null } }) as Page;
+    const run = h.engine.runQuery("chat:messages", { threadId, paginationOpts: { numItems: 50, cursor: null } }) as { value: Page; usage: { databaseQueries: number; documentsRead: number } };
+    // One paginate: one query, its 50 messages and the look-ahead.
+    expect(run.usage.databaseQueries).toBe(1);
+    expect(run.usage.documentsRead).toBe(51);
+    const first = run.value;
     expect(first.page.length).toBe(50);
     expect(first.isDone).toBe(false);
     const rest = h.query("chat:messages", { threadId, paginationOpts: { numItems: 50, cursor: first.continueCursor } }) as Page;
