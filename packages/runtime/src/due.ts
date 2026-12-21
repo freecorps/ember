@@ -610,9 +610,15 @@ export class DueIndexes {
       this.reset();
     }
     this.dropRemoved(metaKeys);
-    for (const job of this.store.leaseJobs()) if (!this.host.jobLive(job)) this.jobEnded(job, now);
+    this.releaseEnded(now);
     if (this.states.length) this.host.setMeta(SCHEMA, to);
     else if (last !== null) this.host.deleteMeta(SCHEMA);
+  }
+
+  /** Releases the leases whose job ended where nothing told them: a runtime without due rows served the shard meanwhile. */
+  releaseEnded(now: number): void {
+    if (!this.states.length || !this.store.hasTable()) return;
+    for (const job of this.store.leaseJobs()) if (!this.host.jobLive(job)) this.jobEnded(job, now);
   }
 
   /**

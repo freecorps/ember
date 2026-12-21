@@ -1474,22 +1474,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // After a migration (possibly fixing an earlier refusal, during which the alarm stood down) re-arm for jobs too.
     // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
     // boot after a crash finds the marker.
-    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) await this.armAtBoot(migrated || this.getMeta("backfill") !== null);
+    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) await this.armEarlier(migrated || this.getMeta("backfill") !== null);
   }
 
   /**
-   * The boot's arm: only ever moves the stored alarm earlier. Not every subsystem's next time is known yet (a target's
+   * The arm of an instance that has not armed yet (its boot, `dueArm`): only ever moves the stored alarm earlier. Not every subsystem's next time is known yet (a target's
    * puller is made by the shard's first request, `global:main`'s publisher boots in its first turn), so a later or absent
    * target here says nothing about an alarm one of them set: overwritten, its subscribers would wait for the hourly tick.
    * An alarm nobody needs any more fires once and its turn arms from the tables. `all`: every known candidate (a
    * migration, a backfill), else the due bindings' alone.
    */
-  private async armAtBoot(all: boolean): Promise<void> {
+  private async armEarlier(all: boolean): Promise<void> {
     const now = Date.now();
     const candidates = all ? this.alarmCandidates(now) : this.due.candidates(now);
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
     const stored = await this.ctx.storage.getAlarm();
+    // Another call armed meanwhile, from every subsystem it knows.
+    if (this.lastArmed !== undefined) return this.armAlarm();
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
     if (stored === null || stored > target) await this.ctx.storage.setAlarm(target);
   }
@@ -5021,7 +5023,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     void this.ctx.storage.setAlarm(target);
   }
 
-  /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armAtBoot`). */
+  /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). */
   private alarmCandidates(now: number, jobsOnly = false): number[] {
     this.maintNew = false;
     this.alarmStats.alarmArms++;
@@ -7047,17 +7049,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * RPC (admin `POST /api/_ember/due/arm`, due-indexes.md §6.1): the arm walk's call. Reaching the shard booted it, which
-   * already armed; this reads the due bindings again and arms for them, whatever the instance held. A refused shard arms
-   * nothing (`refused`).
+   * already armed; this releases the leases whose job is gone, reads the due bindings again and arms for them, whatever
+   * the instance held. A refused shard arms nothing (`refused`).
    */
   async dueArm(shard: string): Promise<DueArmAnswer> {
     this.setShardName(shard);
     const bindings = this.due.keys;
     if (this.refused) return { bindings, armed: null, refused: { code: this.refused.code, message: this.refused.message } };
-    this.due.reset();
     const now = Date.now();
+    this.driver.transaction(() => this.due.releaseEnded(now));
+    this.due.reset();
     const next = this.due.candidates(now);
-    this.armAlarm();
+    if (this.lastArmed === undefined) await this.armEarlier(false);
+    else this.armAlarm();
     return { bindings, armed: next.length ? Math.max(now, Math.min(...next)) : null, refused: null };
   }
 

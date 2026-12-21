@@ -480,6 +480,13 @@ describe("targets pull under the test flag", () => {
       await idle(t);
       await runInDurableObject(stub(t), (_i: Shard, s) => s.storage.setAlarm(soon + 60_000));
       expect(await boot()).toBe(soon);
+      // The arm walk's call, on an instance that made no puller either.
+      await runInDurableObject(stub(t), (_i: Shard, s) => s.storage.setAlarm(Date.now() + 5_000));
+      const kept = (await alarm())!;
+      expect(await boot()).toBe(kept);
+      expect(await (stub(t) as unknown as Shard).dueArm(t)).toMatchObject({ armed: soon, refused: null });
+      expect(await puller(t)).toBeNull();
+      expect(await alarm()).toBe(kept);
       c.close();
     } finally {
       replicasTest.pullNow = clock;

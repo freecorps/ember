@@ -1114,6 +1114,23 @@ describe("lifecycle", () => {
     expect((await arm({ shard }, "POST", "wrong")).status).toBe(401);
   });
 
+  it("`due/arm` releases a lease whose job is gone (a rollback of the runtime ended it unseen) and arms for its row", async () => {
+    const shard = "due:walk-lease";
+    on.sessions = (ctx, ids) => ({ leaseJob: ctx.scheduler.runAfter(3_600_000, ref("t:work"), { id: ids[0], fields: {} }) });
+    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
+    await until("leased", async () => (await entries(shard))[0]?.state === "leased");
+    // While its job runs there is nothing to arm for, and the lease stays.
+    expect((await arm({ shard })).body).toMatchObject({ armed: null, refused: null });
+    expect(await entries(shard)).toMatchObject([{ id, state: "leased" }]);
+    await sql(shard, "DELETE FROM _jobs WHERE job_id IN (SELECT job_id FROM _ember_due)");
+    delete on.sessions;
+    calls.length = 0;
+    const { body } = await arm({ shard });
+    expect(body.armed).toEqual(expect.any(Number));
+    await until("the delivery", () => count(id!) === 1);
+    expect(await entries(shard)).toEqual([]);
+  });
+
   it("a component's own due table is delivered to the component's handler", async () => {
     const shard = "due:component";
     await call("mutation", shard, "box:add", { at: Date.now() - 1 });
