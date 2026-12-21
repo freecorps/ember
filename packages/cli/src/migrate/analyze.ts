@@ -64,6 +64,8 @@ export type Klass = {
   via?: Candidate;
   /** Report only: the argument of a `Promise.all` that stays async (its elements are explained by roots.ts). */
   all?: ts.Expression;
+  /** Report only: the depth `allBlocks` split `all` at (roots.ts asks for the same pieces). */
+  allDepth?: number;
   /** Report only: a root (reason class, the node it is keyed on, the declaration of an async non-candidate). */
   root?: { kind: RootKind; at: ts.Node; decl?: FnNode };
 };
@@ -151,6 +153,26 @@ function writeOf(ref: ts.Identifier): ts.Expression | "other" | undefined {
   if (t !== n && ts.isBinaryExpression(t.parent) && t.parent.left === t && t.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) return "other";
   if (t !== n && (ts.isForOfStatement(t.parent) || ts.isForInStatement(t.parent)) && t.parent.initializer === t) return "other";
   return undefined;
+}
+
+/**
+ * A bare `return` (not awaited) in the try block of a `try` with a `catch`, in the same function. In async code the
+ * Promise it returns settles after the try is left, so its rejection skips that catch; once synchronous, the same
+ * error is thrown inside the try and the catch runs.
+ */
+function returnedInTry(e: ts.Node): ts.ReturnStatement | undefined {
+  const r = upParens(e).parent;
+  if (!ts.isReturnStatement(r)) return undefined;
+  for (let p: ts.Node = r; !isFnNode(p) && !ts.isSourceFile(p); p = p.parent) {
+    const t = p.parent;
+    if (ts.isTryStatement(t) && t.tryBlock === p && t.catchClause) return r;
+  }
+  return undefined;
+}
+/** The outermost parenthesized expression around `n` (`n` itself without parentheses). */
+function upParens(n: ts.Node): ts.Node {
+  while (ts.isParenthesizedExpression(n.parent)) n = n.parent;
+  return n;
 }
 
 /** The reason a cascade names first: an own await or return before `inside X`. */
@@ -684,7 +706,7 @@ export class Analysis {
       if (!arg) return { k: "promise", why: "`Promise.all()` without an argument", root: { kind: "promise-method", at: e.expression } };
       const p = this.allBlocks(arg, depth + 1);
       if (!p.length) return { k: "sync" };
-      return { k: "promise", why: `\`Promise.all\`, ${p[0]!.label}: ${p[0]!.klass.why ?? "a Promise"}`, all: arg };
+      return { k: "promise", why: `\`Promise.all\`, ${p[0]!.label}: ${p[0]!.klass.why ?? "a Promise"}`, all: arg, allDepth: depth + 1 };
     }
     if ((name === "resolve" || name === "reject") && this.unwrapSite(e, name)) {
       if (name === "reject" || !arg) return { k: "sync" };
@@ -697,7 +719,9 @@ export class Analysis {
       name === "resolve"
         ? "`Promise.resolve` (unwrapped only where it is awaited or returned)"
         : name === "reject"
-          ? "`Promise.reject` (turned into `throw` only as `return`, `await ...;` or an arrow's body)"
+          ? returnedInTry(e)
+            ? "`Promise.reject` returned inside `try` (its rejection skips the `catch`; a `throw` there would not)"
+            : "`Promise.reject` (turned into `throw` only as `return`, `await ...;` or an arrow's body)"
           : `\`Promise.${name}\` (no synchronous form)`;
     return { k: "promise", why, root: { kind: "promise-method", at: e.expression } };
   }
@@ -724,6 +748,7 @@ export class Analysis {
   rejectAnchor(call: ts.CallExpression): ts.Node | undefined {
     const up = ts.isAwaitExpression(call.parent) ? call.parent : call;
     const p = up.parent;
+    if (up === call && returnedInTry(call)) return undefined; // the rejection skipped the catch; a throw would not
     if (ts.isReturnStatement(p) || (up !== call && ts.isExpressionStatement(p))) return p;
     if (ts.isArrowFunction(p) && p.body === up) return up;
     return undefined;
@@ -739,6 +764,7 @@ export class Analysis {
     const recv = this.classify(callee.expression, depth + 1);
     if (recv.k === "promise" || recv.k === "unknown") return recv;
     if (recv.k !== "sync" || e.arguments.length !== 1) return undefined;
+    if (returnedInTry(e)) return { k: "promise", why: `\`.${callee.name.text}()\` returned inside \`try\` (its rejection skips the \`catch\`; rewritten, the error would reach it)`, root: { kind: "promise-method", at: e.expression } };
     const h = this.callbackOf(e.arguments[0]!);
     if (!h) return undefined;
     const c = this.candidates.get(h);
@@ -1028,6 +1054,8 @@ export class Analysis {
           const x = n.expression;
           if (!(ts.isCallExpression(x) && promiseStatic(x) === "reject" && this.rejectAnchor(x))) e.delete(n.getStart(sf), x.getStart(sf));
           count("await removed");
+        } else if (ts.isReturnStatement(n) && n.expression && returnedInTry(n.expression) && this.classify(n.expression).k === "sync") {
+          this.find(n, "review", "return-in-try", `${c.name}: \`return ${norm(n.expression, 60)}\` inside a \`try\` with a \`catch\`: in Convex the returned Promise's rejection skipped that catch; synchronous, its error now reaches it. Check the catch should handle it`);
         } else if (ts.isForOfStatement(n) && n.awaitModifier) {
           e.delete(n.awaitModifier.getStart(sf), skipSpace(text, n.awaitModifier.end));
           if (this.isQueryValue(n.expression)) {

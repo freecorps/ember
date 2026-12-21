@@ -137,7 +137,9 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   const edgesOf = (n: ts.Node, k: Klass, prefix: string, depth: number): Edge[] => {
     if (k.via) return [{ node: n, label: `${prefix} ${k.why}`, to: k.via }];
     if (k.all) {
-      const pieces = depth > 12 ? [] : a.allBlocks(k.all, depth + 1);
+      // The depth the analyzer split this `Promise.all` at, so its pieces are the ones the conversion saw (a deeper
+      // call cuts sooner: past its limit allBlocks gives one opaque piece without `all`, which ends the recursion).
+      const pieces = depth > 64 ? [] : a.allBlocks(k.all, k.allDepth ?? depth + 1);
       if (pieces.length) return pieces.flatMap((p) => edgesOf(n, p.klass, `${prefix} \`Promise.all\`, ${p.label}:`, depth + 1));
       const root = located("promise-all", norm(k.all), k.all);
       return [{ node: n, label: `${prefix} ${k.why ?? "a Promise"}`, root }];

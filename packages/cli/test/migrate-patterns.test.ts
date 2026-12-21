@@ -167,6 +167,65 @@ export const e = query({ args: {}, handler: (ctx) => Promise.reject(new Error("x
     expect(r.findings.find((f) => f.line === 11)!.message).toContain("over a value of no known type (it could be a Promise)");
   });
 
+  it("negative: a bare return of Promise.reject or .then inside try/catch stays (its rejection skipped the catch); an awaited one converts", () => {
+    const r = snippet({
+      "a.ts": `${HEAD}export async function bare(ctx: QueryCtx) {
+  try {
+    return Promise.reject(new Error("x"));
+  } catch {
+    return null;
+  }
+}
+export async function then(ctx: QueryCtx) {
+  try {
+    return ctx.db.query("t").first().then((d) => d);
+  } catch {
+    return null;
+  }
+}
+export async function awaited(ctx: QueryCtx) {
+  try {
+    return await Promise.reject(new Error("x"));
+  } catch {
+    return await ctx.db.query("t").first();
+  }
+}
+export async function finallyOnly(ctx: QueryCtx) {
+  try {
+    return Promise.reject(new Error("x"));
+  } finally {
+    await ctx.db.query("t").first();
+  }
+}
+`,
+    });
+    const text = r.outputs["a.ts"]!;
+    expect(text).toContain('export async function bare(ctx: QueryCtx) {\n  try {\n    return Promise.reject(new Error("x"));');
+    expect(text).toContain("export async function then(ctx: QueryCtx) {\n  try {\n    return ctx.db.query(\"t\").first().then((d) => d);");
+    expect(text).toContain('export function awaited(ctx: QueryCtx) {\n  try {\n    throw new Error("x");\n  } catch {\n    return ctx.db.query("t").first();');
+    expect(text).toContain('export function finallyOnly(ctx: QueryCtx) {\n  try {\n    throw new Error("x");\n  } finally {');
+    const why = (line: number) => r.findings.find((f) => f.line === line && f.severity === "manual")!.message;
+    expect(why(3)).toContain("`Promise.reject` returned inside `try` (its rejection skips the `catch`; a `throw` there would not)");
+    expect(why(10)).toContain("`.then()` returned inside `try` (its rejection skips the `catch`; rewritten, the error would reach it)");
+  });
+
+  it("a bare return of a converted call inside try/catch converts, flagged for review (its error now reaches the catch)", () => {
+    const r = snippet({
+      "a.ts": `${HEAD}export async function load(ctx: QueryCtx, id: string) {
+  try {
+    return ctx.db.get(id as never);
+  } catch {
+    return null;
+  }
+}
+`,
+    });
+    expect(r.outputs["a.ts"]).toContain("export function load(ctx: QueryCtx, id: string) {\n  try {\n    return ctx.db.get(id as never);");
+    const f = r.findings.find((x) => x.code === "return-in-try")!;
+    expect(`${f.line}:${f.severity}`).toBe("5:review");
+    expect(f.message).toContain("load: `return ctx.db.get(id as never)` inside a `try` with a `catch`: in Convex the returned Promise's rejection skipped that catch");
+  });
+
   it("negative: flatMap over single reads (they would be flattened once synchronous), a callback that is not a function", () => {
     const r = snippet({
       "a.ts": `${HEAD}export const a = query({
@@ -364,6 +423,37 @@ export const kick = mutation({
         callee: { name: "loadUser", file: "lib/users.ts", line: 3 },
       },
     ]);
+  });
+});
+
+describe("item 8: a Promise.all is explained element by element", () => {
+  it("every element that stays async is an edge of the root graph (not only the first)", () => {
+    const r = snippet({
+      "lib/slow.ts": `import type { QueryCtx } from "../_generated/server";
+export async function slow(ctx: QueryCtx) {
+  await new Promise((done) => setTimeout(done, 1));
+  return await ctx.db.query("t").first();
+}
+export async function remote(ctx: QueryCtx) {
+  const doc = await ctx.db.query("t").first();
+  return await fetch(String(doc));
+}
+`,
+      "a.ts": `${HEAD}import { slow, remote } from "./lib/slow";
+export const both = query(async (ctx) => await Promise.all([slow(ctx), ctx.db.query("t").first(), remote(ctx)]));
+`,
+    });
+    const json = JSON.parse(rootsJson(r)) as {
+      findings: Array<{ file: string; line: number; blockers?: Array<{ kind: string; label: string; callee?: { name: string } }> }>;
+      roots: Array<{ label: string; blastRadius: number }>;
+    };
+    const both = json.findings.find((f) => f.file === "a.ts" && f.line === 4)!;
+    expect(both.blockers!.map((b) => `${b.kind}:${b.callee?.name}`)).toEqual(["cascade:slow", "cascade:remote"]);
+    expect(both.blockers![1]!.label).toContain("`Promise.all`, element `remote(ctx)`: `remote` (lib/slow.ts:6), which stays async because it awaits `fetch`");
+    // Each root reaches the query through its own helper.
+    const radius = Object.fromEntries(json.roots.map((x) => [x.label, x.blastRadius]));
+    expect(radius["new Promise"]).toBe(2);
+    expect(radius["fetch"]).toBe(2);
   });
 });
 
