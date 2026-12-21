@@ -317,12 +317,16 @@ export const b = mutation({
     const n = await ctx.db.get("t", id as never).then((d) => d?.n).then((x) => String(x));
     const error = 1;
     await ctx.db.delete(id as never).catch((e) => console.log(e, error));
+    const kept = await ctx.db.get(id as never).catch(() => null);
+    if (!kept) return null;
     return await ctx.db.get(id as never).finally(() => console.log("done"));
   },
 });
 `,
     });
     const text = r.outputs["a.ts"]!;
+    // Inside a declaration the expression form keeps the binding (only an expression statement becomes a try statement).
+    expect(text).toContain("const kept = (() => { try { return ctx.db.get(id as never); } catch { return (() => null)(); } })();\n    if (!kept) return null;");
     expect(text).toContain("const n = ((x) => String(x))(((d) => d?.n)(ctx.db.get(id as never)));");
     expect(text).toContain("try { ctx.db.delete(id as never); } catch (error2: any) { ((e) => console.log(e, error))(error2); }");
     expect(text).toContain('return (() => { try { return ctx.db.get(id as never); } finally { (() => console.log("done"))(); } })();');
