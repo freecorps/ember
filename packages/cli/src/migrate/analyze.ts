@@ -42,7 +42,22 @@ export interface Candidate {
   blockers: Array<{ node: ts.Node; why: string; io: boolean }>;
 }
 
-type Klass = { k: "value" | "sync" | "promise" | "unknown"; why?: string; io?: boolean };
+/**
+ * Where a Promise comes from, for the root-cause report only (roots.ts): the conversion reads `k`, `why` and `io`.
+ * `async-function`: an async function that is not a candidate (`decl`); the others are reason classes keyed on `at`.
+ */
+export type RootKind = "async-function" | "fetch" | "run-action" | "timer" | "new-promise" | "promise-method" | "promise-all" | "unknown-type" | "promise-type";
+export type Klass = {
+  k: "value" | "sync" | "promise" | "unknown";
+  why?: string;
+  io?: boolean;
+  /** Report only: the candidate that stays async (a cascade). */
+  via?: Candidate;
+  /** Report only: the argument of a `Promise.all` that stays async (its elements are explained by roots.ts). */
+  all?: ts.Expression;
+  /** Report only: a root (reason class, the node it is keyed on, the declaration of an async non-candidate). */
+  root?: { kind: RootKind; at: ts.Node; decl?: FnNode };
+};
 
 export const isFnNode = (n: ts.Node): n is FnNode =>
   ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n);
@@ -54,9 +69,9 @@ export function skipOuter(e: ts.Expression): ts.Expression {
   }
 }
 
-const isAsync = (fn: FnNode) => !!ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+export const isAsync = (fn: FnNode) => !!ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
 const PROMISE_TYPES = new Set(["Promise", "PromiseLike"]);
-const promiseReturn = (fn: FnNode) => !!fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText()) && fn.type.typeArguments?.length === 1;
+export const promiseReturn = (fn: FnNode) => !!fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText()) && fn.type.typeArguments?.length === 1;
 
 /** Visits the nodes of a function's own body: nested functions are not entered. */
 export function forEachDirect(fn: FnNode, cb: (n: ts.Node) => void): void {
@@ -83,6 +98,13 @@ export class Analysis {
   /** convex-helpers trigger registrations: `<triggers>.register("table", fn)`. */
   readonly triggerRegistrations: Array<{ call: ts.CallExpression; table: string; fn: FnNode | null; registry: ts.Symbol }> = [];
   readonly findings: Finding[] = [];
+  /** The finding `reportBlocked` made for each candidate that stays async (for the root-cause report). */
+  readonly findingOf = new Map<Candidate, Finding>();
+  /**
+   * Report only (roots.ts): classify without asking the checker for the type of an expression, which would type-check
+   * function bodies the fixed point never needed (memory). `byDeclaration` reads the declared annotation instead.
+   */
+  typeless = false;
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
@@ -485,7 +507,7 @@ export class Analysis {
 
   /** What an expression is once the candidates in `this.sync` are synchronous. */
   classify(e: ts.Expression, depth = 0): Klass {
-    if (depth > 12) return { k: "unknown", why: "too deep" };
+    if (depth > 12) return { k: "unknown", why: "too deep", root: { kind: "unknown-type", at: e } };
     e = skipOuter(e);
     if (ts.isAwaitExpression(e)) {
       const r = this.classify(e.expression, depth + 1);
@@ -494,23 +516,25 @@ export class Analysis {
     if (ts.isCallExpression(e)) {
       const callee = skipOuter(e.expression);
       if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Promise") {
-        if (callee.name.text === "all") return e.arguments[0] && this.arrayOfSync(e.arguments[0], depth + 1) ? { k: "sync" } : { k: "promise", why: "Promise.all over values that stay async" };
-        return { k: "promise", why: `Promise.${callee.name.text}` };
+        const arg = e.arguments[0];
+        if (callee.name.text === "all" && arg) return this.arrayOfSync(arg, depth + 1) ? { k: "sync" } : { k: "promise", why: "Promise.all over values that stay async", all: arg };
+        if (callee.name.text === "all") return { k: "promise", why: "Promise.all over values that stay async", root: { kind: "promise-method", at: callee } };
+        return { k: "promise", why: `Promise.${callee.name.text}`, root: { kind: "promise-method", at: callee } };
       }
       if (this.isSyncCtxCall(e)) return { k: "sync" };
       const segs = this.chain(e);
-      if (segs && segs[0] === "ctx" && segs[1] === "runAction") return { k: "promise", why: "ctx.runAction (I/O)", io: true };
-      if (ts.isIdentifier(callee) && callee.text === "fetch" && !this.inProjectDecl(callee)) return { k: "promise", why: "fetch (I/O)", io: true };
+      if (segs && segs[0] === "ctx" && segs[1] === "runAction") return { k: "promise", why: "ctx.runAction (I/O)", io: true, root: { kind: "run-action", at: e } };
+      if (ts.isIdentifier(callee) && callee.text === "fetch" && !this.inProjectDecl(callee)) return { k: "promise", why: "fetch (I/O)", io: true, root: { kind: "fetch", at: e } };
       const f = this.functionOf(callee);
       if (f) {
         const c = this.candidates.get(f);
-        if (c) return this.sync.has(f) ? { k: "sync" } : { k: "promise", why: `${c.name} stays async (${this.where(f)})`, io: c.blockers.some((b) => b.io) };
-        if (isAsync(f) || promiseReturn(f)) return { k: "promise", why: `${this.nameOf(f)} is async (${this.where(f)})` };
+        if (c) return this.sync.has(f) ? { k: "sync" } : { k: "promise", why: `${c.name} stays async (${this.where(f)})`, io: c.blockers.some((b) => b.io), via: c };
+        if (isAsync(f) || promiseReturn(f)) return { k: "promise", why: `${this.nameOf(f)} is async (${this.where(f)})`, root: { kind: "async-function", at: e, decl: f } };
         return this.byType(e);
       }
       return this.byType(e);
     }
-    if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "new Promise", io: true };
+    if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "new Promise", io: true, root: { kind: "new-promise", at: e } };
     if (ts.isIdentifier(e)) {
       const init = this.constInit(e);
       if (init) return this.classify(init, depth + 1);
@@ -523,17 +547,39 @@ export class Analysis {
   }
   private byType(e: ts.Expression): Klass {
     const what = e.getText().replace(/\s+/g, " ").slice(0, 60);
-    if (ts.isIdentifier(skipOuter(e)) && ["setTimeout", "setInterval"].includes(e.getText())) return { k: "promise", why: "timer (I/O)", io: true };
+    if (ts.isIdentifier(skipOuter(e)) && ["setTimeout", "setInterval"].includes(e.getText())) return { k: "promise", why: "timer (I/O)", io: true, root: { kind: "timer", at: e } };
+    if (this.typeless) return this.byDeclaration(e, what);
     let t: ts.Type;
     try {
       t = this.checker.getTypeAtLocation(e);
     } catch {
-      return { k: "unknown", why: `\`${what}\`: unknown type` };
+      return { k: "unknown", why: `\`${what}\`: unknown type`, root: { kind: "unknown-type", at: e } };
     }
-    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return { k: "unknown", why: `\`${what}\` has no known type (unresolved import?)` };
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return { k: "unknown", why: `\`${what}\` has no known type (unresolved import?)`, root: { kind: "unknown-type", at: e } };
     const parts = t.isUnion() ? t.types : [t];
-    if (parts.some((p) => this.checker.getPropertyOfType(this.checker.getApparentType(p), "then"))) return { k: "promise", why: `\`${what}\` is a Promise (${this.checker.typeToString(t).slice(0, 60)})`, io: true };
+    if (parts.some((p) => this.checker.getPropertyOfType(this.checker.getApparentType(p), "then"))) return { k: "promise", why: `\`${what}\` is a Promise (${this.checker.typeToString(t).slice(0, 60)})`, io: true, root: { kind: "promise-type", at: e } };
     return { k: "value" };
+  }
+
+  /**
+   * `byType` from declarations alone (the report's typeless mode): a call's or a name's declared annotation (return
+   * type, or a function type) that is a Promise makes a Promise, nothing resolving makes it unknown, anything else
+   * (no annotation included) is taken as a value.
+   */
+  private byDeclaration(e: ts.Expression, what: string): Klass {
+    const x = skipOuter(e);
+    const called = ts.isCallExpression(x);
+    const target = called ? skipOuter(x.expression) : x;
+    const name = ts.isPropertyAccessExpression(target) ? target.name : ts.isIdentifier(target) ? target : undefined;
+    if (!name) return { k: "value" };
+    const d = this.declOf(name);
+    if (!d) return { k: "unknown", why: `\`${what}\` has no known type (unresolved import?)`, root: { kind: "unknown-type", at: e } };
+    let t = (d as { type?: ts.TypeNode }).type;
+    if (called && t && ts.isFunctionTypeNode(t)) t = t.type;
+    else if (called && !ts.isFunctionLike(d)) t = undefined;
+    const promise = (n: ts.TypeNode | undefined): boolean =>
+      !!n && (ts.isParenthesizedTypeNode(n) ? promise(n.type) : ts.isUnionTypeNode(n) ? n.types.some(promise) : ts.isTypeReferenceNode(n) && PROMISE_TYPES.has(ts.isQualifiedName(n.typeName) ? n.typeName.right.text : n.typeName.text));
+    return promise(t) ? { k: "promise", why: `\`${what}\` is a Promise (declared ${t!.getText().slice(0, 60)})`, io: true, root: { kind: "promise-type", at: e } } : { k: "value" };
   }
 
   /** `Promise.all(X)` over values that are synchronous: `[a, b]`, `xs.map(fn)` with `fn` sync, or a const of those. */
@@ -558,19 +604,24 @@ export class Analysis {
 
   /** Why `c` cannot be synchronous (given the current `sync` set). */
   blockersOf(c: Candidate): Candidate["blockers"] {
-    const out: Candidate["blockers"] = [];
     if (c.parent && !this.sync.has(c.parent.node)) return [{ node: c.node, why: `inside ${c.parent.name}, which stays async`, io: false }];
+    return this.ownBlocks(c.node).map(({ node, klass: r, returned }) => ({ node, why: `${returned ? "returns" : "awaits"} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown" }));
+  }
+
+  /** The awaits and returns of `fn`'s own body that stay a Promise (given the current `sync` set), in source order. */
+  ownBlocks(fn: FnNode): Array<{ node: ts.Node; klass: Klass; returned: boolean }> {
+    const out: Array<{ node: ts.Node; klass: Klass; returned: boolean }> = [];
     const check = (n: ts.Node, e: ts.Expression, returned: boolean) => {
       const r = this.classify(e);
-      if (r.k === "promise" || (!returned && r.k === "unknown")) out.push({ node: n, why: `${returned ? "returns" : "awaits"} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown" });
+      if (r.k === "promise" || (!returned && r.k === "unknown")) out.push({ node: n, klass: r, returned });
     };
-    forEachDirect(c.node, (n) => {
+    forEachDirect(fn, (n) => {
       if (ts.isAwaitExpression(n)) check(n, n.expression, false);
       else if (ts.isForOfStatement(n) && n.awaitModifier) {
         if (!this.isOpenQuery(n.expression)) check(n, n.expression, false);
       } else if (ts.isReturnStatement(n) && n.expression) check(n, n.expression, true);
     });
-    if (c.node.body && !ts.isBlock(c.node.body)) check(c.node.body, c.node.body, true);
+    if (fn.body && !ts.isBlock(fn.body)) check(fn.body, fn.body, true);
     return out;
   }
 
@@ -648,6 +699,7 @@ export class Analysis {
       const reasons = own.map((b) => `${b.why} (line ${this.line(b.node)})`).join("; ");
       const io = own.some((b) => b.io);
       const usesDb = this.usesDb(c.node);
+      const before = this.findings.length;
       if (c.role === "handler") {
         this.find(c.node, "manual", "async-handler", `${c.kind} ${c.name} stays async: ${reasons}. Ember runs queries and mutations synchronously (PLAN D6): ${io ? "move the I/O to an action (ctx.scheduler.runAfter(0, ...) from the mutation, or an action that calls ctx.runMutation)" : "make what it awaits synchronous"}`);
       } else if (c.role === "nested") {
@@ -657,6 +709,7 @@ export class Analysis {
       } else {
         this.find(c.node, "manual", "async-helper", `${c.name} stays async: ${reasons}`);
       }
+      if (this.findings.length > before) this.findingOf.set(c, this.findings[this.findings.length - 1]!);
     }
   }
 

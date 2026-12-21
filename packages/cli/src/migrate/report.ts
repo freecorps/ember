@@ -1,11 +1,14 @@
-// The markdown report of `ember migrate convex`: summary, the items that need a human (manual first), "use node"
-// files, generated errors and triggers, then what changed per file and the next steps.
+// The markdown report of `ember migrate convex`: summary, the root causes (roots.ts), the items that need a human
+// (manual first), "use node" files, generated errors and triggers, then what changed per file and the next steps.
 
 import { relative } from "node:path";
 import { librarySection } from "./deps.ts";
 import type { MigrateOptions, MigrateResult } from "./index.ts";
 
 const esc = (s: string) => s.replace(/\|/g, "\\|");
+/** Root causes listed in the markdown (all of them are in `--json`). */
+export const TOP_ROOTS = 50;
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateOptions): string {
   const out: string[] = [];
@@ -24,7 +27,28 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
   out.push(`| Made synchronous | ${r.sync.converted} functions (${r.sync.handlers} query/mutation handlers, ${r.sync.helpers} helpers) |`);
   out.push(`| Stay async | ${r.sync.blocked} (listed below) |`);
   for (const [k, n] of [...totals].sort((x, y) => y[1] - x[1])) out.push(`| ${esc(k)} | ${n} |`);
-  out.push(`| **Needs a decision** | **${manual.length}** manual, ${review.length} to review, ${useNode.length} "use node" files |`, "");
+  out.push(`| **Needs a decision** | **${manual.length}** manual, ${review.length} to review, ${useNode.length} "use node" files |`);
+  out.push(`| Root items | ${r.roots.rootItems} (manual items with a root blocker of their own) |`);
+  out.push(`| Root causes | ${r.roots.rootCauses} |`, "");
+
+  out.push("## Root causes", "");
+  if (!r.roots.roots.length) out.push("None: nothing needs a decision.", "");
+  else {
+    out.push(
+      `${plural(r.roots.rootCauses, "root cause")} behind ${plural(manual.length, "manual item")}, by what fixing each one alone unblocks. ` +
+        '"Unblocks alone" is an estimate over the blocker graph (resolving a root for real can change other classifications); "blocks" counts every manual item it reaches through functions that stay async.',
+      "",
+    );
+    const top = r.roots.roots.slice(0, TOP_ROOTS);
+    const label = (s: string) => s.replace(/`/g, "'");
+    for (const [i, x] of top.entries()) {
+      out.push(
+        `${i + 1}. fix \`${label(x.label)}\` (${x.file}:${x.line}) [${x.kind}]: unblocks ${plural(x.unblocks, "manual item")} (${plural(x.unblocksHandlers, "handler")}); blocks ${x.blastRadius} (${plural(x.blastHandlers, "handler")})`,
+      );
+    }
+    if (r.roots.roots.length > top.length) out.push(`\n… ${r.roots.roots.length - top.length} more (\`--json\` lists every root).`);
+    out.push("");
+  }
 
   const item = (f: (typeof r.findings)[number], box: boolean) => `- ${box ? "[ ] " : ""}\`${f.file}:${f.line}\` **${f.code}**: ${f.message}`;
   out.push("## Needs a decision", "");

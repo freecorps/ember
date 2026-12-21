@@ -5,12 +5,13 @@
 Ember follows the Convex API (D2), with one difference that touches almost every line of server code: **queries and mutations are synchronous inside** (D6). `ctx.db.get`, query chains, `ctx.runQuery`, `ctx.runMutation`, `ctx.storage.getUrl`, `ctx.scheduler.*`, and `ctx.auth.getUserIdentity()` return the value directly, not a Promise. In an app with thousands of `await ctx.db...` calls, the codemod performs that conversion mechanically and lists everything that requires a human decision.
 
 ```sh
-ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--force] [--report report.md] [--check] [--verify]
+ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--force] [--report report.md] [--json roots.json] [--check] [--verify]
 ```
 
 - `--src` (default `convex`) and `--out` (default `ember`): copies the tree while preserving paths (the module path is the function name: `convex/lib/teams.ts` → `ember/lib/teams.ts`). A non-empty `--out` is rejected without `--force`. `--in-place` rewrites the source directory itself (delete Convex's `_generated/` first).
 - `--dry-run`: analyzes and prints the report without writing anything.
 - `--report file.md`: writes the report to the file and prints only the summary (without the flag, the entire report goes to stdout).
+- `--json file.json`: also writes the root-cause grouping (see [The root-cause report](#the-root-cause-report)) as JSON, for scripts that track a migration.
 - `--check`: exits with code 1 while there are still **manual** items (for CI to track migration progress).
 - `--verify`: after writing, runs `ember codegen` and `tsc --noEmit` on the converted directory and lists any remaining errors (only for the converted files; uses the directory's `tsconfig.json`, if present).
 
@@ -56,12 +57,48 @@ It uses the TypeScript compiler API (the same dependency as codegen, without ts-
 
 ## The report
 
-Markdown, in English like the rest of the CLI: summary with counts (converted functions, removed `await`s, each rewrite), followed by:
+Markdown, in English like the rest of the CLI: summary with counts (converted functions, removed `await`s, each rewrite, root items and root causes), followed by:
+
+- **Root causes**: the top 50, described in the next section;
 
 - **Needs a decision** (manual, which causes `--check` to fail): helpers mixing DB access and I/O (split them: synchronous DB part, I/O in an action, e.g. `ctx.scheduler.runAfter(0, ...)` from the mutation), handlers that remain async and why (with the line of each blocking `await`), `await` on an unknown Promise, helpers taking `QueryCtx | ActionCtx`, `fetch` inside a mutation, `.then()` on a call that became synchronous, APIs with no equivalent (`ctx.db.system.query("_storage")`, `convex/server` names Ember does not have, `convex-helpers` without an automatic rewrite along with a suggestion, `@convex-dev/*` packages with Ember equivalents where available), `auth.config.ts`, `convex.config.ts`;
 - **To review**: `ConvexError` without a literal code, converted middlewares, `ctx.storage.generateUploadUrl()` (in Ember it returns a ticket `{ url, headers, ... }`), identity fields that live under `claims` in Ember (`identity.email` → `identity.claims?.email`; `tokenIdentifier` → `` `${issuer}|${subject}` ``), `ctx.vectorSearch`;
 - **"use node" files** with each file's imports (input for the L13 spike);
 - generated error codes, extracted triggers, and what changed in each file.
+
+### The root-cause report
+
+In a large app most manual items are cascades: a handler stays async because a helper does, which stays async because another helper awaits `fetch`. The report groups them by root so the first fixes are the ones that unblock the most. It is reporting only: the converted files, the findings, and the `manual` count are the same with or without it.
+
+After the fixed point, every function that stays async is explained again against the final set of synchronous functions (a finding's message keeps the reasons found when the function dropped out, which can miss a callee that dropped out later). A nested function that dropped out only because the function around it did was never scanned by the fixed point; asking the type checker about its awaits would type-check its body for the report alone (about a gigabyte on a large app), so there an await only a type could settle is read from its declaration instead: a declared `Promise`/`PromiseLike` return or type is a Promise, a name that does not resolve is unknown, anything else (no annotation included) counts as a value. Each reason is one of two kinds:
+
+- a **cascade**: a call to a function that stays async, a nested function inside one that stays async, or a `Promise.all` whose element (or `.map` callback) is such a call; the element and its callee are named;
+- a **root**, with a stable key: the declaration (file, line, and name) of an async function that is not a candidate, or a reason class plus the callee: `fetch`, `ctx.runAction(<action>)`, timers, `new Promise`, `Promise.race`/`any`/`allSettled`, and values of unknown or Promise type (keyed on the callee, or on the declaration when it is in the project).
+
+Manual items outside the async analysis (Convex components, `convex-helpers` without a port, unsupported APIs, `auth.config.ts`, `convex.config.ts`, mixed ctx types, `fetch` in a mutation, `.then()` on a synchronous call...) are roots by themselves, keyed by their code and place.
+
+- **Root item**: a manual item with a root of its own (a root inside a nested callback counts for the function that holds it).
+- **Root cause**: a distinct key that blocks at least one manual item.
+- **Blocks** (blast radius): the manual items it reaches through cascades, handlers counted separately.
+- **Unblocks alone**: the manual items whose function becomes synchronous when only that root is resolved, computed on the blocker graph (a function is unblocked when every root it reaches through cascades, its parent's included for a nested one, is that root). It is an estimate: resolving a root for real can change other classifications.
+
+Roots are sorted by what they unblock alone, then by blast radius, then by key; each line reads ``fix `geocode` (lib/geo.ts:2) [async-function]: unblocks 5 manual items (3 handlers); blocks 6 (4 handlers)``. Paths are relative to the source directory, and two runs produce byte-identical output.
+
+`--json` writes the same grouping with every root, and each finding with the blockers of the function it was made for:
+
+```json
+{
+  "version": 1,
+  "manual": 8,
+  "review": 2,
+  "rootItems": 4,
+  "rootCauses": 3,
+  "roots": [{ "key": "async-function:geocode@lib/geo.ts:2", "kind": "async-function", "file": "lib/geo.ts", "line": 2, "label": "geocode", "unblocks": 5, "unblocksHandlers": 3, "blastRadius": 6, "blastHandlers": 4, "items": [{ "file": "lib/places.ts", "line": 6, "code": "async-helper" }] }],
+  "findings": [{ "file": "lib/places.ts", "line": 13, "severity": "manual", "code": "async-helper", "message": "...", "blockers": [{ "kind": "cascade", "line": 14, "label": "awaits placeWithGeo (lib/places.ts:6), which stays async", "callee": { "name": "placeWithGeo", "file": "lib/places.ts", "line": 6 } }] }]
+}
+```
+
+From code, `migrateConvex(...).roots` holds the same grouping. The fixture is `packages/cli/test/fixtures/convex-roots/convex`, tested in `packages/cli/test/migrate-roots.test.ts`.
 
 ## Known limits
 
