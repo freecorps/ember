@@ -1,6 +1,8 @@
 // `ember deploy [--env] [--gradual N] [--dry-run]`; `--preflight` is preflight.ts.
 
-import { registryShards } from "../catalog.ts";
+import { registryShards, wholeCatalog } from "../catalog.ts";
+import { armDeployed, dueBindingKeys, forgetArmed, type DueArmOutcome } from "../due.ts";
+import type { AdminTarget } from "../shards.ts";
 import { registryLosses, registryQuarantine } from "../directory-losses.ts";
 import { readDirectoryEnv, type RegistryExec } from "../directory-registry.ts";
 import { randomBytes } from "node:crypto";
@@ -107,6 +109,12 @@ export interface DeployOptions {
   dashboardAdminToken?: string;
   /** After deploying, poll the status of `global:main` + `shards` until migrated; throws on a refused migration. */
   wait?: { shards?: string[]; timeoutMs?: number; intervalMs?: number; url?: string } | boolean;
+  /**
+   * The arm walk of due indexes (due.ts, docs/design/due-indexes.md §6.1): by default, a deploy with `.due()` bindings
+   * no walk has covered yet wakes every shard once it is live. `false` (`--no-due-arm`): they take effect at each
+   * shard's next wake. `rate` (`--due-arm-rate`): shards per second, 50 by default.
+   */
+  dueArm?: false | { rate?: number };
   /** How long the JWKS step waits for `<url>/api/auth/jwks` to answer after a deploy (default 90 s). */
   jwksTimeoutMs?: number;
   /**
@@ -199,6 +207,8 @@ export interface DeployResult {
   dryRun: boolean;
   /** Present with `wait`. */
   shards?: Awaited<ReturnType<typeof waitForShards>>;
+  /** Due indexes: the bindings this deploy armed the shards for, or why not; absent when none was new. */
+  dueArm?: DueArmOutcome;
   /** Local auth: what the deploy did with the auth secrets (names only, never values). */
   auth?: { url: string; generatedSecret: boolean; jwks: "embedded" | "kept" | "failed" | "skipped" };
   /** `resources.files`: where presigned credentials came from (never values) and the provisioned names. */
@@ -883,6 +893,11 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   // schema rollback check (schema-history.ts) compares against what the shards really ran.
   let live = false;
   let recorded = false;
+  // Due indexes: a binding this schema dropped is forgotten before the version without it is live, so that if it comes
+  // back its rows are armed again.
+  const dueKeys = dueBindingKeys(prepared.schema as { tables?: Record<string, unknown> } | undefined);
+  const dueExec = "exec" in registry ? (sql: string, ...p: unknown[]) => (registry as unknown as SsoRegistry).exec(sql, ...p) : null;
+  if (dueExec) await forgetArmed(dueExec, c.project, env.name, dueKeys);
   // The bucketed catalog (deploy/directory.ts): the registry row read (and the directory lock checked) before any
   // step runs, a bucketed environment's secrets added to the upload, and the post-deploy verification once code is
   // live, whatever a later step did.
@@ -1130,6 +1145,19 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   }
   if (url) log(`\n${worker} → ${url}`);
   saveDeployment(project, env.name, { worker, url, versionId, at: new Date().toISOString() });
+  const armDue = async () => {
+    const base = opts.e2eeGuardUrl ?? wait?.url ?? url;
+    const target: AdminTarget | string = !adminToken ? "no EMBER_ADMIN_TOKEN" : !base ? "no deployment URL: pass --url" : { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) };
+    const skip = opts.dueArm === false ? "--no-due-arm" : splitDeploy() ? "a gradual deployment: the previous version still answers" : locked ? "a migration's deploy" : undefined;
+    const due = await armDeployed({
+      keys: dueKeys, exec: dueExec, project, env: env.name, versionId, target, fresh: !current.exists, log,
+      catalog: () => wholeCatalog({ exec: dueExec!, project: c.project, env: env.name, target: target as AdminTarget }),
+      ...(skip ? { skip } : {}),
+      ...(opts.dueArm && opts.dueArm.rate !== undefined ? { rate: opts.dueArm.rate } : {}),
+      ...(opts.sleep ? { sleep: opts.sleep } : {}),
+    });
+    return due ? { dueArm: due } : {};
+  };
   if (wait) {
     const base = wait.url ?? url;
     if (!base) throw new Error("--wait: no deployment URL known (workers.dev disabled?); pass --url");
@@ -1145,10 +1173,14 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       ...(opts.fetch ? { fetch: opts.fetch } : {}),
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
     };
-    const shards = await waitForShards(w);
-    return { plan: shownPlan, versionId, url, dryRun: false, shards, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
+    let dueArm: { dueArm?: DueArmOutcome } = {};
+    // The walk runs when the wait fails too: the version is live either way.
+    const shards = await waitForShards(w).finally(async () => {
+      dueArm = await armDue();
+    });
+    return { plan: shownPlan, versionId, url, dryRun: false, shards, ...dueArm, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
   }
-  return { plan: shownPlan, versionId, url, dryRun: false, ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
+  return { plan: shownPlan, versionId, url, dryRun: false, ...(await armDue()), ...(schemaHistory ? { schemaHistory } : {}), ...(e2eeReport ? { e2ee: e2eeReport } : {}), ...(localAuth ? { auth: { url: authUrl!, generatedSecret: generated, jwks } } : {}), ...(filesNames ? { files: { ...filesNames, mode: filesMode, credentials: filesCreds } } : {}), ...(aiPrune ? { ai: { resources: ai, created: aiState?.created ?? [], deleted: aiDeleted } } : {}), ...(partReport ? { queues: partReport } : {}), ...(schemaReplicated || replicas.layout || opts.replicas ? { replicas } : {}) };
 }
 
 

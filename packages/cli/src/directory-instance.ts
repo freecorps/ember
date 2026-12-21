@@ -250,6 +250,7 @@ export async function forgetEnvironment(exec: RegistryExec, project: string, env
   const n = await deleteAllShardRows(exec, project, env);
   await exec("DELETE FROM shard_buckets WHERE project = ? AND env = ?", project, env);
   await exec("DELETE FROM dir_deployments WHERE project = ? AND env = ?", project, env);
+  await exec("DELETE FROM due_armed WHERE project = ? AND env = ?", project, env);
   return n;
 }
 
