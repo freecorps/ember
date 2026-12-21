@@ -166,7 +166,9 @@ import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } f
 import { needsShardsOptIn, tierJwks, tierRotate, withStaticFingerprint } from "./shards/keys.ts";
 import { bodyKeys, createDirectory, type Directory } from "./shards/reservations.ts";
 import { deferSends } from "./shards/sends.ts";
-import { watchAccountCreateHooks } from "./shards/write-first.ts";
+import { writeFirstOf } from "./shards/write-first.ts";
+import { captureDatabaseHooks, type CapturedHooks } from "./plugin-hooks.ts";
+import { createCommandApplier, type AuthCommandIn, type AuthCommandOut, type CommandContext } from "./commands.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import { authBasePath, type Identity } from "./types.ts";
@@ -332,6 +334,11 @@ export interface AuthRpc {
   adminSessions(userId: string): Promise<AdminSession[]>;
   /** Dashboard: ends one session or all of a user's; `claims`: what the runtime derives its revoke targets from (`revokeClaims`). */
   adminRevoke(o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
+  /**
+   * Auth commands (#235, docs/design/auth-commands.md §4.4): the first rows of an app shard's pair, applied in order,
+   * each once by `(source, id)`; one answer per command, up to the first `retry` (`commands.ts`).
+   */
+  applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]>;
   /** Auth shards (#217 c2, §5.2): D's answer to a reserve. Refused (`AuthNotRoutable`) where there is no directory. */
   reserve(m: ReserveMsg): Promise<ReserveAnswer>;
   /** Auth shards: the holder's answer to D's query about a key it may hold (§5.2 step 7). */
@@ -470,6 +477,8 @@ export interface EmberAuth {
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** `GET /api/_ember/keys/rotate-emergency`: the Auth DO's current public JWKS, read from it (`AuthRpc.getJwks`). */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
+  /** `EmberAuthHook.commands` (#235): an app shard's alarm hands a pair's first rows to its Auth shard. */
+  commands: { apply(env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> };
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
     /**
@@ -658,6 +667,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     readonly options: BetterAuthOptions;
     /** `user` fields that never leave the DO (`hidden.ts`). */
     private hiddenUser: ReadonlySet<string> = new Set();
+    /** Better Auth's database hooks (`plugin-hooks.ts`): what the Auth commands write through (#235). */
+    readonly #databaseHooks: CapturedHooks;
     private counters = { localHashes: 0, plannedHashes: 0, plannedVerifies: 0, grantKeyUnreadable: 0, tokenSelfInvalidations: 0, claimsDrift: 0 };
     /** Logged once per wake (§2.5, §2.6). */
     #driftLogged = false;
@@ -938,12 +949,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
       // here fails the construction: never unwrapped senders at N > 1).
-      if (router) {
-        deferSends(this.options);
-        writeFirst = watchAccountCreateHooks(this.options);
-      }
+      if (router) deferSends(this.options);
+      this.#databaseHooks = captureDatabaseHooks(this.options);
+      if (router) writeFirst = writeFirstOf(this.#databaseHooks);
       // `betterAuth()` starts the init (every plugin's `init`) right here; its outbound fetch is bounded like a request's.
-      this.auth = bounded(() => betterAuth(this.options)) as unknown as AuthInstance;
+      this.auth = this.#databaseHooks.start(() => bounded(() => betterAuth(this.options))) as unknown as AuthInstance;
       const userFields = getAuthTables(this.options).user?.fields ?? {};
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
@@ -2687,6 +2697,20 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return { ...(await revokeSessions(adapter, o)), ...(known ? { claims: known.claims, ...(known.partial.length ? { partial: known.partial } : {}) } : {}) };
     }
 
+    #commands: ReturnType<typeof createCommandApplier> | null = null;
+    async applyCommands(source: string, batch: AuthCommandIn[]) {
+      this.#commands ??= createCommandApplier({
+        sql: this.ctx.storage.sql,
+        transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+        context: () => this.auth.$context as unknown as Promise<CommandContext>,
+        hooks: this.#databaseHooks,
+        hiddenUserFields: hiddenUserFieldsOf(config),
+        sharded: !!layout,
+      });
+      const commands = this.#commands;
+      return bounded(() => commands.apply(source, batch));
+    }
+
     async stats(): Promise<AuthStats> {
       const router = this.#adapterRouter;
       return { ...this.counters, migration: this.applied, ...(router ? { copyJoinFallbacks: router.stats().copyFallbacks } : {}) };
@@ -2854,6 +2878,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
       },
     },
+    /** `EmberAuthHook.commands` (#235): an app shard's alarm sends a pair's first rows to its Auth shard. */
+    commands: { apply: (env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]) => stubOf(env, target).applyCommands(source, batch) },
   };
 }
 

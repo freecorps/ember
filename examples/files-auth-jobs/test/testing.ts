@@ -26,6 +26,21 @@ export const clearUploads = mutation({
   },
 });
 
+/** Issues one Auth command (#235): the shard's alarm sends it to the Auth DO (singletons.test.ts). */
+export const renameUser = mutation({
+  args: { userId: v.string(), name: v.string() },
+  handler: (ctx, { userId, name }) => void ctx.authCommands.user.update([{ field: "id", value: userId }], { name }),
+});
+
+/** Organization data written by Auth commands (#235): what a server-side admin task of `global:main` does (orgs.test.ts). */
+export const orgCommands = mutation({
+  args: { orgId: v.string(), name: v.optional(v.string()), removeMember: v.optional(v.string()) },
+  handler: (ctx, { orgId, name, removeMember }) => {
+    if (name !== undefined) ctx.authCommands.organization.update([{ field: "id", value: orgId }], { name });
+    if (removeMember !== undefined) ctx.authCommands.member.delete([{ field: "id", value: removeMember }]);
+  },
+});
+
 /** Tries to write a replica table from app code (refused: `ReadOnlyTable`). */
 export const writeMember = mutation({
   shard: "org",

@@ -1,0 +1,344 @@
+// Auth commands, the app shard's side (#235, docs/design/auth-commands.md §2, §4.1, §4.2, §6.3): `ctx.authCommands`
+// writes one row to `_ember_auth_commands` in the mutation's own transaction and returns the command's id. The
+// runtime's Shard alarm sends the rows to the Auth DO (packages/runtime/src/auth-commands.ts), which applies them once
+// (packages/auth/src/commands.ts) and answers; the alarm records the answers and schedules each `onComplete`.
+//
+// Pure TypeScript: the engine runs it in workerd, browsers and React Native alike (no Cloudflare or Node API).
+
+import { v } from "@freecorps/ember-values";
+import type { FunctionReference } from "@freecorps/ember-values";
+import { EmberError } from "./errors.ts";
+import { sha256Hex } from "./sha256.ts";
+
+/** A JSON value, as a command's `where` and `data` carry them to Better Auth (no `undefined`, no bigint or bytes). */
+export type AuthCommandValue = string | number | boolean | null | AuthCommandValue[] | { [k: string]: AuthCommandValue };
+
+/** One clause of a command's `where`: Better Auth's `Where`. */
+export interface AuthCommandWhere {
+  field: string;
+  value: AuthCommandValue;
+  operator?: "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "in" | "not_in" | "contains" | "starts_with" | "ends_with";
+  connector?: "AND" | "OR";
+}
+
+export interface AuthCommandOptions {
+  /**
+   * An internal mutation of this app that runs once in this shard with the command's result (`authCommandResult`,
+   * §6.1). Without it the command is fire-and-forget: a failure is logged (`AuthCommandFailed`) and counted.
+   */
+  onComplete?: FunctionReference<"mutation", "internal"> | string;
+  /**
+   * Replaces the random id with `sha256(source ‖ key)` (§6.3): the app's re-issues of "the same" command get one effect
+   * and the first result. **For 31 days only**: the Auth DO forgets a result 31 days after it wrote it, and a re-issue
+   * after that runs again. For a "once ever", keep your own row. At most 128 characters.
+   */
+  key?: string;
+}
+
+/** The commands of one Better Auth model (`ctx.authCommands.<model>`, §2). Synchronous: they write a row, nothing else. */
+export interface AuthCommandModel {
+  /** Creates a row. `rowId` is the new row's id, drawn now, so later commands of this mutation can name it. */
+  create(data: Record<string, AuthCommandValue>, opts?: AuthCommandOptions): { id: string; rowId: string };
+  /** Better Auth's `updateOne`: one row, by a routable `where` (§4.2). */
+  update(where: AuthCommandWhere[], data: Record<string, AuthCommandValue>, opts?: AuthCommandOptions): { id: string };
+  /** Better Auth's `deleteOne`. */
+  delete(where: AuthCommandWhere[], opts?: AuthCommandOptions): { id: string };
+  /** Better Auth's `deleteMany`, by a placement field only (`userId`, `organizationId`, `referenceId`): one owner (§8). */
+  deleteMany(where: AuthCommandWhere[], opts?: AuthCommandOptions): { id: string };
+}
+
+/** The Better Auth models a command names (§7.3). */
+export type AuthCommandModelName = "user" | "session" | "organization" | "member" | "invitation" | "team" | "teamMember" | "organizationRole" | "subscription";
+
+/** `ctx.authCommands` of a mutation (§2): writes to Better Auth's tables, applied once on the Auth DO after the commit. */
+export type AuthCommands = { readonly [M in AuthCommandModelName]: AuthCommandModel };
+
+/** What `onComplete` runs with (§6.1). */
+export type AuthCommandResult =
+  | { id: string; ok: true; result?: unknown; error?: undefined }
+  | { id: string; ok: false; error: { code: string; message: string }; result?: undefined };
+
+/** The `args` validator of an `onComplete` mutation: `{ id, ok, error?: { code, message }, result? }` (§6.1). */
+export const authCommandResult = {
+  id: v.string(),
+  ok: v.boolean(),
+  error: v.optional(v.object({ code: v.string(), message: v.string() })),
+  result: v.optional(v.any()),
+};
+
+export type AuthCommandOp = "create" | "update" | "delete" | "deleteMany";
+const OPS: ReadonlySet<string> = new Set<AuthCommandOp>(["create", "update", "delete", "deleteMany"]);
+const OPERATORS: ReadonlySet<string> = new Set(["eq", "ne", "lt", "lte", "gt", "gte", "in", "not_in", "contains", "starts_with", "ends_with"]);
+
+/** A command's `data`, and its `where`, at most (UTF-8 bytes of the JSON of each, §4.1). */
+export const AUTH_COMMAND_DATA_MAX_BYTES = 64 * 1024;
+/** `opts.key`, at most (characters, §2). */
+export const AUTH_COMMAND_KEY_MAX = 128;
+const WHERE_MAX = 16;
+const MODEL_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+export const AUTH_COMMANDS_TABLE = "_ember_auth_commands";
+
+/**
+ * The app shard's command tables (§4.1), created by the first command a shard writes (`IF NOT EXISTS`, in that
+ * mutation's transaction) and read by the runtime's alarm. `_ember_auth_commands` holds the commands, one FIFO per
+ * (this shard, Auth shard) pair by `seq`; its columns are §4.1's, `bid` and `not_held` `TEXT` (a bid is 32 hex digits,
+ * compared as a string: as `INTEGER` an all-digit one would read back as a REAL). `_ember_auth_cmd_pairs` holds each
+ * pair's call backoff and how long its head has been failing (the `stuckAuthCommands` report, §4.3).
+ */
+export const AUTH_COMMANDS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_commands" ("seq" INTEGER PRIMARY KEY AUTOINCREMENT, "id" TEXT NOT NULL UNIQUE, "target" INTEGER NULL, "key_kind" TEXT NULL, "key" TEXT NULL, "model" TEXT NOT NULL, "op" TEXT NOT NULL, "where" TEXT NOT NULL, "data" TEXT NOT NULL, "on_complete" TEXT NULL, "created_at" INTEGER NOT NULL, "attempts" INTEGER NOT NULL DEFAULT 0, "next_at" INTEGER NOT NULL DEFAULT 0, "retry_since" INTEGER NULL, "bid" TEXT NULL, "not_held" TEXT NULL) STRICT`,
+  `CREATE INDEX IF NOT EXISTS "_ember_auth_commands_pair" ON "_ember_auth_commands" ("target", "seq")`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_cmd_pairs" ("target" INTEGER PRIMARY KEY, "attempts" INTEGER NOT NULL DEFAULT 0, "next_at" INTEGER NOT NULL DEFAULT 0, "failing_since" INTEGER NULL, "error" TEXT NULL) STRICT`,
+];
+
+export const AUTH_COMMAND_INSERT_SQL =
+  `INSERT INTO "_ember_auth_commands" ("id", "target", "key_kind", "key", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at") ` +
+  `VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT ("id") DO NOTHING`;
+
+/**
+ * How a command reaches its Auth shard (§4.2, auth-sharding.md §4.1's owner rule). At N = 1 every command targets
+ * shard 0 and this only decides the dev-time warning (rule 4) and the directory key the row stores (rule 3).
+ */
+export type AuthCommandRoute =
+  | { rule: "tag"; field: string }
+  | { rule: "root" }
+  | { rule: "key"; kind: string; key: string }
+  | { rule: "none"; why: string };
+
+/** The directory keys a `where` may name (§4.2 rule 3): model, then field. */
+const DIRECTORY_KEYS: Readonly<Record<string, readonly string[]>> = {
+  user: ["email", "stripeCustomerId"],
+  organization: ["slug"],
+  subscription: ["stripeSubscriptionId"],
+};
+/** The placement fields of a create (§4.2 rule 1); a `teamMember`'s is its `teamId` (its team carries O's tag). */
+const PLACEMENT = ["organizationId", "referenceId", "userId"] as const;
+/** The fields `deleteMany` may name (one owner, one shard: §2, §8). */
+const DELETE_MANY_BY = ["userId", "organizationId", "referenceId"] as const;
+
+const eqString = (w: AuthCommandWhere, field: string): boolean => w.field === field && (w.operator ?? "eq") === "eq" && typeof w.value === "string" && w.value !== "";
+
+/** §4.2's rules, in order. A `where` joined by `OR` names no single owner (rule 4). */
+export function authCommandRoute(model: string, op: AuthCommandOp, where: readonly AuthCommandWhere[], data: Readonly<Record<string, AuthCommandValue>> | null): AuthCommandRoute {
+  if (op === "create") {
+    if (model === "user" || model === "organization") return { rule: "root" };
+    const fields = model === "teamMember" ? ["teamId"] : PLACEMENT;
+    for (const f of fields) if (typeof data?.[f] === "string" && data[f] !== "") return { rule: "tag", field: f };
+    return { rule: "none", why: `a ${model} create names no placement field (${fields.join(", ")})` };
+  }
+  if (where.some((w) => w.connector === "OR")) return { rule: "none", why: "a where joined by OR names no single owner" };
+  if (op === "deleteMany") {
+    for (const f of DELETE_MANY_BY) if (where.some((w) => eqString(w, f))) return { rule: "tag", field: f };
+    return { rule: "none", why: `deleteMany names one owner only by ${DELETE_MANY_BY.join(", ")}` };
+  }
+  if (where.some((w) => eqString(w, "id"))) return { rule: "tag", field: "id" };
+  for (const kind of DIRECTORY_KEYS[model] ?? []) {
+    const w = where.find((c) => eqString(c, kind));
+    if (w) return { rule: "key", kind, key: w.value as string };
+  }
+  return { rule: "none", why: `a ${model} ${op} by ${where.map((w) => w.field).join(", ") || "nothing"} names neither an id nor a directory key` };
+}
+
+/** Throws ValidationError unless `x` is a JSON value (finite numbers, plain objects and arrays). */
+function checkJson(x: unknown, path: string, depth = 0): void {
+  if (depth > 32) throw new EmberError("ValidationError", `authCommands: ${path} is nested too deeply`);
+  if (x === null || typeof x === "string" || typeof x === "boolean") return;
+  if (typeof x === "number") {
+    if (!Number.isFinite(x)) throw new EmberError("ValidationError", `authCommands: ${path} is not a finite number`);
+    return;
+  }
+  if (Array.isArray(x)) {
+    x.forEach((e, i) => checkJson(e, `${path}[${i}]`, depth + 1));
+    return;
+  }
+  if (typeof x === "object" && Object.getPrototypeOf(x) === Object.prototype) {
+    for (const [k, e] of Object.entries(x)) {
+      if (e === undefined) continue;
+      checkJson(e, `${path}.${k}`, depth + 1);
+    }
+    return;
+  }
+  throw new EmberError("ValidationError", `authCommands: ${path} is not a JSON value (${x === undefined ? "undefined" : typeof x})`);
+}
+
+function checkWhere(where: unknown, op: AuthCommandOp): AuthCommandWhere[] {
+  if (!Array.isArray(where) || where.length === 0 || where.length > WHERE_MAX) {
+    throw new EmberError("ValidationError", `authCommands: ${op} needs a where of 1 to ${WHERE_MAX} clauses ([{ field, value }])`);
+  }
+  return where.map((w: unknown, i) => {
+    const c = w as Partial<AuthCommandWhere> | null;
+    if (!c || typeof c !== "object" || typeof c.field !== "string" || !FIELD_NAME.test(c.field)) throw new EmberError("ValidationError", `authCommands: where[${i}] needs a field name`);
+    if (c.operator !== undefined && !OPERATORS.has(c.operator)) throw new EmberError("ValidationError", `authCommands: where[${i}].operator ${JSON.stringify(c.operator)} is not one of Better Auth's`);
+    if (c.connector !== undefined && c.connector !== "AND" && c.connector !== "OR") throw new EmberError("ValidationError", `authCommands: where[${i}].connector must be AND or OR`);
+    if (c.value === undefined) throw new EmberError("ValidationError", `authCommands: where[${i}] needs a value`);
+    checkJson(c.value, `where[${i}].value`);
+    return { field: c.field, value: c.value, ...(c.operator ? { operator: c.operator } : {}), ...(c.connector ? { connector: c.connector } : {}) };
+  });
+}
+
+function checkData(data: unknown, op: AuthCommandOp): Record<string, AuthCommandValue> {
+  if (!data || typeof data !== "object" || Array.isArray(data) || Object.getPrototypeOf(data) !== Object.prototype) {
+    throw new EmberError("ValidationError", `authCommands: ${op} needs its data as a plain object`);
+  }
+  const out: Record<string, AuthCommandValue> = {};
+  for (const [k, x] of Object.entries(data as Record<string, unknown>)) {
+    if (x === undefined) continue;
+    if (!FIELD_NAME.test(k)) throw new EmberError("ValidationError", `authCommands: data field ${JSON.stringify(k)} is not a field name`);
+    checkJson(x, `data.${k}`);
+    out[k] = x as AuthCommandValue;
+  }
+  if (op === "update" && !Object.keys(out).length) throw new EmberError("ValidationError", "authCommands: update needs at least one field to set");
+  if (op === "create" && "id" in out) throw new EmberError("ValidationError", "authCommands: a create draws its row's id itself (the rowId it returns): leave id out of data");
+  return out;
+}
+
+const UTF8 = new TextEncoder();
+/** The UTF-8 bytes of a command's JSON. */
+const utf8Bytes = (s: string): number => UTF8.encode(s).byteLength;
+
+/** 128 random bits as 32 hex digits (`crypto.getRandomValues`: workerd, browsers, React Native and Node). */
+export function randomCommandId(): string {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  let s = "";
+  for (const x of b) s += x.toString(16).padStart(2, "0");
+  return s;
+}
+
+/**
+ * A command's id and a create's `rowId` (§4.1, §6.3): 128 random bits each, or, with `opts.key`, both from
+ * `sha256(source ‖ key)` (each with its own label), so a re-issue names the same command and the same row. 32 hex
+ * digits, a valid Better Auth id. At N > 1 the `rowId` also carries its home's tag (§15 row 2).
+ */
+export function authCommandIds(source: string, key: string | undefined): { id: string; rowId: string } {
+  if (key === undefined) return { id: randomCommandId(), rowId: randomCommandId() };
+  return { id: sha256Hex(`ember.authCommand.id\n${source}\n${key}`).slice(0, 32), rowId: sha256Hex(`ember.authCommand.rowId\n${source}\n${key}`).slice(0, 32) };
+}
+
+/** A command checked and ready for `AUTH_COMMAND_INSERT_SQL`. */
+export interface PreparedAuthCommand {
+  id: string;
+  rowId: string | undefined;
+  model: string;
+  op: AuthCommandOp;
+  where: AuthCommandWhere[];
+  data: Record<string, AuthCommandValue>;
+  key: string | undefined;
+  route: AuthCommandRoute;
+  /** `where` and `data` as stored (JSON). */
+  whereJson: string;
+  dataJson: string;
+  /** The UTF-8 bytes of both. */
+  bytes: number;
+}
+
+/** Checks one call of `ctx.authCommands.<model>.<op>` and draws its ids (§2, §4.1). Throws ValidationError. */
+export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined): PreparedAuthCommand {
+  if (!MODEL_NAME.test(model)) throw new EmberError("ValidationError", `authCommands: ${JSON.stringify(model)} is not a model name`);
+  if (!OPS.has(op)) throw new EmberError("ValidationError", `authCommands: unknown operation ${op}`);
+  if (opts !== undefined && (opts === null || typeof opts !== "object")) throw new EmberError("ValidationError", "authCommands: options must be an object ({ onComplete?, key? })");
+  const key = opts?.key;
+  if (key !== undefined && (typeof key !== "string" || key.length === 0 || key.length > AUTH_COMMAND_KEY_MAX)) {
+    throw new EmberError("ValidationError", `authCommands: opts.key must be a string of 1 to ${AUTH_COMMAND_KEY_MAX} characters`);
+  }
+  // The key's hash is bound to the source (§6.3): two shards hashing the same key without it would share one id.
+  if (key !== undefined && !source) throw new EmberError("InvalidFunction", "authCommands: opts.key needs the shard's name, which this shard does not know yet");
+  const w = op === "create" ? [] : checkWhere(where, op);
+  const d = op === "create" || op === "update" ? checkData(data, op) : {};
+  const ids = authCommandIds(source, key);
+  const stored = op === "create" ? { ...d, id: ids.rowId } : d;
+  const dataJson = JSON.stringify(stored);
+  const whereJson = JSON.stringify(w);
+  const dataBytes = utf8Bytes(dataJson);
+  const whereBytes = utf8Bytes(whereJson);
+  for (const [what, n] of [["data", dataBytes], ["where", whereBytes]] as const) {
+    if (n > AUTH_COMMAND_DATA_MAX_BYTES) throw new EmberError("ValidationError", `authCommands: a command's ${what} is at most ${AUTH_COMMAND_DATA_MAX_BYTES} bytes`);
+  }
+  return {
+    id: ids.id,
+    rowId: op === "create" ? ids.rowId : undefined,
+    model,
+    op,
+    where: w,
+    data: stored,
+    key,
+    route: authCommandRoute(model, op, w, op === "create" ? d : null),
+    whereJson,
+    dataJson,
+    bytes: dataBytes + whereBytes,
+  };
+}
+
+/** What `ctx.authCommands` needs from the mutation running it. */
+export interface AuthCommandsHost {
+  /** The source shard's name: the key hash's `source` (§6.3); the runtime sends its own name with the rows (§4.3). */
+  source: string;
+  /** The mutation's `now`: the command's issuance time (`created_at`, §5.2). */
+  now: number;
+  /** The absolute name of `onComplete`, checked to be a mutation of this app; throws otherwise. */
+  resolveOnComplete(ref: unknown): string;
+  /** Writes the row in the mutation's transaction (and counts it). */
+  insert(c: PreparedAuthCommand, onComplete: string | null): void;
+  /** Rule 4 at N = 1 (§4.2): a dev-time warning, the command still runs. */
+  warnNotRoutable(c: PreparedAuthCommand, why: string): void;
+}
+
+/**
+ * `ctx.authCommands` for one mutation: `ctx.authCommands.<model>.<op>(…)`, any model name (the Auth DO refuses what a
+ * source may not write). `hostOf` runs on the first call, and each model's object is made on first use: a mutation
+ * that issues no command pays for the Proxy alone.
+ */
+export function authCommandsCtx(hostOf: () => AuthCommandsHost): AuthCommands {
+  let models: Map<string, AuthCommandModel> | undefined;
+  let h: AuthCommandsHost | undefined;
+  const issue = (model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined) => {
+    const host = (h ??= hostOf());
+    const c = prepareAuthCommand(host.source, model, op, where, data, opts);
+    const onComplete = opts?.onComplete === undefined ? null : host.resolveOnComplete(opts.onComplete);
+    if (c.route.rule === "none") host.warnNotRoutable(c, c.route.why);
+    host.insert(c, onComplete);
+    return c;
+  };
+  const modelApi = (model: string): AuthCommandModel => ({
+    create: (data, opts) => {
+      const c = issue(model, "create", undefined, data, opts);
+      return { id: c.id, rowId: c.rowId! };
+    },
+    update: (where, data, opts) => ({ id: issue(model, "update", where, data, opts).id }),
+    delete: (where, opts) => ({ id: issue(model, "delete", where, undefined, opts).id }),
+    deleteMany: (where, opts) => ({ id: issue(model, "deleteMany", where, undefined, opts).id }),
+  });
+  return new Proxy({} as AuthCommands, {
+    get(_t, prop) {
+      if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
+      let m = (models ??= new Map()).get(prop);
+      if (!m) models.set(prop, (m = modelApi(prop)));
+      return m;
+    },
+  });
+}
+
+/**
+ * `ctx.authCommands` where commands are not written (§2): a component function in v1 throws; a local run of a mutation
+ * (offline, optimistic) records nothing and returns placeholder ids, since the server's run writes the command.
+ */
+export function unavailableAuthCommands(why: string): AuthCommands {
+  return new Proxy({} as AuthCommands, {
+    get(_t, prop) {
+      if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
+      throw new EmberError("InvalidFunction", `ctx.authCommands is not available ${why}`);
+    },
+  });
+}
+
+/** A local run's `ctx.authCommands` (§2): checks the call, records nothing, answers placeholder ids. */
+export function localAuthCommands(): AuthCommands {
+  return authCommandsCtx(() => ({
+    source: "local",
+    now: 0,
+    resolveOnComplete: () => "",
+    insert: () => {},
+    warnNotRoutable: () => {},
+  }));
+}
