@@ -41,6 +41,12 @@ const SOLO = "due_solo";
 const GATE = "due_deferred_until";
 /** A binding's deferral by the replication pause (§4.2 step 4). */
 const PAUSE = "due_deferred_until:";
+/** The deferral of every binding while an import runs (§6.4). */
+const IMPORT = "due_import_until";
+/** The schema version the due state was last maintained under (§5.1); absent: the schema has no binding. */
+const SCHEMA = "due_schema";
+/** How long after an import's last call its deferral ends by itself (§6.4): an abandoned import must not hold the rows. */
+export const DUE_IMPORT_HOLD_MS = 15 * 60_000;
 
 /** The marker: the batches a turn selected and made durable before running any (§4.2 step 2, §4.4). */
 export type DueMarker = {
@@ -48,7 +54,11 @@ export type DueMarker = {
   batches: number;
   /** The consecutive crashed turns before the one that wrote it: the fallback's backoff. */
   crashes: number;
-  items: Array<{ binding: string; ids: string[] }>;
+  /**
+   * `size`: how many rows the batch was written with. More than one makes a crash of it charge nothing (it bisects),
+   * whatever writes removed from `ids` since: one row left is not the row that crashed.
+   */
+  items: Array<{ binding: string; ids: string[]; size: number }>;
 };
 
 /** A batch a turn selected: its binding and ids, in index order. */
@@ -62,6 +72,10 @@ export interface DueHost {
   deleteMeta(k: string): void;
   readonly policy: DuePolicy;
   indexReady(table: string, index: string): boolean;
+  /** Whether a job will still end (its row exists and is not terminal). */
+  jobLive(jobId: string): boolean;
+  /** Whether a transaction is open: what is read now may still be rolled back. */
+  inTransaction(): boolean;
 }
 
 /** Counters since the object started (`inspect().due`). */
@@ -95,6 +109,9 @@ export type DueInspection = {
   deferredUntil: number | null;
 } & DueCounters;
 
+/** `last_error` of a crash charge: the marker cannot tell a handler's kill from a death before it ran (§4.4). */
+const CRASH_ERROR = "crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)";
+
 const parseJson = <T>(v: string | null): T | null => {
   if (v === null) return null;
   try {
@@ -114,6 +131,10 @@ export class DueIndexes {
   private markerMaybe: boolean | undefined;
   /** The catalog gate's deferral; undefined: read it. */
   private gateUntil: number | null | undefined;
+  /** The import's deferral; undefined: read it. */
+  private importUntil: number | null | undefined;
+  /** The bindings whose cached values were set inside a transaction since the last arm: what a rollback may undo. */
+  private readonly unsettled = new Set<BindingState>();
   /** The transaction that runs a batch: its own ids of its binding are not subject to the write rules (§5.4). */
   running: { key: string; ids: ReadonlySet<string> } | null = null;
   /** A commit moved something the alarm reads (a cache dropped or lowered, an entry written); taken by the arm. */
@@ -160,23 +181,34 @@ export class DueIndexes {
 
   /** Every cached value is read again on the next arm (the start and end of an alarm turn, a restore, a boot). */
   reset(): void {
-    for (const st of this.states) {
+    this.forget(this.states);
+  }
+
+  private forget(states: Iterable<BindingState>): void {
+    for (const st of states) {
       st.cache = undefined;
       st.entries = undefined;
       st.pausedUntil = undefined;
     }
     this.markerMaybe = undefined;
     this.gateUntil = undefined;
+    this.importUntil = undefined;
   }
 
-  /**
-   * As `reset`, and what the SQL side caches (the table's existence, tables' storage): a migration, a restore, an
-   * import, and **every rolled-back transaction** (`DoSqlDriver.onRollback`): what it had changed in memory (a marker
-   * emptied, a table created, a cache lowered) did not happen.
-   */
+  /** As `reset`, and what the SQL side caches (the table's existence, tables' storage): a migration, a restore, an import. */
   resetStore(): void {
     if (!this.states.length) return;
     this.reset();
+    this.store.reset();
+  }
+
+  /**
+   * A transaction rolled back (`DoSqlDriver.onRollback`): what it had changed in memory (a marker emptied, a table
+   * created, a cache lowered) did not happen. The bindings it did not touch keep their cached minimum, so a mutation that
+   * throws costs the due indexes no read.
+   */
+  rolledBack(): void {
+    this.forget(this.unsettled);
     this.store.reset();
   }
 
@@ -188,6 +220,11 @@ export class DueIndexes {
   /** Whether the shard is held by the gate or could run a batch now (reads the caches only, §4.1). */
   hasRunnable(t: number): boolean {
     return this.runnable(t).length > 0;
+  }
+
+  /** A cached value of `st` is being set: undone by a rollback only if a transaction is open. */
+  private mark(st: BindingState): void {
+    if (this.host.inTransaction()) this.unsettled.add(st);
   }
 
   // ------------------------------------------------------------------ the alarm candidate (§3.4, §4.4)
@@ -215,8 +252,17 @@ export class DueIndexes {
     return this.gateUntil;
   }
 
+  private importDeferral(): number | null {
+    if (this.importUntil === undefined) {
+      const v = this.host.getMeta(IMPORT);
+      this.importUntil = v === null ? null : Number(v);
+    }
+    return this.importUntil;
+  }
+
   private pauseDeferral(st: BindingState): number | null {
     if (st.pausedUntil === undefined) {
+      this.mark(st);
       const v = this.host.getMeta(PAUSE + st.b.key);
       st.pausedUntil = v === null ? null : Number(v);
     }
@@ -226,6 +272,7 @@ export class DueIndexes {
   private next(st: BindingState): NonNullable<BindingState["cache"]> {
     if (!st.cache) {
       this.reads++;
+      this.mark(st);
       st.cache = this.store.next(st.b);
     }
     return st.cache;
@@ -256,20 +303,25 @@ export class DueIndexes {
       if (!this.host.indexReady(st.b.table, st.b.index)) continue;
       const c = this.next(st);
       if (this.halted(st) || c.at === null) continue;
-      out.push(Math.max(c.at + st.b.coalesceMs, this.gateDeferral() ?? -Infinity, this.pauseDeferral(st) ?? -Infinity));
+      out.push(Math.max(c.at + st.b.coalesceMs, this.gateDeferral() ?? -Infinity, this.importDeferral() ?? -Infinity, this.pauseDeferral(st) ?? -Infinity));
     }
+    if (!this.host.inTransaction()) this.unsettled.clear();
     return out;
   }
 
   // ------------------------------------------------------------------ the write side (§3.2, §5.4)
 
   private mayHaveEntries(st: BindingState): boolean {
-    st.entries ??= this.store.hasEntries(st.b);
+    if (st.entries === undefined) {
+      this.mark(st);
+      st.entries = this.store.hasEntries(st.b);
+    }
     return st.entries;
   }
 
   /** A transaction wrote an entry of the binding (a charge, a lease, a bisection): the cache and the probe are stale. */
   private touched(st: BindingState): void {
+    this.mark(st);
     st.cache = undefined;
     st.entries = true;
     this.dirty = true;
@@ -301,12 +353,14 @@ export class DueIndexes {
           }
         }
         if (w.entryChanged || !st.cache || st.cache.head === c.id) {
+          this.mark(st);
           st.cache = undefined;
           this.dirty = true;
           continue;
         }
         const x = this.store.timeAfterWrite(st.b, c, entries);
         if (x !== null && (st.cache.at === null || x < st.cache.at)) {
+          this.mark(st);
           st.cache = { ...st.cache, at: x, head: c.id };
           this.dirty = true;
         }
@@ -329,7 +383,7 @@ export class DueIndexes {
    */
   jobEnded(jobId: string | null | undefined, now: number): void {
     if (!jobId || !this.states.length || !this.store.hasTable()) return;
-    for (const key of this.store.release(jobId, this.bindingsByKey, now, this.host.policy)) {
+    for (const key of this.store.release(jobId, this.bindingsByKey, now, this.host.policy, (b) => this.host.indexReady(b.table, b.index))) {
       const st = this.byKey.get(key);
       if (st) this.touched(st);
       else this.dirty = true;
@@ -339,23 +393,23 @@ export class DueIndexes {
   // ------------------------------------------------------------------ the turn (§4)
 
   /**
-   * A marker found at the start of a turn (a crash, §4.4): recorded before anything is selected. Written with one batch,
-   * its batch is recorded as thrown (§5.3: several rows bisect, one row is charged). Written with several, the crash is
-   * ambiguous: nothing is charged, each multi-row batch's caps halve, and its bindings become suspects that run alone.
-   * Returns the crash count the turn's own marker carries.
+   * A marker found at the start of a turn (a crash, §4.4): recorded before anything is selected. Written with one batch
+   * of one row, the row is charged (its first crash charge never parks it). Written with one batch of several rows, it
+   * bisects. Written with several batches, the crash is ambiguous: each multi-row batch's caps halve, and its bindings
+   * become suspects that run alone. What it was written with counts, not what writes left of it since. Returns the crash count the turn's own marker carries.
    */
   recordCrash(m: DueMarker, now: number): number {
     const solo = new Set(parseJson<string[]>(this.host.getMeta(SOLO)) ?? []);
     for (const item of m.items) {
       const st = this.byKey.get(item.binding);
       if (!st || !item.ids.length) continue;
-      if (m.batches > 1) {
-        this.store.halveCaps(st.b, item.ids, now);
-        if (item.ids.length > 1) st.counters.bisected++;
-        solo.add(st.b.key);
-      } else {
-        const r = this.store.recordThrown(st.b, item.ids, now, "crashed: the isolate died while running this batch (CPU or memory limit)", this.host.policy);
-        if (r === "bisected") st.counters.bisected++;
+      if (item.size > 1) {
+        this.store.halveCaps(st.b, item.ids, item.size, now);
+        st.counters.bisected++;
+      }
+      if (m.batches > 1) solo.add(st.b.key);
+      else {
+        if (item.size === 1) this.store.charge(st.b, item.ids[0]!, now, CRASH_ERROR, this.host.policy, true);
         st.counters.threw++;
         solo.delete(st.b.key);
       }
@@ -429,18 +483,41 @@ export class DueIndexes {
     this.dirty = true;
   }
 
+  /** Whether an import holds the bindings past `now` (§6.4): no selection, no batch. */
+  heldByImport(now: number): boolean {
+    const u = this.importDeferral();
+    return u !== null && u > now;
+  }
+
+  /** A call of an import (§6.4): every binding waits until `DUE_IMPORT_HOLD_MS` after its last one. */
+  holdForImport(now: number): void {
+    if (!this.states.length) return;
+    this.host.setMeta(IMPORT, String(now + DUE_IMPORT_HOLD_MS));
+    this.importUntil = undefined;
+    this.dirty = true;
+  }
+
+  /** The import finished (or its hold ran out): what it wrote is delivered. */
+  releaseImport(): void {
+    if (!this.states.length || this.importDeferral() === null) return;
+    this.host.deleteMeta(IMPORT);
+    this.importUntil = undefined;
+    this.dirty = true;
+  }
+
   /** §4.2 step 2's marker: every batch selected, `batches` their count, `crashes` the turn's. */
   writeMarker(items: readonly DueItem[], crashes: number): void {
-    const m: DueMarker = { batches: items.length, crashes, items: items.map((i) => ({ binding: i.b.key, ids: [...i.ids] })) };
+    const m: DueMarker = { batches: items.length, crashes, items: items.map((i) => ({ binding: i.b.key, ids: [...i.ids], size: i.ids.length })) };
     this.host.setMeta(MARKER, JSON.stringify(m));
     this.markerMaybe = true;
   }
 
   /**
    * §4.2 step 3's re-check, in the batch's transaction at its `now`: an id written since the selection (no longer in
-   * the marker) or no longer selectable at `now` is dropped.
+   * the marker) or no longer selectable at `now` is dropped; all of them if an import began meanwhile (§6.4).
    */
   recheck(item: DueItem, now: number): string[] {
+    if (this.heldByImport(now)) return [];
     const m = this.marker();
     const left = new Set(m?.items.find((i) => i.binding === item.b.key)?.ids ?? []);
     const ids = item.ids.filter((id) => left.has(id));
@@ -494,6 +571,7 @@ export class DueIndexes {
     const st = this.byKey.get(item.b.key);
     if (!st) return;
     this.host.setMeta(PAUSE + item.b.key, String(until));
+    this.mark(st);
     st.pausedUntil = until;
     this.dirty = true;
   }
@@ -505,40 +583,54 @@ export class DueIndexes {
     const p = this.pauseDeferral(st);
     if (p === null || p > now) return;
     this.host.deleteMeta(PAUSE + item.b.key);
+    this.mark(st);
     st.pausedUntil = null;
   }
 
   // ------------------------------------------------------------------ deploys (§6.2)
 
   /**
-   * The first wake of a new schema version (in a transaction): `_ember_due` rows, the marker's batches, the suspects and
-   * the deferrals of bindings that no longer exist (removed, or a new hash) go. Returns whether anything went.
+   * The first wake of a new schema version, `to` (in a transaction). If the version before it, `from`, is not the one
+   * this state was last maintained under, a runtime or a schema without these bindings served the shard in between
+   * (a rollback, then forward, §5.1): rows moved and jobs ended with nobody updating the entries, so they go, with the
+   * marker, the suspects and the deferrals. Then the leases whose job is gone or over are released.
    */
-  dropRemoved(metaKeys: readonly string[]): boolean {
+  migrated(from: string | null, to: string, now: number, metaKeys: readonly string[]): void {
+    const last = this.host.getMeta(SCHEMA);
+    if (last !== from) {
+      this.store.dropUnmaintained(now);
+      if (this.host.getMeta(MARKER) !== null) this.host.deleteMeta(MARKER);
+      if (this.host.getMeta(SOLO) !== null) this.host.deleteMeta(SOLO);
+      for (const k of metaKeys) if (k.startsWith(PAUSE)) this.host.deleteMeta(k);
+      this.reset();
+    }
+    this.dropRemoved(metaKeys);
+    for (const job of this.store.leaseJobs()) if (!this.host.jobLive(job)) this.jobEnded(job, now);
+    if (this.states.length) this.host.setMeta(SCHEMA, to);
+    else if (last !== null) this.host.deleteMeta(SCHEMA);
+  }
+
+  /**
+   * `_ember_due` rows, the marker's batches, the suspects and the deferrals of bindings that no longer exist (removed, or
+   * a new hash) go.
+   */
+  private dropRemoved(metaKeys: readonly string[]): void {
     const keep = new Set(this.byKey.keys());
-    let dropped = this.store.dropOthers(keep) > 0;
+    this.store.dropOthers(keep);
     const m = this.marker();
     if (m) {
       const items = m.items.filter((i) => keep.has(i.binding));
       if (items.length !== m.items.length) {
         m.items = items;
         this.saveMarker(m);
-        dropped = true;
       }
     }
     const solo = parseJson<string[]>(this.host.getMeta(SOLO));
-    if (solo && solo.some((k) => !keep.has(k))) {
-      this.saveSolo(new Set(solo));
-      dropped = true;
-    }
-    for (const k of metaKeys) {
-      if (k.startsWith(PAUSE) && !keep.has(k.slice(PAUSE.length))) {
-        this.host.deleteMeta(k);
-        dropped = true;
-      }
-    }
-    if (!keep.size) this.clearGate();
-    return dropped;
+    if (solo && solo.some((k) => !keep.has(k))) this.saveSolo(new Set(solo));
+    for (const k of metaKeys) if (k.startsWith(PAUSE) && !keep.has(k.slice(PAUSE.length))) this.host.deleteMeta(k);
+    if (keep.size) return;
+    this.clearGate();
+    if (this.host.getMeta(IMPORT) !== null) this.host.deleteMeta(IMPORT);
   }
 
   // ------------------------------------------------------------------ inspect (§10)
@@ -547,7 +639,7 @@ export class DueIndexes {
     return this.states.map((st) => {
       const c = this.next(st);
       const n = this.store.counts(st.b);
-      const deferred = Math.max(this.gateDeferral() ?? -Infinity, this.pauseDeferral(st) ?? -Infinity);
+      const deferred = Math.max(this.gateDeferral() ?? -Infinity, this.importDeferral() ?? -Infinity, this.pauseDeferral(st) ?? -Infinity);
       return {
         table: st.b.table,
         index: st.b.index,

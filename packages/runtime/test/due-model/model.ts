@@ -4,7 +4,8 @@
 // dependency): a breadth-first search over every reachable state, then a cycle search over the reachable graph. It runs
 // in the `runtime` Vitest project like any other file.
 //
-// Bounds: 2 rows, the clock 0..T (T = 2; the value 3 = HORIZON stands for "later than the bound"), maxAttempts A = 2,
+// Bounds: 2 rows, the clock 0..T (T = 2; the value 3 = HORIZON stands for "later than the bound"), maxAttempts A = 2
+// (1 in one job: a crash charge must not park a row by itself),
 // batch B = 2 (so bisection, which halves a thrown batch's cap, reduces to "one row at a time"), the backoff after
 // attempt n is n ticks, the fallback alarm and the gate's deferral are one tick. Environment budgets: 2 app writes, 2
 // crashes, 1 platform retry of a failed alarm per turn, the job's deploy, and (gate jobs) one closing of the catalog gate.
@@ -22,7 +23,9 @@
 //   mover   clears its own row and either moves the OTHER row (not in `ids`) to the horizon or deletes it: a write
 //           outside the batch
 //   kill    kills the isolate (CPU or memory limit) in its batch: the turn dies there (multi jobs only)
-// Options: deploy (none; one that removes the `.due`; one that adds it, with the deploy's arm walk), the catalog gate,
+// Options: deploy (none; one that removes the `.due`; one that adds it, with the deploy's arm walk; `rollback`: two, back
+// to a runtime that knows nothing of due rows, so nobody maintains the entries, the leases or the marker while rows are
+// written and jobs end, then forward again, with the arm walk), the catalog gate,
 // coalescing (`coalesceMs` = 1 tick), and `multi`: each row is its own binding (a batch of one row each), so one turn
 // runs both batches, one transaction each, with nothing made durable between them: a crash in the turn rolls back every
 // batch it committed, and the marker comes back holding them all (revision 5, M1 of the review of #474). A multi turn's
@@ -31,7 +34,7 @@
 //
 // State: per row its due value (null or 0..3), its `_ember_due` entry (none, or { st: retry | parked | leased, attempts,
 // nextAt, cap, and for a lease whether the row was rewritten }) and its pending scheduled job (none, patch, lease, lease after its progress patch); the persisted
-// in-flight marker (the batch selected and not yet committed or recorded); the persisted alarm; the platform retries
+// in-flight marker (the batch selected and not yet committed or recorded, and how many rows it was written with); the persisted alarm; the platform retries
 // used by the current turn and whether the last turn crashed; whether the gate is closed and the binding's durable
 // deferral (a meta row: it survives a crash); the instance (booted, the cached minimum { at, head } or unknown, the
 // turn's phase); the clock; whether the binding exists; whether a deploy's arm walk is pending. Bookkeeping for the checks: deliveries, thrown multi-row batches and crash
@@ -41,18 +44,20 @@
 // Steps follow the design (§3–§6). Checks. Safety, per state: I1 no lost row (outside a turn, every deliverable row has
 // the alarm at or before its due time, allowing the coalescing slack, the gate's deferral and, after a crash, the
 // fallback); I2 an idle shard arms nothing for the binding; I3 at most A deliveries per episode plus one per thrown
-// multi-row batch or ambiguous crash; I4 a row whose handler always succeeds parks only through A crash charges; I5 a parked row had A
-// deliveries in its episode; per transition, I6 the handler receives only rows due at `now` and not parked, I7 a row is
+// multi-row batch or ambiguous crash, plus one when it was charged for a crash (the first such charge never parks); I4 a
+// row whose handler always succeeds parks only through max(A, 2) crash charges; I5 a parked row had A deliveries in its
+// episode; I9 a leased row's job is still running; per transition, I6 the handler receives only rows due at `now` and not parked, I7 a row is
 // never leased twice (two lease jobs at once), I8 (multi) a row is never charged for a crash that hit another binding's
 // batch (revision 5: a marker holding several batches charges nothing; each then runs alone, and only a crash with one
-// batch in the marker charges). Liveness: no cycle in the reachable graph (every budget is finite, so a
+// batch in the marker charges), nor for a crash of a batch of several rows (whatever writes left of it in the marker).
+// Liveness: no cycle in the reachable graph (every budget is finite, so a
 // cycle is a busy loop) and, once the clock is spent, no quiescent state (no turn, job, gate or walk step enabled) with
 // a row due and undelivered.
 //
 // Seeded bugs: see `DueBug` and due-bugs.test.ts.
 
 export type Behavior = "good" | "leave" | "throw" | "flaky" | "patch" | "lease" | "mover" | "datenow" | "kill";
-export type DeployKind = "none" | "remove" | "add";
+export type DeployKind = "none" | "remove" | "add" | "rollback";
 export type DueBug =
   // Revision 1's seeds.
   | "stale-cache" // a commit does not lower the cached minimum
@@ -79,20 +84,28 @@ export type DueBug =
   // Revision 5's seeds (review of #474, M1: several batches in one turn, one crashes).
   | "ambiguous-charges-all" // a marker holding several batches charges every one of them (the rows that never failed too)
   | "ambiguity-by-length" // the marker's current length decides ambiguity, not the batch count it was written with
-  | "no-solo-after-ambiguous"; // an ambiguous crash charges nothing but never runs its batches one per turn
-export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean; multi?: boolean };
+  | "no-solo-after-ambiguous" // an ambiguous crash charges nothing but never runs its batches one per turn
+  // Revision 6's seeds (review of #478).
+  | "crash-parks-first" // m1: a crash charge parks at maxAttempts even when it is the episode's first
+  | "rows-by-length" // m2: a crashed batch is charged when one row is left in the marker, whatever it was written with
+  | "rollback-kept" // M2: entries nobody maintained during a rollback are kept
+  | "rollback-drops-lease"; // M2: a lease whose job still runs is dropped with them
+export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean; multi?: boolean; attempts?: 1 };
 
 const R = 2;
 const T = 2;
 const HORIZON = 3;
-const A = 2;
+const ATTEMPTS = 2;
 const B = 2;
 const WRITES = 2;
 const CRASHES = 2;
 const PLATFORM_RETRIES = 1;
 
-/** `w`: (leased) the due field changed during the lease: its release starts a new episode instead of charging. */
-type Entry = { st: "retry" | "parked" | "leased"; att: number; next: number; cap: number; w?: boolean } | null;
+/**
+ * `w`: (leased) the due field changed during the lease: its release starts a new episode instead of charging. `cr`: it was
+ * charged for a crash.
+ */
+type Entry = { st: "retry" | "parked" | "leased"; att: number; next: number; cap: number; w?: boolean; cr?: boolean } | null;
 type Job = null | "patch" | "lease" | "lease-patched";
 type Phase = { stage: "idle" } | { stage: "selected" | "threw" | "end"; batch: number[]; tnow: number; fired: number; fromCrash: boolean };
 type Cache = { at: number | null; head: number } | null;
@@ -108,6 +121,8 @@ interface State {
   tb: number[];
   cc: number[];
   inflight: number[] | null;
+  /** (single binding) How many rows the marker was written with, whatever writes remove since; 0: no marker. */
+  msize: number;
   /** (multi) The marker was written with several batches: a crash it records is ambiguous, whatever writes remove since. */
   amb: boolean;
   /** (multi) bindings of an ambiguous crash: each runs alone in its turn until its batch completes (revision 5). */
@@ -125,6 +140,8 @@ interface State {
   phase: Phase;
   now: number;
   present: boolean;
+  /** A runtime without due rows serves the shard (a rollback): it keeps the entries and the marker, and maintains none. */
+  rolledBack: boolean;
   pendingWake: boolean;
   writes: number;
   crashes: number;
@@ -202,15 +219,25 @@ export function dueJobs(): DueJob[] {
     ["flaky", "flaky"],
   ] as Array<[Behavior, Behavior]>)
     out.push({ behaviors, deploy: "none", multi: true });
+  // Revision 6: maxAttempts 1, where one charge parks; a rollback and forward again.
+  out.push({ behaviors: ["good", "leave"], deploy: "none", attempts: 1 });
+  for (const behaviors of [
+    ["good", "leave"],
+    ["lease", "good"],
+  ] as Array<[Behavior, Behavior]>)
+    out.push({ behaviors, deploy: "rollback" });
   return out;
 }
 
-export const jobName = (j: DueJob): string => `${j.behaviors.join("+")}, deploy ${j.deploy}${j.gate ? ", gate" : ""}${j.coalesce ? ", coalesce" : ""}${j.multi ? ", multi" : ""}`;
+export const jobName = (j: DueJob): string => `${j.behaviors.join("+")}, deploy ${j.deploy}${j.gate ? ", gate" : ""}${j.coalesce ? ", coalesce" : ""}${j.multi ? ", multi" : ""}${j.attempts ? `, maxAttempts ${j.attempts}` : ""}`;
 
 /** `safety: false` leaves the per-state and per-transition invariants out, so the liveness checks alone must find a bug. */
 export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opts: { safety?: boolean } = {}): { states: number; transitions: number } {
   const bug = (b: DueBug) => bugs.has(b);
   const C = job.coalesce ? 1 : 0;
+  const A = job.attempts ?? ATTEMPTS;
+  /** The crash charges that park a row whose handler always succeeds: never one alone. */
+  const PARKING_CRASHES = Math.max(A, 2);
   const safety = opts.safety !== false;
   const eligible = (s: State, r: number) => s.present && s.due[r] !== null;
   /** When the row is next deliverable (null: never: not in the due range, parked or leased). */
@@ -260,9 +287,18 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
   const charge = (s: State, r: number, tnow: number, crash: boolean) => {
     const prev = s.entry[r];
     const att = (prev?.att ?? 0) + 1;
-    if (crash) s.cc[r] = Math.min(s.cc[r]! + 1, A);
-    s.entry[r] =
-      att >= A ? { st: "parked", att, next: HORIZON, cap: prev?.cap ?? B } : { st: "retry", att, next: Math.min(tnow + att, HORIZON), cap: prev?.cap ?? B };
+    if (crash) s.cc[r] = Math.min(s.cc[r]! + 1, PARKING_CRASHES);
+    // An episode's first crash charge never parks: the marker cannot tell a death before the handler ran.
+    const spared = crash && !prev?.cr && !bug("crash-parks-first");
+    const e: NonNullable<Entry> =
+      att >= A && !spared ? { st: "parked", att, next: HORIZON, cap: prev?.cap ?? B } : { st: "retry", att, next: Math.min(tnow + att, HORIZON), cap: prev?.cap ?? B };
+    if (crash || prev?.cr) e.cr = true;
+    s.entry[r] = e;
+  };
+  const noMarker = (s: State) => {
+    s.inflight = null;
+    s.amb = false;
+    s.msize = 0;
   };
   /**
    * A write by anything but the turn's handler to its own ids (an app commit, a scheduled job, the handler's write of a
@@ -273,14 +309,16 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
     const wasHead = s.cache !== null && s.cache.head === r;
     s.due[r] = v;
     const e = s.entry[r];
-    if (changesDue) {
+    if (s.rolledBack) {
+      if (changesDue) endEpisode(s, r);
+    } else if (changesDue) {
       // A lease lasts until its job is terminal (M1); the change only means its release starts a new episode.
-      if (e?.st === "leased" && !bug("write-drops-lease")) s.entry[r] = { ...e, att: 0, w: true };
+      if (e?.st === "leased" && !bug("write-drops-lease")) s.entry[r] = { st: "leased", att: 0, next: e.next, cap: e.cap, w: true };
       else if (!(bug("no-unpark") && !byHandler) && !(bug("outside-ids-kept") && byHandler)) s.entry[r] = null;
       if (s.inflight && !bug("inflight-survives-write")) {
         const left = s.inflight.filter((x) => x !== r);
-        s.inflight = left.length ? left : null;
-        if (!s.inflight) s.amb = false;
+        if (left.length) s.inflight = left;
+        else noMarker(s);
       }
       endEpisode(s, r);
     } else if (e?.st === "leased" ? bug("write-drops-lease") : e && bug("write-resets-budget")) s.entry[r] = null;
@@ -372,14 +410,14 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
         if (j === "lease" || j === "lease-patched") {
           done(`lease job of r${r} succeeds`, (n) => {
             n.job[r] = null;
-            if (n.entry[r]?.st === "leased") n.entry[r] = null;
+            if (n.entry[r]?.st === "leased" && !n.rolledBack) n.entry[r] = null;
             write(n, r, null, false);
           });
           done(`lease job of r${r} fails (terminal)`, (n) => {
             n.job[r] = null;
             // The lease is released with the job: a row still due is charged (left due after its lease).
             const e = n.entry[r];
-            if (e?.st === "leased") {
+            if (e?.st === "leased" && !n.rolledBack) {
               if (n.due[r] !== null && n.due[r]! <= n.now && !e.w) charge(n, r, n.now, false);
               else {
                 n.entry[r] = null;
@@ -414,7 +452,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       // The turn's first write: the fallback alarm, durable with the marker before any handler runs (M2).
       n.alarm = n.present && !bug("no-fallback") ? Math.min(n.now + 1, HORIZON) : null;
       const base = { tnow: n.now, fired };
-      if (job.multi) n.hit = [];
+      if (job.multi || !n.inflight) n.hit = [];
       if (n.inflight && job.multi) {
         // The recording commits with the turn's end: a crash before it rolls back to the marker.
         n.dur = snapshot(n);
@@ -441,7 +479,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
           n.phase = { stage: "end", batch: marker, fromCrash: true, ...base };
           out.push({ label: `fire: in-flight marker [${marker.join(",")}] charged`, next: n, progress: true, bad });
         }
-      } else if (n.inflight) {
+      } else if (n.inflight && !n.rolledBack) {
         n.phase = { stage: "threw", batch: n.inflight, fromCrash: true, ...base };
         out.push({ label: `fire: in-flight batch [${n.inflight.join(",")}] recorded as thrown`, next: n, progress: true });
       } else if (n.present && n.gated) {
@@ -468,8 +506,11 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
           const solo = batch.find((r) => n.suspect[r]);
           if (solo !== undefined) batch.splice(0, batch.length, solo);
         }
-        for (const r of batch) n.d[r] = Math.min(n.d[r]! + 1, A + R + 1);
-        if (batch.length && !bug("no-inflight")) n.inflight = [...batch];
+        for (const r of batch) n.d[r] = Math.min(n.d[r]! + 1, A + R + 2);
+        if (batch.length && !bug("no-inflight")) {
+          n.inflight = [...batch];
+          if (!job.multi) n.msize = batch.length;
+        }
         if (job.multi) {
           n.amb = batch.length > 1;
           n.dur = snapshot(n);
@@ -548,7 +589,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       for (const combo of combos) {
         const n = clone(s);
         if (!batch.length) {
-          n.inflight = null;
+          noMarker(n);
           n.phase = { stage: "end", batch: [], tnow, fired, fromCrash: false };
           out.push({ label: "transaction: every id written since, nothing to run", next: n, progress: true, bad });
           break;
@@ -585,11 +626,11 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
             // The checks' own episode ends only when the row is really past the present (the seed's engine thinks
             // a row moved to the present is done; the bookkeeping does not).
             if (n.due[r] === null || n.due[r]! > s.now) endEpisode(n, r);
-          } else if (leased.has(r)) n.entry[r] = { st: "leased", att: n.entry[r]?.att ?? 0, next: HORIZON, cap: n.entry[r]?.cap ?? B };
+          } else if (leased.has(r)) n.entry[r] = { st: "leased", att: n.entry[r]?.att ?? 0, next: HORIZON, cap: n.entry[r]?.cap ?? B, ...(n.entry[r]?.cr ? { cr: true } : {}) };
           else if (!bug("no-park")) charge(n, r, hnow, false);
         }
         n.cache = null;
-        n.inflight = null;
+        noMarker(n);
         n.phase = { stage: "end", batch, tnow, fired, fromCrash: false };
         out.push({ label: `handler ok [${combo.join(",")}]`, next: n, progress: true, bad: tbad });
       }
@@ -597,14 +638,22 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
     if (s.phase.stage === "threw") {
       const { batch, tnow, fired, fromCrash } = s.phase;
       const n = clone(s);
-      if (batch.length > 1 && !bug("batch-charges-all")) {
+      // A crashed batch is as large as its marker was written: a row left alone in it by writes is not the row that crashed.
+      const size = fromCrash && !bug("rows-by-length") ? s.msize : batch.length;
+      let bad: string | undefined;
+      if (size > 1 && (fromCrash || !bug("batch-charges-all"))) {
         // Bisection: every row's cap halves (B = 2: one row at a time); nothing is charged.
-        if (!bug("no-solo")) for (const r of batch) n.entry[r] = { st: "retry", att: n.entry[r]?.att ?? 0, next: tnow, cap: Math.ceil(batch.length / 2) };
+        if (!bug("no-solo"))
+          for (const r of batch) n.entry[r] = { st: "retry", att: n.entry[r]?.att ?? 0, next: tnow, cap: Math.ceil(size / 2), ...(n.entry[r]?.cr ? { cr: true } : {}) };
         for (const r of batch) n.tb[r] = Math.min(n.tb[r]! + 1, R);
-      } else for (const r of batch) charge(n, r, tnow, fromCrash);
-      n.inflight = null;
+      } else {
+        if (fromCrash && s.hit.length > 1) bad = "I8: a row charged for a crash of a batch of several rows";
+        for (const r of batch) charge(n, r, tnow, fromCrash);
+      }
+      noMarker(n);
+      n.hit = [];
       n.phase = { stage: "end", batch, tnow, fired, fromCrash };
-      out.push({ label: "record failure", next: n, progress: true });
+      out.push({ label: "record failure", next: n, progress: true, bad });
     }
     if (s.phase.stage === "end") {
       const n = clone(s);
@@ -628,7 +677,11 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       n.crashes--;
       // A failed alarm (see dieInTurn). The deferral is the durable alarm the gated turn set (the gate's own retry), so
       // it survives the crash.
-      if (!idle) dieInTurn(n, (s.phase as { fired: number }).fired, s.phase.stage === "selected" ? [s.phase.batch[0]!] : []);
+      if (s.phase.stage !== "idle") {
+        dieInTurn(n, s.phase.fired, s.phase.stage === "selected" ? [s.phase.batch[0]!] : []);
+        // (single binding) The rows the turn was running, until the next turn records the marker.
+        if (!job.multi && !s.phase.fromCrash && s.phase.stage !== "end") n.hit = [...s.phase.batch];
+      }
       n.booted = false;
       n.cache = null;
       n.phase = { stage: "idle" };
@@ -641,14 +694,26 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       n.booted = false;
       n.cache = null;
       n.deferUntil = null;
-      if (!n.present) {
+      if (job.deploy === "rollback") {
+        n.rolledBack = !n.present;
+        if (n.present && !bug("rollback-kept")) {
+          // Forward again: what nobody maintained goes, and every row starts over; a lease whose job still runs stays, and
+          // its end starts a new episode.
+          for (let r = 0; r < R; r++) {
+            const e = n.entry[r];
+            n.entry[r] = e?.st === "leased" && n.job[r] !== null && n.job[r] !== "patch" && !bug("rollback-drops-lease") ? { st: "leased", att: 0, next: e.next, cap: e.cap, w: true } : null;
+            endEpisode(n, r);
+          }
+          noMarker(n);
+          n.hit = [];
+        }
+      } else if (!n.present) {
         n.entry = n.entry.map(() => null);
-        n.inflight = null;
-        n.amb = false;
+        noMarker(n);
         n.suspect = n.suspect.map(() => false);
       }
       n.pendingWake = n.present && !bug("no-arm-walk");
-      out.push({ label: n.present ? "deploy adds the .due" : "deploy removes the .due", next: n, progress: false });
+      out.push({ label: job.deploy === "rollback" ? (n.present ? "forward again" : "rollback") : n.present ? "deploy adds the .due" : "deploy removes the .due", next: n, progress: false });
     }
     return out;
   };
@@ -663,12 +728,14 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
         }
       if (s.booted && !deliverable.length && !s.inflight && s.alarm !== null) return "I2: an idle shard arms the alarm for the due binding";
     }
-    for (let r = 0; r < R; r++) {
-      if (s.d[r]! > A + s.tb[r]!) return "I3: more deliveries than the retry budget in one episode";
+    // While rolled back, the entries describe rows nobody watches.
+    if (!s.rolledBack) for (let r = 0; r < R; r++) {
+      if (s.d[r]! > A + s.tb[r]! + (s.cc[r]! > 0 ? 1 : 0)) return "I3: more deliveries than the retry budget in one episode";
       const e = s.entry[r];
       const succeeds = job.behaviors[r] === "good" || job.behaviors[r] === "mover";
-      if (e?.st === "parked" && succeeds && s.cc[r]! < A) return "I4: a row whose handler always succeeds was parked without A crash charges";
+      if (e?.st === "parked" && succeeds && s.cc[r]! < PARKING_CRASHES) return "I4: a row whose handler always succeeds was parked without A crash charges";
       if (e?.st === "parked" && s.d[r]! < A) return "I5: a row parked without A deliveries in its episode";
+      if (s.present && e?.st === "leased" && (s.job[r] === null || s.job[r] === "patch")) return "I9: a leased row whose job has ended (it is never released)";
     }
     return null;
   };
@@ -696,6 +763,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
         tb: [0, 0],
         cc: [0, 0],
         inflight: null,
+        msize: 0,
         amb: false,
         suspect: [false, false],
         dur: null,
@@ -710,10 +778,11 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
         phase: { stage: "idle" },
         now: 0,
         present: job.deploy !== "add",
+        rolledBack: false,
         pendingWake: false,
         writes: WRITES,
         crashes: CRASHES,
-        deploys: job.deploy === "none" ? 0 : 1,
+        deploys: job.deploy === "none" ? 0 : job.deploy === "rollback" ? 2 : 1,
         gateCloses: job.gate ? 1 : 0,
       };
       arm(s);
@@ -800,9 +869,9 @@ function show(s: State): string {
   });
   const ph = s.phase.stage === "idle" ? "idle" : `${s.phase.stage}[${s.phase.batch.join(",")}]@${s.phase.tnow}`;
   const flags = [
-    s.present ? "" : "(no .due)",
+    s.present ? "" : s.rolledBack ? "(rolled back)" : "(no .due)",
     s.booted ? "" : "(down)",
-    s.inflight ? `marker[${s.inflight.join(",")}]${s.amb ? "(ambiguous)" : ""}` : "",
+    s.inflight ? `marker[${s.inflight.join(",")}]${s.amb ? "(ambiguous)" : ""}${s.msize > s.inflight.length ? `(of ${s.msize})` : ""}` : "",
     s.gated ? "gated" : "",
     s.deferUntil !== null ? `defer@${s.deferUntil}` : "",
     s.crashed ? "crashed" : "",
