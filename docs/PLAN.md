@@ -131,7 +131,7 @@ export default defineSchema({
 - Determinism: `Date.now()` and `Math.random()` come from `ctx`, seeded by the mutation. This allows re-execution on the client.
 - Batching: bulk inserts use `json_each(?)` ✅, because the bind parameter limit is 100 ✅.
 - Per-transaction limits to keep latency predictable:
-  - 16k documents read (like Convex), 64k SQLite rows read, 8k writes, and 16 MiB read and written (like Convex), counted via `rowsRead`/`rowsWritten` ✅ and the bytes of documents (#236) ✅; configurable per project (`defineApp({ limits })`) and per function (`query({ limits })`), up to a hard ceiling (`MAX_LIMITS`, 8× default; document size can only be lowered) (L6 ✅);
+  - 16k documents read (like Convex), 64k SQLite rows read, 8k writes, and 16 MiB read and written (like Convex), counted via `rowsRead`/`rowsWritten` ✅ and the bytes of documents (#236) ✅; configurable per project (`defineApp({ limits })`) and per function (`query({ limits })`), up to a hard ceiling (`MAX_LIMITS`, 8× default, 4× for bytes; document size can only be lowered) (L6 ✅);
   - 1 s CPU;
   - 2 MB per document, an engine-enforced limit. In production SQLite accepts up to ~8 MiB per value (R5); the engine stays at 2 MB for safety and everything larger goes to R2.
 - Schema version and metadata live in `_ember_meta`, because `user_version` is blocked ✅.
