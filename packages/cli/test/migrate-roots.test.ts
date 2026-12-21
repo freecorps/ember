@@ -57,15 +57,19 @@ describe("ember migrate convex: the root-cause report", () => {
     const blockers = (file: string, line: number) => r.roots.findings.find((f) => f.file === file && f.line === line)!.blockers!;
     // pair: the array literal's element and its callee.
     expect(blockers("places.ts", 21)).toEqual([
-      { kind: "cascade", line: 22, label: "awaits Promise.all, element `placeCard(ctx, a)`: placeCard (lib/places.ts:13), which stays async", callee: { name: "placeCard", file: "lib/places.ts", line: 13 } },
+      {
+        kind: "cascade",
+        line: 22,
+        label:
+          "awaits `Promise.all`, element `placeCard(ctx, a)`: `placeCard` (lib/places.ts:13), which stays async because it awaits `placeWithGeo` (lib/places.ts:6), which awaits `geocode` (lib/geo.ts:2), an async function that is not a database helper",
+        callee: { name: "placeCard", file: "lib/places.ts", line: 13 },
+      },
     ]);
-    // cards: `.map(callback)`, the callback awaiting the level-1 helper.
-    expect(blockers("places.ts", 14).map((b) => b.callee)).toEqual([
-      { name: "cards (nested function)", file: "places.ts", line: 15 },
-      { name: "cards (nested function)", file: "places.ts", line: 15 },
-    ]);
+    // cards: `.map(callback)`, the callback awaiting the level-1 helper (named once: an awaited value is not reported
+    // again where it is returned).
+    expect(blockers("places.ts", 14).map((b) => b.callee)).toEqual([{ name: "cards (nested function)", file: "places.ts", line: 15 }]);
     expect(blockers("places.ts", 15)).toMatchObject([{ kind: "cascade", label: "inside cards (places.ts:14), which stays async" }, { kind: "cascade", callee: { name: "placeWithGeo" } }]);
-    expect(blockers("lib/places.ts", 6)).toEqual([{ kind: "root", line: 9, label: "awaits geocode (lib/geo.ts:2), which is async", key: "async-function:geocode@lib/geo.ts:2" }]);
+    expect(blockers("lib/places.ts", 6)).toEqual([{ kind: "root", line: 9, label: "awaits `geocode` (lib/geo.ts:2), an async function that is not a database helper", key: "async-function:geocode@lib/geo.ts:2" }]);
     // Findings outside the async analysis carry no blockers.
     expect(r.roots.findings.find((f) => f.code === "convex-component")!.blockers).toBeUndefined();
   });
@@ -75,9 +79,9 @@ describe("ember migrate convex: the root-cause report", () => {
     // and the report adds the cascade, so resolving `new Promise` alone does not unblock it.
     const both = r.roots.findings.find((f) => f.file === "jobs.ts" && f.line === 21)!;
     expect(both.message).toBe(
-      "mutation both stays async: awaits new Promise (line 22). Ember runs queries and mutations synchronously (PLAN D6): move the I/O to an action (ctx.scheduler.runAfter(0, ...) from the mutation, or an action that calls ctx.runMutation)",
+      "mutation both stays async because it awaits `new Promise` (only an action can wait on it) (line 22). Ember runs queries and mutations synchronously (PLAN D6): move the I/O to an action (ctx.scheduler.runAfter(0, ...) from the mutation, or an action that calls ctx.runMutation)",
     );
-    expect(both.blockers!.map((b) => b.key ?? b.callee!.name)).toEqual(["new-promise:new Promise", "placeCard", "placeCard"]);
+    expect(both.blockers!.map((b) => b.key ?? b.callee!.name)).toEqual(["new-promise:new Promise", "placeCard"]);
     // The findings themselves are the analyzer's: exactly these, without report fields; the report's copies add only
     // `blockers`.
     expect(r.findings.map((f) => `${f.file}:${f.line}:${f.severity}:${f.code}`)).toEqual([
@@ -125,7 +129,7 @@ describe("ember migrate convex: the root-cause report", () => {
     const geo = variant("geo", { "lib/geo.ts": "export function geocode(address: string): { lat: number; lng: number } {\n  return { lat: address.length, lng: 0 };\n}\n" });
     expect(r.manual - geo.manual).toBe(r.roots.roots[0]!.unblocks);
     expect(geo.findings.filter((f) => f.severity === "manual").map((f) => `${f.file}:${f.line}:${f.code}`)).toEqual(["jobs.ts:9:async-handler", "jobs.ts:21:async-handler", "jobs.ts:29:async-handler", "limits.ts:1:convex-component"]);
-    expect(geo.findings.find((f) => f.file === "jobs.ts" && f.line === 33)!.message).toContain("`mailer.send(id)` is a Promise");
+    expect(geo.findings.find((f) => f.file === "jobs.ts" && f.line === 33)!.message).toContain("`mailer.send(id)`, a Promise (Promise<void>)");
     // The timer gone from throttle's callback: throttle converts, `both` (blocked by both roots) does not.
     const jobs = readFileSync(join(FIXTURE, "jobs.ts"), "utf8").replace("        await new Promise((resolve) => setTimeout(resolve, 10));\n", "");
     const timer = variant("timer", { "jobs.ts": jobs });

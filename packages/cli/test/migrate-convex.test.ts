@@ -95,7 +95,7 @@ describe("ember migrate convex: the fixture app", () => {
     expect(r.report).toContain("notifyWebhook mixes database access and I/O");
     expect(r.report).toContain("`node:crypto`");
     expect(r.sync.blocked).toBe(2);
-    expect(r.errors.map((e) => e.code)).toEqual(["NotAMember", "NoteTooLong", "TeamNotFound", "Unauthenticated", "AppError"]);
+    expect(r.errors.map((e) => e.code)).toEqual(["AuditFailed", "NotAMember", "NoteNotFound", "NoteTooLong", "TeamNotFound", "Unauthenticated", "AppError"]);
     expect(r.triggers.map((t) => t.name)).toEqual(["notesTrigger", "notesTrigger2"]);
   });
 
@@ -116,7 +116,7 @@ describe("ember migrate convex: the fixture app", () => {
   it("runs the converted functions in emberTest", async () => {
     const load = async (p: string) => (await import(pathToFileURL(join(out, p)).href)) as Record<string, unknown>;
     const schema = (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>;
-    const modules = { notes: await load("notes.ts"), files: await load("files.ts"), jobs: await load("jobs.ts"), maintenance: await load("maintenance.ts"), triggers: await load("triggers.ts") };
+    const modules = { notes: await load("notes.ts"), files: await load("files.ts"), jobs: await load("jobs.ts"), maintenance: await load("maintenance.ts"), patterns: await load("patterns.ts"), triggers: await load("triggers.ts") };
     const t = emberTest({ schema, modules });
     const { teamId } = await t.run((ctx) => {
       const userId = ctx.db.insert("users", { name: "Ana", tokenIdentifier: "ana" });
@@ -138,6 +138,17 @@ describe("ember migrate convex: the fixture app", () => {
     // authedQuery is `query.use((ctx) => ({ ctx: { user } }))`: mine reads both ctx.db (kept) and ctx.user (added).
     expect(await ana.query(api.notes.mine, {})).toEqual([teamId]);
     expect(await t.mutation(api.maintenance.cleanup, {})).toBe(1);
+
+    // patterns.ts (#238 items 3 and 4): the converted branches, query values and Promise plumbing behave as before.
+    const other = await t.run((ctx) => ctx.db.insert("users", { name: "Bo", tokenIdentifier: "bo" }));
+    const id2 = await t.run((ctx) => ctx.db.insert("notes", { teamId, authorId: other, body: "second", views: 3n }));
+    expect(await t.query(api.patterns.notesOf, { teamId })).toEqual({ bodies: ["hello", "second"], first: "hello", total: 2 });
+    expect(await t.query(api.patterns.notesOf, { teamId, authorId: other })).toEqual({ bodies: ["second"], first: "hello", total: 2 });
+    expect(await t.query(api.patterns.notesOf, { teamId, desc: true })).toEqual({ bodies: ["second", "hello"], first: "hello", total: 2 });
+    expect(await t.query(api.patterns.authorsOf, { teamId })).toEqual({ pairs: 4, withFiles: 0, names: ["Ana", "Bo"], first: "hello" });
+    expect(await t.mutation(api.patterns.settle, { id: id2 })).toEqual({ body: "second", missing: null, writes: 1 });
+    expect(await t.run((ctx) => (ctx.db.get(id2) as { views: bigint }).views)).toBe(0n);
+    expect(await t.run((ctx) => ctx.db.query("audit").collect().filter((a) => a.op === "settle").length)).toBe(1);
 
     const fail = async (p: Promise<unknown>) => {
       try {
