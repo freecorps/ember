@@ -87,7 +87,13 @@ export interface FilterBuilder<TI extends TableInfo> {
   not(e: ExprOrValue<boolean>): Expression<boolean>;
 }
 
-export type PaginationOptions = { numItems: number; cursor: string | null; endCursor?: string | null };
+/**
+ * `paginate`'s options (Convex's). `maximumBytesRead`: the bytes of the documents the page keeps (`Limits.bytesRead`'s
+ * measure, so rows a `.filter()` drops are not counted); `maximumRowsRead`: the index entries the page examines, its
+ * `.filter()`'s rejects included. A page that reaches either, or the transaction's remaining `bytesRead`, ends early
+ * (`isDone: false`, `continueCursor` where it stopped), after at least one document. Search ignores them (as Convex).
+ */
+export type PaginationOptions = { numItems: number; cursor: string | null; endCursor?: string | null; maximumRowsRead?: number; maximumBytesRead?: number };
 export type PaginationResult<T> = { page: T[]; isDone: boolean; continueCursor: string };
 
 export interface OrderedQuery<TI extends TableInfo> {
@@ -203,6 +209,8 @@ function decodeCursor(c: string): Uint8Array {
 export const asBytes = (x: unknown): Uint8Array =>
   x instanceof Uint8Array ? x : x instanceof ArrayBuffer ? new Uint8Array(x) : (() => { throw new Error("Index key column is not a BLOB"); })();
 /** Rows of the `n`th batch of a filtered scan wanting `want` matches: 2×want (8..128), then 32, then 128. */
+/** What a page may still read (`paginate`): bytes of the documents it keeps, index entries it examines. */
+type PageBudget = { bytes: number; rows: number };
 const filterBatch = (want: number, n: number): number => {
   const first = Math.min(128, Math.max(want * 2, 8));
   return n === 0 ? first : n === 1 ? Math.max(first, 32) : 128;
@@ -392,6 +400,10 @@ export class QueryImpl {
 
   paginate(opts: PaginationOptions): PaginationResult<Doc> {
     if (!opts || !Number.isInteger(opts.numItems) || opts.numItems < 0) throw new EmberError("QueryError", "paginate() needs numItems >= 0");
+    for (const k of ["maximumRowsRead", "maximumBytesRead"] as const) {
+      const x = opts[k];
+      if (x !== undefined && !(typeof x === "number" && x > 0)) throw new EmberError("QueryError", `paginate() needs ${k} > 0`);
+    }
     if (this.plugin) {
       // Plugin results are bounded (e.g. 1024 for search): one page, done.
       const { docs } = this.run(opts.numItems);
@@ -403,16 +415,30 @@ export class QueryImpl {
     }
     const after = opts.cursor ? decodeCursor(opts.cursor) : undefined;
     const end = opts.endCursor && opts.endCursor !== END_CURSOR ? decodeCursor(opts.endCursor) : undefined;
+    // What the page may read: `maximumBytesRead`/`maximumRowsRead` and what the transaction's `bytesRead` has left. A
+    // page that reaches it ends early, `continueCursor` where it stopped: a page with an `endCursor` (a pinned reactive
+    // page) then returns a cursor that is not its end, and the client goes on from there (paginate.ts).
+    const budget = this.pageBudget(opts);
     if (opts.endCursor) {
-      const { docs } = this.run(Infinity, after, end);
+      const { docs, cut } = this.run(Infinity, after, end, budget);
+      if (cut) return { page: docs, isDone: false, continueCursor: encodeCursor(cut) };
       return { page: docs, isDone: opts.endCursor === END_CURSOR, continueCursor: opts.endCursor };
     }
     // Scan one past the page (peek) to know whether there is more.
-    const { docs, keyAt } = this.run(opts.numItems + 1, after);
+    const { docs, keyAt, cut } = this.run(opts.numItems + 1, after, undefined, budget);
     if (docs.length > opts.numItems) {
       return { page: docs.slice(0, opts.numItems), isDone: false, continueCursor: encodeCursor(keyAt(opts.numItems - 1) ?? keyAt(0)!) };
     }
+    if (cut) return { page: docs, isDone: false, continueCursor: encodeCursor(cut) };
     return { page: docs, isDone: true, continueCursor: END_CURSOR };
+  }
+
+  /** `paginate`'s budget; undefined when nothing bounds it (offline without the options). */
+  private pageBudget(opts: PaginationOptions): PageBudget | undefined {
+    const u = this.env.usage;
+    const bytes = Math.min(opts.maximumBytesRead ?? Infinity, u ? u.limits.bytesRead - u.bytesRead : Infinity);
+    const rows = opts.maximumRowsRead ?? Infinity;
+    return bytes === Infinity && rows === Infinity ? undefined : { bytes, rows };
   }
 
   private consume() {
@@ -425,7 +451,7 @@ export class QueryImpl {
    * the last row examined when it stopped early, the whole range otherwise. `after`/`until` are pagination
    * cursors (exclusive / inclusive).
    */
-  private run(want: number, after?: Uint8Array, until?: Uint8Array): { docs: Doc[]; keyAt: (i: number) => Uint8Array | undefined } {
+  private run(want: number, after?: Uint8Array, until?: Uint8Array, budget?: PageBudget): { docs: Doc[]; keyAt: (i: number) => Uint8Array | undefined; cut?: Uint8Array } {
     this.consume();
     const filter = andAll(this.filters);
     const { env, t } = this;
@@ -462,10 +488,22 @@ export class QueryImpl {
     let curLo = lo;
     let curHi = hi;
     let batches = 0;
+    // `budget` (paginate): where the page ended early (`cut`, the key to go on after), the entries examined so far.
+    let cut: Uint8Array | undefined;
+    let scanned = 0;
+    let lastKey: Uint8Array | undefined;
     while (!stoppedAt && compareBytes(curLo, curHi) < 0) {
       // With a `.filter()` the rows needed are unknown: a first batch sized to the take (rows past the match are
       // billed reads), then larger ones while the filter keeps dropping rows. Without one, exactly what is left.
-      const batch = filter ? filterBatch(want, batches++) : Math.min(want - docs.length, 1024);
+      let batch = filter ? filterBatch(want, batches++) : Math.min(want - docs.length, 1024);
+      if (budget && budget.rows - scanned < batch) {
+        batch = budget.rows - scanned;
+        if (batch < 1) {
+          // `maximumRowsRead` reached (never before the first batch: it is at least 1).
+          stoppedAt = cut = lastKey;
+          break;
+        }
+      }
       const rows = env.scan(t, this.index, curLo, curHi, asc, batch, filter);
       if (env.profile) env.profile.scanned += rows.length;
       let lastRow: ScannedRow | undefined;
@@ -477,9 +515,19 @@ export class QueryImpl {
           if (env.profile) env.profile.filteredOut++;
           continue;
         }
+        if (budget) {
+          // A document that would pass what the page may still read ends it before it, after at least one (the first
+          // one alone past the transaction's limit still throws, below).
+          const b = row.bytes?.() ?? 0;
+          if (b > budget.bytes && docs.length) {
+            stoppedAt = cut = matched[matched.length - 1]!.key;
+            break;
+          }
+          budget.bytes -= b;
+          if (usage) readBytes(usage, b);
+        } else if (usage) readBytes(usage, row.bytes?.() ?? 0);
         docs.push(row.doc);
         matched.push(row);
-        if (usage) readBytes(usage, row.bytes?.() ?? 0);
         if (docs.length >= want) {
           stoppedAt = row.key;
           break;
@@ -487,6 +535,8 @@ export class QueryImpl {
       }
       if (stoppedAt || rows.length < batch || !lastRow) break;
       const last = lastRow.key;
+      scanned += rows.length;
+      lastKey = last;
       if (asc) curLo = keySuccessor(last);
       else curHi = last;
     }
@@ -496,7 +546,7 @@ export class QueryImpl {
       if (stoppedAt) asc ? (rhi = keySuccessor(stoppedAt)) : (rlo = stoppedAt);
       env.readSet.push({ table: t.name, index: this.index, lo: rlo, hi: rhi, kind: "db", ...(filter ? { filter } : {}) });
     }
-    return { docs, keyAt: (i) => matched[i]?.key };
+    return cut ? { docs, keyAt: (i) => matched[i]?.key, cut } : { docs, keyAt: (i) => matched[i]?.key };
   }
 }
 
