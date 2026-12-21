@@ -137,7 +137,8 @@ import {
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
-import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem } from "./due.ts";
+import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
+import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
@@ -196,6 +197,11 @@ class BatchCut extends Error {
     super("batch cut");
   }
 }
+/** The refusal of an operator's call for a due index the deployed schema does not have. */
+const noDueIndex = (o: { table: string; index: string }): never => {
+  throw new EmberError("NotFound", `${o.table}.${o.index} is not a .due() index of the deployed schema`);
+};
+
 /** Thrown inside `runDueBatch`'s transaction: the due handler threw (or returned an invalid lease), so it is undone. */
 class DueThrown extends Error {
   constructor(readonly error: { code: string; message: string }) {
@@ -1531,6 +1537,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         indexReady: (table, index) => this.engine.indexReady(table, index),
         jobLive: (id) => this.driver.exec(`SELECT 1 AS x FROM _jobs WHERE job_id = ? AND state NOT IN ${TERMINAL_STATES}`, id).rows.length > 0,
         inTransaction: () => this.driver.depth > 0,
+        dev: () => (this.devPerf ? (line) => console.warn(`ember: ${this.shardName ?? "?"}: ${line}`) : null),
       },
       this.cfg.schema.manifest,
     );
@@ -4780,6 +4787,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             } else (all.length ? inRing : inTable).push(e);
           });
           if (this.recordCommit(all, jobs, cancelled, inRing) !== v) throw new Error("commit version mismatch");
+          if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(r.changes));
           for (const e of inTable) this.spill(e, now);
           return { v, all, jobs: jobs.length + cancelled.length, files, volatile, cmds };
         });
@@ -6068,6 +6076,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const due = this.due;
     const left = due.marker();
     const crashes = left ? this.driver.transaction(() => due.recordCrash(left, Date.now())) : 0;
+    due.tellDev();
     // An import is writing (§6.4): nothing is delivered before it ends.
     if (due.heldByImport(Date.now())) return;
     due.releaseImport();
@@ -6144,6 +6153,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         else due.recordThrown(item, ran, Date.now(), `${error.code}: ${error.message}`);
         due.batchDone(item, item.ids, !paused);
       });
+      due.tellDev();
       if (half) return this.runDueBatch({ b: item.b, ids: half }, points);
       // Refused after its handler ran (an invalid lease, the commit): the execution failed all the same.
       if (point) point = { ...(point as (typeof points)[number]), error, usage: undefined };
@@ -6155,7 +6165,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.ringPending = null;
       return;
     }
-    due.committed(item, ran.length, out.leftDue);
+    due.committed(item, ran, out.leftDue);
+    due.tellDev();
     // #235: as after a job's commit; this same alarm turn sends them, after its due batches.
     if (out.cmds) this.authCommandsWritten();
     this.applyRing();
@@ -7243,14 +7254,45 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async dueArm(shard: string): Promise<DueArmAnswer> {
     this.setShardName(shard);
     const bindings = this.due.keys;
-    if (this.refused) return { bindings, armed: null, refused: { code: this.refused.code, message: this.refused.message } };
+    if (this.refused) return { bindings, armed: null, refused: { code: this.refused.code, message: this.refused.message }, parked: {} };
     const now = Date.now();
     this.driver.transaction(() => this.due.releaseEnded(now));
     this.due.reset();
     const next = this.due.candidates(now);
     if (this.lastArmed === undefined) this.armEarlier(false);
     else this.armAlarm();
-    return { bindings, armed: next.length ? Math.max(now, Math.min(...next)) : null, refused: null };
+    return { bindings, armed: next.length ? Math.max(now, Math.min(...next)) : null, refused: null, parked: this.due.parkedCounts() };
+  }
+
+  /** RPC (admin `GET /api/_ember/due`, due-indexes.md §10): the due bindings, what is due now and what is held back. */
+  async dueList(shard: string): Promise<FileResult<DueListed[]>> {
+    return this.dueOp(shard, () => this.due.list(Date.now()));
+  }
+
+  /** RPC (admin `GET /api/_ember/due/parked`): a page of one binding's parked rows, in id order. */
+  async dueParked(shard: string, o: { table: string; index: string; cursor: string | null; limit: number }): Promise<FileResult<DueParkedPage>> {
+    return this.dueOp(shard, () => this.due.parked(o.table, o.index, o.cursor, o.limit) ?? noDueIndex(o));
+  }
+
+  /**
+   * RPC (admin `POST /api/_ember/due/retry`, due-indexes.md §5.4): the parked rows of `ids`, or every one of the
+   * binding, start a new episode and the alarm is set for them. Not an engine mutation: it writes no document.
+   */
+  async dueRetry(shard: string, o: { table: string; index: string; ids: string[] | null }): Promise<FileResult<{ retried: number }>> {
+    const r = this.dueOp(shard, () => this.driver.transaction(() => ({ retried: this.due.retry(o.table, o.index, o.ids) ?? noDueIndex(o) })));
+    if (r.ok && r.value.retried) this.armAlarm();
+    return r;
+  }
+
+  private dueOp<T>(shard: string, fn: () => T): FileResult<T> {
+    this.setShardName(shard);
+    if (this.refused) return { ok: false, code: this.refused.code, message: this.refused.message };
+    try {
+      return { ok: true, value: fn() };
+    } catch (e) {
+      const { code, message } = errorInfo(e);
+      return { ok: false, code, message };
+    }
   }
 
   /** Migration / backfill state for `GET /api/_ember/status` (waking the shard runs its migration first). */
@@ -8070,6 +8112,9 @@ export const SHARD_ENTRY_POINTS = [
   "enqueueJob",
   "cancelJob",
   "dueArm",
+  "dueList",
+  "dueParked",
+  "dueRetry",
   "status",
   "browse",
   "inspect",

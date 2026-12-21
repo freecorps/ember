@@ -229,7 +229,7 @@ describe("the write rules and leases", () => {
     store.onWrite(ttl, patch(rewritten!, { at: 2 }), true);
     expect(store.counts(ttl).leased).toBe(3); // a write never ends a lease
     expect(store.release("another", bindings, 50, policy).size).toBe(0);
-    expect([...store.release("job-1", bindings, 50, policy)]).toEqual([ttl.key]);
+    expect([...store.release("job-1", bindings, 50, policy)]).toEqual([[ttl.key, []]]);
     expect(store.entries(ttl)).toEqual(new Map([[due, expect.objectContaining({ state: "retry", attempts: 1, nextAt: 150 })]]));
     expect(store.select(ttl, 50, 8)).toEqual([rewritten]);
   });
