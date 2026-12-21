@@ -25,6 +25,7 @@ import {
   query,
   unsafeRef,
   v,
+  type MutationCtx,
 } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection } from "../src/due.ts";
@@ -45,6 +46,8 @@ type Db = {
 type Ctx = { db: Db; scheduler: { runAfter(ms: number, fn: unknown, args: unknown): string; cancel(id: string): boolean }; runQuery(fn: unknown, args: unknown): unknown; runMutation(fn: unknown, args: unknown): unknown };
 /** The handlers' context without a generated data model: tables by name. */
 const app = (ctx: unknown) => ctx as Ctx;
+/** `ctx.authCommands.user.update` (#235): renames the user `id`. */
+const rename = (ctx: unknown, id: string) => (ctx as MutationCtx).authCommands.user.update([{ field: "id", value: id }], { name: "renamed" });
 type Handler = (ctx: Ctx, ids: string[], now: number) => unknown;
 
 /** One delivery, or a client mutation's mark: what the tests read back, in order. */
@@ -125,6 +128,7 @@ const functions = {
         app(ctx).db.insert("plain", { n: 1 });
       },
     }),
+    rename: mutation({ args: { user: v.string() }, handler: (ctx, a) => void rename(ctx, a.user) }),
     all: query({ args: { table: v.string() }, handler: (ctx, a) => app(ctx).db.query(a.table).collect() }),
     // What a leased job does: patch (or not), then fail (or not).
     work: internalMutation({
@@ -240,8 +244,8 @@ const wake = async (shard: string) => {
   await rows(shard, "plain");
 };
 
-/** Every alarm invocation of the shards (name, `retryCount`, `isRetry`), in order. */
-const alarms: Array<{ id: string; at: number; isRetry: boolean; retryCount: number }> = [];
+/** Every alarm invocation of the shards (name, `retryCount`, `isRetry`, what it threw), in order. */
+const alarms: Array<{ id: string; at: number; isRetry: boolean; retryCount: number; threw?: string }> = [];
 const fallbacks: number[] = [];
 const alarmsOf = (shard: string) => alarms.filter((a) => a.id === env.SHARD.idFromName(shard).toString());
 const realAlarm = Shard.prototype.alarm;
@@ -249,8 +253,14 @@ const realAlarm = Shard.prototype.alarm;
 beforeAll(() => {
   Shard.prototype.alarm = async function (this: Shard, info?: AlarmInvocationInfo): Promise<void> {
     const { ctx } = this as unknown as { ctx: DurableObjectState };
-    alarms.push({ id: ctx.id.toString(), at: Date.now(), isRetry: info?.isRetry ?? false, retryCount: info?.retryCount ?? 0 });
-    return (realAlarm as (this: Shard, info?: AlarmInvocationInfo) => Promise<void>).call(this, info);
+    const run: (typeof alarms)[number] = { id: ctx.id.toString(), at: Date.now(), isRetry: info?.isRetry ?? false, retryCount: info?.retryCount ?? 0 };
+    alarms.push(run);
+    try {
+      await (realAlarm as (this: Shard, info?: AlarmInvocationInfo) => Promise<void>).call(this, info);
+    } catch (e) {
+      run.threw = String(e);
+      throw e;
+    }
   };
 });
 afterAll(() => {
@@ -1212,6 +1222,93 @@ describe("lifecycle", () => {
     await restart(shard);
     await inside(shard, (_i, s) => s.storage.setAlarm(Date.now())); // its time comes
     await until("the delivery", () => count(id!) === 1);
+  });
+
+  describe("with Auth commands (#235)", () => {
+    /** The users renamed by the calls the stand-in Auth DO got, in order. */
+    const sent: string[] = [];
+    type Apply = NonNullable<NonNullable<EmberConfig["auth"]>["commands"]>["apply"];
+    const answer: Apply = async (_env, _target, _source, batch) => {
+      sent.push(...batch.map((c) => (c.where as Array<{ value: string }>)[0]!.value));
+      return batch.map((c) => ({ id: c.id, ok: true as const }));
+    };
+    const withAuth = (c: EmberConfig, apply: Apply = answer, backoffMs = 20): EmberConfig => ({ ...c, auth: { ...config.auth!, commands: { apply } }, authCommands: { backoffBaseMs: backoffMs, backoffMaxMs: backoffMs } });
+    /** The commands waiting; null while the shard has no table for them. */
+    const waiting = (shard: string) =>
+      inside(shard, (_i, s) => (s.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_auth_commands'").toArray().length ? s.storage.sql.exec("SELECT * FROM _ember_auth_commands").toArray().length : null));
+    beforeEach(() => void (sent.length = 0));
+
+    it("a due handler's commands commit with its batch, and the same turn sends them", async () => {
+      const shard = "due:commands";
+      let release = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      deploy(withAuth(dueConfig, async (...a) => (await held, answer(...a))));
+      on.sessions = (ctx, ids, now) => (ids.forEach((id) => rename(ctx, id)), take.sessions!(ctx, ids, now));
+      const ids = await put(shard, "sessions", [{ expiresAt: Date.now() - 2 }, { expiresAt: Date.now() - 1 }]);
+      await until("the batch", () => ids.every((id) => count(id) === 1));
+      expect(await waiting(shard)).toBe(2);
+      expect((await rows(shard, "sessions")).map((r) => r.expiresAt)).toEqual([null, null]);
+      release();
+      await until("the commands' answer", async () => (await waiting(shard)) === 0);
+      expect(sent).toEqual(ids);
+      expect(alarmsOf(shard)).toHaveLength(1);
+      expect(of("sessions")).toHaveLength(1);
+    });
+
+    it("a batch that rolls back leaves no command, not even their table; its retry's are sent once", async () => {
+      const shard = "due:commands-rollback";
+      deploy(withAuth(dueConfig));
+      let fails: "throws" | "lease" | null = "throws";
+      on.sessions = (ctx, ids, now) => {
+        ids.forEach((id) => rename(ctx, id));
+        if (fails === "throws") throw new Error("after its commands");
+        if (fails === "lease") return { leaseJob: "no such job" }; // refused once the handler ended
+        return take.sessions!(ctx, ids, now);
+      };
+      const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
+      for (const [attempts, next] of [[1, "lease"], [2, null]] as const) {
+        await until(`charge ${attempts}`, async () => (await entries(shard))[0]?.attempts === attempts);
+        expect(await waiting(shard)).toBeNull();
+        expect(sent).toEqual([]);
+        fails = next;
+      }
+      await until("the retry's command", async () => sent.length > 0 && (await waiting(shard)) === 0);
+      expect(sent).toEqual([id]);
+      expect(await entries(shard)).toEqual([]);
+      // No turn died reading a table the rollback took away (the fallback alarm would have hidden it, 2 s later).
+      expect(alarmsOf(shard).filter((a) => a.threw)).toEqual([]);
+    });
+
+    it("a refused shard sends none and waits its floor, though they are due; the boot that migrates arms for them", async () => {
+      const shard = "due:commands-refused";
+      const noDue = { plain: defineTable(plain) };
+      let up = false;
+      let tries = 0;
+      const auth = (t: Record<string, unknown>) => withAuth(withTables(t), async (...a) => (tries++, up ? answer(...a) : Promise.reject(new Error("the Auth DO is down"))), 3_600_000);
+      deploy(auth(noDue));
+      await put(shard, "plain", [{ n: 1 }]);
+      await call("mutation", shard, "t:rename", { user: "u1" });
+      await until("the failed call", async () => tries === 1 && (await sql(shard, "SELECT * FROM _ember_auth_cmd_pairs")).length === 1);
+      deploy(auth({ plain: defineTable({ n: v.number(), must: v.string() }) }));
+      await restart(shard);
+      await until("refused", async () => (await shardStub(shard).status(shard)).migrationError !== null);
+      up = true;
+      alarms.length = 0;
+      await inside(shard, (_i, s) => {
+        s.storage.sql.exec("UPDATE _ember_auth_cmd_pairs SET next_at = 0"); // its backoff is over
+        return s.storage.setAlarm(Date.now());
+      });
+      await until("the refused turn", () => alarmsOf(shard).length > 0);
+      await until("armed again", async () => (await alarmOf(shard)) !== null);
+      expect((await alarmOf(shard))! - Date.now()).toBeGreaterThan(4 * 60_000);
+      expect([tries, alarmsOf(shard).length]).toEqual([1, 1]);
+      // The next deploy migrates it: its boot moves that alarm to now.
+      deploy(auth({ ...noDue, more: defineTable(plain) }));
+      await restart(shard);
+      await shardStub(shard).status(shard);
+      await until("the send", async () => (await waiting(shard)) === 0);
+      expect(sent).toEqual(["u1"]);
+    });
   });
 
   it("an import delivers nothing before its end, then the due rows it wrote; it ends the entry of a row it rewrites", async () => {

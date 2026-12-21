@@ -10,6 +10,7 @@ declare namespace Cloudflare {
     AUTH_SHARDS_OUTBOX: DurableObjectNamespace;
   AUTH_SHARDS_OUTBOX_LAZY: DurableObjectNamespace;
   AUTH_SHARDS_HOOK: DurableObjectNamespace;
+  AUTH_SHAPES: DurableObjectNamespace;
     SHARD: DurableObjectNamespace;
     SYSTEM: DurableObjectNamespace;
     EMBER_AUTH_SECRET: string;

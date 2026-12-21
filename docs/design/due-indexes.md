@@ -312,6 +312,11 @@ literally. Two kinds of binding are **not** re-armed at `now`, since their next 
   backfill's own candidate keeps the alarm at `now` while it runs, and the turn that completes it deletes `backfill`
   and re-arms through every candidate, this binding's included (§1).
 
+**Auth commands** (`ctx.authCommands`, #235, `auth-commands.md` §4.3). A due handler may use them, as a mutation job may:
+their rows commit or roll back with its batch, and this same alarm turn sends them, since the send starts after the due
+batches. The turn ends once the call answers or times out (10 s), so an Auth DO that does not answer delays the next turn,
+due batches and jobs alike, by up to that. A component's due handler cannot use them (v1 of #235).
+
 ### 4.2 Batches and transactions
 
 1. **Select**, for each binding that runs, at the turn's selection clock `t`: up to `batch` ids in the §3.1 range at

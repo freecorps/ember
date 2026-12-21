@@ -11,6 +11,7 @@ import {
 import type { AuthCtx, CreateEngine, Identity, SchemaLike } from "./engine-types.ts";
 import type { FilesConfig } from "./files.ts";
 import type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
+import type { AuthCommandAnswer, AuthCommandSend } from "./auth-commands.ts";
 
 export type { CronDef } from "@freecorps/ember-server";
 
@@ -174,6 +175,15 @@ export interface EmberAuthHook {
     };
   };
   /**
+   * Auth commands (#235, docs/design/auth-commands.md §4.3): the Shard alarm's sender. `apply` sends one pair's batch
+   * to Auth shard `target` (its `applyCommands`, through `authStub`: counted under the `authCommands` allowlist entry)
+   * with the shard's own name as `source`, and answers one result per command, in order, up to the first `retry`.
+   * Absent (`remoteAuth`, an `@freecorps/ember-auth` before it): the rows wait, and their pair is reported as stuck.
+   */
+  commands?: {
+    apply(env: EmberEnv, target: number, source: string, batch: AuthCommandSend[]): Promise<AuthCommandAnswer[]>;
+  };
+  /**
    * Users and sessions for the dashboard's admin endpoints (`@freecorps/ember-auth` provides it): never credentials
    * nor session tokens.
    */
@@ -197,6 +207,8 @@ export interface EmberAuthHook {
     revoke(env: EmberEnv, o: { userId: string; sessionId?: string }): Promise<{ revoked: number; claims?: Record<string, string[]>; partial?: string[] }>;
   };
 }
+
+export type { AuthCommandAnswer, AuthCommandSend } from "./auth-commands.ts";
 
 /** A user's state on its Auth shard (`EmberAuthHook.appSync.row`): its row and `uver`, or its delete. */
 export type { AppSyncRead, AuditCursor, AuditPage } from "./auth-sync-out.ts";
@@ -276,6 +288,11 @@ export interface EmberConfig {
   /** The `crons.ts` default export: `cronJobs()` or `CronDef[]` (fn by reference or name). */
   crons?: CronsExport;
   groupCommit?: { maxBatch?: number; windowMs?: number };
+  /**
+   * The Auth commands' sender (#235, docs/design/auth-commands.md §4.3): commands per call (32), a call's timeout
+   * (10 s), and the backoff of a failed call or a `retry` (1 s doubling, capped at 5 minutes). Tuning, for tests.
+   */
+  authCommands?: { batch?: number; timeoutMs?: number; backoffBaseMs?: number; backoffMaxMs?: number };
   scheduler?: {
     maxAttempts?: number;
     backoffBaseMs?: number;

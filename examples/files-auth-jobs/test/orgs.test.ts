@@ -75,6 +75,26 @@ async function createOrg(owner: { token: string }, name: string) {
 }
 
 describe("organizations in the org shard", () => {
+  // B1 on PR #477: the Auth DO delivers what a command wrote as what a request wrote. No alarm is run here by hand.
+  it("an Auth command's organization and member writes reach the org shard on their own (#235)", async () => {
+    const ana = await signUp("Ana");
+    const bob = await signUp("Bob");
+    const org = await createOrg(ana, "Before");
+    await join(ana, org.id, bob);
+    await settle();
+    const members = (await overview(org.id, ana))!.members;
+    expect(members.map((m) => m.userId).sort()).toEqual([ana.id, bob.id].sort());
+    const commands = async (args: Record<string, unknown>) => {
+      const client = testClient();
+      await client.mutation(unsafeRef<"mutation">("testing:orgCommands"), { orgId: org.id, ...args }, { shard: "global:main" }).finally(() => client.close());
+    };
+    await commands({ name: "After" });
+    await expect.poll(async () => (await overview(org.id, ana))?.name, { timeout: 5000 }).toBe("After");
+    // A removed member is no longer authorized there.
+    await commands({ removeMember: members.find((m) => m.userId === bob.id)!.memberId });
+    await expect.poll(() => overview(org.id, bob), { timeout: 5000 }).toBeNull();
+  });
+
   it("create, invite, accept, change role, teams, remove member, delete: the shard follows, a live query gets patches", async () => {
     const ana = await signUp("Ana");
     const org = await createOrg(ana, "Acme");
