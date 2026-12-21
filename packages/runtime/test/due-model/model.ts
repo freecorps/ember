@@ -21,8 +21,13 @@
 //           selection's during the await
 //   mover   clears its own row and either moves the OTHER row (not in `ids`) to the horizon or deletes it: a write
 //           outside the batch
+//   kill    kills the isolate (CPU or memory limit) in its batch: the turn dies there (multi jobs only)
 // Options: deploy (none; one that removes the `.due`; one that adds it, with the deploy's arm walk), the catalog gate,
-// coalescing (`coalesceMs` = 1 tick).
+// coalescing (`coalesceMs` = 1 tick), and `multi`: each row is its own binding (a batch of one row each), so one turn
+// runs both batches, one transaction each, with nothing made durable between them: a crash in the turn rolls back every
+// batch it committed, and the marker comes back holding them all (revision 5, M1 of the review of #474). A multi turn's
+// rollback is the durable state at its sync (`dur`); app writes run between turns there (the single-binding jobs cover
+// the writes during the await).
 //
 // State: per row its due value (null or 0..3), its `_ember_due` entry (none, or { st: retry | parked | leased, attempts,
 // nextAt, cap, and for a lease whether the row was rewritten }) and its pending scheduled job (none, patch, lease, lease after its progress patch); the persisted
@@ -36,15 +41,17 @@
 // Steps follow the design (§3–§6). Checks. Safety, per state: I1 no lost row (outside a turn, every deliverable row has
 // the alarm at or before its due time, allowing the coalescing slack, the gate's deferral and, after a crash, the
 // fallback); I2 an idle shard arms nothing for the binding; I3 at most A deliveries per episode plus one per thrown
-// multi-row batch; I4 a row whose handler always succeeds parks only through A crash charges; I5 a parked row had A
+// multi-row batch or ambiguous crash; I4 a row whose handler always succeeds parks only through A crash charges; I5 a parked row had A
 // deliveries in its episode; per transition, I6 the handler receives only rows due at `now` and not parked, I7 a row is
-// never leased twice (two lease jobs at once). Liveness: no cycle in the reachable graph (every budget is finite, so a
+// never leased twice (two lease jobs at once), I8 (multi) a row is never charged for a crash that hit another binding's
+// batch (revision 5: a marker holding several batches charges nothing; each then runs alone, and only a crash with one
+// batch in the marker charges). Liveness: no cycle in the reachable graph (every budget is finite, so a
 // cycle is a busy loop) and, once the clock is spent, no quiescent state (no turn, job, gate or walk step enabled) with
 // a row due and undelivered.
 //
 // Seeded bugs: see `DueBug` and due-bugs.test.ts.
 
-export type Behavior = "good" | "leave" | "throw" | "flaky" | "patch" | "lease" | "mover" | "datenow";
+export type Behavior = "good" | "leave" | "throw" | "flaky" | "patch" | "lease" | "mover" | "datenow" | "kill";
 export type DeployKind = "none" | "remove" | "add";
 export type DueBug =
   // Revision 1's seeds.
@@ -68,8 +75,12 @@ export type DueBug =
   | "no-recheck" // minor 3: the transaction runs the ids selected before the await, unchecked
   | "no-arm-walk" // M5: a deploy that adds a binding does not arm idle shards
   // Revision 3's seed (Gitar on revision 2).
-  | "postcheck-at-selection"; // the batch's `now` (handler and post-check) is the selection's clock, not the transaction's
-export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean };
+  | "postcheck-at-selection" // the batch's `now` (handler and post-check) is the selection's clock, not the transaction's
+  // Revision 5's seeds (review of #474, M1: several batches in one turn, one crashes).
+  | "ambiguous-charges-all" // a marker holding several batches charges every one of them (the rows that never failed too)
+  | "ambiguity-by-length" // the marker's current length decides ambiguity, not the batch count it was written with
+  | "no-solo-after-ambiguous"; // an ambiguous crash charges nothing but never runs its batches one per turn
+export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean; multi?: boolean };
 
 const R = 2;
 const T = 2;
@@ -85,6 +96,8 @@ type Entry = { st: "retry" | "parked" | "leased"; att: number; next: number; cap
 type Job = null | "patch" | "lease" | "lease-patched";
 type Phase = { stage: "idle" } | { stage: "selected" | "threw" | "end"; batch: number[]; tnow: number; fired: number; fromCrash: boolean };
 type Cache = { at: number | null; head: number } | null;
+/** A multi turn's durable state at its sync: what a crash in the turn rolls back to. */
+type Durable = { due: (number | null)[]; entry: Entry[]; job: Job[]; inflight: number[] | null; amb: boolean; suspect: boolean[]; d: number[]; tb: number[]; cc: number[] } | null;
 
 interface State {
   due: (number | null)[];
@@ -95,6 +108,13 @@ interface State {
   tb: number[];
   cc: number[];
   inflight: number[] | null;
+  /** (multi) The marker was written with several batches: a crash it records is ambiguous, whatever writes remove since. */
+  amb: boolean;
+  /** (multi) bindings of an ambiguous crash: each runs alone in its turn until its batch completes (revision 5). */
+  suspect: boolean[];
+  dur: Durable;
+  /** Bookkeeping: the batch that was running when the turn last died (empty: none was). */
+  hit: number[];
   alarm: number | null;
   pr: number;
   crashed: boolean;
@@ -130,6 +150,9 @@ const clone = (s: State): State => ({
   tb: [...s.tb],
   cc: [...s.cc],
   inflight: s.inflight ? [...s.inflight] : null,
+  suspect: [...s.suspect],
+  dur: s.dur ? { due: [...s.dur.due], entry: s.dur.entry.map((e) => (e ? { ...e } : null)), job: [...s.dur.job], inflight: s.dur.inflight ? [...s.dur.inflight] : null, amb: s.dur.amb, suspect: [...s.dur.suspect], d: [...s.dur.d], tb: [...s.dur.tb], cc: [...s.dur.cc] } : null,
+  hit: [...s.hit],
   cache: s.cache ? { ...s.cache } : null,
   phase: s.phase.stage === "idle" ? { stage: "idle" } : { ...s.phase, batch: [...s.phase.batch] },
 });
@@ -169,10 +192,20 @@ export function dueJobs(): DueJob[] {
   ] as Array<[Behavior, Behavior]>)
     out.push({ behaviors, deploy: "none", gate: true });
   for (const behaviors of PAIRS(core)) out.push({ behaviors, deploy: "none", coalesce: true });
+  // Revision 5: two bindings sharing a turn, one of them killing the isolate (or both, or throwing).
+  for (const behaviors of [
+    ["kill", "good"],
+    ["kill", "leave"],
+    ["kill", "flaky"],
+    ["kill", "kill"],
+    ["good", "throw"],
+    ["flaky", "flaky"],
+  ] as Array<[Behavior, Behavior]>)
+    out.push({ behaviors, deploy: "none", multi: true });
   return out;
 }
 
-export const jobName = (j: DueJob): string => `${j.behaviors.join("+")}, deploy ${j.deploy}${j.gate ? ", gate" : ""}${j.coalesce ? ", coalesce" : ""}`;
+export const jobName = (j: DueJob): string => `${j.behaviors.join("+")}, deploy ${j.deploy}${j.gate ? ", gate" : ""}${j.coalesce ? ", coalesce" : ""}${j.multi ? ", multi" : ""}`;
 
 /** `safety: false` leaves the per-state and per-transition invariants out, so the liveness checks alone must find a bug. */
 export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opts: { safety?: boolean } = {}): { states: number; transitions: number } {
@@ -247,6 +280,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       if (s.inflight && !bug("inflight-survives-write")) {
         const left = s.inflight.filter((x) => x !== r);
         s.inflight = left.length ? left : null;
+        if (!s.inflight) s.amb = false;
       }
       endEpisode(s, r);
     } else if (e?.st === "leased" ? bug("write-drops-lease") : e && bug("write-resets-budget")) s.entry[r] = null;
@@ -265,6 +299,40 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
     }
   };
 
+  /** (multi) The durable state at the turn's sync, bookkeeping included (a rolled-back delivery still happened). */
+  const snapshot = (n: State): NonNullable<Durable> => ({
+    due: [...n.due],
+    entry: n.entry.map((e) => (e ? { ...e } : null)),
+    job: [...n.job],
+    inflight: n.inflight ? [...n.inflight] : null,
+    amb: n.amb,
+    suspect: [...n.suspect],
+    d: [...n.d],
+    tb: [...n.tb],
+    cc: [...n.cc],
+  });
+  /**
+   * The turn dies (a crash, or a handler that kills the isolate). The platform retries the alarm while it has retries
+   * left; past them, only what the turn made durable stays: in a multi turn, every batch committed since the sync is
+   * rolled back and the marker holds them all again.
+   */
+  const dieInTurn = (n: State, fired: number, hit: number[]) => {
+    n.crashed = true;
+    if (n.pr < PLATFORM_RETRIES) {
+      n.pr++;
+      n.alarm = Math.min(n.alarm ?? Infinity, fired);
+    }
+    if (job.multi && n.dur) {
+      const d = n.dur;
+      Object.assign(n, { due: [...d.due], entry: d.entry.map((e) => (e ? { ...e } : null)), job: [...d.job], inflight: d.inflight ? [...d.inflight] : null, amb: d.amb, suspect: [...d.suspect], d: [...d.d], tb: [...d.tb], cc: [...d.cc] });
+      n.dur = null;
+      n.hit = hit;
+    }
+    n.booted = false;
+    n.cache = null;
+    n.phase = { stage: "idle" };
+  };
+
   type Out = { label: string; next: State; progress: boolean; bad?: string | undefined };
   const steps = (s: State): Out[] => {
     const out: Out[] = [];
@@ -275,7 +343,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       out.push({ label: "tick", next: n, progress: false });
     }
     // App writes (a client mutation, an admin edit): between turns, or during the turn's await (minor 3).
-    if ((idle || s.phase.stage === "selected") && s.writes > 0) {
+    if ((idle || (s.phase.stage === "selected" && !job.multi)) && s.writes > 0) {
       for (let r = 0; r < R; r++) {
         for (const v of [null, s.now, Math.min(s.now + 1, HORIZON)]) {
           const n = clone(s);
@@ -346,7 +414,34 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       // The turn's first write: the fallback alarm, durable with the marker before any handler runs (M2).
       n.alarm = n.present && !bug("no-fallback") ? Math.min(n.now + 1, HORIZON) : null;
       const base = { tnow: n.now, fired };
-      if (n.inflight) {
+      if (job.multi) n.hit = [];
+      if (n.inflight && job.multi) {
+        // The recording commits with the turn's end: a crash before it rolls back to the marker.
+        n.dur = snapshot(n);
+        const marker = n.inflight;
+        let bad: string | undefined;
+        if ((bug("ambiguity-by-length") ? marker.length > 1 : n.amb) && !bug("ambiguous-charges-all")) {
+          // Revision 5: the crash is ambiguous (any batch of the turn may have caused it, the others were rolled back):
+          // nothing is charged (one free delivery, like a thrown multi-row batch), and each batch runs alone next.
+          for (const r of marker) {
+            n.tb[r] = Math.min(n.tb[r]! + 1, A + R);
+            if (!bug("no-solo-after-ambiguous")) n.suspect[r] = true;
+          }
+          n.inflight = null;
+          n.amb = false;
+          n.phase = { stage: "end", batch: marker, fromCrash: true, ...base };
+          out.push({ label: `fire: ambiguous marker [${marker.join(",")}], each batch runs alone`, next: n, progress: true });
+        } else {
+          for (const r of marker) {
+            if (s.hit.length && !s.hit.includes(r)) bad = "I8: a row charged for a crash in another binding's batch";
+            charge(n, r, n.now, true);
+          }
+          n.inflight = null;
+          n.amb = false;
+          n.phase = { stage: "end", batch: marker, fromCrash: true, ...base };
+          out.push({ label: `fire: in-flight marker [${marker.join(",")}] charged`, next: n, progress: true, bad });
+        }
+      } else if (n.inflight) {
         n.phase = { stage: "threw", batch: n.inflight, fromCrash: true, ...base };
         out.push({ label: `fire: in-flight batch [${n.inflight.join(",")}] recorded as thrown`, next: n, progress: true });
       } else if (n.present && n.gated) {
@@ -368,13 +463,56 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
             // A turn that selects nothing deletes the entries it finds whose row left the due range (B1).
             for (let r = 0; r < R; r++) if (n.entry[r] && n.entry[r]!.st !== "leased" && !eligible(n, r)) n.entry[r] = null;
         }
+        // (multi) Each ready row is its own binding's batch; a turn that runs a suspect binding runs it alone.
+        if (job.multi) {
+          const solo = batch.find((r) => n.suspect[r]);
+          if (solo !== undefined) batch.splice(0, batch.length, solo);
+        }
         for (const r of batch) n.d[r] = Math.min(n.d[r]! + 1, A + R + 1);
         if (batch.length && !bug("no-inflight")) n.inflight = [...batch];
+        if (job.multi) {
+          n.amb = batch.length > 1;
+          n.dur = snapshot(n);
+        }
         n.phase = { stage: batch.length ? "selected" : "end", batch, fromCrash: false, ...base };
         out.push({ label: `fire [${batch.join(",")}]`, next: n, progress: true });
       }
     }
-    if (s.phase.stage === "selected") {
+    if (s.phase.stage === "selected" && job.multi) {
+      // One binding's transaction (the head of the turn's queue); the next runs in the same synchronous block.
+      const { batch, tnow, fired } = s.phase;
+      const r = batch[0]!;
+      const rest = batch.slice(1);
+      const hnow = s.now;
+      const bad = (eff(s, r) ?? Infinity) > hnow ? "I6: the handler received a row that is not due (or is parked or leased)" : undefined;
+      const outcomes: Record<string, Array<"clear" | "resched" | "leave" | "throw" | "kill">> = { good: ["clear", "resched"], leave: ["leave"], throw: ["throw"], flaky: ["clear", "leave", "throw"], kill: ["kill"] };
+      for (const o of outcomes[job.behaviors[r]!] ?? []) {
+        const n = clone(s);
+        if (o === "kill") {
+          dieInTurn(n, fired, [r]);
+          out.push({ label: `r${r}'s handler kills the isolate`, next: n, progress: true, bad });
+          continue;
+        }
+        if (o === "throw") charge(n, r, tnow, false);
+        else {
+          if (o === "clear") n.due[r] = null;
+          else if (o === "resched") n.due[r] = Math.min(hnow + 1, HORIZON);
+          const still = n.due[r] !== null && n.due[r]! <= hnow;
+          if (!still) {
+            n.entry[r] = null;
+            if (n.due[r] === null || n.due[r]! > s.now) endEpisode(n, r);
+          } else charge(n, r, hnow, false);
+        }
+        n.suspect[r] = false;
+        const left = (n.inflight ?? []).filter((x) => x !== r);
+        n.inflight = left.length ? left : null;
+        if (!n.inflight) n.amb = false;
+        n.cache = null;
+        n.phase = rest.length ? { stage: "selected", batch: rest, tnow, fired, fromCrash: false } : { stage: "end", batch: [], tnow, fired, fromCrash: false };
+        out.push({ label: `r${r}: ${o === "throw" ? "handler throws, charged" : `handler ok [${o}]`}`, next: n, progress: true, bad });
+      }
+    }
+    if (s.phase.stage === "selected" && !job.multi) {
       const { tnow, fired } = s.phase;
       // The transaction re-checks the selection: rows written since (out of the marker) are dropped.
       const batch = bug("no-recheck") || bug("no-inflight") ? s.phase.batch : s.phase.batch.filter((r) => s.inflight?.includes(r));
@@ -402,6 +540,8 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
             return ["mover", "mover-del"];
           case "datenow":
             return ["datenow"];
+          case "kill":
+            throw new Error("kill runs in multi jobs only");
         }
       };
       const combos = batch.reduce<O[][]>((acc, r) => acc.flatMap((c) => options(r).map((o) => [...c, o])), [[]]);
@@ -472,6 +612,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       n.phase = { stage: "idle" };
       n.pr = 0;
       n.crashed = false;
+      n.dur = null;
       arm(n);
       out.push({ label: "rearm", next: n, progress: true });
     }
@@ -485,15 +626,9 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
     if (s.crashes > 0 && (s.booted || !idle)) {
       const n = clone(s);
       n.crashes--;
-      if (!idle) {
-        // A failed alarm: the platform retries it while it has retries left; past them, only what the turn wrote stays.
-        n.crashed = true;
-        if (n.pr < PLATFORM_RETRIES) {
-          n.pr++;
-          n.alarm = Math.min(n.alarm ?? Infinity, (s.phase as { fired: number }).fired);
-        }
-      }
-      // The deferral is the durable alarm the gated turn set (the gate's own retry), so it survives the crash.
+      // A failed alarm (see dieInTurn). The deferral is the durable alarm the gated turn set (the gate's own retry), so
+      // it survives the crash.
+      if (!idle) dieInTurn(n, (s.phase as { fired: number }).fired, s.phase.stage === "selected" ? [s.phase.batch[0]!] : []);
       n.booted = false;
       n.cache = null;
       n.phase = { stage: "idle" };
@@ -509,6 +644,8 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       if (!n.present) {
         n.entry = n.entry.map(() => null);
         n.inflight = null;
+        n.amb = false;
+        n.suspect = n.suspect.map(() => false);
       }
       n.pendingWake = n.present && !bug("no-arm-walk");
       out.push({ label: n.present ? "deploy adds the .due" : "deploy removes the .due", next: n, progress: false });
@@ -559,6 +696,10 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
         tb: [0, 0],
         cc: [0, 0],
         inflight: null,
+        amb: false,
+        suspect: [false, false],
+        dur: null,
+        hit: [],
         alarm: null,
         pr: 0,
         crashed: false,
@@ -661,10 +802,11 @@ function show(s: State): string {
   const flags = [
     s.present ? "" : "(no .due)",
     s.booted ? "" : "(down)",
-    s.inflight ? `marker[${s.inflight.join(",")}]` : "",
+    s.inflight ? `marker[${s.inflight.join(",")}]${s.amb ? "(ambiguous)" : ""}` : "",
     s.gated ? "gated" : "",
     s.deferUntil !== null ? `defer@${s.deferUntil}` : "",
     s.crashed ? "crashed" : "",
+    s.suspect.some(Boolean) ? `suspect[${s.suspect.map((x, r) => (x ? r : -1)).filter((r) => r >= 0).join(",")}]` : "",
     s.cache ? `cache ${s.cache.at}/r${s.cache.head}` : "",
   ].filter(Boolean);
   return `now ${s.now} alarm ${s.alarm} ${rows.join(" ")} ${ph} ${flags.join(" ")}`;

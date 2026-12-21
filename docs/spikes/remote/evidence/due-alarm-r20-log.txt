@@ -1,0 +1,27 @@
+2026-12-21T18:15:10.091Z PUT ember-bench-due-r20-bbe578: ok
+2026-12-21T18:15:13.411Z reachable: {"ok":true,"colo":"VCP"}
+2026-12-21T18:15:14.808Z sync objects: {"turns-mxxlhlje-0":{"colo":"MIA","boot":"13c35539"},"turns-mxxlhlje-1":{"colo":"MIA","boot":"c293a250"},"turns-mxxlhlje-2":{"colo":"EWR","boot":"4fab457d"}}
+2026-12-21T18:16:23.689Z sync pooled: {"turn-sync":{"ms":{"n":300,"p50":78,"p95":94,"max":187,"min":59},"gap":{"n":297,"p50":188,"p95":218,"max":298,"min":143}},"turn-nosync":{"ms":{"n":0,"p50":null,"p95":null,"max":null,"min":null},"gap":{"n":297,"p50":94,"p95":109,"max":186,"min":17}},"req-meta":{"ms":{"n":300,"p50":15,"p95":17,"max":22,"min":7},"gap":{"n":0,"p50":null,"p95":null,"max":null,"min":null}},"req-meta-alarm":{"ms":{"n":300,"p50":103,"p95":121,"max":198,"min":35},"gap":{"n":0,"p50":null,"p95":null,"max":null,"min":null}}}
+2026-12-21T18:17:39.779Z throw-set-sync/throw-set-sync-mxxlhlje-1: {"runs":"1@38:failed 2@20038:failed 3@40038:ok","kept":[true,true],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:17:39.780Z throw-set/throw-set-mxxlhlje-0: {"runs":"1@37:failed 2@20037:failed 3@40037:ok","kept":[true,true],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:17:39.781Z throw-set-sync/throw-set-sync-mxxlhlje-0: {"runs":"1@40:failed 2@20040:failed 3@40040:ok","kept":[true,true],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:17:39.835Z throw-set/throw-set-mxxlhlje-1: {"runs":"1@45:failed 2@20045:failed 3@40045:ok","kept":[true,true],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:17:39.861Z throw-set/throw-set-mxxlhlje-2: {"runs":"1@31:failed 2@20031:failed 3@40031:ok","kept":[true,true],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:17:40.120Z throw-set-sync/throw-set-sync-mxxlhlje-2: {"runs":"1@46:failed 2@20047:failed 3@40047:ok","kept":[true,true],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:19:44.578Z throw-none/throw-none-mxxlhlje-0: {"runs":"1@33:failed 2@2233R1:failed 3@6642R2:failed 4@15754R3:failed 5@34677R4:failed 6@72388R5:failed 7@142650R6:failed","kept":[],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:19:45.773Z throw-none/throw-none-mxxlhlje-1: {"runs":"1@29:failed 2@2524R1:failed 3@6731R2:failed 4@15923R3:failed 5@34095R4:failed 6@72471R5:failed 7@140424R6:failed","kept":[],"alarmAtEnd":null,"boots":1}
+2026-12-21T18:20:11.659Z cpu-none/cpu-none-mxxlhlje-0: {"runs":"1@31:failed 2@6312R1:failed 3@14753R2:ok","kept":[],"alarmAtEnd":null,"boots":3}
+2026-12-21T18:20:38.141Z cpu-none/cpu-none-mxxlhlje-1: {"runs":"1@39:failed 2@6029R1:failed 3@14723R2:ok","kept":[],"alarmAtEnd":null,"boots":3}
+2026-12-21T18:21:04.064Z cpu-none/cpu-none-mxxlhlje-2: {"runs":"1@35:failed 2@6119R1:failed 3@14643R2:ok","kept":[],"alarmAtEnd":null,"boots":3}
+2026-12-21T18:24:25.675Z cpu-none-all/cpu-none-all-mxxlhlje-0: {"runs":"1@46:failed 2@6021R1:failed 3@13978R2:failed 4@26713R3:failed 5@48717R4:failed 6@86567R5:failed 7@159426R6:failed","kept":[],"alarmAtEnd":null,"boots":8}
+2026-12-21T18:25:41.785Z cpu-set-sync/cpu-set-sync-mxxlhlje-0: {"runs":"1@35:failed 2@20035:failed 3@40035:ok","kept":[true,true],"alarmAtEnd":null,"boots":3}
+2026-12-21T18:26:57.914Z cpu-set-sync/cpu-set-sync-mxxlhlje-1: {"runs":"1@39:failed 2@20040:failed 3@40041:ok","kept":[true,true],"alarmAtEnd":null,"boots":3}
+2026-12-21T18:28:13.955Z cpu-set-sync/cpu-set-sync-mxxlhlje-2: {"runs":"1@39:failed 2@20039:failed 3@40039:ok","kept":[true,true],"alarmAtEnd":null,"boots":3}
+2026-12-21T18:29:10.235Z cpu-set/cpu-set-mxxlhlje-0: {"runs":"1@37:failed 2@5772R1:ok","kept":[false],"alarmAtEnd":null,"boots":2}
+2026-12-21T18:30:10.003Z cpu-set/cpu-set-mxxlhlje-1: {"runs":"1@36:failed 2@6246R1:ok","kept":[false],"alarmAtEnd":null,"boots":2}
+2026-12-21T18:31:10.310Z cpu-set/cpu-set-mxxlhlje-2: {"runs":"1@32:failed 2@6286R1:ok","kept":[false],"alarmAtEnd":null,"boots":2}
+2026-12-21T18:32:05.973Z oom-set-sync/oom-set-sync-mxxlhlje-0: {"runs":"1@42:failed 2@20042:ok","kept":[true],"alarmAtEnd":null,"boots":2}
+2026-12-21T18:33:02.642Z oom-set-sync/oom-set-sync-mxxlhlje-1: {"runs":"1@38:failed 2@20038:ok","kept":[true],"alarmAtEnd":null,"boots":2}
+2026-12-21T18:33:58.297Z oom-set-sync/oom-set-sync-mxxlhlje-2: {"runs":"1@37:failed 2@20038:ok","kept":[true],"alarmAtEnd":null,"boots":2}
+2026-12-21T18:34:06.723Z wrangler delete: Successfully deleted ember-bench-due-r20-bbe578
+2026-12-21T18:34:08.973Z cleanup: {"how":"wrangler delete --force","scriptsLeft":[],"namespacesLeft":[],"at":"2026-12-21T18:34:08.973Z"}

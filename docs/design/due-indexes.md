@@ -1,7 +1,8 @@
 # Due indexes (#247)
 
-> **Status:** proposed (design PR, revision 3: the review rounds' findings folded in, listed in §16). Nothing
-> here is implemented. The approval points for the owner are in §15; every decision below names its alternative. The
+> **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
+> rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
+> revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16). Being implemented in the slices of §13. The approval points for the owner are in §15; every decision below names its alternative. The
 > protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
 **Goal.** A table's own rows wake their shard when they fall due. A sweep that Convex apps run as a global cron over a
@@ -24,8 +25,8 @@ shard with no due row arms nothing.
 | D-d2 | **The binding is part of the table's manifest, not of the index spec** (`TableManifest.due`, §2.4): adding, changing or removing a `.due` changes the schema version and emits no DDL, never an index rebuild. |
 | D-d3 | **A row is due** when it is in the index's `where` prefix, its due field holds a finite number, and `value + after <= now` (§3.1). `null`, `undefined`, `NaN` and `+Infinity` are never due. One key-range helper decides it for selection, the minimum and the post-check. |
 | D-d4 | **One cached minimum per due index**, kept incrementally from each commit's changes and dropped when the commit writes the row that holds it (§3.2). A commit that writes no table with a due index reads nothing. Retry entries count only while their row is still in the binding's range (a join, §3.1). |
-| D-d5 | **Delivery is the shard's alarm turn**: at most one batch per due index per turn, at most `DUE_BATCHES_PER_TURN` (8) batches per turn, after the due jobs; selection re-check, handler and post-check are one transaction per batch; one in-flight marker and one `storage.sync()` per turn cover its batches; the alarm is re-armed between turns (§4). |
-| D-d6 | **A durable in-flight marker and a fallback alarm**, both written before any handler runs, so a batch that kills the isolate (CPU, memory) is charged like a throw even past the platform's alarm retries (§4.4). |
+| D-d5 | **Delivery is the shard's alarm turn**: at most one batch per due index per turn, at most `DUE_BATCHES_PER_TURN` (8) batches per turn, after the due jobs; selection re-check, handler and post-check are one transaction per batch; one in-flight marker and one `storage.sync()` per turn cover its batches; the alarm is re-armed between turns (§4). A crash whose marker was written with several batches is ambiguous: nothing is charged, and those batches run one per turn until one crashes alone (§4.4). |
+| D-d6 | **A durable in-flight marker and a fallback alarm**, both written and synced before any handler runs, so a batch that kills the isolate (CPU, memory) is charged like a throw: the fallback is an alarm present in storage after the failed invocation, so the platform does not retry it (R20), and it wakes the shard after a delay backed off per consecutive crash (§4.4). |
 | D-d7 | **Not due after the handler, or charged.** A row still due after a successful handler costs one attempt (the scheduler's backoff) and parks after `maxAttempts` (§5). A thrown multi-row batch charges nothing and is bisected; a row that throws alone is charged. A replication pause defers the batch uncharged; the replicated cap halves it (as for mutation jobs). |
 | D-d8 | **Retry, lease and parked state live in `_ember_due`**, a runtime table keyed by `(binding, row id)`, created lazily, never in the app's row (§5.1). An entry ends only when its row's due or `where` fields change, the row is deleted, the operator retries it, or (a lease) its job ends: other writes, the handler's scheduled ones included, keep the budget (§5.4). |
 | D-d9 | **At-least-once per due episode, exactly-once effects for what the handler writes** (§8): a row is never delivered early, never to two batches at once, never while leased, and the handler's writes commit atomically with the check that made the row not due. |
@@ -62,7 +63,10 @@ shard with no due row arms nothing.
 - **Backfill.** While an index is staged, `backfill` in the shard's meta makes `now` an alarm candidate; the turn whose
   step completes it deletes the meta, and the turn's closing `resetAlarmCache` + `armAlarm` reads every candidate again.
 - **Durability cost.** `storage.sync()` measured p50 22–34 ms in production (PLAN §15, X2): a durability wait, billed as
-  wall time, not CPU.
+  wall time, not CPU. R20 ([`due-alarm-r20.md`](../spikes/remote/due-alarm-r20.md), slice 0) measured it from a
+  request (X2's method): a small meta write syncs in 8–16 ms, and a `setAlarm` in the same flush makes it 75–112 ms
+  (per-object p50s). Inside an alarm turn, marker + `setAlarm` + `sync()` is p50 78 ms, and an alarm re-armed at
+  `Date.now()` fires again 76–106 ms later (per-object p50s).
 - **Crons** (`packages/server/src/crons.ts`) are evaluated by `System` and dispatched to a named shard.
 - **Admin.** `ADMIN_FEATURES` in `packages/runtime/src/admin-api.ts` is at level 38; `jobs/run`, `jobs/cancel` go
   through `admin-data.ts` mutations.
@@ -300,9 +304,11 @@ literally. Two kinds of binding are **not** re-armed at `now`, since their next 
    joins the batch only while the batch stays within every member's cap. A selection that finds no row deletes the
    binding's retry entries whose row is gone or no longer in the binding (bounded by the entry count): a leftover can
    neither drive the alarm (the join) nor survive an empty turn.
-2. **Make the turn durable**, one write for the whole turn: the marker `due_inflight = [{ binding, ids }]` for every
-   batch selected and the fallback alarm `setAlarm(t + DUE_FALLBACK_MS)` (60 s), then **one** `await
-   ctx.storage.sync()`. Nothing else runs before it.
+2. **Make the turn durable**, one write for the whole turn: the marker `due_inflight = { batches, crashes, items: [{
+   binding, ids }] }` for every batch selected (`batches`: how many it is written with; `crashes`: the consecutive
+   crashed turns before this one, §4.4) and the fallback alarm `setAlarm(t + fallback(crashes))` (§4.4: 2 s doubling
+   per consecutive crash, at most `DUE_FALLBACK_MS`, 60 s), then **one** `await ctx.storage.sync()`. Nothing else runs
+   before it.
 3. **Per batch, one `transactionSync`**: read the batch's `now` (`Date.now()`, at or after `t`); re-check the ids: an id
    no longer in the marker (written since the selection, §4.4) or no longer selectable at `now` is dropped, and an
    empty batch runs no handler. Run `fn({ ids, now })` through the engine (validation, triggers, change log, reactivity
@@ -319,12 +325,19 @@ literally. Two kinds of binding are **not** re-armed at `now`, since their next 
 
 ### 4.3 Cost and drain time
 
-Each turn pays one `storage.sync()` (22–34 ms p50, X2) plus the alarm's re-fire and the handlers. With one binding,
-that is one batch per turn: about 50–70 ms of wall time per batch, so 10,000 due rows at `batch: 100` take about
-**5–7 s** to drain (100 turns), billed as wall time, not CPU. Up to 8 bindings share a turn's sync. `batch` bounds
-one transaction's key reads (selection and post-check: `2 × batch`) on top of what the handler does; the handler stays
-under the mutation limits it always has. A larger `batch` (up to 1,000) or `coalesceMs` is the app's lever for big
-backlogs; draining several batches of one binding per turn is approval point 3's alternative.
+Each turn pays the alarm's re-fire (p50 94 ms from a re-arm at `Date.now()` to the next start) and one `storage.sync()`
+whose flush carries the fallback alarm (p50 78 ms; a meta write alone syncs in ~15 ms), plus the handlers: measured in
+R20 ([`due-alarm-r20.md`](../spikes/remote/due-alarm-r20.md)) at **~190 ms of wall time per turn** (p50, p95 218 ms).
+With one binding, that is one batch per turn, so 10,000 due rows at `batch: 100` take **≥ 19 s (the alarm floor) +
+handler time** to drain (100 turns; the floor measured 16–21 s across the three objects, with empty handlers), billed
+as wall time, not CPU. Up to 8 bindings share a turn's sync
+and re-fire. `batch` bounds one transaction's key reads (selection and post-check: `2 × batch`) on top of what the
+handler does; the handler stays under the mutation limits it always has. A larger `batch` (up to 1,000) or `coalesceMs`
+is the app's lever for big backlogs. Approval point 3's measured alternative, for after slice 2: loop several batches
+inside one alarm invocation, which saves the re-fire and the fallback's write for every batch after the first (about
+170 of the 190 ms each, the review's estimate from R20's numbers), at the price of longer holds and a wider rollback on
+a crash (every batch of the invocation: §4.4's ambiguous rule). The cheaper variant of §4.4 (an estimated ~110 ms per
+healthy turn) is deferred, not rejected (§4.4).
 
 ### 4.4 The in-flight marker and the fallback alarm
 
@@ -340,13 +353,70 @@ a new episode is never charged for an old one's crash, and a row written during 
 re-check (seeded bugs `inflight-survives-write`, `no-recheck`). The marker is read at boot and kept in memory; it is
 non-empty only between step 2 and the last batch, or after a crash.
 
-The platform retries a failed alarm at most 6 times, then drops it; an idle shard with a marker would then wait for an
-unrelated request. The **fallback alarm** closes that: written in the same output gate as the marker, before any
-handler runs, it survives the crash (R5: writes made during a failing alarm are not rolled back) and wakes the shard
-`DUE_FALLBACK_MS` later; a turn that ends normally overwrites it with its re-arm (seeded bug `no-fallback`). Whether a
-`setAlarm` made during an alarm invocation that then fails is kept, and how the platform's retry schedule interacts
-with it, is a spike before slice 2 (an extension of R5: `docs/spikes/remote/`); if it is not kept, the marker still
-makes any boot charge the batch, and the fallback becomes a meta time read by the hourly maintenance's arm.
+**Several batches in one turn** (revision 5). A turn's batches commit one after another in one synchronous block, and
+nothing is made durable between them: a kill in one batch rolls back every batch the turn committed before it, across
+bindings (R20's `cpu-set`: a kill loses every unsynced write), and the marker comes back holding them all. Charging them
+all would let one poisoned binding bisect, and park, rows of up to seven others that never failed. So a crash whose
+marker was **written with more than one batch** (`batches > 1`) is **ambiguous**: nothing is charged; each multi-row
+batch's caps are halved as for a throw (one free delivery, like a thrown multi-row batch); and its bindings become
+suspects (meta `due_solo`, written in the recording transaction). A turn that runs a suspect binding runs that batch
+alone, so its marker is written with one batch; a binding leaves the set when its batch completes (committed, or
+recorded as thrown). Only a crash whose marker was written with one batch is charged (§5.3). It is the count the
+marker was written with, not the items left in it: a write can shrink the marker after the crash, and the remaining
+batch would be charged for another binding's kill (the model's seed `ambiguity-by-length`). Healthy turns pay nothing
+for the rule; a poisoned binding costs each neighbour one uncharged redelivery per ambiguous crash. Seeds
+`ambiguous-charges-all`, `ambiguity-by-length`, `no-solo-after-ambiguous` (§9).
+
+**The fallback alarm.** Written with the marker and synced before any handler runs (§4.2 step 2), it is an alarm present
+in storage after the failed invocation, so the platform does not retry the invocation, and the fallback is the shard's
+one wake after a crash. A turn that ends normally overwrites it with its re-arm (seeded bug `no-fallback`). Without the
+`sync()`, a kill loses the marker and the fallback with every other unsynced write, and the platform's retry redelivers
+the batch uncharged: step 2's `sync()` before any handler is required.
+
+Its delay backs off (revision 5): `fallback(c) = min(DUE_FALLBACK_MS, DUE_FALLBACK_BASE_MS · 2^c)`, where `c` is the
+consecutive crashed turns before this one (the marker's `crashes`: a turn that finds a marker writes its own with
+`crashes + 1`, and a turn that ends normally drops the marker and the count with it), and `DUE_FALLBACK_BASE_MS` is
+2 s: 2, 4, 8, 16, 32, then 60 s. Why 2 s: the base must sit safely above a healthy turn's wall time, which the turn's
+re-arm overwrites; a fallback that comes due while its turn still runs fires right after it if that turn then dies.
+R20's healthy turn is p50 190 ms and p95 218 ms with empty handlers, so 2 s leaves the handlers of up to 8 batches
+about 1.8 s before a crash late in the turn re-fires at once. No turn deadline bounds them (the invocation's limit is
+30 s of CPU), but the backoff doubles per consecutive crash and outgrows such a turn after a few. 2 s is also below
+the platform's own first retry after a kill (~6 s, R20), so the first crash is woken no later than without a fallback.
+A flat 60 s cost a row that always kills the isolate up to ⌈log₂ batch⌉ + `maxAttempts` minutes (about 12 min at the
+defaults); backed off, crashes separated by clean turns are woken 2 s after their turn's start, and only a shard whose
+every turn dies slows to one turn per 60 s. (The model's fallback is one tick: the delay is outside its abstraction.)
+
+**Keeping the fallback in place.** While the marker is non-empty (between step 2 and the turn's end, or after a
+crash), `armAlarm` treats it as a candidate at `now`, so neither its `deleteAlarm()` (nothing else due) nor a later
+candidate (`next_maint`) can replace the fallback, and a commit interleaved during step 2's `await sync()` neither
+postpones nor deletes it. The price: a crash after such an arm re-fires at once rather than after the backoff (one
+turn, which records the crash and backs its own fallback off). §14 tests the three.
+
+**Measured, and not (R20, slice 0, [`due-alarm-r20.md`](../spikes/remote/due-alarm-r20.md)).** Measured: an alarm
+present in storage after a failed invocation (set and synced, then a thrown error, a kill by the CPU limit or a kill
+by the memory limit; or set unsynced, then a throw) fires at its own time as a fresh invocation (`isRetry` false,
+`retryCount` 0), and no platform retry happens; with none present, the platform retries 6 times (the delay doubling
+from ~2 s after a throw and ~6 s after a kill), then drops the alarm. Not measured, inferred: that a platform retry
+(`retryCount` ≥ 1) that sets and syncs an alarm and then dies behaves the same; that a fallback-fired invocation that
+dies with no alarm set would get a fresh budget of 6 retries (its `retryCount` 0 suggests it); and that the memory kill
+was the memory limit (inferred from the allocation loop and a new instance; the platform gives no reason). In this
+design every turn that runs a handler has synced its fallback, so a platform retry only follows a turn that died
+before step 2. A later spike can probe the two open cases: a retry (`retryCount` ≥ 1) that sets and syncs an alarm and
+dies, and a memory kill with no alarm set.
+
+**Residual risk.** A turn that dies before step 2 (in the selection, or in the `sync()` itself) has no fallback yet:
+the platform retries it, and seven such turns in a row (the first and its 6 retries) drop the alarm. A marker an
+earlier turn left survives; the shard's next request (a boot reads the marker, a candidate at `now`) or the deploy's
+arm walk (§6.1) wakes it again.
+
+**A cheaper variant, deferred (not rejected).** Keep the marker in every turn, with a meta-only `sync()`, and write the
+fallback alarm only in a turn that starts by finding a marker (the turn after a crash): the first crash is woken by the
+platform's retry, whose turn charges it and sets the fallback before running anything, and later crashes by the
+fallback. An estimated ~110 ms per healthy turn (R20's re-fire, 94 ms, plus a meta-only `sync()` measured from a
+request, 15 ms) instead of ~190 ms. It changes no format, so it can follow; before it: measure the meta-only `sync()`
+inside an alarm turn; measure a memory kill with no alarm set (retried like a CPU kill?); measure `setAlarm` at
+`retryCount` ≥ 1 (kept, and does it replace the remaining retries?); and add its two-path protocol to the model with a
+seed. This is approval point 4's alternative (§15).
 
 ## 5. Not due, retries, parking
 
@@ -397,7 +467,9 @@ loops: the minimum takes `next_at`, and a parked row is skipped by both selectio
   capped batch only within its cap.
 - **A batch of one** charges the row: `attempts + 1`, backoff, the error message in `last_error`, parked at
   `maxAttempts`.
-- **A crash** (the marker found by a later turn) is recorded the same way: a multi-row batch bisects, one row is charged.
+- **A crash** (the marker found by a later turn) is recorded the same way when the marker was written with one batch: a
+  multi-row batch bisects, one row is charged. A marker written with several batches is ambiguous and charges nothing
+  (§4.4).
   A row whose handler always succeeds can therefore park only after `maxAttempts` crashes in one episode (the model's
   I4, explored with more crashes than `maxAttempts`).
 
@@ -571,9 +643,9 @@ rows forever, so it would need its own bound).
 ## 9. Model
 
 [`packages/runtime/test/due-model/model.ts`](../../packages/runtime/test/due-model/model.ts) is an explicit-state model of
-one binding on one shard; `due.test.ts` and `due-bugs.test.ts` run it in the `runtime` Vitest project (pure
-TypeScript, no workerd API): 83 tests, about 20 s in workerd on the dev laptop, so no CI row of its own yet (approval
-point 15).
+one binding on one shard (and, in the `multi` jobs, two bindings of one row each sharing a turn); `due.test.ts` and
+`due-bugs.test.ts` run it in the `runtime` Vitest project (pure TypeScript, no workerd API): 92 tests, about 40 s on
+the dev laptop, so no CI row of its own yet (approval point 15).
 
 - **State:** 2 rows (due value null or 0..3, their `_ember_due` entry with attempts, `next_at`, cap and the lease's
   `rewritten` flag, their pending scheduled job), the durable marker, the persisted alarm, the platform retries used by
@@ -583,15 +655,18 @@ point 15).
   a pending arm walk after a deploy that added it. Bounds: `maxAttempts` 2, `batch` 2 (bisection reduces to "one row
   at a time"), backoff `n` ticks after attempt `n`, fallback alarm and gate deferral of one tick; 2 app writes, **2
   crashes** (as many as `maxAttempts`, so a good row parked by crashes is explored), 1 platform retry per turn, the
-  job's deploy, one closing of the gate.
+  job's deploy, one closing of the gate. The `multi` jobs add the suspects (bindings to run alone), whether the marker
+  was written with several batches, and the turn's durable state at its sync: a crash in a multi turn rolls back every
+  batch committed since.
 - **Handler behaviors:** `good` (clears or reschedules one tick after the batch's `now`), `datenow` (reschedules to
   `Date.now()`, the present at the transaction), `leave`, `throw`, `flaky` (any of the three), `patch` (leaves
   the row due and schedules a job that patches another field: the handler-caused write of B2), `lease` (returns
   `{ leaseJob }`; the job patches the row, then makes it not due or fails), `mover` (clears its row and moves the
-  other row, outside `ids`, to later or deletes it).
-- **Jobs (56, 4,413,923 states, 15,627,240 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
+  other row, outside `ids`, to later or deletes it), `kill` (kills the isolate in its batch; `multi` jobs only).
+- **Jobs (62, 4,699,265 states, 16,480,578 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
   remove, add): 30; `datenow`, `mover`, `patch` and `lease` against the others: 13; the catalog gate on 3 pairs; `coalesceMs` of
-  one tick on the 10 pairs. `due.test.ts` asserts each job's exact state and transition counts (the exploration is
+  one tick on the 10 pairs; `multi` (two bindings in one turn): `kill` against `good`, `leave`, `flaky` and `kill`, and
+  `good+throw`, `flaky+flaky`: 6. `due.test.ts` asserts each job's exact state and transition counts (the exploration is
   deterministic).
 - **Steps:** app write, in the idle and selected phases (un-park only on a due change, marker update, incremental
   cache, arm), tick, alarm fires (fallback alarm and marker first; marker → recorded as thrown; gated → deferred; else
@@ -601,17 +676,19 @@ point 15).
   the platform's retry while one is left), deploy, the arm walk.
 - **Invariants.** Per state: I1 no lost row (outside a turn, every deliverable row has the alarm at or before its due
   time, allowing `coalesceMs`, the gate's deferral and, after a crash, the fallback); I2 an idle shard arms nothing; I3
-  at most `maxAttempts` deliveries per episode plus one per thrown multi-row batch; I4 a row whose handler always
+  at most `maxAttempts` deliveries per episode plus one per thrown multi-row batch or ambiguous crash; I4 a row whose handler always
   succeeds parks only through `maxAttempts` crash charges; I5 a parked row had `maxAttempts` deliveries in its episode.
   Per transition: I6 the handler receives only rows due at the batch's `now`, not parked, not leased; I7 a row is never leased
-  twice. **Liveness:** no cycle in the reachable graph (all budgets are finite, so a cycle is a busy loop), and once
+  twice; I8 (`multi`) a row is never charged for a crash in another binding's batch. **Liveness:** no cycle in the reachable graph (all budgets are finite, so a cycle is a busy loop), and once
   the clock is spent no quiescent state with a row due and undelivered.
-- **Seeded bugs (19, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
+- **Seeded bugs (22, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
   `head-kept` (I2), `parked-in-min` (I2), `no-park` (I3), `handler-unparks` (I3), `batch-charges-all` (I4), `no-solo`
   (I3), `no-unpark` (I4), `no-inflight` (I6), `inflight-survives-write` (I6); revision 2's `outside-ids-kept` (I4),
   `write-resets-budget` (I3), `write-drops-lease` (I7), `no-fallback` (I1), `no-recheck` (I6), `no-arm-walk` (I1),
   `gated-rearm-now` (a busy loop only), and `min-no-join` (the join and the empty-turn cleanup removed); revision 3's
-  `postcheck-at-selection` (I3: the selection's clock as the batch's `now`). Liveness alone
+  `postcheck-at-selection` (I3: the selection's clock as the batch's `now`); revision 5's `ambiguous-charges-all` (I8:
+  a marker with several batches charges them all), `ambiguity-by-length` (I8: the marker's current length decides) and
+  `no-solo-after-ambiguous` (a busy loop, liveness alone). Liveness alone
   (invariants off) finds `stale-cache`, `no-fallback` and `no-arm-walk` (a quiescent due row), `parked-in-min`,
   `no-park`, `no-solo`, `write-resets-budget` and `gated-rearm-now` (busy loops), and B1's pair `outside-ids-kept` +
   `min-no-join` (a busy loop on an entry whose row is gone). `min-no-join` alone has no counterexample: with the write
@@ -620,9 +697,10 @@ point 15).
   and the model's clock is bounded, so the unbounded redelivery shows as a broken budget (I3; the model's own episode
   bookkeeping ends only when the row is past the present, not when the engine thinks so).
 
-Not modeled: several bindings (independent: each its own cache, entries and deferral; one marker per turn; the alarm is
-their minimum), several batches per turn (each its own transaction over its slice of the marker), the parked cap (above
-the bounds), the replicated pause and cap (a deferral like the gate's, and a bisection like a throw).
+Not modeled: several bindings beyond the `multi` jobs' two one-row bindings (each its own cache, entries and deferral;
+the alarm is their minimum), a multi-row batch in an ambiguous crash (its caps halve, as for a throw), app writes during
+a multi turn's await (the single-binding jobs cover them), the fallback's backed-off delay (one tick in the model), the
+parked cap (above the bounds), the replicated pause and cap (a deferral like the gate's, and a bisection like a throw).
 
 What the model found: in revision 1, a batch that crashes the isolate redelivered uncharged forever without a durable
 marker, and a marker that app writes did not clear charged a new episode for an old one's crash. In revision 2, with
@@ -631,7 +709,10 @@ look later than the row allows; the deferral is a meta row. And a lease dropped 
 leased twice; the lease now lasts until its job ends and the change only marks it `rewritten`. In revision 3 (from
 review), with the clock moving during the await: a post-check at the selection's clock let a row rescheduled to the
 present (`Date.now()`, or `now + 1` from the stale `now`) end its episode uncharged; `now` is now the transaction's
-clock (§2.3). Slice 2 keeps the model
+clock (§2.3). In revision 5 (from the review of slice 0), with two bindings in a turn: a crash rolls back the batches
+committed before it, so charging every batch in the marker charged rows that never failed; and deciding ambiguity by the
+marker's length let a write shrink it after the crash, charging the remaining batch for another binding's kill.
+Ambiguity is now the batch count the marker was written with (§4.4). Slice 2 keeps the model
 next to the code and adds a seeded bug for any guard it adds.
 
 ## 10. Observability (approval point 13)
@@ -707,9 +788,9 @@ signature.
 
 | Slice | Content | Files |
 |---|---|---|
-| 0. Spike | A `setAlarm` made during an alarm invocation that then fails (thrown, and killed by the CPU limit): kept or not, and its interplay with the platform's retries (R5's extension, §4.4); `storage.sync()` per turn with a small meta write, against X2 | `docs/spikes/remote/` (a test next to R5's), results in `docs/spikes/remote/RESULTS.md` |
+| 0. Spike | A `setAlarm` made during an alarm invocation that then fails (thrown, and killed by the CPU limit): kept or not, and its interplay with the platform's retries (R5's extension, §4.4); `storage.sync()` per turn with a small meta write, against X2. **Done (R20):** an alarm present in storage after the failure fires at its time and the platform does not retry; ~190 ms per turn plus handlers (§4.3, §4.4); its review added the ambiguous-crash rule and the backed-off fallback (revision 5) | `docs/spikes/remote/` (a test next to R5's), results in `docs/spikes/remote/RESULTS.md` |
 | 1. Schema and codegen | `.due` on `.index()`'s return type, the pinned `DueResult` return type, `dueArgs` in `_generated/server` typed by `DataModel`, `DueSpec` in the manifest (outside `IndexSpec`), `defineSchema` checks and the per-table handler type, `composeApp` rewrite for components, codegen's exact args check and handler-exists check, planner ignores `due` | `packages/server/src/schema.ts`, `types.ts`, `functions.ts` (the `dueArgs` builder), `components.ts`, `migrate.ts` (test only: no DDL), `packages/cli/src/codegen/index.ts` (`server.d.ts`/`server.js`); tests `packages/server/test/due-schema.test.ts`, `packages/cli/test/codegen-due.test.ts`, a type test (`tsd`-style) |
-| 2. Runtime | lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker, the fallback alarm and one `storage.sync()`, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/runtime/src/due.ts`, `shard.ts` hooks (the alarm turn, `deferMutationJobs`, `gateSettled`, the job terminal paths), `packages/server/src/engine.ts` (the key range helper shared with the testing harness), `packages/testing` (fake-timer due turns); tests `packages/runtime/test/due-indexes.test.ts` (workerd), `test/due-model/*` |
+| 2. Runtime | lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/runtime/src/due.ts`, `shard.ts` hooks (the alarm turn, `deferMutationJobs`, `gateSettled`, the job terminal paths), `packages/server/src/engine.ts` (the key range helper shared with the testing harness), `packages/testing` (fake-timer due turns); tests `packages/runtime/test/due-indexes.test.ts` (workerd), `test/due-model/*` |
 | 3. Operations | admin level 39 (`due`, `due/parked`, `due/retry`, `due/arm`), `admin-data.ts` mutations, dashboard section and routes, `ember due ls|parked|retry|arm` and the deploy's arm walk, `ember dev` lines, `ember deploy` notices, singleton guard scenario | `packages/runtime/src/admin-api.ts`, `admin-data.ts`, `apps/dashboard/src/worker.ts` (`ROUTES`), its Schedules page, `packages/cli/src/due.ts`, `packages/cli/src/deploy/*`, `packages/runtime/test/singleton-guard.test.ts`, `examples/files-auth-jobs/test/dashboard.test.ts` |
 | 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/analyze.ts`, `report.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
 | 5. Docs and example | PLAN §8 (a "Due indexes" bullet, D10 extended), contracts.md "Due indexes" (manifest, engine, admin rows in "Dashboard"), dx.md example (with the `now` vs `Date.now()` note), AGENTS.md layout line, `examples/files-auth-jobs`: its `retry-stuck-uploads` cron (`files.ts` `sweep`: uploads still `processing` 10 minutes after creation, each re-processed by an action) becomes `.index("by_status", ["status"]).due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS })` with a job-tied lease (§8.2): the example covers the lease path end to end | as named |
@@ -722,8 +803,8 @@ fleet-wide parked count; `.retain` (#222) and `v.blob` retention (#244) on top o
 | Issue criterion | Test |
 |---|---|
 | A shard with no due rows sets no alarm for due indexes (workerd) | `due-indexes.test.ts` "idle": a shard with due bindings and no deliverable row (null, undefined, outside `where`, parked, leased) → `getAlarm()` is null after boot, after commits, after a drain; `alarmDueReads` is 0 for a commit to another table. A row due beyond 30 days is the one exception: the alarm is the 30-day chain (`MAX_ALARM_AHEAD_MS`), which fires, delivers nothing and chains again. Model: I2. |
-| 10,000 due rows drain in batches of `batch`, one transaction each, re-armed between | "draining": 10,000 rows due, `batch: 100` → 100 handler calls of exactly 100 ids in index order, each its own transaction (one change-log version each), an alarm set between them, all rows not due at the end, one `storage.sync()` per turn; the wall time is recorded (expected 5–7 s, §4.3); a client mutation issued mid-drain commits between two batches; a row written during the `await` is not delivered. |
-| A handler that leaves a row due parks it after the retry budget and does not loop | "parking": a handler leaving one row due → `maxAttempts` deliveries at backoff times, then parked, no further alarm for it, listed by `due/parked`; a client write to another field keeps it parked; a write of its due field, `due/retry` or an admin edit un-parks it. "self-patch": a handler that schedules a patch of the row it leaves due still parks after `maxAttempts`. "present": a handler that sets the due field to `Date.now()` (in workerd, and in the Node harness with the clock moving during the handler) is charged and parks after `maxAttempts`; one that sets `now + 1` is not charged and is delivered again at that time. "throw": a batch of 8 with one throwing row → the others succeed within ⌈log₂ 8⌉ extra deliveries, the bad one parks. "crash": a handler that exceeds the CPU limit → charged through the marker, parks; with the platform's retries exhausted the fallback alarm still wakes the shard. "outside": a handler that deletes a row outside its `ids` that had a retry entry → the entry is gone and the alarm is not armed for it. Model: I1–I7, no cycle. |
+| 10,000 due rows drain in batches of `batch`, one transaction each, re-armed between | "draining": 10,000 rows due, `batch: 100` → 100 handler calls of exactly 100 ids in index order, each its own transaction (one change-log version each), an alarm set between them, all rows not due at the end, one `storage.sync()` per turn; the wall time is recorded (expected ≥ 19 s (the alarm floor) + handler time, §4.3, R20); a client mutation issued mid-drain commits between two batches; a row written during the `await` is not delivered. |
+| A handler that leaves a row due parks it after the retry budget and does not loop | "parking": a handler leaving one row due → `maxAttempts` deliveries at backoff times, then parked, no further alarm for it, listed by `due/parked`; a client write to another field keeps it parked; a write of its due field, `due/retry` or an admin edit un-parks it. "self-patch": a handler that schedules a patch of the row it leaves due still parks after `maxAttempts`. "present": a handler that sets the due field to `Date.now()` (in workerd, and in the Node harness with the clock moving during the handler) is charged and parks after `maxAttempts`; one that sets `now + 1` is not charged and is delivered again at that time. "throw": a batch of 8 with one throwing row → the others succeed within ⌈log₂ 8⌉ extra deliveries, the bad one parks. "crash": a handler that exceeds the CPU limit → charged through the marker, parks; the fallback wakes the shard with no platform retry (`retryCount` 0), after its backed-off delay (2 s, then 4 s for a second consecutive crash). "unsynced crash": the same with step 2's `sync()` skipped (a test seam) is retried by the platform and redelivered uncharged (why the `sync()` is required). "ambiguous": two bindings due in one turn, one handler killing the isolate → the other binding's rows are not charged, each binding then runs alone, and only the killer is charged and parks. "fallback kept": a commit interleaved during step 2's `await sync()` neither postpones nor deletes the fallback; `armAlarm` with a non-empty marker arms at `now`, so its `deleteAlarm()` and `next_maint` cannot replace it; a crash after such an arm re-fires at once. "outside": a handler that deletes a row outside its `ids` that had a retry entry → the entry is gone and the alarm is not armed for it. Model: I1–I8, no cycle. |
 | The codemod suggests `.due` for 38 sweeps, per-tenant schedules for the 3 fan-outs, leaves ≤ 4 global (+ read model) on `System` | `packages/cli/test/migrate-due.test.ts` over the fixture: each class reported with its snippet, negatives kept global. The reference app itself is private: the owner runs the codemod there and records the counts on #247. |
 
 Also: leases ("lease": rows leased by `{ leaseJob }` are not delivered while the job runs or after its progress patch;
@@ -744,10 +825,15 @@ acceptance, component binding, singleton guard 0.
 2. **Binding outside `IndexSpec`** (`TableManifest.due`): no rebuild, no DDL. *Alternative:* inside the spec with the
    planner taught to ignore it.
 3. **Delivery in the alarm turn**, one batch per binding per turn, at most 8 per turn, one transaction per batch, one
-   `storage.sync()` per turn (10,000 rows at `batch: 100` ≈ 5–7 s). *Alternative:* loop batches of one binding within
-   a turn under the invocation budget (faster drains, longer holds).
-4. **Durable marker and fallback alarm** before any handler runs, with the spike of §13 slice 0. *Alternative:* the
-   marker only in turns after a crash (cheaper, one uncharged delivery per crash).
+   `storage.sync()` per turn (10,000 rows at `batch: 100` take ≥ 19 s (the alarm floor, R20) + handler time; revision 3
+   estimated 5–7 s; re-confirmed on 2026-12-21 knowing it). *Alternative (measured, for after slice 2):* loop several
+   batches inside one alarm invocation under the invocation budget: about 170 of the 190 ms saved per extra batch
+   (§4.3), at the price of longer holds and a wider rollback on a crash.
+4. **Durable marker and fallback alarm** before any handler runs, with the spike of §13 slice 0 (R20: a fallback present
+   in storage after a throw, a CPU kill or a memory kill fires at its time, and the platform does not retry), backed
+   off per consecutive crash, with the ambiguous-crash rule for several batches (revision 5). *Alternative (deferred,
+   not rejected, §4.4):* the marker in every turn and the fallback alarm only in the turn after a crash (an estimated
+   ~110 ms per healthy turn instead of ~190 ms; the first crash is woken by the platform's retry).
 5. **The budget** (changed): an entry ends only on a due or `where` field change, a delete, `due/retry`, an admin edit
    of a parked row, or its lease's end; other writes, the handler's scheduled ones included, keep it. Thrown batches
    bisect. *Alternative:* any client mutation (not a job) also un-parks a parked row.
@@ -765,7 +851,7 @@ acceptance, component binding, singleton guard 0.
     fold into `inspect` only (no retry from the dashboard).
 14. **`_ember_due` created lazily, no `RUNTIME_SCHEMA` bump** (new): a rollback keeps serving shards. *Alternative:*
     bump it (a rollback refuses them).
-15. **The model runs in the `runtime` project** (about 20 s). *Alternative:* the Node model config and a CI row, like
+15. **The model runs in the `runtime` project** (about 40 s since revision 5). *Alternative:* the Node model config and a CI row, like
     the catalog's.
 
 ## 16. Revisions
@@ -792,3 +878,28 @@ Revision 3 (Gitar on revision 2): a handler that rescheduled its row to `Date.no
 selection's clock and was redelivered every turn, uncharged. The batch's `now` is now its transaction's clock and the
 post-check runs at `max(now, Date.now())`: a row moved to the present is left due and charged (§2.3, §3.3, §4.2). The
 model's clock can move during the await, the `datenow` behavior and the seed `postcheck-at-selection` are added (§9).
+
+Revision 4 (slice 0's spike, R20, [`due-alarm-r20.md`](../spikes/remote/due-alarm-r20.md)): §4.4's open question is
+answered (the synced fallback alarm is kept after a throw, a CPU kill and a memory kill, and replaces the platform's
+retry), so its maintenance fallback path is removed; §4.3's cost is the measured ~190 ms per turn (≥ 19 s for 10,000 rows
+at `batch: 100`, not 5–7 s; a floor, before handler time), with §14 and approval point 3 updated to match. That
+removal is the one mechanism it changed.
+
+Revision 5 (the review of slice 0, #474), by finding:
+- **Several batches in one turn (M1):** a kill rolls back the batches the turn committed before it, so the marker
+  holds them all; a crash whose marker was written with several batches charges nothing, halves multi-row batches'
+  caps, and runs those bindings alone until one crashes alone; only that crash is charged (§4.4, §5.3, D-d5). The model
+  gains two-binding turns, I8 and the seeds `ambiguous-charges-all`, `ambiguity-by-length` (found by the model while
+  adding the rule) and `no-solo-after-ambiguous` (§9).
+- **Request-path numbers (m1):** the 8–16 ms and 75–112 ms syncs are labelled as measured from a request (§1); the
+  cheaper variant's ~110 ms is an estimate.
+- **What R20 did not test (m2, m3):** the claims are worded as an alarm present in storage after the failed invocation;
+  a retry that sets an alarm and dies, and a fresh retry budget after a fallback, are inferred (§4.4). The fallback is
+  kept in place by `armAlarm`'s candidate at `now` for a non-empty marker; §14 tests an interleaved commit during the
+  `sync()`, that candidate, and the immediate re-fire it allows.
+- **Backed-off fallback (m4):** `min(60 s, 2 s · 2^crashes)` (§4.2, §4.4), the base reasoned from R20's turn.
+- **The measured model (m5):** D-d6, §4.4 and §14 say the platform does not retry when the synced fallback is present.
+- **One cheaper variant (m6):** §4.4's deferred variant is approval point 4's alternative, with what must come first.
+- **A floor (m7):** "≥ 19 s (the alarm floor) + handler time" wherever the drain appears; point 3 re-confirmed (m8),
+  with its measured alternative (several batches per invocation).
+- **Residual risk:** seven turns in a row dying before step 2 (§4.4).

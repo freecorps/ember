@@ -63,6 +63,12 @@ const EXPECTED: Array<[string, number, number]> = [
   ["throw+throw, deploy none, coalesce", 16378, 49162],
   ["throw+flaky, deploy none, coalesce", 17187, 53481],
   ["flaky+flaky, deploy none, coalesce", 19832, 64909],
+  ["kill+good, deploy none, multi", 43023, 130658],
+  ["kill+leave, deploy none, multi", 55206, 162373],
+  ["kill+flaky, deploy none, multi", 62425, 185793],
+  ["kill+kill, deploy none, multi", 41552, 126117],
+  ["good+throw, deploy none, multi", 29405, 85887],
+  ["flaky+flaky, deploy none, multi", 53731, 162510],
 ];
 
 describe("due indexes: the model at its bounds", () => {

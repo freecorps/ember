@@ -12,6 +12,7 @@ const I3 = /^I3: /;
 const I4 = /^I4: /;
 const I6 = /^I6: /;
 const I7 = /^I7: /;
+const I8 = /^I8: /;
 const LOOP = /^liveness: a cycle with every budget fixed \(busy loop\)$/;
 const QUIESCENT = /^liveness: a quiescent shard leaves a due row undelivered$/;
 
@@ -68,6 +69,12 @@ describe("due indexes: seeded bugs", () => {
     // post-check, so its episode ends uncharged and it is delivered again at once, every turn. Each such escape needs
     // the clock to move, so in the bounded clock it is a broken budget (I3), not a cycle: liveness alone cannot see it.
     ["postcheck-at-selection", "good+good, deploy none", I3],
+    // Revision 5 (M1 of the review of #474): a kill in one binding's batch rolls back the batches the turn committed
+    // before it, so the marker holds them all. Charging every batch of such a marker charges rows that never failed.
+    ["ambiguous-charges-all", "kill+good, deploy none, multi", I8],
+    // The ambiguity is the batch count the marker was written with: a write that removes the killer's row from the
+    // marker leaves one batch, which the marker's length alone would charge for the other binding's crash.
+    ["ambiguity-by-length", "kill+good, deploy none, multi", I8],
   ];
   test.each(BUGS)("%s", (bug, job, property) => {
     const found = violation([bug], job, true);
@@ -90,6 +97,8 @@ describe("due indexes: seeded bugs", () => {
     // keeps the loop away (I4 still catches the stray charge, above); with only the join missing, no path in the model
     // leaves such an entry: the join and the cleanup are the defence in depth.
     [["outside-ids-kept", "min-no-join"], "mover+good, deploy none", LOOP],
+    // Revision 5: an ambiguous crash that charges nothing and never runs its batches alone kills the turn forever.
+    [["no-solo-after-ambiguous"], "kill+good, deploy none, multi", LOOP],
   ];
   test.each(LIVENESS_ONLY)("%s, found by liveness alone", (bugs, job, property) => {
     const found = violation(bugs, job, false);
