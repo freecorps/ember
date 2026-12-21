@@ -15,7 +15,7 @@ import type { AuthRpc } from "../../src/worker.ts";
 import { ember, ORIGIN } from "./auth.config.ts";
 import { profilesUntil, query, rnd, signedUp, sleep } from "./helpers.ts";
 import { privateState, stateful } from "./shapes.ts";
-import { commandGate, COMMANDS, SHARD, shardsOutboxLazy, type CommandCall } from "./worker.ts";
+import { commandGate, COMMANDS, SHARD, type CommandCall } from "./worker.ts";
 
 type Row = Record<string, SqlStorageValue>;
 type Command = { model: string; op: string; where?: unknown[]; data?: Record<string, unknown>; key?: string; silent?: boolean };
@@ -666,10 +666,8 @@ describe("what slice 1 refuses, in the Auth DO itself (until slice 3's tenant ch
     expect(await onAuth(`SELECT * FROM "session" WHERE "userId" = ?`, user.id)).toEqual([]);
   });
 
-  it("an id change; and every command at N > 1 Auth shards (slice 2), through the lazy entry too", async () => {
+  it("an id change", async () => {
     expect(codeOf((await apply([wire({ model: "user", op: "update", where: byId("x"), data: { id: "y" } })]))[0])).toBe("ValidationError");
-    const [a] = await shardsOutboxLazy.commands.apply(env as never, 1, SHARD, [wire(createUser())]);
-    expect(codeOf(a)).toBe("CommandNotRoutable");
   });
 
   it("a malformed batch is a failed call, not a result", async () => {

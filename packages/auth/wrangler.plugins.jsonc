@@ -12,10 +12,11 @@
       { "name": "AUTH_SHARDS_OUTBOX", "class_name": "ShardsOutboxAuth" },
       { "name": "AUTH_SHARDS_OUTBOX_LAZY", "class_name": "ShardsOutboxLazyAuth" },
       { "name": "AUTH_SHARDS_HOOK", "class_name": "ShardsHookAuth" },
-      { "name": "AUTH_SHAPES", "class_name": "ShapesAuth" }
+      { "name": "AUTH_SHAPES", "class_name": "ShapesAuth" },
+      { "name": "AUTH_SHARDS_COMMANDS", "class_name": "ShardsCommandsAuth" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth", "ShardsOutboxLazyAuth", "ShardsHookAuth"] }, { "tag": "v3", "new_sqlite_classes": ["ShapesAuth"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth", "ShardsOutboxLazyAuth", "ShardsHookAuth"] }, { "tag": "v3", "new_sqlite_classes": ["ShapesAuth"] }, { "tag": "v4", "new_sqlite_classes": ["ShardsCommandsAuth"] }],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",
     "EMBER_AUTH_URL": "http://localhost:8787",
