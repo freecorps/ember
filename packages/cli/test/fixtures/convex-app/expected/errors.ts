@@ -14,8 +14,12 @@ const messageOf =
         : code;
 
 export const errors = defineErrors({
+  /** from "AUDIT_FAILED": patterns.ts:96 */
+  AuditFailed: { data: v.any() /* refine */, message: messageOf("AuditFailed") },
   /** from "not-a-member": lib/teams.ts:28 */
   NotAMember: { data: v.any() /* refine */, message: messageOf("NotAMember") },
+  /** from "NOTE_NOT_FOUND": patterns.ts:53 */
+  NoteNotFound: { data: v.any() /* refine */, message: messageOf("NoteNotFound") },
   /** from "NOTE_TOO_LONG": notes.ts:61 */
   NoteTooLong: { data: v.any() /* refine */, message: messageOf("NoteTooLong") },
   /** from "TEAM_NOT_FOUND": lib/teams.ts:21 */
