@@ -2,7 +2,8 @@
 
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
-> revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16). Slice 1 (schema and codegen, §13) is implemented; delivery (slice 2) is not, so `ember deploy` and `ember dev` refuse `.due()` (§6.1). The approval points for the owner are in §15; every decision below names its alternative. The
+> revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16). Slice 1 (schema and codegen, §13) is implemented, and so is slice 2's delivery in the runtime; the runtime marker and
+> the arm walk are slice 2's second PR, so `ember deploy` and `ember dev` still refuse `.due()` (§6.1). The approval points for the owner are in §15; every decision below names its alternative. The
 > protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
 **Goal.** A table's own rows wake their shard when they fall due. A sweep that Convex apps run as a global cron over a
@@ -178,8 +179,9 @@ Alternatives considered:
 `fn({ ids, now })` runs as an internal mutation in the shard (`ctx` is a normal `MutationCtx`: triggers, aggregates,
 reactivity and the scheduler work as in any mutation). `ids` are the batch, in index order, each **existing and due at
 `now`** when the handler starts (same transaction, §4.2). `now` is **the batch's transaction clock**: read at the
-start of the batch's transaction, after the turn's await (§4.2), equal to the handler's `ctx.now` and, in workerd, to
-`Date.now()` anywhere in the handler (the clock does not move inside a synchronous section). The selection used an
+start of the batch's transaction, after the turn's await (§4.2), equal to the handler's `ctx.now` and, on Cloudflare, to
+`Date.now()` anywhere in the handler (the clock does not move inside a synchronous section; local workerd's does:
+slice 2 saw it past `now` by the handler's end in 13 of 60 one-row deliveries). The selection used an
 earlier clock; a row due then is due at `now`.
 
 It must make each row not due: delete it, clear the field, move it past `now` (a reschedule), or move it out of the
@@ -188,11 +190,11 @@ the rows it leaves due until that job ends (§8.2).
 
 **The rule: a row whose due time after the handler is at or before the post-check clock is left due**, whatever moved
 it there, and is charged (§5.2), so it parks after `maxAttempts`. The post-check clock is `max(now, Date.now())` read
-in the transaction after the handler: `now` in workerd, the later of the two where the clock moves during the handler
-(the Node harness without fake timers). So a reschedule to the present, `Date.now()` or `now`, is charged and bounded,
+in the transaction after the handler: `now` on Cloudflare, the later of the two where the clock moves during the handler
+(local workerd, so `ember dev`, and the Node harness without fake timers). So a reschedule to the present, `Date.now()` or `now`, is charged and bounded,
 never an uncharged redelivery every turn (seeded bug `postcheck-at-selection`: with the selection's clock as `now`, the
 await put `Date.now()` past it and such a row ended its episode uncharged). A reschedule ahead of the present,
-`now + d` for any `d > 0`, is never charged in workerd: the next selection serves it when it is due. Where the clock
+`now + d` for any `d > 0`, is never charged on Cloudflare: the next selection serves it when it is due. Where the clock
 moves during the handler, a `d` shorter than the handler's own run time is charged, which is right: the row is already
 due again. A catch-up schedule that steps from the old due value (`due + period` still in the past) is charged too;
 compute the next time from `now`.
@@ -273,7 +275,7 @@ The selection reads `Date.now()` once per turn, after the alarm fired; each batc
 its transaction (§2.3), at or after the selection's clock. A row is never delivered before
 `value + after` (alarm accuracy is p50 2 ms, p95 15 ms, PLAN §8). Far-future due times use the existing 30-day chaining:
 a binding whose earliest row is due beyond 30 days keeps the chained alarm, which fires, delivers nothing and chains
-again. A shard's clock is frozen inside a synchronous section (workerd), so the whole batch, handler included, sees one
+again. A shard's clock is frozen inside a synchronous section (on Cloudflare, §2.3), so the whole batch, handler included, sees one
 `now`.
 
 ### 3.4 The binding's alarm candidate
@@ -349,7 +351,8 @@ A handler can kill the isolate (CPU or memory limit) instead of throwing. Its tr
 charged; without more, the same batch would run again on every retry of the alarm and on every later arm, forever. The
 marker (meta `due_inflight`, made durable before any handler runs, §4.2 step 2) prevents it: a turn that finds it (a
 retried alarm, a later arm: a marker counts as a candidate at `now`, or a boot) records its batches as thrown (§5.3)
-before selecting anything, so each crash charges, or bisects, like a throw.
+before selecting anything, so each crash charges, or bisects, like a throw. The same turn then selects and runs its batches, with `crashes + 1` in its
+own marker (the model takes the two as consecutive steps).
 
 Writes keep the marker honest: a write that changes a row's due or `where` fields, or deletes it (by a request, a job,
 or the handler of another batch: anything but the transaction running that row), removes the row from the marker, so
@@ -807,7 +810,7 @@ signature.
 |---|---|---|
 | 0. Spike | A `setAlarm` made during an alarm invocation that then fails (thrown, and killed by the CPU limit): kept or not, and its interplay with the platform's retries (R5's extension, §4.4); `storage.sync()` per turn with a small meta write, against X2. **Done (R20):** an alarm present in storage after the failure fires at its time and the platform does not retry; ~190 ms per turn plus handlers (§4.3, §4.4); its review added the ambiguous-crash rule and the backed-off fallback (revision 5) | `docs/spikes/remote/` (a test next to R5's), results in `docs/spikes/remote/RESULTS.md` |
 | 1. Schema and codegen | `.due` on `.index()`'s return type, the pinned `DueResult` return type, `dueArgs` in `_generated/server` typed by `DataModel`, `DueSpec` in the manifest (outside `IndexSpec`), `defineSchema` checks and the per-table handler type, `composeApp` rewrite for components, codegen's exact args check and handler-exists check, planner ignores `due` | `packages/server/src/due.ts` (new: the types, `resolveDue`, `rewriteComponentDue`), `schema.ts` (`.index()`'s return type, `TableManifest.due`), `canonical-json.ts` (shared with the schema hash), `functions.ts` (the `dueArgs` builder), `components.ts`, `migrate.ts` (test only: no DDL), `packages/cli/src/codegen/index.ts` (`server.d.ts`/`server.js`, the handler checks), `build.ts` (the runtime marker, §6.1), `dev.ts` and `deploy/index.ts` (its refusal); tests `packages/server/test/due-schema.test.ts`, `packages/server/test/due.typecheck.ts`, `packages/cli/test/codegen-due.test.ts`, `packages/cli/test/due-runtime.test.ts` |
-| 2. Runtime | the runtime marker `ember.dueIndexes` in `packages/runtime/package.json` and the arm walk over every binding on the deploy that ships it (§6.1), lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/runtime/src/due.ts`, `shard.ts` hooks (the alarm turn, `deferMutationJobs`, `gateSettled`, the job terminal paths), `packages/server/src/engine.ts` (the key range helper shared with the testing harness), `packages/testing` (fake-timer due turns); tests `packages/runtime/test/due-indexes.test.ts` (workerd), `test/due-model/*` |
+| 2. Runtime | the runtime marker `ember.dueIndexes` in `packages/runtime/package.json` and the arm walk over every binding on the deploy that ships it (§6.1), lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/server/src/due-state.ts` (the key range helper and every statement on `_ember_due`, pure SQL over `SqlDriver`, so the testing harness runs the same code), `packages/server/src/engine.ts` (`indexReady`), new `packages/runtime/src/due.ts` (cache, candidates, marker, suspects, deferrals), `shard.ts` hooks (the alarm turn, `gateSettled`, the job terminal paths, commit, import, restore), `sql-driver.ts` (`onRollback`: a rolled-back transaction drops what `due.ts` holds in memory), `packages/testing` (fake-timer due turns); tests `packages/server/test/due-state.test.ts`, `packages/runtime/test/due-indexes.test.ts` (workerd, the `due` Vitest project, whose build flag `__EMBER_DUE_TEST__` turns the crash seams on), `test/due-model/*`. Two PRs: delivery first, then the marker, `due/arm`, the arm walk and the harness |
 | 3. Operations | admin level 39 (`due`, `due/parked`, `due/retry`, `due/arm`), `admin-data.ts` mutations, dashboard section and routes, `ember due ls|parked|retry|arm` and the deploy's arm walk, `ember dev` lines, `ember deploy` notices, singleton guard scenario | `packages/runtime/src/admin-api.ts`, `admin-data.ts`, `apps/dashboard/src/worker.ts` (`ROUTES`), its Schedules page, `packages/cli/src/due.ts`, `packages/cli/src/deploy/*`, `packages/runtime/test/singleton-guard.test.ts`, `examples/files-auth-jobs/test/dashboard.test.ts` |
 | 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/analyze.ts`, `report.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
 | 5. Docs and example | PLAN §8 (a "Due indexes" bullet, D10 extended), contracts.md "Due indexes" (manifest, engine, admin rows in "Dashboard"), dx.md example (with the `now` vs `Date.now()` note), AGENTS.md layout line, `examples/files-auth-jobs`: its `retry-stuck-uploads` cron (`files.ts` `sweep`: uploads still `processing` 10 minutes after creation, each re-processed by an action) becomes `.index("by_status", ["status"]).due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS })` with a job-tied lease (§8.2): the example covers the lease path end to end | as named |
