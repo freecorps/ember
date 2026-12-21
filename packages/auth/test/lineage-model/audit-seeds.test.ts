@@ -25,9 +25,9 @@ describe("#396 model: the app shard's restore and its audit", () => {
   it("an app shard restored to a mark of an older lineage (the Auth shard's numbering restarted between): the audit from 0, every invariant holds", () => {
     const r = explore(JOBS.appRestore);
     expect(r.failing).toBeNull();
-    expect(r.states).toBe(163_654);
-    expect(r.counts).toEqual({ "audit:all": 2_869, "audit:mark": 2_802, "duplicates": 445, "mint:first": 18, "mint:rebuilt": 616, "rebuild": 296, "staleDeliveries": 24, "sweeps": 8_556, "switches": 1_241, "T bookmark": 1_661, "T restore": 1_851 });
-  }, 120_000);
+    expect(r.states).toBe(461_128);
+    expect(r.counts).toEqual({ "audit:all": 4_255, "audit:mark": 7_098, "duplicates": 445, "mint:first": 18, "mint:rebuilt": 616, "rebuild": 296, "staleDeliveries": 24, "sweeps": 54_054, "switches": 1_241, "T bookmark": 3_273, "T restore": 3_147 });
+  }, 300_000);
 
   it("the residual: an app shard restored and audited, then the Auth shard restored to before the audit's re-sends", () => {
     const r = explore(JOBS.doubleRestore);

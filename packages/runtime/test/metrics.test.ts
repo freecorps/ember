@@ -137,7 +137,7 @@ describe("metrics (Analytics Engine)", () => {
   });
 
   it("outbox lineages (#396): a `blob5 = lineage` point per mint, its reason in blob6, never sampled; never throws", () => {
-    const e = { source: 3, why: "generation", epoch: "0194a0b0c0d0e1f2a3b4c5d6" };
+    const e = { source: 3, why: "generation", epoch: "000000010194a0b0c0d0e1f2a3b4c5d6" };
     expect(recordLineageEvent({}, e)).toBe(false);
     const { points, ds } = sink();
     expect(recordLineageEvent({ EMBER_METRICS: ds, EMBER_PROJECT: "chat", EMBER_ENV: "prod", EMBER_METRICS_SAMPLE: "0" }, e)).toBe(true);

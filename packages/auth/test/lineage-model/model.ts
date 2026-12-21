@@ -21,17 +21,19 @@
  * or with an older one, refused; a newer one switches (the mark restarts, the rows waiting from S become one marker per
  * user, those users' `uver` reset; then the sweep, a user per step, does the same for every user applied from S under
  * an older `gen`, then for every user applied with no source whose home is S), except a `first` epoch where none was
- * held (adopted, the mark kept); a row at the mark that is not the row recorded there (another key), a row above it whose
- * `prev` is below it, or an announcement whose `tip` is, is refused (`rewound`). A marker is reconciled through its home (read at one step, applied at a later one, only to the marker it
+ * held (adopted, the mark kept); a row at the mark that is not the row recorded there (another key, or no key to tell: a
+ * mark from before #396), a row above it whose `prev` is below it, or an announcement whose `tip` is, is refused
+ * (`rewound`). The sweep is paged by user (one per step here, after a cursor), as `inboxSweep` is. A marker is reconciled through its home (read at one step, applied at a later one, only to the marker it
  * was read for). The apply takes a user's newest row (`uver`, then `pseq`) above the applied one.
  *
  * Faults, each in its own jobs: a bookmark of S and a restore to it (the platform's generation moves, or misses it
  * (`stuck`), or Ember's own restore mints in its finish step (`c7`)); the rebuild of the empty outbox; S starting before
  * #396 (sends without an epoch, rows without `prev`) and its upgrade (a rolling deploy: its old instance's deliveries
- * still in flight); T holding users applied before sources were recorded, one of them (X) homed on another Auth shard O
+ * still in flight); T holding users applied before sources were recorded (its mark for S with no epoch and no key), one of them (X) homed on another Auth shard O
  * whose state never changes here; the generation moving without a restore; the bookmark unreadable for one instance; a
  * bookmark of T and a restore to it, then the audit (D-90) of the restored mark and its epoch: S re-sends every user
- * past the mark, or every user it sent to T when that epoch is not S's own.
+ * past the mark, or every user it sent to T when that epoch is not S's own (or the mark has none). Messages are never
+ * lost, only delayed: every announcement is delivered eventually (S retries a failed one until T answers).
  *
  * Invariants:
  * - **I-drop**, at each deletion on S: a row an answer deletes was recorded by T (as itself);
@@ -63,6 +65,12 @@ export type Seed = {
   noAuditEpoch?: boolean;
   /** No announcement: T learns a new epoch only with S's next row. */
   noAnnounce?: boolean;
+  /** 0710a0f1's rule (the #396 re-check): a mark with no key (recorded before #396) vouches for any row at it. */
+  nullKeyTrusted?: boolean;
+  /** 0710a0f1's audit (the #396 re-check): a mark with no epoch is audited from it while S's lineage is `first`. */
+  auditTrustsFirst?: boolean;
+  /** T's restore keeps a mark with no epoch as it was: the next `first` epoch is adopted (the #396 re-check's find). */
+  noUnknownLineage?: boolean;
 };
 
 export interface ModelOptions {
@@ -114,7 +122,9 @@ type InboxRow = { pseq: number; user: string; uver: number; del: boolean; val: n
 type Synced = { uver: number; del: boolean; src: Src; lgen: number };
 type Read = { live: true; val: number; uver: number } | { live: false; uver: number | null };
 type Hw = { epoch: number | null; mark: number; key: number | null; gen: number };
-type AppState = { hw: Hw | null; inbox: InboxRow[]; sync: Record<string, Synced>; app: Record<string, number>; sweep: { gen: number; nulls: boolean; done: string[] } | null };
+/** The sweep in progress: the switch it is for, its phase, and the last user it passed (`inboxSweep`'s cursor). */
+type Sweep = { gen: number; nulls: boolean; after: string };
+type AppState = { hw: Hw | null; inbox: InboxRow[]; sync: Record<string, Synced>; app: Record<string, number>; sweep: Sweep | null };
 
 export interface State {
   s: Source;
@@ -144,6 +154,8 @@ export interface State {
 }
 
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+/** T's held epoch for a mark its own restore brought back without one (`UNKNOWN_LINEAGE`): below every epoch and the clock. */
+const UNKNOWN = -1;
 /** A marker's `uver` until its answer: above every real one (a number, so states clone and key as JSON). */
 const PENDING = Number.MAX_SAFE_INTEGER;
 /** O's users: homed on another Auth shard, applied on T before sources were recorded, never changed here. */
@@ -182,7 +194,8 @@ export function initial(o: ModelOptions): State {
     write(st, "U+");
     st.s.outbox = [];
     st.recorded = [1];
-    st.t.hw = { epoch: null, mark: 1, key: 1, gen: 0 };
+    // A mark from before #396: the upgrade added the key column empty (and the epoch's).
+    st.t.hw = { epoch: null, mark: 1, key: null, gen: 0 };
     st.t.sync = { U: { uver: 1, del: false, src: null, lgen: 0 }, X: { uver: 1, del: false, src: null, lgen: 0 } };
     st.t.app = { U: 1, X: 1 };
   }
@@ -278,18 +291,19 @@ function switchEpoch(st: State, epoch: number, seed: Seed): void {
   const users = [...new Set(t.inbox.map((x) => x.user))].sort();
   t.inbox = [];
   for (const u of users) marker(st, u, gen, seed);
-  t.sweep = { gen, nulls: false, done: [] };
+  t.sweep = { gen, nulls: false, after: "" };
 }
 
 /** T records a delivery (`inboxRecord`) and answers. */
 function record(st: State, m: Msg, seed: Seed, c: Counts): Answer {
   const t = st.t;
-  const held = t.hw?.epoch ?? null;
+  const unknown = t.hw?.epoch === UNKNOWN;
+  const held = unknown ? null : (t.hw?.epoch ?? null);
   if (!m.lin) {
     if (held !== null) return (count(c, "refused:none"), { threw: true });
   } else if (held !== null && m.lin.epoch < held && !seed.anyEpoch) {
     return (count(c, "refused:stale"), { refused: "stale", epoch: held });
-  } else if (m.lin.epoch !== held && t.hw && !(held === null && m.lin.why === "first")) {
+  } else if (m.lin.epoch !== held && t.hw && !(held === null && !unknown && m.lin.why === "first")) {
     switchEpoch(st, m.lin.epoch, seed);
     count(c, "switches");
   }
@@ -298,7 +312,8 @@ function record(st: State, m: Msg, seed: Seed, c: Counts): Answer {
     // The chain, checked before anything is written (after a switch the mark is 0: never refused).
     let at = mark;
     for (const r of m.rows) {
-      if (r.seq === mark && t.hw?.key != null && r.id !== t.hw.key) return (count(c, "refused:key"), { refused: "rewound", epoch: held });
+      // A row at the mark that is not the one recorded there, or with no key there to tell (a mark from before #396).
+      if (r.seq === mark && mark > 0 && (t.hw?.key == null ? !seed.nullKeyTrusted : r.id !== t.hw.key)) return (count(c, t.hw?.key == null ? "refused:nullKey" : "refused:key"), { refused: "rewound", epoch: held });
       if (r.seq <= at) continue;
       if (r.prev !== null && r.prev < at) return (count(c, "refused:rewound"), { refused: "rewound", epoch: held });
       at = r.seq;
@@ -382,34 +397,23 @@ function reconciled(t: AppState, rd: { user: string; marker: number; answer: Rea
   x.val = a.live ? a.val : 0;
 }
 
-/** The sweep (`inboxSweep`): every user applied from S under an older `gen`, then those with no source (by home). */
-function sweep(st: State, seed: Seed): void {
-  while (st.t.sweep) sweepOne(st, seed);
-}
+/**
+ * One page of the sweep (`inboxSweep`), one user per page here (its cursor, `after`, ordered by user): every user applied
+ * from S under an older `gen`, then those with no source (each given its home; one homed on S reconciled).
+ */
 function sweepOne(st: State, seed: Seed): void {
   const t = st.t;
   const sw = t.sweep!;
   const has = (u: string) => t.inbox.some((x) => x.user === u && x.marker !== null && x.mgen === sw.gen);
-  if (!sw.nulls) {
-    const u = Object.keys(t.sync).sort().find((k) => !sw.done.includes(k) && t.sync[k]!.src === "S" && t.sync[k]!.lgen < sw.gen);
-    if (u === undefined) {
-      sw.nulls = true;
-      sw.done = [];
-      return;
-    }
-    sw.done.push(u);
-    if (!has(u)) marker(st, u, sw.gen, seed);
-    return;
-  }
-  const u = seed.noNullSweep ? undefined : Object.keys(t.sync).sort().find((k) => t.sync[k]!.src === null);
+  const u = sw.nulls && seed.noNullSweep ? undefined : Object.keys(t.sync).sort().find((k) => k > sw.after && t.sync[k]!.src === (sw.nulls ? null : "S"));
   if (u === undefined) {
-    t.sweep = null;
+    t.sweep = sw.nulls ? null : { ...sw, nulls: true, after: "" };
     return;
   }
-  const home = homeOf(u);
-  t.sync[u]!.src = home;
+  sw.after = u;
+  if (sw.nulls) t.sync[u]!.src = homeOf(u);
   // O never switches here: its user is only given its source.
-  if (home === "S" && !has(u)) marker(st, u, sw.gen, seed);
+  if (t.sync[u]!.src === "S" && t.sync[u]!.lgen < sw.gen && !has(u)) marker(st, u, sw.gen, seed);
 }
 
 /** S answers T's audit (`appSyncAudit`): every user past the mark, or every user sent to T when the epoch is not S's. */
@@ -417,7 +421,8 @@ function audited(st: State, seed: Seed, c: Counts): void {
   const a = st.audit!;
   st.audit = null;
   const cur = lineage(st, seed, c);
-  const all = !seed.noAuditEpoch && cur !== null && !(a.epoch === cur.epoch || (a.epoch === null && cur.why === "first"));
+  // A mark with no epoch (recorded before #396) cannot tell which numbering it counts in: from 0 (#396 re-check).
+  const all = !seed.noAuditEpoch && cur !== null && a.epoch !== cur.epoch && !(seed.auditTrustsFirst && a.epoch === null && cur.why === "first");
   count(c, all ? "audit:all" : "audit:mark");
   const from = all ? 0 : a.mark;
   for (const user of Object.keys(st.s.sev).sort()) if (st.s.sev[user]! > from) queue(st, user, st.s.users[user]!);
@@ -486,6 +491,8 @@ export function enabled(st: State, o: ModelOptions, seed: Seed): Step[] {
     x.t = clone(x.tBookmark!);
     x.reads = [];
     x.audit = { mark: x.t.hw?.mark ?? 0, epoch: x.t.hw?.epoch ?? null };
+    // A mark restored with no epoch: its lineage is no longer known here (its source may have been restored since).
+    if (x.t.hw && x.t.hw.epoch === null && !seed.noUnknownLineage) x.t.hw.epoch = UNKNOWN;
   });
   const mine = st.msgs.filter((m) => m.inst === st.inst).length;
   const cap = o.inflight ?? 2;
@@ -512,8 +519,8 @@ export function enabled(st: State, o: ModelOptions, seed: Seed): Step[] {
       },
     }),
   );
-  // The sweep's page (`SWEEP_PAGE` users, one transaction) holds every user here.
-  if (st.t.sweep) steps.push({ name: "sweep", run: (x, _o, c) => (count(c, "sweeps"), sweep(x, seed)) });
+  // A page of the sweep: one user (`SWEEP_PAGE` is 500, one transaction; one here interleaves it with everything else).
+  if (st.t.sweep) steps.push({ name: "sweep", run: (x, _o, c) => (count(c, "sweeps"), sweepOne(x, seed)) });
   if (st.audit) steps.push({ name: "audit", run: (x, _o, c) => audited(x, seed, c) });
   for (const user of USERS(st.t)) {
     const { row, stale } = newest(st.t, user);
@@ -603,9 +610,10 @@ function keyOf(st0: State): string {
     if (st.audit) st.audit.epoch = f(st.audit.epoch);
     st.clock = f(st.clock)!;
   };
-  visit((v) => (v !== null && epochs.add(v), v));
+  // `UNKNOWN` (-1) is no epoch: kept as is, below every rank.
+  visit((v) => (v !== null && v !== UNKNOWN && epochs.add(v), v));
   const er = new Map([...epochs].sort((a, b) => a - b).map((v, i) => [v, i + 1]));
-  visit((v) => (v === null ? null : er.get(v)!));
+  visit((v) => (v === null || v === UNKNOWN ? v : er.get(v)!));
   for (const ib of inboxes) for (const x of ib) if (x.marker !== null) markers.add(x.marker);
   for (const r of st.reads) markers.add(r.marker);
   const mr = new Map([...markers].sort((a, b) => a - b).map((v, i) => [v, i + 1]));

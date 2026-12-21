@@ -24,6 +24,10 @@ export const JOBS = {
   legacy: { script: W2, legacy: true, restore: "moves", sends: 2, batch: 2 },
   /** Users applied before sources were recorded (U from S, X from another Auth shard), then a restore of S to before U. */
   preSources: { script: ["U~", "U-"], preSources: true, restore: "moves", sends: 2, batch: 2 },
+  /** The same, S restored to before U and writing a new user V: its row lands on T's mark, which has no key (re-check). */
+  preSourcesNew: { script: ["V+"], preSources: true, restore: "moves", sends: 2, batch: 2 },
+  /** The same, with an app-shard restore to that mark (no epoch) and its audit (re-check, residual 2). */
+  preSourcesAppRestore: { script: ["V+"], preSources: true, restore: "moves", appRestore: true, sends: 1, batch: 2, inflight: 1 },
   generationMoves: { script: W2, genMove: true, sends: 2, batch: 2 },
   unreadable: { script: W2, unreadable: true, sends: 2, batch: 2 },
   /** An app-shard restore and its audit, the Auth shard's numbering restarted (a rebuild) in between: M1. */
