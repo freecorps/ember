@@ -25,16 +25,24 @@
  * points", H5).
  *
  * **Keyed commands** (§4.3): D answers from `seen` (its cached redirect) or, the first time, `redirect (holder, bid)`
- * from its entry, or `retry` while the entry is pending. The holder applies only under that binding (`bid`), else it
- * answers `notHeld`, and S moves the row back to D's pair, same id, marked with the failed `bid`. D re-resolves such
- * a row only when its cached redirect names that `bid` (a compare-and-set), and caches the new redirect; otherwise it
- * answers the cached one. So the cache moves forward only past a holder that can never apply the command (its
- * binding changed, and bids are never reused), and at most one holder ever applies it.
+ * from its entry, or `retry` while the entry is pending. The holder applies only under its own binding of that `bid`,
+ * else it answers `notHeld`, and S moves the row back to D's pair, same id, marked with the failed `bid`. D re-resolves
+ * such a row only when its cached redirect names that `bid` (a compare-and-set); otherwise it answers the cached one.
+ * Re-resolving, it answers `retry` while the failed binding is still its entry (a holder's release travels to D as a
+ * step of its own) or while the entry is pending, else caches a redirect to the new binding, counted; past N
+ * (`unstable`) it caches the terminal `KeyUnstable` instead. So the cache moves forward only past a holder that can
+ * never apply the command (its binding changed, and bids are never reused), at most one holder ever applies it, and
+ * a command visits at most N + 1 holders.
+ *
+ * **Time** (`ticks`): each `seen` entry is swept RETENTION ticks after it was written, and every target answers the
+ * terminal `CommandExpired` to a command CUTOFF ticks old that it has no entry for (the row's issuance time).
  *
  * Faults, each bounded per job: S crashes (memory lost), an Auth shard crashes (mid-batch, mid-command), an answer is
  * lost, a transient failure, a bookmark of S and a restore to it anywhere (the restored timeline re-runs its
  * script: new mutations, new ids; the erased timeline's calls still in flight may land), the key's binding released
- * (pending, then bound to the other home under a new `bid`).
+ * by its holder (the release then reaches D as the system's own step; D's entry is then pending, then bound to the
+ * other home under a new `bid`), and time passing (`ticks`). There is no Auth restore: "at most one effect" holds only
+ * without independent Auth-shard restores (§5.5).
  *
  * Invariants:
  * - **C-once** (every step): no command's effect is applied twice, over every Auth shard and every timeline of S;
@@ -43,7 +51,11 @@
  * - **C-order** (every step): on each Auth shard, the commands of one pair that S's current timeline still has (or
  *   had) are applied in `seq` order (commands erased by a restore are exempt: their late calls are the residual);
  * - **C-final** (from every state, completed with every fault off): S's table and jobs are empty, and every command of
- *   S's current timeline was applied exactly once and its `onComplete` ran exactly once.
+ *   S's current timeline was applied exactly once (none after `KeyUnstable`, at most once after `CommandExpired`) and
+ *   its `onComplete` ran exactly once;
+ * - **C-term** (every step): D redirects a command to at most N + 1 bindings;
+ * - **C-unstable** (every step): D caches `KeyUnstable` only after redirecting the command to N + 1 bindings.
+ * `CommandExpired` is exempt from C-result: it claims only that this delivery applied nothing.
  */
 import { clone, complete, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
@@ -76,6 +88,12 @@ export type CommandsSeed = {
   redirectNoCas?: boolean;
   /** The holder applies whenever it holds the key now, whatever binding the redirect named. */
   holderNoBid?: boolean;
+  /** D answers a `notHeld` whose binding is still its active entry (the release not arrived) with that redirect again. */
+  notHeldRedirectsSameBid?: boolean;
+  /** D keeps re-resolving past N, never caching the terminal `KeyUnstable`. */
+  noTerminalAfterN?: boolean;
+  /** Targets apply a command whatever its issuance time (no refusal past the retention's cutoff). */
+  noAgeCheck?: boolean;
 };
 
 export interface CommandsOptions {
@@ -94,21 +112,37 @@ export interface CommandsOptions {
   restore?: boolean;
   /** Changes of the key's binding (release, then bind to the other home), at most. */
   moves?: number;
+  /** D's re-resolutions per command before the terminal `KeyUnstable` (N; default 1 here, 8 in the design). */
+  unstable?: number;
+  /** Clock ticks at most (time passing: `seen` entries expire after RETENTION ticks, commands are refused at CUTOFF). */
+  ticks?: number;
 }
+
+/** `seen`'s retention, and the age past which every target refuses a command (the retention minus a margin). */
+const RETENTION = 2;
+const CUTOFF = 1;
 
 type Target = "A" | "D" | "H" | "G";
 type Home = "H" | "G";
-type Res = { k: "ok"; at: Target; n: number } | { k: "fail" } | { k: "redirect"; at: Home; bid: number } | { k: "notHeld" } | { k: "retry" };
+type Res =
+  | { k: "ok"; at: Target; n: number }
+  | { k: "fail" }
+  | { k: "redirect"; at: Home; bid: number; rr: number }
+  | { k: "notHeld" }
+  | { k: "retry" }
+  | { k: "unstable" }
+  | { k: "expired" };
 /**
  * `origin`: the command's identity for the invariants alone (never sent); `id`: what is sent (0: not drawn yet);
- * `via`: the binding a redirect named; `failed`: the bid a holder answered `notHeld` for.
+ * `via`: the binding a redirect named; `failed`: the bid a holder answered `notHeld` for; `born`: the issuance time,
+ * set at insert and never changed (with `ticks` only).
  */
-type Row = { origin: number; id: number; seq: number; to: Target; byKey: boolean; via?: { at: Home; bid: number }; failed?: number };
+type Row = { origin: number; id: number; seq: number; to: Target; byKey: boolean; via?: { at: Home; bid: number }; failed?: number; born?: number };
 type Job = { origin: number; res: Res };
 type S = { rows: Row[]; seq: number; jobs: Job[]; done: Record<string, Res[]>; script: number; ins: number[] };
 type Call = { call: number; to: Target; rows: Row[] };
 type Applier = { call: number; rows: Row[]; i: number; prepared: boolean; results: Array<{ seq: number; id: number; res: Res }>; pendingSeen: Array<{ id: number; res: Res }> };
-type Auth = { seen: Record<string, Res>; bySeq: Record<string, Res>; mark: number; n: number; appliers: Applier[]; made: Record<string, true> };
+type Auth = { seen: Record<string, Res>; at: Record<string, number>; bySeq: Record<string, Res>; mark: number; n: number; appliers: Applier[]; made: Record<string, true> };
 type Answer = { call: number; to: Target; results: Applier["results"] };
 
 export interface State {
@@ -131,18 +165,27 @@ export interface State {
   nextId: number;
   nextCall: number;
   sends: number;
-  budget: { crashS: number; crashAuth: number; lose: number; transient: number; moves: number };
+  budget: { crashS: number; crashAuth: number; lose: number; transient: number; moves: number; ticks: number };
   bookmark: S | null;
   restored: boolean;
-  /** The key's binding: its home and bid, or pending (released, not yet bound). */
+  /** D's entry for the key: its home and bid, or pending (released, not yet bound again). */
   bind: { at: Home; bid: number; pending: boolean };
+  /** Each home's own binding of the key (the bid it holds it under), and a release on its way to D. */
+  held: Record<Home, number | null>;
+  releasing: boolean;
+  /** The bids D redirected each command to (for the invariants alone). */
+  redirected: Record<string, number[]>;
+  /** The number of bindings D had redirected a command to when it cached `KeyUnstable` for it. */
+  unstableAfter: Record<string, number>;
+  clock: number;
 }
 
 const TARGETS: Target[] = ["A", "D", "H", "G"];
-const emptyAuth = (): Auth => ({ seen: {}, bySeq: {}, mark: 0, n: 0, appliers: [], made: {} });
+const emptyAuth = (): Auth => ({ seen: {}, at: {}, bySeq: {}, mark: 0, n: 0, appliers: [], made: {} });
 
 export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Model<State> {
   const inflight = o.inflight ?? 2;
+  const N = o.unstable ?? 1;
   const initial = (): State => ({
     s: { rows: [], seq: 0, jobs: [], done: {}, script: 0, ins: [] },
     live: {},
@@ -158,18 +201,31 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     nextId: 1,
     nextCall: 1,
     sends: 0,
-    budget: { crashS: o.crashS ?? 0, crashAuth: o.crashAuth ?? 0, lose: o.lose ?? 0, transient: o.transient ?? 0, moves: o.moves ?? 0 },
+    budget: { crashS: o.crashS ?? 0, crashAuth: o.crashAuth ?? 0, lose: o.lose ?? 0, transient: o.transient ?? 0, moves: o.moves ?? 0, ticks: o.ticks ?? 0 },
     bookmark: null,
     restored: false,
     bind: { at: "H", bid: 1, pending: false },
+    held: { H: 1, G: null },
+    releasing: false,
+    redirected: {},
+    unstableAfter: {},
+    clock: 0,
   });
+  const terminal = (r: Res | undefined) => r?.k === "unstable" || r?.k === "expired";
 
   const check = (st: State, out: Violation[]) => {
     for (const [origin, n] of Object.entries(st.eff)) if (n > 1) out.push(`C-once: command ${origin} applied ${n} times`);
     for (const [origin, runs] of Object.entries(st.s.done)) {
       if (runs.length > 1) out.push(`C-result: onComplete of command ${origin} ran ${runs.length} times`);
       const t = st.truth[origin];
-      if (runs[0] && JSON.stringify(runs[0]) !== JSON.stringify(t)) out.push(`C-result: onComplete of command ${origin} got ${JSON.stringify(runs[0])}, the effect recorded ${JSON.stringify(t)}`);
+      // `expired` claims nothing (an earlier delivery may have applied the command): any effect is consistent with it.
+      if (runs[0] && runs[0].k !== "expired" && JSON.stringify(runs[0]) !== JSON.stringify(t)) out.push(`C-result: onComplete of command ${origin} got ${JSON.stringify(runs[0])}, the effect recorded ${JSON.stringify(t)}`);
+    }
+    for (const [origin, bids] of Object.entries(st.redirected)) {
+      if (new Set(bids).size > N + 1) out.push(`C-term: D redirected command ${origin} to ${new Set(bids).size} bindings, past N + 1 = ${N + 1}`);
+    }
+    for (const [origin, n] of Object.entries(st.unstableAfter)) {
+      if (n < N + 1) out.push(`C-unstable: command ${origin} failed KeyUnstable after ${n} binding(s) of its key, fewer than N + 1 = ${N + 1}`);
     }
     const erased = new Set(st.restored ? st.all.filter((x) => !st.s.ins.includes(x) && !(st.bookmark?.ins.includes(x) ?? false)) : []);
     for (const t of TARGETS) {
@@ -201,7 +257,7 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
         const to = o.script[x.s.script]!;
         const origin = x.nextOrigin++;
         const id = seed.idAtSend ? 0 : x.nextId++;
-        x.s.rows.push({ origin, id, seq: ++x.s.seq, to, byKey: to === "D" });
+        x.s.rows.push({ origin, id, seq: ++x.s.seq, to, byKey: to === "D", ...(o.ticks ? { born: x.clock } : {}) });
         x.s.script++;
         x.s.ins.push(origin);
         x.all.push(origin);
@@ -238,7 +294,10 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
         if (ap.pendingSeen.length) {
           steps.push(step(`seen ${tag}`, (x) => {
             const a = x.auth[t].appliers[k]!;
-            for (const p of a.pendingSeen) x.auth[t].seen[p.id] = p.res;
+            for (const p of a.pendingSeen) {
+              x.auth[t].seen[p.id] = p.res;
+              if (o.ticks) x.auth[t].at[p.id] = x.clock;
+            }
             a.pendingSeen = [];
           }));
         }
@@ -281,14 +340,32 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
           } else {
             let res: Res;
             const b = x.bind;
-            if (t === "D" && row.byKey && b.pending) {
-              // The entry is pending: no holder to name yet. A `retry` (with the pair's backoff), not a redirect.
+            const prev = au.seen[row.id];
+            if (o.ticks && !seed.noAgeCheck && x.clock - row.born! >= CUTOFF) {
+              // Older than the retention's cutoff, and not in `seen`: refused for good, never applied.
+              res = { k: "expired" };
+              c["expired"] = 1;
+            } else if (t === "D" && row.byKey && b.pending) {
+              // The entry is pending: no holder to name yet. A `retry` (with the command's backoff), not a redirect.
               res = { k: "retry" };
               c["pending"] = 1;
+            } else if (t === "D" && row.byKey && row.failed !== undefined && b.bid === row.failed && !seed.notHeldRedirectsSameBid) {
+              // The holder released, its release has not reached D: the binding that failed is still the entry.
+              res = { k: "retry" };
+              c["releasePending"] = 1;
             } else if (t === "D" && row.byKey) {
-              res = { k: "redirect", at: b.at, bid: b.bid };
-              c["redirects"] = 1;
-            } else if (row.byKey && (b.pending || b.at !== t || (!seed.holderNoBid && b.bid !== row.via?.bid))) {
+              const rr = prev?.k === "redirect" ? prev.rr + 1 : 0;
+              if (rr > N && !seed.noTerminalAfterN) {
+                res = { k: "unstable" };
+                x.unstableAfter[row.origin] = new Set(x.redirected[row.origin] ?? []).size;
+                x.truth[row.origin] ??= res;
+                c["unstable"] = 1;
+              } else {
+                res = { k: "redirect", at: b.at, bid: b.bid, rr };
+                (x.redirected[row.origin] ??= []).push(b.bid);
+                c["redirects"] = 1;
+              }
+            } else if (row.byKey && (seed.holderNoBid ? x.held[t as Home] === null : x.held[t as Home] !== row.via?.bid)) {
               // Not under the binding the redirect named: never applied here (bids are never reused).
               res = { k: "notHeld" };
               c["notHeld"] = 1;
@@ -300,7 +377,7 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
               au.made[row.id] = true;
               c["applied"] = 1;
             }
-            const cache = res.k === "ok" || (res.k === "redirect" && !seed.noRedirectCache);
+            const cache = res.k === "ok" || res.k === "unstable" || res.k === "expired" || (res.k === "redirect" && !seed.noRedirectCache);
             if (res.k === "retry" || res.k === "notHeld" || !cache) a.results.push({ seq: row.seq, id: row.id, res });
             if (res.k === "retry") {
               // Like a transient failure: the batch ends here.
@@ -314,7 +391,10 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
               return;
             }
             if (seed.seenOutsideTx) a.pendingSeen.push({ id: row.id, res });
-            else au.seen[row.id] = res;
+            else {
+              au.seen[row.id] = res;
+              if (o.ticks) au.at[row.id] = x.clock;
+            }
             if (seed.seqDedup) {
               au.mark = Math.max(au.mark, row.seq);
               au.bySeq[row.seq] = res;
@@ -335,8 +415,11 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
               a.results.push({ seq: row.seq, id: row.id, res: hit });
               c["duplicates:fail"] = 1;
             } else {
-              const res: Res = { k: "fail" };
+              // Past the cutoff with no `seen` entry, the failure may contradict an effect whose result expired.
+              const old = o.ticks && !seed.noAgeCheck && x.clock - row.born! >= CUTOFF;
+              const res: Res = old ? { k: "expired" } : { k: "fail" };
               au.seen[row.id] = res;
+              if (o.ticks) au.at[row.id] = x.clock;
               a.results.push({ seq: row.seq, id: row.id, res });
               c["failures"] = 1;
             }
@@ -381,8 +464,8 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
           x.s.rows.splice(at, 1);
           if (r.res.k === "redirect" || r.res.k === "notHeld") {
             const moved: Row = r.res.k === "redirect"
-              ? { origin: row.origin, id: seed.redirectNewId ? x.nextId++ : row.id, seq: ++x.s.seq, to: r.res.at, byKey: true, via: { at: r.res.at, bid: r.res.bid } }
-              : { origin: row.origin, id: row.id, seq: ++x.s.seq, to: "D", byKey: true, failed: row.via!.bid };
+              ? { origin: row.origin, id: seed.redirectNewId ? x.nextId++ : row.id, seq: ++x.s.seq, to: r.res.at, byKey: true, via: { at: r.res.at, bid: r.res.bid }, ...(row.born !== undefined ? { born: row.born } : {}) }
+              : { origin: row.origin, id: row.id, seq: ++x.s.seq, to: "D", byKey: true, failed: row.via!.bid, ...(row.born !== undefined ? { born: row.born } : {}) };
             if (seed.redirectDeleteFirst) x.later.push({ t: "insert", row: moved });
             else x.s.rows.push(moved);
             continue;
@@ -399,15 +482,38 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
         c["lost"] = 1;
       }, true));
     });
-    // The key's binding changes: released (a fault: the app's own write elsewhere), then bound to the other home.
-    if (st.budget.moves > 0 && !st.bind.pending) steps.push(step("release key", (x, c) => {
-      x.bind.pending = true;
+    // The key's binding changes: the holder releases it (a fault: the app's own write there), dropping its binding and
+    // queueing `release` to D; D's entry stays active until that arrives, then pending; then bound to the other home.
+    if (st.budget.moves > 0 && !st.bind.pending && !st.releasing) steps.push(step("release key", (x, c) => {
+      x.held[x.bind.at] = null;
+      x.releasing = true;
       x.budget.moves--;
       c["moves"] = 1;
     }, true));
-    if (st.bind.pending) steps.push(step("bind key", (x) => {
-      x.bind = { at: x.bind.at === "H" ? "G" : "H", bid: x.bind.bid + 1, pending: false };
+    if (st.releasing) steps.push(step("released at D", (x) => {
+      x.bind.pending = true;
+      x.releasing = false;
     }));
+    if (st.bind.pending) steps.push(step("bind key", (x) => {
+      const at: Home = x.bind.at === "H" ? "G" : "H";
+      x.bind = { at, bid: x.bind.bid + 1, pending: false };
+      x.held[at] = x.bind.bid;
+    }));
+    // Time: a tick (an environment step), and each shard's retention sweep of `seen` entries RETENTION ticks old.
+    if (st.budget.ticks > 0) steps.push(step("tick", (x) => {
+      x.clock++;
+      x.budget.ticks--;
+    }, true));
+    if (o.ticks) for (const t of TARGETS) {
+      if (Object.values(st.auth[t].at).some((w) => st.clock - w >= RETENTION)) steps.push(step(`expire ${t}`, (x, c) => {
+        const au = x.auth[t];
+        for (const [id, w] of Object.entries(au.at)) if (x.clock - w >= RETENTION) {
+          delete au.seen[id];
+          delete au.at[id];
+        }
+        c["swept"] = 1;
+      }));
+    }
     if (st.later.length) steps.push(step("later", (x) => {
       const w = x.later.shift()!;
       if (w.t === "job") x.s.jobs.push(w.job);
@@ -439,14 +545,17 @@ export function commandsModel(o: CommandsOptions, seed: CommandsSeed = {}): Mode
     return steps;
   };
 
-  const ORDER = ["bind", "seen", "reply", "commit", "prepare", "deliver", "recv", "later", "job", "insert", "send", "timeout"];
+  const ORDER = ["bind", "released", "expire", "seen", "reply", "commit", "prepare", "deliver", "recv", "later", "job", "insert", "send", "timeout"];
   const finish = (st0: State): Violation[] => {
     const st = clone(st0);
     const out = complete({ enabled: (x: State) => enabled(x, true) }, st, ORDER);
     if (out.length) return out;
     if (st.s.rows.length || st.s.jobs.length) return [`C-final: S still holds ${st.s.rows.length} rows and ${st.s.jobs.length} jobs`];
     for (const origin of st.s.ins) {
-      if ((st.eff[origin] ?? 0) !== 1) return [`C-final: command ${origin} applied ${st.eff[origin] ?? 0} times`];
+      const r = st.s.done[origin]?.[0];
+      // A terminal failure: `unstable` applied nothing, `expired` at most once (an earlier delivery's effect).
+      const want = r?.k === "unstable" ? [0] : r?.k === "expired" ? [0, 1] : [1];
+      if (!want.includes(st.eff[origin] ?? 0)) return [`C-final: command ${origin} applied ${st.eff[origin] ?? 0} times${terminal(r) ? ` (result ${r!.k})` : ""}`];
       if ((st.s.done[origin]?.length ?? 0) !== 1) return [`C-final: onComplete of command ${origin} ran ${st.s.done[origin]?.length ?? 0} times`];
     }
     return [];

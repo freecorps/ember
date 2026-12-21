@@ -25,6 +25,11 @@ export const COMMANDS = {
    * against D's newer redirect (its compare-and-set), a holder without the bid, D's cache lost to the restore.
    */
   moveRestore: { script: ["D"], batch: 1, sends: 5, moves: 2, restore: true, inflight: 1 },
+  /**
+   * A keyed command, the binding moving once, the app shard restored anywhere, and two clock ticks: `seen` entries
+   * expire after two, every target refuses a command one tick old that it has no entry for (`CommandExpired`).
+   */
+  expiry: { script: ["D"], batch: 1, sends: 4, moves: 1, restore: true, ticks: 2, inflight: 1 },
 } satisfies Record<string, CommandsOptions>;
 
 /** Model U: uniqueness results through the directory. */
