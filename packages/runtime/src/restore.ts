@@ -39,6 +39,7 @@
 // completes it (finish, abort again if needed) if the Worker request dies between prepare and finish. A restore is
 // never reported as done before finish confirmed it applied.
 
+import type { InboxMarks } from "./auth-inbox.ts";
 import { stringify } from "./wire.ts";
 
 /** Durable Object PITR history (Cloudflare): bookmarks older than this cannot be restored. */
@@ -51,9 +52,10 @@ export interface BookmarkRow {
   reason: string;
   /**
    * #217 c5c (review A B2): at N Auth shards, the auth inbox's marks read before this bookmark was taken (at or below
-   * those in its state). A restore of it owes the profile audit from them. Absent: the audit asks from 0.
+   * those in its state). A restore of it owes the profile audit from them. Absent: the audit asks from 0. With #396 the
+   * epoch of each mark rides under `e` (`InboxMarks`).
    */
-  inbox?: Record<number, number>;
+  inbox?: InboxMarks;
 }
 
 export interface RestorePrepared {

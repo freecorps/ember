@@ -16,7 +16,9 @@ import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSource
 import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
-import { APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL, type AppSyncShard, type AuditCursor, type AuditPage } from "./auth-sync-out.ts";
+import { announceLineage, APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, recordSync, SYNC_OUT_DDL, type AppSyncRead, type AppSyncShard, type AuditCursor, type AuditPage, type LineageEnd } from "./auth-sync-out.ts";
+import { LINEAGE_EPOCH, type InboxLineage, type LineageWhy } from "./auth-inbox.ts";
+import { recordLineageEvent } from "./metrics.ts";
 
 export type UserChangeEvent = "create" | "update" | "delete";
 
@@ -119,6 +121,8 @@ export interface AuthOutbox {
 /** Per Auth DO instance (its `SqlStorage`): what is known to exist, so a request does not probe or run DDL again. */
 const journalSeen = new WeakSet<SqlStorage>();
 const outboxReady = new WeakSet<SqlStorage>();
+/** Users one `appSyncRows` call reads (#396: an app shard's reconciles, a page per call). */
+const APP_SYNC_ROWS = 500;
 /** The app shards an Auth shard's status lists (§9, #217 c6): the endpoint asks each for its inbox. */
 export const SYNC_TARGETS_LISTED = 100;
 const metaReady = new WeakSet<SqlStorage>();
@@ -144,11 +148,138 @@ function hasJournal(sql: SqlStorage): boolean {
   return has;
 }
 
+/** Where the outbox's lineage epoch is kept (#396): the Auth DO's small key-value table (`replicate` uses it too). */
+const OUTBOX_META = "_ember_replication_meta";
+const EPOCH_KEY = "outbox_epoch";
+/** The announcement of a newer epoch in progress (`announceLineage`): the epoch and the last target told. */
+const ANNOUNCE_KEY = "outbox_announce";
+/**
+ * What `outbox_announce` holds: the epoch, the cursor over the targets (null: every page sent) and the targets whose call
+ * failed, each with its tries and when it is next due (#396 re-check: retried until it answers). Kept until both are done.
+ */
+type Announcement = { epoch: string; after: string | null; retry?: Record<string, { tries: number; at: number }> };
+/** Per instance: the lineage checked by `outboxEpoch` (a new instance checks again). */
+const lineages = new WeakMap<SqlStorage, { epoch: string; why: LineageWhy }>();
+
+/**
+ * What `outbox_epoch` holds: the epoch, the platform's bookmark generation it was minted or last checked under (null:
+ * unreadable then) and why it was minted; or, after the rebuild of the outbox, only that (`rebuilt`) and the epoch it
+ * replaced (`after`: the next one is minted past it).
+ */
+type StoredLineage = { epoch: string; gen: string | null; why: LineageWhy } | { rebuilt: true; after: string | null };
+
+/**
+ * The platform's bookmark generation: the first field of `getCurrentBookmark()` (`00000001-…`), which a point-in-time
+ * restore increments (evidence R6, docs/spikes/remote/RESULTS.md). Null when the bookmark has another shape.
+ */
+function bookmarkGeneration(bookmark: string): string | null {
+  const m = /^([0-9a-f]+)-/i.exec(bookmark);
+  return m ? m[1]!.toLowerCase() : null;
+}
+
+/** An epoch's order: its bookmark generation (8 hex digits), then its mint time (ms, 12 hex digits); 0s for anything else. */
+const epochOrder = (epoch: string | null | undefined): { g: number; t: number } => (epoch && LINEAGE_EPOCH.test(epoch) ? { g: parseInt(epoch.slice(0, 8), 16), t: parseInt(epoch.slice(8, 20), 16) } : { g: 0, t: 0 });
+
+function readLineage(sql: SqlStorage): StoredLineage | null {
+  sql.exec(`CREATE TABLE IF NOT EXISTS ${OUTBOX_META} (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  const v = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, EPOCH_KEY).toArray()[0]?.value;
+  try {
+    const p: unknown = typeof v === "string" ? JSON.parse(v) : null;
+    if (p && typeof p === "object" && (typeof (p as { epoch?: unknown }).epoch === "string" || (p as { rebuilt?: unknown }).rebuilt === true)) return p as StoredLineage;
+  } catch {
+    // Unreadable: as none (a new epoch is minted).
+  }
+  return null;
+}
+
+/**
+ * #396: mints a new lineage epoch for this Auth shard's outbox, past `floor` and the stored one (an app shard refuses an
+ * older epoch than the one it holds, so the new one must order after every epoch this shard sent). An epoch is 32 hex
+ * digits compared as a string: the platform's bookmark generation (8), the mint time (ms, 12), random (12). The
+ * generation comes first because a restore moves it above every generation the object had (R6: an object at `00000001`
+ * restored to a `00000000` bookmark came back at `00000002`), so a restored lineage orders after the erased one whatever
+ * the clocks of the machines that minted them; the time orders epochs within one generation. The new epoch's
+ * generation is the later of the current one (when it reads) and theirs; within theirs, its time is the later of now
+ * and theirs + 1 ms. Stores it with the generation `gen`, counts it (metrics `recordLineageEvent`) and
+ * owes its announcement to every app shard this shard sent rows to (a `first` one too: an app shard adopts it with its
+ * mark kept, and refuses it when the mark is above this shard's last row to it, `announceLineage`'s `tip`).
+ */
+function mintLineage(sql: SqlStorage, why: LineageWhy, gen: string | null, env: Record<string, unknown>, self: number, floor: string | null = null): { epoch: string; why: LineageWhy } {
+  const stored = readLineage(sql);
+  const before = stored ? ("epoch" in stored ? stored.epoch : stored.after) : null;
+  const base = [before, floor].reduce<string | null>((m, e) => (e && LINEAGE_EPOCH.test(e) && (m === null || e > m) ? e : m), null);
+  const b = epochOrder(base);
+  const current = gen === null ? 0 : Math.min(parseInt(gen, 16) || 0, 0xffffffff);
+  const g = Math.max(current, b.g);
+  const t = g > b.g ? Date.now() : Math.max(Date.now(), b.t + 1);
+  const epoch = g.toString(16).padStart(8, "0") + t.toString(16).padStart(12, "0") + [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, EPOCH_KEY, JSON.stringify({ epoch, gen, why } satisfies StoredLineage));
+  sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, ANNOUNCE_KEY, JSON.stringify({ epoch, after: "" } satisfies Announcement));
+  recordLineageEvent(env as EmberEnv, { source: self, why, epoch });
+  if (why !== "first") console.warn(`ember: auth outbox: Auth shard ${self} minted a new lineage epoch ${epoch} (${why}${before ? `, after ${before}` : ""}); app shards reconcile the users they hold from it`);
+  const lineage = { epoch, why };
+  lineages.set(sql, lineage);
+  return lineage;
+}
+
+/**
+ * #396: the lineage epoch of this Auth shard's outbox, sent with every delivery to an app shard at N > 1
+ * (`drainTargets`). An app shard orders a source's rows by `seq` and `uver` within one epoch only, refuses an older one,
+ * and on a newer one restarts its mark and reconciles the users it holds from this shard (`auth-inbox.ts`). Checked once
+ * per instance before its first send; a new epoch is minted (`mintLineage`), and the reason counted, when:
+ * - none is stored (`first`: this shard's first; its numbering goes on from before #396);
+ * - the rebuild of the outbox replaced it (`rebuilt`: `ensureOutbox`, whose AUTOINCREMENT may restart);
+ * - the platform's bookmark generation is not the one stored with it (`generation`): the object was restored to a point
+ *   in time, which rewinds `sqlite_sequence` and every user's `uver` with the epoch stored here; nothing else in the
+ *   object survives a restore. The generation also moves on its own now and then (R6): each such epoch costs a
+ *   reconcile of the users the app shards hold from this shard, never a lost row;
+ * - the generation cannot be read now, or could not when the stored epoch was minted (`unreadable`): nothing then
+ *   vouches that no restore happened, so it fails closed (a reconcile, never a lost row).
+ * Later in the instance, an answer can still prove the lineage over (`drainTargets`: `self-check`, `refused`). A restore
+ * of an Auth shard by Ember itself (none exists yet: #217 c7) must mint in its finish step, before the object sends.
+ */
+async function outboxEpoch(storage: DurableObjectStorage, env: Record<string, unknown>, self: number): Promise<{ epoch: string; why: LineageWhy }> {
+  const sql = storage.sql;
+  const known = lineages.get(sql);
+  if (known !== undefined) return known;
+  let gen: string | null = null;
+  try {
+    gen = bookmarkGeneration(await storage.getCurrentBookmark());
+  } catch (e) {
+    console.error("ember: auth outbox: could not read the object's bookmark (a new lineage epoch is minted: nothing vouches that no restore happened)", e);
+  }
+  const stored = readLineage(sql);
+  if (stored && "epoch" in stored && gen !== null && stored.gen === gen) {
+    const lineage = { epoch: stored.epoch, why: stored.why };
+    lineages.set(sql, lineage);
+    return lineage;
+  }
+  const why: LineageWhy = !stored ? "first" : "rebuilt" in stored ? "rebuilt" : gen === null || stored.gen === null ? "unreadable" : "generation";
+  return mintLineage(sql, why, gen, env, self);
+}
+
+/** #396: mints past the lineage an answer proved over (`drainTargets`' `onEnd`), unless a newer one was minted since. */
+async function endLineage(storage: DurableObjectStorage, env: Record<string, unknown>, self: number, ended: string, ends: LineageEnd[]): Promise<void> {
+  const sql = storage.sql;
+  if (lineages.get(sql)?.epoch !== ended || !ends.length) return;
+  let gen: string | null = null;
+  try {
+    gen = bookmarkGeneration(await storage.getCurrentBookmark());
+  } catch {
+    gen = null;
+  }
+  const refused = ends.filter((e): e is Extract<LineageEnd, { why: "refused" }> => e.why === "refused");
+  const floor = refused.map((e) => e.above).reduce<string | null>((m, e) => (e !== null && (m === null || e > m) ? e : m), null);
+  if (lineages.get(sql)?.epoch === ended) mintLineage(sql, refused.length === ends.length ? "refused" : "self-check", gen, env, self, floor);
+}
+
 /**
  * `_ember_outbox`, once per instance (outside any transaction: a DDL rolled back with one would be remembered as done).
  * A table from an older runtime with the UNIQUE index on `key` is rebuilt without it, rows kept (one transaction). The
  * rebuild is best effort: if it fails it rolls back whole, the old table keeps working (its keys are unique by
- * construction) and the next instance tries again; delivery is never blocked on it.
+ * construction) and the next instance tries again; delivery is never blocked on it. Its AUTOINCREMENT may restart (an
+ * empty table's does, at 1), so in the same transaction it replaces the outbox's lineage epoch by `rebuilt` (#396): the
+ * next send mints a newer one.
  */
 function ensureOutbox(storage: DurableObjectStorage): void {
   const sql = storage.sql;
@@ -163,7 +294,11 @@ function ensureOutbox(storage: DurableObjectStorage): void {
         sql.exec(`INSERT INTO _ember_outbox_new (${OUTBOX_COLUMNS}) SELECT ${OUTBOX_COLUMNS} FROM _ember_outbox`);
         sql.exec("DROP TABLE _ember_outbox");
         sql.exec("ALTER TABLE _ember_outbox_new RENAME TO _ember_outbox");
+        const stored = readLineage(sql);
+        const after = stored ? ("epoch" in stored ? stored.epoch : stored.after) : null;
+        sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, EPOCH_KEY, JSON.stringify({ rebuilt: true, after } satisfies StoredLineage));
       });
+      lineages.delete(sql);
     } catch (e) {
       console.error("ember: auth outbox rebuild (dropping the old UNIQUE on key) failed; kept the old table", e);
     }
@@ -182,6 +317,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   const maxAttempts = opts.maxAttempts ?? 10;
   const base = opts.backoffBaseMs ?? 1_000;
   const cap = opts.backoffMaxMs ?? 5 * 60_000;
+  /** A failed announcement's next try (#396 re-check): the deliveries' own capped backoff. */
+  const announceDelay = (tries: number) => Math.min(cap, base * 2 ** (tries - 1));
   const batch = opts.batch ?? 50;
   const grace = opts.journalGraceMs ?? 60_000;
   const sendTimeout = opts.sendTimeoutMs ?? 10_000;
@@ -364,6 +501,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       // N > 1 (#217 c5c, §5.2): per target app shard, never parked, into its per-user inbox (`Shard.authInbox`).
       sql.exec(SYNC_OUT_DDL);
       const counts = { delivered: 0, failed: 0 };
+      const { epoch, why } = await outboxEpoch(storage, env, shard.self);
+      const lineage: InboxLineage = { epoch, why, fn };
+      const send = (target: string, rows: Parameters<Shard["authInbox"]>[2], l: InboxLineage) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows, l);
+      const ends: LineageEnd[] = [];
       let next = await drainTargets({
         sql,
         tx: (f) => storage.transactionSync(f),
@@ -371,10 +512,50 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         batch,
         delay: (a) => Math.min(cap, base * 2 ** (a - 1)),
         warnAfter: maxAttempts,
-        send: (target, rows) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authInbox(target, shard.self, rows),
+        send: (target, rows) => send(target, rows, lineage),
         timeoutMs: sendTimeout,
         counts,
+        lineage,
+        onEnd: (e) => ends.push(e),
       });
+      // #396 m2: a newer epoch told to every app shard this shard sent rows to, a page per pass.
+      // A target that failed is retried until it answers (#396 re-check, residual 3): durable, with a capped backoff, since an
+      // app shard this shard sends no further row to would otherwise keep the erased rows until its own next delivery.
+      const owed = sql.exec(`SELECT value FROM ${OUTBOX_META} WHERE key = ?`, ANNOUNCE_KEY).toArray()[0]?.value;
+      const announce = typeof owed === "string" ? (JSON.parse(owed) as Announcement) : null;
+      if (announce && announce.epoch !== epoch) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, ANNOUNCE_KEY);
+      else if (announce) {
+        const retry = { ...announce.retry };
+        const common = { sql, source: shard.self, lineage, send, timeoutMs: sendTimeout, onEnd: (e: LineageEnd) => ends.push(e) };
+        const now = Date.now();
+        const due = Object.keys(retry).filter((t) => retry[t]!.at <= now);
+        const failedDue = due.length ? (await announceLineage({ ...common, after: "", only: due })).failed : [];
+        for (const t of due) {
+          if (!failedDue.includes(t)) delete retry[t];
+          else {
+            const tries = retry[t]!.tries + 1;
+            retry[t] = { tries, at: Date.now() + announceDelay(tries) };
+            if (tries === maxAttempts) console.warn(`ember: auth profile sync: lineage ${epoch} still not announced to ${t} after ${tries} tries (retrying every ${announceDelay(tries)} ms)`);
+          }
+        }
+        let after = announce.after;
+        if (after !== null) {
+          const page = await announceLineage({ ...common, after });
+          after = page.after;
+          for (const t of page.failed) retry[t] = { tries: 1, at: Date.now() + announceDelay(1) };
+        }
+        if (after === null && !Object.keys(retry).length) sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key = ?`, ANNOUNCE_KEY);
+        else {
+          sql.exec(`UPDATE ${OUTBOX_META} SET value = ? WHERE key = ?`, JSON.stringify({ epoch, after, retry } satisfies Announcement), ANNOUNCE_KEY);
+          const at = after !== null ? Date.now() : Math.min(...Object.values(retry).map((r) => r.at));
+          next = Math.min(next ?? Infinity, at);
+        }
+      }
+      // #396: an answer proved this lineage over: nothing of it was deleted; a newer epoch, sent at once.
+      if (ends.length) {
+        await endLineage(storage, env, shard.self, epoch, ends);
+        next = Date.now();
+      }
       if (hasJournal(sql)) {
         const j = sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
         if (j && j.at !== null) next = Math.min(next ?? Infinity, (j.at as number) + grace);
@@ -554,6 +735,23 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           return "deleted" in r ? r : { user: plainUser(r.user), uver: r.uver };
         }
         /**
+         * #396: the current state of a page of users homed here (at most `APP_SYNC_ROWS`), one call for an app shard's
+         * reconciles (a new lineage reconciles every user it holds from this shard). One answer per id, in order; a user
+         * that cannot be read (homed elsewhere) is answered its error, alone.
+         */
+        async appSyncRows(userIds: string[]): Promise<Array<AppSyncRead | { error: string }>> {
+          const s = this.#appSync();
+          if (!Array.isArray(userIds) || userIds.length > APP_SYNC_ROWS || userIds.some((id) => typeof id !== "string")) throw new Error(`appSyncRows: at most ${APP_SYNC_ROWS} user ids`);
+          return userIds.map((id) => {
+            try {
+              const r = s.read(id);
+              return "deleted" in r ? r : { user: plainUser(r.user), uver: r.uver };
+            } catch (e) {
+              return { error: e instanceof Error ? e.message : String(e) };
+            }
+          });
+        }
+        /**
          * `GET /api/_ember/auth/status` at N > 1 (§9, #217 c6): the Auth shard's status with profile sync's lines, which
          * this wrap writes: the rows waiting to leave, and the app shards it sends to (the first `SYNC_TARGETS_LISTED`,
          * one index seek each), whose `status().authInbox` the endpoint sums.
@@ -585,18 +783,30 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
          * is above the restored mark gets its current row again, a user first sent after the restore point included. One
          * page per call, in its own transaction (review A M2): the app shard keeps the cursor and asks for the next.
          */
-        async appSyncAudit(target: string, mark: number, cursor?: AuditCursor): Promise<AuditPage> {
+        async appSyncAudit(target: string, mark: number, cursor?: AuditCursor, epoch?: string | null): Promise<AuditPage> {
           const s = this.#appSync();
           const int = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
-          if (!isValidShardName(target) || !int(mark) || (cursor !== undefined && (!int(cursor.after) || !int(cursor.until)))) throw new Error(`appSyncAudit: invalid target ${JSON.stringify(target)}, mark ${mark} or cursor ${JSON.stringify(cursor)}`);
+          if (!isValidShardName(target) || !int(mark) || (cursor !== undefined && (!int(cursor.after) || !int(cursor.until))) || (epoch !== undefined && epoch !== null && typeof epoch !== "string")) throw new Error(`appSyncAudit: invalid target ${JSON.stringify(target)}, mark ${mark}, cursor ${JSON.stringify(cursor)} or epoch ${JSON.stringify(epoch)}`);
           const sql = this.ctx.storage.sql;
           if (!outboxReady.has(sql)) ensureOutbox(this.ctx.storage);
+          // #396 (M1): a mark of another lineage than this shard's (it was restored, or its outbox rebuilt, since the app
+          // shard's bookmark) says nothing of this numbering: audited from 0, every user sent to `target`. So is a mark
+          // with no epoch (null: recorded before #396): nothing ties it to this numbering, even when this shard's epoch is
+          // its first (a restore to before that first epoch mints `first` too). No epoch argument at all: an app shard
+          // before #396, asked as before. Once from 0, every page of that audit is (`all`).
+          let all = cursor?.all === true;
+          if (epoch !== undefined && !all) {
+            const cur = epoch === null ? null : await outboxEpoch(this.ctx.storage, this.env, s.self);
+            all = epoch === null || epoch !== cur!.epoch;
+            if (all && cursor) cursor = undefined; // proved another lineage mid-audit: its pages start over from 0
+          }
+          const from = all ? 0 : mark;
           const now = Date.now();
           const page = this.ctx.storage.transactionSync((): AuditPage => {
             const until = cursor?.until ?? lastOutboxSeq(sql);
-            const users = auditUsers(sql, s.self, target, mark, { after: cursor?.after ?? 0, until, limit: auditPage });
+            const users = auditUsers(sql, s.self, target, from, { after: cursor?.after ?? 0, until, limit: auditPage });
             const sent = users.filter((u) => recordSync(sql, s, { id: u.userId, event: "update", key: `audit:${u.userId}:${crypto.randomUUID()}`, fn, now, plain: plainUser, target: shardOf, to: target })).length;
-            return { sent, next: users.length === auditPage ? { after: users.at(-1)!.pseq, until } : null };
+            return { sent, next: users.length === auditPage ? { after: users.at(-1)!.pseq, until, ...(all ? { all: true } : {}) } : null };
           });
           if (page.sent) await armAt(this.ctx.storage, now);
           return page;

@@ -103,6 +103,12 @@ describe("ci-changes", () => {
       expect(r.test_auth_model, f).toBe(true);
       expect(r.test_auth_models, f).toBe(true);
     }
+    // The outbox lineage's model runs with `test:model` (#396).
+    for (const f of ["packages/auth/test/lineage-model/model.ts", "packages/runtime/src/auth-inbox.ts", "packages/runtime/src/auth-outbox.ts", "packages/runtime/src/auth-sync-out.ts"]) {
+      const r = detectChanges([f], workspaces);
+      expect(r.test_auth_model, f).toBe(true);
+      expect(r.test_auth_models, f).toBe(true);
+    }
     for (const f of [
       "packages/auth/test/directory-model/reservation-model.ts",
       "packages/runtime/test/directory-model/checker.ts",

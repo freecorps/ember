@@ -31,6 +31,13 @@
 //   double1..12 = 0 (double5, the execution weight, is 0: an execution count over these points adds 0)
 //   double13 = partition sent to   double14 = the shard's partition (differs on a fallback)   double15 = messages
 //
+// Outbox lineages (#396, `recordLineageEvent`): a point with `blob5 = "lineage"` per lineage epoch an Auth shard's outbox
+// mints at N Auth shards, not sampled (a mint costs app shards a reconcile of the users they hold from it: how often the
+// platform's generation moves without a restore is read here, `blob6 = "generation"`):
+//   blob1..9 = project, env, "auth", "outbox", "lineage", why ("first" | "rebuilt" | "generation" | "unreadable" |
+//              "self-check" | "refused"), "", the Auth shard ("auth:<k>"), the epoch
+//   double1..12 = 0   double13 = the Auth shard's number
+//
 // Sampling: EMBER_METRICS_SAMPLE (Worker var, 0..1, default 1). Errors are always written.
 // EMBER_TRACE = "1" also logs one `ember:exec {json}` line per execution (what `ember logs --fn/--shard` filters on).
 //
@@ -289,6 +296,31 @@ export function recordQueueEvent(env: TelemetryEnv, e: QueueEvent): boolean {
       blobs: [project, envName, shardKind, e.queue, "queue", e.event, errorCode, e.shard, ""],
       // Execution positions stay 0 (double5 = 0: no execution counted); queue fields appended after double12.
       doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, e.partition, e.target, e.messages],
+    });
+    return true;
+  } catch (err) {
+    console.error("ember: metrics write failed", err);
+    return false;
+  }
+}
+
+/**
+ * #396: an Auth shard's outbox minted a lineage epoch (`auth-outbox.ts`): one point, never sampled (each one makes the
+ * app shards it sends to reconcile the users they hold from it). Never throws.
+ */
+export function recordLineageEvent(env: TelemetryEnv, e: { source: number; why: string; epoch: string }): boolean {
+  try {
+    const ds = dataset(env);
+    const trace = env.EMBER_TRACE === "1";
+    if (!ds && !trace) return false;
+    const project = str(env.EMBER_PROJECT, "unknown");
+    const envName = str(env.EMBER_ENV, "unknown");
+    if (trace) console.log(`ember:lineage ${JSON.stringify({ project, env: envName, ...e })}`);
+    if (!ds) return false;
+    ds.writeDataPoint({
+      indexes: [`${project}/${envName}`],
+      blobs: [project, envName, "auth", "outbox", "lineage", e.why, "", `auth:${e.source}`, e.epoch],
+      doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, e.source],
     });
     return true;
   } catch (err) {

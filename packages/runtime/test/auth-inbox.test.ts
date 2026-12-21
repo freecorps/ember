@@ -163,7 +163,8 @@ describe("profile sync at N = 2 Auth shards (auth.appSync)", () => {
     const marked = await hw(shard);
     expect(marked.map((r) => r.source)).toEqual([1]);
     const point = (await shardStub(shard).bookmarkNow(shard, "point"))!;
-    expect(point.inbox).toEqual({ 1: Number(marked[0]!.pseq) });
+    // #396: each mark with the epoch it belongs to (under `e`).
+    expect(point.inbox).toEqual({ 1: Number(marked[0]!.pseq), e: { 1: expect.stringMatching(/^[0-9a-f]{32}$/) } });
     // After it: k1-old updated, k0-new first seen (Auth shard 0's first row here), both applied.
     await auth(1).writeUser("update", { id: "k1-old", email: "o2@x.test" });
     await auth(0).writeUser("create", { id: "k0-new", org: "inbox-restore" });

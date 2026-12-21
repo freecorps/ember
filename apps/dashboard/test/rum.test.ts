@@ -24,7 +24,7 @@ describe("RUM in the dashboard", () => {
   it("RUM points are read apart: never counted as function or shard executions", () => {
     expect(functionStatsSql({ dataset: "ember_metrics", project: "chat", env: "prod" })).toContain("blob5 != 'rum'");
     expect(shardStatsSql({ dataset: "ember_metrics", project: "chat", env: "prod" })).toContain("blob5 != 'rum'");
-    // Queue send events (#219) neither: every execution query leaves both out, the totals and usage included, and a
+    // Queue send events (#219) and lineage mints (#396) neither: every execution query leaves them out, the totals and usage included, and a
     // function's own series and errors (a function named `actions` or `indexing`, blob4, never gets queue points).
     const scope = { dataset: "ember_metrics", project: "chat", env: "prod" };
     const one = { ...scope, sinceHours: 24 };
@@ -38,6 +38,7 @@ describe("RUM in the dashboard", () => {
     ] as const) {
       expect(q, name).toContain("blob5 != 'rum'");
       expect(q, name).toContain("blob5 != 'queue'");
+      expect(q, name).toContain("blob5 != 'lineage'");
     }
     const sql = rumSql({ dataset: "ember_metrics", project: "chat", env: "prod", sinceHours: 24 });
     expect(sql).toContain("blob5 = 'rum'");

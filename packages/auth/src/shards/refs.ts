@@ -527,6 +527,14 @@ export function createRefs(h: RefsHost) {
       sql.exec(`DELETE FROM "${INFLIGHT}" WHERE "at" < ?`, now - REGISTRATION_MS);
       sql.exec(`DELETE FROM "${REFS}" WHERE "live" = 0 AND "at" < ?`, now - REF_TOMBSTONE_MS);
       sql.exec(`UPDATE "${META}" SET "deletedAt" = ? WHERE "deleted" = 1 AND "deletedAt" IS NULL`, now);
+      // #396: the latest row to each app shard anchors its chain (the next row's `prev` is read from it; a lower one would
+      // tell that app shard this shard's numbering went backwards). A deleted user whose row it is keeps its marks and its
+      // meta tombstone, stamped again (looked at once more 30 days on), until a later row to that shard supersedes it.
+      const sev = `"${USER_SEV_TABLE}"`;
+      sql.exec(
+        `UPDATE "${META}" SET "deletedAt" = ?1 WHERE "deleted" = 1 AND "deletedAt" < ?2 AND EXISTS (SELECT 1 FROM ${sev} s WHERE s."userId" = "${META}"."userId" AND s."pseq" = (SELECT MAX(s2."pseq") FROM ${sev} s2 WHERE s2."target" = s."target" AND s2."source" = s."source" AND s2."kind" = s."kind"))`,
+        now, now - META_TOMBSTONE_MS,
+      );
       // #217 c5c: a deleted user's profile-sync marks go with its meta tombstone (an audit then finds nothing to re-send).
       sql.exec(`DELETE FROM "${USER_SEV_TABLE}" WHERE "userId" IN (SELECT "userId" FROM "${META}" WHERE "deleted" = 1 AND "deletedAt" < ?)`, now - META_TOMBSTONE_MS);
       sql.exec(`DELETE FROM "${META}" WHERE "deleted" = 1 AND "deletedAt" < ?`, now - META_TOMBSTONE_MS);

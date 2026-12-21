@@ -196,6 +196,8 @@ describe("a late row (§5.2: committed on its home more than 7 days ago)", () =>
     p.turn();
     expect(p.copy()).toBeNull();
     expect(p.sync()).toEqual({ uver: 2, deleted: 1, at: T0 });
+    // A later row of another user to the app shard: the chain's anchor (#396) is that one, so H can forget U.
+    p.h.tx(() => p.h.sql.exec(`INSERT INTO "_ember_auth_user_sev" VALUES (?, ?, 'profile', NULL, ?, 99)`, tag(H) + "a".repeat(29), X, H));
     // 31 days on: H forgot U (its meta tombstone), and the app shard's tombstone, dated from the same commit, is gone too.
     p.refs.prune(T0);
     p.clock.now = T0 + 31 * DAY;
@@ -518,10 +520,17 @@ describe("the restore audit (§10.1, D-90)", () => {
     const resent = p.h.peek(`SELECT "shard", "args" FROM "_ember_outbox" WHERE "seq" > ? ORDER BY "seq"`, before).map((r) => ({ shard: String(r.shard), ...(JSON.parse(String(r.args)) as SyncRowArgs) }));
     const byUser = (a: unknown[], b: unknown[]) => (String(a[1]) < String(b[1]) ? -1 : 1);
     expect(resent.map((r) => [r.shard, r.user.id, r.event, r.uver]).sort(byUser)).toEqual([[X, W, "update", 1], [X, Z, "delete", 2]].sort(byUser));
-    // Once Z's meta tombstone is gone, so is its mark: nothing to re-send for it.
+    // Once Z's meta tombstone is gone, so is its mark, unless it is the latest row to X (#396: the next row's `prev` is
+    // read from it). Here it is (the audit re-sent Z last): kept with its tombstone, stamped again.
     p.refs.prune(p.clock.now);
     p.refs.prune(p.clock.now + 30 * DAY + 1);
-    expect(ids(mark)).toEqual([W]);
+    expect(ids(mark).sort()).toEqual([W, Z].sort());
+    expect(p.h.peek(`SELECT "deletedAt" FROM "_ember_auth_user_meta" WHERE "userId" = ?`, Z)).toEqual([{ deletedAt: p.clock.now + 30 * DAY + 1 }]);
+    // A later row to X supersedes it: once its tombstone is old again, both go.
+    send(U, "update");
+    p.refs.prune(p.clock.now + 60 * DAY + 2);
+    expect(ids(mark).sort()).toEqual([U, W].sort());
+    expect(p.h.peek(`SELECT 1 FROM "_ember_auth_user_meta" WHERE "userId" = ?`, Z)).toEqual([]);
   });
 });
 
@@ -600,12 +609,24 @@ describe("rows an app shard cannot order (review A B1: an N = 1-format row at N 
 describe("the restore audit's marks (review A B2, m1) and pages (M2)", () => {
   it("is owed from the marks recorded with the bookmark restored, 0 without them; an audit the restored state owes keeps its lower marks for the shards it had left", () => {
     const rows = [{ bookmark: "b1", inbox: { 0: 5, 1: 9 } }, { bookmark: "b2" }];
-    expect(inboxAuditOwed(3, rows, "b1", null, "a1")).toEqual({ id: "a1", marks: { 0: 5, 1: 9, 2: 0 }, left: [0, 1, 2], at: 0 });
+    // #396: marks recorded before it have no epoch (null, each).
+    expect(inboxAuditOwed(3, rows, "b1", null, "a1")).toEqual({ id: "a1", marks: { 0: 5, 1: 9, 2: 0 }, epochs: { 0: null, 1: null, 2: null }, left: [0, 1, 2], at: 0 });
     expect(inboxAuditOwed(2, rows, "b2", null, "a2").marks).toEqual({ 0: 0, 1: 0 });
     expect(inboxAuditOwed(2, rows, "raw-bookmark", null, "a3").marks).toEqual({ 0: 0, 1: 0 });
     // m1: shard 1 still owed from 4 (a page cursor and a backoff dropped: the new audit starts over); shard 0 had answered.
     const owed: InboxAudit = { id: "a0", marks: { 0: 2, 1: 4 }, left: [1], at: 99, after: { 1: { after: 7, until: 20 } }, retry: { 1: { tries: 3, at: 99 } } };
-    expect(inboxAuditOwed(2, rows, "b1", owed, "a4")).toEqual({ id: "a4", marks: { 0: 5, 1: 4 }, left: [0, 1], at: 0 });
+    expect(inboxAuditOwed(2, rows, "b1", owed, "a4")).toEqual({ id: "a4", marks: { 0: 5, 1: 4 }, epochs: { 0: null, 1: null }, left: [0, 1], at: 0 });
+  });
+
+  it("#396: each mark goes with its epoch; marks of different epochs for one Auth shard (two rows, or the audit still owed) ask it from 0", () => {
+    const rows = [
+      { bookmark: "b", inbox: { 0: 5, 1: 9, e: { 0: "e0", 1: "e1" } } },
+      { bookmark: "b", inbox: { 0: 6, 1: 8, e: { 0: "e0", 1: "e1-later" } } },
+    ];
+    expect(inboxAuditOwed(2, rows, "b", null, "a")).toEqual({ id: "a", marks: { 0: 5, 1: 0 }, epochs: { 0: "e0", 1: null }, left: [0, 1], at: 0 });
+    const owed: InboxAudit = { id: "o", marks: { 0: 3 }, epochs: { 0: "e0-older" }, left: [0], at: 0 };
+    expect(inboxAuditOwed(1, [rows[0]!], "b", owed, "c")).toEqual({ id: "c", marks: { 0: 0 }, epochs: { 0: null }, left: [0], at: 0 });
+    expect(inboxAuditOwed(1, [rows[0]!], "b", { ...owed, epochs: { 0: "e0" } }, "d")).toEqual({ id: "d", marks: { 0: 3 }, epochs: { 0: "e0" }, left: [0], at: 0 });
   });
 
   it("a turn's answers are written back only into the audit it read (review B M-B): an audit a restore owed meanwhile stands whole", () => {

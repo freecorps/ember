@@ -135,6 +135,17 @@ export const AUTH_MOVE_MODEL_PATHS = [
 ];
 
 /**
+ * The outbox lineage's model (#396, docs/design/auth-sharding.md §5.2; `packages/auth/test/lineage-model/`), which
+ * `test:model` runs too: the model, and the outbox and inbox rules it describes.
+ */
+export const AUTH_LINEAGE_MODEL_PATHS = [
+  /^packages\/auth\/test\/lineage-model\//,
+  /^packages\/runtime\/src\/auth-outbox\.ts$/,
+  /^packages\/runtime\/src\/auth-sync-out\.ts$/,
+  /^packages\/runtime\/src\/auth-inbox\.ts$/,
+];
+
+/**
  * The auth uniqueness-directory model check (#217 c2, docs/design/auth-sharding.md §5.4;
  * `bun run --cwd packages/auth test:model:directory ci`) runs on its own paths (the models, the shared checker,
  * and the sharded auth / reservation protocol files they describe).
@@ -349,7 +360,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
-  const authModel = normalized.some((f) => AUTH_REFRESH_MODEL_PATHS.some((re) => re.test(f)) || AUTH_MOVE_MODEL_PATHS.some((re) => re.test(f)));
+  const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
   const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))

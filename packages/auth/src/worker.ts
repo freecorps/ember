@@ -418,8 +418,13 @@ export interface EmberAuth {
   appSync?: {
     shards: number;
     row(env: AuthEnv, userId: string): Promise<SyncRead>;
+    /** #396: a page of users' current state, one call per home (`{ error }` for a user whose home failed). */
+    rows(env: AuthEnv, userIds: string[]): Promise<Array<SyncRead | { error: string }>>;
+    /** #396: the Auth shard a user is homed on (its id's tag). */
+    home(userId: string): number;
     targets(env: AuthEnv, userId: string): Promise<string[]>;
-    audit(env: AuthEnv, shard: number, target: string, mark: number, cursor?: { after: number; until: number }): Promise<{ sent: number; next: { after: number; until: number } | null }>;
+    /** `epoch` (#396): the lineage epoch the app shard's mark belongs to (null: none); absent from a runtime before it. */
+    audit(env: AuthEnv, shard: number, target: string, mark: number, cursor?: { after: number; until: number; all?: boolean }, epoch?: string | null): Promise<{ sent: number; next: { after: number; until: number; all?: boolean } | null }>;
     /** The admin endpoints' `auth` replication source (#217 c5b2, D-95): a target at its home, `*All` at each shard. */
     replicas?: ReplicaFamily<AuthEnv>;
   };
