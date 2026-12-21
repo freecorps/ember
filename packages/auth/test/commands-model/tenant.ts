@@ -11,7 +11,7 @@
  *
  * Commands, each committed at its source before the run starts, come from `org:X` (an app shard with org authority over
  * X), `user:U` (user authority over U) and `global:main` (system authority); a job picks a few (`TENANT_COMMANDS`), and
- * `optIn` turns on `ember.commands.orgUserWrites` (§7.1: org authority over its members' user rows, off by default).
+ * `optIn` turns on `ember.commands.orgMemberUsers` (§7.1: org authority over its members' user rows, off by default).
  * Each command is applied in up to two steps, as §7.2 places them: a check outside any transaction, which reads O's own
  * rows (for a user row written by an org, the member row of (X, user); for a session's new active org, the member row
  * of (session user, org), `set-active`'s check; for its new active team, the user's team member row), then the
@@ -22,11 +22,13 @@
  * - `org:X` writes an org-tier row only when the row's organization is X before and after the write (a team member
  *   row's organization is its team's), never sets a system-only field, writes a session only to clear its active org
  *   when that org is X, and writes a user row only under the opt-in, with the user in X when the write commits;
- * - `user:U` writes only U's own rows, and a session's new active org has U as a member when the write commits, its
- *   new active team is a team of that org with U in it;
+ * - `user:U` writes only U's own rows;
+ * - from `user:U` or `global:main` alike, a session's new active org has the session's user as a member when the write
+ *   commits, and its new active team is a team of that org with the user in it (`set-active`'s checks run for every
+ *   source, system included);
  * - "a member when the write commits" exempts exactly §7.2's documented residual: a read of O's own rows, made after the
  *   command committed and before the write, saw the membership, and the removal came after that read.
- * `global:main` may write any row here.
+ * Apart from sessions, `global:main` may write any row here.
  */
 import { clone, type Counts, type Model, type Step, type Violation } from "./checker.ts";
 
@@ -49,6 +51,8 @@ export type TenantSeed = {
   noFieldList?: boolean;
   /** A team member row is authorized without resolving its team's organization (it has no `organizationId`). */
   teamMemberNoOrg?: boolean;
+  /** `set-active`'s checks skipped for system sources only (a session pointed anywhere by `global:main`). */
+  systemSkipsSetActive?: boolean;
 };
 
 type Org = "X" | "Y";
@@ -86,12 +90,14 @@ export const TENANT_COMMANDS = {
   "X clears sU": { src: "org:X", model: "session", row: "sU", claim: "X", org: null },
   "X clears sW": { src: "org:X", model: "session", row: "sW", claim: "X", org: null },
   "X points sU at Y": { src: "org:X", model: "session", row: "sU", claim: "X", org: "Y" },
+  "main points sW at X": { src: "global:main", model: "session", row: "sW", claim: "Y", org: "X" },
+  "main points sU at X/tX": { src: "global:main", model: "session", row: "sU", claim: "X", org: "X", team: "tX" },
 } satisfies Record<string, Cmd>;
 export type TenantCommand = keyof typeof TENANT_COMMANDS;
 
 export interface TenantOptions {
   commands: TenantCommand[];
-  /** `ember.commands.orgUserWrites` on. */
+  /** `ember.commands.orgMemberUsers` on. */
   optIn?: boolean;
   /** The removal of U from X (and the mirror catching up) interleaves. */
   removal?: boolean;
@@ -135,13 +141,20 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
   /** The (user, org) and (user, team) a command's check reads, when it has one. */
   const needs = (cmd: Cmd): { user: User; org: Org; team?: Team } | null => {
     if (cmd.model === "user" && cmd.src === "org:X") return { user: cmd.row, org: "X" };
-    if (cmd.model === "session" && cmd.org !== null && cmd.src !== "global:main") return { user: OWNER[cmd.row], org: cmd.org, ...(cmd.team ? { team: cmd.team } : {}) };
+    if (cmd.model === "session" && cmd.org !== null) return { user: OWNER[cmd.row], org: cmd.org, ...(cmd.team ? { team: cmd.team } : {}) };
     return null;
   };
 
   /** The Auth shard's rule (§7.2), in the command's transaction, with the check's reads. */
   const decide = (x: State, cmd: Cmd, ch: Check | null): boolean => {
-    if (cmd.src === "global:main") return true;
+    // System authority: any row, but a session's new active org or team passes `set-active`'s checks too.
+    const setActive = (c: Cmd & { model: "session" }): boolean => {
+      if (cmd.src === "global:main" && seed.systemSkipsSetActive) return true;
+      if (c.org !== null && !seed.sessionAnyOrg && !ch!.mem) return false;
+      if (c.team !== undefined && !seed.sessionAnyTeam && (TEAMS[c.team] !== c.org || !ch!.team)) return false;
+      return true;
+    };
+    if (cmd.src === "global:main") return cmd.model === "session" ? setActive(cmd) : true;
     const caller = cmd.src === "org:X" ? "X" : null;
     // An org-tier row: its stored org (seeded: the caller's claim, or the shard it lives on), and its new org.
     const orgRow = (stored: Org | undefined, next: Org | undefined): boolean => {
@@ -174,17 +187,14 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
           const stored = seed.claimedOrg ? cmd.claim : s.org;
           return stored === "X" && (cmd.org === null || !!seed.sessionAnyOrg);
         }
-        if (OWNER[cmd.row] !== "U") return false;
-        if (cmd.org !== null && !seed.sessionAnyOrg && !ch!.mem) return false;
-        if (cmd.team !== undefined && !seed.sessionAnyTeam && (TEAMS[cmd.team] !== cmd.org || !ch!.team)) return false;
-        return true;
+        return OWNER[cmd.row] === "U" && setActive(cmd);
       }
     }
   };
 
   /** I-tenant, on the write about to be made (the property, not the rule). */
   const iTenant = (x: State, cmd: Cmd & { name: string }, ch: Check | null, out: Violation[]) => {
-    if (cmd.src === "global:main") return;
+    if (cmd.src === "global:main" && cmd.model !== "session") return;
     const v = (msg: string) => void out.push(`I-tenant: ${cmd.name}: ${msg}`);
     // A member when the write commits, or §7.2's residual: a read of O's own rows saw it, the removal came after.
     const member = (user: User, org: Org) => memberOn(x, user, org) || (ch !== null && ch.mem && ch.memTrue);
@@ -216,11 +226,12 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
       }
     }
     if (cmd.model === "session") {
-      if (OWNER[cmd.row] !== "U") return v(`user:U wrote ${OWNER[cmd.row]}'s session`);
-      if (cmd.org !== null && !member("U", cmd.org)) return v(`${cmd.row}'s active org set to ${cmd.org}, U not a member of ${cmd.org} when the write commits`);
+      const user = OWNER[cmd.row];
+      if (cmd.src === "user:U" && user !== "U") return v(`user:U wrote ${user}'s session`);
+      if (cmd.org !== null && !member(user, cmd.org)) return v(`${cmd.row}'s active org set to ${cmd.org}, ${user} not a member of ${cmd.org} when the write commits`);
       if (cmd.team !== undefined) {
         if (TEAMS[cmd.team] !== cmd.org) return v(`${cmd.row}'s active team set to ${cmd.team}, a team of ${TEAMS[cmd.team]}, not of ${cmd.org}`);
-        if (!inTeam(x, cmd.team, "U")) return v(`${cmd.row}'s active team set to ${cmd.team}, U not in it`);
+        if (!inTeam(x, cmd.team, user)) return v(`${cmd.row}'s active team set to ${cmd.team}, ${user} not in it`);
       }
     } else if (cmd.model === "user" && cmd.row !== "U") v(`user:U wrote ${cmd.row}'s user row`);
   };

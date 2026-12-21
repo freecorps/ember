@@ -1,8 +1,8 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Proposed**, waiting for the owner's decisions in §16. This is design only. The code comes in the slices of §15, once the owner has approved the design.
+Status: **Accepted**, with the decisions of §16. This is design only. The code comes in the slices of §15.
 
-Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is listed in §16. Code is cited at ce9c5327 as `path:line`.
+Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
 The protocol is checked by an exhaustive model in `packages/auth/test/commands-model/` (§14), which runs in CI's `test (auth models)` row.
 
@@ -29,7 +29,7 @@ The protocol is checked by an exhaustive model in `packages/auth/test/commands-m
 
 **`ctx.authAdmin`**, in actions only, is a routed RPC with a 2 s deadline. Its reads and writes follow the same authority classes as a command, its reads pass the public filter, and secrets never leave the Auth shard. It fails with `Unavailable` (§11).
 
-## 2. Public surface (proposed; each name is an approval point, §16)
+## 2. Public surface (decided in §16)
 
 ```ts
 // ember/billing.ts: a mutation on the org shard org:<orgId>
@@ -64,7 +64,7 @@ export const renamed = internalMutation({
 | `ember.replicate.events` in `auth.config.ts` | | `{ session?: { to, fn, kinds? }, subscription?: { to?, fn?, replicate?: true } }` | §9, §10 |
 | `ember.commands` in `auth.config.ts` | | `{ system?: string[]; userShard?: string; orgMemberUsers?: boolean }` | §7.1. `global` is always a system kind. `orgMemberUsers` is off by default. |
 | `CommandNotRoutable` | `EmberError` code | thrown at insert | §4.2. Thrown at N > 1. At N = 1 it is a dev-time warning (auth-sharding.md §10.1, Q9) |
-| `CommandRefused` and the other result codes | the `error.code` of a result | — | §6.1 |
+| `CommandRefused` and the other result codes | the `error.code` of a result | — | §6.1. Another tenant's row answers `NotFound`, never `CommandRefused` (§7.2) |
 | `Unavailable` | `EmberError` code from `ctx.authAdmin` | — | §11 |
 
 `ctx.authCommands` does not exist in queries, in actions (they have `ctx.authAdmin`) or in component functions in v1. In a local run of a mutation (offline, optimistic), calling it records nothing and returns placeholder ids: the server's run writes the command.
@@ -101,7 +101,7 @@ At N = 1 every command targets shard 0. At N > 1 the target comes from the comma
 3. **A directory key** in `where` (`user` by `email`, `organization` by `slug`, `subscription` by `stripeSubscriptionId`, `user` by `stripeCustomerId`). The row stores the key, and the alarm computes `D(key)` before the first send. That needs `K_place`'s HMAC, which is async WebCrypto, so it cannot run in the synchronous mutation. The target is fixed the first time it is computed, in the alarm's transaction that records it.
 4. **Anything else** (`where role = "x"`, `deleteMany member where createdAt < …`, a `where` with two clauses that name two owners) throws `CommandNotRoutable` at insert at N > 1. At N = 1 it is a dev-time warning and the command runs.
 
-**Departure from §10.1.** §10.1 fixed rule 3's target at insert as "a pure function of the key". It is a pure function, but an async one. §10.1 also homed a command-created user at `D(email)`. Rule 2 homes it on a random shard instead. Such a user pays one redirect on keyed sign-ins, the same three calls A18's pad already costs every sign-in at N > 1 (c4a-11). The alternative is a synchronous HMAC in JavaScript on the app shard, which would put `K_place` in app-shard code. Approval point 4.
+**Departure from §10.1.** §10.1 fixed rule 3's target at insert as "a pure function of the key". It is a pure function, but an async one. §10.1 also homed a command-created user at `D(email)`. Rule 2 homes it on a random shard instead. Such a user pays one redirect on keyed sign-ins, the same three calls A18's pad already costs every sign-in at N > 1 (c4a-11). The alternative is a synchronous HMAC in JavaScript on the app shard, which would put `K_place` in app-shard code. Decision 4.
 
 **Create, then reference** (auth-sharding.md §10.1, kept). A mutation that creates a user, then a member naming its `rowId`, sends two commands to two targets.
 - If the member create arrives first, O does not find the user by its tag on its home. It answers `retry` for up to 60 s, measured from the command's first `retry`: the alarm sets the row's `retry_since` in the transaction that records that answer, and sends it with every later try.
@@ -210,7 +210,7 @@ Ids are random, so a restored timeline's new commands are new ids, and its re-se
 
 The payload is `{ id, ok: true, result }` or `{ id, ok: false, error: { code, message } }`:
 - `result`: the row after the command, its public fields only (as `plainUser` filters: no `password`, `twoFactorSecret`, `backupCodes`, no `returned: false` field, no `hiddenUserFields`), or `{ count }` for `deleteMany`;
-- `error.code`: Better Auth's code where it has one (`USER_ALREADY_EXISTS`, `ORGANIZATION_ALREADY_EXISTS`, `USER_NOT_FOUND`, …), else Ember's: `NotFound`, `CommandRefused` (§7), `CommandNotRoutable`, `ValidationError`, `CommandUnsupported` (§7.3, #408).
+- `error.code`: Better Auth's code where it has one (`USER_ALREADY_EXISTS`, `ORGANIZATION_ALREADY_EXISTS`, `USER_NOT_FOUND`, …), else Ember's: `NotFound` (a row that does not exist, or one outside the source's authority: §7.2), `CommandRefused` (what the source may not do, whatever exists: §7), `CommandNotRoutable`, `ValidationError`, `CommandUnsupported` (§7.3, #408).
 
 `onComplete` runs as an internal mutation in the source shard, scheduled in the transaction that records the result, so it runs at most once per result recorded. A command without `onComplete` is fire-and-forget: its failures are logged (`AuthCommandFailed`, with its code) and counted on the status page.
 
@@ -219,7 +219,7 @@ The payload is `{ id, ok: true, result }` or `{ id, ok: false, error: { code, me
 The directory decides them (auth-sharding.md §5.2).
 - A create, or a key change, by command runs the reservation like any request. Its result is `conflict` only when D's entry for the key is **active**, held by another owner.
 - A pending entry is not a result: the command answers `retry`. Otherwise a command whose own earlier try crashed after its grant would see its own pending entry, for up to 30 s, and report `USER_ALREADY_EXISTS` for the row it is creating. The model's seed `pendingIsConflict` shows this (§14).
-- **This changes c2's conflict answer**, which today carries no state; a request that gets it twice answers the conflict error (§5.2 step 5 there). The answer gains `state: "pending" | "active"`. Requests keep today's behavior, and commands read the state. Approval point 5.
+- **This changes c2's conflict answer**, which today carries no state; a request that gets it twice answers the conflict error (§5.2 step 5 there). The answer gains `state: "pending" | "active"`. Requests keep today's behavior, and commands read the state. Decision 5.
 - **A command's own active entry.** A re-sent call can prepare while the first call commits. Its reservation then finds the entry active, and the holder is the command's own row. The answer does not need to name the owner. The effect, its binding and its `seen` row commit in one transaction on the command's home, and an entry turns active only after that binding exists, through the confirm the commit queues or through D's check, which reads the binding. So when the active entry is the command's own, the failure's transaction (§4.4 step 4) always finds the command's `seen` row and answers `ok`. Model U's `resend` job runs two tries of one command at once. Its seed `failNoRecheck` reports the false conflict.
 
 ### 6.3 `opts.key`
@@ -228,7 +228,7 @@ A key replaces the random id with `sha256(source ‖ key)`, so an app that issue
 - **A create's `rowId`** also comes from that hash (its tag's bucket too), so both issues name the same row, and a later command in the second mutation that names `rowId` reaches the row the first one created.
 - **A duplicate still pending.** If the table already holds a row with that id, the insert is a no-op that returns the same `{ id, rowId }`. Once the first row has been answered and deleted, the second insert is a new row with the same id, and the Auth side answers it from `seen`.
 
-Approval point 3.
+Decision 3.
 
 ## 7. Tenant isolation
 
@@ -243,7 +243,7 @@ The Auth shard derives the source's class from its name and the config:
 | user | `<kind>:U` with `kind` = `ember.commands.userShard` | U's user row (§7.3's fields), U's sessions (delete; `activeOrganizationId`/`activeTeamId` update through `set-active`'s checks) |
 | none | any other shard | nothing: every command answers `CommandRefused` |
 
-**`ember.commands.orgMemberUsers`** (off by default) gives org authority over the user rows of X's members. Its consequence, which the option's documentation states: org authority may create member rows of X (§8 pattern 10), so with the option on, an org shard can make any user a member of X and then write that user's row. An app turns it on only if it trusts every org shard's code with every user's profile fields. The alternative keeps org authority over member users and refuses member creates from org authority instead: members then come only from invitations the user accepts, or from a system source. That breaks pattern 10 from org shards. Approval point 17.
+**`ember.commands.orgMemberUsers`** (off by default) gives org authority over the user rows of X's members. Its consequence, which the option's documentation states: org authority may create member rows of X (§8 pattern 10), so with the option on, an org shard can make any user a member of X and then write that user's row. An app turns it on only if it trusts every org shard's code with every user's profile fields. The alternative keeps org authority over member users and refuses member creates from org authority instead: members then come only from invitations the user accepts, or from a system source. That breaks pattern 10 from org shards. Decision 17.
 
 Trust boundary: app code runs in the same Worker as the runtime and holds `env`, so it could reach the Auth DO directly. The check therefore guards against app logic acting on an untrusted id, such as a mutation on `org:X` that passes along a member id from its arguments. It does not guard against malicious app code. That threat is not in Ember's model, and the issue does not ask for it.
 
@@ -255,7 +255,7 @@ Each check runs on the target, against **authoritative** rows (A11), never again
   - a `teamMember` row has no `organizationId`. Its org is its team's: the check resolves `team.organizationId` on O, by the row's `teamId` (a create's `teamId`), which also routes it (§4.2 rule 1);
   - an update must not change that field to another value (no reparenting);
   - a create's `data` must carry X;
-  - a row that does not exist answers `NotFound`, and one that exists in another org answers `CommandRefused` (approval point 8: `NotFound` for both would hide other tenants' rows entirely);
+  - a row in another org answers `NotFound`, exactly as a row that does not exist (decision 8), so a command learns nothing about other tenants' rows;
   - these rows all live on X's home O, so the check is local to O.
 - **A user row** from org authority over X, only with `ember.commands.orgMemberUsers` (§7.1); without it the command answers `CommandRefused`. The user must be a member of X, read from **O's own member rows**, never from the membership mirror on H (auth-sharding.md §6.4), which can lag a removal by the outbox delay.
   - When H = O, the read is in the command's transaction.
@@ -268,6 +268,8 @@ Each check runs on the target, against **authoritative** rows (A11), never again
   - a non-null new `activeTeamId` needs a team of that org (its `organizationId`, read at O) and a `teamMember` row of the user in that team, read with it, as `/organization/set-active-team` checks;
   - otherwise the command answers `CommandRefused`.
 - **System**: no row check, except `set-active`'s.
+
+**`NotFound` or `CommandRefused`** (decision 8). A command that names a row outside its source's authority answers `NotFound`, whether or not the row exists: another org's org-tier row (a team member row by its team's org), a session of another user or, for org authority, of another active org, and a user row whose user is not in X. `CommandRefused` is kept for what the source may not do whatever exists, so it reveals nothing either: a field outside §7.3's filter, a reparent or a create into another org, a session's active org set by org authority, a user row without `orgMemberUsers`, a failed `set-active` check, a model outside the class, and every command from a source of class none.
 
 At N = 1, the same checks run on the one shard, the member read inside the transaction.
 
@@ -285,8 +287,8 @@ At N = 1, the same checks run on the one shard, the member read inside the trans
 - **The field filter, for every model.** A non-system source writes only fields Better Auth's schema, plugins included, marks `input !== false`, on every model in the table, not only `user`. Plugin fields that are `input: false` are refused, such as `organization.stripeCustomerId` and `user.stripeCustomerId` (`@better-auth/stripe` 1.7.28, `packages/auth/node_modules/@better-auth/stripe/dist/index.mjs:1760-1768`). `organization.stripeCustomerId` is not a directory key, so without the filter `org:X` could point X at another org's Stripe customer.
 - **Stripe ids are system-only**, whatever their `input` flag: `stripeCustomerId` on user and organization, and the subscription's `stripeCustomerId` and `stripeSubscriptionId`. A Stripe id names a payment account.
 - Never writable from a non-system source: the user's `email`, `emailVerified`, `role`, `banned`, `banReason` and `banExpires`. A `user.create` and an `organization.create` need system authority.
-- **What a system source may not write.** A system source may also create users and organizations. It may never create, update or delete `account`, `verification`, `twoFactor` or `jwks` rows, and it may never create sessions. These rows carry credentials (password hashes, provider tokens, secrets, keys) or the link between a user and a provider identity, and Better Auth's endpoints write them. An `account` written by command would also link an identity to a user outside the link registry #408 plans. Approval point 18.
-- Approval point 7.
+- **What a system source may not write.** A system source may also create users and organizations. It may never create, update or delete `account`, `verification`, `twoFactor` or `jwks` rows, and it may never create sessions. These rows carry credentials (password hashes, provider tokens, secrets, keys) or the link between a user and a provider identity, and Better Auth's endpoints write them. An `account` written by command would also link an identity to a user outside the link registry #408 plans. Decision 18.
+- Decision 7.
 
 **#408.** At N > 1, `ssoProvider` delete and any update of its identity (`issuer`, `domain`, `providerId`) answer `CommandUnsupported`, whatever the source class, exactly as `/sso/delete-provider` and `/sso/update-provider` are refused today (c5b5). `account` `deleteMany where providerId = …` has no single owner and is `CommandNotRoutable`. A command opens no path around #408.
 
@@ -312,7 +314,7 @@ The issue's count, from a large multi-tenant B2B app: `updateOne` ×8, `create` 
 | 14 | `deleteOne member where id` | O | org | rewritten |
 | 15 | `deleteMany session where userId` | H, by the placement field | user; or org, which deletes only sessions whose active org is X (§7.1); or system | rewritten |
 | 16 | `deleteMany invitation where organizationId` | O | org | rewritten |
-| 17 | a custom component mutation (an app function inside the Better Auth component, e.g. a multi-row write) | — | — | reported: its body runs inside Convex's component and has no Auth-side counterpart; the app ports it as commands or as an Auth hook. Approval point 15 |
+| 17 | a custom component mutation (an app function inside the Better Auth component, e.g. a multi-row write) | — | — | reported: its body runs inside Convex's component and has no Auth-side counterpart; the app ports it as commands or as an Auth hook. Decision 15 |
 
 A `where` that matches none of the routable forms throws `CommandNotRoutable` at N > 1 (§4.2), and the codemod reports it (§13).
 
@@ -329,9 +331,9 @@ ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: in
 - `{ kind: "sessionsResync", userId, sessions, reason }`;
 - `{ kind: "userGone", userId }`.
 
-**`to` reads immutable fields only.** It receives `{ id, userId, createdAt }`, not the whole session, so every event of one session goes to one target. A `to` that read `activeOrganizationId` would send a session's update to one shard and its delete to another, with nothing ordering them. Approval point 19.
+**`to` reads immutable fields only.** It receives `{ id, userId, createdAt }`, not the whole session, so every event of one session goes to one target. A `to` that read `activeOrganizationId` would send a session's update to one shard and its delete to another, with nothing ordering them. Decision 19.
 
-`kinds` defaults to create and delete. Updates are opt-in, because a session slides on most requests. A kind not in `kinds` is not journaled at all, so it takes no `sev` and leaves no gap: with updates off, a `set-active` is not an event. Approval point 10.
+`kinds` defaults to create and delete. Updates are opt-in, because a session slides on most requests. A kind not in `kinds` is not journaled at all, so it takes no `sev` and leaves no gap: with updates off, a `set-active` is not an event. Decision 10.
 
 ### 9.2 Production on H
 
@@ -363,7 +365,7 @@ The reason is that a restore or a rebuild of H restarts `sev` with the restored 
 
 ### 9.5 At N = 1
 
-The Auth DO uses the same path for session events: per-target drain, inbox, `sev`. Today's global FIFO outbox parks after 10 attempts, which would break the ordering contract's "never parked". Approval point 11. Profile sync at N = 1 is unchanged.
+The Auth DO uses the same path for session events: per-target drain, inbox, `sev`. Today's global FIFO outbox parks after 10 attempts, which would break the ordering contract's "never parked". Decision 11. Profile sync at N = 1 is unchanged.
 
 ### 9.6 The ordering contract (auth-sharding.md §15 row 21), restated
 
@@ -383,7 +385,7 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 - **What is replicated.** Org-referenced subscriptions only: those whose `referenceId` is an organization id. The journal conversion detects that by an organization row with that id on the shard. The source is the org's home O at N > 1, and the table is `auth:subscription` in `<kind>:<orgId>`.
 - **App triggers.** Declared as `defineTriggers({ "auth:subscription": … })`, they fire on the replica's applier (contracts.md "Triggers"), once per row per catch-up, in the org shard. `fn`, if set, is a shorthand for that trigger.
 - **Turning it on** changes the replica spec's version. That resyncs every org replica once, as any change to the replica set does today. Operator note.
-- **User-referenced subscriptions** are not replicated in v1: they have no org shard. Approval point 12.
+- **User-referenced subscriptions** are not replicated in v1: they have no org shard. Decision 12.
 
 ## 11. `ctx.authAdmin` in actions
 
@@ -401,7 +403,7 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 - **Singleton guard** (PLAN D16). Every call this note adds to an Auth shard goes through `authStub` (`packages/auth/src/stub.ts`), which reports it to the runtime's count: the alarm's `applyCommands` sender, `sevResync`, `sevAudit` and `ctx.authAdmin`. An Auth shard is a singleton for the users and orgs it holds, at N = 1 (the Auth DO) and at N > 1 (the target's shard) alike, so the guard counts these calls at every N, under two new allowlist entries:
   - `authCommands`: `auth.applyCommands`, one call per pair per batch, "by design": a command is an Auth write, which has to reach its Auth shard;
   - `authAdmin`: `auth.<op>`, one per call, "by design", for the same reason.
-  `sevResync` and `sevAudit` are recovery calls (a 10-minute gap, a restore), at 0 in the steady state the guard measures, and get no entry. **PLAN D16 amendment**: D16's list of what singletons serve by design gains "Auth commands from a mutation's alarm, and `ctx.authAdmin` from actions (#235)". Approval point 13.
+  `sevResync` and `sevAudit` are recovery calls (a 10-minute gap, a restore), at 0 in the steady state the guard measures, and get no entry. **PLAN D16 amendment**: D16's list of what singletons serve by design gains "Auth commands from a mutation's alarm, and `ctx.authAdmin` from actions (#235)". Decision 13.
 
 ## 12. Interactions with #396, #332 and #408
 
@@ -515,14 +517,15 @@ The reservation model (`../directory-model/`) checks the protocol itself at larg
 
 **I-tenant** (at every write) is the property, not the rule:
 - `org:X` writes an org-tier row only when its organization is X before and after (a team member row's is its team's), sets no system-only field, writes a session only to clear its own org, and writes a user row only under `orgMemberUsers`, with the user in X when the write commits;
-- `user:U` writes only U's rows, and a session's new active org has U as a member when the write commits, its new team being of that org with U in it;
+- `user:U` writes only U's rows;
+- from `user:U` or `global:main` alike, a session's new active org has the session's user as a member when the write commits, its new team being of that org with the user in it (`set-active`'s checks bind system sources too);
 - "a member when the write commits" exempts exactly §7.2's residual: a read of O's own rows after the command committed saw the membership, and the removal came after that read.
 
 | Job | Commands | States | Result |
 |---|---|---|---|
 | `rows` | X updates mY; X moves mX to Y; X updates mX; X renames X; X sets X's `stripeCustomerId`; `global:main` updates mY and sets X's `stripeCustomerId` | 128 | I-tenant holds: X's own rows applied; Y's row, the reparent and the Stripe id refused |
 | `members` | X creates member(X, W); X updates W; X creates member(Y, W); X adds U to tY | 52 | I-tenant holds: member(X, W) applied; W's row refused (no opt-in); member(Y, W) and U in tY refused |
-| `sessions` | U points sU at X/tX, at Y, at X/tY; X clears sU, clears sW, points sU at Y; U's removal from X | 2,358 | I-tenant holds: only X/tX applied, and only while U is in X (or within the residual); X clears only sU |
+| `sessions` | U points sU at X/tX, at Y, at X/tY; X clears sU, clears sW, points sU at Y; `global:main` points sW at X and sU at X/tX; U's removal from X | 35,586 | I-tenant holds: only X/tX applied, from U or `global:main`, and only while U is in X (or within the residual); W's session never pointed at X; X clears only sU |
 | `optIn` | with `orgMemberUsers`: X updates U; X creates member(X, W); X updates W; U's removal from X | 169 | I-tenant holds; the option's documented consequence is reached: W's row written after member(X, W) |
 
 | Seeded bug | Caught in | By |
@@ -535,6 +538,7 @@ The reservation model (`../directory-model/`) checks the protocol itself at larg
 | a team member row authorized without its team's org | `members` | I-tenant (U added to tY) |
 | a session pointed at any org (B1) | `sessions` | I-tenant (sU active in Y) |
 | a session pointed at any team (B1) | `sessions` | I-tenant (sU's team tY, of Y) |
+| `set-active`'s checks skipped for system sources only | `sessions` | I-tenant (`global:main` points sW at X, W not in X) |
 | a membership read from the mirror | `sessions`; `optIn` | I-tenant (remove U from X → check: the mirror still says yes) |
 
 ### 14.4 Model E: session events (`sessions.ts`)
@@ -584,7 +588,7 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 - **The authority read of a removal is modeled; time is not.** Create-then-reference's 60 s wait is not modeled.
 - **Model C's key moves between two homes**, under bids that are never reused. A key deleted for good (D answering `NotFound`) is a permanent result, which the model's `fail` covers.
 - **Model U's permanent failure is the conflict.** Model C's `fail` stands for the others (refused, not found), which need the same re-check.
-- **Model T's commands are given.** It checks one system-only field (`stripeCustomerId`) and the opt-in, not the whole of §7.3's field lists.
+- **Model T's commands are given.** It checks one system-only field (`stripeCustomerId`) and the opt-in, not the whole of §7.3's field lists. It records a command as applied or refused, not the code a refusal answers (`NotFound` or `CommandRefused`, decision 8).
 - **Model E has one target.** Multiple targets are per-target copies of the same machinery, and c5c's tests cover the drain across targets.
 
 ## 15. Slice plan
@@ -602,29 +606,29 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 
 The model lands with this note and stays in CI. Each slice that changes a rule it describes updates the model in the same PR.
 
-## 16. Owner approval points
+## 16. Decisions
 
-These are listed for the owner to decide. This note does not decide them.
+The owner delegated these design-level decisions to the manager, who recorded them on PR #468. Each is decided as proposed above, except point 8.
 
-1. **The API's shape** (§2): `ctx.authCommands.<model>.create(data, opts)`, `update(where, data, opts)`, `delete(where, opts)` and `deleteMany(where, opts)`; `create` returns `{ id, rowId }`, the others `{ id }`; `where` in Better Auth's clause form; in a local run (offline, optimistic) it records nothing. The issue wrote `create|update|delete(where, data, { key? })`.
-2. **The `onComplete` payload** (§6.1): `{ id, ok, error?: { code, message }, result? }`, `result` filtered like profile sync (`{ count }` for `deleteMany`), the `authCommandResult` validator, and fire-and-forget failures only logged and counted.
-3. **`opts.key`** (§6.3): an app key replacing the random id per source shard, a create's `rowId` derived from the same hash, a pending duplicate a no-op returning the same ids, and a reused key answering the first command's result.
-4. **Departures from auth-sharding.md §10.1** (§4.2, §4.3): a directory-key command's target computed by the alarm, not at insert; a root create homed on a random shard rather than `D(key)`; create-then-reference's 60 s counted from the first `retry`, not from the insert. Also: a keyed command is redirected back through the source, not forwarded by D's queue, and D's redirect names the binding's `bid`, with `notHeld` re-resolved by compare-and-set.
-5. **D's conflict answer gains `state`** (§6.2), a change to c2's answer; requests keep today's behavior. It does not name the owner: the permanent failure's re-check of `seen` covers a command's own entry.
-6. **Authority classes and their config** (§7.1): `ember.commands.system` (shard kinds with system authority, `global` always), `ember.commands.userShard` (the user-keyed shard kind), and org authority from `ember.replicate.organization.shard`. The issue says "global:main or a system role".
-7. **The model and field lists for non-system sources** (§7.3): the `input !== false` filter on every model, Stripe ids system-only, org authority over sessions only to clear their active org, and `set-active`'s checks on every source (§7.2).
-8. **Refusals answer `NotFound` for a row that does not exist and `CommandRefused` for one that does** (§7.2). The alternative is `NotFound` for both, which hides other tenants' rows completely.
-9. **`CommandNotRoutable` at N = 1 as a dev-time warning** (§4.2), as auth-sharding.md §10.1 recommended. Confirm that warning, rather than a throw, is the shipped behavior.
-10. **Session event kinds**: create and delete by default, update opt-in, a kind not delivered not journaled (§9.1).
-11. **Session events at N = 1 on the per-target inbox path** (§9.5), not on today's parking outbox.
-12. **Subscription replication for org-referenced subscriptions only** in v1 (§10), and the one-time resync when it is turned on.
-13. **The singleton allowlist entries `authCommands` and `authAdmin`**, "by design", counted at every N, and the PLAN D16 amendment that names them (§11).
-14. **`ctx.authAdmin`'s deadline and surface** (§11): 2 s, `Unavailable`, a `retry` re-sent within the deadline, reads limited to §4.4's scatters and to §7.1's classes (session, account, verification, twoFactor and jwks reads system-only; no secret in any result, even for system), writes deduped by `opts.key` or by (job, call ordinal).
-15. **The custom component mutation** (§8 row 17): reported by the codemod. Should Ember later offer Auth-side custom command handlers, so such a mutation can run on the Auth shard?
-16. **The `seen` retention of 31 days** (§5.2) and the `data` cap of 64 KiB (§4.1).
-17. **`ember.commands.orgMemberUsers`, off by default** (§7.1): org authority over its members' user rows only by opt-in, with its consequence documented (an org shard can make any user a member, then write that user's row). The alternative: org authority over member users by default, and no member creates from org authority.
-18. **What a system source may not write** (§7.3): no `account`, `verification`, `twoFactor` or `jwks` write and no session create by any command.
-19. **Session events' `to` on immutable fields only** (`{ id, userId, createdAt }`, §9.1), and `_ember_auth_sev` keyed by the exact source rather than the source family (§9.3), a departure from auth-sharding.md §10.1.
+1. **The API's shape** (§2): decided as proposed.
+2. **The `onComplete` payload** (§6.1): decided as proposed.
+3. **`opts.key`** (§6.3), with the create's `rowId` from the same hash and a pending duplicate as a no-op: decided as proposed.
+4. **The departures from auth-sharding.md §10.1** (§4.2, §4.3): the alarm computes a keyed command's target; a root create is homed on a random shard; create-then-reference's 60 s counts from the first `retry`; a keyed command is redirected through the source, with the binding's `bid` and D's compare-and-set. Decided as proposed.
+5. **D's conflict answer gains `state`** (§6.2), with no owner field: decided as proposed.
+6. **The authority classes and their config** (§7.1): decided as proposed.
+7. **The model and field lists for non-system sources** (§7.3), including the field filter on every model, Stripe ids system-only, org authority over sessions only to clear, and `set-active`'s checks on every source: decided as proposed.
+8. **Another tenant's row answers `NotFound`, whether or not it exists** (§7.2). **Changed from the proposal**, which answered `CommandRefused` for a row that exists: other tenants' rows stay fully hidden. `CommandRefused` stays for what a source may not do whatever exists.
+9. **`CommandNotRoutable` at N = 1 as a dev-time warning** (§4.2): decided as proposed.
+10. **Session event kinds**: create and delete by default, update opt-in, a kind not delivered not journaled (§9.1). Decided as proposed.
+11. **Session events at N = 1 on the per-target inbox path** (§9.5): decided as proposed.
+12. **Subscription replication for org-referenced subscriptions only** in v1 (§10): decided as proposed.
+13. **The allowlist entries `authCommands` and `authAdmin`**, counted at every N, and the PLAN D16 amendment (§11): decided as proposed. The amendment goes into PLAN.md with slice 1, where the first entry lands.
+14. **`ctx.authAdmin`'s deadline and surface** (§11): decided as proposed.
+15. **The custom component mutation** (§8 row 17): reported by the codemod, as proposed. Auth-side custom command handlers are not part of v1.
+16. **`seen` retained 31 days and `data` capped at 64 KiB** (§5.2, §4.1): decided as proposed.
+17. **`ember.commands.orgMemberUsers`, off by default** (§7.1): decided as proposed.
+18. **What a system source may not write** (§7.3): decided as proposed.
+19. **Session events' `to` on immutable fields only, and `_ember_auth_sev` keyed by the exact source** (§9.1, §9.3): decided as proposed.
 
 ## 17. Open risks
 

@@ -8,7 +8,8 @@
  *
  * The seeded bugs, each caught by I-tenant: an org row authorized by the shard it lives on (two orgs share O); the new
  * `organizationId` not checked (a reparent into Y, a member created in Y); a membership read from the mirror (it lags
- * a removal); a row checked against the command's own `where`; a session pointed at any org, or at any team (B1); org
+ * a removal); a row checked against the command's own `where`; a session pointed at any org, or at any team (B1), or anywhere by a
+ * system source (`set-active`'s checks skipped for system only); org
  * authority over user rows without the opt-in (M3: create member(X, W), then write W); no field list (M5: an org sets
  * its own `stripeCustomerId`); a team member row authorized without resolving its team's org. Under five seconds.
  */
@@ -32,11 +33,11 @@ describe("#235 model T: what the Auth shard checks, and against what", () => {
     expect(r.states).toBe(52);
     expect(r.counts).toEqual({ "applied: X creates member(X, W)": 2, "refused: X adds U to tY": 26, "refused: X creates member(Y, W)": 13, "refused: X updates W": 5 });
   });
-  it("sessions against U's removal from X: active org and team only where U is a member; X only clears its own", () => {
+  it("sessions against U's removal from X: active org and team only where the user is a member, from the user and from global:main; X only clears its own", () => {
     const r = run(TENANT.sessions);
     expect(r.failing).toBeNull();
-    expect(r.states).toBe(2_358);
-    expect(r.counts).toEqual({ "applied: U points sU at X/tX": 42, "applied: X clears sU": 177, "refused: U points sU at X/tX": 8, "refused: U points sU at X/tY": 69, "refused: U points sU at Y": 13, "refused: X clears sW": 393, "refused: X points sU at Y": 786 });
+    expect(r.states).toBe(35_586);
+    expect(r.counts).toEqual({ "applied: main points sU at X/tX": 6_372, "applied: U points sU at X/tX": 42, "applied: X clears sU": 3_363, "refused: main points sU at X/tX": 5_940, "refused: main points sW at X": 2_358, "refused: U points sU at X/tX": 656, "refused: U points sU at X/tY": 1_257, "refused: U points sU at Y": 13, "refused: X clears sW": 393, "refused: X points sU at Y": 786 });
   });
   it("the opt-in: user rows written only while a member; M3's documented consequence (member(X, W), then W) applies", () => {
     const r = run(TENANT.optIn);
@@ -58,6 +59,7 @@ describe("#235 model T: seeded bugs, each caught", () => {
     ["a team member row authorized without its team's org", { teamMemberNoOrg: true }, TENANT.members, "I-tenant: X adds U to tY: org:X wrote a team member row of tY, a team of Y", []],
     ["a session pointed at any org", { sessionAnyOrg: true }, TENANT.sessions, "I-tenant: U points sU at Y: sU's active org set to Y, U not a member of Y when the write commits", []],
     ["a session pointed at any team", { sessionAnyTeam: true }, TENANT.sessions, "I-tenant: U points sU at X/tY: sU's active team set to tY, a team of Y, not of X", []],
+    ["set-active's checks skipped for system sources", { systemSkipsSetActive: true }, TENANT.sessions, "I-tenant: main points sW at X: sW's active org set to X, W not a member of X when the write commits", []],
     ["a session's member check read from the mirror", { mirrorAuthorizes: true }, TENANT.sessions, "I-tenant: U points sU at X/tX: sU's active org set to X, U not a member of X when the write commits",
       ["remove U from X", "check U points sU at X/tX"]],
     ["a user row's member check read from the mirror", { mirrorAuthorizes: true }, TENANT.optIn, "I-tenant: X updates U: org:X wrote U's user row without U in X when the write commits",

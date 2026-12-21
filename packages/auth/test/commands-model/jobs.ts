@@ -61,8 +61,8 @@ export const TENANT = {
   rows: { commands: ["X updates mY", "X moves mX to Y", "X updates mX", "X renames X", "X sets X's stripeCustomerId", "main updates mY", "main sets X's stripeCustomerId"] },
   /** Member and team member creates, and a user row written by org authority without the opt-in (M3). */
   members: { commands: ["X creates member(X, W)", "X updates W", "X creates member(Y, W)", "X adds U to tY"] },
-  /** Sessions' active org and team, from the user and from org authority, against U's removal from X (B1). */
-  sessions: { commands: ["U points sU at X/tX", "U points sU at Y", "U points sU at X/tY", "X clears sU", "X clears sW", "X points sU at Y"], removal: true },
-  /** `ember.commands.orgUserWrites` on: user rows written while a member, against the removal; M3's documented consequence. */
+  /** Sessions' active org and team, from the user, from org authority and from `global:main`, against U's removal from X (B1). */
+  sessions: { commands: ["U points sU at X/tX", "U points sU at Y", "U points sU at X/tY", "X clears sU", "X clears sW", "X points sU at Y", "main points sW at X", "main points sU at X/tX"], removal: true },
+  /** `ember.commands.orgMemberUsers` on: user rows written while a member, against the removal; M3's documented consequence. */
   optIn: { commands: ["X updates U", "X creates member(X, W)", "X updates W"], optIn: true, removal: true },
 } satisfies Record<string, TenantOptions>;
