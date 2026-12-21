@@ -60,3 +60,22 @@ export const write = mutation({
     ctx.db.patch(id, { page: "/b" });
   },
 });
+
+// Only an object or a union of objects is a table (each refused at runtime too, schema.ts `defineTable`): types only,
+// never called.
+export function onlyObjectTables() {
+  // @ts-expect-error not an object
+  defineTable(v.string());
+  // @ts-expect-error not an object
+  defineTable(v.array(v.string()));
+  // @ts-expect-error a record has no fields to store
+  defineTable(v.record(v.string()));
+  // @ts-expect-error a union member that is not an object
+  defineTable(v.union(v.object({ a: v.string() }), v.string()));
+  // @ts-expect-error a union with null
+  defineTable(v.union(v.object({ a: v.string() }), v.null()));
+  // @ts-expect-error a union table is required
+  defineTable(v.optional(v.union(v.object({ a: v.string() }), v.object({ b: v.string() }))));
+  defineTable(v.object({ a: v.string() }));
+  defineTable(v.union(v.object({ a: v.string() }), v.object({ b: v.string() })));
+}

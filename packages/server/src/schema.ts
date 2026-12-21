@@ -224,7 +224,10 @@ export type AggregateTypeInfo<B extends string[], S extends string, Mn extends s
  * docs/design/union-tables.md): its documents are any one variant, stored as the variants' merged fields.
  */
 export function defineTable<F extends PropertyValidators>(fields: F | ObjectValidator<F>, options?: { idPrefix?: string }): TableDefinition<ObjectValidator<F>>;
-export function defineTable<T, P extends string>(union: Validator<T, "required", P>, options?: { idPrefix?: string }): TableDefinition<Validator<T, "required", P>>;
+export function defineTable<T extends Record<string, unknown>, P extends string>(
+  union: Validator<T, "required", P> & ([P] extends [never] ? "defineTable: v.object() or a union of v.object()" : unknown),
+  options?: { idPrefix?: string },
+): TableDefinition<Validator<T, "required", P>>;
 export function defineTable(fields: unknown, options?: { idPrefix?: string }): TableDefinition<GenericValidator> {
   const validator = (isValidatorLike(fields) ? fields : v.object(fields as PropertyValidators)) as GenericValidator;
   const kind = validator.shape.kind;
