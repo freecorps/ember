@@ -1226,7 +1226,7 @@ The classes:
 
 ### 10.1 #235: Auth commands and Auth triggers
 
-Both stay implementable.
+Both stay implementable. #235's design, which refines this sketch, is [`auth-commands.md`](auth-commands.md).
 
 **Commands (shard → Auth).**
 - **Target, fixed at insert** (B18). `_ember_auth_commands` gains a `target` column, computed when the command is inserted, in the mutation, from the command's own fields:
