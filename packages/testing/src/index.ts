@@ -44,6 +44,7 @@ import {
   replicatedSnapshot,
   seededRandom,
   setEnvSource,
+  type EnvSource,
   replicatedTablesOf,
   REPLICATED_SOURCE,
   shardKindOf,
@@ -103,8 +104,8 @@ export interface EmberTestOptions {
   defaultShard?: string;
   /**
    * `ctx.env` of actions, and what the module-level `env` of `./_generated/server` reads once this harness is created
-   * (it is one per process: the last open harness given `env` wins, and closing it gives the source back to the one
-   * before; with none it reads `process.env`).
+   * (it is one per process: the most recently opened harness given `env` that is still open wins, in whatever order
+   * harnesses close; with none open, the source from before the first one, by default `process.env`).
    */
   env?: Record<string, unknown>;
   /**
@@ -227,6 +228,42 @@ export interface EmberTest {
   [Symbol.asyncDispose](): Promise<void>;
 }
 
+/**
+ * The module-level env source is one per process (server `setEnvSource`). The harnesses given `env` share it through
+ * one list of the open ones (on `globalThis`, as the source itself, so two copies of this module agree): the active
+ * source is always the most recently opened harness still open, or, with none open, the source from before the first
+ * one opened. Closing a harness removes its own entry wherever it sits, so harnesses closed in any order never leave a
+ * closed one's env active (Gitar, Prunae, #471).
+ */
+type HarnessEnvs = { open: Array<() => Record<string, unknown>>; base: EnvSource | null };
+const HARNESS_ENVS = Symbol.for("ember.testing.harnessEnvs");
+function harnessEnvs(): HarnessEnvs {
+  const g = globalThis as { [HARNESS_ENVS]?: HarnessEnvs };
+  return (g[HARNESS_ENVS] ??= { open: [], base: null });
+}
+/** Opens a harness's env (it becomes the active source); the function returned closes it (once). */
+function openHarnessEnv(values: Record<string, unknown>): () => void {
+  const s = harnessEnvs();
+  const env = { ...values };
+  const mine = () => env;
+  const previous = setEnvSource(mine);
+  if (!s.open.length) s.base = previous;
+  s.open.push(mine);
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    const i = s.open.lastIndexOf(mine);
+    if (i >= 0) s.open.splice(i, 1);
+    const top = s.open[s.open.length - 1];
+    if (top) setEnvSource(top);
+    else {
+      setEnvSource(s.base?.source ?? null, { placeholders: s.base?.placeholders === true });
+      s.base = null;
+    }
+  };
+}
+
 export function emberTest(options: EmberTestOptions): EmberTest {
   let own = options.now ?? 1_700_000_000_000;
   const external = options.clock;
@@ -236,18 +273,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     if (!external) own = Math.max(own, t);
   };
   const defaultShard = options.defaultShard ?? "global:main";
-  // The module-level env source is one per process: this harness's while it is open, the previous one again once it
-  // closes (Prunae, #471), unless a later harness took it meanwhile.
-  let restoreEnv: (() => void) | undefined;
-  if (options.env) {
-    const env = { ...options.env };
-    const mine = () => env;
-    const previous = setEnvSource(mine);
-    restoreEnv = () => {
-      const current = setEnvSource(previous.source, { placeholders: previous.placeholders === true });
-      if (current.source !== mine) setEnvSource(current.source, { placeholders: current.placeholders === true });
-    };
-  }
+  const restoreEnv = options.env ? openHarnessEnv(options.env) : undefined;
   const engines = new Map<string, Engine>();
   /** Each shard's catalog `registeredAt`: the test clock's time of its first touch (deterministic, catalog W23). */
   const touched = new Map<string, number>();

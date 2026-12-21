@@ -14,6 +14,7 @@ import {
   httpAction,
   httpRouter,
   internalMutationGeneric as internalMutation,
+  moduleEnv,
   mutationGeneric as mutation,
   queryGeneric as query,
   unsafeRef,
@@ -491,32 +492,76 @@ describe("convexTest forwards app / triggers / replicas / limits", () => {
 });
 
 describe("emberTest({ env }) and the module-level env", () => {
-  it("serves the harness's env while it is open and gives the source back when it closes (Prunae, #471)", async () => {
-    const { moduleEnv } = await import("@freecorps/ember-server");
-    const env = moduleEnv();
-    const schema = defineSchema({ tables: {} });
-    const before = env.EMBER_TEST_ONLY_VAR;
-    const outer = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "outer" } });
-    expect(env.EMBER_TEST_ONLY_VAR).toBe("outer");
-    const inner = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "inner" } });
-    expect(env.EMBER_TEST_ONLY_VAR).toBe("inner");
-    // A harness without env leaves the source alone.
+  // The active source after each step (Gitar, Prunae, #471): the most recently opened harness still open, else the
+  // source from before the first one (here process.env, where the var is unset).
+  const schema = defineSchema({ tables: {} });
+  const harness = (value: string) => emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: value } });
+  const env = moduleEnv();
+  const active = () => env.EMBER_TEST_ONLY_VAR;
+
+  it("closes in order: B, then A", () => {
+    const a = harness("a");
+    expect(active()).toBe("a");
+    const b = harness("b");
+    expect(active()).toBe("b");
+    // A harness without env leaves the source alone, open or closed.
     emberTest({ schema, modules: {} }).close();
-    expect(env.EMBER_TEST_ONLY_VAR).toBe("inner");
-    inner.close();
-    expect(env.EMBER_TEST_ONLY_VAR).toBe("outer");
-    outer.close();
-    expect(env.EMBER_TEST_ONLY_VAR).toBe(before);
+    expect(active()).toBe("b");
+    b.close();
+    expect(active()).toBe("a");
+    a.close();
+    expect(active()).toBeUndefined();
   });
 
-  it("closing out of order keeps the later harness's source", () => {
-    const schema = defineSchema({ tables: {} });
-    const a = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "a" } });
-    const b = emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: "b" } });
+  it("closes out of order: A, then B (a closed harness's env never comes back)", () => {
+    const a = harness("a");
+    const b = harness("b");
+    expect(active()).toBe("b");
     a.close();
-    return import("@freecorps/ember-server").then(({ moduleEnv }) => {
-      expect(moduleEnv().EMBER_TEST_ONLY_VAR).toBe("b");
-      b.close();
-    });
+    expect(active()).toBe("b");
+    b.close();
+    expect(active()).toBeUndefined();
+    // Three, the middle one first.
+    const x = harness("x");
+    const y = harness("y");
+    const z = harness("z");
+    y.close();
+    expect(active()).toBe("z");
+    z.close();
+    expect(active()).toBe("x");
+    x.close();
+    expect(active()).toBeUndefined();
+  });
+
+  it("closing twice changes nothing the second time", () => {
+    const a = harness("a");
+    const b = harness("b");
+    b.close();
+    expect(active()).toBe("a");
+    b.close();
+    expect(active()).toBe("a");
+    a.close();
+    expect(active()).toBeUndefined();
+    a.close();
+    expect(active()).toBeUndefined();
+    // A new harness after a double close still works.
+    const c = harness("c");
+    expect(active()).toBe("c");
+    c.close();
+    expect(active()).toBeUndefined();
+  });
+
+  it("[Symbol.dispose] (using) closes it as close() does", () => {
+    const outer = harness("outer");
+    {
+      using inner = harness("inner");
+      expect(active()).toBe("inner");
+      void inner;
+    }
+    expect(active()).toBe("outer");
+    outer[Symbol.dispose]();
+    expect(active()).toBeUndefined();
+    outer.close();
+    expect(active()).toBeUndefined();
   });
 });
