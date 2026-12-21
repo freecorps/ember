@@ -4,7 +4,7 @@ Status: **Accepted**, with the decisions of §16. This is design only. The code 
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
-The protocol is checked by an exhaustive model in `packages/auth/test/commands-model/` (§14), which runs in CI's `test (auth models)` row.
+The protocol is checked by an exhaustive model in `packages/auth/test/commands-model/` (§14), which runs in CI's own `test (auth commands model 1/2)` and `2/2` jobs.
 
 ## 1. Summary
 
@@ -176,7 +176,10 @@ It is applied at least once, because the app shard deletes the row only in the t
 **So every target refuses an old command.** Each try carries the command's issuance time (`created_at`, §4.1). A target, D or holder, that has no `seen` entry for the command and finds it older than **24 days** (the retention minus a 7-day margin) answers the terminal `CommandExpired`, cached, and never applies it.
 - Every `seen` entry of a command is written after its issuance, so it lives at least until day 31 of the command's life. From day 24 every target refuses it, so no target ever finds a command's entry expired and treats it as new.
 - The 7-day margin covers the clocks of the app shard that stamped the command and of the target that checks it, and calls in flight across the cutoff. A larger margin fails more slow commands; a smaller one leaves less room.
-- `CommandExpired` claims only that this delivery applied nothing: an earlier delivery may have applied the command, and its stored result is gone. The app reads the row to know.
+- `CommandExpired` claims only that this delivery applied nothing: an earlier delivery may have applied the command, and its stored result is gone. **After `CommandExpired` the outcome is unknown**, and the command system has no signal left that settles it:
+  - the command's row is deleted in the transaction that records the `CommandExpired` result, like every answered row (§4.3);
+  - an earlier delivery's `onComplete`, if one ran, was erased by the same app-shard restore that made the re-send possible, or never ran because its answer was lost.
+  - The app re-checks its own view of the effect: the Auth state the command would have changed (the user, organization or member, through its org shard's Auth replica where it has one, or `ctx.authAdmin`'s reads from an action), and its own domain state that depends on it. `onComplete` gets the code so the app can do that, not a verdict.
 - A command never delivered within 24 days (its target down that long, or its pair stuck behind a head) fails with `CommandExpired` and is never applied. §17 lists it.
 - Model C's job `expiry` has a clock, the retention sweep and the cutoff; its seed `noAgeCheck` is the scenario above (§14.1).
 
@@ -447,9 +450,9 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 
 ## 14. The model (`packages/auth/test/commands-model/`)
 
-Four models over one BFS checker (`checker.ts`). Each runs in CI's `test (auth models)` row, through `bun run --cwd packages/auth test:model`, like the lineage model. Every state of each job is explored. Invariants are checked after each step. The final invariants are checked from every state by a deterministic completion with every fault off. Every seeded bug is caught.
+Four models over one BFS checker (`checker.ts`). They run through `bun run --cwd packages/auth test:model:commands` (`vitest.commands-model.config.ts`), in CI jobs of their own, gated on the model's paths (`AUTH_COMMANDS_MODEL_PATHS` in `scripts/ci-changes.mjs`) and split by file with `EMBER_COMMANDS_MODEL_PART`: part 1 is the two redirect files, part 2 every other file. Every state of each job is explored. Invariants are checked after each step. The final invariants are checked from every state by a deterministic completion with every fault off. Every seeded bug is caught.
 
-The seven test files take about 77 s of wall time on the dev laptop, and about 255 s of CPU time in total.
+The seven test files take about 77 s of wall time on the dev laptop, and about 255 s of CPU time in total. A CI runner is about three times slower: there `commands-redirect.test.ts` alone took 175 s, which is why the model is not in the `test (auth models)` job, and why it is split in two.
 
 ### 14.1 Model C: command delivery (`commands.ts`)
 
