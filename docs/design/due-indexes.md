@@ -589,7 +589,7 @@ the deploy in the seconds its route takes to change, if the walk that would have
 its secrets, not only of its code, and deploys it at once ([Versions and
 deployments](https://developers.cloudflare.com/workers/versions-and-deployments/),
 [Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)). So after `ember env set` or `ember env rm`
-of a secret, `ember keys rotate`, `wrangler secret put`, or a deploy that itself wrote `EMBER_AUTH_JWKS` after its upload
+of a secret, `ember keys rotate`, `ember auth shards restore-place-key`, `wrangler secret put`, or a deploy that itself wrote `EMBER_AUTH_JWKS` after its upload
 (the first with embedded auth), the running version is not the one the row names, and the next deploy of a schema with
 `.due()` arms every shard again. The version alone does not say whether only a secret changed, so the walk is the safe
 answer; it is slow on a large environment (100,000 shards: about 33 minutes at 50/s). Several secrets changed between two
