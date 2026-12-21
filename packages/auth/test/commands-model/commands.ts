@@ -21,7 +21,7 @@
  * shard (another applier of the same command won the race): the one way a permanent failure can contradict the
  * command's own result. Its transaction checks `seen` again and answers the stored result. A transient failure
  * answers `retry` for that command and ends the batch. With `throws`, a commit's transaction may also roll back because
- * the app's own hook threw (`hook`), only where it had found nothing in `seen`; a later transaction (`count`) checks
+ * the app's own hook threw or hung (`hook`), only where it had found nothing in `seen`; a later transaction (`count`) checks
  * `seen` again, counts the throw on that shard, and answers `retry`, or `HookFailed` for good from the HOOKS-th on
  * (§4.4 step 3; the 10 minutes it must also last are not modeled: they only delay it; the count is never cleared here,
  * so nothing rests on the code clearing it with the result). A crash drops the shard's appliers; its SQLite (`seen`,

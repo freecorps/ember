@@ -400,10 +400,50 @@ describe("a database hook that hangs or always throws (§4.4)", () => {
     expect(String(late)).toContain("deadline");
     expect(await usersByEmail(ghost.email)).toEqual([]);
     expect(await usersByEmail(c.data.email)).toEqual([]);
-    // A timeout never ends a command.
-    expect(await failsOf(c.id)).toEqual([]);
+    // A failure of the hook, counted as one it threw; the command still applies once the hook is well.
+    expect(await failsOf(c.id)).toMatchObject([{ n: 1 }]);
     ember.userHook = null;
     expect((await apply([c]))[0]).toMatchObject({ ok: true });
+    expect(await failsOf(c.id)).toEqual([]);
+  });
+
+  it("a hook that always hangs: HookFailed with nothing applied, and the next command is applied", async () => {
+    commandsTest.deadlineMs = 30;
+    const [bad, good] = [createUser(), createUser()];
+    ember.userHook = async (_op, user) => {
+      if (user.email === bad.data!.email) await new Promise(() => {});
+    };
+    const ids = (await issue([bad, good])).map((c) => c.id);
+    await vi.waitFor(async () => expect(Number((await failsOf(ids[0]!))[0]?.n)).toBeGreaterThan(HOOK_FAILED_TRIES), { timeout: 10_000 });
+    expect(await resultsOf(ids)).toEqual([[], []]);
+    await onAuth(`UPDATE "_ember_auth_cmd_hook_fails" SET "since" = "since" - ? WHERE "id" = ?`, HOOK_FAILED_MS, ids[0]!);
+    const [failed, ok] = await settled(ids);
+    expect(failed).toMatchObject({ ok: false, error: { code: "HookFailed", message: expect.stringMatching(/failed \d+ times over 10 minutes: .*deadline/) } });
+    expect(ok).toMatchObject({ ok: true });
+    expect(await usersByEmail(bad.data!.email)).toEqual([]);
+    expect(await usersByEmail(good.data!.email)).toHaveLength(1);
+  });
+
+  it("the app shard's call timing out never counts, however slow the hook, while the command applies", async () => {
+    const slow = createUser();
+    // Past the sender's timeout, within the command's deadline.
+    ember.userHook = async (_op, user) => {
+      if (user.email === slow.data!.email) await sleep(COMMANDS.timeoutMs + 200);
+    };
+    const counted: number[] = [];
+    let calls = 0;
+    commandGate.on = async (call) => {
+      calls++;
+      const out = await call.run();
+      counted.push((await failsOf(call.batch[0]!.id)).length);
+      return out;
+    };
+    const [c] = await issue([slow]);
+    const [r] = await settled([c!.id]);
+    expect(r).toMatchObject({ ok: true });
+    expect(calls).toBeGreaterThan(1);
+    expect(counted.every((n) => n === 0)).toBe(true);
+    expect(await usersByEmail(slow.data!.email)).toHaveLength(1);
   });
 
   it("an after hook past the deadline delays the answer no longer; the command is applied", async () => {
@@ -414,7 +454,11 @@ describe("a database hook that hangs or always throws (§4.4)", () => {
     const [s] = await onAuth(`SELECT "id" FROM "session" WHERE "userId" = ?`, user.id);
     ember.revoke = () => new Promise(() => {});
     try {
-      expect(await apply([wire({ model: "session", op: "delete", where: byId(String(s!.id)) })])).toMatchObject([{ ok: true }]);
+      const c = wire({ model: "session", op: "delete", where: byId(String(s!.id)) });
+      expect(await apply([c])).toMatchObject([{ ok: true }]);
+      // Its effect is committed: nothing is counted against it.
+      expect(await failsOf(c.id)).toEqual([]);
+      expect(await seenOf(c.id)).toHaveLength(1);
     } finally {
       ember.revoke = revoke;
     }
@@ -432,7 +476,7 @@ describe("a database hook that hangs or always throws (§4.4)", () => {
     expect(await resultsOf(ids)).toEqual([[], []]);
     await onAuth(`UPDATE "_ember_auth_cmd_hook_fails" SET "since" = "since" - ? WHERE "id" = ?`, HOOK_FAILED_MS, ids[0]!);
     const [failed, ok] = await settled(ids);
-    expect(failed).toMatchObject({ ok: false, error: { code: "HookFailed", message: expect.stringMatching(/user create\.before database hook of the app threw \d+ times over 10 minutes: synthetic hook bug/) } });
+    expect(failed).toMatchObject({ ok: false, error: { code: "HookFailed", message: expect.stringMatching(/user create\.before database hook of the app failed \d+ times over 10 minutes: synthetic hook bug/) } });
     expect(ok).toMatchObject({ ok: true });
     expect(await usersByEmail(bad.data!.email)).toEqual([]);
     expect(await seenOf(ids[0]!)).toHaveLength(1);
@@ -452,7 +496,7 @@ describe("a database hook that hangs or always throws (§4.4)", () => {
     expect(await usersByEmail(c.data.email)).toEqual([]);
   });
 
-  it("a storage error, a timeout or AUTH_BUSY passed on by a hook never counts; a constraint its own write broke does", async () => {
+  it("a storage error or AUTH_BUSY passed on by a hook never counts; its own fetch's timeout and a constraint its own write broke do", async () => {
     const taken = newUser();
     await apply([wire({ model: "user", op: "create", data: taken })]);
     const db = () => getCurrentAdapter(null as never);
@@ -469,7 +513,7 @@ describe("a database hook that hangs or always throws (§4.4)", () => {
     } finally {
       await onAuth(`ALTER TABLE "passkey_away" RENAME TO "passkey"`);
     }
-    expect(await outcome(async () => Promise.reject(new DOMException("synthetic", "TimeoutError"))), "timeout").toBe(0);
+    expect(await outcome(async () => Promise.reject(new DOMException("synthetic", "TimeoutError"))), "timeout").toBe(1);
     expect(await outcome(async () => Promise.reject(new APIError("SERVICE_UNAVAILABLE", { code: AUTH_BUSY, message: "busy" }))), "busy").toBe(0);
     expect(await outcome(async () => (await db()).create({ model: "user", data: taken })), "constraint").toBe(1);
     expect(await outcome(async () => Promise.reject(new APIError("BAD_GATEWAY", { message: "5xx" }))), "5xx").toBe(1);

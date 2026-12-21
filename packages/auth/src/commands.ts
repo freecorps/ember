@@ -11,10 +11,11 @@
  *    `CommandExpired`; what this slice refuses (below) → its permanent result.
  * 2. **Commit**, one transaction: `seen` again (another call carrying the row may have committed meanwhile), the
  *    effect through the adapter, `seen` written.
- * 3. **A transient failure** answers `retry` and ends the batch (the alarm backs the command off). An error the app's
- *    own database hook threw is one too, and it is counted here: once a command failed that way 10 times and for 10
- *    minutes it becomes the permanent `HookFailed`, so a hook that always throws does not hold its pair until the
- *    cutoff. Only what a hook threw counts: a storage error, a timeout, `AUTH_BUSY` or a call lost never ends a command.
+ * 3. **A transient failure** answers `retry` and ends the batch (the alarm backs the command off). An app's own
+ *    `before` hook that threw, or was still running at the command's deadline, is one too, and it is counted here: once
+ *    a command failed that way 10 times and for 10 minutes it becomes the permanent `HookFailed`, so a hook that always
+ *    throws or hangs does not hold its pair (and, 8 s a try, the DO's gate) until the cutoff. Nothing else counts: a
+ *    storage error, `AUTH_BUSY`, a reset of the DO, or the app shard's call failing or timing out never ends a command.
  * 4. **A permanent failure** is written to `seen` in a transaction of its own that checks `seen` first; with nothing
  *    there and the command past the cutoff, it answers `CommandExpired` instead (its own result may have expired), so
  *    a command never reports its own effect as a failure (model C/U seed `failNoRecheck`).
@@ -33,7 +34,6 @@ import { isAPIError } from "better-auth/api";
 import { getAuthTables, getWithHooks } from "better-auth/db";
 import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransaction } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import type { AuthCommandModelName } from "@freecorps/ember-server";
 import { hiddenFieldsOf } from "./hidden.ts";
 import type { CapturedHooks, DatabaseHooksEntry } from "./plugin-hooks.ts";
 import { AUTH_BUSY } from "./shards/reservations.ts";
@@ -65,19 +65,11 @@ const OPS = new Set(["create", "update", "delete", "deleteMany"]);
 /**
  * The models a command may write (§7.1, decision 18): an allowlist, so a plugin's table that carries credentials
  * (`account`, `verification`, `twoFactor`, `jwks`, `passkey`, `apikey`, `deviceCode`, one not written yet) is refused
- * without being named here. Complete by type: every name of `ctx.authCommands` and no other.
+ * without being named here. `@freecorps/ember-server`'s `AuthCommandModelName`, kept local (this package does not depend
+ * on the engine): `test/node/command-models.test.ts` holds them equal.
  */
-const COMMAND_MODELS: Readonly<Record<AuthCommandModelName, true>> = {
-  user: true,
-  session: true,
-  organization: true,
-  member: true,
-  invitation: true,
-  team: true,
-  teamMember: true,
-  organizationRole: true,
-  subscription: true,
-};
+export const COMMAND_MODELS = ["user", "session", "organization", "member", "invitation", "team", "teamMember", "organizationRole", "subscription"] as const;
+const COMMAND_MODEL_SET: ReadonlySet<string> = new Set(COMMAND_MODELS);
 /** A session's identity: setting one by command would mint a session, which no source may do (§7.3). */
 const SESSION_IDENTITY = ["token", "userId"];
 const SEEN_PRUNE_BATCH = 100;
@@ -86,14 +78,14 @@ const SEEN_PRUNE_BATCH = 100;
  * platform resets a DO whose transaction still holds the input gate.
  */
 export const COMMAND_DEADLINE_MS = 8_000;
-/** `HookFailed` (§4.4 step 3): a command whose hook threw this many times, over at least this long. */
+/** `HookFailed` (§4.4 step 3): a command whose hook threw or hung this many times, over at least this long. */
 export const HOOK_FAILED_TRIES = 10;
 export const HOOK_FAILED_MS = 10 * 60_000;
 
 export const SEEN_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_auth_cmd_seen" ("source" TEXT NOT NULL, "id" TEXT NOT NULL, "result" TEXT NOT NULL, "rr" INTEGER NOT NULL DEFAULT 0, "at" INTEGER NOT NULL, PRIMARY KEY ("source", "id")) STRICT`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_cmd_seen_at" ON "_ember_auth_cmd_seen" ("at")`,
-  // Commands without a result yet whose hook threw: how often, since when, and the last time (for the prune).
+  // Commands without a result yet whose hook failed: how often, since when, and the last time (for the prune).
   `CREATE TABLE IF NOT EXISTS "_ember_auth_cmd_hook_fails" ("source" TEXT NOT NULL, "id" TEXT NOT NULL, "n" INTEGER NOT NULL, "since" INTEGER NOT NULL, "at" INTEGER NOT NULL, PRIMARY KEY ("source", "id")) STRICT`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_cmd_hook_fails_at" ON "_ember_auth_cmd_hook_fails" ("at")`,
 ];
@@ -146,8 +138,8 @@ interface Try {
   deadline: number;
   /** The deadline passed while a hook ran: the transaction rolls back, and the hook left behind writes nothing more. */
   dead: boolean;
-  /** What a hook threw (its own object, rethrown as is). */
-  hookThrew: { error: unknown; by: string } | null;
+  /** What a `before` hook threw (its own object, rethrown as is), or the deadline's error while it ran. */
+  hookFailure: { error: unknown; by: string } | null;
   /** The adapter failed on its own (no broken constraint, no wrong call): a storage error, whoever reports it. */
   storageFailed: boolean;
 }
@@ -170,7 +162,7 @@ async function withinDeadline(t: Try, by: string, run: () => Promise<unknown>): 
   }
 }
 
-/** The hooks of `model`, each noting what it throws and bounded by the try's deadline. */
+/** The hooks of `model`, each `before` noting how it fails, all bounded by the try's deadline. */
 function watchHooks(entries: readonly DatabaseHooksEntry[], model: string, t: Try): DatabaseHooksEntry[] {
   return entries.flatMap(({ source, hooks }) => {
     const of = (hooks as Record<string, ModelHooks | undefined>)[model];
@@ -189,19 +181,23 @@ function watchHooks(entries: readonly DatabaseHooksEntry[], model: string, t: Tr
                     try {
                       return await before(...args);
                     } catch (error) {
-                      if (!t.dead) t.hookThrew = { error, by: by("before") };
+                      if (!t.dead) t.hookFailure = { error, by: by("before") };
                       throw error;
                     }
                   });
                 } catch (e) {
-                  // Not the hook's own error: the deadline's.
-                  if (!t.hookThrew) t.dead = true;
+                  // Not the hook's own error: the deadline's, a failure of the hook all the same.
+                  if (!t.hookFailure) {
+                    t.dead = true;
+                    t.hookFailure = { error: e, by: by("before") };
+                  }
                   throw e;
                 }
               },
             }
           : {}),
-        // Queued by Better Auth until the commit: it can only delay the answer, so past the deadline it is left running.
+        // Queued by Better Auth until the commit: it can only delay the answer, so past the deadline it is left running,
+        // and nothing it does is the command's failure.
         ...(after ? { after: (...args) => withinDeadline(t, by("after"), async () => after(...args)) } : {}),
       };
     }
@@ -271,9 +267,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
   };
 
   /**
-   * §4.4 step 3: the app's hook threw. Counted in a transaction of its own (the command's rolled back), which reads
-   * `seen` first as step 4 does: `HookFailed` never contradicts an effect another call committed. The count is this Auth
-   * DO's: a restored app shard sends the command again and goes on from it, a restored Auth DO goes back with `seen`.
+   * §4.4 step 3: the app's hook threw or hung. Counted in a transaction of its own (the command's rolled back), which
+   * reads `seen` first as step 4 does: `HookFailed` never contradicts an effect another call committed. The count is this
+   * Auth DO's: a restored app shard sends the command again and goes on from it, a restored Auth DO goes back with `seen`.
    */
   const hookFailed = (source: string, c: AuthCommandIn, by: string, message: string): AuthCommandOut =>
     transactionSync(() => {
@@ -288,15 +284,15 @@ export function createCommandApplier(deps: CommandApplierDeps) {
         .toArray()[0]!;
       const n = Number(row.n);
       const forMs = at - Number(row.since);
-      if (n >= HOOK_FAILED_TRIES && forMs >= HOOK_FAILED_MS) return fail(source, c, "HookFailed", `${by} threw ${n} times over ${Math.floor(forMs / 60_000)} minutes: ${message}`.slice(0, 1000));
-      return { id: c.id, retry: `${by} threw (try ${n}): ${message}`.slice(0, 500) };
+      if (n >= HOOK_FAILED_TRIES && forMs >= HOOK_FAILED_MS) return fail(source, c, "HookFailed", `${by} failed ${n} times over ${Math.floor(forMs / 60_000)} minutes: ${message}`.slice(0, 1000));
+      return { id: c.id, retry: `${by} failed (try ${n}): ${message}`.slice(0, 500) };
     });
 
   /** What slice 1 refuses before any write (§7's interim, §15 rows 2 and 3). */
   const refusal = (options: BetterAuthOptions, source: string, c: AuthCommandIn): Permanent | null => {
     if (deps.sharded) return new Permanent("CommandNotRoutable", "commands at N > 1 Auth shards land with #235 slice 2");
     if (source !== SYSTEM_SOURCE) return new Permanent("CommandRefused", `only ${SYSTEM_SOURCE} sends Auth commands until #235's tenant checks (slice 3)`);
-    if (!Object.hasOwn(COMMAND_MODELS, c.model)) return new Permanent("CommandRefused", `${c.model} rows are never written by command (only ${Object.keys(COMMAND_MODELS).join(", ")})`);
+    if (!COMMAND_MODEL_SET.has(c.model)) return new Permanent("CommandRefused", `${c.model} rows are never written by command (only ${COMMAND_MODELS.join(", ")})`);
     if (c.model === "session" && c.op === "create") return new Permanent("CommandRefused", "sessions are never created by command");
     if (c.model === "session" && c.op === "update" && ["activeOrganizationId", "activeTeamId"].some((f) => c.data[f] !== undefined && c.data[f] !== null)) {
       return new Permanent("CommandRefused", "a session's active organization or team is set through set-active's checks (#235 slice 3); a command may only clear it");
@@ -413,12 +409,12 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const body = (e as { body?: { code?: unknown; message?: unknown } }).body;
       return { permanent: true, code: typeof body?.code === "string" ? body.code : "CommandRefused", message: typeof body?.message === "string" ? body.message : message };
     }
-    // What a hook threw, a constraint its own write broke included: the hook's failure, never the command's `Conflict`.
-    // Not counted when it only passes on what no hook can help (§4.4 step 3).
-    if (t.hookThrew) {
+    // What a hook threw, a constraint its own write broke or its own fetch's timeout included, or the deadline it ran
+    // into: the hook's failure, never the command's `Conflict`. Not counted when it only passes on what no hook can help
+    // (§4.4 step 3).
+    if (t.hookFailure) {
       const busy = isAPIError(e) && (e as { body?: { code?: unknown } }).body?.code === AUTH_BUSY;
-      const timeout = (e as { name?: unknown } | null | undefined)?.name === "TimeoutError";
-      return { permanent: false, message, ...(busy || timeout || t.storageFailed ? {} : { hook: t.hookThrew.by }) };
+      return { permanent: false, message, ...(busy || t.storageFailed ? {} : { hook: t.hookFailure.by }) };
     }
     const unique = /UNIQUE constraint failed: ([\w."]+)/.exec(message);
     if (unique) {
@@ -478,7 +474,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
         }
         await commandsTest.afterPrepare?.(source, c.id);
         // 2. Commit: `seen` again, the effect, `seen` written, in one transaction.
-        const t: Try = { deadline: 0, dead: false, hookThrew: null, storageFailed: false };
+        const t: Try = { deadline: 0, dead: false, hookFailure: null, storageFailed: false };
         try {
           const committed = async (): Promise<Stored> => {
             t.deadline = Date.now() + (commandsTest.deadlineMs ?? COMMAND_DEADLINE_MS);
@@ -503,7 +499,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
           }
           const k = classify(c, e, t);
           if (!k.permanent) {
-            // 3. Transient: `retry`, and the batch ends here (the pair is a FIFO), unless a hook threw once too often.
+            // 3. Transient: `retry`, and the batch ends here (the pair is a FIFO), unless a hook failed once too often.
             const answer: AuthCommandOut = k.hook ? hookFailed(source, c, k.hook, k.message) : { id: c.id, retry: k.message.slice(0, 500) };
             out.push(answer);
             if ("retry" in answer) break;
