@@ -477,6 +477,18 @@ export class DueStore {
   }
 }
 
+/**
+ * The handler's result as a lease (§8.2, `DueResult`): `{ leaseJob }` naming a job this transaction scheduled, or
+ * null (nothing, `null`, or any other value: other fields are ignored). A `leaseJob` that is not such a job throws
+ * `DueLeaseInvalid` (the batch fails, like a throw).
+ */
+export function dueLeaseOf(value: unknown, scheduled: ReadonlyArray<{ id: string }>): string | null {
+  if (typeof value !== "object" || value === null || !("leaseJob" in value)) return null;
+  const job = (value as { leaseJob: unknown }).leaseJob;
+  if (typeof job === "string" && scheduled.some((j) => j.id === job)) return job;
+  throw Object.assign(new Error(`a due handler returned { leaseJob: ${JSON.stringify(job)} }, which is not a job it scheduled in its transaction`), { code: "DueLeaseInvalid" });
+}
+
 /** Whether a write left the row's due tuple (the `where` fields and the due field) as it was. */
 export function sameDueFields(b: Pick<DueBinding, "dueFields">, before: Doc, after: Doc): boolean {
   for (const f of b.dueFields) if (!sameValue(fieldOf(before, f), fieldOf(after, f))) return false;
