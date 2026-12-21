@@ -24,7 +24,7 @@ export const errors = defineErrors({
   NoteTooLong: { data: v.any() /* refine */, message: messageOf("NoteTooLong") },
   /** from "TEAM_NOT_FOUND": lib/teams.ts:21 */
   TeamNotFound: { data: v.any() /* refine */, message: messageOf("TeamNotFound") },
-  /** from "UNAUTHENTICATED": lib/auth.ts:17 */
+  /** from "UNAUTHENTICATED": lib/auth.ts:17, lib/session.ts:16 */
   Unauthenticated: { data: v.any() /* refine */, message: messageOf("Unauthenticated") },
   /** ConvexError without a code (data: the original payload): notes.ts:62 */
   AppError: { data: v.any() /* refine */, message: messageOf("AppError") },

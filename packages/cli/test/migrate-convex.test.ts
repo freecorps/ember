@@ -2,6 +2,7 @@
 // tests) converts to the golden tree in test/fixtures/convex-app/expected; the result passes `ember codegen` and
 // `tsc --noEmit` except where the report says a human must decide; converted functions behave in `emberTest`; and
 // the single rewrites hold on small snippets. `UPDATE_GOLDEN=1` rewrites the golden tree.
+import { createHash, createHmac } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -116,7 +117,7 @@ describe("ember migrate convex: the fixture app", () => {
   it("runs the converted functions in emberTest", async () => {
     const load = async (p: string) => (await import(pathToFileURL(join(out, p)).href)) as Record<string, unknown>;
     const schema = (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>;
-    const modules = { notes: await load("notes.ts"), files: await load("files.ts"), jobs: await load("jobs.ts"), maintenance: await load("maintenance.ts"), patterns: await load("patterns.ts"), triggers: await load("triggers.ts") };
+    const modules = { notes: await load("notes.ts"), files: await load("files.ts"), jobs: await load("jobs.ts"), maintenance: await load("maintenance.ts"), patterns: await load("patterns.ts"), twins: await load("twins.ts"), triggers: await load("triggers.ts") };
     const t = emberTest({ schema, modules });
     const { teamId } = await t.run((ctx) => {
       const userId = ctx.db.insert("users", { name: "Ana", tokenIdentifier: "ana" });
@@ -160,6 +161,17 @@ describe("ember migrate convex: the fixture app", () => {
     };
     expect(await fail(ana.mutation(api.notes.create, { teamId, body: "x".repeat(501) }))).toEqual({ code: "NoteTooLong", data: "NOTE_TOO_LONG" });
     expect(await fail(t.mutation(api.notes.create, { teamId, body: "hi" }))).toEqual({ code: "Unauthenticated", data: { code: "UNAUTHENTICATED", message: "Sign in first" } });
+
+    // twins.ts (#238 items 5 and 7): the synchronous copies of the mixed-ctx helpers and sha256/hmacSha256 give what
+    // the async helpers and WebCrypto gave (checked against node:crypto).
+    expect(await ana.query(api.twins.whoami, {})).toBe("ana");
+    expect(await t.query(api.twins.whoami, {})).toBeNull();
+    expect(await ana.mutation(api.twins.stamp, { id })).toEqual({
+      hash: createHash("sha256").update("ana").digest("hex"),
+      mac: createHmac("sha256", "fixture-secret").update("hello").digest("base64"),
+    });
+    expect(await t.run((ctx) => (ctx.db.get(id) as { views: bigint }).views)).toBe(2n);
+    expect(await fail(t.mutation(api.twins.stamp, { id }))).toEqual({ code: "Unauthenticated", data: "UNAUTHENTICATED" });
     expect(await fail(ana.mutation(api.notes.create, { teamId, body: "  " }))).toEqual({ code: "AppError", data: "empty note from Ana" });
   });
 
@@ -288,21 +300,26 @@ export async function viaLib(ctx: QueryCtx) {
   return await lookup(doc);
 }
 export async function both(ctx: QueryCtx | ActionCtx) {
+  await fetch("https://example.com");
   return await ctx.runQuery("x" as never);
 }
 export const q = query(async (ctx) => {
   const rows = await Promise.allSettled([ctx.db.query("t").collect()]);
   return rows.length;
 });
+export const viaBoth = query(async (ctx) => await both(ctx));
 export const act = action(async (ctx) => await ctx.runQuery("x" as never));
 `,
     });
     const text = r.outputs["a.ts"] ?? "";
     expect(text).toContain("export async function viaLib(ctx: QueryCtx) {\n  const doc = await ctx.db"); // untouched
     expect(text).toContain("export const act = action(async (ctx) => await ctx.runQuery");
+    expect(text).toContain("export async function both(ctx: QueryCtx | ActionCtx) {\n  await fetch"); // untouched, no copy
+    expect(text).not.toContain("bothSync");
     const codes = r.findings.map((f) => `${f.code}:${f.severity}`);
     expect(codes).toEqual(expect.arrayContaining(["mixed-io:manual", "mixed-ctx:manual", "async-handler:manual"]));
     expect(r.findings.find((f) => f.code === "mixed-io")!.message).toContain("lookup(doc)");
+    expect(r.findings.find((f) => f.code === "mixed-ctx")!.message).toContain("would still be async because it awaits `fetch`");
   });
 
   it("converts convex-helpers customQuery({ args, input }) into .use({ args, handler })", () => {
