@@ -848,9 +848,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             .toArray() as unknown as OutboxRow[];
         }
       }
-      // Org data a request wrote (journaled by the triggers in its transaction): deliver it now, not at the next alarm.
+      // Org data a request or an Auth command (#235) wrote (journaled by the triggers in its transaction): deliver it now,
+      // not at the next alarm.
       if (reader) {
-        for (const name of ["fetch", "handle", "api", "importAuthTables", "importUsers", "adminRevoke"]) {
+        for (const name of ["fetch", "handle", "api", "importAuthTables", "importUsers", "adminRevoke", "applyCommands"]) {
           const orig = (Auth.prototype as Record<string, unknown>)[name];
           if (typeof orig !== "function") continue;
           Object.defineProperty(WithOutbox.prototype, name, {

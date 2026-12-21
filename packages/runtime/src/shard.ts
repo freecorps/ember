@@ -5131,6 +5131,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let committed: { v: number; changes: RowChange[] } | null = null;
     const at = Date.now();
     let points: Parameters<Shard["emitAfterCommit"]>[1] = [];
+    // #235: a job wrote Auth commands. Noted once the transaction committed: a rollback takes their tables away again.
+    let cmds = false;
     try {
       committed = this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
@@ -5152,7 +5154,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               if (i < jobs.length - 1 && r.scheduled.some((j) => j.runAt <= lastRunAt)) throw new BatchCut(i + 1);
               this.limitAdvice(job.fn as string, r.usage);
               all.push(...r.changes);
-              if (r.authCommands) this.authCommandsWritten();
+              if (r.authCommands) cmds = true;
               for (const j of r.scheduled) this.insertJob({ jobId: j.id, fn: j.fn, args: j.args, kind: j.kind, runAt: j.runAt });
               for (const id of r.cancelled ?? []) this.cancelRow(id);
               this.succeedJob(job);
@@ -5185,6 +5187,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (committed) this.applyRing();
     else this.ringPending = null;
     if (committed) {
+      if (cmds) this.authCommandsWritten();
       if (committed.changes.length) this.lastWrite = Date.now();
       this.version = committed.v;
       this.publish(committed.v, committed.changes);
@@ -5197,6 +5200,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let committed: { v: number; changes: RowChange[] } | null = null;
     const at = Date.now();
     let jobPoint: Parameters<Shard["emitAfterCommit"]>[1][number] | null = null;
+    let cmds = false;
     try {
       // The job, its effects and its state update share one transaction (alarm writes are never rolled back: R5).
       committed = this.driver.transaction(() => {
@@ -5211,7 +5215,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           return null;
         }
         const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []);
-        if (r.authCommands) this.authCommandsWritten();
+        if (r.authCommands) cmds = true;
         this.succeedJob(job);
         return { v, changes: r.changes };
       });
@@ -5223,6 +5227,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (committed) this.applyRing();
     else this.ringPending = null;
     if (committed) {
+      if (cmds) this.authCommandsWritten();
       if (committed.changes.length) this.lastWrite = Date.now();
       this.version = committed.v;
       this.publish(committed.v, committed.changes);
@@ -5257,7 +5262,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.cmdTables;
   }
 
-  /** #235: a commit wrote Auth commands (their tables exist, their pair is due): the alarm reads them again. */
+  /**
+   * #235: a commit wrote Auth commands (their tables exist, their pair is due): the alarm reads them again. Only after
+   * the commit: set inside a transaction that rolls back, `cmdTables` would name tables that are gone.
+   */
   private authCommandsWritten(): void {
     this.cmdTables = true;
     this.nextCmdAt = undefined;
@@ -5272,18 +5280,34 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * #235 (docs/design/auth-commands.md §4.3): every pair whose head is due gets one call, the pairs side by side (one
-   * pair's failing Auth shard delays no other). Never throws: a failed call backs its pair off.
+   * pair's failing Auth shard delays no other, nor its stuck warning). Never rejects: a failed call backs its pair off,
+   * and so does an answer that could not be recorded (its rows are sent again, §5.4).
    */
   private async authCommandsTurn(): Promise<void> {
-    const now = Date.now();
-    const due = cmdPairs(this.driver).filter((p) => p.dueAt <= now);
-    if (due.length) await Promise.all(due.map((p) => this.sendAuthCommands(p.target)));
-    this.nextCmdAt = undefined;
-    for (const s of cmdStuck(this.driver, Date.now())) {
-      const k = `${s.target}:${s.since}`;
-      if (this.cmdStuckWarned.has(k) || this.cmdStuckWarned.size >= 64) continue;
-      this.cmdStuckWarned.add(k);
-      console.warn(`ember: stuckAuthCommands: the commands to Auth shard ${s.target} have been failing since ${new Date(s.since).toISOString()} (head ${s.head}; retried, never parked): ${s.error ?? "?"}`);
+    try {
+      const now = Date.now();
+      const due = cmdPairs(this.driver).filter((p) => p.dueAt <= now);
+      await Promise.all(due.map((p) => this.sendAuthCommands(p.target).catch((e: unknown) => this.authCommandsFailed(p.target, e))));
+      for (const s of cmdStuck(this.driver, Date.now())) {
+        const k = `${s.target}:${s.since}`;
+        if (this.cmdStuckWarned.has(k) || this.cmdStuckWarned.size >= 64) continue;
+        this.cmdStuckWarned.add(k);
+        console.warn(`ember: stuckAuthCommands: the commands to Auth shard ${s.target} have been failing since ${new Date(s.since).toISOString()} (head ${s.head}; retried, never parked): ${s.error ?? "?"}`);
+      }
+    } catch (e) {
+      console.error("ember: the Auth commands turn failed", e);
+    } finally {
+      this.nextCmdAt = undefined;
+    }
+  }
+
+  /** #235: one pair's send threw (its answer could not be recorded, §4.3): backed off as a failed call. */
+  private authCommandsFailed(target: number, e: unknown): void {
+    console.error(`ember: the commands to Auth shard ${target} could not be sent or recorded (retried)`, e);
+    try {
+      this.driver.transaction(() => cmdCallFailed(this.driver, target, errInfo(e, "internal").message, Date.now(), (a) => this.cmdBackoff(a)));
+    } catch (again) {
+      console.error(`ember: the backoff of Auth shard ${target}'s commands could not be written`, again);
     }
   }
 
@@ -5524,6 +5548,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private applyInboxRow(row: InboxRow): void {
     this.warmAll();
     let committed: { v: number; changes: RowChange[] } | null = null;
+    let cmds = false;
     const { event, user, key } = row.args;
     try {
       committed = this.driver.transaction(() => {
@@ -5534,7 +5559,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           return null;
         }
         const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []);
-        if (r.authCommands) this.authCommandsWritten();
+        if (r.authCommands) cmds = true;
         inboxApplied(this.driver, row, Date.now());
         return { v, changes: r.changes };
       });
@@ -5545,6 +5570,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (committed) {
       this.applyRing();
+      if (cmds) this.authCommandsWritten();
       if (committed.changes.length) this.lastWrite = Date.now();
       this.version = committed.v;
       this.publish(committed.v, committed.changes);
@@ -5826,6 +5852,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.resetAlarmCache();
     this.alarmBudget = invocationBudget();
     let ran = 0;
+    let commands: Promise<void> | undefined;
     try {
       if (this.refused) {
         // Runtime tables of a newer runtime: the alarm that fired was theirs (jobs, leases, maintenance). It is armed
@@ -5881,7 +5908,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         }
       }
       if (this.cfg.auth?.appSync) await this.authInboxTurn();
-      if (this.hasAuthCommands()) await this.authCommandsTurn();
+      // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
+      // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
+      if (this.hasAuthCommands()) commands = this.authCommandsTurn();
       const maint = this.getMeta("next_maint");
       if (maint !== null && Number(maint) <= Date.now()) await this.maintenance();
       await this.filesGc();
@@ -5901,6 +5930,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       console.error("ember: alarm failed", e);
     }
+    // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
+    if (commands) await commands;
     this.alarmBudget = null;
     this.lastArmed = undefined;
     this.resetAlarmCache();

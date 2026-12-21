@@ -3,7 +3,7 @@
 //
 // - **Rows**: `ctx.authCommands` writes them to `_ember_auth_commands` in the mutation's transaction (server
 //   `auth-commands.ts`), one FIFO per (this shard, Auth shard) pair, in `seq` order.
-// - **Send**: the alarm sends a pair's first `batch` rows (32) as one `applyCommands(source, rows)` call, one call per
+// - **Send**: the alarm sends a pair's first `batch` rows (32, or 1 MiB of them) as one `applyCommands(source, rows)` call, one call per
 //   pair at a time. A call past its timeout (10 s) is a failed call: its rows are sent again and the Auth shard
 //   answers them from `seen` (§5).
 // - **Record** (`cmdRecord`): the answer, one result per command up to the first `retry`, in ONE transaction. A result
@@ -19,6 +19,8 @@ type Sql = Pick<SqlDriver, "exec">;
 
 /** Commands per call (§4.3). */
 export const AUTH_COMMANDS_BATCH = 32;
+/** The `where` and `data` bytes of one call, at most (a call carries one row whatever its size): far below the RPC's 32 MiB. */
+export const AUTH_COMMANDS_BATCH_BYTES = 1024 * 1024;
 /** A call not answered within this is a failed call (§4.3). */
 export const AUTH_COMMANDS_TIMEOUT_MS = 10_000;
 export const AUTH_COMMANDS_BACKOFF_BASE_MS = 1000;
@@ -66,13 +68,20 @@ export function cmdTablesExist(sql: Sql): boolean {
   return sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_commands'`).rows.length > 0;
 }
 
-/** Each pair: its head and when it is due, the later of its head's own backoff and the pair's call backoff. */
+/**
+ * Each pair: its head and when it is due, the later of its head's own backoff and the pair's call backoff. Read after
+ * every commit that wrote a command, so it looks up each pair's first row through the `(target, seq)` index and never
+ * scans the rows behind it: a constant number of reads per pair, however many commands wait.
+ */
 export function cmdPairs(sql: Sql): Array<{ target: number; head: string; dueAt: number }> {
   return sql
     .exec(
-      `SELECT h."target" AS target, c."id" AS head, MAX(c."next_at", COALESCE(p."next_at", 0)) AS due ` +
-        `FROM (SELECT "target", MIN("seq") AS seq FROM "_ember_auth_commands" WHERE "target" IS NOT NULL GROUP BY "target") h ` +
-        `JOIN "_ember_auth_commands" c ON c."seq" = h.seq LEFT JOIN "_ember_auth_cmd_pairs" p ON p."target" = h."target"`,
+      `WITH RECURSIVE h(target) AS (` +
+        `SELECT (SELECT "target" FROM "_ember_auth_commands" WHERE "target" IS NOT NULL ORDER BY "target" LIMIT 1) ` +
+        `UNION ALL SELECT (SELECT c."target" FROM "_ember_auth_commands" c WHERE c."target" > h.target ORDER BY c."target" LIMIT 1) FROM h WHERE h.target IS NOT NULL) ` +
+        `SELECT h.target AS target, c."id" AS head, MAX(c."next_at", COALESCE(p."next_at", 0)) AS due FROM h ` +
+        `CROSS JOIN "_ember_auth_commands" c ON c."seq" = (SELECT f."seq" FROM "_ember_auth_commands" f WHERE f."target" = h.target ORDER BY f."seq" LIMIT 1) ` +
+        `LEFT JOIN "_ember_auth_cmd_pairs" p ON p."target" = h.target WHERE h.target IS NOT NULL`,
     )
     .rows.map((r) => ({ target: Number(r.target), head: String(r.head), dueAt: Number(r.due) }));
 }
@@ -84,15 +93,20 @@ export function cmdNextAt(sql: Sql): number | null {
   return at;
 }
 
-/** A pair's first `limit` rows, in `seq` order. */
-export function cmdBatch(sql: Sql, target: number, limit: number): CmdRow[] {
-  return sql
+/** A pair's first rows, in `seq` order: at most `limit`, and as many as hold `maxBytes` of `where` and `data` (at least one). */
+export function cmdBatch(sql: Sql, target: number, limit: number, maxBytes = AUTH_COMMANDS_BATCH_BYTES): CmdRow[] {
+  let bytes = 0;
+  const rows = sql
     .exec(
-      `SELECT "seq", "id", "target", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at", "retry_since" FROM "_ember_auth_commands" WHERE "target" = ? ORDER BY "seq" LIMIT ?`,
+      `SELECT "seq", "id", "target", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at", "retry_since", LENGTH(CAST("where" AS BLOB)) + LENGTH(CAST("data" AS BLOB)) AS bytes FROM "_ember_auth_commands" WHERE "target" = ? ORDER BY "seq" LIMIT ?`,
       target,
       limit,
     )
-    .rows.map((r) => ({
+    .rows;
+  const cut = rows.findIndex((r) => (bytes += Number(r.bytes)) > maxBytes);
+  return rows
+    .slice(0, cut < 0 ? rows.length : Math.max(cut, 1))
+    .map((r) => ({
       seq: Number(r.seq),
       id: String(r.id),
       target: Number(r.target),
