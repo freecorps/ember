@@ -58,6 +58,9 @@ export function tenantModel(seed: TenantSeed = {}): Model<State> {
   const enabled = (st: State): Step<State>[] => {
     const steps: Step<State>[] = [];
     if (!st.removed) steps.push({ name: "remove U from X", fault: true, run: (x) => ((x.member = false), (x.removed = true)) });
+    // The removal is the fault (an outside event the completion must not add); the mirror catching up is the system's
+    // own progress (c5b1's outbox delivers it), so the completion runs it, as every model here runs deliveries. The
+    // exploration still takes every order of the two (the seed `mirrorAuthorizes` is caught on remove → check).
     if (st.mirror !== st.member) steps.push({ name: "mirror catches up", run: (x) => void (x.mirror = x.member) });
     COMMANDS.forEach((cmd, i) => {
       const cs = st.cmds[i]!;

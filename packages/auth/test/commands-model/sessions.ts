@@ -273,14 +273,33 @@ export function sessionsModel(o: SessionsOptions, seed: SessionsSeed = {}): Mode
       const next = seed.noWait ? [...box].filter((e) => e.k !== "resync").sort((a, b) => a.sev - b.sev)[0] : box.find((e) => e.k !== "resync" && e.sev === l + 1 && l !== AWAIT);
       const resyncs = box.filter((e) => e.k === "resync" && (seed.resyncAny || e.sev > l || l === AWAIT));
       const candidates = [...(next ? [next] : []), ...resyncs];
+      // A step addresses its entry by value: entries with the same content are interchangeable (one step for them all),
+      // and entries that differ but share a kind and `sev` (two epochs' resyncs, under `noEpoch`) get distinct names.
+      const named = new Map<string, string>();
       for (const e of candidates) {
-        const idx = box.indexOf(e);
-        step(`apply ${u} ${e.k} ${e.sev}`, (x, out, c) => applyRow(x, u, x.t.inbox[u]![idx]!, out, c));
+        const id = JSON.stringify(e);
+        if (named.has(id)) continue;
+        const base = `${u} ${e.k} ${e.sev}`;
+        const same = [...named.values()].filter((n) => n === base || n.startsWith(`${base} #`)).length;
+        named.set(id, same ? `${base} #${same + 1}` : base);
+      }
+      const at = (x: State, id: string, out: Violation[], name: string): number => {
+        const j = (x.t.inbox[u] ?? []).findIndex((y) => JSON.stringify(y) === id);
+        if (j < 0) out.push(`model: ${name}'s entry is not in ${u}'s inbox`);
+        return j;
+      };
+      for (const [id, name] of named) {
+        step(`apply ${name}`, (x, out, c) => {
+          const j = at(x, id, out, `apply ${name}`);
+          if (j >= 0) applyRow(x, u, x.t.inbox[u]![j]!, out, c);
+        });
         if (st.budget.throws > 0 && u === "U") {
-          step(`fail ${u} ${e.k} ${e.sev}`, (x, _o, c) => {
+          step(`fail ${name}`, (x, out, c) => {
+            const j = at(x, id, out, `fail ${name}`);
+            if (j < 0) return;
             x.budget.throws--;
             c["failures"] = 1;
-            if (seed.parks) x.t.inbox[u] = x.t.inbox[u]!.filter((_y, j) => j !== idx);
+            if (seed.parks) x.t.inbox[u] = x.t.inbox[u]!.filter((_y, i) => i !== j);
           }, true);
         }
       }
