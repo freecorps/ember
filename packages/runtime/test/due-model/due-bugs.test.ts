@@ -1,68 +1,94 @@
-// The due-index model's seeded bugs (#247, docs/design/due-indexes.md §9): each must produce a counterexample over the
-// jobs of due.test.ts, with the property it breaks. Four of them run again with the per-state invariants left out, so
-// the liveness checks alone (no busy loop, nothing due left at quiescence) are shown to find them.
+// The due-index model's seeded bugs (#247, docs/design/due-indexes.md §9): each must produce a counterexample, with the
+// property it breaks, in the job named next to it (the first job of `dueJobs()` that finds it, so the test explores
+// one job per seed). Some run again with the per-state and per-transition invariants left out, so the liveness checks
+// alone (no busy loop, nothing due left at quiescence) are shown to find them.
 
 import { describe, expect, test } from "vitest";
-import { checkDue, dueJobs, ModelViolation, type DueBug } from "./model.ts";
+import { checkDue, dueJobs, jobName, ModelViolation, type DueBug } from "./model.ts";
 
 const I1 = /^I1: /;
 const I2 = /^I2: /;
 const I3 = /^I3: /;
 const I4 = /^I4: /;
-const I5 = /^I5: /;
+const I6 = /^I6: /;
+const I7 = /^I7: /;
 const LOOP = /^liveness: a cycle with every budget fixed \(busy loop\)$/;
 const QUIESCENT = /^liveness: a quiescent shard leaves a due row undelivered$/;
 
-function firstViolation(bug: DueBug, safety: boolean): ModelViolation | null {
-  for (const job of dueJobs()) {
-    try {
-      checkDue(job, new Set([bug]), { safety });
-    } catch (e) {
-      if (!(e instanceof ModelViolation)) throw e;
-      return e;
-    }
+const JOBS = new Map(dueJobs().map((j) => [jobName(j), j]));
+
+function violation(bugs: DueBug[], job: string, safety: boolean): ModelViolation | null {
+  const j = JOBS.get(job);
+  if (!j) throw new Error(`no job ${job}`);
+  try {
+    checkDue(j, new Set(bugs), { safety });
+  } catch (e) {
+    if (!(e instanceof ModelViolation)) throw e;
+    return e;
   }
   return null;
 }
 
 describe("due indexes: seeded bugs", () => {
-  const BUGS: Array<[DueBug, RegExp]> = [
+  const BUGS: Array<[DueBug, string, RegExp]> = [
     // A commit that wrote the table does not lower the cached minimum: a row due earlier than the alarm is lost.
-    ["stale-cache", I1],
+    ["stale-cache", "good+good, deploy none", I1],
     // A write of the head row keeps the cached minimum: an idle shard keeps an alarm for a row that is gone.
-    ["head-kept", I2],
+    ["head-kept", "good+good, deploy none", I2],
     // The minimum counts parked rows: the alarm fires for rows that are never delivered.
-    ["parked-in-min", I2],
+    ["parked-in-min", "good+good, deploy none", I2],
     // A row the handler leaves due is not charged: delivered again at once.
-    ["no-park", I3],
+    ["no-park", "good+leave, deploy none", I3],
     // The handler's own write of the row resets its attempts: it never parks.
-    ["handler-unparks", I3],
+    ["handler-unparks", "good+leave, deploy none", I3],
     // A thrown batch charges every row in it: an innocent row parks with a failing one.
-    ["batch-charges-all", I4],
+    ["batch-charges-all", "good+throw, deploy none", I4],
     // A thrown batch is retried as the same batch: it throws again, charging nothing.
-    ["no-solo", I3],
-    // An app write keeps the row's entry: a new episode starts parked.
-    ["no-unpark", I5],
-    // No durable in-flight marker: a batch that crashes the isolate is delivered again uncharged.
-    ["no-inflight", I3],
-    // An app write leaves the row in the in-flight marker: the new episode is charged for the old one's crash.
-    ["inflight-survives-write", I5],
+    ["no-solo", "good+throw, deploy none", I3],
+    // A write that changes the due field keeps the row's entry: the new episode starts with the old one's charges.
+    ["no-unpark", "good+good, deploy none", I4],
+    // No durable in-flight marker: the transaction cannot tell a row written during the await (nor a crashed batch).
+    ["no-inflight", "good+good, deploy none", I6],
+    // A write leaves the row in the marker: the transaction runs it although it is no longer due.
+    ["inflight-survives-write", "good+good, deploy none", I6],
+    // B1: the handler's write of a row outside `ids` keeps that row's entry: its next episode is charged for nothing.
+    ["outside-ids-kept", "mover+good, deploy none", I4],
+    // B2: a write that does not change the due field (the handler's scheduled patch) resets the budget.
+    ["write-resets-budget", "good+good, deploy none", I3],
+    // M1: such a write drops the lease: the row is delivered again while its job runs.
+    ["write-drops-lease", "patch+lease, deploy none", I7],
+    // M2: no fallback alarm: a turn that fails past the platform's retries loses the alarm.
+    ["no-fallback", "good+good, deploy none", I1],
+    // Minor 3: the transaction runs the ids selected before the await without the re-check.
+    ["no-recheck", "good+good, deploy none", I6],
+    // M5: a deploy that adds a binding leaves idle shards unarmed.
+    ["no-arm-walk", "good+good, deploy add", I1],
   ];
-  test.each(BUGS)("%s", (bug, property) => {
-    const found = firstViolation(bug, true);
+  test.each(BUGS)("%s", (bug, job, property) => {
+    const found = violation([bug], job, true);
     expect(found, `seeded bug ${bug} produced no counterexample: the model is too weak`).not.toBeNull();
     expect(found!.property).toMatch(property);
   });
 
-  const LIVENESS_ONLY: Array<[DueBug, RegExp]> = [
-    ["stale-cache", QUIESCENT],
-    ["parked-in-min", LOOP],
-    ["no-park", LOOP],
-    ["no-solo", LOOP],
+  const LIVENESS_ONLY: Array<[DueBug[], string, RegExp]> = [
+    [["stale-cache"], "good+good, deploy none", QUIESCENT],
+    [["parked-in-min"], "good+good, deploy none", LOOP],
+    [["no-park"], "good+leave, deploy none", LOOP],
+    [["no-solo"], "good+throw, deploy none", LOOP],
+    [["no-fallback"], "good+good, deploy none", QUIESCENT],
+    [["no-arm-walk"], "good+good, deploy add", QUIESCENT],
+    [["write-resets-budget"], "patch+good, deploy none", LOOP],
+    // Gitar: a gated binding re-armed at `now` fires again at once, deferring each time.
+    [["gated-rearm-now"], "good+throw, deploy none, gate", LOOP],
+    // B1: both halves missing (the write keeps the entry of the row it deleted, the minimum takes it, the empty turn
+    // keeps it): the alarm fires for an entry whose row is gone, forever. With only the write half missing, the join
+    // keeps the loop away (I4 still catches the stray charge, above); with only the join missing, no path in the model
+    // leaves such an entry: the join and the cleanup are the defence in depth.
+    [["outside-ids-kept", "min-no-join"], "mover+good, deploy none", LOOP],
   ];
-  test.each(LIVENESS_ONLY)("%s, found by liveness alone", (bug, property) => {
-    const found = firstViolation(bug, false);
-    expect(found, `liveness alone found no counterexample for ${bug}`).not.toBeNull();
+  test.each(LIVENESS_ONLY)("%s, found by liveness alone", (bugs, job, property) => {
+    const found = violation(bugs, job, false);
+    expect(found, `liveness alone found no counterexample for ${bugs.join(" + ")}`).not.toBeNull();
     expect(found!.property).toMatch(property);
   });
 });

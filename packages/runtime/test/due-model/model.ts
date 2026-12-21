@@ -1,60 +1,71 @@
 // The due-index protocol's model (#247, docs/design/due-indexes.md §9): the alarm-minimum cache, the batches, the
-// retries, the parking, the in-flight marker and the deploys of ONE due index on ONE shard, explored exhaustively at
-// small bounds. Pure TypeScript (no workerd API, no dependency): a breadth-first search over every reachable state, then
-// a cycle search over the reachable graph. It runs in the `runtime` Vitest project like any other file (all 30 jobs and
-// the seeded bugs in about 2 s).
+// retries, the parking, the leases, the in-flight marker, the fallback alarm, the catalog gate, coalescing and the
+// deploys of ONE due binding on ONE shard, explored exhaustively at small bounds. Pure TypeScript (no workerd API, no
+// dependency): a breadth-first search over every reachable state, then a cycle search over the reachable graph. It runs
+// in the `runtime` Vitest project like any other file.
 //
 // Bounds: 2 rows, the clock 0..T (T = 2; the value 3 = HORIZON stands for "later than the bound"), maxAttempts A = 2,
-// batch B = 2, the backoff after attempt n is n ticks. Per job: each row's handler behavior ("good" makes it not due,
-// by clearing the field or rescheduling it one tick ahead; "leave" returns and leaves it due; "throw" throws; "flaky"
-// does any of the three on each delivery) and the deploy (none; one that removes the `.due`; one that adds it to a
-// table whose rows are already due). Environment budgets: 2 app writes, 1 crash, the job's deploy.
+// batch B = 2 (so bisection, which halves a thrown batch's cap, reduces to "one row at a time"), the backoff after
+// attempt n is n ticks, the fallback alarm and the gate's deferral are one tick. Environment budgets: 2 app writes, 2
+// crashes, 1 platform retry of a failed alarm per turn, the job's deploy, and (gate jobs) one closing of the catalog gate.
 //
-// State: per row its due value (null or 0..3) and its `_ember_due` entry (none, or { st: retry | solo | parked,
-// attempts, nextAt }); the persisted in-flight marker (`due_inflight`: the batch selected and not yet committed or
-// recorded); the instance (booted, the cached minimum { at, head } or unknown, the turn's phase); the persisted alarm;
-// the clock; whether the index exists; whether a deploy that added it still waits for the shard's first wake.
-// Bookkeeping for the checks: deliveries and thrown multi-row batches per row in its current episode.
+// Per job: each row's handler behavior and options.
+//   good    clears the field or reschedules it one tick ahead
+//   leave   returns and leaves the row due (it wrote another field)
+//   throw   throws
+//   flaky   any of clear, leave, throw on each delivery
+//   patch   leaves the row due and schedules a job that patches another field of it (a handler-caused write)
+//   lease   returns `{ leaseJob }`: schedules an action job that later patches the row (progress), then either makes it
+//           not due or fails; the row is leased (not selectable) until that job is terminal
+//   mover   clears its own row and either moves the OTHER row (not in `ids`) to the horizon or deletes it: a write
+//           outside the batch
+// Options: deploy (none; one that removes the `.due`; one that adds it, with the deploy's arm walk), the catalog gate,
+// coalescing (`coalesceMs` = 1 tick).
 //
-// Steps follow the design (§4, §5): `write` is an app commit (un-parks the row: deletes its entry and takes it out of the
-// in-flight marker; updates the cached minimum incrementally, dropping it when the written row is the head; arms in the
-// same output gate); `fire` is an alarm turn (re-reads; an in-flight marker left by a crash is recorded as a thrown
-// batch; otherwise it selects up to B due rows in index order, skipping parked rows and rows backing off, a row marked
-// solo running alone, and makes the marker durable before the handler runs); `handle` is the handler's transaction with
-// the engine's post-check (a row still due is charged one attempt: backoff, then parked at A; the marker cleared);
-// `record` writes a thrown batch's failure in its own transaction (a multi-row batch marks its rows solo and charges
-// nothing; a solo row is charged); `rearm` ends the turn. Faults: `crash` (memory lost, the persisted alarm and marker
-// kept: the platform retries a failed alarm) and `deploy` (the index added or removed, the instance restarted; a removal
-// drops the index's entries and marker). `wake` is the first request after a deploy that added the index.
+// State: per row its due value (null or 0..3), its `_ember_due` entry (none, or { st: retry | parked | leased, attempts,
+// nextAt, cap, and for a lease whether the row was rewritten }) and its pending scheduled job (none, patch, lease, lease after its progress patch); the persisted
+// in-flight marker (the batch selected and not yet committed or recorded); the persisted alarm; the platform retries
+// used by the current turn and whether the last turn crashed; whether the gate is closed and the binding's durable
+// deferral (a meta row: it survives a crash); the instance (booted, the cached minimum { at, head } or unknown, the
+// turn's phase); the clock; whether the binding exists; whether a deploy's arm walk is pending. Bookkeeping for the checks: deliveries, thrown multi-row batches and crash
+// charges per row in its current episode (an episode ends when the row stops being due, by its handler or by a write
+// that changes its due or `where` fields, or when it is deleted).
 //
-// Checks. Safety, per state: I1 no lost row (outside a turn, every deliverable row has the alarm at or before it), I2
-// an idle shard arms nothing for the index, I3 bounded deliveries (A per episode, plus one per thrown multi-row batch),
-// I4 a row whose handler always succeeds never parks, I5 a parked row had A deliveries in its episode. Liveness: the
-// reachable graph has no cycle (every environment budget is finite, so a cycle is a busy loop: turns that change
-// nothing), and a quiescent state (no turn step enabled) leaves no row due at `now` undelivered.
+// Steps follow the design (§3–§6). Checks. Safety, per state: I1 no lost row (outside a turn, every deliverable row has
+// the alarm at or before its due time, allowing the coalescing slack, the gate's deferral and, after a crash, the
+// fallback); I2 an idle shard arms nothing for the binding; I3 at most A deliveries per episode plus one per thrown
+// multi-row batch; I4 a row whose handler always succeeds parks only through A crash charges; I5 a parked row had A
+// deliveries in its episode; per transition, I6 the handler receives only rows due at `now` and not parked, I7 a row is
+// never leased twice (two lease jobs at once). Liveness: no cycle in the reachable graph (every budget is finite, so a
+// cycle is a busy loop) and, once the clock is spent, no quiescent state (no turn, job, gate or walk step enabled) with
+// a row due and undelivered.
 //
-// Seeded bugs (due-bugs.test.ts): "stale-cache" (a commit does not lower the cached minimum), "head-kept" (a write
-// of the head row keeps the cached minimum), "parked-in-min" (the minimum counts parked rows), "no-park" (a row left
-// due is not charged), "handler-unparks" (the handler's own write resets the row's attempts), "batch-charges-all" (a
-// thrown batch charges every row in it), "no-solo" (a thrown batch is retried as the same batch, charging nothing),
-// "no-unpark" (an app write leaves the row's entry), "no-inflight" (no durable marker: a batch that crashes the isolate
-// is delivered again uncharged), "inflight-survives-write" (an app write leaves the row in the marker). The model found
-// the last two in the design's first draft.
+// Seeded bugs: see `DueBug` and due-bugs.test.ts.
 
-export type Behavior = "good" | "leave" | "throw" | "flaky";
+export type Behavior = "good" | "leave" | "throw" | "flaky" | "patch" | "lease" | "mover";
 export type DeployKind = "none" | "remove" | "add";
 export type DueBug =
-  | "stale-cache"
-  | "head-kept"
-  | "parked-in-min"
-  | "no-park"
-  | "handler-unparks"
-  | "batch-charges-all"
-  | "no-solo"
-  | "no-unpark"
-  | "no-inflight"
-  | "inflight-survives-write";
-export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind };
+  // Revision 1's seeds.
+  | "stale-cache" // a commit does not lower the cached minimum
+  | "head-kept" // a write of the head row keeps the cached minimum
+  | "parked-in-min" // the minimum counts parked rows
+  | "no-park" // a row the handler leaves due is not charged
+  | "handler-unparks" // the handler's own writes of its ids reset their attempts
+  | "batch-charges-all" // a thrown batch charges every row in it
+  | "no-solo" // a thrown batch is retried as the same batch (no bisection), charging nothing
+  | "no-unpark" // a write that changes the due field keeps the row's entry
+  | "no-inflight" // no durable marker: a batch that crashes the isolate is delivered again uncharged
+  | "inflight-survives-write" // a write that changes the due field leaves the row in the marker
+  // Revision 2's seeds (review of #460).
+  | "outside-ids-kept" // B1: the handler's write of a row outside `ids` keeps that row's entry
+  | "min-no-join" // B1: the minimum takes every entry's next_at without the join to a due row; an empty turn keeps them
+  | "write-resets-budget" // B2: a write that does not change the due field resets the attempts (a scheduled patch)
+  | "write-drops-lease" // M1: a write that does not change the due field drops the lease
+  | "gated-rearm-now" // Gitar: a deferred binding is re-armed at `now`
+  | "no-fallback" // M2: no fallback alarm: a crash past the platform's retries loses the alarm
+  | "no-recheck" // minor 3: the transaction runs the ids selected before the await, unchecked
+  | "no-arm-walk"; // M5: a deploy that adds a binding does not arm idle shards
+export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean };
 
 const R = 2;
 const T = 2;
@@ -62,35 +73,39 @@ const HORIZON = 3;
 const A = 2;
 const B = 2;
 const WRITES = 2;
-const CRASHES = 1;
+const CRASHES = 2;
+const PLATFORM_RETRIES = 1;
 
-type Entry = {
-  st: "retry" | "solo" | "parked";
-  att: number;
-  next: number;
-} | null;
-type Phase = { stage: "idle" } | { stage: "selected" | "threw" | "end"; batch: number[]; tnow: number };
+/** `w`: (leased) the due field changed during the lease: its release starts a new episode instead of charging. */
+type Entry = { st: "retry" | "parked" | "leased"; att: number; next: number; cap: number; w?: boolean } | null;
+type Job = null | "patch" | "lease" | "lease-patched";
+type Phase = { stage: "idle" } | { stage: "selected" | "threw" | "end"; batch: number[]; tnow: number; fired: number; fromCrash: boolean };
 type Cache = { at: number | null; head: number } | null;
 
 interface State {
   due: (number | null)[];
   entry: Entry[];
-  /** Deliveries in the row's current episode (since it was last written by the app or made not due by its handler). */
+  job: Job[];
+  /** Deliveries, thrown multi-row batches and crash charges in the row's current episode. */
   d: number[];
-  /** Thrown multi-row batches that held the row in its current episode. */
   tb: number[];
-  booted: boolean;
-  /** The persisted in-flight marker (`due_inflight`): the batch selected and not yet committed or recorded. */
+  cc: number[];
   inflight: number[] | null;
-  cache: Cache;
-  phase: Phase;
   alarm: number | null;
+  pr: number;
+  crashed: boolean;
+  gated: boolean;
+  booted: boolean;
+  cache: Cache;
+  deferUntil: number | null;
+  phase: Phase;
   now: number;
   present: boolean;
   pendingWake: boolean;
   writes: number;
   crashes: number;
   deploys: number;
+  gateCloses: number;
 }
 
 export class ModelViolation extends Error {
@@ -106,41 +121,85 @@ const clone = (s: State): State => ({
   ...s,
   due: [...s.due],
   entry: s.entry.map((e) => (e ? { ...e } : null)),
+  job: [...s.job],
   d: [...s.d],
   tb: [...s.tb],
-  cache: s.cache ? { ...s.cache } : null,
+  cc: [...s.cc],
   inflight: s.inflight ? [...s.inflight] : null,
+  cache: s.cache ? { ...s.cache } : null,
   phase: s.phase.stage === "idle" ? { stage: "idle" } : { ...s.phase, batch: [...s.phase.batch] },
 });
 
-const key = (s: State): string => JSON.stringify(s);
+const PAIRS = (kinds: Behavior[]): Array<[Behavior, Behavior]> => {
+  const out: Array<[Behavior, Behavior]> = [];
+  for (let i = 0; i < kinds.length; i++) for (let j = i; j < kinds.length; j++) out.push([kinds[i]!, kinds[j]!]);
+  return out;
+};
 
+/** Every job: the core behaviors × each deploy, the new behaviors' pairs, and the core pairs under the gate and coalescing. */
 export function dueJobs(): DueJob[] {
-  const kinds: Behavior[] = ["good", "leave", "throw", "flaky"];
+  const core: Behavior[] = ["good", "leave", "throw", "flaky"];
   const out: DueJob[] = [];
-  for (let i = 0; i < kinds.length; i++)
-    for (let j = i; j < kinds.length; j++) for (const deploy of ["none", "remove", "add"] as const) out.push({ behaviors: [kinds[i]!, kinds[j]!], deploy });
+  for (const behaviors of PAIRS(core)) for (const deploy of ["none", "remove", "add"] as const) out.push({ behaviors, deploy });
+  for (const behaviors of [
+    ["mover", "good"],
+    ["mover", "leave"],
+    ["mover", "throw"],
+    ["mover", "flaky"],
+    ["patch", "good"],
+    ["patch", "throw"],
+    ["patch", "lease"],
+    ["lease", "good"],
+    ["lease", "leave"],
+    ["lease", "throw"],
+    ["lease", "lease"],
+  ] as Array<[Behavior, Behavior]>)
+    out.push({ behaviors, deploy: "none" });
+  // The gate multiplies the state space: one job per handler kind against a failing neighbour, and the worst pair.
+  for (const behaviors of [
+    ["good", "throw"],
+    ["leave", "flaky"],
+    ["flaky", "flaky"],
+  ] as Array<[Behavior, Behavior]>)
+    out.push({ behaviors, deploy: "none", gate: true });
+  for (const behaviors of PAIRS(core)) out.push({ behaviors, deploy: "none", coalesce: true });
   return out;
 }
 
-/** `safety: false` leaves the per-state invariants out, so the liveness checks alone must find a seeded bug. */
+export const jobName = (j: DueJob): string => `${j.behaviors.join("+")}, deploy ${j.deploy}${j.gate ? ", gate" : ""}${j.coalesce ? ", coalesce" : ""}`;
+
+/** `safety: false` leaves the per-state and per-transition invariants out, so the liveness checks alone must find a bug. */
 export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opts: { safety?: boolean } = {}): { states: number; transitions: number } {
   const bug = (b: DueBug) => bugs.has(b);
+  const C = job.coalesce ? 1 : 0;
+  const safety = opts.safety !== false;
   const eligible = (s: State, r: number) => s.present && s.due[r] !== null;
-  /** When the row is next deliverable (null: never: not eligible, or parked). */
-  const eff = (s: State, r: number, countParked = false): number | null => {
+  /** When the row is next deliverable (null: never: not in the due range, parked or leased). */
+  const eff = (s: State, r: number): number | null => {
     if (!eligible(s, r)) return null;
     const e = s.entry[r];
     if (!e) return s.due[r]!;
-    if (e.st === "parked") return countParked ? s.due[r]! : null;
+    if (e.st !== "retry") return null;
     return Math.max(s.due[r]!, e.next);
   };
+  /** §3.1's two queries: rows without an entry in the due range, and entries joined to rows still in it. */
   const trueMin = (s: State): { at: number | null; head: number } => {
     let at: number | null = null;
     let head = -1;
+    const take = (x: number, r: number) => {
+      if (at === null || x < at) [at, head] = [x, r];
+    };
     for (let r = 0; r < R; r++) {
-      const x = eff(s, r, bug("parked-in-min"));
-      if (x !== null && (at === null || x < at)) [at, head] = [x, r];
+      const e = s.entry[r];
+      if (!s.present) continue;
+      if (!e) {
+        if (s.due[r] !== null) take(s.due[r]!, r);
+      } else if (e.st === "parked") {
+        if (bug("parked-in-min") && s.due[r] !== null) take(s.due[r]!, r);
+      } else if (e.st === "retry") {
+        if (s.due[r] !== null) take(Math.max(s.due[r]!, e.next), r);
+        else if (bug("min-no-join")) take(e.next, r);
+      }
     }
     return { at, head };
   };
@@ -150,106 +209,173 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       return;
     }
     if (!s.cache) s.cache = trueMin(s);
-    s.alarm = s.cache.at;
+    let at = s.cache.at === null ? null : Math.min(s.cache.at + C, HORIZON);
+    if (at !== null && s.deferUntil !== null && !bug("gated-rearm-now")) at = Math.max(at, s.deferUntil);
+    s.alarm = at;
   };
-  /** A row stops being in its current episode: its counters restart. */
   const endEpisode = (s: State, r: number) => {
     s.d[r] = 0;
     s.tb[r] = 0;
+    s.cc[r] = 0;
   };
-  const charge = (s: State, r: number, tnow: number) => {
+  const charge = (s: State, r: number, tnow: number, crash: boolean) => {
     const prev = s.entry[r];
     const att = (prev?.att ?? 0) + 1;
-    // A row marked solo stays solo for the rest of its episode (it runs alone until it is not due or parked).
+    if (crash) s.cc[r] = Math.min(s.cc[r]! + 1, A);
     s.entry[r] =
-      att >= A
-        ? { st: "parked", att, next: HORIZON }
-        : {
-            st: prev?.st === "solo" ? "solo" : "retry",
-            att,
-            next: Math.min(tnow + att, HORIZON),
-          };
+      att >= A ? { st: "parked", att, next: HORIZON, cap: prev?.cap ?? B } : { st: "retry", att, next: Math.min(tnow + att, HORIZON), cap: prev?.cap ?? B };
+  };
+  /**
+   * A write by anything but the turn's handler to its own ids (an app commit, a scheduled job, the handler's write of a
+   * row outside its ids). `changesDue`: the due field (or a `where` field) changed, or the row was deleted.
+   */
+  const write = (s: State, r: number, v: number | null, byHandler: boolean) => {
+    const changesDue = v !== s.due[r];
+    const wasHead = s.cache !== null && s.cache.head === r;
+    s.due[r] = v;
+    const e = s.entry[r];
+    if (changesDue) {
+      // A lease lasts until its job is terminal (M1); the change only means its release starts a new episode.
+      if (e?.st === "leased" && !bug("write-drops-lease")) s.entry[r] = { ...e, att: 0, w: true };
+      else if (!(bug("no-unpark") && !byHandler) && !(bug("outside-ids-kept") && byHandler)) s.entry[r] = null;
+      if (s.inflight && !bug("inflight-survives-write")) {
+        const left = s.inflight.filter((x) => x !== r);
+        s.inflight = left.length ? left : null;
+      }
+      endEpisode(s, r);
+    } else if (e?.st === "leased" ? bug("write-drops-lease") : e && bug("write-resets-budget")) s.entry[r] = null;
+    if (s.cache && !bug("stale-cache")) {
+      if (wasHead && !bug("head-kept")) s.cache = null;
+      else {
+        const x = eff(s, r);
+        if (x !== null && (s.cache.at === null || x < s.cache.at)) s.cache = { at: x, head: r };
+      }
+    }
+  };
+  const boot = (s: State) => {
+    if (!s.booted) {
+      s.booted = true;
+      s.cache = null;
+    }
   };
 
-  const steps = (s: State): Array<{ label: string; next: State; progress: boolean }> => {
-    const out: Array<{ label: string; next: State; progress: boolean }> = [];
+  type Out = { label: string; next: State; progress: boolean; bad?: string | undefined };
+  const steps = (s: State): Out[] => {
+    const out: Out[] = [];
     const idle = s.phase.stage === "idle";
     if (s.now < T) {
       const n = clone(s);
       n.now++;
       out.push({ label: "tick", next: n, progress: false });
     }
-    if (idle && s.writes > 0) {
+    // App writes (a client mutation, an admin edit): between turns, or during the turn's await (minor 3).
+    if ((idle || s.phase.stage === "selected") && s.writes > 0) {
       for (let r = 0; r < R; r++) {
         for (const v of [null, s.now, Math.min(s.now + 1, HORIZON)]) {
           const n = clone(s);
           n.writes--;
-          if (!n.booted) {
-            n.booted = true;
-            n.pendingWake = false;
-            n.cache = null;
-          }
-          const wasHead = n.cache !== null && n.cache.head === r;
-          n.due[r] = v;
-          if (!bug("no-unpark")) n.entry[r] = null;
-          // The write also takes the row out of a persisted in-flight marker (a crash's batch from its previous episode).
-          if (n.inflight && !bug("inflight-survives-write")) {
-            const left = n.inflight.filter((x) => x !== r);
-            n.inflight = left.length ? left : null;
-          }
-          endEpisode(n, r);
-          if (n.cache && !bug("stale-cache")) {
-            if (wasHead && !bug("head-kept")) n.cache = null;
-            else {
-              const x = eff(n, r);
-              if (x !== null && (n.cache.at === null || x < n.cache.at)) n.cache = { at: x, head: r };
-            }
-          }
-          arm(n);
+          if (idle) boot(n);
+          write(n, r, v, false);
+          if (idle) arm(n);
           out.push({ label: `write r${r}=${v}`, next: n, progress: false });
         }
       }
     }
+    // Scheduled jobs (handler-caused writes; no budget: they run eventually).
+    if (idle) {
+      for (let r = 0; r < R; r++) {
+        const j = s.job[r];
+        if (!j) continue;
+        const done = (label: string, f: (n: State) => void) => {
+          const n = clone(s);
+          boot(n);
+          f(n);
+          arm(n);
+          out.push({ label, next: n, progress: true });
+        };
+        if (j === "patch") done(`job patches r${r}`, (n) => ((n.job[r] = null), write(n, r, n.due[r]!, false)));
+        if (j === "lease") done(`lease job of r${r} patches its progress`, (n) => ((n.job[r] = "lease-patched"), write(n, r, n.due[r]!, false)));
+        if (j === "lease" || j === "lease-patched") {
+          done(`lease job of r${r} succeeds`, (n) => {
+            n.job[r] = null;
+            if (n.entry[r]?.st === "leased") n.entry[r] = null;
+            write(n, r, null, false);
+          });
+          done(`lease job of r${r} fails (terminal)`, (n) => {
+            n.job[r] = null;
+            // The lease is released with the job: a row still due is charged (left due after its lease).
+            const e = n.entry[r];
+            if (e?.st === "leased") {
+              if (n.due[r] !== null && n.due[r]! <= n.now && !e.w) charge(n, r, n.now, false);
+              else {
+                n.entry[r] = null;
+                endEpisode(n, r);
+              }
+            }
+            n.cache = null;
+          });
+        }
+      }
+    }
+    if (job.gate && s.gateCloses > 0 && !s.gated) {
+      const n = clone(s);
+      n.gateCloses--;
+      n.gated = true;
+      out.push({ label: "the catalog gate closes", next: n, progress: false });
+    }
+    if (s.gated && idle) {
+      const n = clone(s);
+      boot(n);
+      n.gated = false;
+      n.deferUntil = null;
+      arm(n);
+      out.push({ label: "the gate opens (its release re-arms)", next: n, progress: true });
+    }
     if (idle && s.alarm !== null && s.alarm <= s.now) {
       const n = clone(s);
-      n.booted = true;
+      boot(n);
       n.pendingWake = false;
       n.cache = null;
+      const fired = s.alarm;
+      // The turn's first write: the fallback alarm, durable with the marker before any handler runs (M2).
+      n.alarm = n.present && !bug("no-fallback") ? Math.min(n.now + 1, HORIZON) : null;
+      const base = { tnow: n.now, fired };
       if (n.inflight) {
-        // The previous turn died between selecting this batch and committing or recording it: recorded as a throw.
-        n.phase = { stage: "threw", batch: n.inflight, tnow: n.now };
-        out.push({
-          label: `fire: in-flight batch [${n.inflight.join(",")}] recorded as thrown`,
-          next: n,
-          progress: true,
-        });
+        n.phase = { stage: "threw", batch: n.inflight, fromCrash: true, ...base };
+        out.push({ label: `fire: in-flight batch [${n.inflight.join(",")}] recorded as thrown`, next: n, progress: true });
+      } else if (n.present && n.gated) {
+        n.deferUntil = Math.min(n.now + 1, HORIZON);
+        n.phase = { stage: "end", batch: [], fromCrash: false, ...base };
+        out.push({ label: "fire: gated, deferred", next: n, progress: true });
       } else {
+        n.deferUntil = null;
         const batch: number[] = [];
         if (n.present) {
-          const ready = [...Array(R).keys()]
-            .filter((r) => eligible(n, r) && n.entry[r]?.st !== "parked" && (eff(n, r) ?? Infinity) <= n.now)
-            .sort((x, y) => n.due[x]! - n.due[y]! || x - y);
-          if (ready.length && n.entry[ready[0]!]?.st === "solo") batch.push(ready[0]!);
-          else for (const r of ready) if (batch.length < B && n.entry[r]?.st !== "solo") batch.push(r);
+          const ready = [...Array(R).keys()].filter((r) => (eff(n, r) ?? Infinity) <= n.now).sort((x, y) => n.due[x]! - n.due[y]! || x - y);
+          // Bisection caps: a row joins while the batch stays within every member's cap.
+          for (const r of ready) {
+            const cap = Math.min(B, n.entry[r]?.cap ?? B, ...batch.map((x) => n.entry[x]?.cap ?? B));
+            if (batch.length + 1 <= cap) batch.push(r);
+            if (batch.length === 1 && (n.entry[r]?.cap ?? B) === 1) break;
+          }
+          if (!batch.length && !bug("min-no-join"))
+            // A turn that selects nothing deletes the entries it finds whose row left the due range (B1).
+            for (let r = 0; r < R; r++) if (n.entry[r] && n.entry[r]!.st !== "leased" && !eligible(n, r)) n.entry[r] = null;
         }
         for (const r of batch) n.d[r] = Math.min(n.d[r]! + 1, A + R + 1);
         if (batch.length && !bug("no-inflight")) n.inflight = [...batch];
-        n.phase = {
-          stage: batch.length ? "selected" : "end",
-          batch,
-          tnow: n.now,
-        };
-        out.push({
-          label: `fire [${batch.join(",")}]`,
-          next: n,
-          progress: true,
-        });
+        n.phase = { stage: batch.length ? "selected" : "end", batch, fromCrash: false, ...base };
+        out.push({ label: `fire [${batch.join(",")}]`, next: n, progress: true });
       }
     }
     if (s.phase.stage === "selected") {
-      const { batch, tnow } = s.phase;
-      type Outcome = "clear" | "resched" | "leave" | "throw";
-      const options = (r: number): Outcome[] => {
+      const { tnow, fired } = s.phase;
+      // The transaction re-checks the selection: rows written since (out of the marker) are dropped.
+      const batch = bug("no-recheck") || bug("no-inflight") ? s.phase.batch : s.phase.batch.filter((r) => s.inflight?.includes(r));
+      let bad: string | undefined;
+      for (const r of batch) if ((eff(s, r) ?? Infinity) > tnow) bad = "I6: the handler received a row that is not due (or is parked or leased)";
+      type O = "clear" | "resched" | "leave" | "throw" | "patch" | "lease" | "mover" | "mover-del";
+      const options = (r: number): O[] => {
         switch (job.behaviors[r]!) {
           case "good":
             return ["clear", "resched"];
@@ -259,26 +385,45 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
             return ["throw"];
           case "flaky":
             return ["clear", "leave", "throw"];
+          case "patch":
+            return ["patch"];
+          case "lease":
+            return ["lease"];
+          case "mover":
+            return ["mover", "mover-del"];
         }
       };
-      const combos: Outcome[][] = batch.reduce<Outcome[][]>((acc, r) => acc.flatMap((c) => options(r).map((o) => [...c, o])), [[]]);
+      const combos = batch.reduce<O[][]>((acc, r) => acc.flatMap((c) => options(r).map((o) => [...c, o])), [[]]);
       for (const combo of combos) {
         const n = clone(s);
+        if (!batch.length) {
+          n.inflight = null;
+          n.phase = { stage: "end", batch: [], tnow, fired, fromCrash: false };
+          out.push({ label: "transaction: every id written since, nothing to run", next: n, progress: true, bad });
+          break;
+        }
         if (combo.includes("throw")) {
-          n.phase = { stage: "threw", batch, tnow };
-          out.push({
-            label: `handle throws [${combo.join(",")}]`,
-            next: n,
-            progress: true,
-          });
+          n.phase = { stage: "threw", batch, tnow, fired, fromCrash: false };
+          out.push({ label: `handler throws [${combo.join(",")}]`, next: n, progress: true, bad });
           continue;
         }
+        let tbad = bad;
+        const leased = new Set<number>();
         batch.forEach((r, i) => {
           const o = combo[i]!;
-          if (o === "clear") n.due[r] = null;
-          else if (o === "resched") n.due[r] = Math.min(tnow + 1, HORIZON);
-          // "leave" patches another field: the row is written, its due value unchanged.
           if (bug("handler-unparks")) n.entry[r] = null;
+          if (o === "clear" || o === "mover" || o === "mover-del") n.due[r] = null;
+          else if (o === "resched") n.due[r] = Math.min(tnow + 1, HORIZON);
+          else if (o === "patch") {
+            if (!n.job[r]) n.job[r] = "patch";
+          } else if (o === "lease") {
+            if (n.job[r] === "lease" || n.job[r] === "lease-patched") tbad ??= "I7: a row leased twice (a second lease job while the first runs)";
+            n.job[r] = "lease";
+            leased.add(r);
+          }
+          const other = 1 - r;
+          if (o === "mover" && !batch.includes(other) && n.due[other] !== null && n.due[other] !== HORIZON) write(n, other, HORIZON, true);
+          if (o === "mover-del" && !batch.includes(other) && n.due[other] !== null) write(n, other, null, true);
         });
         // The engine's post-check, in the handler's transaction.
         for (const r of batch) {
@@ -286,106 +431,108 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
           if (!still) {
             n.entry[r] = null;
             endEpisode(n, r);
-          } else if (!bug("no-park")) charge(n, r, tnow);
+          } else if (leased.has(r)) n.entry[r] = { st: "leased", att: n.entry[r]?.att ?? 0, next: HORIZON, cap: n.entry[r]?.cap ?? B };
+          else if (!bug("no-park")) charge(n, r, tnow, false);
         }
         n.cache = null;
         n.inflight = null;
-        n.phase = { stage: "end", batch, tnow };
-        out.push({
-          label: `handle ok [${combo.join(",")}]`,
-          next: n,
-          progress: true,
-        });
+        n.phase = { stage: "end", batch, tnow, fired, fromCrash: false };
+        out.push({ label: `handler ok [${combo.join(",")}]`, next: n, progress: true, bad: tbad });
       }
     }
     if (s.phase.stage === "threw") {
-      const { batch, tnow } = s.phase;
+      const { batch, tnow, fired, fromCrash } = s.phase;
       const n = clone(s);
       if (batch.length > 1 && !bug("batch-charges-all")) {
-        if (!bug("no-solo")) for (const r of batch) n.entry[r] = { st: "solo", att: n.entry[r]?.att ?? 0, next: tnow };
+        // Bisection: every row's cap halves (B = 2: one row at a time); nothing is charged.
+        if (!bug("no-solo")) for (const r of batch) n.entry[r] = { st: "retry", att: n.entry[r]?.att ?? 0, next: tnow, cap: Math.ceil(batch.length / 2) };
         for (const r of batch) n.tb[r] = Math.min(n.tb[r]! + 1, R);
-      } else for (const r of batch) charge(n, r, tnow);
+      } else for (const r of batch) charge(n, r, tnow, fromCrash);
       n.inflight = null;
-      n.phase = { stage: "end", batch, tnow };
+      n.phase = { stage: "end", batch, tnow, fired, fromCrash };
       out.push({ label: "record failure", next: n, progress: true });
     }
     if (s.phase.stage === "end") {
       const n = clone(s);
       n.cache = null;
       n.phase = { stage: "idle" };
+      n.pr = 0;
+      n.crashed = false;
       arm(n);
       out.push({ label: "rearm", next: n, progress: true });
     }
     if (!s.booted && s.pendingWake && idle) {
       const n = clone(s);
-      n.booted = true;
+      boot(n);
       n.pendingWake = false;
-      n.cache = null;
       arm(n);
-      out.push({
-        label: "wake (first request after the deploy)",
-        next: n,
-        progress: true,
-      });
+      out.push({ label: "the deploy's arm walk wakes the shard", next: n, progress: true });
     }
     if (s.crashes > 0 && (s.booted || !idle)) {
       const n = clone(s);
       n.crashes--;
+      if (!idle) {
+        // A failed alarm: the platform retries it while it has retries left; past them, only what the turn wrote stays.
+        n.crashed = true;
+        if (n.pr < PLATFORM_RETRIES) {
+          n.pr++;
+          n.alarm = Math.min(n.alarm ?? Infinity, (s.phase as { fired: number }).fired);
+        }
+      }
+      // The deferral is the durable alarm the gated turn set (the gate's own retry), so it survives the crash.
       n.booted = false;
       n.cache = null;
       n.phase = { stage: "idle" };
-      out.push({ label: "crash", next: n, progress: false });
+      out.push({ label: idle ? "crash (eviction)" : "crash in the turn", next: n, progress: false });
     }
-    if (s.deploys > 0) {
+    if (s.deploys > 0 && idle) {
       const n = clone(s);
       n.deploys--;
       n.present = !n.present;
       n.booted = false;
       n.cache = null;
-      n.phase = { stage: "idle" };
-      // A removed `.due` drops its entries and its in-flight marker (at the new version's first wake, §6.4).
+      n.deferUntil = null;
       if (!n.present) {
         n.entry = n.entry.map(() => null);
         n.inflight = null;
       }
-      n.pendingWake = n.present;
-      out.push({
-        label: n.present ? "deploy adds the .due" : "deploy removes the .due",
-        next: n,
-        progress: false,
-      });
+      n.pendingWake = n.present && !bug("no-arm-walk");
+      out.push({ label: n.present ? "deploy adds the .due" : "deploy removes the .due", next: n, progress: false });
     }
     return out;
   };
 
   const invariant = (s: State): string | null => {
     if (s.phase.stage === "idle") {
-      for (let r = 0; r < R; r++) {
-        const x = eff(s, r);
-        if (x === null || s.pendingWake) continue;
-        if (s.alarm === null || s.alarm > Math.max(x, s.now)) return "I1: a deliverable row with no alarm at or before it (lost row)";
-      }
-      if (s.booted && [...Array(R).keys()].every((r) => eff(s, r) === null) && s.alarm !== null) return "I2: an idle shard arms the alarm for the due index";
+      const deliverable = [...Array(R).keys()].filter((r) => eff(s, r) !== null);
+      if (!s.pendingWake)
+        for (const r of deliverable) {
+          const bound = Math.max(eff(s, r)! + C, s.now + (s.crashed ? 1 : 0), s.deferUntil ?? -1);
+          if (s.alarm === null || s.alarm > Math.min(bound, HORIZON)) return "I1: a deliverable row with no alarm at or before it (lost row)";
+        }
+      if (s.booted && !deliverable.length && !s.inflight && s.alarm !== null) return "I2: an idle shard arms the alarm for the due binding";
     }
     for (let r = 0; r < R; r++) {
       if (s.d[r]! > A + s.tb[r]!) return "I3: more deliveries than the retry budget in one episode";
       const e = s.entry[r];
-      if (e?.st === "parked" && job.behaviors[r] === "good") return "I4: a row whose handler always succeeds was parked";
+      const succeeds = job.behaviors[r] === "good" || job.behaviors[r] === "mover";
+      if (e?.st === "parked" && succeeds && s.cc[r]! < A) return "I4: a row whose handler always succeeds was parked without A crash charges";
       if (e?.st === "parked" && s.d[r]! < A) return "I5: a row parked without A deliveries in its episode";
     }
     return null;
   };
 
   const quiescentProblem = (s: State, progress: boolean): string | null => {
-    if (progress) return null;
+    // Checked once the clock is spent (before that, a tick may still bring the alarm due; I1 covers its placement).
+    if (progress || s.now < T) return null;
     for (let r = 0; r < R; r++) {
       const x = eff(s, r);
-      if (x !== null && x <= s.now) return "liveness: a quiescent shard leaves a due row undelivered";
+      const wake = s.now + (s.crashed ? 1 : 0);
+      if (x !== null && x + C <= s.now && (s.alarm === null || s.alarm > wake)) return "liveness: a quiescent shard leaves a due row undelivered";
     }
     return null;
   };
 
-  // Initial states: every due value per row, the alarm armed from them.
   const initial: State[] = [];
   const values = [null, 0, 1, HORIZON];
   for (const a of values)
@@ -393,25 +540,31 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       const s: State = {
         due: [a, b],
         entry: [null, null],
+        job: [null, null],
         d: [0, 0],
         tb: [0, 0],
-        booted: true,
+        cc: [0, 0],
         inflight: null,
-        cache: null,
-        phase: { stage: "idle" },
         alarm: null,
+        pr: 0,
+        crashed: false,
+        gated: false,
+        booted: true,
+        cache: null,
+        deferUntil: null,
+        phase: { stage: "idle" },
         now: 0,
         present: job.deploy !== "add",
         pendingWake: false,
         writes: WRITES,
         crashes: CRASHES,
         deploys: job.deploy === "none" ? 0 : 1,
+        gateCloses: job.gate ? 1 : 0,
       };
       arm(s);
       initial.push(s);
     }
 
-  // Breadth-first search with parents for traces; the graph is kept for the cycle search.
   const ids = new Map<string, number>();
   const states: State[] = [];
   const parent: Array<[number, string] | null> = [];
@@ -426,7 +579,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
     return out.reverse();
   };
   const add = (s: State, from: [number, string] | null): number => {
-    const k = key(s);
+    const k = JSON.stringify(s);
     const have = ids.get(k);
     if (have !== undefined) return have;
     const id = states.length;
@@ -440,7 +593,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
   let transitions = 0;
   for (let i = 0; i < states.length; i++) {
     const s = states[i]!;
-    const bad = opts.safety === false ? null : invariant(s);
+    const bad = safety ? invariant(s) : null;
     if (bad) throw new ModelViolation(bad, trace(i));
     const ss = steps(s);
     const q = quiescentProblem(
@@ -450,7 +603,9 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
     if (q) throw new ModelViolation(q, trace(i));
     for (const st of ss) {
       transitions++;
-      succ[i]!.push(add(st.next, [i, st.label]));
+      const to = add(st.next, [i, st.label]);
+      if (safety && st.bad) throw new ModelViolation(st.bad, [...trace(i), `${st.label} → ${show(st.next)}`]);
+      succ[i]!.push(to);
     }
   }
 
@@ -486,8 +641,17 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
 function show(s: State): string {
   const rows = s.due.map((d, r) => {
     const e = s.entry[r];
-    return `r${r}{due ${d}${e ? ` ${e.st} a${e.att} @${e.next}` : ""} d${s.d[r]}}`;
+    return `r${r}{due ${d}${e ? ` ${e.st} a${e.att} @${e.next}${e.cap < B ? ` cap${e.cap}` : ""}` : ""}${s.job[r] ? ` job:${s.job[r]}` : ""} d${s.d[r]}}`;
   });
   const ph = s.phase.stage === "idle" ? "idle" : `${s.phase.stage}[${s.phase.batch.join(",")}]@${s.phase.tnow}`;
-  return `now ${s.now} alarm ${s.alarm} ${rows.join(" ")} ${ph}${s.present ? "" : " (no .due)"}${s.booted ? "" : " (down)"}${s.cache ? ` cache ${s.cache.at}/r${s.cache.head}` : ""}`;
+  const flags = [
+    s.present ? "" : "(no .due)",
+    s.booted ? "" : "(down)",
+    s.inflight ? `marker[${s.inflight.join(",")}]` : "",
+    s.gated ? "gated" : "",
+    s.deferUntil !== null ? `defer@${s.deferUntil}` : "",
+    s.crashed ? "crashed" : "",
+    s.cache ? `cache ${s.cache.at}/r${s.cache.head}` : "",
+  ].filter(Boolean);
+  return `now ${s.now} alarm ${s.alarm} ${rows.join(" ")} ${ph} ${flags.join(" ")}`;
 }
