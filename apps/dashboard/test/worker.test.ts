@@ -180,6 +180,20 @@ describe("dashboard API", () => {
     expect(seriesPeaks(pts)).toEqual({ rowsRead: 0.8, documentsRead: 0.1, rowsWritten: 0 });
   });
 
+  it("byte limit peaks (#236): MAX of double16/17, present when above 0, warned at 70% with the text ember dev prints", async () => {
+    const { functionSeriesSql, parseFunctionSeries, seriesPeaks } = await import("../src/metrics-sql.ts");
+    const sql = functionStatsSql({ dataset: "ember_metrics" });
+    expect(sql).toContain("MAX(double16) AS peak_bytes_read");
+    expect(sql).toContain("MAX(double17) AS peak_bytes_written");
+    expect(functionSeriesSql({ dataset: "ember_metrics", project: "chat", env: "prod", fn: "a:b", sinceHours: 1 })).toContain("MAX(double17) AS peak_bytes_written");
+    const [row] = parseFunctionStats({ data: [{ fn: "q:import", calls: 1, peak_bytes_read: 0.8, peak_bytes_written: 0 }] });
+    expect(row!.limitPeaks).toEqual({ rowsRead: 0, documentsRead: 0, rowsWritten: 0, bytesRead: 0.8 });
+    expect(limitWarnings(row!.limitPeaks).map((w) => w.counter)).toEqual(["bytesRead"]);
+    const pts = parseFunctionSeries({ data: [{ t: 1, peak_bytes_written: 0.5 }, { t: 2, peak_bytes_written: 0.9 }] });
+    expect(seriesPeaks(pts)).toEqual({ rowsRead: 0, documentsRead: 0, rowsWritten: 0, bytesWritten: 0.9 });
+    for (const x of [{ bytesRead: 0.7 }, { bytesWritten: 1, rowsRead: 0.75 }, { bytesRead: 0.69 }]) expect(limitWarnings(x)).toEqual(engineLimitWarnings(x));
+  });
+
   it("limit peaks: MAX of double7..9 per function, warned at 70% with the text ember dev prints", () => {
     const sql = functionStatsSql({ dataset: "ember_metrics" });
     expect(sql).toContain("MAX(double8) AS peak_docs_read");

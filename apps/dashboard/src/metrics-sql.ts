@@ -93,8 +93,14 @@ export function singletonStat(
   };
 }
 
-export type LimitCounter = "rowsRead" | "documentsRead" | "rowsWritten";
-export type LimitPeaks = Record<LimitCounter, number>;
+export type LimitCounter = "rowsRead" | "documentsRead" | "rowsWritten" | "bytesRead" | "bytesWritten";
+/**
+ * The highest fraction of each limit one call used. The byte limits (double16/17, #236) are present only when a call
+ * used some of them: points written before the runtime reported them read 0.
+ */
+export type LimitPeaks = Record<"rowsRead" | "documentsRead" | "rowsWritten", number> & Partial<Record<"bytesRead" | "bytesWritten", number>>;
+
+const LIMIT_COUNTERS = ["rowsRead", "documentsRead", "rowsWritten", "bytesRead", "bytesWritten"] as const;
 
 /** From this fraction of a limit on, the dashboard and `ember dev` warn. */
 export const LIMIT_WARN_AT = 0.7;
@@ -103,6 +109,8 @@ const COUNTER_TEXT: Record<LimitCounter, { what: string; error: string; fix: str
   rowsRead: { what: "SQLite rows read", error: "TooManyReads", fix: "narrow the scan with an index or paginate" },
   documentsRead: { what: "documents read", error: "TooManyDocumentsRead", fix: "paginate, or narrow the scan with an index instead of .filter()" },
   rowsWritten: { what: "rows written", error: "TooManyWrites", fix: "split the work into scheduled batches" },
+  bytesRead: { what: "bytes read", error: "TooManyBytesRead", fix: "paginate, or read fewer or smaller documents (large values belong in file storage)" },
+  bytesWritten: { what: "bytes written", error: "TooManyBytesWritten", fix: "split the work into scheduled batches" },
 };
 
 /**
@@ -111,7 +119,7 @@ const COUNTER_TEXT: Record<LimitCounter, { what: string; error: string; fix: str
  */
 export function limitWarnings(fractions: Partial<Record<LimitCounter, number>>): Array<{ kind: "limits"; counter: LimitCounter; message: string }> {
   const out: Array<{ kind: "limits"; counter: LimitCounter; message: string }> = [];
-  for (const k of ["rowsRead", "documentsRead", "rowsWritten"] as const) {
+  for (const k of LIMIT_COUNTERS) {
     const x = fractions[k] ?? 0;
     if (!(x >= LIMIT_WARN_AT)) continue;
     const t = COUNTER_TEXT[k];
@@ -160,6 +168,8 @@ export function functionStatsSql(o: { dataset: string; project?: string; env?: s
     "  MAX(double7) AS peak_rows_read,",
     "  MAX(double8) AS peak_docs_read,",
     "  MAX(double9) AS peak_rows_written,",
+    "  MAX(double16) AS peak_bytes_read,",
+    "  MAX(double17) AS peak_bytes_written,",
     `  SUM(double10 * ${w}) AS singleton_global,`,
     `  SUM(double11 * ${w}) AS singleton_system,`,
     `  SUM(double12 * ${w}) AS singleton_auth`,
@@ -263,7 +273,7 @@ export function parseFunctionStats(body: { data?: Array<Record<string, unknown>>
       avgRowsRead: calls ? rowsRead / calls : 0,
       bytesOut: Number(r.bytes_out) || 0,
       documentsRead: Number(r.docs_read) || 0,
-      limitPeaks: { rowsRead: Number(r.peak_rows_read) || 0, documentsRead: Number(r.peak_docs_read) || 0, rowsWritten: Number(r.peak_rows_written) || 0 },
+      limitPeaks: limitPeaksOf(r),
       singletonRpcs: { global: Number(r.singleton_global) || 0, system: Number(r.singleton_system) || 0, auth: Number(r.singleton_auth) || 0 },
     };
   });
@@ -361,7 +371,9 @@ export function functionSeriesSql(o: { dataset: string; project: string; env: st
     `  SUM(double3 * ${w}) AS rows_written,`,
     "  MAX(double7) AS peak_rows_read,",
     "  MAX(double8) AS peak_docs_read,",
-    "  MAX(double9) AS peak_rows_written",
+    "  MAX(double9) AS peak_rows_written,",
+    "  MAX(double16) AS peak_bytes_read,",
+    "  MAX(double17) AS peak_bytes_written",
     `FROM ${o.dataset}`,
     `WHERE ${where.join(" AND ")}`,
     "GROUP BY t",
@@ -386,14 +398,29 @@ export function parseFunctionSeries(body: { data?: Array<Record<string, unknown>
     p95: Number(r.p95) || 0,
     rowsRead: Number(r.rows_read) || 0,
     rowsWritten: Number(r.rows_written) || 0,
-    limitPeaks: { rowsRead: Number(r.peak_rows_read) || 0, documentsRead: Number(r.peak_docs_read) || 0, rowsWritten: Number(r.peak_rows_written) || 0 },
+    limitPeaks: limitPeaksOf(r),
   }));
 }
 
-/** The highest of each limit peak over a series (0 when empty). */
+/** A row's limit peaks (`peak_*` columns); a byte peak only when above 0 (`LimitPeaks`). */
+function limitPeaksOf(r: Record<string, unknown>): LimitPeaks {
+  const out: LimitPeaks = { rowsRead: Number(r.peak_rows_read) || 0, documentsRead: Number(r.peak_docs_read) || 0, rowsWritten: Number(r.peak_rows_written) || 0 };
+  const bytesRead = Number(r.peak_bytes_read) || 0;
+  const bytesWritten = Number(r.peak_bytes_written) || 0;
+  if (bytesRead > 0) out.bytesRead = bytesRead;
+  if (bytesWritten > 0) out.bytesWritten = bytesWritten;
+  return out;
+}
+
+/** The highest of each limit peak over a series (0 when empty; a byte peak only when above 0, as `LimitPeaks`). */
 export function seriesPeaks(points: Array<{ limitPeaks?: Partial<LimitPeaks> }>): LimitPeaks {
   const out: LimitPeaks = { rowsRead: 0, documentsRead: 0, rowsWritten: 0 };
-  for (const p of points) for (const k of ["rowsRead", "documentsRead", "rowsWritten"] as const) out[k] = Math.max(out[k], p.limitPeaks?.[k] ?? 0);
+  for (const p of points) {
+    for (const k of LIMIT_COUNTERS) {
+      const x = p.limitPeaks?.[k] ?? 0;
+      if (x > (out[k] ?? 0)) out[k] = x;
+    }
+  }
   return out;
 }
 
