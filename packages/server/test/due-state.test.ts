@@ -132,6 +132,32 @@ describe("charges, parking, bisection", () => {
     expect(store.postCheck(ttl, [a!], 10, 11, null, policy).charged).toEqual([a]);
   });
 
+  test("a crash charge never parks a row by itself, whatever maxAttempts; the next one, or a row left due, does", () => {
+    const { ttl, store, put } = open();
+    const once: DueBinding = { ...ttl, maxAttempts: 1 };
+    const [a, b] = put("ttl", [{ at: 1 }, { at: 1 }]);
+    expect(store.charge(once, a!, 10, "crashed", policy, true)).toBe("retry");
+    expect(store.entries(once).get(a!)).toMatchObject({ state: "retry", attempts: 1, crashes: 1, nextAt: 110 });
+    expect(store.charge(once, a!, 110, "crashed", policy, true)).toBe("parked");
+    // Without a crash, one charge parks at maxAttempts 1.
+    expect(store.charge(once, b!, 10, "boom", policy)).toBe("parked");
+    // The first crash after other charges reaches maxAttempts without parking.
+    const [c] = put("ttl", [{ at: 1 }]);
+    store.charge(ttl, c!, 10, "left due", policy);
+    store.charge(ttl, c!, 10, "left due", policy);
+    expect(store.charge(ttl, c!, 10, "crashed", policy, true)).toBe("retry");
+    expect(store.charge(ttl, c!, 10, "left due", policy)).toBe("parked");
+  });
+
+  test("a crashed batch's caps come from the rows it was written with, not those writes left", () => {
+    const { ttl, store, put } = open();
+    const [a] = put("ttl", [{ at: 1 }]);
+    store.halveCaps(ttl, [a!], 8, 10);
+    expect(store.entries(ttl).get(a!)).toMatchObject({ state: "retry", attempts: 0, cap: 4 });
+    store.halveCaps(ttl, [a!], 1, 10);
+    expect(store.entries(ttl).get(a!)).toMatchObject({ cap: 4 });
+  });
+
   test("a thrown batch halves its caps and charges nothing; a row joins a batch only within every member's cap", () => {
     const { ttl, store, put } = open();
     const ids = put("ttl", Array.from({ length: 8 }, (_, i) => ({ at: i })));
@@ -206,6 +232,30 @@ describe("the write rules and leases", () => {
     expect([...store.release("job-1", bindings, 50, policy)]).toEqual([ttl.key]);
     expect(store.entries(ttl)).toEqual(new Map([[due, expect.objectContaining({ state: "retry", attempts: 1, nextAt: 150 })]]));
     expect(store.select(ttl, 50, 8)).toEqual([rewritten]);
+  });
+
+  test("a lease that ends while its index is being rebuilt stays as a retry; a rewritten one still starts over", () => {
+    const { ttl, store, put, patch } = open();
+    const [a, b] = put("ttl", [{ at: 1 }, { at: 1 }]);
+    store.charge(ttl, a!, 1, "left due", policy);
+    store.postCheck(ttl, [a!, b!], 10, 10, "job", policy);
+    store.onWrite(ttl, patch(b!, { at: 2 }), true);
+    store.release("job", new Map([[ttl.key, ttl]]), 50, policy, () => false);
+    expect(store.entries(ttl)).toEqual(new Map([[a, expect.objectContaining({ state: "retry", attempts: 1, nextAt: 50, jobId: null })]]));
+    expect(store.select(ttl, 50, 8).sort()).toEqual([a, b].sort());
+  });
+
+  test("dropUnmaintained drops retries and parked rows; a lease stays, and its end starts a new episode", () => {
+    const { ttl, store, put } = open();
+    const [a, b] = put("ttl", [{ at: 1 }, { at: 1 }]);
+    expect(store.dropUnmaintained(5)).toBe(0); // no table yet
+    store.charge(ttl, a!, 1, "left due", policy);
+    store.postCheck(ttl, [b!], 10, 10, "job", policy);
+    expect(store.leaseJobs()).toEqual(["job"]);
+    expect(store.dropUnmaintained(20)).toBe(1);
+    expect(store.entries(ttl)).toEqual(new Map([[b, expect.objectContaining({ state: "leased", attempts: 0, rewritten: true })]]));
+    store.release("job", new Map([[ttl.key, ttl]]), 50, policy);
+    expect(store.hasEntries(ttl)).toBe(false);
   });
 
   test("dropOthers removes the entries of bindings that are gone", () => {

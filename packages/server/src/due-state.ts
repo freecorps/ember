@@ -26,6 +26,7 @@ export const DUE_DDL: readonly string[] = [
     id TEXT NOT NULL,
     state TEXT NOT NULL,
     attempts INTEGER NOT NULL,
+    crashes INTEGER NOT NULL DEFAULT 0,
     next_at REAL,
     cap INTEGER,
     job_id TEXT,
@@ -140,6 +141,8 @@ export type DueEntry = {
   id: string;
   state: "retry" | "parked" | "leased";
   attempts: number;
+  /** How many of `attempts` were charged for a crash (§4.4): the first one never parks the row. */
+  crashes: number;
   nextAt: number | null;
   cap: number | null;
   jobId: string | null;
@@ -152,6 +155,7 @@ const entryOf = (r: SqlRow): DueEntry => ({
   id: r.id as string,
   state: r.state as DueEntry["state"],
   attempts: Number(r.attempts),
+  crashes: Number(r.crashes),
   nextAt: r.next_at === null || r.next_at === undefined ? null : Number(r.next_at),
   cap: r.cap === null || r.cap === undefined ? null : Number(r.cap),
   jobId: (r.job_id as string | null) ?? null,
@@ -345,18 +349,23 @@ export class DueStore {
     return out;
   }
 
-  /** One charged attempt (§5.2, §5.3): backoff from `now`, parked at `maxAttempts`. Keeps the row's cap. */
-  charge(b: DueBinding, id: string, now: number, error: string, policy: DuePolicy): "retry" | "parked" {
+  /**
+   * One charged attempt (§5.2, §5.3): backoff from `now`, parked at `maxAttempts`. Keeps the row's cap. `crash`: charged
+   * through the marker (§4.4), which cannot tell a handler that kills the isolate from a death before it ran (a deploy
+   * during step 2's `sync()`), so an episode's first crash charge never parks the row, whatever `maxAttempts`.
+   */
+  charge(b: DueBinding, id: string, now: number, error: string, policy: DuePolicy, crash = false): "retry" | "parked" {
     this.ensure();
-    const prev = this.exec(`SELECT attempts, cap FROM ${DUE_TABLE} WHERE binding = ? AND id = ?`, b.key, id)[0];
+    const prev = this.exec(`SELECT attempts, crashes, cap FROM ${DUE_TABLE} WHERE binding = ? AND id = ?`, b.key, id)[0];
     const attempts = (prev ? Number(prev.attempts) : 0) + 1;
+    const crashes = (prev ? Number(prev.crashes) : 0) + (crash ? 1 : 0);
     const max = b.maxAttempts ?? policy.maxAttempts;
-    const parked = attempts >= max;
+    const parked = attempts >= max && !(crash && crashes === 1);
     const cap = prev?.cap ?? null;
     this.exec(
-      `INSERT INTO ${DUE_TABLE}(binding, id, state, attempts, next_at, cap, job_id, rewritten, last_error, parked_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)
-       ON CONFLICT(binding, id) DO UPDATE SET state = excluded.state, attempts = excluded.attempts, next_at = excluded.next_at, cap = excluded.cap, job_id = NULL, rewritten = 0, last_error = excluded.last_error, parked_at = excluded.parked_at, updated_at = excluded.updated_at`,
-      b.key, id, parked ? "parked" : "retry", attempts, parked ? null : now + policy.backoff(attempts), cap, error.slice(0, 1000), parked ? now : null, now,
+      `INSERT INTO ${DUE_TABLE}(binding, id, state, attempts, crashes, next_at, cap, job_id, rewritten, last_error, parked_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)
+       ON CONFLICT(binding, id) DO UPDATE SET state = excluded.state, attempts = excluded.attempts, crashes = excluded.crashes, next_at = excluded.next_at, cap = excluded.cap, job_id = NULL, rewritten = 0, last_error = excluded.last_error, parked_at = excluded.parked_at, updated_at = excluded.updated_at`,
+      b.key, id, parked ? "parked" : "retry", attempts, crashes, parked ? null : now + policy.backoff(attempts), cap, error.slice(0, 1000), parked ? now : null, now,
     );
     return parked ? "parked" : "retry";
   }
@@ -372,23 +381,24 @@ export class DueStore {
   }
 
   /**
-   * A thrown batch (§5.3), or the batch of a crash charged through the marker: several rows charge nothing and each
-   * row's cap halves (caps only shrink); one row is charged. Returns what it did.
+   * A thrown batch (§5.3): several rows charge nothing and each row's cap halves (caps only shrink); one row is charged.
+   * Returns what it did.
    */
   recordThrown(b: DueBinding, ids: readonly string[], now: number, error: string, policy: DuePolicy): "bisected" | "retry" | "parked" {
     if (ids.length === 1) return this.charge(b, ids[0]!, now, error, policy);
-    this.halveCaps(b, ids, now);
+    this.halveCaps(b, ids, ids.length, now);
     return "bisected";
   }
 
   /**
-   * Every row's cap becomes `ceil(size / 2)` (or stays, if smaller), retryable at once, attempts unchanged. Only rows a
+   * The cap of every row of `ids` becomes `ceil(size / 2)` (or stays, if smaller), retryable at once, attempts unchanged.
+   * `size`: the batch's rows when it ran, which writes may have thinned since (a crash's marker, §4.4). Only rows a
    * selection took get here: no entry, or a retry one.
    */
-  halveCaps(b: DueBinding, ids: readonly string[], now: number): void {
-    if (ids.length < 2) return;
+  halveCaps(b: DueBinding, ids: readonly string[], size: number, now: number): void {
+    if (size < 2 || !ids.length) return;
     this.ensure();
-    const cap = Math.ceil(ids.length / 2);
+    const cap = Math.ceil(size / 2);
     for (const id of ids) {
       this.exec(
         `INSERT INTO ${DUE_TABLE}(binding, id, state, attempts, next_at, cap, job_id, rewritten, last_error, parked_at, updated_at) VALUES (?, ?, 'retry', 0, ?, ?, NULL, 0, NULL, NULL, ?)
@@ -409,7 +419,7 @@ export class DueStore {
     const dueChanged = !change.after || !sameDueFields(b, change.before, change.after);
     if (!dueChanged || !entries || !this.hasTable()) return { dueChanged, entryChanged: false };
     const r = this.exec(
-      `UPDATE ${DUE_TABLE} SET rewritten = 1, attempts = 0, updated_at = ? WHERE binding = ? AND id = ? AND state = 'leased' RETURNING id`,
+      `UPDATE ${DUE_TABLE} SET rewritten = 1, attempts = 0, crashes = 0, updated_at = ? WHERE binding = ? AND id = ? AND state = 'leased' RETURNING id`,
       Date.now(), b.key, change.id,
     );
     if (r.length) return { dueChanged, entryChanged: true };
@@ -434,9 +444,11 @@ export class DueStore {
   /**
    * A job ended (its terminal transaction, §8.2): the rows it leased are released. Deleted, out of the binding, not
    * due, or rewritten during the lease: the entry goes (a rewritten row starts a new episode). Still due and not
-   * rewritten: charged one attempt from `now`. Returns the bindings it touched.
+   * rewritten: charged one attempt from `now`. While the binding's index is being rebuilt (`ready` false: a deploy
+   * changed its `sparse`, which the binding's hash leaves out) its keys say nothing, so the entry stays, as a retry due
+   * at once with its attempts: the next delivery or an empty turn's cleanup decides. Returns the bindings it touched.
    */
-  release(jobId: string, bindings: ReadonlyMap<string, DueBinding>, now: number, policy: DuePolicy): Set<string> {
+  release(jobId: string, bindings: ReadonlyMap<string, DueBinding>, now: number, policy: DuePolicy, ready: (b: DueBinding) => boolean = () => true): Set<string> {
     const touched = new Set<string>();
     if (!this.hasTable()) return touched;
     const leased = this.exec(`SELECT binding, id, rewritten FROM ${DUE_TABLE} WHERE job_id = ? AND state = 'leased'`, jobId);
@@ -445,6 +457,10 @@ export class DueStore {
       const id = r.id as string;
       touched.add(key);
       const b = bindings.get(key);
+      if (b && Number(r.rewritten) !== 1 && !ready(b)) {
+        this.exec(`UPDATE ${DUE_TABLE} SET state = 'retry', next_at = ?, job_id = NULL, updated_at = ? WHERE binding = ? AND id = ?`, now, now, key, id);
+        continue;
+      }
       const k = b ? dueKeys(b, now) : null;
       if (b && k && Number(r.rewritten) !== 1 && inRange(this.keysOf(b, [id]).get(id) ?? null, k.lo, k.hiNow)) this.charge(b, id, now, "left due after its lease", policy);
       else this.exec(`DELETE FROM ${DUE_TABLE} WHERE binding = ? AND id = ?`, key, id);
@@ -461,6 +477,22 @@ export class DueStore {
       n += this.exec(`DELETE FROM ${DUE_TABLE} WHERE binding = ? RETURNING id`, r.binding as string).length;
     }
     return n;
+  }
+
+  /** The jobs that hold leases, once each. */
+  leaseJobs(): string[] {
+    return this.hasTable() ? this.exec(`SELECT DISTINCT job_id FROM ${DUE_TABLE} WHERE job_id IS NOT NULL`).map((r) => r.job_id as string) : [];
+  }
+
+  /**
+   * Entries nobody maintained for a while (§5.1: a rollback to a runtime or a schema without the binding, then forward
+   * again): retries and parked rows go, whatever their rows went through. A lease stays, as its job may still run, but
+   * its attempts start over and its end starts a new episode (as if its row had been rewritten). Returns how many went.
+   */
+  dropUnmaintained(now: number): number {
+    if (!this.hasTable()) return 0;
+    this.exec(`UPDATE ${DUE_TABLE} SET rewritten = 1, attempts = 0, crashes = 0, updated_at = ? WHERE state = 'leased'`, now);
+    return this.exec(`DELETE FROM ${DUE_TABLE} WHERE state != 'leased' RETURNING id`).length;
   }
 
   /** Entries per state (`inspect`). */
