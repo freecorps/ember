@@ -69,6 +69,37 @@ sessions.index("a", ["expiresAt"]).due("expiresAt", expire, { where: { expiresAt
 sessions.index("a", ["expiresAt"]).due("expiresAt", expire).due("expiresAt", expire);
 // @ts-expect-error on a table
 sessions.due("expiresAt", expire);
+// @ts-expect-error after .shard() (it returns the table, not what .index() returns)
+sessions.index("a", ["expiresAt"]).shard("s", "userId").due("expiresAt", expire);
+// @ts-expect-error after .replicated()
+sessions.index("a", ["expiresAt"]).replicated().due("expiresAt", expire);
+
+// The due field is `v.number()` (optional or nullable), as defineSchema checks it: not a literal, not `v.any()`.
+const odd = defineTable({ one: v.literal(1), anything: v.any(), maybe: v.optional(v.number()), userId: v.string() });
+declare const oddExpire: FunctionReference<"mutation", "internal", { ids: GenericId<"odd">[]; now: number }, null>;
+// @ts-expect-error a number literal
+odd.index("a", ["one"]).due("one", oddExpire);
+// @ts-expect-error v.any()
+odd.index("a", ["anything"]).due("anything", oddExpire);
+odd.index("a", ["maybe"]).due("maybe", oddExpire);
+// A where value is never undefined (an optional prefix field still needs a value).
+// @ts-expect-error undefined in where
+odd.index("a", ["maybe", "_creationTime"]).due("_creationTime", oddExpire, { where: { maybe: undefined } });
+odd.index("a", ["maybe", "_creationTime"]).due("_creationTime", oddExpire, { where: { maybe: 5 } });
+// `_creationTime` before the due field takes a number (defineSchema accepts it too).
+sessions.index("a", ["_creationTime", "expiresAt"]).due("expiresAt", expire, { where: { _creationTime: 5 } });
+
+// Union tables (#245): the merged document's fields; `where` on the discriminator takes its literals.
+const events = defineTable(
+  v.union(
+    v.object({ kind: v.literal("reminder"), at: v.optional(v.number()), text: v.string() }),
+    v.object({ kind: v.literal("lease"), at: v.optional(v.number()), holder: v.string() }),
+  ),
+);
+declare const fire: FunctionReference<"mutation", "internal", { ids: GenericId<"events">[]; now: number }, null>;
+export const unionOk = defineSchema({ tables: { events: events.index("by_kind_at", ["kind", "at"]).due("at", fire, { where: { kind: "lease" } }) } });
+// @ts-expect-error a kind no variant has
+events.index("a", ["kind", "at"]).due("at", fire, { where: { kind: "other" } });
 
 // dueArgs: `{ ids: Id<table>[]; now: number }`.
 const args = dueArgs("sessions");

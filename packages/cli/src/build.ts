@@ -55,7 +55,29 @@ export function runtimeAuthShards(projectDir: string, cliRoot: string = CLI_ROOT
   return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.authShards === 1;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown } };
+/**
+ * The due-index support of the `@freecorps/ember-runtime` the bundle gets (#247, docs/design/due-indexes.md §6.1): its
+ * package.json `"ember": { "dueIndexes": n }`, which the first runtime that delivers due rows sets (slice 2). Null: none
+ * (an older runtime, or none found): a schema with `.due()` would deploy and never be delivered.
+ */
+export function runtimeDueIndexes(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.dueIndexes;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+/**
+ * Why a schema cannot run on a runtime (null: it can): `.due()` bindings need a runtime with due-index support
+ * (`runtimeDueIndexes`), or their rows would never be delivered. `ember deploy` and `ember dev` refuse with it; codegen
+ * warns.
+ */
+export function dueRuntimeProblem(schema: { tables?: Record<string, unknown> } | undefined, dueIndexes: number | null | undefined): string | null {
+  if ((dueIndexes ?? 0) >= 1) return null;
+  const bound = Object.entries(schema?.tables ?? {}).flatMap(([t, m]) => ((m as { due?: Array<{ index: string }> }).due ?? []).map((d) => `${t}.${d.index}`));
+  if (!bound.length) return null;
+  return `schema.ts declares due indexes (.due() on ${bound.join(", ")}), but the bundled @freecorps/ember-runtime does not deliver them (its package.json has no "ember": { "dueIndexes" }): their rows would never be delivered. Upgrade @freecorps/ember-runtime to a version with due indexes, or remove the .due() calls.`;
+}
+
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -591,6 +613,8 @@ export interface WorkerBuild {
   directoryProtocol?: number | null;
   /** The bundled runtime's replicated tables' layout version (`runtimeReplicasLayout`); null or absent: push only. */
   replicasLayout?: number | null;
+  /** The bundled runtime's due-index support (`runtimeDueIndexes`); null or absent: none (`dueRuntimeProblem`). */
+  dueIndexes?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
   /** `ember.shards` > 1 (#217 c6d) as the Worker's static settings embed it; absent at N = 1. */
@@ -768,6 +792,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     ...(authRefreshNotes.length ? { authRefreshNotes } : {}),
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
     replicasLayout: runtimeReplicasLayout(project.dir),
+    dueIndexes: runtimeDueIndexes(project.dir),
     metafile: result.metafile,
     ...(local?.settings?.shards ? { authShards: { n: local.settings.shards, ...(local.settings.locationHint ? { locationHint: local.settings.locationHint } : {}) } } : {}),
   };

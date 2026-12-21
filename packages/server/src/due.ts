@@ -16,6 +16,7 @@ import {
   type ObjectShape,
   type Shape,
 } from "@freecorps/ember-values";
+import { canonicalJson } from "./canonical-json.ts";
 import { BLIND_INDEX_PREFIX, E2EE_FIELD, type E2eeManifest } from "./e2ee.ts";
 import { sha256Hex } from "./sha256.ts";
 import type { FieldTypeFromPath } from "./query.ts";
@@ -104,19 +105,8 @@ const isDueField = (f: FieldShape): boolean => {
 
 /** The binding key of a due spec (`DueSpec.binding`). */
 export function dueBinding(table: string, index: string, fields: readonly string[], field: string, where: Record<string, JSONValue> | undefined, after: number): string {
-  const canon = canonical({ fields: [...fields], field, where: where ?? {}, after });
+  const canon = canonicalJson({ fields: [...fields], field, where: where ?? {}, after });
   return `${table}.${index}#${sha256Hex(canon).slice(0, 8)}`;
-}
-
-function canonical(x: JSONValue): string {
-  if (Array.isArray(x)) return `[${x.map(canonical).join(",")}]`;
-  if (x && typeof x === "object") {
-    return `{${Object.keys(x)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonical(x[k]!)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(x);
 }
 
 const intIn = (x: unknown, min: number, max: number) => typeof x === "number" && Number.isInteger(x) && x >= min && x <= max;
@@ -156,13 +146,14 @@ export function resolveDue(
     }
     if (!name.includes(":") || name.startsWith("&")) throw new Error(`${where}: fn must name a function ("module:function"), got ${JSON.stringify(name)}`);
 
-    const o = (p.options ?? {}) as Record<string, unknown>;
+    // `undefined` means "not given"; `null` is refused like any other non-value (as for maxAttempts).
+    const o = (p.options === undefined ? {} : p.options) as Record<string, unknown>;
     if (typeof o !== "object" || o === null || Array.isArray(o)) throw new Error(`${where}: options must be an object`);
     for (const k of Object.keys(o)) if (!OPTION_KEYS.has(k)) throw new Error(`${where}: unknown option ${k} (one of ${[...OPTION_KEYS].join(", ")})`);
 
     // `where`: equality on exactly the index fields before the due field.
     const prefix = fields.slice(0, at);
-    const w = (o.where ?? {}) as Record<string, unknown>;
+    const w = (o.where === undefined ? {} : o.where) as Record<string, unknown>;
     if (typeof w !== "object" || w === null || Array.isArray(w)) throw new Error(`${where}: where must be an object of field values`);
     const missing = prefix.filter((f) => !Object.hasOwn(w, f));
     if (missing.length) throw new Error(`${where}: where must give every index field before ${field} (missing ${missing.join(", ")})`);
@@ -180,14 +171,15 @@ export function resolveDue(
     const whereJson: Record<string, JSONValue> = {};
     for (const k of prefix) {
       const value = w[k];
-      const f = shapeAtPath(document, k);
-      if (value === undefined || !f || !validate(f.shape, value).ok) throw new Error(`${where}: where.${k} is not a valid value of that field`);
+      // `_creationTime` is a number (an index may list it before the due field); other fields are the document's.
+      const shape: Shape | undefined = k === "_creationTime" ? { kind: "number" } : shapeAtPath(document, k)?.shape;
+      if (value === undefined || !shape || !validate(shape, value).ok) throw new Error(`${where}: where.${k} is not a valid value of that field`);
       whereJson[k] = toJSONValue(value);
     }
 
-    const after = o.after ?? 0;
+    const after = o.after === undefined ? 0 : o.after;
     if (typeof after !== "number" || !Number.isFinite(after) || after < 0) throw new Error(`${where}: after must be a finite number of milliseconds >= 0`);
-    const batch = o.batch ?? DUE_BATCH_DEFAULT;
+    const batch = o.batch === undefined ? DUE_BATCH_DEFAULT : o.batch;
     if (!intIn(batch, 1, DUE_BATCH_MAX)) throw new Error(`${where}: batch must be an integer 1..${DUE_BATCH_MAX}`);
     if (o.maxAttempts !== undefined && !intIn(o.maxAttempts, 1, DUE_MAX_ATTEMPTS_MAX)) throw new Error(`${where}: maxAttempts must be an integer 1..${DUE_MAX_ATTEMPTS_MAX}`);
     if (o.coalesceMs !== undefined && !intIn(o.coalesceMs, 0, DUE_COALESCE_MAX_MS)) throw new Error(`${where}: coalesceMs must be an integer 0..${DUE_COALESCE_MAX_MS}`);
@@ -210,8 +202,8 @@ export function resolveDue(
 
 /**
  * A component table's bindings under its install (§7.3): `fn` becomes `@<install>/<module>:<fn>` (it must be the
- * component's own function: `ownFunction` says whether it is), the binding key takes the physical table name, and
- * bindings of indexes the install omits are dropped with them.
+ * component's own function: `ownFunction` says whether it is) and the binding key takes the physical table name. An
+ * install that omits a due index (`omitIndexes`) is refused.
  */
 export function rewriteComponentDue(
   due: readonly DueSpec[],
@@ -223,7 +215,8 @@ export function rewriteComponentDue(
   const out: DueSpec[] = [];
   for (const d of due) {
     const spec = indexes.find((i) => i.kind === "db" && i.name === d.index);
-    if (!spec) continue;
+    // An omitted index would drop its binding with it: rows the component expects delivered never would be.
+    if (!spec) throw new Error(`${where}: index ${d.index}: .due() runs on it, so the install cannot omit it (omitIndexes)`);
     const fn = resolve(d.fn);
     if (fn === null) throw new Error(`${where}: index ${d.index}: .due() runs ${d.fn}, which is not one of its functions`);
     out.push({ ...d, fn, binding: dueBinding(physical, d.index, spec.fields, d.field, d.where, d.after ?? 0) });
@@ -239,23 +232,37 @@ type DueBindingsOf<TD> = TD extends TableDefinition<infer _V, infer _I, infer E>
 
 /**
  * `defineSchema`'s check of each table's handlers (§2.2): every `.due()` handler of table `T` must take `T`'s ids
- * (`{ ids: Id<T>[]; now: number }`); one bound to another table's handler fails `tsc`. With
- * `defineSchema`'s two overloads the error lands on the call ("No overload matches"), and its text names the table and
- * the index.
+ * (`{ ids: Id<T>[]; now: number }`); one bound to another table's handler fails `tsc`, with a message naming the
+ * table and the index. Where it lands depends on how TypeScript reports `defineSchema`'s two overloads: on the table's
+ * entry, or on the `defineSchema(` call ("No overload matches").
  */
 export type CheckDueHandlers<Tables> = {
   [Name in keyof Tables & string]: [DueBindingsOf<Tables[Name]>] extends [never]
     ? unknown
     : [WrongDueIndexes<Name, DueBindingsOf<Tables[Name]>>] extends [never]
       ? unknown
-      : { readonly [K in `.due() handler of table ${Name} takes another table's ids`]: WrongDueIndexes<Name, DueBindingsOf<Tables[Name]>> };
+      : { readonly [K in `.due() handler of table ${Name} does not take exactly dueArgs("${Name}")`]: WrongDueIndexes<Name, DueBindingsOf<Tables[Name]>> };
 };
 type WrongDueIndexes<Name extends string, D> = { [I in keyof D & string]: DueArgs<Name> extends D[I] ? never : I }[keyof D & string];
 
-/** The index fields (with the trailing `_creationTime`) that may be a due field: numbers, optional or nullable. */
+/**
+ * The index fields (with the trailing `_creationTime`) that may be a due field: `v.number()`, optional or nullable, as
+ * `resolveDue` checks it (not a number literal, not `v.any()`).
+ */
 export type DueFieldOf<Doc, Fields extends readonly string[]> = {
-  [K in Fields[number]]: K extends "_creationTime" ? K : [NonNullable<FieldTypeFromPath<Doc, K>>] extends [number] ? ([FieldTypeFromPath<Doc, K>] extends [number | null | undefined] ? K : never) : never;
+  [K in Fields[number]]: K extends "_creationTime" ? K : IsDueValue<FieldTypeFromPath<Doc, K>> extends true ? K : never;
 }[Fields[number]];
+type IsDueValue<T> = 0 extends 1 & T
+  ? false
+  : [T] extends [number | null | undefined]
+    ? [NonNullable<T>] extends [never]
+      ? false
+      : number extends NonNullable<T>
+        ? true
+        : false
+    : false;
+/** A `where` value: what the field holds, never `undefined` (`resolveDue` refuses it). */
+type DueWhereValue<Doc, K extends string> = Exclude<FieldTypeFromPath<Doc, K>, undefined>;
 /** The index fields before `D` (the `where` prefix). */
 export type DuePrefixOf<Fields extends readonly string[], D, Acc extends string = never> = Fields extends readonly [infer H extends string, ...infer R extends string[]]
   ? H extends D
@@ -265,4 +272,4 @@ export type DuePrefixOf<Fields extends readonly string[], D, Acc extends string 
 /** `.due()`'s options: `where` is required, with exactly the prefix's fields, when the due field is not the first one. */
 export type DueOptionsArg<Doc, Prefix extends string> = [Prefix] extends [never]
   ? [options?: DueOptions<Record<string, never>>]
-  : [options: DueOptions<{ [K in Prefix]: FieldTypeFromPath<Doc, K> }> & { where: { [K in Prefix]: FieldTypeFromPath<Doc, K> } }];
+  : [options: DueOptions<{ [K in Prefix]: DueWhereValue<Doc, K> }> & { where: { [K in Prefix]: DueWhereValue<Doc, K> } }];

@@ -16,7 +16,7 @@ import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
 import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
-import { authModeOf, loadProjectCode, type LoadedProject } from "../build.ts";
+import { authModeOf, dueRuntimeProblem, loadProjectCode, runtimeDueIndexes, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
 import { aiGuidelines } from "./ai.ts";
@@ -302,6 +302,9 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // An `.e2ee()` table (scope other than `user`) whose triggers lack the epoch guard (`E2ee.epochTriggers`, marked with
   // Symbol.for("ember.e2ee.epochGuard")): the server then ACCEPTS a write sealed under a superseded epoch (contracts.md).
   for (const w of epochGuardWarnings(manifest.schema.tables, loaded.triggers)) warnings.push(w);
+  // `.due()` on a runtime that does not deliver due rows (#247): `ember deploy` and `ember dev` refuse it.
+  const dueProblem = dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir));
+  if (dueProblem) warnings.push(dueProblem);
   for (const o of overlaps.values()) {
     const f = o.fields.map((x) => `"${x}"`).join(", ");
     warnings.push(
@@ -463,8 +466,15 @@ export function checkDueHandlers(tables: Record<string, TableManifest>, function
       const f = byName.get(d.fn);
       if (!f) throw new Error(`${where} runs unknown function "${d.fn}"`);
       if (f.type !== "mutation" || f.visibility !== "internal") throw new Error(`${where} runs ${d.fn} (${f.visibility} ${f.type}): a due handler is an internalMutation`);
-      // A component's function names its own (logical) table.
-      const logical = f.component === undefined ? table : table.slice(table.lastIndexOf("$") + 1);
+      // The handler belongs to the table's own install: the app's function for an app table, the component's own for
+      // a component table (whose physical name is its install path joined by "$", then its logical name).
+      const install = f.component === undefined ? "" : `${f.component.split("/").join("$")}$`;
+      const logical = table.slice(install.length);
+      if (!table.startsWith(install) || logical.includes("$")) {
+        const owner = (path: string | undefined) => (path === undefined ? "the app" : `component ${path}`);
+        const tableOwner = table.includes("$") ? table.slice(0, table.lastIndexOf("$")).split("$").join("/") : undefined;
+        throw new Error(`${where} runs ${d.fn}, a function of ${owner(f.component)}, but the table belongs to ${owner(tableOwner)}: a due handler is a function of the table's own app or component`);
+      }
       const problem = dueArgsProblem(f.args, logical);
       if (problem) throw new Error(`${where} runs ${d.fn}, which must take exactly dueArgs("${logical}") ({ ids: Id<"${logical}">[]; now: number }), but ${problem}`);
     }

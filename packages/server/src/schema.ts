@@ -39,6 +39,7 @@ import { sha256Hex } from "./sha256.ts";
 import type { IndexSpec } from "./types.ts";
 import type { ComponentManifest } from "./components.ts";
 import { resolveDue, type CheckDueHandlers, type DueFieldOf, type DueHandlerCheck, type DueOptionsArg, type DuePrefixOf, type DueSpec, type PendingDue } from "./due.ts";
+import { canonicalJson } from "./canonical-json.ts";
 
 export type GenericIndexes = Record<string, string[]>;
 
@@ -157,7 +158,7 @@ export class TableDefinition<
    * same queries and `ctx.db.get(id)` work in any shard. Eventual: `ctx.db.replicaStatus(table)` says how far a shard
    * is. Each write costs one delivery per target shard: for data written rarely (rates, catalogs, announcements).
    */
-  replicated(options: { to?: string[] } = {}): this {
+  replicated(options: { to?: string[] } = {}): TableDefinition<V, Indexes, Ext> {
     const to = options.to;
     if (to !== undefined && (!Array.isArray(to) || to.length === 0 || to.some((k) => typeof k !== "string"))) {
       throw new Error(".replicated({ to }): to is a non-empty list of shard kinds");
@@ -168,7 +169,7 @@ export class TableDefinition<
   }
 
   /** Places the table in shards of type `shard`, keyed by `field`. */
-  shard(shard: string, field: FieldPathsOf<V> & string): this {
+  shard(shard: string, field: FieldPathsOf<V> & string): TableDefinition<V, Indexes, Ext> {
     this.shardRef = { name: shard, field };
     this.lastIndex = undefined;
     return this;
@@ -571,16 +572,7 @@ export function manifestHash(m: Omit<SchemaManifest, "hash" | "version"> & { has
   return sha256Hex(canonicalJson(toJSONValue(body)));
 }
 
-export function canonicalJson(x: JSONValue): string {
-  if (Array.isArray(x)) return `[${x.map(canonicalJson).join(",")}]`;
-  if (x && typeof x === "object") {
-    return `{${Object.keys(x)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonicalJson(x[k]!)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(x);
-}
+export { canonicalJson };
 
 /**
  * App-private SQL tables (`ctx.sql` in mutations): tables Ember neither syncs, validates nor makes reactive, for an

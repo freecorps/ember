@@ -86,6 +86,9 @@ describe(".due() in defineSchema", () => {
     for (const m of [at({ after: 1 }), at(undefined, "sessions:expire", ["expiresAt", "label"])]) {
       expect(m.tables.sessions!.due![0]!.binding).not.toBe(base.tables.sessions!.due![0]!.binding);
     }
+    // The due field (same index, same where prefix length 0 → 1): `_creationTime` instead of expiresAt.
+    const byField = defineSchema({ tables: { sessions: sessions().index("by_expiresAt", ["expiresAt"]).due("_creationTime", ref("sessions:expire"), { where: { expiresAt: 1 } }) } }).manifest;
+    expect(byField.tables.sessions!.due![0]!.binding).not.toBe(base.tables.sessions!.due![0]!.binding);
     // The where value is part of it.
     const w = (state: string) =>
       defineSchema({ tables: { tasks: tasks().index("i", ["state", "leaseExpiresAt"]).due("leaseExpiresAt", ref("tasks:r"), { where: { state: state as "leased" } }) } }).manifest.tables.tasks!.due![0]!.binding;
@@ -126,6 +129,12 @@ describe(".due() in defineSchema", () => {
     expect(fails(t({ state: "leased", n: 1 }))).toMatch(/where names n, which is not an index field before leaseExpiresAt/);
     expect(fails(t({ state: undefined }))).toMatch(/where\.state is not a valid value/);
     expect(fails(t([]))).toMatch(/where must be an object/);
+    expect(fails(t(null))).toMatch(/where must be an object/);
+    // `_creationTime` listed before the due field takes a number (the types allow it too).
+    const ct = (value: unknown) => () =>
+      defineSchema({ tables: { t: (sessions().index("i", ["_creationTime", "expiresAt"]) as any).due("expiresAt", ref("m:f"), { where: { _creationTime: value } }) } });
+    expect(fails(ct(5))).toBe("no error");
+    expect(fails(ct("5"))).toMatch(/where\._creationTime is not a valid value/);
     // An int64 prefix is stored as tagged JSON.
     const s = defineSchema({ tables: { t: tasks().index("i", ["n", "leaseExpiresAt"]).due("leaseExpiresAt", ref("m:f"), { where: { n: 3n } }) } });
     expect(s.manifest.tables.t!.due![0]!.where).toEqual({ n: { $int64: "3" } });
@@ -144,6 +153,12 @@ describe(".due() in defineSchema", () => {
       [{ after: -1 }, /after must be a finite number of milliseconds >= 0/],
       [{ after: Infinity }, /after must be a finite/],
       [{ every: 1 }, /unknown option every/],
+      // `null` is refused like any other non-value, never read as "not given".
+      [{ after: null }, /after must be a finite number/],
+      [{ batch: null }, /batch must be an integer/],
+      [{ maxAttempts: null }, /maxAttempts must be an integer/],
+      [{ coalesceMs: null }, /coalesceMs must be an integer/],
+      [null, /options must be an object/],
     ] as const) {
       expect(fails(t(o))).toMatch(msg);
     }
@@ -169,6 +184,40 @@ describe(".due() in defineSchema", () => {
     expect(fails(sealed(["body"], ["kind", "due"], "due", { kind: "a" }))).toBe("no error");
     expect(fails(sealed(["secretDue"], ["secretDue"], "secretDue"))).toMatch(/secretDue is encrypted by \.e2ee\(\)/);
     expect(fails(sealed(["kind"], ["kind", "due"], "due", { kind: "a" }))).toMatch(/kind is encrypted by \.e2ee\(\)/);
+    // The envelope and the blind-index columns are never a due or where field.
+    const blind = (index: string[], field: string, where?: object) => () =>
+      defineSchema({
+        tables: {
+          t: (
+            defineTable({ due: v.optional(v.number()), kind: v.string(), body: v.string() })
+              .e2ee({ mode: "optional", scope: "user", fields: ["body"], blindIndexes: { body: { field: "body" } } })
+              .index("i", index as ["due"]) as any
+          ).due(field, ref("m:f"), where ? { where } : undefined),
+        },
+      });
+    expect(fails(blind(["_bi_body", "due"], "due", { _bi_body: "A".repeat(22) }))).toMatch(/_bi_body cannot be a due or where field/);
+    expect(fails(blind(["_bi_body"], "_bi_body"))).toMatch(/_bi_body cannot be a due or where field/);
+    expect(fails(blind(["_e2ee", "due"], "due", { _e2ee: {} }))).toMatch(/_e2ee/);
+  });
+
+  test("union tables (#245): the merged document's number field, and a where on the discriminator", () => {
+    const events = () =>
+      defineTable(
+        v.union(
+          v.object({ kind: v.literal("reminder"), at: v.optional(v.number()), text: v.string() }),
+          v.object({ kind: v.literal("lease"), at: v.optional(v.number()), holder: v.string() }),
+        ),
+      );
+    const s = defineSchema({
+      tables: { events: events().index("by_kind_at", ["kind", "at"]).due("at", ref("events:fire"), { where: { kind: "lease" } }) },
+    });
+    expect(s.manifest.tables.events!.due).toEqual([
+      { index: "by_kind_at", field: "at", where: { kind: "lease" }, batch: 100, fn: "events:fire", binding: dueBinding("events", "by_kind_at", ["kind", "at"], "at", { kind: "lease" }, 0) },
+    ]);
+    expect(fails(() => defineSchema({ tables: { events: (events().index("i", ["kind", "at"]) as any).due("at", ref("m:f"), { where: { kind: "other" } }) } }))).toMatch(
+      /where\.kind is not a valid value/,
+    );
+    expect(fails(() => defineSchema({ tables: { events: (events().index("i", ["text"]) as any).due("text", ref("m:f")) } }))).toMatch(/the due field text must be v\.number\(\)/);
   });
 });
 
@@ -207,6 +256,28 @@ describe("components (composeApp)", () => {
       /Component a: table leases: index by_until: \.due\(\) runs lib:nope, which is not one of its functions/,
     );
     expect(fails(() => composeApp({ schema: appSchema, app: defineApp().use(component("@other/lib:x"), { name: "a" }) }))).toMatch(/not one of its functions/);
+  });
+
+  test("an install cannot omit a due index (its binding would vanish with it)", () => {
+    const omitting = defineComponent({
+      name: "leases",
+      schema: leaseSchema,
+      omitIndexes: () => ["leases.by_until"],
+      functions: { lib: { expire: lb.internalMutation({ args: dueArgs("leases"), handler: () => {} }) } },
+    });
+    expect(fails(() => composeApp({ schema: appSchema, app: defineApp().use(omitting, { name: "a" }) }))).toMatch(
+      /Component a: table leases: index by_until: \.due\(\) runs on it, so the install cannot omit it \(omitIndexes\)/,
+    );
+  });
+
+  test("nested components: the inner install's own function and physical table", () => {
+    const outerSchema = defineSchema({ tables: { items: defineTable({ name: v.string() }) } });
+    const outer = defineComponent({ name: "outer", schema: outerSchema, functions: {} }).use(component(), { name: "inner" });
+    const c = composeApp({ schema: appSchema, app: defineApp().use(outer, { name: "o" }) });
+    expect(c.schema.manifest.tables["o$inner$leases"]!.due).toEqual([
+      { index: "by_until", field: "until", batch: 10, fn: "@o/@inner/lib:expire", binding: dueBinding("o$inner$leases", "by_until", ["until"], "until", undefined, 0) },
+    ]);
+    expect(c.functions["@o/@inner/lib:expire"]).toBeDefined();
   });
 });
 

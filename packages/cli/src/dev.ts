@@ -4,7 +4,7 @@
 
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildWorker, createWorkerBuildContext, type WorkerBuild } from "./build.ts";
+import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, type WorkerBuild } from "./build.ts";
 import { codegen } from "./codegen/index.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
@@ -65,6 +65,9 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     const gen = await codegen(p, { oracle });
     for (const w of gen.warnings) log(`warning: ${w}`);
     const build = await buildWorker(p, { outDir, loaded: gen.loaded, context: buildContext });
+    // `.due()` on a runtime that does not deliver due rows (#247): refused, like the deploy.
+    const dueProblem = dueRuntimeProblem(gen.manifest.schema as { tables?: Record<string, unknown> }, build.dueIndexes);
+    if (dueProblem) throw new Error(dueProblem);
     log(`built in ${Date.now() - t} ms (${gen.manifest.functions.length} functions, ${(build.bytes / 1024).toFixed(0)} KiB)`);
     return {
       build,

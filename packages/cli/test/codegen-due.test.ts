@@ -1,7 +1,7 @@
 // Due indexes, codegen side (docs/design/due-indexes.md §2.2, §13 slice 1): `dueArgs` in `_generated/server` typed by
 // the DataModel, the manifest's `due` entries, the handler-exists and exact-args checks, and the per-table handler type
 // through the generated `internal` references (a handler of another table fails `tsc`, naming the table and index).
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -71,6 +71,8 @@ describe("codegen: due indexes", () => {
     const due = (r.manifest.schema.tables.sessions as { due?: unknown[] }).due;
     expect(due).toEqual([{ index: "by_expiresAt", field: "expiresAt", batch: 50, fn: "sessions:expire", binding: expect.stringMatching(/^sessions\.by_expiresAt#[0-9a-f]{8}$/) }]);
     expect("due" in (r.manifest.schema.tables.messages as object)).toBe(false);
+    // The runtime in this repo does not deliver due rows yet (slice 2 sets its marker): codegen warns, deploy and dev refuse.
+    expect(r.warnings.filter((w) => w.includes("does not deliver them"))).toHaveLength(1);
     expect(JSON.parse(readFileSync(join(project.generatedDir, "manifest.json"), "utf8")).schema.tables.sessions.due).toEqual(due);
     expect(readFileSync(join(project.generatedDir, "server.js"), "utf8")).toMatch(/^\s+dueArgs,$/m);
     expect(readFileSync(join(project.generatedDir, "server.d.ts"), "utf8")).toContain("export declare const dueArgs: DueArgsBuilder<DataModel>;");
@@ -117,7 +119,7 @@ describe("codegen: due indexes", () => {
     // defineSchema has two overloads, so tsc reports "No overload matches" on the call; the text names the table and index.
     const callLine = wrong.split("\n").findIndex((l) => l.includes("defineSchema({")) + 1;
     expect(errs.map((e) => e.line), JSON.stringify(errs)).toEqual([callLine]);
-    expect(errs[0]!.text).toMatch(/"\.due\(\) handler of table sessions takes another table's ids": "by_expiresAt"/);
+    expect(errs[0]!.text).toMatch(/"\.due\(\) handler of table sessions does not take exactly dueArgs\(\\"sessions\\"\)": "by_expiresAt"/);
     // A public mutation or a query is refused by .due() itself.
     for (const fn of ["api.sessions.read", "api.sessions.publicExpire"]) {
       writeFileSync(join(project.dir, "schema.ts"), schema(fn).replace('import { internal } from "./_generated/api";', 'import { api, internal } from "./_generated/api";'));
@@ -126,3 +128,54 @@ describe("codegen: due indexes", () => {
     writeFileSync(join(project.dir, "schema.ts"), schema());
   });
 });
+
+// A component with its own due binding (outside ember/, like an npm package), installed as "lz".
+const LEASES = `import { componentBuilders, defineComponent, defineSchema, defineTable, dueArgs, unsafeRef, v } from "@freecorps/ember-server";
+
+const schema = defineSchema({
+  tables: { leases: defineTable({ until: v.optional(v.number()) }).index("by_until", ["until"]).due("until", unsafeRef<"mutation">("lib:expire"), { batch: 10 }) },
+});
+const { internalMutation } = componentBuilders<typeof schema, {}>();
+
+export const leases = defineComponent({
+  name: "leases",
+  schema,
+  functions: { lib: { expire: internalMutation({ args: dueArgs("leases"), handler: (ctx, { ids }) => ids.forEach((id) => ctx.db.delete(id)) }) } },
+});
+`;
+
+describe("codegen: due indexes in components", () => {
+  let project: Project;
+  beforeAll(() => {
+    project = sampleProject("codegen-due-components");
+    mkdirSync(join(project.root, "components"), { recursive: true });
+    writeFileSync(join(project.root, "components", "leases.ts"), LEASES);
+    writeFileSync(join(project.dir, "ember.config.ts"), `import { defineApp } from "@freecorps/ember-server";\nimport { leases } from "../components/leases";\n\nexport default defineApp().use(leases, { name: "lz" });\n`);
+  });
+  afterAll(() => cleanup(project));
+
+  const appSchema = (table: string) => `import { defineSchema, defineTable, unsafeRef, v } from "@freecorps/ember-server";
+
+export default defineSchema({
+  tables: { notes: defineTable({ text: v.string() }), ${table} },
+});
+`;
+
+  it("checks a component's binding against its own install and logical table", async () => {
+    writeFileSync(join(project.dir, "schema.ts"), appSchema(""));
+    const r = await codegen(project);
+    const due = (r.manifest.schema.tables["lz$leases"] as { due?: unknown[] }).due;
+    expect(due).toEqual([{ index: "by_until", field: "until", batch: 10, fn: "@lz/lib:expire", binding: expect.stringMatching(/^lz\$leases\.by_until#[0-9a-f]{8}$/) }]);
+  });
+
+  it("refuses an app table bound to a component's handler, even one over a table of the same logical name", async () => {
+    writeFileSync(
+      join(project.dir, "schema.ts"),
+      appSchema(`leases: defineTable({ until: v.optional(v.number()) }).index("by_until", ["until"]).due("until", unsafeRef<"mutation">("@lz/lib:expire"))`),
+    );
+    await expect(codegen(project)).rejects.toThrow(
+      'schema.ts: table leases, index by_until: .due() runs @lz/lib:expire, a function of component lz, but the table belongs to the app: a due handler is a function of the table\'s own app or component',
+    );
+  });
+});
+
