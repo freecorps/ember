@@ -217,8 +217,10 @@ export const ANNOUNCE_PAGE = 50;
  * `tip` (this shard's last row to it), to each app shard this shard sent profile rows to (`_ember_auth_user_sev`'s
  * targets, after `after`, in order), so each restarts its mark and reconciles the users it holds from this shard now, not
  * at its next row; a `first` epoch, adopted with the mark kept, is refused there when the mark is above the tip (a
- * restore to a point before the shard's first epoch: then it mints again, `self-check`). Best effort: a target that fails or
- * does not answer in time learns the epoch with its next delivery. Answers the cursor of the next page (null: done).
+ * restore to a point before the shard's first epoch: then it mints again, `self-check`). A target that fails or does not
+ * answer in time is answered in `failed`: the caller keeps it and retries it with `only` (#396 re-check, residual 3), since
+ * an app shard this shard sends nothing more to would otherwise never learn the epoch. Answers the cursor of the next page
+ * (null: done; with `only`, always null) and the targets that failed.
  */
 export async function announceLineage(o: {
   sql: StorageSql;
@@ -230,12 +232,15 @@ export async function announceLineage(o: {
   timeoutMs: number;
   onEnd?: (end: LineageEnd) => void;
   limit?: number;
-}): Promise<string | null> {
+  /** Retries: these targets only (no page, no cursor). */
+  only?: string[];
+}): Promise<{ after: string | null; failed: string[] }> {
   const limit = o.limit ?? ANNOUNCE_PAGE;
+  const failed: string[] = [];
   // No table yet (no profile row ever recorded here): no app shard to tell.
-  if (!o.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_user_sev'`).toArray().length) return null;
-  const targets: string[] = [];
-  for (let after = o.after; targets.length < limit; ) {
+  if (!o.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_user_sev'`).toArray().length) return { after: null, failed };
+  const targets: string[] = o.only ? [...o.only] : [];
+  for (let after = o.after; !o.only && targets.length < limit; ) {
     const t = o.sql.exec(`SELECT MIN("target") AS "t" FROM "_ember_auth_user_sev" WHERE "target" > ?`, after).toArray()[0]?.t;
     if (t === null || t === undefined) break;
     targets.push((after = String(t)));
@@ -248,11 +253,12 @@ export async function announceLineage(o: {
         const answer = await Promise.race([o.send(target, [], { ...o.lineage, tip }), new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
         if (typeof answer === "object" && "refused" in answer) o.onEnd?.(answer.refused === "rewound" ? { why: "self-check" } : { why: "refused", above: answer.epoch });
       } catch (e) {
-        console.warn(`ember: auth profile sync: announcing lineage ${o.lineage.epoch} to ${target} failed (it learns it with its next rows): ${e instanceof Error ? e.message : String(e)}`);
+        failed.push(target);
+        console.warn(`ember: auth profile sync: announcing lineage ${o.lineage.epoch} to ${target} failed (retried with a backoff): ${e instanceof Error ? e.message : String(e)}`);
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
     }),
   );
-  return targets.length === limit ? targets.at(-1)! : null;
+  return { after: !o.only && targets.length === limit ? targets.at(-1)! : null, failed };
 }

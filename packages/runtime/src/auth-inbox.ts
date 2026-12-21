@@ -63,7 +63,7 @@ export interface InboxLineage {
   tip?: number;
 }
 /** An epoch as `InboxLineage.epoch` carries it. */
-export const LINEAGE_EPOCH = /^[0-9a-f]{24}$/;
+export const LINEAGE_EPOCH = /^[0-9a-f]{32}$/;
 /**
  * What a delivery with a lineage is answered (`Shard.authInbox`; one without is answered the mark alone, as before): the
  * mark and the key of the row recorded at it (the sender's check that its numbering did not go backwards under the same
@@ -122,6 +122,21 @@ export function inboxUpgrade(sql: Sql): void {
   ];
   for (const [t, c, type] of add) if (!has(t, c)) sql.exec(`ALTER TABLE "${t}" ADD COLUMN "${c}" ${type}`);
   sql.exec(`CREATE INDEX IF NOT EXISTS "_ember_auth_sync_source" ON "_ember_auth_sync" ("source", "userId")`);
+}
+
+/**
+ * The held epoch of a mark whose lineage this shard no longer knows (#396 re-check): a restore of this shard to a
+ * bookmark whose mark for a source has no epoch (recorded before #396). Its source may have been restored since, to
+ * before its own first epoch, and minted `first` again: the `first` adoption (the mark kept, nothing reconciled) is for
+ * a mark this shard has held without a break, which its own restore breaks. So the next lineage delivery switches
+ * instead (every user from that source reconciled), and a delivery without a lineage (a source before #396) is still
+ * recorded as before. Never in a bookmark's marks (null there).
+ */
+export const UNKNOWN_LINEAGE = "";
+
+/** In a restore's applied transaction: every mark with no epoch is of a lineage now unknown (`UNKNOWN_LINEAGE`). */
+export function inboxRestored(sql: Sql): void {
+  sql.exec(`UPDATE "_ember_auth_inbox_hw" SET "epoch" = ? WHERE "epoch" IS NULL`, UNKNOWN_LINEAGE);
 }
 
 /**
@@ -189,17 +204,19 @@ export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelive
 
 function record(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage?: InboxLineage): InboxAnswer {
   const hw = sql.exec(`SELECT "pseq", "epoch", "gen", "key" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0];
-  const held = typeof hw?.epoch === "string" ? hw.epoch : null;
+  const stored = typeof hw?.epoch === "string" ? hw.epoch : null;
+  const unknown = stored === UNKNOWN_LINEAGE;
+  const held = unknown ? null : stored;
   let mark = Number(hw?.pseq ?? 0);
   let key = typeof hw?.key === "string" ? hw.key : null;
   let gen = Number(hw?.gen ?? 0);
-  let epoch = held;
+  let epoch = stored;
   if (!lineage) {
     if (held !== null) return { refused: "stale_epoch", epoch: held };
   } else if (held !== null && lineage.epoch < held) return { refused: "stale_epoch", epoch: held };
   else if (lineage.epoch !== held) {
     epoch = lineage.epoch;
-    if (hw && !(held === null && lineage.why === "first")) {
+    if (hw && !(held === null && !unknown && lineage.why === "first")) {
       gen++;
       mark = 0;
       key = null;
@@ -207,12 +224,14 @@ function record(sql: Sql, source: number, rows: readonly InboxDelivery[], lineag
     }
   }
   // The rows' chain (with a lineage only: `prev` is part of it), checked before anything is written (a refusal records
-  // nothing): a row at the mark that is not the row recorded there (another key), or a row above it whose `prev` is
-  // below it, is of a numbering that went back under this epoch.
+  // nothing): a row at the mark that is not the row recorded there (another key, or no key to tell: a mark recorded
+  // before #396 kept the key column, so it cannot vouch for the row), or a row above it whose `prev` is below it, is of
+  // a numbering that went back under this epoch. Refused here, not by the sender's check on the answer: rows above the
+  // mark in the same delivery would be recorded and lift the mark past the row passed over.
   for (let at = mark, i = 0; lineage && i < rows.length; i++) {
     const r = rows[i]!;
     if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq)) continue;
-    if (r.pseq === mark && key !== null && isObject(r.args as unknown) && typeof r.args.key === "string" && r.args.key !== key) return { refused: "rewound", epoch };
+    if (r.pseq === mark && mark > 0 && (key === null || !isObject(r.args as unknown) || r.args.key !== key)) return { refused: "rewound", epoch };
     if (r.pseq <= at) continue;
     const prev = isObject(r.args as unknown) ? r.args.prev : undefined;
     if (typeof prev === "number" && prev < at) return { refused: "rewound", epoch };
@@ -353,7 +372,7 @@ export function inboxMarks(sql: Sql): InboxMarks {
   const e: Record<number, string | null> = {};
   for (const r of rows) {
     marks[Number(r.source)] = Number(r.pseq);
-    e[Number(r.source)] = typeof r.epoch === "string" ? r.epoch : null;
+    e[Number(r.source)] = typeof r.epoch === "string" && r.epoch !== UNKNOWN_LINEAGE ? r.epoch : null;
   }
   marks.e = e;
   return marks;
