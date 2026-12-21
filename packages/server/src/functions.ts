@@ -49,6 +49,7 @@ import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import type { AnyClaims, AuthCtx, ClaimName, Identity } from "./types.ts";
 import type { VectorSearchQuery, VectorSearchResult } from "./vector.ts";
 import type { AiSearchQuery, AiSearchResult } from "./aiSearch.ts";
+import type { AuthCommands } from "./auth-commands.ts";
 
 // ------------------------------------------------------------------------------------------------ db types
 
@@ -226,6 +227,13 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
    * Not synced, validated or reactive. Throws when the schema declares none.
    */
   sql: PrivateSqlCtx;
+  /**
+   * Writes to Better Auth's tables (docs/design/auth-commands.md, #235): `ctx.authCommands.<model>.create/update/
+   * delete/deleteMany(…)` records a command in this mutation's transaction and returns its id; the Auth DO applies it
+   * once after the commit, and `opts.onComplete` runs with the result. Not in component functions (v1); a local run
+   * (offline, optimistic) records nothing.
+   */
+  authCommands: AuthCommands;
 }
 /**
  * SQL over the app's private tables, inside a mutation. `exec` runs one statement with bound parameters and returns

@@ -48,6 +48,23 @@ export * from "./external.ts";
 export * from "./vector.ts";
 export * from "./aiSearch.ts";
 export * from "./functions.ts";
+export {
+  authCommandResult,
+  authCommandRoute,
+  AUTH_COMMANDS_DDL,
+  AUTH_COMMANDS_TABLE,
+  AUTH_COMMAND_DATA_MAX_BYTES,
+  AUTH_COMMAND_KEY_MAX,
+  type AuthCommandModel,
+  type AuthCommandModelName,
+  type AuthCommandOp,
+  type AuthCommandOptions,
+  type AuthCommandResult,
+  type AuthCommandRoute,
+  type AuthCommands,
+  type AuthCommandValue,
+  type AuthCommandWhere,
+} from "./auth-commands.ts";
 export { errorCodesOf, isLazyFunction, lazyActions, loadFunction, type LazyActionMeta } from "./lazy.ts";
 export * from "./crons.ts";
 export * from "./triggers.ts";
