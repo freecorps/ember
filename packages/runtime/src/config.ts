@@ -150,8 +150,18 @@ export interface EmberAuthHook {
     shards: number;
     row(env: EmberEnv, userId: string): Promise<AppSyncRead>;
     targets(env: EmberEnv, userId: string): Promise<string[]>;
-    /** One page of the restore audit (M2): `cursor` from the previous page's `next`; `next` null once done. */
-    audit(env: EmberEnv, shard: number, target: string, mark: number, cursor?: AuditCursor): Promise<AuditPage>;
+    /**
+     * #396: the current state of a page of users (each from its home, one call per home), one answer per id in order (a
+     * failure answers its ids `{ error }`). Absent (an older `@freecorps/ember-auth`): `row` per user.
+     */
+    rows?(env: EmberEnv, userIds: string[]): Promise<Array<AppSyncRead | { error: string }>>;
+    /** #396: the Auth shard a user is homed on (its id's tag): a user applied before sources were recorded takes it. */
+    home?(userId: string): number;
+    /**
+     * One page of the restore audit (M2): `cursor` from the previous page's `next`; `next` null once done. `epoch`
+     * (#396): the lineage epoch the mark belongs to (null: none), so an Auth shard of another lineage audits from 0.
+     */
+    audit(env: EmberEnv, shard: number, target: string, mark: number, cursor?: AuditCursor, epoch?: string | null): Promise<AuditPage>;
     /**
      * The admin endpoints' `auth` replication source (#217 c5b2, D-95; with `authOutbox({ replicate })`): `at` reaches
      * a target's home Auth shard, the only one its replicas come from; `*All` ask every Auth shard, keyed by its source

@@ -1,6 +1,6 @@
 import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { catalogDue, CATALOG_MIN_INTERVAL_MS, recordExecution, recordQueueEvent, reportShard, sampleRate, setMetricsSink, usageMetrics, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
+import { catalogDue, CATALOG_MIN_INTERVAL_MS, recordExecution, recordLineageEvent, recordQueueEvent, reportShard, sampleRate, setMetricsSink, usageMetrics, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
 import { countedStub, singletonScope } from "../src/singletons.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
 
@@ -134,6 +134,20 @@ describe("metrics (Analytics Engine)", () => {
       },
     };
     expect(recordQueueEvent({ EMBER_METRICS: broken }, e)).toBe(false);
+  });
+
+  it("outbox lineages (#396): a `blob5 = lineage` point per mint, its reason in blob6, never sampled; never throws", () => {
+    const e = { source: 3, why: "generation", epoch: "0194a0b0c0d0e1f2a3b4c5d6" };
+    expect(recordLineageEvent({}, e)).toBe(false);
+    const { points, ds } = sink();
+    expect(recordLineageEvent({ EMBER_METRICS: ds, EMBER_PROJECT: "chat", EMBER_ENV: "prod", EMBER_METRICS_SAMPLE: "0" }, e)).toBe(true);
+    expect(points).toEqual([{ indexes: ["chat/prod"], blobs: ["chat", "prod", "auth", "outbox", "lineage", "generation", "", "auth:3", e.epoch], doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3] }]);
+    const broken: AnalyticsEngineDatasetLike = {
+      writeDataPoint: () => {
+        throw new Error("quota");
+      },
+    };
+    expect(recordLineageEvent({ EMBER_METRICS: broken }, e)).toBe(false);
   });
 
   it("shards and the Worker record queries, mutations, subscriptions-free HTTP calls and actions", async () => {

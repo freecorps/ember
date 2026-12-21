@@ -1,4 +1,4 @@
-// #396 (docs/design/auth-sharding.md §5.2, "Residual, #396"): an Auth shard's outbox numbering (`seq`, the rows' `pseq`)
+// #396 (docs/design/auth-sharding.md §5.2, "The outbox lineage"): an Auth shard's outbox numbering (`seq`, the rows' `pseq`)
 // or its users' `uver` going backwards, at N = 2 Auth shards, end to end in workerd. `SyncAuthBox` DOs (test/worker.ts:
 // the real outbox wrap over a `user` table whose triggers bump `uver`, and the consistent read behind `APP_SYNC`)
 // deliver into real `Shard`s' inboxes, which apply `users:sync` from their own alarm. Every wait is on an outcome (the
@@ -14,13 +14,21 @@
 // On main at 314241b4 (#396's reproduction, `it.fails` there): the restored lineage's update and delete were
 // acknowledged as duplicates and never applied (U stayed `update`, the later V never arrived); past the mark, the delete
 // was dropped by its `uver`; after the rebuild, the update and the new user were acknowledged as duplicates. The control
-// passed. With the outbox's lineage epoch (auth-outbox.ts `outboxEpoch`, auth-inbox.ts `inboxLineage`) all pass.
+// passed. With the outbox's lineage epoch (auth-outbox.ts `outboxEpoch`, auth-inbox.ts `inboxRecord`) all pass.
+//
+// The review of #462 (the second half): an older epoch, or none once an epoch is held, is refused (B1: the resurrection,
+// a late epoch after two restores, a delivery without one at the upgrade); a restore the platform's generation misses is
+// caught by the refusal and by the self-check on both sides (M2); an app shard restored to a bookmark of another lineage
+// audits from 0 (M1); a user applied before #396 recorded sources is reconciled only for its home, and a newer epoch is
+// announced to an app shard that gets no rows (m2), a `first` one too, with the shard's last row there (`tip`: a restore
+// to a point before the shard's first epoch).
 //
 // Each Auth shard pair here is its own (`<world>:<k>`, ids `k<k>.<world>.<name>`), so a rewind touches no other test.
 import { evictDurableObject, env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import { outboxDDL } from "../src/auth-sync-out.ts";
+import type { InboxLineage } from "../src/auth-inbox.ts";
 import type { Shard } from "../src/shard.ts";
 import { api, shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -33,12 +41,27 @@ const homeOf = (id: string): [string, number] => {
   return [m[2]!, Number(m[1])];
 };
 const authOf = (id: string) => auth(...homeOf(id));
+/** Audit calls, as the app shards made them (the world is the target's key, `org:<world>`). */
+const audits: Array<{ k: number; target: string; mark: number; epoch: string | null | undefined }> = [];
 const appSync: NonNullable<NonNullable<EmberConfig["auth"]>["appSync"]> = {
   shards: 2,
   row: async (_env, id) => (await authOf(id).appSyncRow(id)) as never,
+  // #396: a page of users, one call per home (as the hook of @freecorps/ember-auth).
+  rows: async (_env, ids) => {
+    const out = new Map<string, unknown>();
+    const byHome = new Map<string, string[]>();
+    for (const id of ids) byHome.set(homeOf(id).join(":"), [...(byHome.get(homeOf(id).join(":")) ?? []), id]);
+    for (const group of byHome.values()) {
+      const rs = await authOf(group[0]!).appSyncRows(group);
+      group.forEach((id, i) => out.set(id, rs[i]));
+    }
+    return ids.map((id) => out.get(id)) as never;
+  },
+  home: (id) => homeOf(id)[1],
   targets: (_env, id) => authOf(id).appSyncTargets(id),
-  audit: async (_env, k, target, mark, cursor) => {
-    throw new Error(`no audit expected here (Auth shard ${k}, ${target}, ${mark}, ${JSON.stringify(cursor)})`);
+  audit: async (_env, k, target, mark, cursor, epoch) => {
+    audits.push({ k, target, mark, epoch });
+    return auth(target.slice(target.indexOf(":") + 1), k).appSyncAudit(target, mark, cursor, epoch);
   },
 };
 
@@ -80,7 +103,7 @@ const bookmark = (a: ReturnType<typeof auth>) =>
  * dropped), `user` first and the meta (`uver`) last, since `user`'s triggers write the meta; `sqlite_sequence` rewound;
  * the object restarted; and the platform's bookmark generation moved on, as a restore moves it (R6).
  */
-async function pitr(a: ReturnType<typeof auth>, point: Snapshot) {
+async function pitr(a: ReturnType<typeof auth>, point: Snapshot, o: { generation: boolean } = { generation: true }) {
   await inDO(a, (_i, st) => {
     const q = st.storage.sql;
     const now = q.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray().map((r) => String(r.name)).filter(isOwnTable);
@@ -97,7 +120,7 @@ async function pitr(a: ReturnType<typeof auth>, point: Snapshot) {
     for (const r of point.sequence) q.exec(`INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)`, r.name, r.seq);
   });
   await evictDurableObject(a);
-  await platformGenerationMoved(a);
+  if (o.generation) await platformGenerationMoved(a);
 }
 
 /** The restarted object's `getCurrentBookmark` answers the next generation (`0000000N-`: the field a restore increments). */
@@ -111,6 +134,40 @@ const platformGenerationMoved = (a: ReturnType<typeof auth>) =>
       return gen ? `${(parseInt(gen, 16) + 1).toString(16).padStart(gen.length, "0")}${b.slice(gen.length)}` : `00000001-${b}`;
     };
   });
+
+/** The Auth shard's stored lineage (`outbox_epoch` in its meta): the epoch, and why it was minted. */
+const lineageOf = (a: ReturnType<typeof auth>) =>
+  inDO(a, (_i, st) => {
+    const v = st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_epoch'`).toArray()[0]?.value;
+    return typeof v === "string" ? (JSON.parse(v) as { epoch: string; why: string }) : null;
+  });
+/** The epoch the app shard's mark for Auth shard `source` belongs to. */
+const heldEpoch = async (shard: string, source = 1) => String((await sql(shard, `SELECT "epoch" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source))[0]?.epoch);
+const lineage = (epoch: string): InboxLineage => ({ epoch, why: "generation", fn: "users:sync" });
+/** A row as an Auth shard sends it (`prev`: its previous row's `seq` to that app shard, absent before #396). */
+const rowOf = (pseq: number, event: "create" | "update" | "delete", user: { id: string; email?: string; org?: string }, uver: number, prev?: number) => ({
+  pseq,
+  fn: "users:sync",
+  args: { event, user, key: `${event}:${user.id}:${pseq}:direct`, uver, at: Date.now(), ...(prev === undefined ? {} : { prev }) },
+});
+
+/** The app shard's inbox tables, as a PITR of it brings them back (`restoreTo`). */
+const INBOX_TABLES = ["_ember_auth_inbox", "_ember_auth_inbox_hw", "_ember_auth_sync"] as const;
+const UNDO = "00000001-ffffffff-00005119-0123456789abcdef0123456789abcdef";
+/**
+ * A restore of app shard `shard` to `point` (a bookmark row it recorded), as auth-inbox.test.ts simulates it (local
+ * workerd has no PITR): `rewind` puts its inbox back as it was there; the shard restarts; the finish owes the audit.
+ */
+async function restoreTo(shard: string, point: { bookmark: string }, rewind: (q: SqlStorage) => void) {
+  await inDO(shardStub(shard), (_i, s) => {
+    rewind(s.storage.sql);
+    (s.storage as unknown as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => UNDO;
+  });
+  const prepared = await shardStub(shard).restorePrepare(shard, point.bookmark, "lineage");
+  await inDO(shardStub(shard), (_i, s) => void s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'"));
+  await evictDurableObject(shardStub(shard));
+  await shardStub(shard).restoreFinish(shard, { nonce: prepared.nonce, instance: prepared.instance, rows: prepared.rows, undo: prepared.undo, bookmark: point.bookmark, label: "lineage" });
+}
 
 describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)", () => {
   beforeAll(() => setEmberConfig({ ...config, auth: { ...config.auth!, appSync } }));
@@ -249,7 +306,8 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     expect((await runs(shard)).filter((l) => l.endsWith(U))).toEqual([`create:${U}`, `update:${U}`]);
   });
 
-  it("rolling deploy, an Auth shard before #396 then after it: rows without an epoch are ordered by the mark as before; the first row with one reconciles the users held from that shard", async () => {
+
+  it("rolling deploy, an Auth shard before #396 then after it: rows without a lineage are ordered by the mark as before; a numbering that does not go on from the old mark is caught (the self-check) and reconciled", async () => {
     const world = "lin-roll";
     const shard = `org:${world}`;
     const a = auth(world, 1);
@@ -259,51 +317,337 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
       st.storage.sql.exec(`INSERT INTO "user" (id, email, org) VALUES (?, 'u1@x.test', ?)`, U, world);
       st.storage.sql.exec(`UPDATE "user" SET email = 'u2@x.test' WHERE id = ?`, U);
     });
-    const now = Date.now();
-    const row = (pseq: number, event: "create" | "update", email: string, uver: number) => ({ pseq, fn: "users:sync", args: { event, user: { id: U, email, org: world }, key: `${event}:${U}:${pseq}`, uver, at: now } });
-    expect(await shardStub(shard).authInbox(shard, 1, [row(1, "create", "u1@x.test", 1)])).toBe(1);
+    expect(await shardStub(shard).authInbox(shard, 1, [rowOf(1, "create", { id: U, email: "u1@x.test", org: world }, 1)])).toBe(1);
     await until(() => synced(shard, U), (r) => r?.uver === 1);
     // A re-send at or below the mark is a duplicate (row 1 not recorded again); row 2 is new.
-    expect(await shardStub(shard).authInbox(shard, 1, [row(1, "create", "u1@x.test", 1), row(2, "update", "u2@x.test", 2)])).toBe(2);
+    expect(await shardStub(shard).authInbox(shard, 1, [rowOf(1, "create", { id: U, email: "u1@x.test", org: world }, 1), rowOf(2, "update", { id: U, email: "u2@x.test", org: world }, 2)])).toBe(2);
     await until(() => synced(shard, U), (r) => r?.uver === 2);
     expect(await sql(shard, `SELECT "pseq", "epoch" FROM "_ember_auth_inbox_hw"`)).toEqual([{ pseq: 2, epoch: null }]);
     expect((await runs(shard)).filter((l) => l.endsWith(U))).toEqual([`create:${U}`, `update:${U}`]);
-    // The upgraded Auth shard: its own outbox starts at seq 1 (below the old mark), with an epoch.
+    // The upgraded Auth shard: its own outbox starts at seq 1, below the old mark (not the outbox those rows came from).
     await a.writeUser("update", { id: U, email: "u3@x.test" });
     await a.writeUser("create", { id: `k1.${world}.v`, email: "v@x.test", org: world });
     await settled(a, shard);
     expect(await synced(shard, U)).toEqual({ uver: 3, deleted: 0 });
     expect({ U: await last(shard, U), V: await last(shard, `k1.${world}.v`) }).toEqual({ U: `update:${U}`, V: `create:k1.${world}.v` });
+    // Its first epoch was adopted with the old mark; the rows' chain was below it, so it minted another.
+    expect((await lineageOf(a))?.why).toBe("self-check");
+    // From now on a delivery without a lineage (the older build again) cannot be ordered: refused, never recorded.
+    const hw = await sql(shard, `SELECT "pseq", "epoch" FROM "_ember_auth_inbox_hw"`);
+    expect(await shardStub(shard).authInbox(shard, 1, [rowOf(9, "update", { id: U, email: "u9@x.test", org: world }, 9)]).then(() => "resolved", (e: Error) => String(e?.message ?? e))).toMatch(/without a lineage epoch/);
+    expect(await sql(shard, `SELECT "pseq", "epoch" FROM "_ember_auth_inbox_hw"`)).toEqual(hw);
   });
 
-  it("an inbox created before #396 (no epoch, no source) is upgraded by the next instance; its users count as held from every source until a row of their own applies", async () => {
+  it("rolling deploy with the numbering going on (the outbox the older build's rows came from): its first epoch is adopted with the mark, nothing reconciled", async () => {
+    const world = "lin-cont";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    // The older build's state: U written twice, its rows 1 and 2 sent to the app shard (and recorded in user_sev).
+    await inDO(a, (_i, st) => {
+      const q = st.storage.sql;
+      q.exec(`INSERT INTO "user" (id, email, org) VALUES (?, 'u1@x.test', ?)`, U, world);
+      q.exec(`UPDATE "user" SET email = 'u2@x.test' WHERE id = ?`, U);
+      q.exec(outboxDDL("_ember_outbox"));
+      q.exec(`INSERT INTO sqlite_sequence (name, seq) VALUES ('_ember_outbox', 2)`);
+      q.exec(`INSERT INTO "_ember_auth_user_sev" ("userId", "target", "kind", "sev", "source", "pseq") VALUES (?, ?, 'profile', NULL, 1, 2)`, U, shard);
+    });
+    expect(await shardStub(shard).authInbox(shard, 1, [rowOf(1, "create", { id: U, email: "u1@x.test", org: world }, 1), rowOf(2, "update", { id: U, email: "u2@x.test", org: world }, 2)])).toBe(2);
+    await until(() => synced(shard, U), (r) => r?.uver === 2);
+    const warn = vi.spyOn(console, "warn");
+    try {
+      await a.writeUser("update", { id: U, email: "u3@x.test" });
+      await settled(a, shard);
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes("lineage"))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+    const epoch = (await lineageOf(a))!;
+    expect(epoch.why).toBe("first");
+    expect(await sql(shard, `SELECT "pseq", "epoch", "gen" FROM "_ember_auth_inbox_hw"`)).toEqual([{ pseq: 3, epoch: epoch.epoch, gen: 0 }]);
+    // Rows 1 and 2 came in one delivery (the newest applies, as a create); row 3 is the one update.
+    expect((await runs(shard)).filter((l) => l.endsWith(U))).toEqual([`create:${U}`, `update:${U}`]);
+    expect(await synced(shard, U)).toEqual({ uver: 3, deleted: 0 });
+  });
+
+  it("an inbox created before #396 is upgraded by the next instance's boot; the Auth shard's first epoch is adopted with its mark, and an applied row records its source", async () => {
     const world = "lin-up";
     const shard = `org:${world}`;
     const a = auth(world, 1);
     const U = `k1.${world}.u`;
     await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
     await settled(a, shard);
-    // As v0.11.0 left it: the columns #396 added dropped.
+    // As v0.11.0 left it: #396's columns (and its index) dropped.
     await inDO(shardStub(shard), (_i, st) => {
-      st.storage.sql.exec(`ALTER TABLE "_ember_auth_inbox_hw" DROP COLUMN "epoch"`);
-      st.storage.sql.exec(`ALTER TABLE "_ember_auth_sync" DROP COLUMN "source"`);
+      const q = st.storage.sql;
+      q.exec(`DROP INDEX "_ember_auth_sync_source"`);
+      for (const c of ["epoch", "gen", "key", "sweep"]) q.exec(`ALTER TABLE "_ember_auth_inbox_hw" DROP COLUMN "${c}"`);
+      for (const c of ["source", "lgen"]) q.exec(`ALTER TABLE "_ember_auth_sync" DROP COLUMN "${c}"`);
     });
     await evictDurableObject(shardStub(shard));
-    // The next instance's first look at its inbox adds them: no epoch seen yet, U's source unknown.
+    // The next instance's boot adds them: no epoch seen yet, U's source unknown.
     await shardStub(shard).status(shard);
-    expect(await sql(shard, `SELECT "pseq", "epoch" FROM "_ember_auth_inbox_hw"`)).toEqual([{ pseq: 1, epoch: null }]);
-    expect(await sql(shard, `SELECT "uver", "source" FROM "_ember_auth_sync" WHERE "userId" = ?`, U)).toEqual([{ uver: 1, source: null }]);
-    // The first row with an epoch starts its lineage here: U (held, source unknown) is reconciled through its home, and
-    // the row's own apply records its source.
+    expect(await sql(shard, `SELECT "pseq", "epoch", "gen" FROM "_ember_auth_inbox_hw"`)).toEqual([{ pseq: 1, epoch: null, gen: 0 }]);
+    expect(await sql(shard, `SELECT "uver", "source", "lgen" FROM "_ember_auth_sync" WHERE "userId" = ?`, U)).toEqual([{ uver: 1, source: null, lgen: 0 }]);
     const warn = vi.spyOn(console, "warn");
     try {
       await a.writeUser("update", { id: U, email: "u2@x.test" });
       await settled(a, shard);
-      expect(warn.mock.calls.filter((c) => String(c[0]).includes("new lineage (epoch none →")).length).toBe(1);
+      expect(warn.mock.calls.filter((c) => String(c[0]).includes("lineage"))).toEqual([]);
     } finally {
       warn.mockRestore();
     }
     expect(await sql(shard, `SELECT "uver", "deleted", "source" FROM "_ember_auth_sync" WHERE "userId" = ?`, U)).toEqual([{ uver: 2, deleted: 0, source: 1 }]);
     expect((await runs(shard)).filter((l) => l.endsWith(U))).toEqual([`create:${U}`, `update:${U}`]);
+  });
+
+  it("users applied before #396 recorded sources: at one source's newer epoch only those homed there are reconciled (the hook's routing), each taking its home; the epoch is announced to an app shard with no row to get (m2)", async () => {
+    const world = "lin-null";
+    const shard = `org:${world}`;
+    const [a0, a1] = [auth(world, 0), auth(world, 1)];
+    const [U0, U1] = [`k0.${world}.u`, `k1.${world}.u`];
+    await a0.writeUser("create", { id: U0, email: "u0@x.test", org: world });
+    await a1.writeUser("create", { id: U1, email: "u1@x.test", org: world });
+    await settled(a0, shard);
+    await settled(a1, shard);
+    const point = await bookmark(a1);
+    // As an inbox from before #396 holds them: no source.
+    await sql(shard, `UPDATE "_ember_auth_sync" SET "source" = NULL`);
+    const before = (await runs(shard)).length;
+    await pitr(a1, point);
+    // The restored shard's first pass: no row to send, a newer epoch announced to the app shards it sent rows to.
+    await inDO(a1, (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
+    await until(() => sql(shard, `SELECT "gen" FROM "_ember_auth_inbox_hw" WHERE "source" = 1`), (r) => r[0]?.gen === 1);
+    await until(async () => [...(await sql(shard, `SELECT "sweep" FROM "_ember_auth_inbox_hw" WHERE "sweep" IS NOT NULL`)), ...(await sql(shard, `SELECT 1 FROM "_ember_auth_inbox"`))].length, (n) => n === 0);
+    // U1 reconciled through its home (applied again), U0 not: its home (shard 0) has no newer epoch.
+    expect((await runs(shard)).slice(before)).toEqual([`update:${U1}`]);
+    expect(await sql(shard, `SELECT "userId", "source" FROM "_ember_auth_sync" ORDER BY "userId"`)).toEqual([
+      { userId: U0, source: 0 },
+      { userId: U1, source: 1 },
+    ]);
+    expect((await lineageOf(a1))?.why).toBe("generation");
+  });
+
+  it("B1: a late delivery of an older epoch (the restore's erased update, still in flight) is refused: the user the restored shard deleted stays deleted", async () => {
+    const world = "lin-res";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
+    await settled(a, shard);
+    const e1 = await heldEpoch(shard);
+    const point = await bookmark(a);
+    await pitr(a, point);
+    await a.writeUser("delete", { id: U });
+    await settled(a, shard);
+    const e2 = await heldEpoch(shard);
+    expect(e2 > e1).toBe(true);
+    expect(await last(shard, U)).toBe(`delete:${U}`);
+    // The erased lineage's update of U (sent before the restore under its epoch), delivered only now.
+    const late = await shardStub(shard).authInbox(shard, 1, [rowOf(2, "update", { id: U, email: "u2@x.test", org: world }, 2, 1)], lineage(e1));
+    expect(late).toEqual({ refused: "stale_epoch", epoch: e2 });
+    expect(await heldEpoch(shard)).toBe(e2);
+    expect(await sql(shard, `SELECT 1 FROM "_ember_auth_inbox"`)).toEqual([]);
+    expect(await synced(shard, U)).toMatchObject({ deleted: 1 });
+    expect(await last(shard, U)).toBe(`delete:${U}`);
+  });
+
+  it("B1: two restores (E1 → E2 → E3), then a late delivery of E2: refused, the app shard stays on the newest epoch", async () => {
+    const world = "lin-e3";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
+    await settled(a, shard);
+    const point = await bookmark(a);
+    await pitr(a, point);
+    await a.writeUser("update", { id: U, email: "u2@x.test" });
+    await settled(a, shard);
+    const e2 = await heldEpoch(shard);
+    await pitr(a, point);
+    await a.writeUser("delete", { id: U });
+    await settled(a, shard);
+    const e3 = await heldEpoch(shard);
+    expect(e3 > e2).toBe(true);
+    const late = await shardStub(shard).authInbox(shard, 1, [rowOf(2, "update", { id: U, email: "u2@x.test", org: world }, 2, 1)], lineage(e2));
+    expect(late).toEqual({ refused: "stale_epoch", epoch: e3 });
+    expect(await synced(shard, U)).toMatchObject({ deleted: 1 });
+    expect(await last(shard, U)).toBe(`delete:${U}`);
+  });
+
+  it("B1: a delivery without a lineage, still in flight when the upgrade's rebuild moved the app shard to the first epoch, is refused and never lifts the mark: the rows after it deliver", async () => {
+    const world = "lin-less";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    const W = `k1.${world}.w`;
+    await inDO(a, (_i, st) => {
+      st.storage.sql.exec(`INSERT INTO "user" (id, email, org) VALUES (?, 'u1@x.test', ?)`, U, world);
+      st.storage.sql.exec(`UPDATE "user" SET email = 'u2@x.test' WHERE id = ?`, U);
+    });
+    // The older build's rows 1 and 2, recorded with no epoch.
+    expect(await shardStub(shard).authInbox(shard, 1, [rowOf(1, "create", { id: U, email: "u1@x.test", org: world }, 1), rowOf(2, "update", { id: U, email: "u2@x.test", org: world }, 2)])).toBe(2);
+    // Its outbox as it left it: the UNIQUE index on `key`, empty (the rebuild restarts its numbering).
+    await inDO(a, (_i, st) => {
+      const q = st.storage.sql;
+      q.exec(`DROP TABLE IF EXISTS _ember_outbox`);
+      q.exec(outboxDDL("_ember_outbox").replace("key TEXT NOT NULL", "key TEXT NOT NULL UNIQUE"));
+      q.exec(`INSERT INTO _ember_outbox (seq, key, fn, shard, event, args, next_at, created_at) VALUES (2, 'old', 'users:sync', ?, 'update', '{}', 0, 0)`, shard);
+      q.exec(`DELETE FROM _ember_outbox`);
+    });
+    await evictDurableObject(a);
+    await a.writeUser("update", { id: U, email: "u3@x.test" });
+    await settled(a, shard);
+    expect((await lineageOf(a))?.why).toBe("rebuilt");
+    expect(await synced(shard, U)).toEqual({ uver: 3, deleted: 0 });
+    const hw = await sql(shard, `SELECT "pseq", "epoch", "gen" FROM "_ember_auth_inbox_hw"`);
+    expect(hw).toEqual([{ pseq: 1, epoch: expect.stringMatching(/^[0-9a-f]{24}$/), gen: 1 }]);
+    // The older build's last send (its rows 3 and 4), delivered only now, without a lineage.
+    const refused = await shardStub(shard).authInbox(shard, 1, [rowOf(3, "update", { id: U, email: "u3@x.test", org: world }, 3), rowOf(4, "update", { id: U, email: "u4@x.test", org: world }, 4)]).then(() => "resolved", (e: Error) => String(e?.message ?? e));
+    expect(refused).toMatch(/without a lineage epoch/);
+    expect(await sql(shard, `SELECT "pseq", "epoch", "gen" FROM "_ember_auth_inbox_hw"`)).toEqual(hw);
+    // W is row 2 of the new numbering: had the old rows lifted the mark to 4, it would be acknowledged unrecorded.
+    await a.writeUser("create", { id: W, email: "w@x.test", org: world });
+    await settled(a, shard);
+    expect(await last(shard, W)).toBe(`create:${W}`);
+  });
+
+  it("M2: a restore the platform's generation misses keeps the restored (older) epoch: the app shard refuses it, the sender mints past it, and the delete applies", async () => {
+    const world = "lin-ref";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
+    await settled(a, shard);
+    const point = await bookmark(a);
+    await pitr(a, point);
+    await a.writeUser("update", { id: U, email: "u2@x.test" });
+    await settled(a, shard);
+    const e2 = await heldEpoch(shard);
+    await pitr(a, point, { generation: false });
+    await a.writeUser("delete", { id: U });
+    await settled(a, shard);
+    const now = (await lineageOf(a))!;
+    expect(now.why).toBe("refused");
+    expect(now.epoch > e2).toBe(true);
+    expect(await heldEpoch(shard)).toBe(now.epoch);
+    expect(await synced(shard, U)).toMatchObject({ deleted: 1 });
+    expect(await last(shard, U)).toBe(`delete:${U}`);
+  });
+
+  it("M2: a restore the generation misses, the app shard's mark above the restored numbering: the sender's self-check (the mark is no row it sent) mints a new epoch, and the delete applies", async () => {
+    const world = "lin-self";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
+    await settled(a, shard);
+    const point = await bookmark(a);
+    for (const i of [2, 3]) await a.writeUser("update", { id: U, email: `u${i}@x.test` });
+    await settled(a, shard);
+    const e1 = await heldEpoch(shard);
+    await pitr(a, point, { generation: false });
+    await a.writeUser("delete", { id: U });
+    await settled(a, shard);
+    expect((await lineageOf(a))?.why).toBe("self-check");
+    expect((await heldEpoch(shard)) > e1).toBe(true);
+    expect(await synced(shard, U)).toMatchObject({ deleted: 1 });
+    expect(await last(shard, U)).toBe(`delete:${U}`);
+  });
+
+  it("M2: a restore the generation misses, the restored numbering past the app shard's mark through rows to another app shard: the row's chain is below the mark (refused `rewound`), and the delete applies", async () => {
+    const world = "lin-chain";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
+    await settled(a, shard);
+    const point = await bookmark(a);
+    for (const i of [2, 3, 4]) await a.writeUser("update", { id: U, email: `u${i}@x.test` });
+    await settled(a, shard);
+    await pitr(a, point, { generation: false });
+    for (const i of [1, 2, 3]) await a.writeUser("create", { id: `k1.${world}.w${i}`, org: `${world}-other` });
+    await settled(a, `org:${world}-other`);
+    await a.writeUser("delete", { id: U });
+    await settled(a, shard);
+    expect((await lineageOf(a))?.why).toBe("self-check");
+    expect(await synced(shard, U)).toMatchObject({ deleted: 1 });
+    expect(await last(shard, U)).toBe(`delete:${U}`);
+  });
+
+  it("M2, the model's find: a restored row numbered like the erased row the app shard recorded at its mark is refused `rewound` (not taken as a duplicate), even with a later row lifting the mark past it", async () => {
+    const world = "lin-key";
+    const shard = `org:${world}`;
+    const U = `k1.${world}.u`;
+    const W = { id: `k1.${world}.w`, email: "w@x.test", org: world };
+    const e = "0000000000010000000000aa";
+    const first = await shardStub(shard).authInbox(shard, 1, [rowOf(1, "create", { id: U, email: "u1@x.test", org: world }, 1, 0), rowOf(2, "update", { id: U, email: "u2@x.test", org: world }, 2, 1)], lineage(e));
+    expect(first).toEqual({ mark: 2, key: `update:${U}:2:direct` });
+    // The restored lineage (same epoch: the generation missed the restore): its row 2 is the delete, then W's row 3.
+    const restored = [rowOf(2, "delete", { id: U }, 2, 1), rowOf(3, "create", W, 1, 2)];
+    expect(await shardStub(shard).authInbox(shard, 1, restored, lineage(e))).toEqual({ refused: "rewound", epoch: e });
+    expect((await sql(shard, `SELECT "pseq", "key" FROM "_ember_auth_inbox_hw" WHERE "source" = 1`))[0]).toEqual({ pseq: 2, key: `update:${U}:2:direct` });
+    // The genuine row 2 again (a re-send) and row 3: recorded.
+    expect(await shardStub(shard).authInbox(shard, 1, [rowOf(2, "update", { id: U, email: "u2@x.test", org: world }, 2, 1), rowOf(3, "create", W, 1, 2)], lineage(e))).toEqual({ mark: 3, key: `create:${W.id}:3:direct` });
+  });
+
+  it("a restore to a point before the shard's first epoch (an app shard holding its rows without one): the `first` epoch is announced with the shard's last row there, refused `rewound` below the mark, and the user goes back to the restored state", async () => {
+    const world = "lin-pre";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
+    await settled(a, shard);
+    // The restore point, as a shard from before #396 has it: no epoch stored.
+    const point = await bookmark(a);
+    const meta = point.tables.get("_ember_replication_meta") ?? [];
+    point.tables.set("_ember_replication_meta", meta.filter((r) => r.key !== "outbox_epoch" && r.key !== "outbox_announce"));
+    await a.writeUser("update", { id: U, email: "u2@x.test" });
+    await settled(a, shard);
+    expect(await synced(shard, U)).toEqual({ uver: 2, deleted: 0 });
+    // The app shard recorded those rows without an epoch (its sender's runtime was older).
+    await sql(shard, `UPDATE "_ember_auth_inbox_hw" SET "epoch" = NULL WHERE "source" = 1`);
+    await pitr(a, point);
+    // No write after the restore: only the announcement can tell the app shard.
+    await inDO(a, (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
+    await until(() => sql(shard, `SELECT "gen" FROM "_ember_auth_inbox_hw" WHERE "source" = 1`), (r) => r[0]?.gen === 1);
+    await until(async () => [...(await sql(shard, `SELECT "sweep" FROM "_ember_auth_inbox_hw" WHERE "sweep" IS NOT NULL`)), ...(await sql(shard, `SELECT 1 FROM "_ember_auth_inbox"`))].length, (n) => n === 0);
+    expect((await lineageOf(a))?.why).toBe("self-check");
+    expect(await synced(shard, U)).toEqual({ uver: 1, deleted: 0 });
+    expect(await heldEpoch(shard)).toBe((await lineageOf(a))!.epoch);
+  });
+
+  it("M1: an app shard restored to a bookmark of an older lineage of an Auth shard is audited from 0: a user first sent after that shard's restore, numbered below the restored mark, reaches it", async () => {
+    const world = "lin-m1";
+    const shard = `org:${world}`;
+    const a = auth(world, 1);
+    const U = `k1.${world}.u`;
+    const V = `k1.${world}.v`;
+    await a.writeUser("create", { id: U, email: "u1@x.test", org: world });
+    await settled(a, shard);
+    const authPoint = await bookmark(a);
+    for (const i of [2, 3, 4]) await a.writeUser("update", { id: U, email: `u${i}@x.test` });
+    await settled(a, shard);
+    const e1 = await heldEpoch(shard);
+    // The app shard's bookmark: mark 4 of epoch e1, recorded with it.
+    const point = (await shardStub(shard).bookmarkNow(shard, "m1"))!;
+    expect(point.inbox).toEqual({ 1: 4, e: { 1: e1 } });
+    const saved = await inDO(shardStub(shard), (_i, st) => Object.fromEntries(INBOX_TABLES.map((t) => [t, st.storage.sql.exec(`SELECT * FROM "${t}"`).toArray()])));
+    // The Auth shard restored (a newer epoch), then V: its row 2 of the new numbering, below the app shard's old mark 4.
+    await pitr(a, authPoint);
+    await a.writeUser("create", { id: V, email: "v@x.test", org: world });
+    await settled(a, shard);
+    expect(await last(shard, V)).toBe(`create:${V}`);
+    audits.length = 0;
+    await restoreTo(shard, point, (q) => {
+      for (const t of INBOX_TABLES) {
+        q.exec(`DELETE FROM "${t}"`);
+        for (const r of saved[t]!) q.exec(`INSERT INTO "${t}" (${Object.keys(r).map((c) => `"${c}"`).join(", ")}) VALUES (${Object.keys(r).map(() => "?").join(", ")})`, ...Object.values(r));
+      }
+    });
+    // The audit asked Auth shard 1 from the restored mark with its epoch: another lineage there, so from 0.
+    await until(() => synced(shard, V), (r) => r !== null);
+    expect(audits.filter((x) => x.k === 1 && x.target === shard)[0]).toEqual({ k: 1, target: shard, mark: 4, epoch: e1 });
+    expect((await runs(shard)).filter((l) => l.endsWith(`:${V}`))).toEqual([`create:${V}`, `create:${V}`]);
   });
 });

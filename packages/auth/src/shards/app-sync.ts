@@ -27,25 +27,55 @@ export const USER_SEV_DDL = [
 /** A user's state on its home: its row (hidden fields left out) and `uver`, or its delete (`uver` while the meta tombstone lasts). */
 export type SyncRead = { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null };
 
+/** An audit page's cursor (`all`, #396: the audit runs from 0, the mark being of another lineage of that shard's outbox). */
+type AuditCursor = { after: number; until: number; all?: boolean };
+
 /** What the runtime's outbox wrap adds to an Auth shard at N > 1: profile sync's calls from app shards (RPC). */
 export interface AppSyncRpc {
   appSyncRow(userId: string): Promise<SyncRead>;
+  /** #396: a page of users homed there, one answer per id in order (`{ error }` for one it cannot read). */
+  appSyncRows(userIds: string[]): Promise<Array<SyncRead | { error: string }>>;
   appSyncTargets(userId: string): Promise<string[]>;
-  /** One page of the restore audit (`cursor`: the previous page's `next`; `next` null once done). */
-  appSyncAudit(target: string, mark: number, cursor?: { after: number; until: number }): Promise<{ sent: number; next: { after: number; until: number } | null }>;
+  /**
+   * One page of the restore audit (`cursor`: the previous page's `next`; `next` null once done). `epoch` (#396): the
+   * lineage epoch the app shard's mark belongs to (null: none); absent from an app shard's runtime before #396.
+   */
+  appSyncAudit(target: string, mark: number, cursor?: AuditCursor, epoch?: string | null): Promise<{ sent: number; next: AuditCursor | null }>;
 }
 
 /**
  * `EmberAuthHook.appSync` (both entry points, `emberAuth` and `emberAuthLazy`): a user's row and targets come from its
- * home (`home`: its id's tag), the audit after a restore asks shard k.
+ * home (`home`: its id's tag), the audit after a restore asks shard k. `rows` (#396): a page of users, one call per
+ * home, all at once; a home that fails answers its users `{ error }`, alone.
  */
 export function appSyncHook<E>(n: number, stub: (env: E, k: number) => unknown, home: (userId: string) => number) {
   const rpc = (env: E, k: number) => stub(env, k) as AppSyncRpc;
   return {
     shards: n,
     row: (env: E, userId: string) => rpc(env, home(userId)).appSyncRow(userId),
+    rows: async (env: E, userIds: string[]): Promise<Array<SyncRead | { error: string }>> => {
+      const byHome = new Map<number, number[]>();
+      userIds.forEach((id, i) => {
+        const k = home(id);
+        byHome.set(k, [...(byHome.get(k) ?? []), i]);
+      });
+      const out: Array<SyncRead | { error: string }> = userIds.map(() => ({ error: "not asked" }));
+      await Promise.all(
+        [...byHome].map(async ([k, at]) => {
+          try {
+            const rs = await rpc(env, k).appSyncRows(at.map((i) => userIds[i]!));
+            at.forEach((i, j) => (out[i] = rs[j] ?? { error: `Auth shard ${k} gave no answer for this user` }));
+          } catch (e) {
+            const error = e instanceof Error ? e.message : String(e);
+            for (const i of at) out[i] = { error };
+          }
+        }),
+      );
+      return out;
+    },
+    home,
     targets: (env: E, userId: string) => rpc(env, home(userId)).appSyncTargets(userId),
-    audit: (env: E, k: number, target: string, mark: number, cursor?: { after: number; until: number }) => rpc(env, k).appSyncAudit(target, mark, cursor),
+    audit: (env: E, k: number, target: string, mark: number, cursor?: AuditCursor, epoch?: string | null) => (epoch === undefined ? rpc(env, k).appSyncAudit(target, mark, cursor) : rpc(env, k).appSyncAudit(target, mark, cursor, epoch)),
   };
 }
 

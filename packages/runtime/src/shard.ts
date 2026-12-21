@@ -92,6 +92,7 @@ import {
   replicasLayoutOf,
   type ActionJobMessage,
   type ActionQueue,
+  type AppSyncRead,
   type EmberConfig,
   type EmberEnv,
 } from "./config.ts";
@@ -143,7 +144,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
-import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, inboxUpgrade, STUCK_AFTER, type InboxAudit, type InboxDelivery, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
@@ -1325,7 +1326,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // past the writes made under v.
     const deployId = deployVersionId(this.env);
     let deployMark: string | null | undefined;
-    let deployInbox: Record<number, number> | null = null;
+    let deployInbox: InboxMarks | null = null;
+    this.probeInbox();
     if (deployId && (stored?.get("deploy_version") ?? null) !== deployId) {
       try {
         deployInbox = this.inboxMarksNow();
@@ -5195,43 +5197,51 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   // ------------------------------------------------------------------ auth inbox (#217 c5c, auth-sharding.md §5.2)
 
   /**
-   * Whether `_ember_auth_inbox` exists here: only at N Auth shards, probed once per instance; an inbox found is given
-   * #396's columns if it predates them (`inboxUpgrade`). Called outside a transaction (`authInbox` asks before its own).
+   * The boot's probe (outside any transaction, m1 of #396's review): whether `_ember_auth_inbox` exists here (only at N
+   * Auth shards), and #396's columns added to an inbox created before them (`inboxUpgrade`), before anything reads it.
    */
+  private probeInbox(): void {
+    if (!this.cfg.auth?.appSync || this.runtimeAhead) return;
+    const found = this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_inbox'").rows.length > 0;
+    if (found) inboxUpgrade(this.driver);
+    this.inboxTables = found;
+  }
+
+  /** Whether `_ember_auth_inbox` exists here: only at N Auth shards, probed once per instance (the boot's `probeInbox`). */
   private hasInbox(): boolean {
     if (!this.cfg.auth?.appSync || this.runtimeAhead) return false;
-    if (this.inboxTables === undefined) {
-      const found = this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_inbox'").rows.length > 0;
-      if (found) inboxUpgrade(this.driver);
-      this.inboxTables = found;
-    }
+    this.inboxTables ??= this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_inbox'").rows.length > 0;
     return this.inboxTables;
   }
 
-  /** The inbox's next due user, or the restore audit's next try. */
+  /** The inbox's next due user, a lineage sweep (now), or the restore audit's next try. */
   private inboxAlarmAt(): number | null {
-    const at = [this.hasInbox() ? inboxNextAt(this.driver) : null, this.inboxAudit()?.at ?? null].filter((t): t is number => t !== null);
+    const at = [this.hasInbox() ? inboxNextAt(this.driver) : null, this.hasInbox() && inboxSweeping(this.driver) ? Date.now() : null, this.inboxAudit()?.at ?? null].filter((t): t is number => t !== null);
     return at.length ? Math.min(...at) : null;
   }
 
-  /** RPC from an Auth shard's outbox: a delivery recorded (no app code runs) and acknowledged with `source`'s mark. */
-  async authInbox(shard: string, source: number, rows: InboxDelivery[]): Promise<number> {
+  /**
+   * RPC from an Auth shard's outbox: a delivery recorded (no app code runs) and acknowledged with `source`'s mark.
+   * `lineage` (#396; absent from an Auth shard before it): its outbox's epoch, answered `InboxAnswer` (the mark and the
+   * key recorded there, or a refusal of an older epoch). Without it the answer is the mark alone, as before, and a
+   * delivery the inbox cannot order (the source has an epoch here) is refused by throwing: that sender retries it.
+   */
+  async authInbox(shard: string, source: number, rows: InboxDelivery[], lineage?: InboxLineage): Promise<number | InboxAnswer> {
     this.setShardName(shard);
     const n = this.cfg.auth?.appSync?.shards;
     if (!n || this.runtimeAhead) throw new Error("authInbox: this deployment has no Auth shards (N = 1), or the shard's runtime tables are newer");
     if (!Number.isSafeInteger(source) || source < 0 || source >= n || !Array.isArray(rows)) throw new Error(`authInbox: source ${source} is not an Auth shard of ${n}, or no rows`);
+    const l: unknown = lineage;
+    if (l !== undefined && !(typeof l === "object" && l !== null && typeof (l as InboxLineage).epoch === "string" && LINEAGE_EPOCH.test((l as InboxLineage).epoch) && typeof (l as InboxLineage).why === "string" && typeof (l as InboxLineage).fn === "string" && ((l as InboxLineage).tip === undefined || Number.isSafeInteger((l as InboxLineage).tip)))) throw new Error(`authInbox: invalid lineage ${JSON.stringify(l)} from Auth shard ${source}`);
     const had = this.hasInbox();
-    const mark = this.driver.transaction(() => {
-      if (!had) {
-        for (const q of INBOX_DDL) this.driver.exec(q);
-        inboxUpgrade(this.driver);
-      }
-      return inboxRecord(this.driver, source, rows);
+    const answer = this.driver.transaction(() => {
+      if (!had) for (const q of INBOX_DDL) this.driver.exec(q);
+      return lineage ? inboxRecord(this.driver, source, rows, lineage) : inboxRecord(this.driver, source, rows);
     });
     this.inboxTables = true;
     this.nextInboxAt = undefined;
     this.armAlarm();
-    return mark;
+    return answer;
   }
 
   /** RPC (`ember auth events skip --kind profile`): a stuck user's newest row skipped and recorded, or `notStuck`. */
@@ -5251,7 +5261,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /** The inbox's marks now, for a bookmark about to be taken (null at N = 1 or before any delivery: 0 everywhere). */
-  private inboxMarksNow(): Record<number, number> | null {
+  private inboxMarksNow(): InboxMarks | null {
     return this.hasInbox() ? inboxMarks(this.driver) : null;
   }
 
@@ -5275,6 +5285,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     try {
       await this.authAuditTurn();
       if (!this.hasInbox()) return;
+      const sync = this.cfg.auth!.appSync!;
+      // #396: a page of a lineage sweep (the users held from an Auth shard whose outbox has a newer epoch), each its own
+      // transaction; the rows it writes are reconciled below with the other due users.
+      if (inboxSweeping(this.driver)) this.driver.transaction(() => inboxSweep(this.driver, SWEEP_PAGE, sync.home));
       const due = inboxDueUsers(this.driver, Date.now(), MAX_JOBS_PER_ALARM);
       if (!due.length) return;
       if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) {
@@ -5285,21 +5299,25 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return;
       }
       this.stuckWarned = 0;
-      const sync = this.cfg.auth!.appSync!;
+      // A row is applied as it is picked, with no await in between (a delivery during one could replace it). §5.2: a row
+      // older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its id's tag), never
+      // applied blindly: their homes are read together after (#396: `rows`, one call per home), then each is picked again.
+      const late: InboxRow[] = [];
       for (const userId of due) {
-        let p = this.driver.transaction(() => inboxPick(this.driver, userId, Date.now()));
-        if (p?.late) {
-          // §5.2: a row older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its
-          // id's tag), never applied blindly.
-          const row = p.row;
-          try {
-            const answer = await sync.row(this.env, userId);
-            p = this.driver.transaction(() => (inboxReconciled(this.driver, row, answer, Date.now()), inboxPick(this.driver, userId, Date.now())));
-          } catch (e) {
-            this.driver.transaction(() => this.inboxFail(row, errInfo(e, "internal")));
-            continue;
-          }
+        const p = this.driver.transaction(() => inboxPick(this.driver, userId, Date.now()));
+        if (p?.late) late.push(p.row);
+        else if (p) this.applyInboxRow(p.row);
+      }
+      if (!late.length) return;
+      const answers = await this.readHomes(late.map((r) => r.args.user.id));
+      for (const row of late) {
+        const userId = row.args.user.id;
+        const answer = answers.get(userId);
+        if (!answer || "error" in answer) {
+          this.driver.transaction(() => this.inboxFail(row, errInfo(answer ? new Error(answer.error) : new Error("no answer from the user's home"), "internal")));
+          continue;
         }
+        const p = this.driver.transaction(() => (inboxReconciled(this.driver, row, answer, Date.now()), inboxPick(this.driver, userId, Date.now())));
         if (p && !p.late) this.applyInboxRow(p.row);
       }
     } catch (e) {
@@ -5307,6 +5325,32 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } finally {
       this.nextInboxAt = undefined;
     }
+  }
+
+  /**
+   * The current state of `userIds` from their homes: one call for all (`appSync.rows`, #396), else one per user (an
+   * older hook). A failure is answered to the users it concerns (`{ error }`), never thrown.
+   */
+  private async readHomes(userIds: string[]): Promise<Map<string, AppSyncRead | { error: string }>> {
+    const sync = this.cfg.auth!.appSync!;
+    const out = new Map<string, AppSyncRead | { error: string }>();
+    if (sync.rows) {
+      try {
+        const rs = await sync.rows(this.env, userIds);
+        userIds.forEach((id, i) => out.set(id, rs[i] ?? { error: "no answer for this user" }));
+      } catch (e) {
+        for (const id of userIds) out.set(id, { error: errInfo(e, "internal").message });
+      }
+      return out;
+    }
+    for (const id of userIds) {
+      try {
+        out.set(id, await sync.row(this.env, id));
+      } catch (e) {
+        out.set(id, { error: errInfo(e, "internal").message });
+      }
+    }
+    return out;
   }
 
   /**
@@ -5324,7 +5368,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const shardName = this.shardName;
     const answers = await auditCalls(
       auditDue(audit, now),
-      (k) => sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k]),
+      // #396: with the epoch each mark belongs to (an audit owed before #396 has none: asked as before).
+      (k) => (audit.epochs ? sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k], audit.epochs[k] ?? null) : sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k])),
       AUDIT_CALL_TIMEOUT_MS,
       (k, e) => console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`),
     );

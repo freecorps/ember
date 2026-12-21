@@ -7,10 +7,14 @@
 // - **Delivery** (`drainTargets`): per target app shard, in order, never parked: a target that fails backs off (up to
 //   the outbox's cap) and is retried for as long as its rows exist, and holds only its own rows. The app shard answers
 //   the highest `seq` it recorded from this shard; the rows up to it go. A send past its timeout is a failure. Every
-//   row carries the outbox's lineage epoch (#396), which the app shard's mark belongs to.
+//   delivery carries the outbox's lineage epoch (#396), which the app shard's mark belongs to; the rows go only when
+//   the mark is a row just sent, with the key recorded there (the self-check: else the numbering went backwards under
+//   one epoch, and a newer epoch is minted), and a refused epoch is minted past.
+// - **The announcement** (`announceLineage`): a newer epoch is sent, without rows, to every app shard this shard sent
+//   rows to, so each reconciles at once rather than at its next row (#396 m2).
 // - **The restore audit** (`auditUsers`): one page at a time, under a ceiling (review A M2).
 
-import type { InboxDelivery, SyncRowArgs } from "./auth-inbox.ts";
+import type { InboxAnswer, InboxDelivery, InboxLineage, SyncRowArgs } from "./auth-inbox.ts";
 
 /** A user's state on its home (`@freecorps/ember-auth`'s `SyncRead`): its row and `uver`, or its delete (`uver` while the meta tombstone lasts). */
 export type AppSyncRead = { user: Record<string, unknown> & { id: string }; uver: number } | { deleted: true; uver: number | null };
@@ -57,7 +61,9 @@ export const SYNC_OUT_DDL = `CREATE INDEX IF NOT EXISTS "_ember_outbox_target" O
 /**
  * Records user `id`'s current state for its target (or `o.target`: the audit's), in the caller's transaction. A delete's
  * fields come from `old` (the hook's argument or the journal's row: the user is gone), its `uver` from the meta
- * tombstone. Answers false when there is nothing to send (no state known).
+ * tombstone. Answers false when there is nothing to send (no state known). Each row names the `seq` of this shard's
+ * previous row to the same target (`prev`, #396; 0: none), read from `_ember_auth_user_sev`'s index: an app shard whose
+ * mark is above it knows this shard's numbering went backwards under one epoch (`inboxRecord`).
  */
 export function recordSync(
   sql: StorageSql,
@@ -71,6 +77,7 @@ export function recordSync(
     args = { event: "delete", user: o.plain({ ...(o.old ?? {}), id: o.id }), key: o.key, uver: r.uver, at: o.now };
   } else args = { event: o.event === "delete" ? "update" : o.event, user: o.plain(r.user), key: o.key, uver: r.uver, at: o.now };
   const target = o.to ?? o.target(args.user);
+  args.prev = Number(sql.exec(`SELECT MAX("pseq") AS p FROM "_ember_auth_user_sev" WHERE "target" = ? AND "source" = ? AND "kind" = 'profile'`, target, shard.self).toArray()[0]?.p ?? 0);
   sql.exec(`INSERT INTO _ember_outbox (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, o.key, o.fn, target, args.event, JSON.stringify(args), o.now, o.now);
   const seq = Number(sql.exec(`SELECT last_insert_rowid() AS s`).toArray()[0]!.s);
   sql.exec(
@@ -86,6 +93,8 @@ export const AUDIT_PAGE = 200;
 export interface AuditCursor {
   after: number;
   until: number;
+  /** #396: the audit runs from 0 (the app shard's mark was of another lineage of this shard's outbox). */
+  all?: boolean;
 }
 /** One page of an audit: the users re-sent, and the cursor of the next page (null: the audit is done). */
 export interface AuditPage {
@@ -109,6 +118,31 @@ export function auditUsers(sql: StorageSql, self: number, target: string, mark: 
 /** This shard's last outbox `seq` (an audit's ceiling): every `pseq` written so far is at or below it. */
 export const lastOutboxSeq = (sql: StorageSql): number => Number(sql.exec(`SELECT COALESCE((SELECT "seq" FROM "sqlite_sequence" WHERE "name" = '_ember_outbox'), 0) AS s`).toArray()[0]?.s ?? 0);
 
+/** #396: what proves the outbox's lineage over (a newer epoch is minted): the self-check, or an app shard's refusal. */
+export type LineageEnd = { why: "self-check" } | { why: "refused"; above: string | null };
+
+/** What an app shard answers a delivery: the mark alone (a runtime before #396, or a delivery without lineage), or `InboxAnswer`. */
+type SendAnswer = number | InboxAnswer;
+
+/**
+ * The rows `answer` acknowledges, or the end of the lineage it proves (#396). The rows up to the mark go only when the
+ * mark is below the first row sent (nothing of this send is acknowledged), or is a row of this send whose key is the one
+ * the app shard recorded there (null: a mark adopted from before #396, its row only checked to be there). Any other mark
+ * was recorded from another numbering under the same epoch: this shard was restored or rebuilt without a new epoch.
+ * The app shard checks the other half (`inboxRecord`: a row whose `prev` is below its mark, refused `rewound`).
+ */
+function acknowledged(rows: ReadonlyArray<Record<string, unknown>>, answer: SendAnswer): { ack: number } | LineageEnd {
+  if (typeof answer === "number") return { ack: answer };
+  // `rewound`: the app shard's mark under this very epoch is above this send's chain (`prev`): the self-check, there.
+  if ("refused" in answer) return answer.refused === "rewound" ? { why: "self-check" } : { why: "refused", above: answer.epoch };
+  const first = Number(rows[0]?.seq ?? Infinity);
+  if (answer.mark < first) return { ack: answer.mark };
+  const at = rows.find((r) => Number(r.seq) === answer.mark);
+  if (!at) return { why: "self-check" };
+  if (answer.key !== null && (JSON.parse(String(at.args)) as { key?: unknown }).key !== answer.key) return { why: "self-check" };
+  return { ack: answer.mark };
+}
+
 /** One delivery pass, every due target at once; answers when the next one is due (null: nothing queued). */
 export async function drainTargets(o: {
   sql: StorageSql;
@@ -118,7 +152,7 @@ export async function drainTargets(o: {
   delay: (attempts: number) => number;
   /** Warned once, when a target's head has failed this many times (it is never parked). */
   warnAfter: number;
-  send: (target: string, rows: InboxDelivery[]) => Promise<number>;
+  send: (target: string, rows: InboxDelivery[], lineage?: InboxLineage) => Promise<SendAnswer>;
   /**
    * A send slower than this counts as a failed attempt (review A m5): a slow target backs off like a failing one and
    * never holds the pass, so the others' next pass, past their own acknowledgement. Its late answer is not waited for (a
@@ -128,10 +162,12 @@ export async function drainTargets(o: {
   /** Rows acknowledged and sends failed in this pass, added to (`drain`'s report). */
   counts?: { delivered: number; failed: number };
   /**
-   * #396: the outbox's lineage epoch (`auth-outbox.ts`' `outboxEpoch`), stamped on every row sent. The `seq` numbers
-   * are this lineage's: a restore of the Auth shard or a rebuild of its outbox starts another one.
+   * #396: the outbox's lineage (`auth-outbox.ts`' `outboxEpoch`), sent with every delivery. The `seq` numbers are this
+   * lineage's: a restore of the Auth shard or a rebuild of its outbox starts another one.
    */
-  epoch?: string;
+  lineage?: InboxLineage;
+  /** #396: told when an answer proves the lineage over (nothing of that send is deleted; the caller mints and sends again). */
+  onEnd?: (end: LineageEnd) => void;
 }): Promise<number | null> {
   const { sql } = o;
   const headsSql = `SELECT o."shard", o."seq", o."attempts", o."next_at" FROM _ember_outbox o WHERE o."seq" = (SELECT MIN("seq") FROM _ember_outbox WHERE "shard" = o."shard")`;
@@ -143,8 +179,15 @@ export async function drainTargets(o: {
       const rows = sql.exec(`SELECT seq, fn, args FROM _ember_outbox WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray();
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const sent = o.send(target, rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SyncRowArgs, ...(o.epoch === undefined ? {} : { epoch: o.epoch }) })));
-        const ack = o.timeoutMs === undefined ? await sent : await Promise.race([sent, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
+        const deliveries = rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SyncRowArgs }));
+        const sent = o.lineage === undefined ? o.send(target, deliveries) : o.send(target, deliveries, o.lineage);
+        const answer = o.timeoutMs === undefined ? await sent : await Promise.race([sent, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
+        const a = acknowledged(rows, answer);
+        if ("why" in a) {
+          o.onEnd?.(a);
+          return;
+        }
+        const ack = a.ack;
         if (o.counts) o.counts.delivered += rows.filter((r) => Number(r.seq) <= ack).length;
         o.tx(() => {
           sql.exec(`DELETE FROM _ember_outbox WHERE shard = ? AND seq <= ?`, target, ack);
@@ -164,4 +207,52 @@ export async function drainTargets(o: {
   );
   const next = sql.exec(`SELECT MIN(h.next_at) AS m FROM (${headsSql}) h`).toArray()[0]?.m;
   return next === null || next === undefined ? null : Number(next);
+}
+
+/** Targets an announcement sends to per pass (each a bounded call, all at once). */
+export const ANNOUNCE_PAGE = 50;
+
+/**
+ * #396 m2: one page of the announcement of a new lineage: a delivery without rows, carrying `lineage` and the target's
+ * `tip` (this shard's last row to it), to each app shard this shard sent profile rows to (`_ember_auth_user_sev`'s
+ * targets, after `after`, in order), so each restarts its mark and reconciles the users it holds from this shard now, not
+ * at its next row; a `first` epoch, adopted with the mark kept, is refused there when the mark is above the tip (a
+ * restore to a point before the shard's first epoch: then it mints again, `self-check`). Best effort: a target that fails or
+ * does not answer in time learns the epoch with its next delivery. Answers the cursor of the next page (null: done).
+ */
+export async function announceLineage(o: {
+  sql: StorageSql;
+  /** This Auth shard: each target is told its last row from here (`tip`). */
+  source: number;
+  after: string;
+  lineage: InboxLineage;
+  send: (target: string, rows: InboxDelivery[], lineage: InboxLineage) => Promise<SendAnswer>;
+  timeoutMs: number;
+  onEnd?: (end: LineageEnd) => void;
+  limit?: number;
+}): Promise<string | null> {
+  const limit = o.limit ?? ANNOUNCE_PAGE;
+  // No table yet (no profile row ever recorded here): no app shard to tell.
+  if (!o.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_user_sev'`).toArray().length) return null;
+  const targets: string[] = [];
+  for (let after = o.after; targets.length < limit; ) {
+    const t = o.sql.exec(`SELECT MIN("target") AS "t" FROM "_ember_auth_user_sev" WHERE "target" > ?`, after).toArray()[0]?.t;
+    if (t === null || t === undefined) break;
+    targets.push((after = String(t)));
+  }
+  await Promise.all(
+    targets.map(async (target) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const tip = Number(o.sql.exec(`SELECT MAX("pseq") AS p FROM "_ember_auth_user_sev" WHERE "target" = ? AND "source" = ? AND "kind" = 'profile'`, target, o.source).toArray()[0]?.p ?? 0);
+        const answer = await Promise.race([o.send(target, [], { ...o.lineage, tip }), new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
+        if (typeof answer === "object" && "refused" in answer) o.onEnd?.(answer.refused === "rewound" ? { why: "self-check" } : { why: "refused", above: answer.epoch });
+      } catch (e) {
+        console.warn(`ember: auth profile sync: announcing lineage ${o.lineage.epoch} to ${target} failed (it learns it with its next rows): ${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }),
+  );
+  return targets.length === limit ? targets.at(-1)! : null;
 }

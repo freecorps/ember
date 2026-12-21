@@ -317,5 +317,6 @@ export type SyncAuthBoxInstance = SyncAuthBase & {
   appSyncRow(userId: string): Promise<unknown>;
   appSyncTargets(userId: string): Promise<string[]>;
   authStatus(): Promise<{ grantKey: string; wrappedUnder: number | null; shard: number; syncOutboxDepth?: number; syncTargets?: { shards: string[]; truncated: boolean } }>;
-  appSyncAudit(target: string, mark: number, cursor?: import("../src/auth-sync-out.ts").AuditCursor): Promise<import("../src/auth-sync-out.ts").AuditPage>;
+  appSyncAudit(target: string, mark: number, cursor?: import("../src/auth-sync-out.ts").AuditCursor, epoch?: string | null): Promise<import("../src/auth-sync-out.ts").AuditPage>;
+  appSyncRows(userIds: string[]): Promise<Array<import("../src/auth-sync-out.ts").AppSyncRead | { error: string }>>;
 };
