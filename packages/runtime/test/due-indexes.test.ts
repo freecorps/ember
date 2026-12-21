@@ -1118,8 +1118,9 @@ describe("lifecycle", () => {
     deploy(withTables({ ...tables, plain: defineTable({ n: v.string() }) }));
     expect((await arm({ shard })).body).toMatchObject({ ok: true, armed: null, refused: { code: "MigrationRefused" } });
     deploy(dueConfig);
-    expect((await arm({ shard: "no shard" })).status).toBe(400);
-    expect((await arm({})).status).toBe(400);
+    expect(await arm({ shard: "no shard" })).toMatchObject({ status: 400, body: { error: { code: "bad_shard" } } });
+    expect(await arm({})).toMatchObject({ status: 400, body: { error: { code: "bad_shard" } } });
+    expect(await arm("not an object")).toMatchObject({ status: 400, body: { error: { code: "bad_request" } } });
     expect((await arm(null, "GET")).status).toBe(405);
     expect((await arm({ shard }, "POST", "wrong")).status).toBe(401);
   });
