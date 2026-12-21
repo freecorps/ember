@@ -77,8 +77,6 @@ export class TableDefinition<
   /** @internal */ replicatedRef: { to?: string[] } | undefined;
   /** @internal */ e2eeConfig: unknown;
   /** @internal */ readonly pendingDue: PendingDue[] = [];
-  /** @internal The index the last `.index()` call declared: what a `.due()` right after it binds. */
-  lastIndex: string | undefined;
 
   constructor(
     readonly validator: V,
@@ -87,19 +85,10 @@ export class TableDefinition<
     // Unknown `*Index` methods are plugin index kinds, resolved by defineSchema.
     return new Proxy(this, {
       get(target, prop, receiver) {
-        // `.due()` exists only on what `.index()` returns (`DueIndexMethods`): it binds that index.
-        if (prop === "due") {
-          return (field: unknown, fn: unknown, options?: unknown) => {
-            const index = target.lastIndex;
-            if (index === undefined) throw new Error(".due() is only callable on the value .index() returns, once per index");
-            target.lastIndex = undefined;
-            target.pendingDue.push({ index, field, fn, options });
-            return receiver;
-          };
-        }
+        // `.due()` exists only on what `.index()` returns (`dueBinder`), not on the table itself.
+        if (prop === "due") return () => { throw new Error(DUE_ONLY_ON_INDEX); };
         if (typeof prop === "string" && !(prop in target) && PLUGIN_METHOD.test(prop)) {
           return (name: string, config: unknown) => {
-            target.lastIndex = undefined;
             target.pending.push({ method: prop, name, config });
             return receiver;
           };
@@ -128,8 +117,7 @@ export class TableDefinition<
     const sparse = options?.sparse;
     if (sparse !== undefined && typeof sparse !== "boolean") throw new Error(`Index ${name}: sparse must be a boolean`);
     this.dbIndexes.push({ kind: "db", name, fields: [...fields], ...(sparse ? { sparse: true as const } : {}) });
-    this.lastIndex = name;
-    return this as any;
+    return dueBinder(this, name) as any;
   }
 
   /**
@@ -147,7 +135,6 @@ export class TableDefinition<
     name: N,
     config: { by: B; count?: true; sum?: S; min?: Mn; max?: Mx },
   ): TableDefinition<V, Indexes, Ext & { aggregates: Record<N, AggregateTypeInfo<B, S[number], Mn[number], Mx[number]>> }> {
-    this.lastIndex = undefined;
     this.pending.push({ method: aggregateKind.method, name, config });
     return this as any;
   }
@@ -164,14 +151,12 @@ export class TableDefinition<
       throw new Error(".replicated({ to }): to is a non-empty list of shard kinds");
     }
     this.replicatedRef = to ? { to: [...new Set(to)].sort() } : {};
-    this.lastIndex = undefined;
     return this;
   }
 
   /** Places the table in shards of type `shard`, keyed by `field`. */
   shard(shard: string, field: FieldPathsOf<V> & string): TableDefinition<V, Indexes, Ext> {
     this.shardRef = { name: shard, field };
-    this.lastIndex = undefined;
     return this;
   }
 
@@ -187,14 +172,39 @@ export class TableDefinition<
   e2ee<const C extends E2eeTableConfig<TopFieldsOf<V>>>(config: C): TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }> {
     if (this.e2eeConfig !== undefined) throw new Error(".e2ee() is set twice on one table");
     this.e2eeConfig = config;
-    this.lastIndex = undefined;
     return this as unknown as TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }>;
   }
 }
 
+const DUE_ONLY_ON_INDEX = ".due() is only callable on the value .index() returns, once per index";
+
+/**
+ * What `.index()` returns: the table, plus `.due()` bound to `index` (callable once). Every other property is the
+ * table's own, its methods bound to the table, so what they return (`.aggregate()`, `.shard()`, another `.index()`)
+ * is the table or that call's own binder, never this one: a binder carries its index by closure, not by shared state.
+ */
+function dueBinder<T extends { readonly pendingDue: PendingDue[] }>(table: T, index: string): T {
+  let bound = false;
+  return new Proxy(table, {
+    get(target, prop) {
+      if (prop === "due") {
+        return (field: unknown, fn: unknown, options?: unknown) => {
+          if (bound) throw new Error(DUE_ONLY_ON_INDEX);
+          bound = true;
+          target.pendingDue.push({ index, field, fn, options });
+          return target;
+        };
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 /**
  * What `.index()` returns besides the table: `.due()`, bound to that index (docs/design/due-indexes.md §2). A type,
- * not a subclass: at run time `.due()` binds the index the last `.index()` call declared.
+ * not a subclass: at run time each `.index()` call returns its own binder (`dueBinder`), so `.due()` binds the index of
+ * the call that returned it, even on a reference kept while later `.index()` calls declared others.
  */
 export interface DueIndexMethods<V extends GenericValidator, Indexes extends GenericIndexes, Ext extends GenericExt, N extends string, F extends readonly string[]> {
   /**

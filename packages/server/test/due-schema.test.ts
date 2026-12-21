@@ -106,6 +106,21 @@ describe(".due() in defineSchema", () => {
     expect(fails(() => (sessions() as any).due("expiresAt", ref("m:a")))).toMatch(/only callable/);
     expect(fails(() => (sessions().index("a", ["expiresAt"]).aggregate("n", { by: [] }) as any).due("expiresAt", ref("m:a")))).toMatch(/only callable/);
     expect(fails(() => (sessions().index("a", ["expiresAt"]).shard("x", "userId") as any).due("expiresAt", ref("m:a")))).toMatch(/only callable/);
+    // A kept reference binds its own index, whatever later `.index()` calls declared (no shared "last index").
+    const table = sessions();
+    const a = table.index("a", ["expiresAt"]);
+    const b = table.index("b", ["label", "expiresAt"]);
+    a.due("expiresAt", ref("m:a"));
+    b.due("expiresAt", ref("m:b"), { where: { label: "x" } });
+    expect(fails(() => (a as any).due("expiresAt", ref("m:a")))).toMatch(/only callable/);
+    const kept = defineSchema({ tables: { sessions: table } }).manifest.tables.sessions!.due!;
+    expect(kept.map((d) => [d.index, d.fn])).toEqual([["a", "m:a"], ["b", "m:b"]]);
+    // With an aggregate declared in between, too.
+    const withAggregate = sessions();
+    const c = withAggregate.index("c", ["expiresAt"]);
+    withAggregate.aggregate("n", { by: [] });
+    c.due("expiresAt", ref("m:c"));
+    expect(defineSchema({ tables: { sessions: withAggregate } }).manifest.tables.sessions!.due!.map((d) => [d.index, d.fn])).toEqual([["c", "m:c"]]);
   });
 
   test("the due field: a number field of the index at the where prefix's end, optional or nullable", () => {
