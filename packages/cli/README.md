@@ -123,6 +123,11 @@ ember env list --env prod                           # names only
 ember env set PUBLIC_URL https://app.example --var --env prod   # plain var in ember.json, sent by the next deploy
 ```
 
+Changing a secret on a deployed environment (`env set`, `env rm`, `keys rotate`, `wrangler secret put`) makes Cloudflare
+deploy a new version of the Worker. If the schema has `.due()` indexes, the next `ember deploy` then finds a version it did
+not deploy and wakes every shard again (`due arm`, above): safe, but about 33 minutes for 100,000 shards at the default
+50/s (`--due-arm-rate`). Secrets changed together, before one deploy, cost one walk; `--var` costs none.
+
 In `ember dev` the same names come from `.dev.vars` next to `ember.json`. Names starting with `EMBER_` belong to Ember.
 
 ## Programmatic API
