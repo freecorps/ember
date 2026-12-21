@@ -102,6 +102,61 @@ Roots are sorted by what they unblock alone, then by blast radius, then by key; 
 
 From code, `migrateConvex(...).roots` holds the same grouping. The fixture is `packages/cli/test/fixtures/convex-roots/convex`, tested in `packages/cli/test/migrate-roots.test.ts`.
 
+## Measuring the codemod on a corpus
+
+Every change to the codemod, codegen or the server is measured on a corpus of real Convex apps, so a number only moves for a reason (#246). Two scripts do it:
+
+- `scripts/convex-corpus.ts` runs `migrateConvex` and `verifyMigration` on one app and prints exactly four fields, one `key=value` per line in this order (or one JSON object with `--json`, `tsc` then `null` instead of `n/a`):
+
+  ```text
+  manual=18          manual items (what --check fails on)
+  roots=17           root items (see "The root-cause report")
+  tsc=n/a            type errors left in the converted folder; n/a while codegen fails
+  codegen=failed     ok | failed: `ember codegen` on the converted folder
+  ```
+
+  The exit code is 0 whatever the numbers. When the measurement cannot be made, the only output is `error=<reason>` (`usage`, `app`, `setup`, `migrate`, `verify`, `timeout` or `internal`) with exit code 2.
+- `scripts/convex-corpus-ci.ts` runs the first on every app of `packages/cli/test/corpus/manifest.json` and compares the numbers with `packages/cli/test/corpus/baselines.json` (the ratchet).
+
+### The public corpus
+
+| App | Commit | License | Shape |
+| --- | --- | --- | --- |
+| `fixture` | this repository | MIT | `packages/cli/test/fixtures/convex-app`, the codemod's own fixture |
+| `ai-town` | `convex/ai-town@936c3f59` | MIT | single tenant game engine: scheduler- and action-heavy, crons, vector search |
+| `chef` | `convex/chef@d8a6cb6a` | Apache-2.0 | pnpm monorepo: components in `convex.config.ts`, crons, http actions |
+| `convex-helpers` | `convex/convex-helpers@d7a2b73d` | Apache-2.0 | convex-helpers patterns: triggers, custom functions, RLS, relationships, sessions |
+| `agent` | `convex/agent@f0eb948d` (`example/convex`) | Apache-2.0 | nested components (agent, workflow, rag, rate limiter), tools, streaming |
+| `better-auth-react` | `convex/better-auth@e6bbde4e` (`examples/react`) | Apache-2.0 | Better Auth as a Convex component |
+
+Each GitHub app is fetched at CI time from codeload by its full commit SHA, the tarball checked against the SHA-256 in the manifest (nothing third-party is vendored), and its dependencies installed with scripts disabled from its lockfile (`npm ci --ignore-scripts`, `pnpm install --frozen-lockfile --ignore-scripts`). The in-repo fixture is copied out first: the script never writes into this repository. Moving a SHA is a deliberate change: update `sha`, `sha256` and the app's baseline in one commit.
+
+The `test (convex-corpus)` job runs on pull requests that touch `packages/cli/src/migrate/**`, `packages/cli/src/codegen/**`, `packages/cli/src/build.ts`, `packages/server/src/**`, `packages/values/src/**`, the corpus manifest, baselines or fixture, or the scripts (`scripts/ci-changes.mjs` `CONVEX_CORPUS_PATHS`). It writes each app's numbers and their delta against the baseline to the step summary, and uploads each app's full report (`report.md`, `roots.json`, `files.json`, `verify.json`: public code only) as the `convex-corpus-reports` artifact.
+
+### The ratchet
+
+- `manual`, `roots` or `tsc` above the baseline fails the job, and so does `codegen` going from `ok` to `failed`.
+- `tsc` is compared only while both the baseline and the run have `codegen=ok`.
+- An improvement passes, and the summary says so. Lock it in with
+
+  ```sh
+  bun scripts/convex-corpus-ci.ts --update            # every app; or --app <name> (repeatable)
+  ```
+
+  which rewrites the baseline of every app that did not regress, and commit `baselines.json` with the change. A regression is never written by `--update`: fix it, or edit the baseline by hand in a reviewed commit that says why.
+
+Locally the corpus downloads and installs into the OS temp dir (`--work <dir>` to choose); a full run takes about a minute. Take the heavy lock first (`mkdir /tmp/ember-heavy.lock`), as for any heavy suite.
+
+### Measuring a private app
+
+The same script measures a private app on the maintainer's machine; nothing private goes to CI. Pin a snapshot of the app outside this repository (with its dependencies installed), then:
+
+```sh
+bun scripts/convex-corpus.ts --app <app root> --src convex
+```
+
+It prints the four fields and nothing else, on success and on failure: the codemod and codegen run in a child process whose stdout and stderr are never shown, and this process prints only the numbers it gets back once their shape is checked, or a fixed `error=<reason>`. No message, path, identifier or stack reaches the terminal (`scripts/convex-corpus.test.ts` runs it on an app seeded with sentinel names, including a module that throws them at evaluation and one that prints them and exits, and finds none of them nor any path in the output). Inside the app it creates the converted folder `.ember-corpus/` next to the source folder, `.ember/` there when it was missing, and links `node_modules/@freecorps/*` to this workspace's packages; it removes all of them afterwards. The raw report, findings, verify output and the child's log are written only with `--report-dir <dir>`, which is off by default and never used in CI for a private app. Record the four numbers with the snapshot label and the Ember commit; move the snapshot only as a deliberate step.
+
 ## Known limits
 
 - Anything decided by type name (`QueryCtx`...) assumes Convex's naming. An untyped parameter (`ctx`) is only tracked inside handlers and functions that are already candidates.
