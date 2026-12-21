@@ -18,7 +18,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { checkMeasure, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
 
@@ -102,6 +102,8 @@ export function compare(app: string, baseline: Measure | null, current: Measure 
   if (baseline.codegen === "ok" && current.codegen === "failed") v.failures.push(`${app}: codegen went from ok to failed`);
   else if (baseline.codegen === "failed" && current.codegen === "ok") v.improvements.push(`${app}: codegen failed → ok (tsc=${current.tsc} is measured from now on)`);
   else if (baseline.codegen === "ok" && current.codegen === "ok") num("tsc", baseline.tsc!, current.tsc!);
+  // `--update` keeps a regressed app's baseline, so nothing of it is offered to lock in.
+  if (v.failures.length) v.improvements = [];
   return v;
 }
 
@@ -151,6 +153,19 @@ export function summary(verdicts: Verdict[]): string {
 }
 
 // ------------------------------------------------------------------------------------------ fetching and measuring
+
+/** `p` with symlinks resolved through its nearest existing ancestor (the rest of it may not exist yet). */
+export function realThrough(p: string): string {
+  let head = resolve(p);
+  const rest: string[] = [];
+  while (!existsSync(head)) {
+    const up = dirname(head);
+    if (up === head) break;
+    rest.unshift(basename(head));
+    head = up;
+  }
+  return join(existsSync(head) ? realpathSync(head) : head, ...rest);
+}
 
 /** A fetch step (extract, install) that hangs fails the job instead of blocking it. */
 const STEP_TIMEOUT_MS = 10 * 60_000;
@@ -257,7 +272,7 @@ async function main(argv: string[]): Promise<number> {
     }
   } else {
     const work = resolve(values.work ?? join(tmpdir(), "ember-convex-corpus"));
-    if (inside(work, REPO)) throw new Error("--work must be outside this repository (scripts/convex-corpus.ts refuses an app inside it)");
+    if (inside(work, REPO) || inside(realThrough(work), realpathSync(REPO))) throw new Error("--work must be outside this repository (scripts/convex-corpus.ts refuses an app inside it)");
     const reports = resolve(values.reports ?? join(work, "reports"));
     mkdirSync(work, { recursive: true });
     mkdirSync(reports, { recursive: true });

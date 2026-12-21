@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { compare, readBaselines, run, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
+import { compare, readBaselines, realThrough, run, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
 import { formatError, formatMeasure, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
 
 const SCRIPT = join(REPO, "scripts", "convex-corpus.ts");
@@ -212,6 +212,8 @@ describe("convex-corpus-ci: the ratchet", () => {
     expect(compare("a", ok(3, 2, 1), ok(3, 3, 1)).failures).toEqual(["a: roots went up from 2 to 3 (+1)"]);
     expect(compare("a", ok(3, 2, 1), ok(3, 2, 5)).failures).toEqual(["a: tsc went up from 1 to 5 (+4)"]);
     expect(compare("a", ok(3, 2, 1), ok(2, 1, 0))).toMatchObject({ failures: [], improvements: ["a: manual 3 → 2 (-1)", "a: roots 2 → 1 (-1)", "a: tsc 1 → 0 (-1)"] });
+    // A regressed app's baseline is kept by --update, so its other numbers are not offered as improvements.
+    expect(compare("a", ok(3, 2, 1), ok(4, 1, 0))).toMatchObject({ failures: ["a: manual went up from 3 to 4 (+1)"], improvements: [] });
   });
 
   test("codegen ok → failed fails; tsc is compared only while both sides have codegen=ok", () => {
@@ -281,6 +283,21 @@ describe("convex-corpus-ci: the ratchet", () => {
     const r = spawnSync(process.execPath, [CI, "--app", "fixture", "--work", join(REPO, ".tmp", "corpus")], { encoding: "utf8" });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("--work must be outside this repository");
+  });
+
+  test("--work reaching into this repository through a symlink is refused, and nothing is created there", () => {
+    const link = join(TMP, "work-link");
+    symlinkSync(REPO, link, "dir");
+    try {
+      const target = join(link, ".tmp", "corpus-through-link");
+      expect(realThrough(target)).toBe(join(realpathSync(REPO), ".tmp", "corpus-through-link"));
+      const r = spawnSync(process.execPath, [CI, "--app", "fixture", "--work", target], { encoding: "utf8" });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("--work must be outside this repository");
+      expect(existsSync(join(REPO, ".tmp", "corpus-through-link"))).toBe(false);
+    } finally {
+      rmSync(link);
+    }
   });
 
   test("the committed baselines cover the manifest and are measures", () => {
