@@ -31,11 +31,22 @@ function paginate(db: FakeDb, { list, paginationOpts: o }: { list: string; pagin
   return { page: rest, isDone: true, continueCursor: END };
 }
 
-function setup(opts: { ident?: boolean } = {}) {
+/**
+ * `paginate` with a read budget of `cap` rows per run (the runtime's `bytesRead`, #465): a page that would hold more ends
+ * early, `isDone: false`, its cursor after the last row returned (for a pinned page, a cursor that is not its end).
+ */
+const capped = (cap: number) => (db: FakeDb, a: Parameters<typeof paginate>[1]) => {
+  const r = paginate(db, a);
+  if (r.page.length <= cap) return r;
+  const last = r.page[cap - 1]!;
+  return { page: r.page.slice(0, cap), isDone: false, continueCursor: `c${last.n}|${last._id}` };
+};
+
+function setup(opts: { ident?: boolean; cap?: number } = {}) {
   const server = messagesServer({
     ident: opts.ident ?? true,
     batch: true,
-    queries: { "items:page": paginate as never },
+    queries: { "items:page": (opts.cap ? capped(opts.cap) : paginate) as never },
     mutations: {
       "items:add": (db, { list, n }) => db.insert("items", { list, n }),
       "items:remove": (db, { id }) => db.delete("items", id),
@@ -173,6 +184,36 @@ describe("watchPaginatedQuery: fixed page boundaries", () => {
     await tick(5);
     expect(frames(ws, "sub") - subs0).toBe(0);
     expectPrefix(w.ns(), ordered());
+    w.off();
+    client.close();
+  });
+
+  it("a pinned page the server ends early (its rows grew past the read budget) goes on from its cursor: no error, no gap, no duplicate", async () => {
+    const { client, ref, add, ordered } = setup({ cap: 6 });
+    for (let i = 0; i < 20; i++) add(i);
+    const h = watchPaginatedQuery<Item>(client, ref, { list: "a" }, { initialNumItems: 4 });
+    const w = watch(h);
+    await loadPages(h, w, 2, 4);
+    w.seen.length = 0;
+    // Page 1 grows to 7 rows: under a split (8), past what one run may read (6).
+    for (let k = 0; k < 3; k++) add(100 + k);
+    await until(() => w.ns()[0] === 102);
+    await tick(10);
+    for (const s of w.seen) {
+      expect(s.error).toBeUndefined();
+      expect(new Set(s.results.map((d) => d._id)).size).toBe(s.results.length);
+    }
+    expect(w.snap().error).toBeUndefined();
+    expect(w.ns().length).toBeGreaterThanOrEqual(8);
+    expectPrefix(w.ns(), ordered());
+    // Loading on reaches every row once.
+    for (let i = 0; i < 10 && w.snap().status !== "Exhausted"; i++) {
+      await until(() => w.snap().status === "CanLoadMore" || w.snap().status === "Exhausted");
+      h.loadMore(4);
+      await tick(5);
+    }
+    await until(() => w.snap().status === "Exhausted");
+    expect(w.ns()).toEqual(ordered());
     w.off();
     client.close();
   });
