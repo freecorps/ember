@@ -34,8 +34,9 @@ export const REGISTRY_DDL: string[] = [
   "CREATE TABLE IF NOT EXISTS inbound_addresses (address TEXT PRIMARY KEY, project TEXT NOT NULL, env TEXT NOT NULL, created_at INTEGER NOT NULL)",
   "CREATE TABLE IF NOT EXISTS auth_links (project TEXT NOT NULL, env TEXT NOT NULL, identity_project TEXT, identity_url TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (project, env))",
   SHARDS_TABLE_DDL,
-  // The due bindings every shard of an environment was armed for (due.ts, docs/design/due-indexes.md §6.1).
-  "CREATE TABLE IF NOT EXISTS due_armed (project TEXT NOT NULL, env TEXT NOT NULL, binding TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (project, env, binding))",
+  // Due indexes: the bindings every shard of an environment was armed for and the walk under way (`state`, JSON), true
+  // for the version `version_id` alone (due.ts, docs/design/due-indexes.md §6.1).
+  "CREATE TABLE IF NOT EXISTS due_armed (project TEXT NOT NULL, env TEXT NOT NULL, version_id TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (project, env))",
   // The Ember Dashboard's audit log and its CSRF key (apps/dashboard audit.ts; the dashboard also creates them).
   ...DASHBOARD_DDL,
 ];

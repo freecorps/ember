@@ -12,29 +12,42 @@ import { TMP } from "./helpers.ts";
 const dir = join(TMP, `dev-due-${process.pid}`);
 let session: DevSession;
 
-const call = async (kind: "query" | "mutation", fn: string, args: unknown = {}) => {
-  const res = await fetch(new URL(`/api/${kind}`, session.url), { method: "POST", headers: { "content-type": "application/json", origin: session.url.origin }, body: JSON.stringify({ fn, args, shard: "global:main" }) });
+const call = async (kind: "query" | "mutation", fn: string, args: unknown = {}, shard = "global:main") => {
+  const res = await fetch(new URL(`/api/${kind}`, session.url), { method: "POST", headers: { "content-type": "application/json", origin: session.url.origin }, body: JSON.stringify({ fn, args, shard }) });
   const body = (await res.json()) as { value?: unknown };
   if (res.status !== 200) throw new Error(JSON.stringify(body));
   return body.value;
 };
 
+/** The schema, with `due` on `tasks`' index. */
+const schema = (due: string) => writeFileSync(join(dir, "ember/schema.ts"), `import { defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
+import { internal } from "./_generated/api";
+export default defineSchema({
+  shards: { room: defineShard({ key: v.string() }) },
+  tables: {
+    sessions: defineTable({ expiresAt: v.number() }).index("by_expiresAt", ["expiresAt"]).due("expiresAt", internal.sessions.expire),
+    tasks: defineTable({ at: v.union(v.number(), v.null()), doneAt: v.optional(v.number()) }).index("by_at", ["at"])${due},
+  },
+});
+`);
+
 beforeAll(async () => {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   init({ dir, project: "devdue" });
-  writeFileSync(join(dir, "ember/schema.ts"), `import { defineSchema, defineTable, v } from "@freecorps/ember-server";
-import { internal } from "./_generated/api";
-export default defineSchema({
-  tables: { sessions: defineTable({ expiresAt: v.number() }).index("by_expiresAt", ["expiresAt"]).due("expiresAt", internal.sessions.expire) },
-});
-`);
+  schema("");
   for (const f of ["messages", "crons"]) rmSync(join(dir, `ember/${f}.ts`), { force: true });
   writeFileSync(join(dir, "ember/sessions.ts"), `import { v } from "@freecorps/ember-server";
 import { dueArgs, internalMutation, mutation, query } from "./_generated/server";
 export const add = mutation({ args: { ms: v.number() }, handler: (ctx, a) => void ctx.db.insert("sessions", { expiresAt: Date.now() + a.ms }) });
 export const count = query({ args: {}, handler: (ctx) => ctx.db.query("sessions").collect().length });
 export const expire = internalMutation({ args: dueArgs("sessions"), handler: (ctx, { ids }) => { for (const id of ids) ctx.db.delete(id); } });
+`);
+  writeFileSync(join(dir, "ember/tasks.ts"), `import { v } from "@freecorps/ember-server";
+import { internalMutation, mutation, query } from "./_generated/server";
+export const add = mutation({ args: { at: v.number() }, handler: (ctx, { at }) => void ctx.db.insert("tasks", { at }) });
+export const all = query({ args: {}, handler: (ctx) => ctx.db.query("tasks").collect() });
+export const done = internalMutation({ args: { ids: v.array(v.id("tasks")), now: v.number() }, handler: (ctx, { ids, now }) => { for (const id of ids) ctx.db.patch(id, { at: null, doneAt: now }); } });
 `);
   vi.stubEnv("EMBER_ADMIN_TOKEN", "admin-secret"); // `ember dev` opens the admin endpoints with the shell's token
   session = await dev(loadProject(dir), { port: 0, persist: false, log: () => {} });
@@ -55,4 +68,16 @@ it("delivers a row at its time and leaves a later one; ember due arm reads the s
   for (const end = Date.now() + 10_000; (await call("query", "sessions:count")) !== 1; await new Promise((r) => setTimeout(r, 25))) if (Date.now() > end) throw new Error("the due row was not delivered within 10 s");
   const { armed } = await dueArmShard(target, "global:main");
   expect(armed).toBeGreaterThanOrEqual(later);
+});
+
+it("a reload that adds a binding wakes the local shards: a row already due in an idle one is delivered", async () => {
+  await call("mutation", "tasks:add", { at: Date.now() - 1 }, "room:idle");
+  schema('.due("at", internal.tasks.done)');
+  await session.reload("code");
+  // Nobody calls the shard until well after: its first call would boot it, and a boot arms.
+  await new Promise((r) => setTimeout(r, 2_000));
+  const asked = Date.now();
+  const [task] = (await call("query", "tasks:all", {}, "room:idle")) as Array<{ at: number | null; doneAt?: number }>;
+  expect(task).toMatchObject({ at: null, doneAt: expect.any(Number) as number });
+  expect(task!.doneAt).toBeLessThan(asked - 500);
 });

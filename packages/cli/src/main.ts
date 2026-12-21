@@ -9,7 +9,7 @@ import { codegen } from "./codegen/index.ts";
 import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
-import { dueArmCommand, dueArmShard } from "./due.ts";
+import { dueArmCommand, dueArmOne } from "./due.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
 import { ackLossCommand, activeVersionIds, cloudflareHistory, scrubFacts } from "./directory-losses.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
@@ -121,7 +121,8 @@ Commands:
                                           its active versions; each shard is then asked on that version)
                                           With .due() indexes no deploy armed the shards for yet, wakes every shard
                                           (50/s, --due-arm-rate) once live, so rows already due in idle ones are
-                                          delivered; never fails the deploy (ember due arm --resume continues it).
+                                          delivered; never fails the deploy (the next one, or ember due arm
+                                          --resume, goes on with the shards left).
                                           --no-due-arm leaves each shard to its next wake
                                           The first deploy in a terminal asks whether to add the Ember Dashboard
                                           and saves the answer ("dashboard" in ember.json); CI never asks.
@@ -201,10 +202,12 @@ Commands:
                                           and reads go on), one deploy to 100%, a verify of every group (rows and
                                           DocSetHash), then resume. Resumable; no way back to push after the resume.
                                           New environments start in the pull layout (ember deploy)
-  due arm --env name [--resume] [--rate N] | due arm --shard kind:key [--env name | --url URL]
+  due arm --env name [--resume] [--rate N] | due arm --shard kind:key [--env name | --url URL] [--force]
                                           Wake every shard (N per second, 50 by default), or one, so it arms its
                                           alarm for the rows of the deployed .due() indexes; --resume goes on with
-                                          the walk a deploy or an earlier run left (.ember/due-arm.json)
+                                          the walk a deploy or an earlier run left, from any machine (the registry
+                                          has its progress). Run it after a rollback made outside this CLI. --shard
+                                          refuses a shard the catalog does not have (--force arms, and creates, it)
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -827,7 +830,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         io,
         client: () => accountClient(project, undefined, resolveEnv(project, values.env).name),
         registry: (client) => D1Registry.open(client, registryName(values.registry), { log: io.log }),
-        deploy: (dashboardAdminToken) => deploy(project, {
+        deploy: (dashboardAdminToken, finish) => deploy(project, {
+          beforeDueArm: finish,
           ...(dashboardAdminToken ? { dashboardAdminToken } : {}),
           ...(values.env ? { env: values.env } : {}),
           ...(gradual !== undefined ? { gradual } : {}),
@@ -1068,39 +1072,37 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const { values, positionals } = parseArgs({
         args: rest,
         allowPositionals: true,
-        options: { env: { type: "string" }, resume: { type: "boolean" }, rate: { type: "string" }, shard: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" } },
+        options: { env: { type: "string" }, resume: { type: "boolean" }, rate: { type: "string" }, shard: { type: "string" }, force: { type: "boolean" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" } },
       });
-      const usage = "usage: ember due arm --env name [--resume] [--rate N] | ember due arm --shard kind:key [--env name | --url URL]";
+      const usage = "usage: ember due arm --env name [--resume] [--rate N] | ember due arm --shard kind:key [--env name | --url URL] [--force]";
       if (positionals.length !== 1 || positionals[0] !== "arm") throw new Error(usage);
-      if (values.shard !== undefined && (values.resume || values.rate !== undefined)) throw new Error(usage);
+      if (values.shard !== undefined ? values.resume || values.rate !== undefined : values.force) throw new Error(usage);
       const rate = shardsPerSecond(values.rate, "--rate");
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("ember due arm uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const project = loadProject();
       const env = values.env ? resolveEnv(project, values.env).name : null;
-      const url = () => resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) });
-      const target = () => ({ url: url(), adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) });
+      const target = () => ({ url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) }), adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) });
       if (values.shard !== undefined) {
-        const a = await dueArmShard(target(), values.shard);
-        if (a.refused) throw new Error(`${values.shard}: ${a.refused.code}: ${a.refused.message}`);
+        const t = target();
+        const a = await dueArmOne({ target: t, shard: values.shard, known: () => runtimeCatalog(t), ...(values.force ? { force: true } : {}) });
         console.log(`${values.shard}: ${!a.bindings.length ? "the deployed schema has no .due() index" : a.armed === null ? "no row is or will be due" : `next due ${new Date(a.armed).toISOString()}`}`);
         return 0;
       }
       if (!env) throw new Error(`ember due arm walks an environment's shards: pass --env\n${usage}`);
-      const reg = await D1Registry.open(accountClient(project, undefined, env), registryName(values.registry), { create: false });
-      const exec = (sql: string, ...p: unknown[]) => reg.exec(sql, ...p);
-      const t = target();
+      const client = accountClient(project, undefined, env);
+      const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
       const r = await dueArmCommand({
-        exec,
-        project,
+        exec: (sql: string, ...p: unknown[]) => reg.exec(sql, ...p),
+        project: project.config.project,
         env,
-        target: t,
+        target: target(),
+        active: () => activeVersionIds(client, workerName(project.config.project, env)),
         log: (l) => console.log(l),
-        catalog: () => wholeCatalog({ exec, project: project.config.project, env, target: t }),
         ...(values.resume ? { resume: true } : {}),
         ...(rate !== undefined ? { rate } : {}),
       });
-      return r?.failed.length ? 1 : 0;
+      return r && (r.failed.length || r.incomplete) ? 1 : 0;
     }
     case "domains": {
       const { values, positionals } = parseArgs({
