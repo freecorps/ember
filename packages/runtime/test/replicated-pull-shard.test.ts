@@ -6,7 +6,7 @@
 // threshold. The protocol's restores and losses over a fake R2: replicated-pull.test.ts.
 import { createExecutionContext, env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { action, defineSchema, defineShard, defineTable, mutation, query, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
+import { action, defineSchema, defineShard, defineTable, dueArgs, internalMutation, mutation, query, unsafeRef, v, type ActionCtx, type MutationCtx, type QueryCtx, type ReplicaStatus } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { encodeObject, HEAD_KEY, REPLICAS_TEST_FLAG, replicasTest, type Head, type Publisher, type ReplicaBucket } from "../src/replicated-publish.ts";
 import { HEAD_TTL_MS, resetPullHeads, STALENESS_MS, type Puller } from "../src/replicated-pull.ts";
@@ -31,7 +31,7 @@ const cfg: EmberConfig = {
   app: appWithoutScreens,
   schema: defineSchema({
     shards: { team: defineShard({ key: v.string() }) },
-    tables: { rates: defineTable({ base: v.string(), rate: v.number() }).replicated(), notes: defineTable({ body: v.string() }) },
+    tables: { rates: defineTable({ base: v.string(), rate: v.number() }).replicated(), notes: defineTable({ body: v.string() }), tasks: defineTable({ at: v.number() }).index("by_at", ["at"]).due("at", unsafeRef<"mutation">("t:sweep")) },
   }),
   functions: {
     t: {
@@ -48,6 +48,8 @@ const cfg: EmberConfig = {
       status: query({ handler: (ctx: QueryCtx) => db(ctx).replicaStatus("rates") }),
       view: query({ handler: (ctx: QueryCtx) => ({ n: db(ctx).query("rates").collect().length, state: db(ctx).replicaStatus("rates").state }) }),
       notes: query({ handler: (ctx: QueryCtx) => db(ctx).query("notes").collect().length }),
+      task: mutation({ args: { at: v.number() }, handler: (ctx: MutationCtx, a: { at: number }) => void db(ctx).insert("tasks", a) }),
+      sweep: internalMutation({ args: dueArgs("tasks"), handler: (ctx, a) => a.ids.forEach((id) => db(ctx as MutationCtx).delete(id)) }),
       env: action({ handler: async (ctx: ActionCtx) => Object.keys(ctx.env as Record<string, unknown>).filter((k) => k.startsWith("EMBER_")).sort() }),
     },
   },
@@ -445,6 +447,43 @@ describe("targets pull under the test flag", () => {
     expect(broken).toMatchObject({ live: false, pullAt: null, alarm: b.alarm });
     expect(broken.arms).toBeGreaterThan(live.arms);
     d.close();
+  });
+
+  // Review of #478, M1: a shard with a due binding arms at boot, before its puller exists (the first request makes it).
+  it("a boot keeps the alarm of a live pull subscription, and only moves it earlier, for a due row", async () => {
+    replicasTest.pullNow = undefined; // the pull's times on the real clock, so its alarm is the shard's earliest
+    try {
+      const t = target();
+      const c = await connect(t);
+      await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "t:rates", args: {} });
+      await c.waitFor(is("snap", (m) => m.qid === 1));
+      await idle(t);
+      const alarm = () => runInDurableObject(stub(t), (_i: Shard, s) => s.storage.getAlarm());
+      const pull = (await alarm())!;
+      expect(pull - Date.now()).toBeLessThanOrEqual(STALENESS_MS);
+      const boot = async () => {
+        await evictDurableObject(stub(t));
+        await (stub(t) as unknown as Shard).status(t); // boots the shard, makes no puller
+        expect(await puller(t)).toBeNull();
+        return alarm();
+      };
+      expect(await boot()).toBe(pull);
+      // A due row after it: the same. One before it: the boot arms for it.
+      const add = (at: number) => runInDurableObject(stub(t), (i: Shard) => i.mutation(t, "t:task", { at }, null));
+      expect(await add(Date.now() + 600_000)).toMatchObject({ ok: true });
+      await idle(t);
+      const armed = (await alarm())!;
+      expect(await boot()).toBe(armed);
+      const soon = Date.now() + 8_000;
+      expect(await add(soon)).toMatchObject({ ok: true });
+      await idle(t);
+      await runInDurableObject(stub(t), (_i: Shard, s) => s.storage.setAlarm(soon + 60_000));
+      expect(await boot()).toBe(soon);
+      c.close();
+    } finally {
+      replicasTest.pullNow = clock;
+    }
   });
 
   it("EMBER_REPLICAS is absent from ctx.env (D-r18)", async () => {

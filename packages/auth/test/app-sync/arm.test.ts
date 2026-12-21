@@ -4,12 +4,13 @@
  * rows apply. So the wiring is pinned here, in Node, over `shard.ts`'s syntax tree (TypeScript's parser, as
  * `scripts/check-singletons.ts` reads the sources):
  *
- * - `armAlarm` reads the inbox's next time (`this.nextInboxAt = this.inboxAlarmAt()`) and pushes it as a candidate;
+ * - `alarmCandidates` reads the inbox's next time (`this.nextInboxAt = this.inboxAlarmAt()`) and pushes it as a
+ *   candidate, and `armAlarm` arms from what it returns;
  * - every method that changes what that time depends on (a delivery, a skip, an inbox turn, an owed audit) drops the
  *   cached value (`this.nextInboxAt = undefined`), and the RPCs arm again after it.
  *
  * The walk's "alarm candidate" invariant checks the time itself (`inboxNextAt`). Seeds: the same check over the source
- * with one piece of the wiring removed (the candidate, a reset, an arm) reports it. A structural pin, not behaviour.
+ * with one piece of the wiring removed (the candidate, the candidates' use, a reset, an arm) reports it. A structural pin, not behaviour.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -48,8 +49,13 @@ function wiring(src: string): string[] {
   const problems: string[] = [];
   const arm = methods.get("armAlarm");
   if (!arm) return ["no Shard.armAlarm"];
-  if (!assigns(arm, "this.inboxAlarmAt()")) problems.push("armAlarm does not read the inbox's next time");
-  if (!calls(arm, "candidates.push").some((c) => text(c).includes("this.nextInboxAt"))) problems.push("armAlarm does not push the inbox's time as a candidate");
+  const takes = all(arm, (x) => ts.isVariableDeclaration(x) && text(x.name) === "candidates" && !!x.initializer && ts.isCallExpression(x.initializer) && text(x.initializer.expression) === "this.alarmCandidates").length > 0;
+  if (!takes || !calls(arm, "Math.min").some((c) => text(c) === "Math.min(...candidates)")) problems.push("armAlarm does not arm from alarmCandidates");
+  const from = methods.get("alarmCandidates");
+  if (!from) return [...problems, "no Shard.alarmCandidates"];
+  if (!assigns(from, "this.inboxAlarmAt()")) problems.push("alarmCandidates does not read the inbox's next time");
+  if (!calls(from, "candidates.push").some((c) => text(c).includes("this.nextInboxAt"))) problems.push("alarmCandidates does not push the inbox's time as a candidate");
+  if (!all(from, (x) => ts.isReturnStatement(x) && !!x.expression && text(x.expression) === "candidates").length) problems.push("alarmCandidates does not return its candidates");
   for (const [name, o] of Object.entries(RESETS)) {
     const body = methods.get(name);
     if (!body) problems.push(`no Shard.${name}`);
@@ -64,7 +70,7 @@ function wiring(src: string): string[] {
 describe("the auth inbox's alarm wiring in Shard (review A m6)", () => {
   const src = readFileSync(SHARD, "utf8");
 
-  it("armAlarm reads and pushes the inbox's time; deliveries, skips, inbox turns and owed audits drop it, the RPCs arm again", () => {
+  it("the alarm's candidates have the inbox's time and armAlarm arms from them; deliveries, skips, inbox turns and owed audits drop it, the RPCs arm again", () => {
     expect(wiring(src)).toEqual([]);
   });
 
@@ -74,8 +80,12 @@ describe("the auth inbox's alarm wiring in Shard (review A m6)", () => {
     return src.replace(from, to);
   };
 
-  it("seeded: the candidate removed from armAlarm (the manual seed of round 1)", () => {
-    expect(wiring(seeded("if (this.nextInboxAt !== null) candidates.push(Math.max(this.nextInboxAt, now));", ""))).toEqual(["armAlarm does not push the inbox's time as a candidate"]);
+  it("seeded: the candidate removed (the manual seed of round 1)", () => {
+    expect(wiring(seeded("if (this.nextInboxAt !== null) candidates.push(Math.max(this.nextInboxAt, now));", ""))).toEqual(["alarmCandidates does not push the inbox's time as a candidate"]);
+  });
+
+  it("seeded: armAlarm does not take the candidates", () => {
+    expect(wiring(seeded("const candidates = this.alarmCandidates(now, jobsOnly);", "const candidates: number[] = [];"))).toEqual(["armAlarm does not arm from alarmCandidates"]);
   });
 
   it("seeded: a delivery keeps the cached time", () => {

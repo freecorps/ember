@@ -10,6 +10,9 @@ const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-report
 // build-time constant, of the `replicas` project only. That project carries the directory's test knobs too (knobs
 // only, inert unless a file sets one).
 const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/singleton-guard-pull.test.ts", "test/replicated-migrate.test.ts"];
+// The due turn's test seams (#247, src/due.ts `dueTest`: skipping step 2's `sync()`, a batch that kills the isolate): a
+// build-time constant of the `due` project only, inert unless a test sets one.
+const DUE_FLAG_ON = ["test/due-indexes.test.ts"];
 // In both projects (#218 slice 8, D-87): the singleton guard runs the `global` layout with pushed replicas in
 // `runtime` (an environment created before slice 8) and a new environment in `replicas` (born bucketed, #218 slice 8,
 // and in the pull layout, #220 slice 3), each with its own exact expectations.
@@ -25,6 +28,7 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/directory-acceptance-list.test.ts": 108,
   "test/queue-partitions.test.ts": 34,
   "test/singleton-guard.test.ts": 23,
+  "test/due-indexes.test.ts": 22,
   "test/rows-written.test.ts": 18,
   "test/replicated-pull-shard.test.ts": 16,
   "test/catalog-gate-buckets.test.ts": 8,
@@ -64,7 +68,8 @@ export default defineConfig({
     fileParallelism: false,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 1.5) },
     projects: [
-      { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON] } },
+      { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON] } },
+      { extends: true, define: { __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },
       { extends: true, define: { __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },
       { extends: true, define: { __EMBER_REPLICAS_TEST__: "true", __EMBER_DIR_TEST__: "true" }, test: { name: "replicas", include: [...REPLICAS_FLAG_ON, GUARD_BOTH] } },
     ],
