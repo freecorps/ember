@@ -76,6 +76,7 @@
     "test:node": "vitest run -c vitest.node.config.ts --exclude test/node/shard-refs-feed-orders.test.ts --exclude test/node/shard-mirror-orders.test.ts --exclude test/app-sync/orders.test.ts",
     "test:node:walk": "vitest run -c vitest.node.config.ts test/node/shard-refs-feed-orders.test.ts test/node/shard-mirror-orders.test.ts test/app-sync/orders.test.ts",
     "test:model": "vitest run -c vitest.model.config.ts",
+    "test:model:commands": "vitest run -c vitest.commands-model.config.ts",
     "bench:get-session": "vitest run -c bench/vitest.config.ts",
     "bench:refresh-shards": "AUTH_BENCH=bench/refresh-shards.ts vitest run -c bench/vitest.config.ts",
     "bench:refresh-prune": "vitest run -c bench/vitest.workerd.config.ts",

@@ -1,0 +1,676 @@
+# Auth commands and Auth triggers (#235)
+
+Status: **Accepted**, with the decisions of §16. This is design only. The code comes in the slices of §15.
+
+Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
+
+The protocol is checked by an exhaustive model in `packages/auth/test/commands-model/` (§14), which runs in CI's own `test (auth commands model 1/2)` and `2/2` jobs.
+
+## 1. Summary
+
+**Commands, shard → Auth.**
+- A mutation calls `ctx.authCommands.<model>.<op>(…)`. That writes a row to `_ember_auth_commands` in the mutation's own transaction and returns the command's id, drawn at insert.
+- The Shard alarm sends the rows **per (app shard, Auth shard) pair**, as a FIFO. It never parks: retries back off up to 5 minutes, and a pair whose head has failed for 10 minutes is reported. This is c2's queue discipline, reused; c2's tables are not (§4.5).
+- On the Auth shard, `applyCommands(source, batch)` runs each command in its own transaction, through Better Auth's adapter, with hooks and the replica journal. The command's effect and a **seen entry** `(source, id) → result` commit together.
+- A re-sent command finds its seen entry and gets the stored result back without running again. Dedup is by id, not by a sequence mark, so a restore of the app shard cannot make the Auth shard drop a new command (§5.3).
+- Results come back in the RPC's answer. The app shard records them in one transaction: it deletes each answered row and schedules its `onComplete`.
+- A command addressed by a directory key (email, slug, Stripe id) goes first to the key's directory shard D. If the row lives elsewhere, D answers `redirect` with the holder and its binding's `bid`, and the app shard moves the row, with the same id, to the holder's pair. The holder applies it only under that `bid`; a key that moved meanwhile sends the row back to D, which re-resolves it only by a compare-and-set on its cached redirect, so at most one holder ever applies it. A key that keeps moving fails the command with `KeyUnstable` after eight moves (§4.3).
+- Every target refuses a command older than 24 days that it has no `seen` entry for (`CommandExpired`), so no re-send outlives the 31-day retention of its results (§5.2).
+- A uniqueness conflict is a result (`ok: false`), reported only when the directory's entry is **active** (§6.2). A permanent failure is written only after `seen` is checked again in its own transaction, so a command never reports its own effect as a failure (§4.4).
+
+**Tenant isolation.** The Auth shard checks each command against the source shard's name and its own stored rows, inside the command's transaction (§7):
+- an org shard `org:X` may write only X's org-tier rows, and only the fields Better Auth accepts as input (no Stripe id: those are system-only);
+- it may write a user's row only if the app opts in (`ember.commands.orgMemberUsers`), and then only while O's own member rows hold that user in X. Without the opt-in it may not: org authority can create members, so it could make any user a member of X and then write that user's row;
+- a session's new active org or team passes Better Auth's `set-active` checks, read at the org's home O. Org authority may only clear it. The JWT's `org` claim comes from that field, so it is a tenant boundary;
+- `global:main`, and any shard kind the app lists as system, may write any row a command can write, except credential rows (accounts, verifications, two-factor secrets, JWKS).
+
+**Triggers, Auth → shards.**
+- **`session` events** travel on c5c's per-target drain and the app shard's per-user inbox. They are applied in commit order per user (`sev`). A gap is closed by an automatic resync, and an app-shard restore by the audit. Nothing parks. #396's epoch resets every user on a switch (§9).
+- **`subscription` changes** with `replicate: true` join the org replica set, from the org's home O. Their app triggers fire in the org shard like any replica table's (§10).
+
+**`ctx.authAdmin`**, in actions only, is a routed RPC with a 2 s deadline. Its reads and writes follow the same authority classes as a command, its reads pass the public filter, and secrets never leave the Auth shard. It fails with `Unavailable` (§11).
+
+## 2. Public surface (decided in §16)
+
+```ts
+// ember/billing.ts: a mutation on the org shard org:<orgId>
+export const rename = mutation({
+  args: { orgId: v.string(), name: v.string() },
+  handler: (ctx, { orgId, name }) => {
+    const { id } = ctx.authCommands.organization.update(
+      [{ field: "id", value: orgId }],
+      { name },
+      { onComplete: internal.billing.renamed },
+    );
+    // `id` names the command; the update shows in auth:organization once applied (typically < 1 s).
+  },
+});
+
+export const renamed = internalMutation({
+  args: authCommandResult, // { id, ok, error?: { code, message }, result? }
+  handler: (ctx, r) => { /* … */ },
+});
+```
+
+| Name | Where | Shape | Notes |
+|---|---|---|---|
+| `ctx.authCommands.<model>.create(data, opts?)` | mutations | → `{ id, rowId }` | `rowId` is the new row's id, drawn at insert (tagged at N > 1), so later commands in the same mutation can name it (§4.2). With `opts.key`, both come from the key's hash (§6.3) |
+| `ctx.authCommands.<model>.update(where, data, opts?)` | mutations | → `{ id }` | Better Auth's `updateOne`: one row, by a routable `where` (§4.2) |
+| `ctx.authCommands.<model>.delete(where, opts?)` | mutations | → `{ id }` | `deleteOne` |
+| `ctx.authCommands.<model>.deleteMany(where, opts?)` | mutations | → `{ id }` | Only by a placement field (`userId`, `organizationId`, `referenceId`): one owner, one shard (§8) |
+| `opts.onComplete` | | an internal mutation reference | Runs once in the source shard with `{ id, ok, error?, result? }` (§6.1) |
+| `opts.key` | | string, ≤ 128 chars | Replaces the random id: dedup across the app's own re-issues (§6.3) |
+| `authCommandResult` | `@freecorps/ember-server` | `v.*` validator | For `onComplete`'s `args` |
+| `ctx.authAdmin.<model>.findOne/findMany/count/create/update/delete/deleteMany` | actions | async, with the result | §11 |
+| `ember.replicate.events` in `auth.config.ts` | | `{ session?: { to, fn, kinds? }, subscription?: { to?, fn?, replicate?: true } }` | §9, §10 |
+| `ember.commands` in `auth.config.ts` | | `{ system?: string[]; userShard?: string; orgMemberUsers?: boolean }` | §7.1. `global` is always a system kind. `orgMemberUsers` is off by default. |
+| `CommandNotRoutable` | `EmberError` code | thrown at insert | §4.2. Thrown at N > 1. At N = 1 it is a dev-time warning (auth-sharding.md §10.1, Q9) |
+| `CommandRefused` and the other result codes | the `error.code` of a result | — | §6.1. Another tenant's row answers `NotFound`, never `CommandRefused` (§7.2) |
+| `Unavailable` | `EmberError` code from `ctx.authAdmin` | — | §11 |
+
+`ctx.authCommands` does not exist in queries, in actions (they have `ctx.authAdmin`) or in component functions in v1. In a local run of a mutation (offline, optimistic), calling it records nothing and returns placeholder ids: the server's run writes the command.
+
+## 3. What exists, and what each part reuses
+
+| Need | Existing piece | Reused as is? |
+|---|---|---|
+| Shard → Auth channel | none: `ActionAuth` has only `getUserIdentity` and `require` (`packages/server/src/functions.ts:143-147`) | New |
+| Per-pair durable FIFO that never parks | Auth ⇄ Auth queues (`packages/auth/src/shards/queues.ts`, c2) | The discipline only (§4.5) |
+| Running a write through Better Auth on the owning shard | the adapter's router, owner rule, re-run wrapper (c3a, c3b) | Yes |
+| Uniqueness | the directory and its reservation protocol (auth-sharding.md §5.2, c2) | Yes, plus the entry state in the conflict answer (§6.2) |
+| Auth → app shard durable delivery, never parked, per user | c5c's `drainTargets` (`packages/runtime/src/auth-sync-out.ts`), the inbox (`auth-inbox.ts`), #396's lineage (#462) | Yes, with a new message kind `session` (§9) |
+| Org replicas from the org's home | c5b2's replica family `auth:<k>` (`packages/runtime/src/auth-replicas.ts`) | Yes, plus `subscription` (§10) |
+| App triggers on replica tables | contracts.md "Triggers" | Yes |
+
+## 4. Commands: the row, the target, the delivery
+
+### 4.1 The row
+
+`_ember_auth_commands(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, target INTEGER NULL, key_kind TEXT NULL, key TEXT NULL, model TEXT, op TEXT, where TEXT, data TEXT, on_complete TEXT NULL, created_at INTEGER, attempts INTEGER, next_at INTEGER, retry_since INTEGER NULL, bid TEXT NULL, not_held TEXT NULL)` is written on the app shard, in the mutation's transaction.
+- `id` is 128 random bits, or the hash of `opts.key` (§6.3). A create's `rowId` is drawn with it, from the same hash when there is a key.
+- `target` is the Auth shard, or NULL until the alarm resolves a directory key (§4.2).
+- `created_at` is the command's **issuance time**: set at insert, never changed (a redirect or a `notHeld` keeps it), and sent with every try. Every target checks its age (§5.2).
+- `attempts` and `next_at` are the command's own backoff. They stay with the row when it moves between pairs (§4.3).
+- `retry_since` is when the command first got `retry` (§4.2's create-then-reference wait). `bid` and `not_held` carry a redirect's binding and a `notHeld` answer's (§4.3).
+- **Types.** `bid` and `not_held` are `TEXT`: a bid is D's request id, 128 random bits as 32 hex digits (`newRequestId`, `packages/auth/src/shards/reservations.ts:126`), stored `TEXT` in `_ember_auth_bindings` and D's entry (`packages/auth/src/shards/directory.ts:28-36`). As `INTEGER`, SQLite's type affinity would store an all-digit bid as a REAL (`12345678901234567890123456789012` reads back as `1.2345678901234567e+31`), which never equals the binding, so even a key that never moves would loop. Bids are compared as strings only. The other columns hold what their names say: `id`, `key_kind`, `key` and the JSON columns `TEXT`; `seq`, `target` (an Auth shard's index), the times (ms) and `attempts` `INTEGER`. On the Auth side, `_ember_auth_cmd_seen(source TEXT, id TEXT, result TEXT, rr INTEGER, at INTEGER, PRIMARY KEY (source, id))`, where `result` is the JSON result (a cached redirect's `bid` inside it as a string) and `rr` is D's re-resolution count (§4.3).
+- The insert schedules the alarm; the mutation's commit makes the row durable with the app's own writes. A rolled-back mutation leaves no command.
+- The table is internal (`_ember_*`): hidden from the Data Browser and ignored by replication, like every `_ember_*` table.
+- The insert counts in the mutation's `rowsWritten` and `bytesWritten`. A command's `data` is capped at 64 KiB.
+
+### 4.2 The target
+
+At N = 1 every command targets shard 0. At N > 1 the target comes from the command's own fields, in this order. This is auth-sharding.md §4.1's owner rule.
+1. **A tagged id** in `where` (`id = …`), or a create's placement field (`organizationId`, `referenceId` or `userId` in `data`; `teamId` for a `teamMember`, whose team's id carries O's tag). The target is the tag's shard, fixed at insert.
+2. **A root create** (`user.create`, `organization.create`). Its `rowId` is drawn at insert, with a random bucket, so its home is a random shard, fixed at insert. The directory key (email, slug) is reserved from there by §5.2's remote path.
+3. **A directory key** in `where` (`user` by `email`, `organization` by `slug`, `subscription` by `stripeSubscriptionId`, `user` by `stripeCustomerId`). The row stores the key, and the alarm computes `D(key)` before the first send. That needs `K_place`'s HMAC, which is async WebCrypto, so it cannot run in the synchronous mutation. The target is fixed the first time it is computed, in the alarm's transaction that records it.
+4. **Anything else** (`where role = "x"`, `deleteMany member where createdAt < …`, a `where` with two clauses that name two owners) throws `CommandNotRoutable` at insert at N > 1. At N = 1 it is a dev-time warning and the command runs.
+
+**Departure from §10.1.** §10.1 fixed rule 3's target at insert as "a pure function of the key". It is a pure function, but an async one. §10.1 also homed a command-created user at `D(email)`. Rule 2 homes it on a random shard instead. Such a user pays one redirect on keyed sign-ins, the same three calls A18's pad already costs every sign-in at N > 1 (c4a-11). The alternative is a synchronous HMAC in JavaScript on the app shard, which would put `K_place` in app-shard code. Decision 4.
+
+**Create, then reference** (auth-sharding.md §10.1, kept). A mutation that creates a user, then a member naming its `rowId`, sends two commands to two targets.
+- If the member create arrives first, O does not find the user by its tag on its home. It answers `retry` for up to 60 s, measured from the command's first `retry`: the alarm sets the row's `retry_since` in the transaction that records that answer, and sends it with every later try.
+- After 60 s the result is `ok: false`, `USER_NOT_FOUND`.
+- Counting from `created_at` instead would fail a command on its first try whenever its pair had been backed off, or held by a stuck head, for a minute: the user's create might not even have been sent yet.
+- While O answers `retry`, its pair's later commands wait behind it: the pair is a FIFO.
+
+### 4.3 Delivery
+
+The Shard alarm, per pair:
+- **Send.** It sends the pair's first `batch` rows, 32 by default, in `seq` order, as `applyCommands(source, rows)` on that Auth shard through `authStub`. `source` is the app shard's name, which the runtime takes from the Durable Object's own name, not from app code. One call per pair is outstanding. A call past its 10 s timeout is treated as failed, and the same rows are sent again: two calls for one row can then be in flight.
+- **Record.** The answer is one result per command, up to the first `retry`. It is recorded in **one** transaction:
+  - each result, `ok: true` or `ok: false`, deletes its row and schedules the row's `onComplete` with the result;
+  - each `redirect { holder, bid }` moves its row to the holder's pair with that `bid`: same `id`, a new `seq`, so the row goes behind that pair's rows;
+  - each `notHeld` moves its row back to D's pair the same way, with `not_held` set to the `bid` that failed;
+  - the first `retry` stops the batch, and that row and the rows after it stay as they are, so the FIFO is kept.
+  An answer to a call the alarm no longer waits on, because it timed out, is dropped. The rows it answered are sent again and deduped (§5).
+- **Backoff and report.** A failed call backs the pair off: 1 s, doubling, capped at 5 minutes. A command's own failed attempts back it off the same way, through its row's `attempts` and `next_at`: every `retry` and every `notHeld` is one, and a redirect is not. The row keeps both when it moves between pairs, so a command going back and forth between D and holders is paced as a whole, not per hop, and a pair's head holds its pair until its `next_at`. The pair is never parked. A pair whose head has failed for 10 minutes is reported on the status page as `stuckAuthCommands { target, since, head, error }`. The app's other pairs are not delayed.
+- **Redirect.** It comes only from a directory shard D answering for a key it does not hold locally:
+  - **D's answer names the binding.** D answers `redirect { holder, bid }` from its active entry, where `bid` is the binding's id (auth-sharding.md §5.2 binds with bid = r, the reservation's request id, which is never reused). D writes the redirect to `seen` like any result, so a re-send gets the same answer.
+  - **The holder applies only under that `bid`.** In the command's transaction it checks that it still holds the key under that binding. If the key changed, the row was deleted, or the key was bound again under another `bid` between D's answer and the delivery, it answers `notHeld`. A `notHeld` is not cached, so a later delivery is checked against the binding again.
+  - **D re-resolves by compare-and-set.** A row sent back by `notHeld` carries the `bid` that failed. D re-resolves it only if its cached redirect still names that `bid`; otherwise its cache is already newer, and it answers the cached redirect. Re-resolving, in one transaction:
+    - **the failed binding is still D's entry**: the holder released the key (it drops its binding and queues `release` to D, `packages/auth/src/shards/directory.ts:141`), and the release has not arrived. D answers `retry`, not the same redirect, so the row waits out its backoff instead of bouncing between D and the holder until the release lands (seed `notHeldRedirectsSameBid`);
+    - **the entry is pending** (the key is being bound again): `retry`;
+    - **the entry is gone**: `NotFound`, cached;
+    - **another binding is active**: a validated transition. D counts it in the `seen` row (`rr`) and caches a redirect to that binding, or, past **N = 8** validated transitions for the command, caches the terminal `KeyUnstable` (`ok: false`, through `onComplete`).
+  - So the cache moves past a holder only once that holder can never apply the command (bids are never reused), and at most one holder ever applies it. Each validated transition needs the key's binding to have changed while the command was in flight, so a command under a key that keeps moving visits at most N + 1 holders and then fails, instead of chasing the key for ever (each hop also backs it off). N = 8: a key moves on an email or slug change, or a delete and re-create; eight such moves inside one command's life is churn no app means, and eight hops with the backoff take minutes, not hours.
+  - **A pending entry answers `retry`.** While the key is moving (D's entry pending), D answers `retry`, which is not cached, ends the batch and backs the command off like any `retry`.
+  - Model C's `move` and `moveRestore` jobs check this (§14.1), with the release on its way to D as a step of its own; its invariants C-term and C-unstable check the bound. Caching `notHeld` at the holder instead would bounce the row for ever once the key came back to that holder under a new binding. Re-resolving without the compare-and-set lets a stale `notHeld`, from a restored app shard, redirect a command that another holder already applied (seed `redirectNoCas`).
+
+Ordering is per (source shard, target Auth shard) (§10.1, kept). Two commands from one mutation that go to two Auth shards apply independently. A keyed command and an id-addressed command about the same row, from the same source, are ordered only once both are on the holder's pair.
+
+### 4.4 Applying on the Auth shard
+
+`applyCommands(source, batch)` runs the commands one at a time, in order. For each command:
+1. **Prepare, outside any transaction.** It looks up `(source, id)` in `_ember_auth_cmd_seen`; if present, it answers the stored result and moves on. Otherwise it runs the command's awaits: the authority read for user rows (§7.2), and the remote work c3b's re-run wrapper does outside the transaction (reservations, `refAdd`, point reads on other shards).
+2. **Commit, one transaction.** It looks up `seen` again, since another call carrying the same rows may have committed meanwhile. It checks authority and fields against the stored row (§7), applies the effect through the adapter (Better Auth's `databaseHooks`, the replica journal, the directory bindings, the outbox rows), and writes `seen(source, id, result, at)`.
+3. **A transient failure** (a reservation not settled, a remote shard down, `AUTH_BUSY`, a `create then reference` wait) answers `retry` and ends the batch.
+4. **A permanent failure** (conflict, not found, refused, validation, not routable) is written as the result in `seen`, in a transaction of its own that first checks `seen` again, and the batch goes on. If another call carrying the same row committed the command's effect meanwhile (a re-send after a timeout), that stored result is answered instead. If `seen` has nothing and the command is past the age cutoff (§5.2), the answer is `CommandExpired`, not the failure: the command's own result may have expired. Without this, a command could report its own effect as a conflict, a refusal or `NotFound`. Seed `failNoRecheck`, in models C and U (§14).
+
+**No deferred cross-shard writes.** Inside a transaction, c3b defers a write to another shard until after the local commit, and nothing makes the deferred write durable (§4.2 there). A command never relies on one. A command whose effect needs a remote write inside its transaction fails with `CommandNotRoutable`, a permanent result. The router's write-first need (D-77: an `account` linked across shards) cannot come from a command: account creates are refused (§7.3).
+
+### 4.5 Why not reuse an existing channel
+
+- **c2's Auth ⇄ Auth queues.** Their receiver mark is `_ember_auth_queue_in(source INTEGER)`: a per-source sequence number, keyed by an Auth shard index. App shards are named, not numbered. A sequence mark is also the wrong dedup here: §5.3 shows why.
+- **The replication primitive** (`replication.ts`). It targets Shards, not the Auth DO, and it parks.
+- **The Auth outbox** (`auth-outbox.ts`). It is Auth-side (Auth → app), and at N = 1 it parks after 10 attempts.
+- **What is reused:** c2's discipline (never park, capped backoff, `stuck*` report), the adapter's router and re-run wrapper, the directory, c5c's drain and inbox for triggers.
+
+## 5. Exactly once
+
+### 5.1 The rule
+
+A command's effect is applied at most once, across every Auth shard and every crash, as long as no Auth shard is restored on its own (§5.5), because:
+- every send of a command carries the id drawn at insert;
+- the target applies it only in a transaction that also writes `seen(source, id)`, after checking `seen` inside that transaction;
+- a redirect keeps the id. The redirecting shard (D) applies nothing, and a holder applies only under the binding D named, so the id's one effect can only be on one holder (§4.3);
+- no target applies a command old enough for any of its `seen` entries to have expired (§5.2).
+
+It is applied at least once, because the app shard deletes the row only in the transaction that records its result, and re-sends it until then.
+
+### 5.2 Retention
+
+`seen` rows are kept 31 days after their last write. That is the platform's 30-day point-in-time recovery window plus a day, so a restored app shard's re-sends of rows it already had answered are still deduped.
+
+**Retention alone is not enough.** A command's `seen` entries live on several shards (D's cached redirect, the holder's result), each written once. Day 0: H1 applies a keyed command, and the app shard records the result. The key then moves to H2. Day 29: the app shard is restored to just before its first send. Its re-send is delayed to day 32, after D's entry expired: D redirects to H2, which applies the command a second time. That takes three days of delay, not a target down for 31 days.
+
+**So every target refuses an old command.** Each try carries the command's issuance time (`created_at`, §4.1). A target, D or holder, that has no `seen` entry for the command and finds it older than **24 days** (the retention minus a 7-day margin) answers the terminal `CommandExpired`, cached, and never applies it.
+- Every `seen` entry of a command is written after its issuance, so it lives at least until day 31 of the command's life. From day 24 every target refuses it, so no target ever finds a command's entry expired and treats it as new.
+- The 7-day margin covers the clocks of the app shard that stamped the command and of the target that checks it, and calls in flight across the cutoff. A larger margin fails more slow commands; a smaller one leaves less room.
+- `CommandExpired` claims only that this delivery applied nothing: an earlier delivery may have applied the command, and its stored result is gone. **After `CommandExpired` the outcome is unknown**, and the command system has no signal left that settles it:
+  - the command's row is deleted in the transaction that records the `CommandExpired` result, like every answered row (§4.3);
+  - an earlier delivery's `onComplete`, if one ran, was erased by the same app-shard restore that made the re-send possible, or never ran because its answer was lost.
+  - The app re-checks its own view of the effect: the Auth state the command would have changed (the user, organization or member, through its org shard's Auth replica where it has one, or `ctx.authAdmin`'s reads from an action), and its own domain state that depends on it. `onComplete` gets the code so the app can do that, not a verdict.
+- A command never delivered within 24 days (its target down that long, or its pair stuck behind a head) fails with `CommandExpired` and is never applied. §17 lists it.
+- Model C's job `expiry` has a clock, the retention sweep and the cutoff; its seed `noAgeCheck` is the scenario above (§14.1).
+
+### 5.3 Why by id, not by sequence
+
+A per-source sequence mark, as c2's queues use, is #396's hazard in reverse.
+- A point-in-time restore of the app shard rewinds its AUTOINCREMENT.
+- The restored shard's new commands reuse sequence numbers the Auth shard has already seen, and a mark drops them silently.
+- The model's seed `seqDedup` shows the loss (§14).
+
+Ids are random, so a restored timeline's new commands are new ids, and its re-sent ones are deduped by id. Commands need no lineage epoch.
+
+### 5.4 Crash boundaries
+
+| Crash | What survives | What happens |
+|---|---|---|
+| App shard, before commit | nothing | No command, no app write |
+| App shard, after commit, before the send | the row | The alarm sends it on restart |
+| App shard, during a send or before recording the answer | the row; maybe the effect and `seen` on the target | Re-sent; the target answers `seen`'s result; recorded once |
+| App shard, after recording | no row; the `onComplete` job | The scheduler runs it once (its own exactly-once) |
+| Auth shard, mid-batch, before a command's commit | the commands before it, with their `seen` | The call fails, and is re-sent: the applied ones are deduped, the rest run |
+| Auth shard, inside a command's commit | all or nothing of that command (one transaction) | As above |
+| Auth shard, after the commit, before answering | effect and `seen` | The re-send gets the stored result |
+| An answer lost in transit | — | As a timeout: re-sent, deduped |
+| Two calls with the same rows in flight (a timeout) | — | The second commit finds `seen` (checked inside the transaction) |
+| A redirect's answer lost | the row on the old pair | Sent to D again, which answers its cached redirect; the holder dedups |
+| The key moves between D's redirect and the delivery | the row, with the redirect's `bid` | The holder answers `notHeld`; D re-resolves by compare-and-set (§4.3) |
+
+### 5.5 Restores
+
+- **App shard restored** (platform PITR, or Ember's own restore). The restored timeline keeps the rows it had at the bookmark, with their ids.
+  - Rows the Auth side already applied are deduped and answered with their stored results. The restored timeline then runs their `onComplete`, once: its earlier run was erased with the app's data.
+  - Commands the erased timeline wrote after the bookmark keep their effects on the Auth side, as any external effect of erased work does. A call from the erased timeline still in flight may still land. That is the residual (§14: C-order exempts erased commands).
+  - New commands of the restored timeline are new ids.
+- **Auth shard restored.** No Auth restore path exists outside `enable --abort` (auth-sharding.md H5, #332), and this design depends on none.
+  - If one happens anyway, the shard's `seen` rewinds with its effects. Commands re-sent afterwards re-apply in the restored timeline, which is correct, since their effects were erased too.
+  - Applied commands the app shard had already recorded are lost, like any Auth write in the erased window.
+  - **"At most one effect" (§5.1) holds only without independent Auth-shard restores.** A keyed command's state spans D and its holders. Restoring D alone forgets its cached redirect (and a cached `KeyUnstable` or `CommandExpired`), so a re-send can be redirected to a newer holder after an older one applied it. Restoring a holder alone brings back a binding it had released, so a delayed call redirected under that binding applies, though another holder may have applied the command since. #396's epoch fences Auth → app deliveries only, not incoming commands or D's cache. Supporting independent Auth restores needs a coordinated recovery across D and the holders, or a command fence (an epoch carried by redirects and checked by holders): a follow-up for #332, which owns Auth restores. Model C has no Auth restore (§14.5).
+- **#332.** Existing environments cannot move to N > 1. The protocol runs unchanged at N = 1, with every target 0 and no directory, so nothing here waits for #332.
+
+## 6. Results
+
+### 6.1 `onComplete`
+
+The payload is `{ id, ok: true, result }` or `{ id, ok: false, error: { code, message } }`:
+- `result`: the row after the command, its public fields only (as `plainUser` filters: no `password`, `twoFactorSecret`, `backupCodes`, no `returned: false` field, no `hiddenUserFields`), or `{ count }` for `deleteMany`;
+- `error.code`: Better Auth's code where it has one (`USER_ALREADY_EXISTS`, `ORGANIZATION_ALREADY_EXISTS`, `USER_NOT_FOUND`, …), else Ember's: `NotFound` (a row that does not exist, or one outside the source's authority: §7.2), `CommandRefused` (what the source may not do, whatever exists: §7), `CommandNotRoutable`, `ValidationError`, `CommandUnsupported` (§7.3, #408), `KeyUnstable` (a keyed command whose key moved more than N = 8 times while it was in flight, §4.3; nothing applied), `CommandExpired` (older than 24 days and not in `seen`, §5.2; nothing applied by this delivery).
+
+`onComplete` runs as an internal mutation in the source shard, scheduled in the transaction that records the result, so it runs at most once per result recorded. A command without `onComplete` is fire-and-forget: its failures are logged (`AuthCommandFailed`, with its code) and counted on the status page.
+
+### 6.2 Uniqueness conflicts
+
+The directory decides them (auth-sharding.md §5.2).
+- A create, or a key change, by command runs the reservation like any request. Its result is `conflict` only when D's entry for the key is **active**, held by another owner.
+- A pending entry is not a result: the command answers `retry`. Otherwise a command whose own earlier try crashed after its grant would see its own pending entry, for up to 30 s, and report `USER_ALREADY_EXISTS` for the row it is creating. The model's seed `pendingIsConflict` shows this (§14).
+- **This changes c2's conflict answer**, which today carries no state; a request that gets it twice answers the conflict error (§5.2 step 5 there). The answer gains `state: "pending" | "active"`. Requests keep today's behavior, and commands read the state. Decision 5.
+- **A command's own active entry.** A re-sent call can prepare while the first call commits. Its reservation then finds the entry active, and the holder is the command's own row. The answer does not need to name the owner. The effect, its binding and its `seen` row commit in one transaction on the command's home, and an entry turns active only after that binding exists, through the confirm the commit queues or through D's check, which reads the binding. So when the active entry is the command's own, the failure's transaction (§4.4 step 4) always finds the command's `seen` row and answers `ok`. Model U's `resend` job runs two tries of one command at once. Its seed `failNoRecheck` reports the false conflict.
+
+### 6.3 `opts.key`
+
+A key replaces the random id with `sha256(source ‖ key)`, so an app that issues "the same" command twice (two mutations, a mutation re-run after the app's own restore) gets one effect and the first result. A key reused for a different command is answered with the first command's result.
+- **A create's `rowId`** also comes from that hash (its tag's bucket too), so both issues name the same row, and a later command in the second mutation that names `rowId` reaches the row the first one created.
+- **A duplicate still pending.** If the table already holds a row with that id, the insert is a no-op that returns the same `{ id, rowId }`. Once the first row has been answered and deleted, the second insert is a new row with the same id, and the Auth side answers it from `seen`.
+
+Decision 3.
+
+## 7. Tenant isolation
+
+### 7.1 Authority classes
+
+The Auth shard derives the source's class from its name and the config:
+
+| Class | Source | May write |
+|---|---|---|
+| system | `global:main`, or a shard of a kind listed in `ember.commands.system` | any row a command can write (§7.3), never a credential row; a session's new active org or team still passes `set-active`'s checks (§7.2) |
+| org | `<kind>:X` with `kind` = `ember.replicate.organization.shard` (default `org`) | X's org-tier rows (§7.2), through §7.3's field filter; sessions whose stored `activeOrganizationId` is X: delete, or clear that field (with `activeTeamId`), never set it; with `ember.commands.orgMemberUsers`, the user rows of X's members (§7.2) |
+| user | `<kind>:U` with `kind` = `ember.commands.userShard` | U's user row (§7.3's fields), U's sessions (delete; `activeOrganizationId`/`activeTeamId` update through `set-active`'s checks) |
+| none | any other shard | nothing: every command answers `CommandRefused` |
+
+**`ember.commands.orgMemberUsers`** (off by default) gives org authority over the user rows of X's members. Its consequence, which the option's documentation states: org authority may create member rows of X (§8 pattern 10), so with the option on, an org shard can make any user a member of X and then write that user's row. An app turns it on only if it trusts every org shard's code with every user's profile fields. The alternative keeps org authority over member users and refuses member creates from org authority instead: members then come only from invitations the user accepts, or from a system source. That breaks pattern 10 from org shards. Decision 17.
+
+Trust boundary: app code runs in the same Worker as the runtime and holds `env`, so it could reach the Auth DO directly. The check therefore guards against app logic acting on an untrusted id, such as a mutation on `org:X` that passes along a member id from its arguments. It does not guard against malicious app code. That threat is not in Ember's model, and the issue does not ask for it.
+
+### 7.2 What the Auth side checks, and against what
+
+Each check runs on the target, against **authoritative** rows (A11), never against the command's own claims:
+- **Org-tier rows** (organization, member, invitation, team, teamMember, organizationRole, org-referenced subscription), from org authority over X:
+  - checked in the command's transaction, against the **stored** row: its `organizationId` (`referenceId` for a subscription; its own `id` for the organization) must be X;
+  - a `teamMember` row has no `organizationId`. Its org is its team's: the check resolves `team.organizationId` on O, by the row's `teamId` (a create's `teamId`), which also routes it (§4.2 rule 1);
+  - an update must not change that field to another value (no reparenting);
+  - a create's `data` must carry X;
+  - a row in another org answers `NotFound`, exactly as a row that does not exist (decision 8), so a command learns nothing about other tenants' rows;
+  - these rows all live on X's home O, so the check is local to O.
+- **A user row** from org authority over X, only with `ember.commands.orgMemberUsers` (§7.1); without it the command answers `CommandRefused`. The user must be a member of X, read from **O's own member rows**, never from the membership mirror on H (auth-sharding.md §6.4), which can lag a removal by the outbox delay.
+  - When H = O, the read is in the command's transaction.
+  - Otherwise it is a remote point read by X's tag. H makes it outside any transaction, in the prepare step, after the command committed at its source.
+  - Residual: a removal at O that commits between that read and H's write lets one in-flight command through, the one already admitted. Closing it would need a lock across two shards. §17 lists it.
+  - If O is down, the command answers `retry`. It is never authorized from a stale copy.
+- **Sessions**, checked on H against the stored session row: its `userId`, for user authority, or its `activeOrganizationId`, for org authority. Org authority may only clear `activeOrganizationId` (and `activeTeamId` with it).
+- **`set-active`'s checks**, for every source, system included. A session's `activeOrganizationId` becomes the JWT's `org` claim (`packages/auth/src/options.ts:360-366`), which app functions read as tenant access, so a command may set it only where Better Auth's `/organization/set-active` would:
+  - a non-null new `activeOrganizationId` needs the member row of (the session's `userId`, the new org), read at O, the new org's home, by the org's tag, exactly as `set-active` reads it (auth-sharding.md §6.4: "The mirror is not authoritative for access"). The read is made like the user-row check above: outside the transaction, in the prepare step, after the command committed at its source, with the same residual;
+  - a non-null new `activeTeamId` needs a team of that org (its `organizationId`, read at O) and a `teamMember` row of the user in that team, read with it, as `/organization/set-active-team` checks;
+  - otherwise the command answers `CommandRefused`.
+- **System**: no row check, except `set-active`'s.
+
+**`NotFound` or `CommandRefused`** (decision 8). A command that names a row outside its source's authority answers `NotFound`, whether or not the row exists: another org's org-tier row (a team member row by its team's org), a session of another user or, for org authority, of another active org, and a user row whose user is not in X. `CommandRefused` is kept for what the source may not do whatever exists, so it reveals nothing either: a field outside §7.3's filter, a reparent or a create into another org, a session's active org set by org authority, a user row without `orgMemberUsers`, a failed `set-active` check, a model outside the class, and every command from a source of class none.
+
+At N = 1, the same checks run on the one shard, the member read inside the transaction.
+
+### 7.3 Models and fields (for non-system sources)
+
+| Model | org authority | user authority |
+|---|---|---|
+| user | update, only with `orgMemberUsers` (§7.1) | update |
+| session | delete; clear `activeOrganizationId` and `activeTeamId` | delete; update of `activeOrganizationId`, `activeTeamId` (§7.2's `set-active` checks) |
+| organization | update (not `slug`), delete | — |
+| member, invitation, team, teamMember, organizationRole | create, update, delete | — |
+| subscription (org-referenced) | update | — |
+| account, verification, twoFactor, passkey, apikey, jwks, walletAddress, ssoProvider | — | — |
+
+- **The field filter, for every model.** A non-system source writes only fields Better Auth's schema, plugins included, marks `input !== false`, on every model in the table, not only `user`. Plugin fields that are `input: false` are refused, such as `organization.stripeCustomerId` and `user.stripeCustomerId` (`@better-auth/stripe` 1.7.28, `packages/auth/node_modules/@better-auth/stripe/dist/index.mjs:1760-1768`). `organization.stripeCustomerId` is not a directory key, so without the filter `org:X` could point X at another org's Stripe customer.
+- **Stripe ids are system-only**, whatever their `input` flag: `stripeCustomerId` on user and organization, and the subscription's `stripeCustomerId` and `stripeSubscriptionId`. A Stripe id names a payment account.
+- Never writable from a non-system source: the user's `email`, `emailVerified`, `role`, `banned`, `banReason` and `banExpires`. A `user.create` and an `organization.create` need system authority.
+- **What a system source may not write.** A system source may also create users and organizations. It may never create, update or delete `account`, `verification`, `twoFactor` or `jwks` rows, and it may never create sessions. These rows carry credentials (password hashes, provider tokens, secrets, keys) or the link between a user and a provider identity, and Better Auth's endpoints write them. An `account` written by command would also link an identity to a user outside the link registry #408 plans. Decision 18.
+- Decision 7.
+
+**#408.** At N > 1, `ssoProvider` delete and any update of its identity (`issuer`, `domain`, `providerId`) answer `CommandUnsupported`, whatever the source class, exactly as `/sso/delete-provider` and `/sso/update-provider` are refused today (c5b5). `account` `deleteMany where providerId = …` has no single owner and is `CommandNotRoutable`. A command opens no path around #408.
+
+## 8. The 17 write patterns
+
+The issue's count, from a large multi-tenant B2B app: `updateOne` ×8, `create` ×5, `deleteOne` ×1, `deleteMany` ×2 (sessions among them), and one custom component mutation. The examples below are generic Better Auth patterns of each kind, with synthetic names. Each gets its target and its authority.
+
+| # | Pattern | Target at N > 1 | Authority (source) | Codemod |
+|---|---|---|---|---|
+| 1 | `updateOne user where id` (profile fields) | the id's home H | user (`user:U`), or system; org only with `orgMemberUsers` (member, §7.1) | rewritten |
+| 2 | `updateOne organization where id` (name, logo, metadata) | O | org `org:X` (X = id; not `slug`, not `stripeCustomerId`), or system | rewritten |
+| 3 | `updateOne member where id` (role) | the id's tag: O | org | rewritten |
+| 4 | `updateOne session where id` (`activeOrganizationId`) | H | user, through `set-active`'s checks (§7.2); org only to clear it (stored `activeOrganizationId` = X); system, through the same checks | rewritten |
+| 5 | `updateOne subscription where stripeSubscriptionId` | `D(key)`, then a redirect to the holder (O) | system (`global:main`, e.g. a billing job); org only for fields the filter accepts (§7.3: no Stripe id) | rewritten |
+| 6 | `updateOne invitation where id` (status) | O | org | rewritten |
+| 7 | `updateOne organization where slug` | `D(slug)`, then a redirect to O | org (stored id = X), or system | rewritten |
+| 8 | `updateOne user where email` | `D(email)`, then a redirect to H | system | rewritten |
+| 9 | `create organization` | random home, slug reserved from there | system | rewritten |
+| 10 | `create member` (`organizationId`, `userId`) | O | org, or system; the user must exist (§4.2's wait). With `orgMemberUsers` on, this is how an org shard reaches any user's row (§7.1) | rewritten |
+| 11 | `create invitation` | O | org | rewritten |
+| 12 | `create user` | random home, email reserved from there | system | rewritten |
+| 13 | `create team` or `subscription` (org-referenced) | O | org (a subscription without Stripe ids), or system | rewritten |
+| 14 | `deleteOne member where id` | O | org | rewritten |
+| 15 | `deleteMany session where userId` | H, by the placement field | user; or org, which deletes only sessions whose active org is X (§7.1); or system | rewritten |
+| 16 | `deleteMany invitation where organizationId` | O | org | rewritten |
+| 17 | a custom component mutation (an app function inside the Better Auth component, e.g. a multi-row write) | — | — | reported: its body runs inside Convex's component and has no Auth-side counterpart; the app ports it as commands or as an Auth hook. Decision 15 |
+
+A `where` that matches none of the routable forms throws `CommandNotRoutable` at N > 1 (§4.2), and the codemod reports it (§13).
+
+## 9. Session events (Auth → shards)
+
+### 9.1 What the app declares
+
+```ts
+ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: internal.sessions.onEvent, kinds: ["create", "delete"] } } } }
+```
+
+`fn` receives:
+- `{ kind: "create" | "update" | "delete", userId, session }`, with `session` holding the session's id, `userId`, `createdAt`, `expiresAt`, `ipAddress`, `userAgent`, `activeOrganizationId` and `activeTeamId`, and never the token;
+- `{ kind: "sessionsResync", userId, sessions, reason }`;
+- `{ kind: "userGone", userId }`.
+
+**`to` reads immutable fields only.** It receives `{ id, userId, createdAt }`, not the whole session, so every event of one session goes to one target. A `to` that read `activeOrganizationId` would send a session's update to one shard and its delete to another, with nothing ordering them. Decision 19.
+
+`kinds` defaults to create and delete. Updates are opt-in, because a session slides on most requests. A kind not in `kinds` is not journaled at all, so it takes no `sev` and leaves no gap: with updates off, a `set-active` is not an event. Decision 10.
+
+### 9.2 Production on H
+
+- **The journal.** A SQLite trigger on `session`, in the same transaction as the write, journals each create and delete, and each update when `kinds` includes `update`. Each journal row holds the row's image: the new row for a create or an update, the old row for a delete, without the token. A deleted session has no current state for the conversion to read, and an updated one may have changed again by then. This is how the replica journal works today, so a write through any path is seen: endpoints, commands, cascades.
+- **Conversion.** The drain converts journal rows into outbox rows in journal order. Per row it computes the target `to(image)`, increments `sev` for (user, target) and writes `_ember_auth_user_sev(userId, target, "session", sev, source, pseq)`, all in one transaction. A user deleted on H gets `userGone` to every target that has a `session` row for it (auth-sharding.md §10.1).
+- **Why at conversion.** §10.1 wrote the counter in the event's own transaction. Here that transaction writes only the journal row, and the counter follows at conversion.
+  - The journal's order is the commit order, so `sev` is the same, and a restore of H rewinds the journal and the counters together.
+  - The reason is that `to` is app code, which a SQLite trigger cannot run.
+  - A Better Auth hook could run it, but it would have to cover every write path: endpoints, `deleteMany` cascades, commands. The trigger sees every row by construction.
+
+### 9.3 Delivery and apply on T
+
+- **Delivery.** c5c's `drainTargets` delivers per target, never parked, under #396's lineage: the epoch in every delivery, announcements, the self-check.
+- **The inbox.** The app shard records each delivery in `_ember_auth_inbox`, kind `session`, in a transaction that runs no app code.
+- **Apply.** `_ember_auth_sev(userId, source, last)` holds the last `sev` applied. It is keyed by the exact source (`auth`, or `auth:<k>`), not by the source family as auth-sharding.md §10.1 wrote: a user's events come from its one home (users do not move in v1), and §9.4's switch must find exactly the rows of the source that switched. The runtime applies entry `last + 1` in the subscriber's transaction together with the new `last`, then the next entry if it is there. An entry after a gap waits in the user's inbox. A failing subscriber is retried with backoff for that user only. After 10 failures it is reported as `stuckSessionEvents` and kept until it succeeds or an operator runs `ember auth events skip --kind session`.
+- **Gaps and restores** follow auth-sharding.md §10.1, unchanged:
+  - after 10 minutes, a gap sends `sevResync(userId)` to H, which answers `sessionsResync` behind everything it queued;
+  - after a restore of T, `sevAudit(target, marks with their epochs)` is answered with one resync per user with a row above the mark, or with **every** user H sent to T when the mark's epoch is not H's current one;
+  - a resync applies only above `last`; `_ember_auth_resyncs` records it.
+
+### 9.4 The lineage
+
+#396 adds one rule for session events: **a switch to a newer epoch resets every user from that source**: every `_ember_auth_sev` row whose `source` is the shard that switched, and every user with a waiting `session` inbox entry from it, which may have no row yet:
+- their `last` is set to "awaiting a resync";
+- their waiting entries are dropped;
+- a resync is requested at once.
+
+The reason is that a restore or a rebuild of H restarts `sev` with the restored state, so the old `last` would refuse the new timeline's events, or mix two timelines' histories. The seed `switchKeepsSev` shows it (§14). Profile sync's switch (#462) already resets `uver` the same way.
+
+### 9.5 At N = 1
+
+The Auth DO uses the same path for session events: per-target drain, inbox, `sev`. Today's global FIFO outbox parks after 10 attempts, which would break the ordering contract's "never parked". Decision 11. Profile sync at N = 1 is unchanged.
+
+### 9.6 The ordering contract (auth-sharding.md §15 row 21), restated
+
+- For one user, session events reach a subscriber in the order they committed on the user's home.
+- Events of different users are not ordered with each other.
+- Each event reaches a subscriber at most once, deduplicated by `(userId, sev)`, and a delivery never parks.
+- A `sessionsResync` replaces the events a restore of the app shard or a 10-minute gap lost. It comes after every event already delivered and before every later one.
+- A user's last event is `userGone`.
+
+**Residuals.**
+- A lost inbox entry with no later event for that user is noticed only at the user's next event. The model's E-quiescent exempts it; E-final, which writes one more event per user, shows that the next event closes it.
+- An Auth shard restored, outside Ember, to a point before its first row to T leaves nothing that names T (#396's residual 1). The model exempts that case.
+
+## 10. Subscription changes (Auth → org shard)
+
+`ember.replicate.events.subscription: { replicate: true }` adds `subscription` to the org replica set (auth-sharding.md §6.5).
+- **What is replicated.** Org-referenced subscriptions only: those whose `referenceId` is an organization id. The journal conversion detects that by an organization row with that id on the shard. The source is the org's home O at N > 1, and the table is `auth:subscription` in `<kind>:<orgId>`.
+- **App triggers.** Declared as `defineTriggers({ "auth:subscription": … })`, they fire on the replica's applier (contracts.md "Triggers"), once per row per catch-up, in the org shard. `fn`, if set, is a shorthand for that trigger.
+- **Turning it on** changes the replica spec's version. That resyncs every org replica once, as any change to the replica set does today. Operator note.
+- **User-referenced subscriptions** are not replicated in v1: they have no org shard. Decision 12.
+
+## 11. `ctx.authAdmin` in actions
+
+- **The call.** `await ctx.authAdmin.<model>.<op>(…)` is a routed RPC from the action's shard to the target Auth shard. It uses the same target rules (§4.2), applied at call time, so a directory key is resolved in the call, and the same authority, with source = the action's shard.
+- **Reads** (`findOne`, `findMany`, `count`) take a routable `where`. Scans are limited to auth-sharding.md §4.4's listed scatters. They follow §7.1's classes, as writes do:
+  - **system** reads any model, except as below;
+  - **org** authority over X reads X's org-tier rows, checked against the stored row as in §7.2 (a `findMany` is filtered to X's rows). With `orgMemberUsers` it also reads its members' user rows, under the same member read at O;
+  - **user** authority over U reads U's user row;
+  - `session`, `account`, `verification`, `twoFactor` and `jwks` reads are **system-only**;
+  - **every result passes §6.1's public filter**, whatever the class. Secrets never leave the Auth shard, even for a system source: password hashes, session tokens, provider tokens (`accessToken`, `refreshToken`, `idToken`), two-factor secrets and backup codes, JWKS private keys, verification values, and every field marked `returned: false`.
+- **Writes.** They run as a command applied synchronously: the same seen-set and the same checks. They return the result or throw it.
+  - **The id.** It is `opts.key`'s hash when there is a key. Otherwise, in an action run by a job (a scheduled function, a workpool step), it is derived from (the job's id, the call's ordinal among the run's `ctx.authAdmin` writes), so a retried run re-sends the same ids and gets the first results. A run that makes a different call at the same ordinal gets the first call's result, the rule of a reused key (§6.3). Elsewhere it is random.
+  - **A `retry` answer** (a pending reservation, a remote shard down, create-then-reference's wait) is re-sent by the call itself, after 100 ms and doubling, until the 2 s deadline. Then the call throws `Unavailable`. Nothing is queued: a command that answered `retry` applied nothing.
+- **Errors.** A target that does not answer within 2 s, or is down, throws an `EmberError` with code `Unavailable`, and no retry is implied. The write may still have committed if its answer was lost: a re-run with the same id (a key, or the same job) gets its result, and a re-run without one writes again. A result `ok: false` throws an `EmberError` with its code.
+- **Singleton guard** (PLAN D16). Every call this note adds to an Auth shard goes through `authStub` (`packages/auth/src/stub.ts`), which reports it to the runtime's count: the alarm's `applyCommands` sender, `sevResync`, `sevAudit` and `ctx.authAdmin`. An Auth shard is a singleton for the users and orgs it holds, at N = 1 (the Auth DO) and at N > 1 (the target's shard) alike, so the guard counts these calls at every N, under two new allowlist entries:
+  - `authCommands`: `auth.applyCommands`, one call per pair per batch, "by design": a command is an Auth write, which has to reach its Auth shard;
+  - `authAdmin`: `auth.<op>`, one per call, "by design", for the same reason.
+  `sevResync` and `sevAudit` are recovery calls (a 10-minute gap, a restore), at 0 in the steady state the guard measures, and get no entry. **PLAN D16 amendment**: D16's list of what singletons serve by design gains "Auth commands from a mutation's alarm, and `ctx.authAdmin` from actions (#235)". Decision 13.
+
+## 12. Interactions with #396, #332 and #408
+
+- **#396.**
+  - Commands need no lineage (§5.3).
+  - Session events take the lineage as profile sync does, plus the per-user reset (§9.4).
+  - Subscription replication is c5b2's replica family, which has its own lineage (`replication.ts` resync).
+- **#332.** Nothing depends on N > 1 for existing environments, or on an Auth restore path. N = 1 runs the same protocol. #332's planned pause, which moves an environment from N = 1 to N > 1, must drain every app shard's `_ember_auth_commands` first, or re-target its rows in place. A row's target is fixed at insert (rules 1 and 2) or at its first resolution (rule 3), and at N = 1 it is shard 0, which after the switch may no longer hold the row. #332's checklist gains that step.
+- **#408.** No command reaches the SSO delete or the identity update at N > 1 (§7.3).
+
+## 13. The codemod (`ember migrate convex`; code in slice 7)
+
+| Input | Output |
+|---|---|
+| `await ctx.runMutation(components.betterAuth.adapter.create, { input: { model, data } })` | `ctx.authCommands.<model>.create(data)` |
+| `… adapter.updateOne, { input: { model, where, update } }` | `ctx.authCommands.<model>.update(where, update)` |
+| `… adapter.deleteOne, { input: { model, where } }` | `ctx.authCommands.<model>.delete(where)` |
+| `… adapter.deleteMany, { input: { model, where }, paginationOpts }` | `ctx.authCommands.<model>.deleteMany(where)` |
+
+- **What is reported** (findings of kind `manual`):
+  - a call whose result is used: Convex returns the row, while a command returns `{ id }` and the row arrives in `onComplete`;
+  - a `where` the codemod cannot prove routable (§4.2);
+  - `updateMany` (no counterpart);
+  - any call in an action: it should use `ctx.authAdmin`;
+  - a custom component mutation (pattern 17);
+  - a `model` that is a variable.
+- A rewritten call loses `await`, since `ctx.authCommands` is synchronous, and gains a `// TODO(ember): onComplete` note when the old result was awaited but unused.
+
+## 14. The model (`packages/auth/test/commands-model/`)
+
+Four models over one BFS checker (`checker.ts`). They run through `bun run --cwd packages/auth test:model:commands` (`vitest.commands-model.config.ts`), in CI jobs of their own, gated on the model's paths (`AUTH_COMMANDS_MODEL_PATHS` in `scripts/ci-changes.mjs`) and split by file with `EMBER_COMMANDS_MODEL_PART`: part 1 is the two redirect files, part 2 every other file. Every state of each job is explored. Invariants are checked after each step. The final invariants are checked from every state by a deterministic completion with every fault off. Every seeded bug is caught.
+
+The seven test files take about 77 s of wall time on the dev laptop, and about 255 s of CPU time in total. A CI runner is about three times slower: there `commands-redirect.test.ts` alone took 175 s, which is why the model is not in the `test (auth models)` job, and why it is split in two.
+
+### 14.1 Model C: command delivery (`commands.ts`)
+
+**The setup.** One app shard S writes commands to Auth shards:
+- A, a direct target;
+- D, the directory shard of a key;
+- H and G, the homes that may hold that key: the binding `(holder, bid)`, H's at first.
+
+S sends per pair, as §4.3 describes. It waits on one call per pair, and a timed-out call is re-sent while the first may still run. Each Auth shard applies a delivered call in two steps per command: a prepare step outside any transaction, then a commit step in one transaction. Two appliers on one shard interleave at their awaits. After its await, a command may fail for good (§4.4 step 4); the model enables that exactly when the command's own effect already committed on that shard, the one case in which a permanent failure can contradict the command's own result. D redirects with the binding's `bid`, re-resolves a `notHeld` by compare-and-set, answers `retry` while the failed binding is still its entry or the entry is pending, and past N re-resolutions (N = 1 in the model) caches `KeyUnstable` (§4.3). A holder's release is two steps: the holder drops its binding, and later the release reaches D. With a clock (`ticks`), each `seen` entry is swept two ticks after it was written, and every target refuses a command one tick old that it has no entry for (§5.2: 31 days, and 24).
+
+**Faults.** An app-shard crash, an Auth-shard crash, a lost answer, a transient failure, a bookmark of S with a restore to it, anywhere, a holder releasing the key (the release's arrival at D and the new binding are the system's own progress), and a clock tick. There is no Auth-shard restore: "at most one effect" holds only without independent Auth restores (§5.5).
+
+**Invariants.**
+- **C-once** (every step): no command's effect is applied twice, over every shard and every timeline of S.
+- **C-result** (every step): in S's current timeline, each `onComplete` ran at most once, with the result the effect recorded.
+- **C-order** (every step): per pair, the commands of S's current timeline apply in `seq` order. Commands erased by a restore are exempt; that exemption is the residual of §5.5.
+- **C-final** (from every state, completed): S's table and its jobs are empty, and every command of the current timeline was applied once (none after `KeyUnstable`, at most once after `CommandExpired`) and its `onComplete` ran once.
+- **C-term** (every step): D redirects a command to at most N + 1 bindings. This is the termination check: a command whose key keeps moving ends with a result after a bounded number of hops.
+- **C-unstable** (every step): D caches `KeyUnstable` only after redirecting the command to N + 1 bindings, so a key that did not really move never fails a command.
+
+`CommandExpired` is exempt from C-result: it claims only that this delivery applied nothing (§5.2).
+
+| Job | Script, bounds | States | Result |
+|---|---|---|---|
+| `exact` | two commands to A; batch 2; 4 sends; S crash, A crash, lost answer, transient failure, each once | 67,040 | every invariant holds |
+| `restore` | two commands to A; batch 1; 4 sends; S restored anywhere; lost answer; A crash | 138,939 | every invariant holds |
+| `redirect` | a keyed command (D → H), then one to A; batch 2; 4 sends; S crash, an Auth crash, lost answer | 452,686 | every invariant holds |
+| `redirectRestore` | two keyed commands; batch 1; 4 sends; S restored anywhere; lost answer | 574,586 | every invariant holds |
+| `move` | one keyed command; batch 1; 5 sends; the binding moves twice (H → G → H, each release reaching D late, then pending); lost answer | 169,155 | every invariant holds; `KeyUnstable` reached |
+| `moveRestore` | one keyed command; batch 1; 5 sends, one in flight; the binding moves twice; S restored anywhere | 52,905 | every invariant holds; `KeyUnstable` reached |
+| `expiry` | one keyed command; batch 1; 4 sends, one in flight; the binding moves once; S restored anywhere; two clock ticks | 165,902 | every invariant holds; `CommandExpired` reached |
+
+| Seeded bug | Caught in | By | Shortest path |
+|---|---|---|---|
+| `seen` written outside the effect's transaction | `exact` | C-once | insert → send → deliver → prepare → commit → crash A |
+| `seen` not checked again inside the transaction | `exact` | C-once | a timed-out call re-sent, both prepared before either commits |
+| the answered rows deleted apart from their `onComplete` | `exact` | C-final | the answer recorded, then crash S |
+| `seen` forgotten once answered | `exact` | C-once | insert → send → timeout |
+| the id drawn at send, not at insert | `exact` | C-once | insert → send → timeout |
+| a transient failure skipped (the batch goes on) | `exact` | C-order | the second command applies first |
+| dedup by the source's sequence, not by id (§5.3) | `restore` | C-result | bookmark S → insert → send → restore S: the restored timeline's new command gets the erased one's result |
+| a redirect deleting the row, then inserting it on H's pair in a later transaction | `redirect` | C-final | the redirect recorded, then crash S |
+| a redirect under a new id | `redirectRestore` | C-once | the restored timeline still holds the old id on D's pair |
+| a permanent failure written without checking `seen` again (M1) | `exact` | C-result | a timed-out call re-sent; both prepared; the first commits, the second fails: the command's `onComplete` gets the failure of its own effect |
+| `notHeld` answered from D's cache again (M2's loop) | `move` | the completion does not converge | the key released after D's redirect: the row bounces between D and H |
+| D answering the same redirect while the failed binding is still its entry | `move` | C-unstable | H releases; its `notHeld` reaches D before the release: the row bounces between D and H, each bounce counted, and the command fails `KeyUnstable` though its key never moved |
+| no terminal result after N re-resolutions | `move` | C-term | the key moves twice under the command: D redirects it to a third binding |
+| a holder applying without checking the `bid` | `moveRestore` | C-once | H applies after releasing; the key moves to G; S restored: its re-send applies on G too |
+| D's redirect not cached | `moveRestore` | C-once | H applies, the key moves, S restored: D resolves the row afresh to G |
+| D re-resolving without the compare-and-set | `moveRestore` | C-result | S restored with a row carrying H's old `notHeld` after G applied: D re-resolves it past G, into a `KeyUnstable` that contradicts G's effect |
+| no age check (§5.2) | `expiry` | C-once | H applies while S has stopped waiting; time passes beyond the retention; S's re-send finds no `seen` entry and is applied as new |
+
+`seqDedup` is not caught in `exact` or `redirect`, which have no restore. A test pins that, so the reason the seed needs `restore` stays visible.
+
+### 14.2 Model U: uniqueness results (`conflicts.ts`)
+
+**The setup.** Homes A and B each run a command that creates a row holding key K, whose directory shard D is a third shard.
+- This is c2's protocol, reduced to what a command adds: each try is a new request with a fresh r, and a command is retried until it has a result.
+- D's conflict answer names the entry's state (§6.2).
+- With `concurrent: 2`, one command has two tries at once (a re-send while the first delivery prepares). A commit, and the permanent failure an active conflict is, check the result (`seen`) again in their transaction first (§4.4).
+
+**Faults.** A crash of a home, and an exogenous abort.
+
+**Invariants.**
+- **U1** (every step): at most one home holds K.
+- **U-final** (completed): every command has a result, exactly one home holds K and its result is `ok`, and every other command's result is `conflict`.
+
+The reservation model (`../directory-model/`) checks the protocol itself at larger bounds. Slice 2 re-runs it with the state in the answer.
+
+| Job | Bounds | States | Result |
+|---|---|---|---|
+| `alone` | A only; 3 tries; a crash, an abort; 2 checks | 6,119 | every invariant holds |
+| `race` | A and B; 2 tries each; a crash, an abort; 2 checks | 464,057 | every invariant holds |
+| `resend` | A only; 3 tries, two at once; a crash, an abort; 2 checks | 25,267 | every invariant holds |
+
+| Seeded bug | Caught in | By |
+|---|---|---|
+| a pending entry read as a conflict | `alone` (try A → crash A → try A) | U-final: A reports its own entry as a conflict, and no home holds K |
+| the commit not needing its grant in `g` | `race` | U1 |
+| the holder answering `free` without fencing | `race` | U1 |
+| a permanent failure written without checking the result again (M1) | `resend` (two tries; the first commits) | U-final: A holds K with the result `conflict` |
+
+### 14.3 Model T: the tenant check (`tenant.ts`)
+
+**The setup.** Orgs X and Y share one Auth shard O, with member rows mX (U in X) and mY (W in Y), teams tX and tY, U in tX, and each org's `stripeCustomerId`. Users U and W, and their sessions sU (active X) and sW (active Y), live on the users' homes. Commands come from `org:X`, `user:U` and `global:main`. Each is applied as §7.2 places it: a check outside any transaction that reads O's rows (a user row's member read; `set-active`'s member and team reads), then the transaction, which reads the stored row and writes. Where membership matters, a removal of U from X and the membership mirror catching up interleave anywhere.
+
+**I-tenant** (at every write) is the property, not the rule:
+- `org:X` writes an org-tier row only when its organization is X before and after (a team member row's is its team's), sets no system-only field, writes a session only to clear its own org, and writes a user row only under `orgMemberUsers`, with the user in X when the write commits;
+- `user:U` writes only U's rows;
+- from `user:U` or `global:main` alike, a session's new active org has the session's user as a member when the write commits, its new team being of that org with the user in it (`set-active`'s checks bind system sources too);
+- "a member when the write commits" exempts exactly §7.2's residual: a read of O's own rows after the command committed saw the membership, and the removal came after that read.
+
+| Job | Commands | States | Result |
+|---|---|---|---|
+| `rows` | X updates mY; X moves mX to Y; X updates mX; X renames X; X sets X's `stripeCustomerId`; `global:main` updates mY and sets X's `stripeCustomerId` | 128 | I-tenant holds: X's own rows applied; Y's row, the reparent and the Stripe id refused |
+| `members` | X creates member(X, W); X updates W; X creates member(Y, W); X adds U to tY | 52 | I-tenant holds: member(X, W) applied; W's row refused (no opt-in); member(Y, W) and U in tY refused |
+| `sessions` | U points sU at X/tX, at Y, at X/tY; X clears sU, clears sW, points sU at Y; `global:main` points sW at X and sU at X/tX; U's removal from X | 35,586 | I-tenant holds: only X/tX applied, from U or `global:main`, and only while U is in X (or within the residual); W's session never pointed at X; X clears only sU |
+| `optIn` | with `orgMemberUsers`: X updates U; X creates member(X, W); X updates W; U's removal from X | 169 | I-tenant holds; the option's documented consequence is reached: W's row written after member(X, W) |
+
+| Seeded bug | Caught in | By |
+|---|---|---|
+| an org row authorized by the shard it lives on, not by its stored org | `rows` | I-tenant (X writes Y's member row) |
+| the new `organizationId` not checked | `rows`; `members` | I-tenant (the reparent; member(Y, W)) |
+| a row checked against the command's own `where` | `rows`; `sessions` | I-tenant (Y's member row; sW cleared by X) |
+| no field list (M5) | `rows` | I-tenant (X sets its own `stripeCustomerId`) |
+| org authority over user rows without the opt-in (M3) | `members` | I-tenant (W's row, after member(X, W)) |
+| a team member row authorized without its team's org | `members` | I-tenant (U added to tY) |
+| a session pointed at any org (B1) | `sessions` | I-tenant (sU active in Y) |
+| a session pointed at any team (B1) | `sessions` | I-tenant (sU's team tY, of Y) |
+| `set-active`'s checks skipped for system sources only | `sessions` | I-tenant (`global:main` points sW at X, W not in X) |
+| a membership read from the mirror | `sessions`; `optIn` | I-tenant (remove U from X → check: the mirror still says yes) |
+
+### 14.4 Model E: session events (`sessions.ts`)
+
+**The setup.** Auth shard H, home of users U and V, delivers their session events to app shard T:
+- over c5c's per-target drain and inbox;
+- with `sev` per (user, target);
+- with the gap timer, `sevResync`, the restore audit with its epoch, and `userGone`;
+- with #396's lineage, plus §9.4's per-user reset on a switch.
+
+This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without moves.
+
+**Faults.** A lost delivery or answer, a lost inbox entry, a throwing subscriber, and an app-shard restore and an Auth-shard restore, each once, anywhere.
+
+**Invariants.**
+- **E-hist** (every apply): the subscriber's state is H's at that `sev`, and `sev` only moves forward.
+- **E-final** (completed, then one more event per live user, completed again): T's view of every user is H's.
+- **E-quiescent**: the same, without the extra event. It exempts a lost inbox entry, the residual of §9.6.
+- **E-head** (completed with U's subscriber failing for ever): V's view is H's.
+
+| Job | Script, bounds | States | Result |
+|---|---|---|---|
+| `gap` | U+a, V+b, U+c; batch 2; lost delivery, lost entry, a throw | 1,069 | every invariant holds |
+| `resync` | U+a, U+b, U+c; lost entry; 2 resync requests outstanding | 339 | every invariant holds |
+| `appRestore` | U+a, U+b, V+c; lost delivery; T restored anywhere | 10,208 | every invariant holds |
+| `gone` | U+a, U deleted; lost delivery; T restored anywhere | 1,275 | every invariant holds |
+| `authRestore` | U+a, V+b, U−a; lost delivery; H restored anywhere | 59,301 | every invariant holds |
+| `both` | V+a, U+b; H bookmarked at start, restored; T restored after H | 5,687 | every invariant holds |
+| `doubleRestore` | V+a, U+b; both restored, in either order, anywhere | — | #396's double-restore residual reached: T restored and audited, then H restored to before the audit's answers |
+
+| Seeded bug | Caught in | By |
+|---|---|---|
+| no gap timer (`gap-waits-for-operator`) | `gap` | E-final |
+| a failing subscriber's entry dropped (`session-event-parks`) | `gap` | E-quiescent |
+| a gap refused at the head of the pair (`sev-refuse-at-head`) | `gap`; `appRestore` | E-final (no convergence); E-head (V held up) |
+| the lowest entry applied without waiting for `last + 1` | `gap` | E-hist |
+| a resync applied whatever its `sev` (`resync-overwrites-newer`) | `resync` | E-hist: `sev` goes back from 3 to 2 |
+| no audit after T's restore (`restore-without-audit`) | `appRestore` | E-quiescent |
+| the switch keeping each user's `last` | `authRestore` | E-final |
+| the epoch ignored (one mark per source) | `authRestore` | E-final |
+| the audit ignoring the epoch | `both` | E-quiescent: U's first row under H's restored numbering sits below T's restored mark |
+
+### 14.5 What the models leave out
+
+- **The Auth-side transaction is one step.** The models do not interleave Better Auth's adapter calls, its hooks or c3b's re-runs inside it. c3b's own tests cover the re-runs.
+- **`onComplete`'s scheduler is not modeled.** C-final checks that the job was written; the scheduler's own exactly-once is the engine's.
+- **The authority read of a removal is modeled; time is not.** Create-then-reference's 60 s wait is not modeled.
+- **Model C's key moves between two homes**, under bids that are never reused. A key deleted for good (D answering `NotFound`) is a permanent result, which the model's `fail` covers.
+- **Model C has no Auth-shard restore**, since "at most one effect" holds only without independent Auth restores (§5.5). Its clock is discrete: two ticks of retention, one of cutoff. The backoff's timing is not modeled; the release's arrival at D is a step the completion runs before any re-send, standing for a backoff that outlasts it.
+- **Model U's permanent failure is the conflict.** Model C's `fail` stands for the others (refused, not found), which need the same re-check.
+- **Model T's commands are given.** It checks one system-only field (`stripeCustomerId`) and the opt-in, not the whole of §7.3's field lists. It records a command as applied or refused, not the code a refusal answers (`NotFound` or `CommandRefused`, decision 8).
+- **Model E has one target.** Multiple targets are per-target copies of the same machinery, and c5c's tests cover the drain across targets.
+
+## 15. Slice plan
+
+| # | Slice | Size (est. lines, code + tests) | Tests |
+|---|---|---|---|
+| 1 | `_ember_auth_commands`, `ctx.authCommands` (server: types, routability, ids, `opts.key` with its `rowId`), the Shard alarm's per-pair sender, `applyCommands` at N = 1 with `seen` and the permanent failure's re-check, the issuance time and `CommandExpired`, `onComplete`, `stuckAuthCommands`, the `authCommands` allowlist entry | ≈ 1,850 | server unit (routability, ids, a pending duplicate key); runtime workerd: exactly once across an app-shard crash after commit and an Auth crash mid-batch (the acceptance criterion), a lost answer, a timeout's duplicate call, a re-send's failure after its own commit |
+| 2 | N > 1 targets: tags (`teamId` for team members), root creates, `D(key)` at delivery, redirects with their `bid` (`TEXT`), `notHeld` and D's compare-and-set, `retry` on a pending entry or a release not yet arrived, the per-command backoff, `KeyUnstable` after N = 8, the conflict state in D's answer, create-then-reference's wait from the first `retry`, #408's refusals | ≈ 1,750 | auth workerd at N = 4, a key moving under a redirected command, a 32-digit all-numeric bid round-tripping; the reservation model (`directory-model`) re-run with the conflict state |
+| 3 | Tenant checks: classes, `ember.commands` with `orgMemberUsers`, the field filter on every model, Stripe ids system-only, system's credential refusals, the member read at O, `set-active`'s checks | ≈ 1,100 | the acceptance criterion (another org's row refused), a reparent refused, a removed member refused, a session pointed at another org refused, an org's Stripe id refused |
+| 4 | `ctx.authAdmin`: reads by class with the public filter, writes with the job-derived id and the `retry` loop | ≈ 800 | routed reads and writes, a system-only model refused to org authority, no secret in any result, `Unavailable`, the `authAdmin` allowlist entry |
+| 5 | Session events: journal with the row image, `sev`, kind `session` in the drain and inbox, `_ember_auth_sev` by source, `_ember_auth_resyncs`, timer, `sevResync`, audit, `userGone`, the lineage reset, `ember auth events skip --kind session` | ≈ 2,000 | runtime workerd: ordering per user, a gap's resync, a restore's audit, a switch, a failing subscriber not holding others, a session deleted after an update |
+| 6 | Subscription `replicate: true`, triggers on `auth:subscription` | ≈ 600 | an org shard's trigger fires on a subscription update (the acceptance criterion) |
+| 7 | The codemod | ≈ 600 | fixtures per pattern of §8 |
+| 8 | contracts.md, the public docs, this note's "as built" | docs | — |
+
+The model lands with this note and stays in CI. Each slice that changes a rule it describes updates the model in the same PR.
+
+## 16. Decisions
+
+The owner delegated these design-level decisions to the manager, who recorded them on PR #468. Each is decided as proposed above, except point 8.
+
+1. **The API's shape** (§2): decided as proposed.
+2. **The `onComplete` payload** (§6.1): decided as proposed.
+3. **`opts.key`** (§6.3), with the create's `rowId` from the same hash and a pending duplicate as a no-op: decided as proposed.
+4. **The departures from auth-sharding.md §10.1** (§4.2, §4.3): the alarm computes a keyed command's target; a root create is homed on a random shard; create-then-reference's 60 s counts from the first `retry`; a keyed command is redirected through the source, with the binding's `bid` and D's compare-and-set. Decided as proposed.
+5. **D's conflict answer gains `state`** (§6.2), with no owner field: decided as proposed.
+6. **The authority classes and their config** (§7.1): decided as proposed.
+7. **The model and field lists for non-system sources** (§7.3), including the field filter on every model, Stripe ids system-only, org authority over sessions only to clear, and `set-active`'s checks on every source: decided as proposed.
+8. **Another tenant's row answers `NotFound`, whether or not it exists** (§7.2). **Changed from the proposal**, which answered `CommandRefused` for a row that exists: other tenants' rows stay fully hidden. `CommandRefused` stays for what a source may not do whatever exists.
+9. **`CommandNotRoutable` at N = 1 as a dev-time warning** (§4.2): decided as proposed.
+10. **Session event kinds**: create and delete by default, update opt-in, a kind not delivered not journaled (§9.1). Decided as proposed.
+11. **Session events at N = 1 on the per-target inbox path** (§9.5): decided as proposed.
+12. **Subscription replication for org-referenced subscriptions only** in v1 (§10): decided as proposed.
+13. **The allowlist entries `authCommands` and `authAdmin`**, counted at every N, and the PLAN D16 amendment (§11): decided as proposed. The amendment goes into PLAN.md with slice 1, where the first entry lands.
+14. **`ctx.authAdmin`'s deadline and surface** (§11): decided as proposed.
+15. **The custom component mutation** (§8 row 17): reported by the codemod, as proposed. Auth-side custom command handlers are not part of v1.
+16. **`seen` retained 31 days and `data` capped at 64 KiB** (§5.2, §4.1): decided as proposed.
+17. **`ember.commands.orgMemberUsers`, off by default** (§7.1): decided as proposed.
+18. **What a system source may not write** (§7.3): decided as proposed.
+19. **Session events' `to` on immutable fields only, and `_ember_auth_sev` keyed by the exact source** (§9.1, §9.3): decided as proposed.
+
+Decided by the manager after the review of the redirect protocol on PR #468:
+
+20. **Progress under a moving key** (§4.3): D answers `retry` while the failed binding is still its entry; a command's backoff stays with it across redirects and moves; after N = 8 validated re-resolutions D caches the terminal `KeyUnstable`.
+21. **An age cutoff** (§5.2): every command carries its issuance time, and every target refuses one older than 24 days (the 31-day retention minus a 7-day margin) that it has no `seen` entry for, with the terminal `CommandExpired`, never applied.
+22. **Independent Auth-shard restores are not supported** (§5.5): "at most one effect" holds only without them. Supporting them needs a coordinated recovery or a command fence, a follow-up for #332.
+
+## 17. Open risks
+
+- **The authority TOCTOU** (§7.2): one command already admitted can pass a concurrent membership removal when H ≠ O. The same holds for `set-active`'s checks: a session can be pointed at an org the user was removed from after the read, as with Better Auth's own `set-active` at N > 1.
+- **`orgMemberUsers` when on** (§7.1): an org shard reaches any user's row through a member create. The option documents it; Ember cannot close it while org authority creates members.
+- **`ctx.authAdmin` without an id** (§11): an action not run by a job, with no key, that gets `Unavailable` after its write committed and calls again writes twice.
+- **`CommandExpired` after 24 days** (§5.2): a command not delivered within 24 days is never applied, and a re-send after its results expired learns only that it may have applied.
+- **Independent Auth-shard restores** (§5.5): restoring D or a holder alone can apply a keyed command twice. Not supported today; a follow-up for #332.
+- **`KeyUnstable`** (§4.3): a keyed command fails after its key moved eight times while it was in flight.
+- **A failing `retry` holds its pair** (§4.3): a member create waiting 60 s for its user delays that pair's later commands from the same app shard. So does a keyed command whose key is moving, until D's entry is active again.
+- **Erased commands' late calls** after an app-shard restore (§5.5) land in the Auth shard's timeline. This is the same as any external effect of erased work.
+- **The journal's cost on H**: one more trigger on `session` writes, one `_ember_auth_user_sev` row per event and target (auth-sharding.md §10.1's cost, unchanged). Slice 5 measures it.
+- **Subscription replication's first resync** on a large tenant set (§10).
+- **The model is a model** (§14): it checks the rules with small bounds, not the code. Each slice's workerd tests check the code against the same cases.
