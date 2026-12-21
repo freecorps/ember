@@ -43,7 +43,10 @@ the path of the member that got furthest). This applies in the engine, in local 
 
 The import's one check, `checkImportDoc(table, t, raw, o)`, takes the table's whole manifest entry (document,
 `variants`, `.e2ee()`) rather than its parts, so no caller can check a document against part of the table. The shard's
-import, `ember import convex` (dry run, sample check) and `ember import verify` all run it.
+import, `ember import convex` (each document, dry run included) and `ember import verify` run it. The sample check
+`ember import convex` makes before uploading (`sampleCheck`: the first 500 documents of each table, converted but
+not yet transformed or routed) is a separate, earlier warning: it validates them directly against the variants (an
+`.e2ee()` table's stored document) and lists fields missing from the schema. It is not `checkImportDoc`.
 
 ## Indexes
 
