@@ -3,7 +3,8 @@
 // expressions compose without re-printing code: comments and formatting of everything else stay as they were.
 // A rewrite that reorders code (`x.then(f)` → `f(x)`) is a `rearrange`: its output is literal text and source ranges,
 // each range rendered with the edits made inside it (so the rewrites of `x` and `f` still compose); edits inside its
-// range but outside every part are dropped with the text they edit.
+// range but outside every part are dropped with the text they edit. `renderWith` renders a range of the file with a
+// second set of edits merged in (a function's synchronous copy: the file's rewrites plus the copy's own).
 
 export interface Edit {
   start: number;
@@ -15,9 +16,11 @@ export interface Edit {
   parts?: ReadonlyArray<string | readonly [number, number]>;
 }
 
+/** Insertion order across every `Edits` (edits of two sets merged by `renderWith` keep the order they were made in). */
+let seq = 0;
+
 export class Edits {
   readonly list: Edit[] = [];
-  private seq = 0;
   readonly text: string;
   constructor(text: string) {
     this.text = text;
@@ -28,7 +31,7 @@ export class Edits {
     if (start === end && text === "") return;
     // The same edit twice (two passes reaching one node) is a no-op.
     if (this.list.some((e) => !e.parts && e.start === start && e.end === end && e.text === text && start !== end)) return;
-    this.list.push({ start, end, text, seq: this.seq++ });
+    this.list.push({ start, end, text, seq: seq++ });
   }
   delete(start: number, end: number): void {
     this.replace(start, end, "");
@@ -40,7 +43,7 @@ export class Edits {
   rearrange(start: number, end: number, parts: ReadonlyArray<string | readonly [number, number]>): void {
     if (start >= end || start < 0 || end > this.text.length) throw new Error(`bad rearrange range ${start}..${end}`);
     for (const p of parts) if (typeof p !== "string" && (p[0] < start || p[1] > end || p[0] > p[1])) throw new Error(`rearrange part ${p[0]}..${p[1]} outside ${start}..${end}`);
-    this.list.push({ start, end, text: "", seq: this.seq++, parts });
+    this.list.push({ start, end, text: "", seq: seq++, parts });
   }
   /** Whether [start, end) lies inside a range some edit replaces (the code there is gone). */
   consumed(start: number, end: number): boolean {
@@ -52,6 +55,10 @@ export class Edits {
 
   apply(): string {
     return this.render(0, this.text.length, this.list);
+  }
+  /** `[start, end)` of the text with these edits and `extra` (edits made over the same text) applied. */
+  renderWith(start: number, end: number, extra: readonly Edit[]): string {
+    return this.render(start, end, [...this.list, ...extra]);
   }
 
   /** `[start, end)` with the edits of `pool` inside it (a rearrange owns the edits inside its range). */

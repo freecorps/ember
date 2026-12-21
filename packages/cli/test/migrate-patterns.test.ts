@@ -1,4 +1,4 @@
-// `ember migrate convex` (#238 items 3, 4 and 8) on small snippets: each pattern the analysis follows (indexed-access
+// `ember migrate convex` (#238 items 2, 3, 4, 5, 7 and 8) on small snippets: each pattern the analysis follows (indexed-access
 // ctx types, per-branch conditionals, query values, Promise.resolve/reject, flatMap, callbacks by name, .then/.catch/
 // .finally) with its negative case (what must stay async, untouched, and be reported), and blocker messages that name
 // the element and its callee in the findings and in --json alike. The fixture app (test/fixtures/convex-app,
@@ -458,6 +458,292 @@ export const both = query(async (ctx) => await Promise.all([slow(ctx), ctx.db.qu
     const radius = Object.fromEntries(json.roots.map((x) => [x.label, x.blastRadius]));
     expect(radius["new Promise"]).toBe(2);
     expect(radius["fetch"]).toBe(2);
+  });
+});
+
+describe("item 5: helpers taking a ctx of queries/mutations and of actions get a synchronous copy", () => {
+  const LIB = `import type { QueryCtx, MutationCtx, ActionCtx } from "../_generated/server";
+type AnyCtx = QueryCtx | MutationCtx | ActionCtx;
+export async function who(ctx: AnyCtx): Promise<string | null> {
+  return (await ctx.auth.getUserIdentity())?.subject ?? null;
+}
+export const need = async (ctx: QueryCtx | ActionCtx) => {
+  const id = await who(ctx);
+  if (!id) throw new Error("no");
+  return id;
+};
+`;
+
+  it("adds <name>Sync next to it; queries and mutations call the copy (local, aliased or namespace import), actions keep it", () => {
+    const r = snippet({
+      "lib/auth.ts": LIB,
+      "a.ts": `${HEAD}import { need as mustBe, who } from "./lib/auth";
+import * as auth from "./lib/auth";
+export const q = query(async (ctx) => [await mustBe(ctx), await auth.who(ctx)]);
+export const m = mutation(async (ctx) => {
+  const ids = await Promise.all(["a", "b"].map(async () => await who(ctx)));
+  return ids.length;
+});
+export const act = action(async (ctx) => await mustBe(ctx));
+`,
+    });
+    const lib = r.outputs["lib/auth.ts"]!;
+    expect(lib).toContain("export async function who(ctx: AnyCtx): Promise<string | null> {\n  return (await ctx.auth"); // the original stays
+    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return (ctx.auth.getUserIdentity())?.subject ?? null;\n}");
+    expect(lib).toContain("export const need = async (ctx: QueryCtx | ActionCtx) => {\n  const id = await who(ctx);");
+    expect(lib).toContain("export const needSync = (ctx: QueryCtx) => {\n  const id = whoSync(ctx);");
+    const a = r.outputs["a.ts"]!;
+    // `who` has no use left in a.ts (both calls now use the copy): it leaves the import; `need` stays for the action.
+    expect(a).toContain('import { need as mustBe, whoSync, needSync as mustBeSync } from "./lib/auth";');
+    expect(a).toContain("export const q = query((ctx) => [mustBeSync(ctx), auth.whoSync(ctx)]);");
+    expect(a).toContain('const ids = ["a", "b"].map(() => whoSync(ctx));');
+    expect(a).toContain("export const act = action(async (ctx) => await mustBe(ctx));");
+    expect(manual(r)).toEqual([]);
+    const twins = r.findings.filter((f) => f.code === "sync-twin");
+    expect(twins.map((f) => `${f.file}:${f.line}`)).toEqual(["lib/auth.ts:3", "lib/auth.ts:6"]);
+    expect(twins[0]!.message).toContain("`whoSync`, a synchronous copy for queries and mutations, was added after it (3 lines duplicated) and the 3 call sites in synchronous code use it");
+  });
+
+  // Gitar on #469: the original, which actions keep running, receives only the Ember API translations every function
+  // needs (here `ConvexError` → `errors.X`); the synchronous edits (async, await, Promise<T>) go to the copy alone.
+  const LATER = `import { ConvexError } from "convex/values";
+import type { MutationCtx, ActionCtx } from "../_generated/server";
+import { internal } from "../_generated/api";
+export async function later(ctx: MutationCtx | ActionCtx, id: string): Promise<string> {
+  const who = await ctx.auth.getUserIdentity();
+  if (!who) throw new ConvexError("UNAUTHENTICATED");
+  const ticket = await ctx.storage.generateUploadUrl();
+  await ctx.scheduler.runAfter(0, internal.a.work, { id, ticket });
+  return who.subject;
+}
+`;
+  const original = (text: string) => text.slice(text.indexOf("export async function later"), text.indexOf("\n}\n", text.indexOf("export async function later")) + 3);
+  const translated = original(LATER).replace('new ConvexError("UNAUTHENTICATED")', 'errors.Unauthenticated("UNAUTHENTICATED")');
+
+  it("the original keeps its text byte for byte but for the API translations; the copy alone becomes synchronous", () => {
+    const r = snippet({
+      "lib/later.ts": LATER,
+      "a.ts": `${HEAD}import { later } from "./lib/later";
+export const m = mutation(async (ctx) => await later(ctx, "x"));
+export const act = action(async (ctx) => await later(ctx, "y"));
+`,
+    });
+    const lib = r.outputs["lib/later.ts"]!;
+    expect(original(lib)).toBe(translated);
+    expect(lib).toContain(`export function laterSync(ctx: MutationCtx, id: string): string {
+  const who = ctx.auth.getUserIdentity();
+  if (!who) throw errors.Unauthenticated("UNAUTHENTICATED");
+  const ticket = ctx.storage.generateUploadUrl();
+  ctx.scheduler.runAfter(0, internal.a.work, { id, ticket });
+  return who.subject;
+}`);
+    expect(r.outputs["a.ts"]).toContain('import { later, laterSync } from "./lib/later";');
+    expect(r.findings.filter((f) => f.code === "upload-url").map((f) => `${f.file}:${f.line}`)).toEqual(["lib/later.ts:7"]);
+  });
+
+  it("negative: with no synchronous caller the helper gets no copy and no synchronous-code finding; only the API translations", () => {
+    const r = snippet({ "lib/later.ts": LATER, "a.ts": `${HEAD}import { later } from "./lib/later";\nexport const act = action(async (ctx) => await later(ctx, "y"));\n` });
+    const lib = r.outputs["lib/later.ts"]!;
+    expect(original(lib)).toBe(translated);
+    expect(lib).not.toContain("laterSync");
+    expect(r.findings.filter((f) => f.code === "upload-url" || f.code === "sync-twin" || f.code === "mixed-ctx")).toEqual([]);
+  });
+
+  it("a name every use of which now calls its copy leaves the import; one still used, or unused before, stays", () => {
+    const r = snippet({
+      "lib/auth.ts": LIB,
+      "a.ts": `${HEAD}import { need, who } from "./lib/auth";
+import { who as again } from "./lib/auth";
+export const q = query(async (ctx) => await need(ctx));
+export const r = query(async (ctx) => await who(ctx));
+`,
+      "b.ts": `${HEAD}import { who } from "./lib/auth";
+export const q = query(async (ctx) => await who(ctx));
+`,
+    });
+    const a = r.outputs["a.ts"]!;
+    expect(a).toContain('import { whoSync, needSync } from "./lib/auth";');
+    expect(a).toContain('import { who as again } from "./lib/auth";');
+    expect(r.outputs["b.ts"]).toContain('import { whoSync } from "./lib/auth";\nexport const q = query((ctx) => whoSync(ctx));');
+  });
+
+  it("only actions (or async code) call it: no copy, nothing to report", () => {
+    const r = snippet({ "lib/auth.ts": LIB, "a.ts": `${HEAD}import { need } from "./lib/auth";\nexport const act = action(async (ctx) => await need(ctx));\n` });
+    expect(r.outputs["lib/auth.ts"] ?? "").not.toContain("Sync");
+    expect(r.findings.filter((f) => f.code === "sync-twin" || f.code === "mixed-ctx")).toEqual([]);
+  });
+
+  it("negative: a helper that inspects its ctx, or is re-exported, gets no copy: reported, its callers stay async", () => {
+    const r = snippet({
+      "lib/auth.ts": `import type { QueryCtx, ActionCtx } from "../_generated/server";
+export async function load(ctx: QueryCtx | ActionCtx) {
+  if ("db" in ctx) return await ctx.db.query("t").first();
+  return await ctx.runQuery("x" as never);
+}
+export async function name(ctx: QueryCtx | ActionCtx) {
+  return (await ctx.auth.getUserIdentity())?.name;
+}
+`,
+      "lib/index.ts": `export { name as displayName } from "./auth";\n`,
+      "a.ts": `${HEAD}import { load, name } from "./lib/auth";
+export const q = query(async (ctx) => await load(ctx));
+export const r = query(async (ctx) => await name(ctx));
+`,
+    });
+    expect(r.outputs["lib/auth.ts"] ?? "").not.toContain("Sync");
+    expect(r.outputs["a.ts"]).toContain("export const q = query(async (ctx) => await load(ctx));");
+    expect(r.outputs["a.ts"]).toContain("export const r = query(async (ctx) => await name(ctx));");
+    const mixed = r.findings.filter((f) => f.code === "mixed-ctx").map((f) => f.message);
+    expect(mixed[0]).toContain('no synchronous copy can be made (it inspects its ctx: `"db" in ctx`)');
+    expect(mixed[1]).toContain("no synchronous copy can be made (it is a default export or re-exported)");
+    expect(manual(r)).toEqual(["4:async-handler", "5:async-handler", "2:mixed-ctx", "6:mixed-ctx"]);
+  });
+
+  it("negative: an untyped caller of a mixed helper does not become a candidate (an action may hand it its ctx)", () => {
+    const r = snippet({
+      "lib/auth.ts": LIB,
+      "a.ts": `${HEAD}import { who } from "./lib/auth";
+async function viaAny(ctx: any) {
+  return await who(ctx);
+}
+export const q = query(async (ctx) => await viaAny(ctx));
+export const act = action(async (ctx) => await viaAny(ctx));
+`,
+    });
+    expect(r.outputs["a.ts"]).toContain("async function viaAny(ctx: any) {\n  return await who(ctx);");
+    expect(r.findings.find((f) => f.code === "async-handler")!.message).toContain("`viaAny` (a.ts:4), an async function that is not a database helper");
+  });
+});
+
+describe("item 7: WebCrypto SHA-256 and HMAC-SHA-256 become sha256 / hmacSha256", () => {
+  it("digest and sign read through new Uint8Array (directly or through a const) convert, with their helpers", () => {
+    const r = snippet({
+      "a.ts": `${HEAD}const sha256 = "a local name";
+async function hex(text: string) {
+  const d = await crypto.subtle.digest("sha-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map((b) => b.toString(16)).join("") + sha256;
+}
+async function size(bytes: Uint8Array) {
+  return new Uint8Array(await crypto.subtle.digest({ name: "SHA-256" }, bytes)).byteLength;
+}
+export async function mac(secret: Uint8Array, body: Uint8Array) {
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, body);
+  return sig.byteLength;
+}
+async function both(text: string) {
+  return [await hex(text), await size(new Uint8Array(1))];
+}
+export const m = mutation(async (ctx) => {
+  const [h, n] = await both("x");
+  return { h, n, mac: await mac(new Uint8Array(1), new Uint8Array(2)) };
+});
+`,
+    });
+    const a = r.outputs["a.ts"]!;
+    expect(a).toContain('import { sha256 as emberSha256, hmacSha256 } from "@freecorps/ember-server";');
+    expect(a).toContain('function hex(text: string) {\n  const d = emberSha256(new TextEncoder().encode(text));');
+    expect(a).toContain("return new Uint8Array(emberSha256(bytes)).byteLength;");
+    expect(a).toContain("const key = secret;\n  const sig = hmacSha256(key, body);");
+    expect(a).toContain("function both(text: string) {\n  return [hex(text), size(new Uint8Array(1))];");
+    expect(a).toContain("export const m = mutation((ctx) => {");
+    expect(manual(r)).toEqual([]);
+    expect(r.findings.filter((f) => f.code === "sync-helper").map((f) => f.line)).toEqual([4, 8, 11, 16]);
+  });
+
+  it("negative: another algorithm, an ArrayBuffer read otherwise or returned, a key used elsewhere: stay async, named", () => {
+    const r = snippet({
+      "a.ts": `${HEAD}export async function sha1(bytes: Uint8Array) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-1", bytes));
+}
+export async function raw(bytes: Uint8Array) {
+  return await crypto.subtle.digest("SHA-256", bytes);
+}
+export async function arr(bytes: Uint8Array) {
+  const d = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(d as unknown as ArrayLike<number>);
+}
+export async function check(secret: Uint8Array, body: Uint8Array, sig: Uint8Array) {
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  const mine = new Uint8Array(await crypto.subtle.sign("HMAC", key, body));
+  return mine.length === sig.length && (await crypto.subtle.verify("HMAC", key, sig, body));
+}
+export const m = mutation(async (ctx) => [await sha1(new Uint8Array(1)), await raw(new Uint8Array(1)), await arr(new Uint8Array(1)), await check(new Uint8Array(1), new Uint8Array(1), new Uint8Array(1))]);
+export const direct = mutation(async (ctx) => new Uint8Array(await crypto.subtle.digest("SHA-512", new Uint8Array(1))));
+`,
+    });
+    expect(r.outputs["a.ts"] ?? "").not.toContain("sha256(");
+    expect(r.outputs["a.ts"] ?? "").not.toContain("hmacSha256");
+    expect(r.findings.filter((f) => f.code === "sync-helper")).toEqual([]);
+    const handlers = r.findings.filter((f) => f.code === "async-handler").map((f) => f.message);
+    expect(handlers[0]).toContain("`sha1` (a.ts:3), an async function that is not a database helper");
+    expect(handlers[1]).toContain('awaits `crypto.subtle.digest("SHA-512", …)` (WebCrypto is asynchronous: `sha256` and `hmacSha256` replace only an awaited SHA-256 digest');
+  });
+
+  it("negative: a helper some caller does not await (.then) stays async", () => {
+    const r = snippet({
+      "a.ts": `${HEAD}export async function hex(bytes: Uint8Array) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).length;
+}
+export const m = mutation(async (ctx) => await hex(new Uint8Array(1)));
+export const act = action(async (ctx) => hex(new Uint8Array(1)).then((n) => n + 1));
+`,
+    });
+    expect(r.outputs["a.ts"] ?? "").toContain("export async function hex(bytes: Uint8Array) {\n  return new Uint8Array(await crypto.subtle.digest");
+    expect(r.findings.find((f) => f.code === "async-handler")!.message).toContain("`hex` (a.ts:3), an async function");
+  });
+});
+
+describe("item 2: a folder with its own convex.config.ts is a local component: reported, not converted", () => {
+  const COUNTER = {
+    "counter/convex.config.ts": 'import { defineComponent } from "convex/server";\nexport default defineComponent("counter");\n',
+    "counter/schema.ts": 'import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ hits: defineTable({ n: v.number() }) });\n',
+    "counter/lib.ts": `import { query, mutation } from "./_generated/server";
+import { v } from "convex/values";
+
+export const get = query({ args: {}, handler: async (ctx) => (await ctx.db.query("hits").first())?.n ?? 0 });
+export const add = mutation({ args: { by: v.number() }, handler: async (ctx, { by }) => { await ctx.db.insert("hits", { n: by }); } });
+`,
+  };
+
+  it("skips the folder, reports it once, and names the target of every app reference (renamed by app.use too)", () => {
+    const r = snippet({
+      ...COUNTER,
+      "convex.config.ts": 'import { defineApp } from "convex/server";\nimport counter from "./counter/convex.config";\nconst app = defineApp();\napp.use(counter, { name: "hits" });\nexport default app;\n',
+      "a.ts": `${HEAD}import { components } from "./_generated/api";
+export const q = query(async (ctx) => await ctx.runQuery(components.hits.lib.get, {}));
+export const m = mutation(async (ctx) => {
+  await ctx.runMutation(components.hits.lib.add, { by: 1 });
+  await ctx.runQuery(components.hits.lib.missing, {});
+});
+export const client = { component: components.hits };
+`,
+    });
+    expect(Object.keys(r.outputs).filter((f) => f.startsWith("counter/"))).toEqual([]);
+    expect(r.files.filter((f) => f.file.startsWith("counter/")).map((f) => f.status)).toEqual(["skipped", "skipped", "skipped"]);
+    expect(r.outputs["a.ts"]).toContain("export const q = query((ctx) => ctx.runQuery(components.hits.lib.get, {}));");
+    const local = r.findings.filter((f) => f.code === "local-component");
+    expect(local.map((f) => `${f.file}:${f.line}:${f.severity}`)).toEqual(["counter/convex.config.ts:1:manual"]);
+    expect(local[0]!.message).toContain("local Convex component `hits` (counter/, 3 files): not converted");
+    expect(local[0]!.message).toContain("4 references in the app name it");
+    const calls = r.findings.filter((f) => f.code === "component-call").map((f) => `${f.line}: ${f.message}`);
+    expect(calls).toHaveLength(4);
+    expect(calls[0]).toContain("4: `components.hits.lib.get` reads `get`, a query of the local component `hits` (counter/lib.ts:4), which is not converted: move it into an app helper");
+    expect(calls[1]).toContain("6: `components.hits.lib.add` calls `add`, a mutation of the local component `hits` (counter/lib.ts:5), which is not converted: port `hits` as an Ember component");
+    expect(calls[2]).toContain("7: `components.hits.lib.missing` names a function of the local component `hits` that was not found in counter/");
+    expect(calls[3]).toContain("9: `components.hits` hands the local component `hits` (counter/) to other code");
+    expect(r.findings.filter((f) => f.code === "convex-config").map((f) => f.file)).toEqual(["convex.config.ts"]);
+  });
+
+  it("negative: a folder without a config is app code; components of npm packages are not local", () => {
+    const r = snippet({
+      "counter/lib.ts": COUNTER["counter/lib.ts"],
+      "a.ts": `${HEAD}import { components } from "./_generated/api";
+export const q = query(async (ctx) => await ctx.runQuery(components.rateLimiter.lib.check, {}));
+`,
+    });
+    expect(r.outputs["counter/lib.ts"]).toContain('export const get = query({ args: {}, handler: (ctx) => (ctx.db.query("hits").first())?.n ?? 0 });');
+    expect(r.findings.filter((f) => f.code === "local-component" || f.code === "component-call")).toEqual([]);
   });
 });
 

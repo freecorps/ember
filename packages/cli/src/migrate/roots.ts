@@ -166,7 +166,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
 
   // The graph: blocked candidates in file and position order, their edges, reverse cascade edges.
   const blocked = [...a.candidates.values()]
-    .filter((c) => !a.sync.has(c.node))
+    .filter((c) => !a.sync.has(c.node) && !a.hidden(c))
     .map((c) => ({ c, ...place(c.node), pos: c.node.getStart() }))
     .sort((x, y) => byPlace(x, y) || x.pos - y.pos)
     .map((x) => x.c);

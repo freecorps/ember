@@ -16,7 +16,7 @@
 // project, and the type checker is consulted only for awaits no rule covers.
 
 import ts from "typescript";
-import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
+import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
 export type FnNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
@@ -40,7 +40,33 @@ export interface Candidate {
   parent?: Candidate;
   /** Why it stays async (empty while it converts). */
   blockers: Blocker[];
+  /**
+   * A helper taking a ctx of queries/mutations and of actions (`QueryCtx | ActionCtx`, #238 item 5): never rewritten in
+   * place (actions keep it); when it can be synchronous and synchronous code calls it, a synchronous copy (`Twin`) is
+   * added next to it for that code. `param`: the mixed ctx parameter; `stmt`: the top-level statement copied.
+   */
+  mixed?: { param: ts.ParameterDeclaration; stmt: ts.Statement; name: ts.Identifier };
+  /**
+   * An async function without a ctx whose awaits have synchronous forms (WebCrypto SHA-256 / HMAC-SHA-256, #238 item
+   * 7), or that awaits only such functions; every caller in the project awaits it. When it stays async it is not
+   * reported on its own: its callers name it as an async function.
+   */
+  pure?: true;
 }
+
+/** The synchronous copy of a mixed-ctx helper (`Candidate.mixed`) and the references that call it instead. */
+export interface Twin {
+  c: Candidate;
+  /** Its name (`getUserSync`). */
+  name: string;
+  /** The references in synchronous code renamed to the copy; `local` is the name in that file, `module` the import to add. */
+  refs: Array<{ id: ts.Identifier; local: string; module?: string }>;
+  /** The copy's own edits (over its file's text): those of a synchronous candidate, the name, the narrowed ctx type. */
+  edits: Edits;
+}
+
+/** What a WebCrypto call becomes: `sha256(data)`, `hmacSha256(key, data)`, or the raw key bytes (`importKey`). */
+type CryptoPlan = { fn: "sha256" | "hmacSha256" | "key"; args: ts.Expression[] };
 
 /** One reason a candidate stays async: `why` is the sentence (`awaits \`loadUser\` (lib/users.ts:4), which ...`). */
 interface Blocker {
@@ -179,6 +205,52 @@ function upParens(n: ts.Node): ts.Node {
 const firstBlocker = (c: Candidate): Blocker | undefined => c.blockers.find((b) => !b.why.startsWith("inside ")) ?? c.blockers[0];
 const verbOf = (b: Blocker) => (b.why.startsWith("inside ") ? "is inside" : b.why.slice(0, b.why.indexOf(" ")));
 
+/** The `await` whose operand is `e` (through parentheses). */
+function awaitOf(e: ts.Node): ts.AwaitExpression | undefined {
+  const p = upParens(e).parent;
+  return ts.isAwaitExpression(p) ? p : undefined;
+}
+/** `const x = await ...` (no annotation, a plain name): the declaration an awaited value is held in. */
+function constOfAwait(aw: ts.AwaitExpression | undefined): ts.VariableDeclaration | undefined {
+  if (!aw) return undefined;
+  const n = upParens(aw);
+  const p = n.parent;
+  if (ts.isVariableDeclaration(p) && p.initializer === n && !p.type && ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const) return p;
+  return undefined;
+}
+/** A WebCrypto algorithm: `"NAME"` or `{ name: "NAME" }` (names compare case-insensitively, as WebCrypto does). */
+function isAlgo(e: ts.Expression | undefined, name: string): boolean {
+  if (!e) return false;
+  const x = skipOuter(e);
+  if (ts.isStringLiteralLike(x)) return x.text.toUpperCase() === name;
+  if (!ts.isObjectLiteralExpression(x) || x.properties.length !== 1) return false;
+  const p = x.properties[0]!;
+  return ts.isPropertyAssignment(p) && propName(p) === "name" && ts.isStringLiteralLike(p.initializer) && p.initializer.text.toUpperCase() === name;
+}
+const propName = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : undefined);
+/** Inside a type (`typeof f`, an annotation): a reference that names a declaration, never calls it. */
+function inType(n: ts.Node): boolean {
+  for (let p: ts.Node | undefined = n.parent; p && !ts.isSourceFile(p); p = p.parent) {
+    if (ts.isTypeNode(p)) return true;
+    if (ts.isStatement(p) || isFnNode(p)) return false;
+  }
+  return false;
+}
+/** `base`, or `base2`, `base3`... : the first not a word of any of `texts`. */
+function fresh(base: string, texts: string[]): string {
+  const used = (n: string) => texts.some((t) => new RegExp(`(^|[^\\w$])${n.replace(/\$/g, "\\$")}($|[^\\w$])`).test(t));
+  let n = base;
+  for (let i = 2; used(n); i++) n = `${base}${i}`;
+  return n;
+}
+/** Why a WebCrypto call stays a Promise. */
+function cryptoWhy(method: string, call: ts.CallExpression): string {
+  const what = `\`crypto.subtle.${method}(${call.arguments[0] ? `${norm(call.arguments[0], 30)}, …` : ""})\``;
+  return `${what} (WebCrypto is asynchronous: \`sha256\` and \`hmacSha256\` replace only an awaited SHA-256 digest or HMAC-SHA-256 signature of bytes, whose result is read through \`new Uint8Array(…)\`)`;
+}
+/** `export default` on a declaration. */
+const isDefaultExport = (n: ts.Node): boolean => !!ts.getModifiers(n as ts.HasModifiers)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+
 export class Analysis {
   readonly checker: ts.TypeChecker;
   readonly candidates = new Map<FnNode, Candidate>();
@@ -198,6 +270,8 @@ export class Analysis {
    * function bodies the fixed point never needed (memory). `byDeclaration` reads the declared annotation instead.
    */
   typeless = false;
+  /** The synchronous copies to add, by the mixed-ctx helper they copy (`planTwins`). */
+  readonly twins = new Map<FnNode, Twin>();
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
@@ -488,16 +562,35 @@ export class Analysis {
       };
       visit(sf);
     }
-    // 3. Nested functions, local ctx aliases; then 4. functions awaiting candidates, to a fixed point.
+    // 2b. Pure helpers: async functions without a ctx that await WebCrypto calls with a synchronous form.
+    for (const sf of sources) {
+      const visit = (n: ts.Node) => {
+        if (isFnNode(n) && this.mayBePure(n) && this.awaitsCrypto(n) && this.awaitedOnly(n)) this.add(n, "query", "helper", this.nameOf(n)).pure = true;
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+    }
+    // 3. Nested functions, local ctx aliases; then 4. functions awaiting candidates, to a fixed point. A mixed-ctx
+    // helper makes no caller a candidate (an untyped caller may be handed an ActionCtx); a pure one makes pure callers.
     for (const c of [...this.candidates.values()]) this.addNested(c);
     for (let grew = true; grew; ) {
       grew = false;
+      const anyPure = [...this.candidates.values()].some((c) => c.pure);
       for (const sf of sources) {
         const visit = (n: ts.Node) => {
-          if (isFnNode(n) && !this.candidates.has(n) && !this.insideAction(n) && this.usesCandidate(n)) {
-            const callee = this.usesCandidate(n)!;
-            this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
-            grew = true;
+          if (isFnNode(n) && !this.candidates.has(n) && !this.insideAction(n)) {
+            const callee = this.usesCandidate(n, (c) => !c.mixed && !c.pure);
+            if (callee) {
+              if (!this.takesAction(n)) {
+                this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
+                grew = true;
+              }
+            } else if (anyPure && this.mayBePure(n) && this.usesCandidate(n, (c) => !!c.pure) && this.awaitedOnly(n)) {
+              const c = this.add(n, "query", "transitive", this.nameOf(n));
+              c.pure = true;
+              this.addNested(c);
+              grew = true;
+            }
           }
           ts.forEachChild(n, visit);
         };
@@ -506,6 +599,135 @@ export class Analysis {
     }
     for (const c of this.candidates.values()) if (!c.parent) this.bindLocals(c.node);
     this.settle();
+    this.planTwins();
+  }
+
+  /** A function with a parameter typed with an ActionCtx (alone or in a union). */
+  private takesAction(fn: FnNode): boolean {
+    return fn.parameters.some((p) => !!this.ctxType(p.type)?.kinds.has("action"));
+  }
+  /** An async function outside actions that is not a candidate yet: may it become a pure one? */
+  private mayBePure(fn: FnNode): boolean {
+    return isAsync(fn) && !this.candidates.has(fn) && !this.actionHandlers.has(fn) && !this.insideAction(fn) && !this.takesAction(fn);
+  }
+  /** Whether `fn` awaits a WebCrypto call that has a synchronous form. */
+  private awaitsCrypto(fn: FnNode): boolean {
+    let hit = false;
+    forEachDirect(fn, (n) => {
+      if (!hit && ts.isAwaitExpression(n)) {
+        const x = skipOuter(n.expression);
+        hit = ts.isCallExpression(x) && !!this.subtleMethod(x) && !!this.cryptoPlan(x);
+      }
+    });
+    return hit;
+  }
+  /**
+   * Every reference to `fn` in the project is a call whose result only reaches an `await` (directly, as an element of
+   * an awaited `Promise.all([...])`, or returned by an async function), so making it synchronous changes no caller.
+   */
+  private awaitedOnly(fn: FnNode): boolean {
+    const refs = this.refsTo(fn);
+    const awaited = (call: ts.Expression): boolean => {
+      if (awaitOf(call)) return true;
+      const u = upParens(call);
+      const p = u.parent;
+      if (ts.isArrayLiteralExpression(p)) {
+        const all = upParens(p).parent;
+        return ts.isCallExpression(all) && promiseStatic(all) === "all" && all.arguments[0] === upParens(p) && !!awaitOf(all);
+      }
+      let home: ts.Node | undefined = p;
+      if (ts.isReturnStatement(p)) while (home && !isFnNode(home)) home = home.parent;
+      return !!home && isFnNode(home) && (ts.isReturnStatement(p) || home.body === u) && isAsync(home);
+    };
+    return !!refs && refs.every((r) => {
+      const callee = ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r;
+      const call = upParens(callee).parent;
+      return ts.isCallExpression(call) && upParens(call.expression) === upParens(callee) && awaited(call);
+    });
+  }
+
+  /** The name a function is declared under (`function f`, `const f = ...`), or undefined (a default export too). */
+  private declName(fn: FnNode): ts.Identifier | undefined {
+    if (ts.isFunctionDeclaration(fn)) return fn.name && !isDefaultExport(fn) ? fn.name : undefined;
+    const d = upParens(fn).parent;
+    return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.initializer && upParens(skipOuter(d.initializer)) === upParens(fn) ? d.name : undefined;
+  }
+  private readonly refCache = new Map<FnNode, ts.Identifier[] | null>();
+  /**
+   * The references to `fn` across the project (calls, callbacks, `ns.fn`), without its declaration and import/export
+   * specifiers; null when one cannot be followed: a default export, a re-export (`export { f } from`, `export { f as g }`).
+   */
+  refsTo(fn: FnNode): ts.Identifier[] | null {
+    const hit = this.refCache.get(fn);
+    if (hit !== undefined) return hit;
+    const decl = this.declName(fn);
+    let out: ts.Identifier[] | null = decl ? [] : null;
+    if (decl) {
+      const name = decl.text;
+      const resolves = (id: ts.Identifier) => this.fnOfDecl(this.declOf(id)) === fn;
+      for (const sf of this.program.getSourceFiles()) {
+        if (!out || !this.files.has(sf.fileName) || !sf.text.includes(name)) continue;
+        // Local names it is imported under in this file (`import { f as g }`).
+        const names = new Set([name]);
+        for (const st of sf.statements) {
+          const nb = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : undefined;
+          if (nb && ts.isNamedImports(nb)) for (const sp of nb.elements) if ((sp.propertyName ?? sp.name).text === name) names.add(sp.name.text);
+        }
+        const visit = (n: ts.Node): void => {
+          if (!out) return;
+          if (ts.isIdentifier(n) && n !== decl && names.has(n.text)) {
+            const p = n.parent;
+            if (ts.isImportSpecifier(p)) {
+              /* the binding: its references are visited */
+            } else if (ts.isExportSpecifier(p) || ts.isExportAssignment(p)) {
+              if (resolves(n) && (ts.isExportAssignment(p) || p.parent.parent.moduleSpecifier || (p.propertyName && p.propertyName.text !== p.name.text))) out = null;
+            } else if (resolves(n)) out.push(n);
+          }
+          ts.forEachChild(n, visit);
+        };
+        visit(sf);
+      }
+    }
+    this.refCache.set(fn, out);
+    return out;
+  }
+
+  /**
+   * Whether a mixed-ctx helper can get a synchronous copy: a top-level function or const, whose ctx is only read
+   * (`ctx.x`, passed on) so that narrowing its type keeps it valid, referenced only in forms the copy's name can
+   * replace (a local name, a named import, `ns.f`). The shape, or why not.
+   */
+  private twinShape(fn: FnNode, p: ts.ParameterDeclaration): NonNullable<Candidate["mixed"]> | string {
+    if (this.candidates.has(fn)) return "it is also a query/mutation helper";
+    const name = this.declName(fn);
+    let stmt: ts.Statement | undefined;
+    if (name && ts.isFunctionDeclaration(fn) && ts.isSourceFile(fn.parent)) stmt = fn;
+    else if (name && ts.isVariableDeclaration(name.parent) && ts.isVariableDeclarationList(name.parent.parent) && name.parent.parent.declarations.length === 1 && ts.isVariableStatement(name.parent.parent.parent) && ts.isSourceFile(name.parent.parent.parent.parent)) stmt = name.parent.parent.parent;
+    if (!name || !stmt) return "it is not a named top-level function";
+    if (ts.isIdentifier(p.name)) {
+      const sym = this.symbolOf(p.name);
+      let bad: ts.Node | undefined;
+      const visit = (n: ts.Node): void => {
+        if (bad) return;
+        if (ts.isIdentifier(n) && n !== p.name && n.text === p.name.getText() && this.symbolOf(n) === sym) {
+          const u = upParens(n);
+          const q = u.parent;
+          const ok = (ts.isPropertyAccessExpression(q) && q.expression === u) || (ts.isCallExpression(q) && q.arguments.includes(u as ts.Expression));
+          if (!ok) bad = q;
+        }
+        ts.forEachChild(n, visit);
+      };
+      if (fn.body) visit(fn.body);
+      if (bad) return `it inspects its ctx: \`${norm(bad, 50)}\``;
+    }
+    const refs = this.refsTo(fn);
+    if (!refs) return "it is a default export or re-exported";
+    for (const r of refs) {
+      const d = this.symbolOf(r)?.declarations?.[0];
+      const named = (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r) || (d && (ts.isImportSpecifier(d) || d === name.parent || d === fn));
+      if (!named) return `\`${norm(r.parent, 50)}\` (${this.where(r)}) names it in a form the copy cannot take`;
+    }
+    return { param: p, stmt, name };
   }
 
   private insideAction(n: ts.Node): boolean {
@@ -576,7 +798,13 @@ export class Analysis {
       if (!t) continue;
       const hasAction = t.kinds.has("action");
       if (hasAction && t.kinds.size > 1) {
-        this.find(p, "manual", "mixed-ctx", `${this.nameOf(fn)} takes both a query/mutation ctx and an ActionCtx: in Ember the first is synchronous and the second is not; split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
+        const twin = this.twinShape(fn, p);
+        if (typeof twin === "string") {
+          this.find(p, "manual", "mixed-ctx", `${this.nameOf(fn)} takes both a query/mutation ctx and an ActionCtx: in Ember the first is synchronous and the second is not, and no synchronous copy can be made (${twin}); split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
+          continue;
+        }
+        this.bind(p.name, t.path);
+        this.add(fn, t.kinds.has("mutation") ? "mutation" : "query", "helper", this.nameOf(fn)).mixed = twin;
         continue;
       }
       if (hasAction) continue;
@@ -608,13 +836,13 @@ export class Analysis {
     if (fn.body) visit(fn.body);
   }
 
-  /** A candidate this function awaits or returns a call of (makes it a transitive candidate). */
-  private usesCandidate(fn: FnNode): Candidate | undefined {
+  /** A candidate (one `ok` accepts) this function awaits or returns a call of (makes it a transitive candidate). */
+  private usesCandidate(fn: FnNode, ok: (c: Candidate) => boolean): Candidate | undefined {
     let hit: Candidate | undefined;
     forEachDirect(fn, (n) => {
       if (hit) return;
       const e = ts.isAwaitExpression(n) ? n.expression : ts.isReturnStatement(n) ? n.expression : n === fn.body && !ts.isBlock(n) ? (n as ts.Expression) : undefined;
-      if (e) hit = this.candidateIn(e, fn, 0);
+      if (e) hit = this.candidateIn(e, fn, 0, ok);
     });
     return hit;
   }
@@ -622,35 +850,58 @@ export class Analysis {
    * The candidate an awaited or returned expression calls: directly, in a branch of a conditional or `??`/`||`/`&&`,
    * as an element or the callback (by name too) of a `Promise.all`, or under `.then`/`.catch`/`.finally`.
    */
-  private candidateIn(e: ts.Expression, self: FnNode, depth: number): Candidate | undefined {
+  private candidateIn(e: ts.Expression, self: FnNode, depth: number, ok: (c: Candidate) => boolean): Candidate | undefined {
     if (depth > 8) return undefined;
     const x = skipOuter(e);
-    if (ts.isAwaitExpression(x)) return this.candidateIn(x.expression, self, depth + 1);
-    if (ts.isConditionalExpression(x)) return this.candidateIn(x.whenTrue, self, depth + 1) ?? this.candidateIn(x.whenFalse, self, depth + 1);
-    if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return this.candidateIn(x.right, self, depth + 1);
+    const sub = (y: ts.Expression) => this.candidateIn(y, self, depth + 1, ok);
+    if (ts.isAwaitExpression(x)) return sub(x.expression);
+    if (ts.isConditionalExpression(x)) return sub(x.whenTrue) ?? sub(x.whenFalse);
+    if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return sub(x.right);
     if (ts.isArrayLiteralExpression(x)) {
       for (const el of x.elements) {
-        const c = this.candidateIn(ts.isSpreadElement(el) ? el.expression : el, self, depth + 1);
+        const c = sub(ts.isSpreadElement(el) ? el.expression : el);
         if (c) return c;
       }
       return undefined;
     }
     if (ts.isIdentifier(x)) {
       const init = this.constInit(x);
-      return init ? this.candidateIn(init, self, depth + 1) : undefined;
+      return init ? sub(init) : undefined;
     }
     if (!ts.isCallExpression(x)) return undefined;
     const ps = promiseStatic(x);
-    if (ps) return ps === "all" || ps === "resolve" ? (x.arguments[0] ? this.candidateIn(x.arguments[0], self, depth + 1) : undefined) : undefined;
+    if (ps) return ps === "all" || ps === "resolve" ? (x.arguments[0] ? sub(x.arguments[0]) : undefined) : undefined;
     const callee = skipOuter(x.expression);
-    if (isSettle(x)) return this.candidateIn((callee as ts.PropertyAccessExpression).expression, self, depth + 1);
+    if (isSettle(x)) return sub((callee as ts.PropertyAccessExpression).expression);
+    const pick = (f: FnNode | undefined) => {
+      const c = f && f !== self ? this.candidates.get(f) : undefined;
+      return c && ok(c) ? c : undefined;
+    };
     if (ts.isPropertyAccessExpression(callee) && (callee.name.text === "map" || callee.name.text === "flatMap") && x.arguments[0]) {
-      const cb = this.callbackOf(x.arguments[0]);
-      const c = cb && cb !== self ? this.candidates.get(cb) : undefined;
+      const c = pick(this.callbackOf(x.arguments[0]));
       if (c) return c;
     }
-    const f = this.functionOf(callee);
-    return f && f !== self ? this.candidates.get(f) : undefined;
+    return pick(this.functionOf(callee));
+  }
+
+  /**
+   * The candidate a call to `f` is classified against: none for a pure helper that stays async (it was never a
+   * database helper: its callers name it as an async function, as before it was a candidate).
+   */
+  candidateOf(f: FnNode): Candidate | undefined {
+    const c = this.candidates.get(f);
+    return c && this.hidden(c) ? undefined : c;
+  }
+  /** A pure helper that stays async, or a function nested in one: not reported, not a cascade. */
+  hidden(c: Candidate): boolean {
+    for (let x: Candidate | undefined = c; x; x = x.parent) if (x.pure && !this.sync.has(x.node)) return true;
+    return false;
+  }
+  /** Whether the output makes `c` synchronous: in `sync`, and not in a mixed-ctx helper that gets no copy. */
+  converts(c: Candidate): boolean {
+    if (!this.sync.has(c.node)) return false;
+    for (let x: Candidate | undefined = c; x; x = x.parent) if (x.mixed && !this.twins.has(x.node)) return false;
+    return true;
   }
 
   // ------------------------------------------------------------------------------------- classification
@@ -675,6 +926,8 @@ export class Analysis {
       const ps = promiseStatic(e);
       if (ps) return this.classifyPromiseStatic(e, ps, depth);
       if (this.isSyncCtxCall(e) || this.isQueryTerminal(e)) return { k: "sync" };
+      const sm = this.subtleMethod(e);
+      if (sm) return this.cryptoPlan(e) ? { k: "sync" } : { k: "promise", why: cryptoWhy(sm, e), root: { kind: "promise-method", at: e.expression } };
       if (isSettle(e)) {
         const r = this.settleKlass(e, depth);
         if (r) return r;
@@ -684,7 +937,7 @@ export class Analysis {
       if (ts.isIdentifier(callee) && callee.text === "fetch" && !this.inProjectDecl(callee)) return { k: "promise", why: "`fetch` (I/O: an action-only call)", io: true, root: { kind: "fetch", at: e } };
       const f = this.functionOf(callee);
       if (f) {
-        const c = this.candidates.get(f);
+        const c = this.candidateOf(f);
         if (c) return this.sync.has(f) ? { k: "sync" } : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
         if (isAsync(f) || promiseReturn(f)) return { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } };
         return this.byType(e);
@@ -697,6 +950,141 @@ export class Analysis {
       if (init) return this.classify(init, depth + 1);
     }
     return this.byType(e);
+  }
+
+  // ------------------------------------------------------------------------------------------ WebCrypto
+
+  /** `crypto.subtle.<method>(...)` on the global `crypto` (or `globalThis.crypto`): the method. */
+  subtleMethod(e: ts.Expression): string | undefined {
+    e = skipOuter(e);
+    if (!ts.isCallExpression(e)) return undefined;
+    const c = skipOuter(e.expression);
+    if (!ts.isPropertyAccessExpression(c)) return undefined;
+    const s = skipOuter(c.expression);
+    if (!ts.isPropertyAccessExpression(s) || s.name.text !== "subtle") return undefined;
+    const g = skipOuter(s.expression);
+    const global = (ts.isIdentifier(g) && g.text === "crypto" && !this.inProjectDecl(g)) || (ts.isPropertyAccessExpression(g) && g.name.text === "crypto" && ts.isIdentifier(g.expression) && g.expression.text === "globalThis" && !this.inProjectDecl(g.expression));
+    return global ? c.name.text : undefined;
+  }
+
+  private readonly cryptoPlans = new Map<ts.CallExpression, CryptoPlan | null>();
+  /**
+   * The synchronous form of an awaited WebCrypto call (#238 item 7), or null. `digest("SHA-256", bytes)` →
+   * `sha256(bytes)`; `importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, ...)` held in a const used only as the
+   * key of `sign("HMAC", key, bytes)` in the same function → the bytes, and the signature → `hmacSha256(key, bytes)`.
+   * Only where the value changes nothing: the inputs are typed as bytes, and the result (a Uint8Array instead of an
+   * ArrayBuffer) is read only through `new Uint8Array(x)` or `x.byteLength`, directly or through a const.
+   */
+  cryptoPlan(call: ts.CallExpression): CryptoPlan | null {
+    const hit = this.cryptoPlans.get(call);
+    if (hit !== undefined) return hit;
+    const a = call.arguments;
+    let plan: CryptoPlan | null = null;
+    const m = this.subtleMethod(call);
+    if (m === "digest") {
+      if (a.length === 2 && isAlgo(a[0], "SHA-256") && this.isBytes(a[1]!) && this.bufferUsesOk(awaitOf(call))) plan = { fn: "sha256", args: [a[1]!] };
+    } else if (m === "sign") {
+      const key = this.signOk(call) ? this.hmacKeyImport(skipOuter(a[1]!) as ts.Identifier) : undefined;
+      if (key && this.keyUsesOk(key)) plan = { fn: "hmacSha256", args: [a[1]!, a[2]!] };
+    } else if (m === "importKey") {
+      if (this.hmacImportOk(call) && this.keyUsesOk(call)) plan = { fn: "key", args: [a[1]!] };
+    }
+    this.cryptoPlans.set(call, plan);
+    return plan;
+  }
+  /** Typed as bytes (Uint8Array, Buffer); in the report's typeless mode, built as bytes (`new Uint8Array`, `.encode(...)`). */
+  private isBytes(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (this.typeless) {
+      if (depth > 4) return false;
+      if (ts.isNewExpression(x)) return ts.isIdentifier(x.expression) && x.expression.text === "Uint8Array";
+      if (ts.isCallExpression(x)) return ts.isPropertyAccessExpression(x.expression) && x.expression.name.text === "encode";
+      const init = ts.isIdentifier(x) ? this.constInit(x) : undefined;
+      return !!init && this.isBytes(init, depth + 1);
+    }
+    try {
+      const t = this.checker.getTypeAtLocation(x);
+      const name = t.getSymbol()?.getName();
+      return !t.isUnion() && (name === "Uint8Array" || name === "Buffer");
+    } catch {
+      return false;
+    }
+  }
+  /** The references to a local `const` (in the function or file declaring it). */
+  private localRefs(d: ts.VariableDeclaration): ts.Identifier[] {
+    const out: ts.Identifier[] = [];
+    const sym = this.symbolOf(d.name);
+    let scope: ts.Node = d;
+    while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
+    const name = d.name.getText();
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n !== d.name && n.text === name && this.symbolOf(n) === sym) out.push(n);
+      ts.forEachChild(n, visit);
+    };
+    if (sym) visit(scope);
+    return out;
+  }
+  /** The awaited result of a digest or a signature is read only as bytes (`new Uint8Array(x)`, `x.byteLength`). */
+  private bufferUsesOk(aw: ts.AwaitExpression | undefined): boolean {
+    if (!aw) return false;
+    const read = (x: ts.Node): boolean => {
+      const u = upParens(x);
+      const q = u.parent;
+      if (ts.isNewExpression(q) && ts.isIdentifier(q.expression) && q.expression.text === "Uint8Array" && !this.inProjectDecl(q.expression) && q.arguments?.length === 1 && q.arguments[0] === u) return true;
+      return ts.isPropertyAccessExpression(q) && q.expression === u && q.name.text === "byteLength";
+    };
+    if (read(aw)) return true;
+    const d = constOfAwait(aw);
+    return !!d && this.localRefs(d).every(read);
+  }
+  /** `await crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, extractable, ["sign"])` held in a const. */
+  private hmacImportOk(call: ts.CallExpression): boolean {
+    const a = call.arguments;
+    if (this.subtleMethod(call) !== "importKey" || a.length !== 5) return false;
+    if (!ts.isStringLiteralLike(skipOuter(a[0]!)) || (skipOuter(a[0]!) as ts.StringLiteralLike).text !== "raw" || !this.isBytes(a[1]!)) return false;
+    const alg = skipOuter(a[2]!);
+    if (!ts.isObjectLiteralExpression(alg)) return false;
+    let name = false;
+    let hash = false;
+    for (const p of alg.properties) {
+      if (!ts.isPropertyAssignment(p)) return false;
+      const k = propName(p);
+      if (k === "name") name = ts.isStringLiteralLike(p.initializer) && p.initializer.text.toUpperCase() === "HMAC";
+      else if (k === "hash") hash = isAlgo(p.initializer, "SHA-256");
+      else return false; // `length` (a truncated key) or anything else
+    }
+    const uses = skipOuter(a[4]!);
+    const usesOk = ts.isArrayLiteralExpression(uses) && uses.elements.every((u) => ts.isStringLiteralLike(u) && (u.text === "sign" || u.text === "verify"));
+    return name && hash && usesOk && !!constOfAwait(awaitOf(call));
+  }
+  /** `await crypto.subtle.sign("HMAC", key, bytes)` read as bytes, the key a plain name (its import is checked apart). */
+  private signOk(call: ts.CallExpression): boolean {
+    const a = call.arguments;
+    return this.subtleMethod(call) === "sign" && a.length === 3 && isAlgo(a[0], "HMAC") && ts.isIdentifier(skipOuter(a[1]!)) && this.isBytes(a[2]!) && this.bufferUsesOk(awaitOf(call));
+  }
+  /** The `importKey` call a key name is the const of. */
+  private hmacKeyImport(id: ts.Identifier): ts.CallExpression | undefined {
+    const d = this.declOf(id);
+    if (!d || !ts.isVariableDeclaration(d) || !d.initializer) return undefined;
+    const init = skipOuter(d.initializer);
+    const call = ts.isAwaitExpression(init) ? skipOuter(init.expression) : undefined;
+    return call && ts.isCallExpression(call) && this.hmacImportOk(call) ? call : undefined;
+  }
+  /** The key an `importKey` makes is used only as the key of HMAC signatures (`signOk`) in the same function. */
+  private keyUsesOk(importCall: ts.CallExpression): boolean {
+    const d = constOfAwait(awaitOf(importCall));
+    if (!d) return false;
+    const home = (n: ts.Node) => {
+      let p = n.parent;
+      while (p && !isFnNode(p) && !ts.isSourceFile(p)) p = p.parent;
+      return p;
+    };
+    const refs = this.localRefs(d);
+    return refs.length > 0 && refs.every((r) => {
+      const u = upParens(r);
+      const c = u.parent;
+      return ts.isCallExpression(c) && c.arguments[1] === u && home(c) === home(d) && this.signOk(c);
+    });
   }
 
   /** `Promise.all`, `Promise.resolve`/`reject` (unwrapped where awaited or returned), the others. */
@@ -767,7 +1155,7 @@ export class Analysis {
     if (returnedInTry(e)) return { k: "promise", why: `\`.${callee.name.text}()\` returned inside \`try\` (its rejection skips the \`catch\`; rewritten, the error would reach it)`, root: { kind: "promise-method", at: e.expression } };
     const h = this.callbackOf(e.arguments[0]!);
     if (!h) return undefined;
-    const c = this.candidates.get(h);
+    const c = this.candidateOf(h);
     if (c) return this.sync.has(h) ? { k: "sync" } : { k: "promise", why: `the \`.${callee.name.text}\` callback ${this.cascadeWhat(c)}`, io: c.blockers.some((b) => b.io), via: c };
     if (isAsync(h) || promiseReturn(h)) return { k: "promise", why: `the \`.${callee.name.text}\` callback ${this.asyncFnWhat(h)}`, root: { kind: "async-function", at: e, decl: h } };
     const bad = this.badReturn(h, depth);
@@ -939,7 +1327,7 @@ export class Analysis {
     if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && (e.expression.name.text === "map" || e.expression.name.text === "flatMap") && e.arguments[0]) {
       const f = this.callbackOf(e.arguments[0]);
       if (!f) return opaque(`its callback \`${norm(e.arguments[0], 40)}\` is not a function the analysis can see`);
-      const c = this.candidates.get(f);
+      const c = this.candidateOf(f);
       if (c && !this.sync.has(f)) return [{ label: over, klass: { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c } }];
       if (!c && (isAsync(f) || promiseReturn(f))) return [{ label: over, klass: { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } } }];
       if (!c) {
@@ -1031,12 +1419,31 @@ export class Analysis {
 
   // ------------------------------------------------------------------------------------------- edits
 
-  /** The edits that make the sync candidates of `sf` synchronous; returns counts by change. */
-  syncEdits(sf: ts.SourceFile, e: Edits, count: (what: string, n?: number) => void): void {
+  /**
+   * The edits that make the sync candidates of `sf` synchronous; returns counts by change. A candidate inside a
+   * mixed-ctx helper edits that helper's copy (`Twin.edits`), or nothing when it gets none. `imp` adds an import to
+   * the file and returns the local name to use.
+   */
+  syncEdits(sf: ts.SourceFile, main: Edits, count: (what: string, n?: number) => void, imp: (module: string, imported: string, local?: string) => string): void {
     const text = sf.text;
+    const mixed = [...this.candidates.values()].filter((c) => c.mixed && c.node.getSourceFile() === sf);
+    const target = (n: ts.Node): Edits | null => {
+      for (const m of mixed) if (n.pos >= m.mixed!.stmt.pos && n.end <= m.mixed!.stmt.end) return this.twins.get(m.node)?.edits ?? null;
+      return main;
+    };
+    for (const t of this.twins.values()) {
+      if (t.c.node.getSourceFile() === sf) this.twinOwnEdits(t);
+      for (const r of t.refs) {
+        if (r.id.getSourceFile() !== sf) continue;
+        target(r.id)!.replace(r.id.getStart(sf), r.id.end, r.local);
+        if (r.module) imp(r.module, t.name, r.local);
+      }
+    }
     for (const c of this.candidates.values()) {
       const fn = c.node;
       if (fn.getSourceFile() !== sf || !this.sync.has(fn)) continue;
+      const e = target(fn);
+      if (!e) continue;
       const asyncMod = ts.getModifiers(fn)?.find((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
       if (asyncMod) {
         e.delete(asyncMod.getStart(sf), skipSpace(text, asyncMod.end));
@@ -1084,11 +1491,89 @@ export class Analysis {
               this.find(n, "manual", "then-on-value", `${c.name}: \`.${(callee as ts.PropertyAccessExpression).name.text}()\` on a call that is synchronous in Ember (it returns the value, not a Promise), with ${n.arguments.length === 1 ? "a callback the analysis cannot make synchronous" : `${n.arguments.length} arguments`}: rewrite as plain code`);
             }
           }
+          const plan = this.subtleMethod(n) ? this.cryptoPlan(n) : null;
+          if (plan) this.cryptoEdits(n, plan, e, imp, count);
           if (ts.isIdentifier(callee) && callee.text === "fetch" && !this.inProjectDecl(callee)) {
             this.find(n, "manual", "io-in-mutation", `${c.name}: fetch() inside a ${c.kind} (Ember runs queries and mutations without I/O, PLAN D6): move it to an action`);
           }
         }
       });
+    }
+  }
+
+  /** `crypto.subtle.digest("SHA-256", d)` → `sha256(d)`, `sign("HMAC", k, d)` → `hmacSha256(k, d)`, `importKey(..., k, ...)` → `k`. */
+  private cryptoEdits(n: ts.CallExpression, plan: CryptoPlan, e: Edits, imp: (module: string, imported: string) => string, count: (what: string) => void): void {
+    const sf = n.getSourceFile();
+    const [x, y] = plan.args as [ts.Expression, ts.Expression | undefined];
+    if (plan.fn === "key") {
+      e.delete(n.getStart(sf), x.getStart(sf));
+      e.delete(x.end, n.end);
+      count("crypto.subtle.importKey(HMAC) → the key bytes");
+      return;
+    }
+    e.replace(n.getStart(sf), x.getStart(sf), `${imp(EMBER_SERVER, plan.fn)}(`);
+    if (y) e.replace(x.end, y.getStart(sf), ", ");
+    e.replace((y ?? x).end, n.end, ")");
+    count(plan.fn === "sha256" ? "crypto.subtle.digest(SHA-256) → sha256" : "crypto.subtle.sign(HMAC) → hmacSha256");
+  }
+
+  /** A copy's name and narrowed ctx type: `QueryCtx | MutationCtx | ActionCtx` loses its action members, an alias is wrapped. */
+  private twinOwnEdits(t: Twin): void {
+    const sf = t.c.node.getSourceFile();
+    const { param, name } = t.c.mixed!;
+    t.edits.replace(name.getStart(sf), name.end, t.name);
+    const type = param.type!;
+    const s = type.getStart(sf);
+    if (ts.isUnionTypeNode(type)) {
+      const keep = type.types.filter((m) => !this.ctxType(m)?.kinds.has("action"));
+      const parts: Array<string | [number, number]> = [];
+      keep.forEach((m, i) => parts.push(...(i ? [" | "] : []), [m.getStart(sf), m.end]));
+      t.edits.rearrange(s, type.end, parts);
+    } else t.edits.rearrange(s, type.end, ["Exclude<", [s, type.end], ", { runAction: unknown }>"]);
+  }
+
+  /**
+   * The copies to add (#238 item 5): a mixed-ctx helper that can be synchronous gets one when synchronous code calls
+   * it (code inside another such helper counts once that one gets its copy), named `<name>Sync` (or a free variant).
+   */
+  private planTwins(): void {
+    const mixed = [...this.candidates.values()].filter((c) => c.mixed && this.sync.has(c.node));
+    if (!mixed.length) return;
+    const all = [...this.candidates.values()].filter((c) => c.mixed);
+    const holder = (n: ts.Node) => all.find((m) => m.mixed!.stmt.getSourceFile() === n.getSourceFile() && n.pos >= m.mixed!.stmt.pos && n.end <= m.mixed!.stmt.end);
+    const syncCode = (n: ts.Node) => {
+      let p = n.parent;
+      while (p && !isFnNode(p)) p = p.parent;
+      return !!p && this.candidates.has(p) && this.sync.has(p);
+    };
+    const refs = new Map(mixed.map((c) => [c, this.refsTo(c.node)!.filter((r) => !inType(r) && syncCode(r))]));
+    const emitted = new Set<Candidate>();
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const c of mixed) {
+        if (emitted.has(c)) continue;
+        if (refs.get(c)!.some((r) => { const h = holder(r); return h !== c && (!h || emitted.has(h)); })) {
+          emitted.add(c);
+          grew = true;
+        }
+      }
+    }
+    for (const c of emitted) {
+      const sf = c.node.getSourceFile();
+      const use = refs.get(c)!.filter((r) => { const h = holder(r); return !h || emitted.has(h); });
+      const decl = c.mixed!.name.text;
+      // A name free in its file and in every file importing it by name.
+      const texts = [sf.text, ...use.map((r) => r.getSourceFile().text)];
+      const name = fresh(`${decl}Sync`, texts);
+      const out: Twin["refs"] = [];
+      for (const r of use) {
+        const d = this.symbolOf(r)?.declarations?.[0];
+        if (d && ts.isImportSpecifier(d)) {
+          const local = d.name.text === decl ? name : fresh(`${d.name.text}Sync`, [r.getSourceFile().text]);
+          out.push({ id: r, local, module: (d.parent.parent.parent.moduleSpecifier as ts.StringLiteral).text });
+        } else out.push({ id: r, local: name });
+      }
+      this.twins.set(c.node, { c, name, refs: out, edits: new Edits(sf.text) });
     }
   }
 
@@ -1151,17 +1636,32 @@ export class Analysis {
     count(`.${name}(f) → try/${name}`);
   }
 
-  /** Report lines for the candidates that stay async. */
+  /** Report lines for the candidates that stay async, the synchronous copies, and the pure helpers made synchronous. */
   reportBlocked(): void {
     for (const c of this.candidates.values()) {
-      if (this.sync.has(c.node)) continue;
+      if (this.sync.has(c.node)) {
+        const t = this.twins.get(c.node);
+        if (t) {
+          const st = c.mixed!.stmt;
+          const sf = st.getSourceFile();
+          const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
+          const sites = new Set(t.refs.map((r) => `${this.rel(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
+          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations and of actions (\`${norm(c.mixed!.param.type!, 60)}\`): \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
+        } else if (c.pure && this.converts(c) && !c.parent) {
+          this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (its WebCrypto calls have synchronous forms, or it awaits only functions that do): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
+        }
+        continue;
+      }
+      if (this.hidden(c)) continue; // a pure helper that stays async: its callers name it
       const own = c.blockers.filter((b) => !b.why.startsWith("inside "));
       if (!own.length) continue; // reported through its parent
       const reasons = own.map((b) => `${b.why} (line ${this.line(b.node)})`).join("; it ");
       const io = own.some((b) => b.io);
       const usesDb = this.usesDb(c.node);
       const before = this.findings.length;
-      if (c.role === "handler") {
+      if (c.mixed) {
+        this.find(c.mixed.param, "manual", "mixed-ctx", `${c.name} takes both a query/mutation ctx and an ActionCtx: in Ember the first is synchronous and the second is not, and a synchronous copy for queries and mutations would still be async because it ${reasons}; split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
+      } else if (c.role === "handler") {
         this.find(c.node, "manual", "async-handler", `${c.kind} ${c.name} stays async because it ${reasons}. Ember runs queries and mutations synchronously (PLAN D6): ${io ? "move the I/O to an action (ctx.scheduler.runAfter(0, ...) from the mutation, or an action that calls ctx.runMutation)" : "make what it awaits synchronous"}`);
       } else if (c.role === "nested") {
         this.find(c.node, "review", "async-callback", `${c.name} stays async because it ${reasons}`);
