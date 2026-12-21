@@ -337,6 +337,11 @@ function check(shape: Shape, value: unknown, path: string, options: ValidateOpti
       return undefined;
     }
     case "union": {
+      // Objects told apart by a literal field: the member the value's literal selects is the one it means, so its
+      // error is the one reported (not another member's "Expected <its literal>").
+      const d = isPlainObject(value) ? discriminant(shape.members) : undefined;
+      const m = d ? d.byLiteral.get((value as Record<string, unknown>)[d.field]) : undefined;
+      if (m !== undefined) return check(shape.members[m]!, value, path, options);
       let deepest: Issue | undefined;
       for (const m of shape.members) {
         const r = check(m, value, path, options);

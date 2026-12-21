@@ -697,17 +697,20 @@ function e2eeDocTs(withSystem: ObjectShape, e: E2eeManifest, indent: string): st
 
 export function dataModelDts(manifest: EmberManifest): string {
   // Component tables (`<install>$<table>`) are not the app's: they stay out of its data model.
-  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$"));
+  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape; variants?: ObjectShape[]; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$"));
   const plain: string[] = [];
   const docs = tables.map(([name, t]) => {
-    const withSystem: ObjectShape = {
+    const system = (doc: ObjectShape): ObjectShape => ({
       kind: "object",
       fields: {
         _id: { shape: { kind: "id", table: name }, optional: false },
         _creationTime: { shape: { kind: "number" }, optional: false },
-        ...t.document.fields,
+        ...doc.fields,
       },
-    };
+    });
+    // A union table (docs/design/union-tables.md): one member per variant, narrowed by their fields as in Convex.
+    if (t.variants) return `  ${propKey(name)}:\n${t.variants.map((x) => `    | ${shapeToTs(system(x), "    ")}`).join("\n")};`;
+    const withSystem = system(t.document);
     if (!t.e2ee) return `  ${propKey(name)}: ${shapeToTs(withSystem, "  ")};`;
     plain.push(`  ${propKey(name)}: ${shapeToTs(withSystem, "  ")};`);
     return `  ${propKey(name)}: ${e2eeDocTs(withSystem, t.e2ee, "  ")};`;

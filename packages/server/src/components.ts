@@ -752,7 +752,14 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         if (prefixes.has(idPrefix)) throw new Error(`Component ${key}: id prefix ${idPrefix} is taken`);
         prefixes.set(idPrefix, true);
         const indexes = omit.size ? tm.indexes.filter((i) => !omit.has(`${t}.${i.name}`)) : tm.indexes;
-        tables[physical] = { ...tm, idPrefix, indexes, document: rewriteIds(tm.document, own, `Component ${key}: table ${t}`) as ObjectShape };
+        const where = `Component ${key}: table ${t}`;
+        tables[physical] = {
+          ...tm,
+          idPrefix,
+          indexes,
+          document: rewriteIds(tm.document, own, where) as ObjectShape,
+          ...(tm.variants ? { variants: tm.variants.map((x) => rewriteIds(x, own, where) as ObjectShape) } : {}),
+        };
       }
       for (const [k, kind] of c.schema?.indexKinds ?? []) {
         const mine = kinds.get(k);

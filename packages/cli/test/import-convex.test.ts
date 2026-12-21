@@ -159,7 +159,7 @@ describe("convex values and the zip reader", () => {
     const tableOfId = (id: string) => (id.startsWith(m.tables.req!.idPrefix + "_") ? "req" : id.startsWith(m.tables.opt!.idPrefix + "_") ? "opt" : undefined);
     const check = (table: "req" | "opt", raw: object) => {
       const { doc } = pipe.route(table, { _id: makeId(m.tables[table]!.idPrefix, 1000, seededRandom(1)), _creationTime: 1000, ...raw });
-      return { doc, checked: checkImportDoc(table, m.tables[table]!.document, doc, { tableOfId, documentSize: 1 << 20 }, m.tables[table]!.e2ee) };
+      return { doc, checked: checkImportDoc(table, m.tables[table]!, doc, { tableOfId, documentSize: 1 << 20 }) };
     };
     const sealed = check("req", { mailboxId: "mbx_1", n: "7", _e2ee: envelope });
     expect(isE2eeEnvelope(sealed.doc._e2ee)).toBe(true);

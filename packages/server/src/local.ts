@@ -16,7 +16,7 @@ import {
   inKeyRange,
   isPlainObject,
   validate,
-  type ObjectShape, withDefaults } from "@freecorps/ember-values";
+  type Shape, withDefaults } from "@freecorps/ember-values";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { docKey, dbIndexesOf, indexFields, indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { passes } from "./filter.ts";
@@ -29,6 +29,7 @@ import { decodeRow, encodeFields, fieldOf, keyColumn, tableLayout } from "./layo
 import { applyMigration, backfillStep, planMigration, storedVersion } from "./migrate.ts";
 import { QueryImpl, sqlPluginQuery, sqlScan, type QueryEnv, type ScannedRow, type TableRuntime } from "./query.ts";
 import type { SchemaManifest } from "./schema.ts";
+import { writeShapeOf } from "./variants.ts";
 import { searchIndexKind, tokenize } from "./search.ts";
 import { aggregateKind } from "./aggregate.ts";
 import { vectorIndexKind } from "./vector.ts";
@@ -315,7 +316,8 @@ export function documentsIn(m: SchemaManifest, value: unknown, max = 100_000, fo
     const id = x._id;
     const table = typeof id === "string" && typeof x._creationTime === "number" ? localTableOfId(m, id, foreign) : undefined;
     if (table) {
-      if (!seen.has(id as string) && isDocumentOf(m.tables[table]!.document, x)) {
+      // A union table's document matches one of its variants (a computed object mixing two is not a stored document).
+      if (!seen.has(id as string) && isDocumentOf(writeShapeOf(m.tables[table]!), x)) {
         seen.add(id as string);
         out.push({ table, doc: x as Doc });
       }
@@ -327,7 +329,7 @@ export function documentsIn(m: SchemaManifest, value: unknown, max = 100_000, fo
   return out;
 }
 
-function isDocumentOf(shape: ObjectShape, x: Record<string, unknown>): boolean {
+function isDocumentOf(shape: Shape, x: Record<string, unknown>): boolean {
   const { _id, _creationTime, ...fields } = x;
   return validate(shape, fields).ok;
 }

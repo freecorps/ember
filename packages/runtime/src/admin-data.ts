@@ -227,6 +227,8 @@ export function schemaSummary(manifest: SchemaManifest) {
     .map(([name, t]) => ({
       name,
       document: t.document,
+      // A union table (docs/design/union-tables.md): `document` is its merged fields, `variants` what a write matches.
+      ...(t.variants ? { variants: t.variants } : {}),
       indexes: t.indexes.map((i) => {
         const c = i.kind === "search" ? (i.config as { searchField?: string; filterFields?: string[] } | undefined) : undefined;
         return { name: i.name, kind: i.kind, fields: i.fields, ...(i.sparse ? { sparse: true } : {}), ...(c?.searchField ? { searchField: c.searchField, filterFields: c.filterFields ?? [] } : {}) };

@@ -22,7 +22,7 @@
 // loading through mutations. A raw import (`ember import ember`, `emberExportZip`) has no window.
 
 import { literalValue, validate, type FieldShape, type GenericId, type ObjectShape, type Shape } from "@freecorps/ember-values";
-import { makeIdMicros, parseId, type DataModelFromSchema, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
+import { makeIdMicros, parseId, writeShapeOf, type DataModelFromSchema, type SchemaManifest, type TableManifest } from "@freecorps/ember-server";
 import { apportion, hashString, mix, permute, Rng, Zipf } from "./synthetic-random.ts";
 
 /** The generator's PRNG (sfc32, reseedable): for workloads that should draw from the same kind of stream. */
@@ -382,13 +382,16 @@ export class SyntheticData<S extends SyntheticSchema = SchemaManifest> {
       if (tm.replica) fail(`tables.${name}: a replica table is written by its source, not by the app`);
       if (tm.replicated) fail(`tables.${name}: a .replicated() table is written in global:main only (not per tenant)`);
       if (tm.e2ee?.mode === "required") fail(`tables.${name}: an .e2ee({ mode: "required" }) table stores envelopes, not plaintext documents`);
+      // The generator fills the merged fields; a union table's document must match one variant (#245), which needs a
+      // variant chosen per row: not generated yet.
+      if (tm.variants) fail(`tables.${name}: a union table (defineTable(v.union(...))) is not generated yet: its rows must each match one variant`);
       if (tm.shard && tm.shard.name !== t.shard) fail(`tables.${name}: sharded by ${tm.shard.name}, but tenants.shard is ${t.shard}`);
       if ((tc.rows === undefined) === (tc.children === undefined)) fail(`tables.${name}: give either rows or children`);
       const plan: TablePlan = {
         name,
         idPrefix: tm.idPrefix,
         hash: mix(this.seedHash, hashString(name)),
-        document: tm.document,
+        document: writeShapeOf(tm),
         fields: [],
         hasOverrides: false,
         gap: [],
