@@ -66,7 +66,7 @@ import {
 import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_INSERT, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
-import { checkLimits, DEFAULT_LIMITS, newUsage, transactionMetrics, type Limits, type QueryMeta, type Usage } from "./limits.ts";
+import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 
 export interface CreateEngineOptions {
   schema: SchemaDefinition<any, any>;
@@ -1046,23 +1046,12 @@ class EngineImpl implements Engine {
         throw new EmberError("TooManyDocumentsRead", `Too many documents read in one transaction (limit ${limits.documentsRead})`);
       }
     };
-    /** Bytes of the stored data of those documents (and of `ctx.db.sql` rows): counted against `bytesRead`. */
-    const bytes = (n: number) => {
-      usage.bytesRead += n;
-      if (usage.bytesRead > limits.bytesRead) throw new EmberError("TooManyBytesRead", `Too many bytes read in one transaction (limit ${limits.bytesRead})`);
-    };
-    /** One document about to be written (`size`: its encoded size, `checkDoc`'s; 0 for a delete), before the write. */
-    const wrote = (size: number) => {
-      usage.documentsWritten++;
-      usage.bytesWritten += size;
-      if (usage.bytesWritten > limits.bytesWritten) throw new EmberError("TooManyBytesWritten", `Too many bytes written in one transaction (limit ${limits.bytesWritten})`);
-    };
     // A mutation's documents as last read (by id or a small scan), until it writes them: a read-modify-write reads
     // its document once. Queries keep none (they never write).
     const rows: Map<string, SqlRow> | undefined = readSet ? undefined : new Map();
     // `ctx.meta`: one per transaction, shared by the nested calls and triggers that spend its budget.
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
-    return { exec, execRaw, docs, bytes, wrote, readSet, rows, usage, limits, meta };
+    return { exec, execRaw, docs, readSet, rows, usage, limits, meta };
   }
 
   private reader(tx: TxState, touched?: Set<string>, scope: Scope = this.scopes.root, profile?: QueryProfile) {
@@ -1076,7 +1065,7 @@ class EngineImpl implements Engine {
       // A cached row's bytes are never handed out: the document gets its own copies.
       if (cached) {
         tx.docs(1);
-        tx.bytes(rowBytes(cached, t.layout.dataColumns));
+        readBytes(tx.usage, rowBytes(cached, t.layout.dataColumns));
         return { t, row: cached, doc: t.decode(cloneBytes(cached, t.layout.bytesColumns)) };
       }
       // A query keeps no rows (it never writes): only the columns its document needs. A mutation also reads
@@ -1084,7 +1073,7 @@ class EngineImpl implements Engine {
       const row = selectById(tx.exec, table, t.storage, id, cache ? t.rowColumnsSql : t.dataColumnsSql);
       if (!row) return null;
       tx.docs(1);
-      tx.bytes(rowBytes(row, t.layout.dataColumns));
+      readBytes(tx.usage, rowBytes(row, t.layout.dataColumns));
       if (cache) remember(cache, id, cloneBytes(row, t.layout.bytesColumns));
       return { t, row, doc: t.decode(row) };
     };
@@ -1108,7 +1097,7 @@ class EngineImpl implements Engine {
         tx.docs(1);
         let n = 0;
         for (let i = 0; i < vals.length; i++) n += sqlValueBytes(vals[i]);
-        tx.bytes(n);
+        readBytes(tx.usage, n);
         return decodeValues(t.layout, vals, 0);
       }
       return getRaw(id)?.doc ?? null;
@@ -1132,11 +1121,11 @@ class EngineImpl implements Engine {
         tx.docs(out.docs.length);
         let n = 0;
         for (const d of out.docs) n += sizes.get(d) ?? 0;
-        tx.bytes(n);
+        readBytes(tx.usage, n);
         return out;
       },
-      // `bytesRead`: the rows a scan keeps (`QueryEnv.returned`).
-      returned: (row) => tx.bytes(row.bytes?.() ?? 0),
+      // `bytesRead`: the rows a scan keeps (`QueryEnv.usage`).
+      usage: tx.usage,
       readSet: tx.readSet,
       table: (name) => this.table(name),
       isStaged: (table, index) => this.staged.has(`${table}\u0000${index}`),
@@ -1202,7 +1191,7 @@ class EngineImpl implements Engine {
           const rows = tx.exec(scope.path.length ? scopedSql(c.sql, c.tables, scope) : c.sql, ...c.params);
           let n = 0;
           for (const r of rows) for (const k in r) n += sqlValueBytes(r[k]);
-          tx.bytes(n);
+          readBytes(tx.usage, n);
           return rows;
         },
         scoped.sql,
@@ -1538,7 +1527,7 @@ class EngineImpl implements Engine {
       const changed = changedValues(cur.row, patchValues(cur.t, before, doc, keys, storedOf(cur)));
       // Nothing changed: no write, no change (no version, change-log row, fan-out or trigger).
       if (!changed.length) return;
-      tx.wrote(size);
+      wroteDocument(tx.usage, size);
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, before, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
@@ -1580,7 +1569,7 @@ class EngineImpl implements Engine {
       const doc = normalize(cur.t, cur.doc._id, cur.doc._creationTime, fields);
       const changed = changedValues(cur.row, rowValues(cur.t, doc, { doc: cur.doc, stored: storedOf(cur) }));
       if (!changed.length) return;
-      tx.wrote(size);
+      wroteDocument(tx.usage, size);
       update(cur.t.name, Number(cur.row._rowid), changed);
       record(cur.t.name, id, cur.doc, doc, Number(cur.row._rowid), writtenRow(cur.t, cur.row, changed));
     };
@@ -1617,7 +1606,7 @@ class EngineImpl implements Engine {
             doc = normalize(t, id, ct, fieldsOf(build ? build(id) : value));
             // The callback may have written: still free?
             if (build) idFree(t, id, micros);
-            tx.wrote(size);
+            wroteDocument(tx.usage, size);
             if (t.storage.compact) {
               rowid = micros;
               // Only a cached top moves: with none, the next generated insert reads max("_rowid"), this row included
@@ -1639,14 +1628,14 @@ class EngineImpl implements Engine {
             const ct = (this.lastCreationTime = rowid / 1000);
             id = makeIdMicros(t.manifest.idPrefix, rowid, random);
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
-            tx.wrote(size);
+            wroteDocument(tx.usage, size);
             values = [["_rowid", rowid], ["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
             insertRow(t, values, false);
           } else {
             const ct = (this.lastCreationTime = Math.max(now, this.lastCreationTime + 0.001));
             id = makeId(t.manifest.idPrefix, ct, random);
             doc = normalize(t, id, ct, given ?? fieldsOf(build!(id)));
-            tx.wrote(size);
+            wroteDocument(tx.usage, size);
             values = [["_id", id], ["_creationTime", ct], ...rowValues(t, doc)];
             rowid = insertRow(t, values, true)!;
           }
@@ -1672,7 +1661,7 @@ class EngineImpl implements Engine {
       delete: (id: string) => fire(typeof id === "string" ? this.tableOfId(id) : undefined, () => {
         const cur = getRaw(id);
         if (!cur) throw new EmberError("NotFound", `Document ${id} not found`);
-        tx.wrote(0);
+        wroteDocument(tx.usage, 0);
         tx.exec(`DELETE FROM ${q(cur.t.name)} WHERE "_rowid" = ?`, Number(cur.row._rowid));
         record(cur.t.name, id, cur.doc, null, Number(cur.row._rowid));
       }),
@@ -1687,7 +1676,7 @@ class EngineImpl implements Engine {
                 const fields = checkFields(value);
                 const size = checkDoc(t, fields);
                 const doc = normalize(t, id, ct, fields);
-                tx.wrote(size);
+                wroteDocument(tx.usage, size);
                 let rowid: number;
                 let values: Array<[string, SqlValue]>;
                 if (t.storage.compact) {

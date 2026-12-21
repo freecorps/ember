@@ -19,6 +19,7 @@ import {
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexFields } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
+import { readBytes, type Usage } from "./limits.ts";
 import { andAll, filterBuilder, passes, toExpr } from "./filter.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeValues, keyColumn, type Layout } from "./layout.ts";
@@ -166,10 +167,11 @@ export interface QueryEnv {
   kinds: ReadonlyMap<string, IndexKind>;
   getById(id: string): Doc | null;
   /**
-   * Told each row a scan keeps (it passed the `.filter()`, if any): the engine counts its bytes (`Limits.bytesRead`).
-   * The rows a `.filter()` drops are not told, so the count is the same whether SQLite or JS decided the filter.
+   * The transaction's usage: each row a scan keeps (it passed the `.filter()`, if any) adds its bytes
+   * (`Limits.bytesRead`). The rows a `.filter()` drops do not, so the count is the same whether SQLite or JS decided
+   * the filter. Absent (offline): nothing is counted.
    */
-  returned?(row: ScannedRow): void;
+  usage?: Usage;
   /** Counters of the run (`ember dev` feedback): absent when nobody asked. */
   profile?: QueryProfile;
 }
@@ -454,7 +456,7 @@ export class QueryImpl {
     const docs: Doc[] = [];
     // The matching rows: their keys (a cursor needs one) are read only where used (compact format 3 computes them).
     const matched: ScannedRow[] = [];
-    const returned = env.returned;
+    const usage = env.usage;
     let stoppedAt: Uint8Array | undefined;
     if (want === 0) stoppedAt = asc ? lo : hi;
     let curLo = lo;
@@ -477,7 +479,7 @@ export class QueryImpl {
         }
         docs.push(row.doc);
         matched.push(row);
-        if (returned) returned(row);
+        if (usage) readBytes(usage, row.bytes?.() ?? 0);
         if (docs.length >= want) {
           stoppedAt = row.key;
           break;

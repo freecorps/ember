@@ -2,6 +2,8 @@
 // `defineApp({ limits })` / `query({ limits })` / `mutation({ limits })`, and the warning `ember dev` and the dashboard
 // show once a function uses 70% of a limit (one wording for both: `limitWarnings`).
 
+import { EmberError } from "./errors.ts";
+
 export type Limits = {
   /**
    * SQLite rows read per transaction (query or mutation), as the platform bills them (`cursor.rowsRead`): index
@@ -119,6 +121,22 @@ export const newUsage = (limits: Limits): Usage => ({
   scheduledFunctionArgsBytes: 0,
   limits,
 });
+
+/**
+ * Adds `n` bytes of stored document data read (`Limits.bytesRead`) to a transaction's usage; past its limit,
+ * `TooManyBytesRead`. A function over the usage rather than a closure per transaction: it runs on every read.
+ */
+export function readBytes(u: Usage, n: number): void {
+  u.bytesRead += n;
+  if (u.bytesRead > u.limits.bytesRead) throw new EmberError("TooManyBytesRead", `Too many bytes read in one transaction (limit ${u.limits.bytesRead})`);
+}
+
+/** One document about to be written (`size`: its encoded size, `checkDoc`'s; 0 for a delete), before the write. */
+export function wroteDocument(u: Usage, size: number): void {
+  u.documentsWritten++;
+  u.bytesWritten += size;
+  if (u.bytesWritten > u.limits.bytesWritten) throw new EmberError("TooManyBytesWritten", `Too many bytes written in one transaction (limit ${u.limits.bytesWritten})`);
+}
 
 /** The byte counters, which a usage recorded before they existed lacks (with their limits). */
 type ByteCounter = "bytesRead" | "bytesWritten";
