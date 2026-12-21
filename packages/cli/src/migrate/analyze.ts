@@ -85,6 +85,8 @@ export const norm = (n: ts.Node, max = 80): string => {
   const t = n.getText().replace(/\s+/g, " ");
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
+/** The annotation of the error a `.catch` rewrite catches: Convex typed the rejection reason as any. */
+const CAUGHT_TYPE = ": any";
 const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
 const isSettle = (n: ts.Node): boolean => {
   if (!ts.isCallExpression(n)) return false;
@@ -1115,7 +1117,7 @@ export class Analysis {
     while (ts.isParenthesizedExpression(up.parent) || ts.isAwaitExpression(up.parent)) up = up.parent;
     const stmt = ts.isExpressionStatement(up.parent) ? up.parent : undefined;
     const handler = name === "catch" && takes ? call([err]) : call([]);
-    const open = name === "finally" ? "; } finally { " : takes ? `; } catch (${err}: any) { ` : "; } catch { ";
+    const open = name === "finally" ? "; } finally { " : takes ? `; } catch (${err}${CAUGHT_TYPE}) { ` : "; } catch { ";
     if (stmt) e.rearrange(stmt.getStart(sf), stmt.end, ["try { ", R, open, ...handler, "; }"]);
     else e.rearrange(n.getStart(sf), n.end, ["(() => { try { return ", R, name === "finally" ? open : `${open}return `, ...handler, "; } })()"]);
     count(`.${name}(f) → try/${name}`);
