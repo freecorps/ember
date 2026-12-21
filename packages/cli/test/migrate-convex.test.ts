@@ -251,6 +251,23 @@ export const importRows = mutation({
     expect(r.sync.blocked).toBe(0);
   });
 
+  it("paginate options carrying maximumBytesRead / maximumRowsRead pass through unchanged (#465)", () => {
+    const r = snippet("paginate-budget", {
+      "list.ts": `${SERVER_IMPORTS}import { paginationOptsValidator } from "convex/server";
+export const list = query({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { paginationOpts }) => {
+    return await ctx.db.query("messages").order("desc").paginate({ ...paginationOpts, maximumBytesRead: 4_000_000, maximumRowsRead: 500 });
+  },
+});
+`,
+    });
+    const text = r.outputs["list.ts"]!;
+    expect(text).toContain(`.paginate({ ...paginationOpts, maximumBytesRead: 4_000_000, maximumRowsRead: 500 })`);
+    expect(text).not.toContain("await ctx.db");
+    expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  });
+
   it("leaves helpers that do I/O or await unknown promises, and reports them", () => {
     const r = snippet("blocked", {
       "a.ts": `${SERVER_IMPORTS}import type { QueryCtx, ActionCtx } from "./_generated/server";
