@@ -1728,6 +1728,14 @@ export const messages = query({ args: { threadId: v.string(), paginationOpts: pa
 - **Usage:** each `assistant` step records `usage`, the thread sums it, and `onUsage` (mutation handle) receives `{ threadId, messageId, userId?, agentName?, model?, provider?, usage }` per step. Example with `@freecorps/ember-rate-limit`: `limiter.limit(ctx, "tokens", { key: userId, count: usage.totalTokens, reserve: true })` in `onUsage` and `limiter.check` in `send`.
 - **Access control** belongs to the app: helpers accept ids without checking callers. Threads store `userId`, which app functions verify before delegating.
 - **Concurrency:** one action per reply via the shard scheduler. A bounded pool (workpool, §22 L11) is left for later.
+- **Bytes read (#236):** reads of many messages stay within the transaction's `bytesRead` limit (16 MiB by default; the component reads `ctx.meta.getTransactionMetrics()`, a nested call spending its caller's budget). An unread message counts at the 2 MiB document limit, one already read at its stored size. A thread of large messages therefore gives:
+  - `listMessages`: a shorter page, `isDone: false` with its cursor where it stopped, after at least one message. The page is read in parts that each fit, so paging reaches every message once, in order. A paginated query never promised `numItems`. With room to spare it is one read as before, and a reactive re-run up to `endCursor` reads its page whole.
+  - Context window: fewer earlier messages, newest kept.
+  - `searchMessages` and `searchOtherMessages`: fewer hits, still best first. A search has no cursor, so it runs again for more within what is left.
+  - Dashboard timeline: the newest messages that fit.
+  - `deleteThread`: smaller batches, the scheduled `deleteBatch` going on.
+  - Zero-access sealing: `turnToSeal`'s pages shrink to what fits; `sealTurn` reads each message twice (its read and its write) and returns the items it could not reach as `deferred`, which the next batch reads again.
+  - Tests: `test/read-budget.test.ts`.
 
 ### Flags (`@freecorps/ember-flags`, `/eval`, `/react`) — PLAN §12, §22 L5
 Feature flags and remote config. Source is `global:main`; evaluation is a local read on every shard.

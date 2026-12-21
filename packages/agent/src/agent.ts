@@ -40,7 +40,7 @@ export interface AgentComponentApi {
     fail: Ref<"mutation", { messageId: string; runId: string; error: string; usage?: Usage; model?: string; provider?: string; zeroAccess?: boolean }, boolean>;
     turnToSeal: Ref<"query", { messageId: string; skip?: string[]; beforeOrder?: number; resume?: boolean }, SealBatch | null>;
     setSealResume: Ref<"mutation", { threadId: string; order?: number }, boolean>;
-    sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: Unsealable }> }, { sealed: number; dropped: string[] }>;
+    sealTurn: Ref<"mutation", { items: Array<{ id: string; hash: string; sealed?: unknown; unsealable?: Unsealable }> }, { sealed: number; dropped: string[]; deferred?: string[] }>;
     expireRuns: Ref<"mutation", { messageId: string; maxRunMs: number; zeroAccess?: boolean }, number>;
   };
 }
@@ -552,7 +552,7 @@ export class Agent {
         report("hook", failed[0]!.error, failed.map((f) => f.id));
         hookFailure ??= { error: failed[0]!.error };
       }
-      let done = { sealed: 0, dropped: [] as string[] };
+      let done: { sealed: number; dropped: string[]; deferred?: string[] } = { sealed: 0, dropped: [] };
       if (items.length) {
         try {
           done = await ctx.runMutation(this.component.lib.sealTurn, { items });
@@ -573,7 +573,11 @@ export class Agent {
       // The cursor moves below the turns this batch went through: every row above the batch's oldest turn was
       // looked at (sealed, dropped, failed, changed meanwhile or running), so the next batch starts at that turn and
       // carries only that turn's failures in `skip`. Past SEAL_SKIP of them, the cursor passes the turn whole.
-      const oldest = Math.min(...turn.messages.map((m) => m.order));
+      // The items `sealTurn` left for lack of read budget (#236, `deferred`: the batch's oldest ones) are read again by
+      // the next batch: the cursor stays above the newest of them.
+      const deferred = new Set(done.deferred ?? []);
+      const later = turn.messages.filter((m) => deferred.has(m._id)).map((m) => m.order);
+      const oldest = later.length ? Math.max(...later) : Math.min(...turn.messages.map((m) => m.order));
       const orderOf = new Map(turn.messages.map((m) => [m._id, m.order]));
       skipped = [...skipped, ...failed.map((f) => ({ id: f.id, order: orderOf.get(f.id)! }))].filter((x) => x.order === oldest);
       cursor = oldest + 1;
@@ -583,7 +587,7 @@ export class Agent {
       }
       if (savedResume !== undefined && cursor <= savedResume) fromResume = true;
       // Nothing left below the cursor: the scan started from the top and reached the oldest turn.
-      if (!turn.more) {
+      if (!turn.more && !deferred.size) {
         if (savedResume !== undefined) await saveResume(undefined);
         return end();
       }
