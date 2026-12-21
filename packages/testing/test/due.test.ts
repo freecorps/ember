@@ -271,7 +271,11 @@ describe("due turns in the harness", () => {
         : null;
     const id = await db(add(T0));
     for (const [attempts, next] of [[1, "lease"], [2, null]] as const) {
-      while (t.due.rows()[0]?.attempts !== attempts) await t.advance(500);
+      // The retry's backoff is seconds: 60 s of the test's clock is far past it.
+      for (let n = 0; t.due.rows()[0]?.attempts !== attempts; n++) {
+        if (n === 120) throw new Error(`not charged ${attempts} times within 60 s of the test's clock: ${JSON.stringify(t.due.rows())}`);
+        await t.advance(500);
+      }
       expect(waiting()).toBeNull();
       fails = next;
     }
