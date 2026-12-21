@@ -7,7 +7,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
-import { buildWorker, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
+import { buildWorker, dueRuntimeProblem, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen } from "../codegen/index.ts";
 import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
@@ -357,6 +357,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [] };
   }
   const { build, hasCrons, schemaVersion } = prepared;
+  // `.due()` on a runtime that does not deliver due rows (#247): refused before anything is uploaded.
+  const dueProblem = dueRuntimeProblem(prepared.schema as { tables?: Record<string, unknown> } | undefined, build.dueIndexes);
+  if (dueProblem) throw new Error(dueProblem);
   // A `--prebuilt` deploy runs no codegen: the build's own copy of its auth refresh warnings (#358).
   if (opts.prebuilt) for (const w of build.authRefreshNotes ?? []) log(`warning: ${w}`);
   // External indexes: resources derived from the schema; prune when this env had (or has) some.

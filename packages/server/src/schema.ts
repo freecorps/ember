@@ -12,6 +12,7 @@ import {
   toJSONValue,
   v,
   type Expand,
+  type FunctionReference,
   type GenericId,
   type GenericValidator,
   type Infer,
@@ -37,6 +38,8 @@ import { aiSearchIndexKind } from "./aiSearch.ts";
 import { sha256Hex } from "./sha256.ts";
 import type { IndexSpec } from "./types.ts";
 import type { ComponentManifest } from "./components.ts";
+import { resolveDue, type CheckDueHandlers, type DueFieldOf, type DueHandlerCheck, type DueOptionsArg, type DuePrefixOf, type DueSpec, type PendingDue } from "./due.ts";
+import { canonicalJson } from "./canonical-json.ts";
 
 export type GenericIndexes = Record<string, string[]>;
 
@@ -73,6 +76,7 @@ export class TableDefinition<
   /** @internal */ shardRef: { name: string; field: string } | undefined;
   /** @internal */ replicatedRef: { to?: string[] } | undefined;
   /** @internal */ e2eeConfig: unknown;
+  /** @internal */ readonly pendingDue: PendingDue[] = [];
 
   constructor(
     readonly validator: V,
@@ -81,6 +85,8 @@ export class TableDefinition<
     // Unknown `*Index` methods are plugin index kinds, resolved by defineSchema.
     return new Proxy(this, {
       get(target, prop, receiver) {
+        // `.due()` exists only on what `.index()` returns (`dueBinder`), not on the table itself.
+        if (prop === "due") return () => { throw new Error(DUE_ONLY_ON_INDEX); };
         if (typeof prop === "string" && !(prop in target) && PLUGIN_METHOD.test(prop)) {
           return (name: string, config: unknown) => {
             target.pending.push({ method: prop, name, config });
@@ -105,13 +111,13 @@ export class TableDefinition<
     name: N,
     fields: F,
     options?: IndexOptions,
-  ): TableDefinition<V, Expand<Indexes & Record<N, [...F, "_creationTime"]>>, Ext> {
+  ): TableDefinition<V, Expand<Indexes & Record<N, [...F, "_creationTime"]>>, Ext> & DueIndexMethods<V, Expand<Indexes & Record<N, [...F, "_creationTime"]>>, Ext, N, [...F, "_creationTime"]> {
     if (!Array.isArray(fields) || fields.length === 0) throw new Error(`Index ${name}: needs at least one field`);
     if (fields.length > 16) throw new Error(`Index ${name}: at most 16 fields`);
     const sparse = options?.sparse;
     if (sparse !== undefined && typeof sparse !== "boolean") throw new Error(`Index ${name}: sparse must be a boolean`);
     this.dbIndexes.push({ kind: "db", name, fields: [...fields], ...(sparse ? { sparse: true as const } : {}) });
-    return this as any;
+    return dueBinder(this, name) as any;
   }
 
   /**
@@ -139,7 +145,7 @@ export class TableDefinition<
    * same queries and `ctx.db.get(id)` work in any shard. Eventual: `ctx.db.replicaStatus(table)` says how far a shard
    * is. Each write costs one delivery per target shard: for data written rarely (rates, catalogs, announcements).
    */
-  replicated(options: { to?: string[] } = {}): this {
+  replicated(options: { to?: string[] } = {}): TableDefinition<V, Indexes, Ext> {
     const to = options.to;
     if (to !== undefined && (!Array.isArray(to) || to.length === 0 || to.some((k) => typeof k !== "string"))) {
       throw new Error(".replicated({ to }): to is a non-empty list of shard kinds");
@@ -149,7 +155,7 @@ export class TableDefinition<
   }
 
   /** Places the table in shards of type `shard`, keyed by `field`. */
-  shard(shard: string, field: FieldPathsOf<V> & string): this {
+  shard(shard: string, field: FieldPathsOf<V> & string): TableDefinition<V, Indexes, Ext> {
     this.shardRef = { name: shard, field };
     return this;
   }
@@ -168,6 +174,52 @@ export class TableDefinition<
     this.e2eeConfig = config;
     return this as unknown as TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }>;
   }
+}
+
+const DUE_ONLY_ON_INDEX = ".due() is only callable on the value .index() returns, once per index";
+
+/**
+ * What `.index()` returns: the table, plus `.due()` bound to `index` (callable once). Every other property is the
+ * table's own, its methods bound to the table, so what they return (`.aggregate()`, `.shard()`, another `.index()`)
+ * is the table or that call's own binder, never this one: a binder carries its index by closure, not by shared state.
+ */
+function dueBinder<T extends { readonly pendingDue: PendingDue[] }>(table: T, index: string): T {
+  let bound = false;
+  return new Proxy(table, {
+    get(target, prop) {
+      if (prop === "due") {
+        return (field: unknown, fn: unknown, options?: unknown) => {
+          if (bound) throw new Error(DUE_ONLY_ON_INDEX);
+          bound = true;
+          target.pendingDue.push({ index, field, fn, options });
+          return target;
+        };
+      }
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+/**
+ * What `.index()` returns besides the table: `.due()`, bound to that index (docs/design/due-indexes.md §2). A type,
+ * not a subclass: at run time each `.index()` call returns its own binder (`dueBinder`), so `.due()` binds the index of
+ * the call that returned it, even on a reference kept while later `.index()` calls declared others.
+ */
+export interface DueIndexMethods<V extends GenericValidator, Indexes extends GenericIndexes, Ext extends GenericExt, N extends string, F extends readonly string[]> {
+  /**
+   * Rows of this index are **due** when `field` (a number; `null`/absent: never due) plus `after` is at or before now.
+   * The shard's alarm wakes for the earliest one and runs `fn`, an internal mutation, with `{ ids, now }` (declare its
+   * args with `dueArgs("<table>")` from `_generated/server`): up to `batch` due rows in index order, in one transaction
+   * that then checks each row is no longer due. It must delete each row, clear or move `field` past `now`, or move it
+   * out of `where`; a row left due is retried with backoff and parks after `maxAttempts`. `field` is the index field
+   * right after the `where` prefix (equality on every field before it), or the implicit `_creationTime`.
+   */
+  due<const D extends DueFieldOf<DocFor<string, V>, F>, R extends FunctionReference<"mutation">>(
+    field: D,
+    fn: R & DueHandlerCheck<R>,
+    ...options: DueOptionsArg<DocFor<string, V>, DuePrefixOf<F, D>>
+  ): TableDefinition<V, Indexes, Ext & { due: Record<N, R["_args"]> }>;
 }
 
 /** Top-level field names of a table's document validator. */
@@ -354,6 +406,12 @@ export type TableManifest = {
    * is `storedDocument(document, e2ee)`. Absent without `.e2ee()` (so those schemas hash as before).
    */
   e2ee?: E2eeManifest;
+  /**
+   * Due bindings (`.index(...).due(...)`, due.ts, docs/design/due-indexes.md §2.4): outside the index specs, so adding,
+   * changing or removing one changes the schema version and no DDL. Absent without `.due()` (so those schemas hash as
+   * before).
+   */
+  due?: DueSpec[];
 };
 export type ShardManifest = { key: Shape; locationHint?: ShardLocationHint };
 export type SchemaManifest = {
@@ -478,6 +536,8 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
         replicated = def.replicatedRef.to ? { to: [...def.replicatedRef.to] } : {};
       }
       tableManifests[name] = { idPrefix, document, ...(variants ? { variants } : {}), ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}), ...(e2ee ? { e2ee } : {}) };
+      const due = resolveDue(name, def.pendingDue, indexes, document, e2ee, !!def.replicatedRef);
+      if (due.length) tableManifests[name]!.due = due;
     }
 
     if (options.privateSql) {
@@ -522,16 +582,7 @@ export function manifestHash(m: Omit<SchemaManifest, "hash" | "version"> & { has
   return sha256Hex(canonicalJson(toJSONValue(body)));
 }
 
-export function canonicalJson(x: JSONValue): string {
-  if (Array.isArray(x)) return `[${x.map(canonicalJson).join(",")}]`;
-  if (x && typeof x === "object") {
-    return `{${Object.keys(x)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonicalJson(x[k]!)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(x);
-}
+export { canonicalJson };
 
 /**
  * App-private SQL tables (`ctx.sql` in mutations): tables Ember neither syncs, validates nor makes reactive, for an
@@ -548,9 +599,9 @@ export type SchemaOptions = { indexKinds?: IndexKind[]; schemaValidation?: boole
  * `defineSchema({ users: defineTable(...), ... }, options?)`.
  */
 export function defineSchema<T extends GenericTables, S extends GenericShards = {}>(
-  def: { tables: T; shards?: S } & SchemaOptions,
+  def: { tables: T & CheckDueHandlers<T>; shards?: S } & SchemaOptions,
 ): SchemaDefinition<T, S>;
-export function defineSchema<T extends GenericTables>(tables: T, options?: SchemaOptions): SchemaDefinition<T, {}>;
+export function defineSchema<T extends GenericTables>(tables: T & CheckDueHandlers<T>, options?: SchemaOptions): SchemaDefinition<T, {}>;
 export function defineSchema(def: any, options?: SchemaOptions): SchemaDefinition {
   const values = Object.values(def);
   const convexStyle = values.length > 0 && values.every((x) => x instanceof TableDefinition);

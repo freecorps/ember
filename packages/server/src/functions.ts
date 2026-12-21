@@ -15,6 +15,8 @@ import {
   type PropertyValidators,
   type Shape,
   type Validator,
+  type ArrayValidator,
+  type NumberValidator,
 } from "@freecorps/ember-values";
 import {
   claimKey,
@@ -955,6 +957,22 @@ export function componentBuilders<S = AnyDataModel, Config = unknown>(): Compone
     internalAction: internalActionGeneric,
     httpAction: httpActionGeneric,
   } as any;
+}
+
+// ------------------------------------------------------------------------------------------ due handlers
+
+/** The argument validators of a due handler of `table` (docs/design/due-indexes.md §2.2). */
+export type DueArgsValidators<T extends string> = { ids: ArrayValidator<GenericId<T>>; now: NumberValidator };
+/** `dueArgs` as `_generated/server` exports it: `table` is one of the app's tables. */
+export type DueArgsBuilder<DM extends GenericDataModel> = <const T extends keyof DM & string>(table: T) => DueArgsValidators<T>;
+
+/**
+ * `args: dueArgs("sessions")`: the arguments of a `.due()` handler of `sessions`, `{ ids: v.array(v.id("sessions")),
+ * now: v.number() }` (the batch's row ids, in index order, and its clock). Import it from `_generated/server`, where the
+ * table name is checked against the schema.
+ */
+export function dueArgs<const T extends string>(table: T): DueArgsValidators<T> {
+  return { ids: v.array(v.id(table)), now: v.number() };
 }
 
 // ------------------------------------------------------------------------------------------ function refs

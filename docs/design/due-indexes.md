@@ -2,7 +2,7 @@
 
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
-> revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16). Being implemented in the slices of §13. The approval points for the owner are in §15; every decision below names its alternative. The
+> revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16). Slice 1 (schema and codegen, §13) is implemented; delivery (slice 2) is not, so `ember deploy` and `ember dev` refuse `.due()` (§6.1). The approval points for the owner are in §15; every decision below names its alternative. The
 > protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
 **Goal.** A table's own rows wake their shard when they fall due. A sweep that Convex apps run as a global cron over a
@@ -133,9 +133,13 @@ next to the index it drives, and the dashboard and codegen can show the binding 
 safe in Ember. What the schema cannot do alone is type the handler's argument against the table: `TableDefinition`
 does not know its table's name until `defineSchema` assigns it. So the check is in two layers:
 - `.due` accepts `FunctionReference<"mutation", "internal", { ids: GenericId<string>[]; now: number }, DueResult>`
-  with `type DueResult = void | { leaseJob: Id<"_scheduled_functions"> }` (the return type is pinned: a handler that
-  returns anything else fails `tsc`), and `defineSchema`'s parameter type maps each table's due bindings to
-  `{ ids: Id<thatTable>[]; now: number }`, so a handler of another table fails `tsc` at the table's entry.
+  with `type DueResult = void | null | { leaseJob: string }` (the return type is pinned: a handler that returns
+  anything else fails `tsc`; `null` because `_generated/api.d.ts` types a handler returning nothing as `null`, and
+  `string` because that is what `ctx.scheduler.runAfter` returns), and `defineSchema`'s parameter type maps each
+  table's due bindings to `{ ids: Id<thatTable>[]; now: number }`, so a handler of another table fails `tsc` with a
+  message naming the table and the index (`".due() handler of table T does not take exactly dueArgs("T")"`). It lands on
+  the table's entry or, depending on how TypeScript reports `defineSchema`'s two overloads together, on the
+  `defineSchema(` call ("No overload matches").
 - `ember codegen` checks the exact shape from the manifest (`args` = `{ ids: array(id(table)), now: number }`, nothing
   else required) and fails with a message naming both sides.
 
@@ -523,6 +527,13 @@ next wake, and the deploy prints that. Seeded bug `no-arm-walk` (a lost row). Al
 a binding unless the operator picks `--due-arm` or `--no-due-arm`; or lazy by default with the walk on request
 (revision 1).
 
+**The runtime marker.** A runtime that delivers due rows says so in its package.json, `"ember": { "dueIndexes": 1 }`
+(as `ember.directoryProtocol` does for the catalog); slice 2 adds it. Until then, and with any runtime without it,
+`ember deploy` and `ember dev` refuse a schema with `.due()` (its rows would never be delivered) and codegen warns
+(slice 1, `dueRuntimeProblem` in `packages/cli/src/build.ts`). A runtime that gains due support arms every existing
+binding: its first boot on each shard reads the caches and arms, and the deploy that ships it runs the arm walk for
+every binding, not only the added or changed ones, so a binding no walk has seen is never left asleep.
+
 ### 6.2 Deploy that changes or removes `.due`
 
 - **Removed:** at the first wake of the new version, the migration deletes `_ember_due` rows, the marker's batches and
@@ -564,7 +575,11 @@ apply to it as to a mutation job (§4.2 step 4).
 ### 7.3 Component tables
 
 Allowed. `fn` is the component's own internal mutation; `composeApp` rewrites it to `@<install>/<module>:<fn>` and the
-table to its physical name `<install>$<table>`, as it does for component crons. The audit, sentry and webhooks
+table to its physical name `<install>$<table>`, as it does for component crons (nested installs:
+`@<outer>/@<inner>/<module>:<fn>` over `<outer>$<inner>$<table>`). Codegen refuses a handler of another install (an app
+table bound to a component's function, or the reverse), even over a table of the same logical name. An install cannot
+omit a due index (`omitIndexes`): `composeApp` refuses it, since the binding would vanish with the index and the
+component's rows would never be delivered. The audit, sentry and webhooks
 components' retention crons are candidates (§13 follow-ups).
 
 ### 7.4 Offline and the testing harness
@@ -614,7 +629,9 @@ the action does the I/O and finishes with a mutation that makes the rows not due
   loses its entry; a row whose due or `where` fields changed during the lease (`rewritten`) starts a new episode; a row
   still due and not rewritten is charged one attempt (§5.2, backoff from the release, parked at `maxAttempts`). The job
   itself keeps the scheduler's lease and retries (PLAN §8). A `leaseJob` that is not a job scheduled by this
-  transaction fails the batch (`DueLeaseInvalid`, a throw).
+  transaction fails the batch (`DueLeaseInvalid`, a throw). The result is read as `DueResult` (`void | null | {
+  leaseJob }`): slice 2 treats `null` as `void` (what `_generated/api.d.ts` types a handler returning nothing as) and
+  ignores any field besides `leaseJob`.
 
   Alternative: `{ leaseMs }` (revision 1), a time-based lease charged at expiry. It needs `leaseMs` at least the job's
   whole retry window (the action's duration times `maxAttempts` plus the backoffs, about an hour with the defaults), or
@@ -789,8 +806,8 @@ signature.
 | Slice | Content | Files |
 |---|---|---|
 | 0. Spike | A `setAlarm` made during an alarm invocation that then fails (thrown, and killed by the CPU limit): kept or not, and its interplay with the platform's retries (R5's extension, §4.4); `storage.sync()` per turn with a small meta write, against X2. **Done (R20):** an alarm present in storage after the failure fires at its time and the platform does not retry; ~190 ms per turn plus handlers (§4.3, §4.4); its review added the ambiguous-crash rule and the backed-off fallback (revision 5) | `docs/spikes/remote/` (a test next to R5's), results in `docs/spikes/remote/RESULTS.md` |
-| 1. Schema and codegen | `.due` on `.index()`'s return type, the pinned `DueResult` return type, `dueArgs` in `_generated/server` typed by `DataModel`, `DueSpec` in the manifest (outside `IndexSpec`), `defineSchema` checks and the per-table handler type, `composeApp` rewrite for components, codegen's exact args check and handler-exists check, planner ignores `due` | `packages/server/src/schema.ts`, `types.ts`, `functions.ts` (the `dueArgs` builder), `components.ts`, `migrate.ts` (test only: no DDL), `packages/cli/src/codegen/index.ts` (`server.d.ts`/`server.js`); tests `packages/server/test/due-schema.test.ts`, `packages/cli/test/codegen-due.test.ts`, a type test (`tsd`-style) |
-| 2. Runtime | lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/runtime/src/due.ts`, `shard.ts` hooks (the alarm turn, `deferMutationJobs`, `gateSettled`, the job terminal paths), `packages/server/src/engine.ts` (the key range helper shared with the testing harness), `packages/testing` (fake-timer due turns); tests `packages/runtime/test/due-indexes.test.ts` (workerd), `test/due-model/*` |
+| 1. Schema and codegen | `.due` on `.index()`'s return type, the pinned `DueResult` return type, `dueArgs` in `_generated/server` typed by `DataModel`, `DueSpec` in the manifest (outside `IndexSpec`), `defineSchema` checks and the per-table handler type, `composeApp` rewrite for components, codegen's exact args check and handler-exists check, planner ignores `due` | `packages/server/src/due.ts` (new: the types, `resolveDue`, `rewriteComponentDue`), `schema.ts` (`.index()`'s return type, `TableManifest.due`), `canonical-json.ts` (shared with the schema hash), `functions.ts` (the `dueArgs` builder), `components.ts`, `migrate.ts` (test only: no DDL), `packages/cli/src/codegen/index.ts` (`server.d.ts`/`server.js`, the handler checks), `build.ts` (the runtime marker, §6.1), `dev.ts` and `deploy/index.ts` (its refusal); tests `packages/server/test/due-schema.test.ts`, `packages/server/test/due.typecheck.ts`, `packages/cli/test/codegen-due.test.ts`, `packages/cli/test/due-runtime.test.ts` |
+| 2. Runtime | the runtime marker `ember.dueIndexes` in `packages/runtime/package.json` and the arm walk over every binding on the deploy that ships it (§6.1), lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/runtime/src/due.ts`, `shard.ts` hooks (the alarm turn, `deferMutationJobs`, `gateSettled`, the job terminal paths), `packages/server/src/engine.ts` (the key range helper shared with the testing harness), `packages/testing` (fake-timer due turns); tests `packages/runtime/test/due-indexes.test.ts` (workerd), `test/due-model/*` |
 | 3. Operations | admin level 39 (`due`, `due/parked`, `due/retry`, `due/arm`), `admin-data.ts` mutations, dashboard section and routes, `ember due ls|parked|retry|arm` and the deploy's arm walk, `ember dev` lines, `ember deploy` notices, singleton guard scenario | `packages/runtime/src/admin-api.ts`, `admin-data.ts`, `apps/dashboard/src/worker.ts` (`ROUTES`), its Schedules page, `packages/cli/src/due.ts`, `packages/cli/src/deploy/*`, `packages/runtime/test/singleton-guard.test.ts`, `examples/files-auth-jobs/test/dashboard.test.ts` |
 | 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/analyze.ts`, `report.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
 | 5. Docs and example | PLAN §8 (a "Due indexes" bullet, D10 extended), contracts.md "Due indexes" (manifest, engine, admin rows in "Dashboard"), dx.md example (with the `now` vs `Date.now()` note), AGENTS.md layout line, `examples/files-auth-jobs`: its `retry-stuck-uploads` cron (`files.ts` `sweep`: uploads still `processing` 10 minutes after creation, each re-processed by an action) becomes `.index("by_status", ["status"]).due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS })` with a job-tied lease (§8.2): the example covers the lease path end to end | as named |
