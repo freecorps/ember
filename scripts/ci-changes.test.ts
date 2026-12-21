@@ -18,6 +18,7 @@ describe("ci-changes", () => {
     expect(r.test_auth_model).toBe(false);
     expect(r.test_auth_directory_model).toBe(false);
     expect(r.test_auth_models).toBe(false);
+    expect(r.test_auth_commands_model).toBe(false);
     expect(r.test_e2ee).toBe(false);
     expect(r.test_e2ee_example).toBe(false);
     expect(r.test_browser).toBe(false);
@@ -155,12 +156,6 @@ describe("ci-changes", () => {
       expect(r.test_auth_model, f).toBe(true);
       expect(r.test_auth_models, f).toBe(true);
     }
-    // Auth commands and Auth triggers' model runs with `test:model` (#235).
-    for (const f of ["packages/auth/test/commands-model/sessions.ts", "packages/auth/test/commands-model/checker.ts"]) {
-      const r = detectChanges([f], workspaces);
-      expect(r.test_auth_model, f).toBe(true);
-      expect(r.test_auth_models, f).toBe(true);
-    }
     // The outbox lineage's model runs with `test:model` (#396).
     for (const f of ["packages/auth/test/lineage-model/model.ts", "packages/runtime/src/auth-inbox.ts", "packages/runtime/src/auth-outbox.ts", "packages/runtime/src/auth-sync-out.ts"]) {
       const r = detectChanges([f], workspaces);
@@ -187,6 +182,38 @@ describe("ci-changes", () => {
       test_auth_directory_model: true,
       test_auth_models: true,
     });
+  });
+
+  test("the auth commands model check runs on its own paths, in its own job (#235)", () => {
+    for (const f of [
+      "packages/auth/test/commands-model/sessions.ts",
+      "packages/auth/test/commands-model/checker.ts",
+      "packages/auth/test/commands-model/commands-redirect.test.ts",
+      "packages/auth/vitest.commands-model.config.ts",
+      "packages/auth/package.json",
+    ]) {
+      expect(detectChanges([f], workspaces).test_auth_commands_model, f).toBe(true);
+    }
+    // Its own job: the auth models job does not run for it, and it does not run for the other models.
+    for (const f of ["packages/auth/test/commands-model/sessions.ts", "packages/auth/vitest.commands-model.config.ts"]) {
+      const r = detectChanges([f], workspaces);
+      expect(r.test_auth_model, f).toBe(false);
+      expect(r.test_auth_models, f).toBe(false);
+    }
+    for (const f of [
+      "packages/auth/test/refresh-model/model.ts",
+      "packages/auth/test/lineage-model/model.ts",
+      "packages/auth/test/directory-model/reservation-model.ts",
+      "packages/auth/vitest.model.config.ts",
+      "packages/auth/src/worker.ts",
+      "packages/auth/test/flows.test.ts",
+      "packages/runtime/src/auth-outbox.ts",
+    ]) {
+      expect(detectChanges([f], workspaces).test_auth_commands_model, f).toBe(false);
+    }
+    expect(detectChanges(["docs/design/auth-commands.md"], workspaces).test_auth_commands_model).toBe(false);
+    expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_auth_commands_model).toBe(true);
+    expect(detectChanges(null, workspaces).test_auth_commands_model).toBe(true);
   });
 
   test("LICENSE or publishable package README changes trigger pack only", () => {

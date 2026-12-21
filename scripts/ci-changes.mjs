@@ -146,10 +146,16 @@ export const AUTH_LINEAGE_MODEL_PATHS = [
 ];
 
 /**
- * Auth commands and Auth triggers' model (#235, docs/design/auth-commands.md §14; `packages/auth/test/commands-model/`),
- * which `test:model` runs too. The code it describes lands in #235's slices, which add their paths here.
+ * Auth commands and Auth triggers' model (#235, docs/design/auth-commands.md §14; `packages/auth/test/commands-model/`,
+ * `bun run --cwd packages/auth test:model:commands`), its own CI job (`test (auth commands model 1/2)` and `2/2`): the
+ * models import nothing outside their directory but vitest. The code it describes lands in #235's slices, which add
+ * their paths here.
  */
-export const AUTH_COMMANDS_MODEL_PATHS = [/^packages\/auth\/test\/commands-model\//];
+export const AUTH_COMMANDS_MODEL_PATHS = [
+  /^packages\/auth\/test\/commands-model\//,
+  /^packages\/auth\/vitest\.commands-model\.config\.ts$/,
+  /^packages\/auth\/package\.json$/,
+];
 
 /**
  * The auth uniqueness-directory model check (#217 c2, docs/design/auth-sharding.md §5.4;
@@ -269,6 +275,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_auth_model: true,
     test_auth_directory_model: true,
     test_auth_models: true,
+    test_auth_commands_model: true,
     test_e2ee: true,
     test_e2ee_example: true,
     test_browser: true,
@@ -297,6 +304,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_auth_model: false,
       test_auth_directory_model: false,
       test_auth_models: false,
+      test_auth_commands_model: false,
       test_e2ee: false,
       test_e2ee_example: false,
       test_browser: false,
@@ -339,6 +347,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_auth_model: false,
       test_auth_directory_model: false,
       test_auth_models: false,
+      test_auth_commands_model: false,
       test_e2ee: false,
       test_e2ee_example: false,
       test_browser: false,
@@ -390,8 +399,9 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
   const convexCorpus = normalized.some((f) => CONVEX_CORPUS_PATHS.some((re) => re.test(f)));
-  const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS, AUTH_COMMANDS_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
+  const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
   const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
+  const authCommandsModel = normalized.some((f) => AUTH_COMMANDS_MODEL_PATHS.some((re) => re.test(f)));
   const restAffected = packages
     .filter((p) => p.hasTest && !DEDICATED_TEST_PACKAGES.has(p.name) && tested.has(p.name))
     .map((p) => p.name);
@@ -410,6 +420,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_auth_model: authModel,
     test_auth_directory_model: authDirectoryModel,
     test_auth_models: authModel || authDirectoryModel,
+    test_auth_commands_model: authCommandsModel,
     test_e2ee: has("@freecorps/ember-e2ee"),
     test_e2ee_example: has("@freecorps/ember-example-e2ee"),
     test_browser: browserAffected.length > 0,
@@ -470,6 +481,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     test_auth_model: String(result.test_auth_model),
     test_auth_directory_model: String(result.test_auth_directory_model),
     test_auth_models: String(result.test_auth_models),
+    test_auth_commands_model: String(result.test_auth_commands_model),
     test_e2ee: String(result.test_e2ee),
     test_e2ee_example: String(result.test_e2ee_example),
     test_browser: String(result.test_browser),
