@@ -27,7 +27,7 @@
 // sorted before it leaves this module.
 
 import ts from "typescript";
-import { isAsync, promiseReturn, skipOuter, type Analysis, type Candidate, type Finding, type FnNode, type Klass, type RootKind } from "./analyze.ts";
+import { norm, skipOuter, type Analysis, type Candidate, type Finding, type FnNode, type Klass, type RootKind } from "./analyze.ts";
 
 export type RootCauseKind = RootKind | "finding";
 
@@ -93,10 +93,6 @@ interface Edge {
   root?: RootRef;
 }
 
-const norm = (n: ts.Node, max = 80) => {
-  const t = n.getText().replace(/\s+/g, " ");
-  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
-};
 const cmp = (x: string, y: string) => (x < y ? -1 : x > y ? 1 : 0);
 const byPlace = (x: { file: string; line: number }, y: { file: string; line: number }) => cmp(x.file, y.file) || x.line - y.line;
 
@@ -115,6 +111,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     if (kind === "async-function" && hint.decl) return fnRoot(kind, hint.decl);
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;
+    if (kind === "promise-all") return located(kind, norm(e), e);
     if (kind === "fetch") label = "fetch";
     else if (kind === "new-promise") label = "new Promise";
     else if (kind === "run-action" && ts.isCallExpression(e)) label = `ctx.runAction(${e.arguments[0] ? norm(e.arguments[0]) : ""})`;
@@ -133,47 +130,22 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     return { kind, label, key: `${kind}:${label}` };
   };
 
-  /** The edges of one classification (a Promise.all is split into its elements). */
+  /**
+   * The edges of one classification, labelled with the analyzer's own text (the finding's message says the same). A
+   * `Promise.all` is split into its elements (Analysis.allBlocks, the rule the conversion uses).
+   */
   const edgesOf = (n: ts.Node, k: Klass, prefix: string, depth: number): Edge[] => {
-    if (k.via) return [{ node: n, label: `${prefix} ${k.via.name} (${a.where(k.via.node)}), which stays async`, to: k.via }];
-    if (k.all) return arrayEdges(n, k.all, `${prefix} Promise.all`, depth + 1);
-    if (k.root) {
-      const root = rootOf(k.root);
-      return [{ node: n, label: `${prefix} ${rootLabel(root)}`, root }];
+    if (k.via) return [{ node: n, label: `${prefix} ${k.why}`, to: k.via }];
+    if (k.all) {
+      // The depth the analyzer split this `Promise.all` at, so its pieces are the ones the conversion saw (a deeper
+      // call cuts sooner: past its limit allBlocks gives one opaque piece without `all`, which ends the recursion).
+      const pieces = depth > 64 ? [] : a.allBlocks(k.all, k.allDepth ?? depth + 1);
+      if (pieces.length) return pieces.flatMap((p) => edgesOf(n, p.klass, `${prefix} \`Promise.all\`, ${p.label}:`, depth + 1));
+      const root = located("promise-all", norm(k.all), k.all);
+      return [{ node: n, label: `${prefix} ${k.why ?? "a Promise"}`, root }];
     }
+    if (k.root) return [{ node: n, label: `${prefix} ${k.why ?? "a Promise"}`, root: rootOf(k.root) }];
     return [{ node: n, label: `${prefix} ${k.why ?? "a Promise"}`, root: { kind: "unknown-type", label: k.why ?? "a Promise", key: `unknown-type:${k.why ?? "a Promise"}` } }];
-  };
-  /** Mirrors `Analysis.arrayOfSync`: the elements of a `Promise.all` argument that stay async. */
-  const arrayEdges = (n: ts.Node, arr: ts.Expression, prefix: string, depth: number): Edge[] => {
-    const e = skipOuter(arr);
-    const fallback = (): Edge[] => {
-      const root = located("promise-all", norm(e), e);
-      return [{ node: n, label: `${prefix} over \`${norm(e)}\` (not an array literal, \`.map(fn)\` or a const of those)`, root }];
-    };
-    if (depth > 12) return fallback();
-    let out: Edge[] = [];
-    if (ts.isArrayLiteralExpression(e)) {
-      for (const el of e.elements) {
-        if (ts.isSpreadElement(el)) out.push(...arrayEdges(n, el.expression, prefix, depth + 1));
-        else {
-          const k = a.classify(el, depth + 1);
-          if (k.k !== "value" && k.k !== "sync") out.push(...edgesOf(n, k, `${prefix}, element \`${norm(el, 60)}\`:`, depth + 1));
-        }
-      }
-    } else if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === "map" && e.arguments[0]) {
-      const f = a.functionOf(e.arguments[0]);
-      const c = f && a.candidates.get(f);
-      const what = `${prefix} over \`${norm(e, 60)}\`:`;
-      if (c && !a.sync.has(c.node)) out = [{ node: n, label: `${what} ${c.name} (${a.where(c.node)}), which stays async`, to: c }];
-      else if (f && !c && (isAsync(f) || promiseReturn(f))) {
-        const root = fnRoot("async-function", f);
-        out = [{ node: n, label: `${what} ${rootLabel(root)}`, root }];
-      }
-    } else if (ts.isIdentifier(e)) {
-      const init = a.constInit(e);
-      if (init) out = arrayEdges(n, init, prefix, depth + 1);
-    }
-    return out.length ? out : fallback();
   };
 
   /** Every reason `c` stays async, against the final sync set: its parent, then its own awaits and returns. */
@@ -194,7 +166,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
 
   // The graph: blocked candidates in file and position order, their edges, reverse cascade edges.
   const blocked = [...a.candidates.values()]
-    .filter((c) => !a.sync.has(c.node))
+    .filter((c) => !a.sync.has(c.node) && !a.hidden(c))
     .map((c) => ({ c, ...place(c.node), pos: c.node.getStart() }))
     .sort((x, y) => byPlace(x, y) || x.pos - y.pos)
     .map((x) => x.c);
@@ -330,24 +302,6 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
       return c ? { ...f, blockers: edges.get(c)!.map(info) } : { ...f };
     }),
   };
-}
-
-function rootLabel(r: RootRef): string {
-  switch (r.kind) {
-    case "async-function":
-      return `${r.label} (${r.at!.file}:${r.at!.line}), which is async`;
-    case "fetch":
-    case "run-action":
-      return `${r.label} (I/O)`;
-    case "timer":
-      return `a timer (${r.label})`;
-    case "unknown-type":
-      return `\`${r.label}\`, of unknown type`;
-    case "promise-type":
-      return `\`${r.label}\`, a Promise`;
-    default:
-      return r.label;
-  }
 }
 
 /** What `--json` writes: the counts, the roots in report order and the findings with their blockers. */

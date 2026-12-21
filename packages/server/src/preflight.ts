@@ -43,6 +43,9 @@ export function manifestProblem(m: unknown): string | null {
   for (const [name, t] of Object.entries(m.tables)) {
     if (!isObj(t) || typeof t.idPrefix !== "string") return `manifest.tables.${name} is not a table manifest`;
     if (!isObj(t.document) || t.document.kind !== "object" || !isObj(t.document.fields)) return `manifest.tables.${name}.document must be an object shape`;
+    if (t.variants !== undefined && (!Array.isArray(t.variants) || !t.variants.length || !t.variants.every((x) => isObj(x) && x.kind === "object" && isObj(x.fields)))) {
+      return `manifest.tables.${name}.variants must be a non-empty array of object shapes`;
+    }
     if (!Array.isArray(t.indexes)) return `manifest.tables.${name}.indexes must be an array`;
     for (const i of t.indexes as unknown[]) {
       if (!isObj(i) || typeof i.kind !== "string" || typeof i.name !== "string" || !Array.isArray(i.fields)) return `manifest.tables.${name}.indexes has an invalid index`;

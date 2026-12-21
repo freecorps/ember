@@ -1,6 +1,10 @@
 // Text edits over one source file. Every rewrite of the codemod is expressed as small, non-overlapping edits on the
 // gaps around the nodes it keeps (`await ` removed, `Promise.all(` and `)` removed...), so rewrites of nested
 // expressions compose without re-printing code: comments and formatting of everything else stay as they were.
+// A rewrite that reorders code (`x.then(f)` → `f(x)`) is a `rearrange`: its output is literal text and source ranges,
+// each range rendered with the edits made inside it (so the rewrites of `x` and `f` still compose); edits inside its
+// range but outside every part are dropped with the text they edit. `renderWith` renders a range of the file with a
+// second set of edits merged in (a function's synchronous copy: the file's rewrites plus the copy's own).
 
 export interface Edit {
   start: number;
@@ -8,11 +12,15 @@ export interface Edit {
   text: string;
   /** Insertion order, to keep several insertions at one position in the order they were made. */
   seq: number;
+  /** A rearrange: literal text and source ranges `[start, end)` (inside this edit's range), in output order. */
+  parts?: ReadonlyArray<string | readonly [number, number]>;
 }
+
+/** Insertion order across every `Edits` (edits of two sets merged by `renderWith` keep the order they were made in). */
+let seq = 0;
 
 export class Edits {
   readonly list: Edit[] = [];
-  private seq = 0;
   readonly text: string;
   constructor(text: string) {
     this.text = text;
@@ -22,8 +30,8 @@ export class Edits {
     if (start > end || start < 0 || end > this.text.length) throw new Error(`bad edit range ${start}..${end}`);
     if (start === end && text === "") return;
     // The same edit twice (two passes reaching one node) is a no-op.
-    if (this.list.some((e) => e.start === start && e.end === end && e.text === text && start !== end)) return;
-    this.list.push({ start, end, text, seq: this.seq++ });
+    if (this.list.some((e) => !e.parts && e.start === start && e.end === end && e.text === text && start !== end)) return;
+    this.list.push({ start, end, text, seq: seq++ });
   }
   delete(start: number, end: number): void {
     this.replace(start, end, "");
@@ -31,28 +39,49 @@ export class Edits {
   insert(at: number, text: string): void {
     this.replace(at, at, text);
   }
+  /** Replaces `[start, end)` with `parts`: literal text, or source ranges inside it rendered with their own edits. */
+  rearrange(start: number, end: number, parts: ReadonlyArray<string | readonly [number, number]>): void {
+    if (start >= end || start < 0 || end > this.text.length) throw new Error(`bad rearrange range ${start}..${end}`);
+    for (const p of parts) if (typeof p !== "string" && (p[0] < start || p[1] > end || p[0] > p[1])) throw new Error(`rearrange part ${p[0]}..${p[1]} outside ${start}..${end}`);
+    this.list.push({ start, end, text: "", seq: seq++, parts });
+  }
   /** Whether [start, end) lies inside a range some edit replaces (the code there is gone). */
   consumed(start: number, end: number): boolean {
-    return this.list.some((e) => e.end > e.start && e.start <= start && end <= e.end);
+    return this.list.some((e) => !e.parts && e.end > e.start && e.start <= start && end <= e.end);
   }
   get size(): number {
     return this.list.length;
   }
 
   apply(): string {
-    const sorted = [...this.list].sort((a, b) => a.start - b.start || a.end - b.end || a.seq - b.seq);
-    for (let i = 1; i < sorted.length; i++) {
-      const p = sorted[i - 1]!;
-      const c = sorted[i]!;
+    return this.render(0, this.text.length, this.list);
+  }
+  /** `[start, end)` of the text with these edits and `extra` (edits made over the same text) applied. */
+  renderWith(start: number, end: number, extra: readonly Edit[]): string {
+    return this.render(start, end, [...this.list, ...extra]);
+  }
+
+  /** `[start, end)` with the edits of `pool` inside it (a rearrange owns the edits inside its range). */
+  private render(start: number, end: number, pool: readonly Edit[]): string {
+    const inside = pool.filter((e) => e.start >= start && e.end <= end);
+    const owner = (e: Edit) => inside.some((r) => r !== e && r.parts && r.start <= e.start && e.end <= r.end && (r.start < e.start || e.end < r.end || r.seq < e.seq));
+    const top = inside.filter((e) => !owner(e)).sort((a, b) => a.start - b.start || a.end - b.end || a.seq - b.seq);
+    for (let i = 1; i < top.length; i++) {
+      const p = top[i - 1]!;
+      const c = top[i]!;
       if (c.start < p.end) throw new Error(`overlapping edits at ${p.start}..${p.end} and ${c.start}..${c.end}`);
     }
     let out = "";
-    let at = 0;
-    for (const e of sorted) {
-      out += this.text.slice(at, e.start) + e.text;
+    let at = start;
+    for (const e of top) {
+      out += this.text.slice(at, e.start);
+      if (e.parts) {
+        const own = inside.filter((x) => x !== e && e.start <= x.start && x.end <= e.end);
+        out += e.parts.map((p) => (typeof p === "string" ? p : this.render(p[0], p[1], own))).join("");
+      } else out += e.text;
       at = e.end;
     }
-    return out + this.text.slice(at);
+    return out + this.text.slice(at, end);
   }
 }
 

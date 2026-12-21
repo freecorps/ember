@@ -103,6 +103,11 @@ describe("v.*", () => {
     expect(v.optional(v.string()).validate(undefined)).toEqual({ ok: true });
     const u = v.union(v.object({ t: v.literal("a"), x: v.number() }), v.object({ t: v.literal("b") }));
     expect(u.validate({ t: "a", x: "1" })).toMatchObject({ ok: false, path: "x" });
+    // A tagged union reports the error of the member the tag selects, whatever the length of the other member's path.
+    const tagged = v.union(v.object({ kind: v.literal("a"), ref: v.string() }), v.object({ kind: v.literal("b") }));
+    expect(tagged.validate({ kind: "a", ref: 1 })).toEqual({ ok: false, path: "ref", message: "Expected string, got number" });
+    expect(tagged.validate({ kind: "b", ref: "x" })).toEqual({ ok: false, path: "ref", message: "Unexpected field" });
+    expect(tagged.validate({ kind: "c" })).toMatchObject({ ok: false });
     expect(() => v.object({ "bad-name": v.string() })).toThrow(/Invalid field name/);
   });
 

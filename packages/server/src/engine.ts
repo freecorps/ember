@@ -5,6 +5,7 @@
 import { encodeJsonStable, ESCAPE, inKeyRange, pointRange, rangeFor, stringifyValue, toSqlValue, valueSize, validate, type ObjectShape, type Shape, type ValidateOptions, withDefaults } from "@freecorps/ember-values";
 import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggregateTable, type AggregateSpec } from "./aggregate.ts";
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
+import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
 import { STORAGE_FORMAT_CONVERTED, STORAGE_FORMAT_SUPPORTED, storageConverted } from "./storage.ts";
 import { EmberError, errorInfo, type WireError } from "./errors.ts";
@@ -52,6 +53,7 @@ import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
 import type { AuthCtx, Doc, FilterExpr, Job, ReadSet, RowChange } from "./types.ts";
 import { checkAccess, resolveReference, scopesOf, type ComponentScopes, type Scope } from "./components.ts";
+import { deterministicSection } from "./env.ts";
 import { resolveTriggers, type Change, type TriggersDefinition } from "./triggers.ts";
 import {
   JOBS_TABLE,
@@ -1334,7 +1336,7 @@ class EngineImpl implements Engine {
         const bad = checkE2eeDoc(t.e2ee, fields, this.manifest.schemaValidation ? this.docValidation : null);
         if (bad) throw new EmberError("ValidationError", bad.message, { path: bad.path });
       } else if (this.manifest.schemaValidation) {
-        const r = validate(t.manifest.document, fields, this.docValidation);
+        const r = validate(writeShapeOf(t.manifest), fields, this.docValidation);
         if (!r.ok) throw new EmberError("ValidationError", `Document for ${t.name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
       }
       const size = valueSize(fields);
@@ -1855,14 +1857,14 @@ class EngineImpl implements Engine {
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
     if (fn.authorize && phase !== "handler") {
-      const ok = fn.authorize(c, args ?? {});
+      const ok = deterministicSection("query", fnName, () => fn.authorize!(c, args ?? {}));
       if (isThenable(ok)) {
         Promise.resolve(ok).catch(() => {});
         throw new EmberError("AsyncHandler", `Query ${fnName} has an async authorize: it must be synchronous`);
       }
       if (phase === "authorize") return undefined;
     }
-    const value = fn.handler(c, args ?? {});
+    const value = deterministicSection("query", fnName, () => fn.handler(c, args ?? {}));
     if (isThenable(value)) {
       Promise.resolve(value).catch(() => {});
       throw new EmberError("AsyncHandler", `Query ${fnName} returned a Promise: query handlers must be synchronous`);
@@ -1992,7 +1994,8 @@ class EngineImpl implements Engine {
       files: { touched: false },
       trig: this.triggers.size ? { queue: [], draining: false, runs: 0, ctx: null } : undefined,
     };
-    const value = this.mutateIn(fnName, fn, args, st);
+    // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
+    const value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
     const out = [...st.changes.values()].filter(
       (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),

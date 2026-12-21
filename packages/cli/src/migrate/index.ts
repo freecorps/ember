@@ -8,6 +8,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { Analysis, type Finding } from "./analyze.ts";
+import { componentFindings, findLocalComponents } from "./components.ts";
+import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { renderReport } from "./report.ts";
 import { rootReport, type RootReport } from "./roots.ts";
@@ -118,11 +120,33 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const all = walk(src);
   const files: FileResult[] = [];
   const skipped = new Map<string, string>();
+  // Local components (#238 item 2): not converted, reported once each (components.ts).
+  const components = findLocalComponents(src, all);
+  const inComponent = new Map<string, string>();
+  for (const c of components) for (const f of c.files) inComponent.set(f, `local Convex component \`${c.name}\` (${c.config}): not converted`);
+  /** convex.config.ts's `defineApp({ env })`, moved into ember.config.ts (env.ts, #245). */
+  let appEnv: { file: string; config: ConvexAppConfig } | null = null;
+  const manualConfig = new Set<string>();
   for (const f of all) {
-    if (/^auth\.config\.(ts|js)$/.test(f)) skipped.set(f, "Convex auth providers: Ember's ember/auth.config.ts is Better Auth (defineAuth), not converted");
-    else if (/^convex\.config\.(ts|js)$/.test(f)) skipped.set(f, "Convex components: install Ember components in ember/ember.config.ts (defineApp().use(...))");
+    if (inComponent.has(f)) continue;
+    if (/^auth\.config\.(ts|js)$/.test(f)) {
+      skipped.set(f, "Convex auth providers: Ember's ember/auth.config.ts is Better Auth (defineAuth), not converted");
+      manualConfig.add(f);
+    } else if (/^convex\.config\.(ts|js)$/.test(f)) {
+      const config = readConvexAppConfig(f, readFileSync(join(src, f), "utf8"));
+      const hasEmberConfig = all.some((x) => /^ember\.config\.(ts|js|mts)$/.test(x));
+      if (config.env !== null && !hasEmberConfig && !config.unreadEnv) appEnv = { file: f, config };
+      if (config.unreadEnv) {
+        // Never dropped silently (Prunae, #471): an env the codemod cannot read is moved by a person.
+        skipped.set(f, "defineApp's env is not an inline object literal of named validators (a variable, a shorthand, a spread or a computed key): move it into ember/ember.config.ts's defineApp({ env }) by hand");
+        manualConfig.add(f);
+      } else if (config.env === null || config.uses > 0 || hasEmberConfig) {
+        skipped.set(f, `Convex components: install Ember components in ember/ember.config.ts (defineApp().use(...))${appEnv ? "; its env moved there" : ""}`);
+        manualConfig.add(f);
+      } else skipped.set(f, "defineApp({ env }) moved to ember.config.ts");
+    }
   }
-  const code = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && !skipped.has(f));
+  const code = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && !skipped.has(f) && !inComponent.has(f));
   const abs = new Map(code.map((f) => [join(src, f), f]));
   const program = ts.createProgram([...abs.keys()], compilerOptions(src));
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
@@ -159,9 +183,20 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   }
   for (const [f, note] of skipped) {
     files.push({ file: f, status: "skipped", changes: {}, note });
-    a.findings.push({ file: f, line: 1, severity: "manual", code: f.startsWith("auth") ? "auth-config" : "convex-config", message: note });
+    if (manualConfig.has(f)) a.findings.push({ file: f, line: 1, severity: "manual", code: f.startsWith("auth") ? "auth-config" : "convex-config", message: note });
   }
-  for (const f of all) if (!abs.has(join(src, f)) && !skipped.has(f)) files.push({ file: f, status: "copied", changes: {} });
+  const reads = envReads(a, [...abs.keys()].flatMap((file) => program.getSourceFile(file) ?? []));
+  a.findings.push(...platformEnvFindings(reads));
+  if (appEnv) {
+    const declared = new Set(appEnv.config.names);
+    const publicEnv = [...new Set(reads.filter((r) => r.kind && declared.has(r.name)).map((r) => r.name))].sort();
+    outputs.set("ember.config.ts", emberConfigFile(appEnv.config, publicEnv, appEnv.file));
+    files.push({ file: "ember.config.ts", status: "generated", changes: { "env vars": appEnv.config.names.length, ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}) } });
+    a.findings.push(...envFindings(appEnv.config, appEnv.file, reads));
+  }
+  for (const [f, note] of inComponent) files.push({ file: f, status: "skipped", changes: {}, note });
+  a.findings.push(...componentFindings(a, src, all, components));
+  for (const f of all) if (!abs.has(join(src, f)) && !skipped.has(f) && !inComponent.has(f)) files.push({ file: f, status: "copied", changes: {} });
 
   // Generated: ember/errors.ts (ConvexError codes) and ember/triggers.ts (convex-helpers triggers).
   const errors = [...st.errors.values()].sort((x, y) => (x.code === "AppError" ? 1 : y.code === "AppError" ? -1 : x.code.localeCompare(y.code)));
@@ -209,8 +244,8 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     }
   }
 
-  const blocked = [...a.candidates.values()].filter((c) => !a.sync.has(c.node) && c.blockers.some((b) => !b.why.startsWith("inside ")));
-  const converted = [...a.candidates.values()].filter((c) => a.sync.has(c.node) && c.role !== "nested");
+  const blocked = [...a.candidates.values()].filter((c) => !a.sync.has(c.node) && !a.hidden(c) && c.blockers.some((b) => !b.why.startsWith("inside ")));
+  const converted = [...a.candidates.values()].filter((c) => a.converts(c) && c.role !== "nested");
   const findings = a.findings.sort((x, y) => x.file.localeCompare(y.file) || x.line - y.line);
   const result: Omit<MigrateResult, "report"> = {
     src,

@@ -274,6 +274,7 @@ export const mine = query({ shard: { org: fromAuth("org") }, handler: … });   
 - **`ctx.env`:** codegen generates `Env` from `ember.json` (`resources`: R2, AI, Queues, Browser…) and from a variable declaration in `ember.config.ts` (`env: { STRIPE_KEY: v.string(), FEATURE_X: v.optional(v.string()) }`).
   - Deploy refuses to push if a required variable is missing.
   - `ember dev` validates `.dev.vars` against the declaration.
+  - ✅ Module-level `env` (#245): `import { env } from "./_generated/server"` is the same typed, checked view outside a ctx (module scope, helpers, HTTP actions), as on Convex. Queries and mutations may read only the vars listed in `defineApp({ env: { APP_URL: v.string(), STRIPE_KEY: v.string() }, publicEnv: ["APP_URL"] })` (`EnvNotPublic` otherwise): their results are deterministic and reach clients, so which config they see is explicit, and a secret is never read there by accident.
 - **Identity:** `Identity<Claims>`, with claims coming from `auth.config.ts`. With local `ember-auth`, `ctx.auth.user()` returns `Doc<"auth:user"> | null`. `ctx.auth.require()` returns the identity or throws the typed system error `Unauthenticated`.
   - ✅ Claims (PR 5a): `ClaimsOf<typeof authConfig>` (`@freecorps/ember-auth`) is what the app declares: Better Auth's JWT claims (`sid`, `email`, `name`, `emailVerified`), `org?` with the `organization()` plugin, and whatever `ember.claims` returns, **optional** (only the JWT carries them; a session-token or cookie identity has only Better Auth's claims). `defineAuth` carries this on a type-only field (`__claims`), in both value and function forms.
   - Codegen prints the type to `_generated/claims.d.ts` (`export type Claims = {...}`, no imports: usable on the client). `_generated/server.d.ts` passes `Claims` to the builders (last parameter of `QueryBuilder`/`MutationBuilder`/`ActionBuilder`/`HttpActionBuilder`, `QueryCtx<DM, Claims>`...) and exports `Identity` and a `fromAuth` whose name is `ClaimName<Claims>`: `fromAuth("tenant")` without that claim is a type error, and the builder's `shard` rejects a `FromAuth` with another name even when using the generic `fromAuth`.
@@ -351,6 +352,7 @@ export default defineTriggers({
 
 - **Composition:** `v.object(f).pick("a")`, `.omit()`, `.partial()`, `.extend({…})`, `.fields`; `schema.doc("messages")`, `schema.input("messages")`; `v.record(keys, values)`.
 - **Pagination:** `paginationOptsValidator`, `paginationResultValidator(item)`.
+- **Union tables** (#245, [union-tables.md](union-tables.md)): `defineTable(v.union(v.object(A), v.object(B)))`, as on Convex. `Doc<"t">` is the union of the variants, narrowed by a discriminator, and printed by name in return types. A write must match one variant, so a document mixing two is refused, both at compile time and at run time. Indexes take any variant's fields, sparse or not.
 - **Refinements in Shape** (serializable, so they reach the client, JSON Schema, and OpenAPI):
   - `v.string().min(1).max(200).email().url().regex(/…/)`;
   - `v.number().int().min(0)`;

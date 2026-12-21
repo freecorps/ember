@@ -234,8 +234,12 @@ describe("e2ee client plugin: reading and writing", () => {
       const { s, tried } = slotServer();
       const { e2ee } = plugin(() => t0, { sealed: true });
       const c = client(s, [e2ee.plugin]);
-      const firstId = await c.mutation(api.notes.add, { text: "n0" });
-      // The attacker sees n0's id and fills the slots a burst would take next (µs+1 .. µs+5 of the same millisecond).
+      const written = [await c.mutation(api.notes.add, { text: "n0" })];
+      // n0 starts at a random µs in 1–999, and past µs 999 the next id moves to a random µs of the next millisecond,
+      // where no squatter below would sit. Write on until the five slots after the last id stay in its millisecond.
+      while (idMicros(written.at(-1)!)! % 1000 > 994) written.push(await c.mutation(api.notes.add, { text: `w${written.length}` }));
+      const firstId = written.at(-1)!;
+      // The attacker sees that id and fills the slots a burst would take next (µs+1 .. µs+5 of the same millisecond).
       const us = idMicros(firstId)!;
       const ahead = (k: number) => {
         const m = us + k;
@@ -248,8 +252,8 @@ describe("e2ee client plugin: reading and writing", () => {
       for (let k = 1; k <= 5; k++) s.mutateDirect(SHARD, "notes:put", { id: ahead(k), text: "squatter" });
       const ids = await Promise.all([1, 2, 3].map((i) => c.mutation(api.notes.add, { text: `n${i}` })));
       expect(new Set(ids).size).toBe(3);
-      expect(tried.length).toBeGreaterThan(4);
-      const texts = (await c.query(api.notes.list, {})).filter((n) => n.text !== "squatter").map((n) => n.text);
+      expect(tried.length).toBeGreaterThan(written.length + 3);
+      const texts = (await c.query(api.notes.list, {})).filter((n) => n.text !== "squatter" && !n.text.startsWith("w")).map((n) => n.text);
       expect(texts.sort()).toEqual(["n0", "n1", "n2", "n3"]);
       c.close();
     });

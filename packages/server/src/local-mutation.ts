@@ -13,6 +13,7 @@
 
 import { compareBytes, encodeKey, validate, withDefaults, type ObjectShape } from "@freecorps/ember-values";
 import type { SchemaManifest } from "./schema.ts";
+import { writeShapeOf } from "./variants.ts";
 import { indexKey, readSetFields, readSetSparse } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { authApi, failApi, isRegisteredFunction, type AnyRegisteredFunction } from "./functions.ts";
@@ -236,7 +237,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
       return;
     }
     if (!m.schemaValidation) return;
-    const r = validate(table(name).manifest.document, fields, { tableOfId, acceptId });
+    const r = validate(writeShapeOf(table(name).manifest), fields, { tableOfId, acceptId });
     if (!r.ok) throw new EmberError("ValidationError", `Document for ${name} is invalid: ${r.path}: ${r.message}`, { path: r.path });
   };
   const normalize = (name: string, id: string, ct: number, fields: Record<string, unknown>): Doc => {

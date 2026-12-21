@@ -288,6 +288,11 @@ export interface AppDefinition<Components extends Record<string, AnyComponentDef
   readonly components: readonly Installed[];
   /** Declared env vars and secrets (`defineApp({ env })`): typed in `ctx.env`, checked when read. */
   readonly env: Env;
+  /**
+   * The declared vars queries and mutations may read through the module-level `env` of `./_generated/server`
+   * (`defineApp({ publicEnv })`): non-secret configuration, part of their results. Empty by default.
+   */
+  readonly publicEnv: readonly string[];
   /** Project limits (`defineApp({ limits })`, PLAN §3): over `DEFAULT_LIMITS`, under `MAX_LIMITS`. */
   readonly limits: Readonly<Partial<Limits>>;
   /** Storage choices (`defineApp({ storage })`): `compactFormat` of the tables created from now on (contracts.md "Compact storage"). */
@@ -337,8 +342,9 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
 
 /**
  * `ember/ember.config.ts`: `export default defineApp({ env: { STRIPE_KEY: v.string() } }).use(rateLimit, { config })`.
- * Declared vars are typed in actions' `ctx.env`; reading one that is missing (or invalid) throws `EnvMissing` with the
- * `ember env set` to run, and `ember dev` warns when `.dev.vars` lacks a required one. `limits`: the project's per-transaction
+ * Declared vars are typed in actions' `ctx.env` and in the module-level `env` of `./_generated/server`; reading one that
+ * is missing (or invalid) throws `EnvMissing` with the `ember env set` to run, and `ember dev` warns when `.dev.vars`
+ * lacks a required one. `publicEnv`: the declared vars queries and mutations may read (`EnvNotPublic` otherwise). `limits`: the project's per-transaction
  * limits (`DEFAULT_LIMITS` otherwise; each function may set its own), at most `MAX_LIMITS`. `storage.compactFormat`: 2 makes
  * migrations create format 2 compact tables from now on (the rollback lever for format 3; default 3). `channels`: the
  * ephemeral channels sockets may join (`{ "room:*": { authorize: (identity, { param, shard }) => boolean, payload?, state? } }`).
@@ -348,6 +354,12 @@ function checkStorage(storage: unknown): Readonly<AppStorage> {
 export function defineApp<const Env extends PropertyValidators = {}>(
   opts: {
     env?: Env;
+    /**
+     * Names of `env` vars that are not secret and that queries and mutations may read through the module-level `env`
+     * of `./_generated/server` (#245). Any other read inside a query or mutation throws `EnvNotPublic`; actions, HTTP
+     * actions and module scope read every var.
+     */
+    publicEnv?: readonly (keyof Env & string)[];
     limits?: Partial<Limits>;
     storage?: AppStorage;
     /**
@@ -373,6 +385,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
   const channels = checkChannels(opts.channels);
   if (opts.onError !== undefined && typeof opts.onError !== "function") throw new Error("defineApp: onError must be a function ((report, env) => void | Promise<void>)");
   const onError = opts.onError;
+  const publicEnv = checkPublicEnv(opts.publicEnv, env);
   for (const [k, val] of Object.entries(env)) {
     if (!ENV_NAME.test(k)) throw new Error(`defineApp: env ${JSON.stringify(k)} must be UPPER_SNAKE_CASE`);
     if (k.startsWith("EMBER_")) throw new Error(`defineApp: env ${k}: EMBER_* names are managed by ember`);
@@ -384,6 +397,7 @@ export function defineApp<const Env extends PropertyValidators = {}>(
       [IS_APP]: true as const,
       components,
       env,
+      publicEnv,
       limits,
       storage,
       channels,
@@ -394,6 +408,18 @@ export function defineApp<const Env extends PropertyValidators = {}>(
       },
     });
   return make([]);
+}
+
+function checkPublicEnv(names: unknown, env: PropertyValidators): readonly string[] {
+  if (names === undefined) return Object.freeze([]);
+  if (!Array.isArray(names)) throw new Error("defineApp: publicEnv must be an array of names declared in env");
+  const seen = new Set<string>();
+  for (const n of names) {
+    if (typeof n !== "string" || !Object.hasOwn(env, n)) throw new Error(`defineApp: publicEnv names ${JSON.stringify(n)}, which env does not declare`);
+    if (seen.has(n)) throw new Error(`defineApp: publicEnv lists ${n} twice`);
+    seen.add(n);
+  }
+  return Object.freeze([...seen]);
 }
 
 /**
@@ -726,7 +752,14 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         if (prefixes.has(idPrefix)) throw new Error(`Component ${key}: id prefix ${idPrefix} is taken`);
         prefixes.set(idPrefix, true);
         const indexes = omit.size ? tm.indexes.filter((i) => !omit.has(`${t}.${i.name}`)) : tm.indexes;
-        tables[physical] = { ...tm, idPrefix, indexes, document: rewriteIds(tm.document, own, `Component ${key}: table ${t}`) as ObjectShape };
+        const where = `Component ${key}: table ${t}`;
+        tables[physical] = {
+          ...tm,
+          idPrefix,
+          indexes,
+          document: rewriteIds(tm.document, own, where) as ObjectShape,
+          ...(tm.variants ? { variants: tm.variants.map((x) => rewriteIds(x, own, where) as ObjectShape) } : {}),
+        };
       }
       for (const [k, kind] of c.schema?.indexKinds ?? []) {
         const mine = kinds.get(k);

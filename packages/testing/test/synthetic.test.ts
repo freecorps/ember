@@ -377,7 +377,7 @@ describe("synthetic: sinks", () => {
         expect(lines.length).toBe(count);
         expect(count).toBe(data.count(unsafeTable(table), data.tenants.find((t) => t.shard === s.name)!.index));
         for (const l of lines) {
-          const doc = checkImportDoc(table, manifest.tables[table]!.document, decodeJson(l), { tableOfId, documentSize: 2 << 20 });
+          const doc = checkImportDoc(table, manifest.tables[table]!, decodeJson(l), { tableOfId, documentSize: 2 << 20 });
           if (typeof doc === "string") throw new Error(`${table}: ${doc}`);
           n++;
         }
@@ -756,7 +756,7 @@ describe("synthetic: golden digest", () => {
           for (const [table, count] of Object.entries(s.tables)) {
             let lines = 0;
             for await (const l of zip.lines(zip.entry(`shards/${Buffer.from(s.name).toString("base64url")}/${table}/documents.jsonl`)!)) {
-              const doc = checkImportDoc(table, manifest.tables[table]!.document, decodeJson(l), { tableOfId, documentSize: 2 << 20 });
+              const doc = checkImportDoc(table, manifest.tables[table]!, decodeJson(l), { tableOfId, documentSize: 2 << 20 });
               if (typeof doc === "string") throw new Error(`${table}: ${doc}`);
               lines++;
             }
@@ -942,3 +942,17 @@ function readZip(zip: Uint8Array): Map<string, Uint8Array> {
   }
   return out;
 }
+
+describe("synthetic: union tables (#245)", () => {
+  it("refuses a union table (its rows must each match one variant, not the merged fields) instead of generating mixed documents", () => {
+    const u = defineSchema({
+      shards: { org: defineShard({ key: v.string() }) },
+      tables: {
+        events: defineTable(v.union(v.object({ orgId: v.string(), kind: v.literal("click"), x: v.number() }), v.object({ orgId: v.string(), kind: v.literal("view"), ms: v.number() }))).shard("org", "orgId"),
+      },
+    });
+    const cfg = { seed: 1, tenants: { count: 1, shard: "org" }, tables: { events: { rows: 3 } } } as unknown as SyntheticConfig<typeof u>;
+    expect(() => synthetic(u, cfg)).toThrow(SyntheticConfigError);
+    expect(() => synthetic(u, cfg)).toThrow(/tables\.events: a union table \(defineTable\(v\.union\(\.\.\.\)\)\) is not generated yet/);
+  });
+});

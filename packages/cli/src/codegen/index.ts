@@ -15,7 +15,7 @@ import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
-import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authModeOf, loadProjectCode, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -74,8 +74,8 @@ export interface EmberManifest {
   crons: Array<{ name: string; schedule: string; tz?: string; shard: string; fn: string }>;
   /** Application error codes (`defineErrors`), for clients, OpenAPI and the dashboard. */
   errors?: ErrorManifest[];
-  /** Declared env vars (`defineApp({ env })`). */
-  env?: Array<{ name: string; optional: boolean }>;
+  /** Declared env vars (`defineApp({ env })`); `public`: listed in `defineApp({ publicEnv })`. */
+  env?: Array<{ name: string; optional: boolean; public?: true }>;
   /** Typed HTTP routes of ember/http.ts (`http.route({ params, query, body, returns, handler })`). */
   routes?: TypedRouteSpec[];
   /** `local`: this project's Auth DO (read-only `auth:*` tables); `remote`: SSO against another project. */
@@ -171,13 +171,17 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const generated = new Map<string, string>();
 
   // 1. Runtime stubs first: user modules import ./_generated/server and ./_generated/api (evaluated next).
-  generated.set("server.js", SERVER_JS);
+  generated.set("server.js", serverJs(null));
   generated.set("server.d.ts", serverDts(!!files.appConfig));
   generated.set("api.js", apiJs({}));
   generated.set("dataModel.js", `${HEADER}export {};\n`);
   if (!opts.check) {
     mkdirSync(out, { recursive: true });
-    for (const name of ["server.js", "server.d.ts", "dataModel.js"]) writeIfChanged(out, name, generated.get(name)!, []);
+    for (const name of ["server.d.ts", "dataModel.js"]) writeIfChanged(out, name, generated.get(name)!, []);
+    // server.js carries the env declaration: a current one is kept while the code is evaluated (the final write
+    // updates it); one of another shape (missing, older codegen) gets the stub, which checks no declared var.
+    const server = join(out, "server.js");
+    if (!existsSync(server) || !readFileSync(server, "utf8").startsWith(serverJs(null).slice(0, SERVER_JS_PREFIX))) writeFileSync(server, generated.get("server.js")!);
     // api.js carries the routing table: keep the current one while the code is evaluated (the final write updates it).
     if (!existsSync(join(out, "api.js"))) writeFileSync(join(out, "api.js"), generated.get("api.js")!);
   }
@@ -192,6 +196,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // Triggers may watch replica tables too (their changes fire them): checked once those are known.
   const replicaNames = auth?.mode === "local" ? (auth.replicas ?? []).map((r) => r.name) : [];
   checkTriggers(loaded, { ...manifest.schema.tables, ...Object.fromEntries(replicaNames.map((n) => [n, {}])) });
+  generated.set("server.js", serverJs(envDeclarationOf(loaded.app as Parameters<typeof envDeclarationOf>[0])));
   // Replica tables join the server's DataModel (ctx.db.query("auth:member")): server.d.ts says so.
   if (auth?.mode === "local" && auth.replicas?.length) generated.set("server.d.ts", serverDts(!!files.appConfig, true));
   // The identity's claims, from ember/auth.config.ts (its own program: Better Auth's types stay out of the modules').
@@ -431,7 +436,8 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
     if (!names.has(fn)) throw new Error(`crons.ts: "${cron.name}" runs unknown function "${fn}"`);
     return { name: cron.name, schedule: cron.schedule, shard: cron.shard, fn, ...(typeof cron.tz === "string" ? { tz: cron.tz } : {}) };
   });
-  const env = Object.entries(((loaded.app as { env?: Record<string, { isOptional: string }> } | undefined)?.env ?? {})).map(([name, val]) => ({ name, optional: val.isOptional === "optional" }));
+  const app = loaded.app as { env?: Record<string, { isOptional: string }>; publicEnv?: readonly string[] } | undefined;
+  const env = Object.entries(app?.env ?? {}).map(([name, val]) => ({ name, optional: val.isOptional === "optional", ...(app?.publicEnv?.includes(name) ? { public: true as const } : {}) }));
   const routes = ((loaded.http as HttpRouter | undefined)?.routes ?? []).flatMap((r) => (r.typed ? [r.typed] : []));
   return {
     formatVersion: 1,
@@ -533,7 +539,8 @@ export type AuthTableNames = keyof AuthDocuments & string;
 
 // ------------------------------------------------------------------------------------------------ templates
 
-const SERVER_JS = `${HEADER}export {
+const SERVER_JS = `${HEADER}import { moduleEnv } from "@freecorps/ember-server";
+export {
   queryGeneric as query,
   internalQueryGeneric as internalQuery,
   mutationGeneric as mutation,
@@ -545,6 +552,16 @@ const SERVER_JS = `${HEADER}export {
   defineTriggers,
   fromAuth,
 } from "@freecorps/ember-server";
+`;
+/** The part of server.js that does not depend on the app (the env declaration comes last). */
+const SERVER_JS_PREFIX = SERVER_JS.length;
+/**
+ * `_generated/server.js`: the builders, and the module-level `env` (#245) with the app's `defineApp({ env, publicEnv })`
+ * printed as data (`null`: before the code is evaluated, no declared var is checked).
+ */
+const serverJs = (decl: EnvDeclaration | null) =>
+  `${SERVER_JS}/** Env vars (defineApp({ env }) in ember.config.ts): see server.d.ts. */
+export const env = moduleEnv(${decl ? JSON.stringify(decl) : ""});
 `;
 
 const serverDts = (hasApp: boolean, hasReplicas = false) => `${HEADER}// Server-only: typed builders over the schema. Client code should import ./api and ./dataModel instead.
@@ -578,6 +595,12 @@ export type Identity = GenericIdentity<Claims>;
 /** Declared env vars (\`defineApp({ env })\` in ember.config.ts), typed in actions' \`ctx.env\`. */
 export type Env = ${hasApp ? "EnvOf<typeof app>" : "{}"};
 type EnvCtx = { env: Env & Record<string, unknown> };
+/**
+ * The app's env vars outside a ctx (module scope, helpers), typed like an action's \`ctx.env\`: a declared var is checked
+ * when read (\`EnvMissing\` when it is not set or invalid). Actions, HTTP actions and module scope read every var; inside a
+ * query or mutation only the vars of \`defineApp({ publicEnv })\` are readable (\`EnvNotPublic\` otherwise). Server code only.
+ */
+export declare const env: Readonly<Env & Record<string, unknown>>;
 
 /**
  * Installed components (ember/ember.config.ts, PLAN §12): \`components.<name>.<module>.<fn>\` references to their
@@ -674,17 +697,20 @@ function e2eeDocTs(withSystem: ObjectShape, e: E2eeManifest, indent: string): st
 
 export function dataModelDts(manifest: EmberManifest): string {
   // Component tables (`<install>$<table>`) are not the app's: they stay out of its data model.
-  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$"));
+  const tables = Object.entries(manifest.schema.tables as Record<string, { document: ObjectShape; variants?: ObjectShape[]; e2ee?: E2eeManifest }>).filter(([name]) => !name.includes("$"));
   const plain: string[] = [];
   const docs = tables.map(([name, t]) => {
-    const withSystem: ObjectShape = {
+    const system = (doc: ObjectShape): ObjectShape => ({
       kind: "object",
       fields: {
         _id: { shape: { kind: "id", table: name }, optional: false },
         _creationTime: { shape: { kind: "number" }, optional: false },
-        ...t.document.fields,
+        ...doc.fields,
       },
-    };
+    });
+    // A union table (docs/design/union-tables.md): one member per variant, narrowed by their fields as in Convex.
+    if (t.variants) return `  ${propKey(name)}:\n${t.variants.map((x) => `    | ${shapeToTs(system(x), "    ")}`).join("\n")};`;
+    const withSystem = system(t.document);
     if (!t.e2ee) return `  ${propKey(name)}: ${shapeToTs(withSystem, "  ")};`;
     plain.push(`  ${propKey(name)}: ${shapeToTs(withSystem, "  ")};`);
     return `  ${propKey(name)}: ${e2eeDocTs(withSystem, t.e2ee, "  ")};`;

@@ -67,6 +67,22 @@ export class FileRewriter {
     else if (!type) for (const s of list) if (s.local === local) s.type = false;
     this.adds.set(module, list);
   }
+  /** The local name for an added import: `imported`, or `ember<Imported>` when the file already uses the word. */
+  private freeName(module: string, imported: string): string {
+    if (this.adds.get(module)?.some((s) => s.imported === imported)) return this.adds.get(module)!.find((s) => s.imported === imported)!.local;
+    return new RegExp(`(^|[^\\w$])${imported}($|[^\\w$])`).test(this.sf.text) ? `ember${imported[0]!.toUpperCase()}${imported.slice(1)}` : imported;
+  }
+  /** The synchronous copies of this file's mixed-ctx helpers (#238 item 5), each right after its original. */
+  private twins(): void {
+    for (const t of this.a.twins.values()) {
+      const st = t.c.mixed!.stmt;
+      if (st.getSourceFile() !== this.sf) continue;
+      const copy = this.e.renderWith(st.getStart(this.sf), st.end, t.edits.list);
+      const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, actions keep the original. Keep the two in step. */`;
+      this.e.insert(st.end, `\n\n${doc}\n${copy}`);
+      this.count("synchronous copies of mixed-ctx helpers");
+    }
+  }
   private isV(e: ts.Expression): boolean {
     const imp = this.a.importOf(e);
     return !!imp && imp.name === "v" && (imp.module === "convex/values" || imp.module === "convex/server");
@@ -77,7 +93,16 @@ export class FileRewriter {
 
   /** Runs every rewrite and returns the new text (or null when nothing changed). */
   run(): string | null {
-    this.a.syncEdits(this.sf, this.e, (w, n) => this.count(w, n));
+    this.a.syncEdits(
+      this.sf,
+      this.e,
+      (w, n) => this.count(w, n),
+      (module, imported, local) => {
+        const name = local ?? this.freeName(module, imported);
+        this.addImport(module, imported, false, name);
+        return name;
+      },
+    );
     const visit = (n: ts.Node) => {
       if (ts.isCallExpression(n)) this.call(n);
       else if (ts.isNewExpression(n)) this.newExpr(n);
@@ -88,6 +113,7 @@ export class FileRewriter {
     };
     visit(this.sf);
     this.triggerRegistrations();
+    this.twins();
     this.imports();
     if (!this.e.size) return null;
     return this.e.apply();
@@ -143,8 +169,15 @@ export class FileRewriter {
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) this.cronCall(n, callee);
   }
 
+  /**
+   * Inside a function the output makes synchronous: the innermost candidate around `n` converts (`Analysis.converts`:
+   * not a mixed-ctx helper left as it is, whose body actions keep running asynchronously).
+   */
   private inSyncCode(n: ts.Node): boolean {
-    for (let p: ts.Node | undefined = n; p; p = p.parent) if (isFnNode(p) && this.a.candidates.has(p)) return true;
+    for (let p: ts.Node | undefined = n; p; p = p.parent) {
+      const c = isFnNode(p) ? this.a.candidates.get(p) : undefined;
+      if (c) return this.a.converts(c);
+    }
     return false;
   }
 
@@ -557,6 +590,28 @@ export class FileRewriter {
     const specsOf = (d: ts.ImportDeclaration): Spec[] =>
       keep.get(d) ??
       ((d.importClause!.namedBindings as ts.NamedImports).elements.map((s) => ({ imported: (s.propertyName ?? s.name).text, local: s.name.text, type: s.isTypeOnly || !!d.importClause!.isTypeOnly })) as Spec[]);
+    // A name whose every use now calls its synchronous copy (#238 item 5) leaves its import (the copy's name is added
+    // below): only names the renames emptied, never one that was unused already.
+    const emptied = new Set<ts.ImportSpecifier>();
+    for (const t of this.a.twins.values()) {
+      for (const r of t.refs) {
+        const spec = r.module && r.id.getSourceFile() === sf ? this.a.symbolOf(r.id)?.declarations?.[0] : undefined;
+        const sym = spec && ts.isImportSpecifier(spec) ? this.a.symbolOf(spec.name) : undefined;
+        if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
+      }
+    }
+    for (const spec of emptied) {
+      const d = spec.parent.parent.parent;
+      if (!ts.isImportDeclaration(d) || d.importClause?.name) continue;
+      const rest = specsOf(d).filter((x) => x.local !== spec.name.text);
+      const m = (d.moduleSpecifier as ts.StringLiteral).text;
+      if (rest.length) keep.set(d, rest);
+      else {
+        keep.delete(d);
+        if (!replaced.includes(d)) replaced.push(d);
+        if (existing.get(m) === d) existing.delete(m);
+      }
+    }
     const fresh: string[] = [];
     for (const [m, adds] of this.adds) {
       const d = existing.get(m);

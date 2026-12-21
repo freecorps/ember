@@ -14,6 +14,7 @@ import {
   httpAction,
   httpRouter,
   internalMutationGeneric as internalMutation,
+  moduleEnv,
   mutationGeneric as mutation,
   queryGeneric as query,
   unsafeRef,
@@ -487,5 +488,80 @@ describe("convexTest forwards app / triggers / replicas / limits", () => {
     using t = convexTest(schema, { notes }, { limits: { rowsWritten: 5 } });
     await t.mutation(api.notes.many, { n: 3 });
     await expect(t.mutation(api.notes.many, { n: 10 })).rejects.toMatchObject({ code: "TooManyWrites" });
+  });
+});
+
+describe("emberTest({ env }) and the module-level env", () => {
+  // The active source after each step (Gitar, Prunae, #471): the most recently opened harness still open, else the
+  // source from before the first one (here process.env, where the var is unset).
+  const schema = defineSchema({ tables: {} });
+  const harness = (value: string) => emberTest({ schema, modules: {}, env: { EMBER_TEST_ONLY_VAR: value } });
+  const env = moduleEnv();
+  const active = () => env.EMBER_TEST_ONLY_VAR;
+
+  it("closes in order: B, then A", () => {
+    const a = harness("a");
+    expect(active()).toBe("a");
+    const b = harness("b");
+    expect(active()).toBe("b");
+    // A harness without env leaves the source alone, open or closed.
+    emberTest({ schema, modules: {} }).close();
+    expect(active()).toBe("b");
+    b.close();
+    expect(active()).toBe("a");
+    a.close();
+    expect(active()).toBeUndefined();
+  });
+
+  it("closes out of order: A, then B (a closed harness's env never comes back)", () => {
+    const a = harness("a");
+    const b = harness("b");
+    expect(active()).toBe("b");
+    a.close();
+    expect(active()).toBe("b");
+    b.close();
+    expect(active()).toBeUndefined();
+    // Three, the middle one first.
+    const x = harness("x");
+    const y = harness("y");
+    const z = harness("z");
+    y.close();
+    expect(active()).toBe("z");
+    z.close();
+    expect(active()).toBe("x");
+    x.close();
+    expect(active()).toBeUndefined();
+  });
+
+  it("closing twice changes nothing the second time", () => {
+    const a = harness("a");
+    const b = harness("b");
+    b.close();
+    expect(active()).toBe("a");
+    b.close();
+    expect(active()).toBe("a");
+    a.close();
+    expect(active()).toBeUndefined();
+    a.close();
+    expect(active()).toBeUndefined();
+    // A new harness after a double close still works.
+    const c = harness("c");
+    expect(active()).toBe("c");
+    c.close();
+    expect(active()).toBeUndefined();
+  });
+
+  it("[Symbol.dispose] (using) closes it as close() does", () => {
+    const outer = harness("outer");
+    {
+      using inner = harness("inner");
+      expect(active()).toBe("inner");
+      void inner;
+    }
+    expect(active()).toBe("outer");
+    outer[Symbol.dispose]();
+    expect(active()).toBeUndefined();
+    outer.close();
+    expect(active()).toBeUndefined();
   });
 });

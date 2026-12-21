@@ -106,6 +106,22 @@
         "wrangler": "^4.157.0",
       },
     },
+    "examples/convex-parity": {
+      "name": "@freecorps/ember-example-convex-parity",
+      "version": "0.0.0",
+      "dependencies": {
+        "@freecorps/ember-server": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/vitest-plugin": "^1.5.1",
+        "@cloudflare/workers-types": "^5.20261104.1",
+        "@freecorps/ember-cli": "workspace:*",
+        "@freecorps/ember-client": "workspace:*",
+        "@freecorps/ember-example-testing": "workspace:*",
+        "@freecorps/ember-runtime": "workspace:*",
+        "wrangler": "^4.157.0",
+      },
+    },
     "examples/e2ee": {
       "name": "@freecorps/ember-example-e2ee",
       "version": "0.0.0",
@@ -1128,6 +1144,8 @@
     "@freecorps/ember-email": ["@freecorps/ember-email@workspace:packages/email"],
 
     "@freecorps/ember-example-chat": ["@freecorps/ember-example-chat@workspace:examples/chat"],
+
+    "@freecorps/ember-example-convex-parity": ["@freecorps/ember-example-convex-parity@workspace:examples/convex-parity"],
 
     "@freecorps/ember-example-e2ee": ["@freecorps/ember-example-e2ee@workspace:examples/e2ee"],
 

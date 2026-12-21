@@ -241,12 +241,12 @@ export function emberTools(o: EmberMcpOptions): McpTool[] {
       annotations: { readOnlyHint: true },
       async call(a) {
         const r = await manifest();
-        const all = r.manifest.schema.tables as Record<string, { document?: unknown; indexes?: Array<{ name: string; kind: string; fields: string[]; sparse?: boolean }>; shard?: { name?: string } | null; replicated?: unknown }>;
+        const all = r.manifest.schema.tables as Record<string, { document?: unknown; variants?: unknown[]; indexes?: Array<{ name: string; kind: string; fields: string[]; sparse?: boolean }>; shard?: { name?: string } | null; replicated?: unknown }>;
         const names = Object.keys(all).filter((n) => !n.startsWith("_")).sort();
         if (a.table !== undefined && !all[a.table as string]) throw new ToolError(`No table ${String(a.table)} (tables: ${names.join(", ")})`);
         const tables = (a.table ? [a.table as string] : names).map((name) => {
           const t = all[name]!;
-          return { name, shard: t.shard?.name ?? "global", ...(t.replicated ? { replicated: true } : {}), indexes: (t.indexes ?? []).map((i) => ({ name: i.name, kind: i.kind, fields: i.fields, ...(i.sparse ? { sparse: true } : {}) })), document: t.document ?? null };
+          return { name, shard: t.shard?.name ?? "global", ...(t.replicated ? { replicated: true } : {}), indexes: (t.indexes ?? []).map((i) => ({ name: i.name, kind: i.kind, fields: i.fields, ...(i.sparse ? { sparse: true } : {}) })), document: t.document ?? null, ...(t.variants ? { variants: t.variants } : {}) };
         });
         const text = tables.map((t) => `${t.name} (shard ${t.shard}${t.replicated ? ", replicated" : ""})\n${t.indexes.length ? t.indexes.map((i) => `  index ${i.name} [${i.kind}] (${i.fields.join(", ")})`).join("\n") : "  no indexes"}`).join("\n");
         return out(`schema ${r.manifest.schema.version.slice(0, 12)}: ${tables.length} table(s)\n${text}\n\n${json({ tables })}`, { version: r.manifest.schema.version, tables });
