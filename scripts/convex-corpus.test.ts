@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { compare, readBaselines, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
+import { compare, readBaselines, run, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
 import { formatError, formatMeasure, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
 
 const SCRIPT = join(REPO, "scripts", "convex-corpus.ts");
@@ -292,5 +292,34 @@ describe("convex-corpus-ci: the ratchet", () => {
       expect(a.sha, a.name).toMatch(/^[0-9a-f]{40}$/);
       expect(a.sha256, a.name).toMatch(/^[0-9a-f]{64}$/);
     }
+  });
+});
+
+describe("convex-corpus-ci fetch steps", () => {
+  test("a step that hangs times out, and the processes it started die with it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ember-corpus-run-"));
+    const pidFile = join(dir, "grandchild.pid");
+    try {
+      // The shell starts a grandchild (as npx starts pnpm), records its pid, then waits on it.
+      expect(() => run("sh", ["-c", `sleep 30 & echo $! > ${pidFile}; wait`], dir, "hang", 500)).toThrow(/hang: `sh .*` timed out after 0\.5 s/);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      let alive = true;
+      for (let i = 0; i < 50 && alive; i++) {
+        try {
+          process.kill(pid, 0);
+          Bun.sleepSync(20);
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a step that cannot start reports why, and a failing one its exit code", () => {
+    expect(() => run("ember-no-such-command-246", [], tmpdir(), "missing")).toThrow(/missing: `ember-no-such-command-246` failed: /);
+    expect(() => run("sh", ["-c", "exit 3"], tmpdir(), "exit")).toThrow(/exit: `sh -c exit 3` exited with 3/);
   });
 });

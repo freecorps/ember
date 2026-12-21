@@ -155,10 +155,24 @@ export function summary(verdicts: Verdict[]): string {
 /** A fetch step (extract, install) that hangs fails the job instead of blocking it. */
 const STEP_TIMEOUT_MS = 10 * 60_000;
 
-function run(cmd: string, args: string[], cwd: string, what: string): void {
-  const r = spawnSync(cmd, args, { cwd, stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, CI: "1" }, timeout: STEP_TIMEOUT_MS, killSignal: "SIGKILL" });
-  const line = `${what}: \`${cmd} ${args.join(" ")}\``;
-  if (r.error) throw new Error(`${line} ${(r.error as NodeJS.ErrnoException).code === "ETIMEDOUT" ? `timed out after ${STEP_TIMEOUT_MS / 60_000} min` : `failed: ${r.error.message}`}`);
+/**
+ * Runs one fetch step in its own process group. On a timeout the whole group is killed, so an installer that
+ * `npx` started does not outlive its parent.
+ */
+export function run(cmd: string, args: string[], cwd: string, what: string, timeoutMs = STEP_TIMEOUT_MS): void {
+  const r = spawnSync(cmd, args, { cwd, stdio: ["ignore", "inherit", "inherit"], env: { ...process.env, CI: "1" }, timeout: timeoutMs, killSignal: "SIGKILL", detached: true });
+  const line = `${what}: \`${[cmd, ...args].join(" ")}\``;
+  if (r.error) {
+    const timedOut = (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT";
+    if (timedOut && r.pid) {
+      try {
+        process.kill(-r.pid, "SIGKILL");
+      } catch {
+        // The group is already gone.
+      }
+    }
+    throw new Error(`${line} ${timedOut ? `timed out after ${timeoutMs / 1000} s` : `failed: ${r.error.message}`}`);
+  }
   if (r.status !== 0) throw new Error(`${line} exited with ${r.status ?? r.signal}`);
 }
 
