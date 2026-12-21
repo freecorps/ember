@@ -33,19 +33,23 @@ describe("ember migrate convex: the root-cause report", () => {
   });
 
   it("groups the manual items by root", () => {
-    expect(r.manual).toBe(8);
-    expect(r.roots.rootItems).toBe(4);
-    expect(r.roots.rootCauses).toBe(3);
+    expect(r.manual).toBe(9);
+    expect(r.roots.rootItems).toBe(5);
+    expect(r.roots.rootCauses).toBe(4);
     expect(r.roots.roots.map(({ items: _, ...x }) => x)).toEqual([
-      { key: "async-function:geocode@lib/geo.ts:2", kind: "async-function", file: "lib/geo.ts", line: 2, label: "geocode", unblocks: 5, unblocksHandlers: 3, blastRadius: 6, blastHandlers: 4 },
-      { key: "new-promise:new Promise", kind: "new-promise", file: "jobs.ts", line: 10, label: "new Promise", unblocks: 1, unblocksHandlers: 1, blastRadius: 2, blastHandlers: 2 },
+      { key: "async-function:geocode@lib/geo.ts:2", kind: "async-function", file: "lib/geo.ts", line: 2, label: "geocode", unblocks: 5, unblocksHandlers: 3, blastRadius: 7, blastHandlers: 5 },
+      { key: "new-promise:new Promise", kind: "new-promise", file: "jobs.ts", line: 12, label: "new Promise", unblocks: 1, unblocksHandlers: 1, blastRadius: 2, blastHandlers: 2 },
       { key: "finding:convex-component@limits.ts:1", kind: "finding", file: "limits.ts", line: 1, label: "convex-component", unblocks: 1, unblocksHandlers: 0, blastRadius: 1, blastHandlers: 0 },
+      // Read from the declaration (the callback was never scanned by the fixed point): notify also awaits geocode.
+      { key: "promise-type:mailer.send", kind: "promise-type", file: "jobs.ts", line: 34, label: "mailer.send", unblocks: 0, unblocksHandlers: 0, blastRadius: 1, blastHandlers: 1 },
     ]);
-    // Where each root is a direct blocker: the level-1 helper; the nested callback of `throttle` and `both`.
+    // Where each root is a direct blocker: notify and the level-1 helper; the nested callback of `throttle` and
+    // `both`; the callback of `notify`, which has no finding of its own.
     expect(r.roots.roots.map((x) => x.items.map((i) => `${i.file}:${i.line}:${i.code}`))).toEqual([
-      ["lib/places.ts:6:async-helper"],
-      ["jobs.ts:9:async-callback", "jobs.ts:19:async-handler"],
+      ["jobs.ts:29:async-handler", "lib/places.ts:6:async-helper"],
+      ["jobs.ts:11:async-callback", "jobs.ts:21:async-handler"],
       ["limits.ts:1:convex-component"],
+      ["jobs.ts:33:nested"],
     ]);
   });
 
@@ -69,10 +73,27 @@ describe("ember migrate convex: the root-cause report", () => {
   it("recomputes the blockers against the final sync set, without touching the findings", () => {
     // `both` dropped on `new Promise` while placeCard was still synchronous: its message (unchanged) names only that,
     // and the report adds the cascade, so resolving `new Promise` alone does not unblock it.
-    const both = r.roots.findings.find((f) => f.file === "jobs.ts" && f.line === 19)!;
-    expect(both.message).not.toContain("placeCard");
+    const both = r.roots.findings.find((f) => f.file === "jobs.ts" && f.line === 21)!;
+    expect(both.message).toBe(
+      "mutation both stays async: awaits new Promise (line 22). Ember runs queries and mutations synchronously (PLAN D6): move the I/O to an action (ctx.scheduler.runAfter(0, ...) from the mutation, or an action that calls ctx.runMutation)",
+    );
     expect(both.blockers!.map((b) => b.key ?? b.callee!.name)).toEqual(["new-promise:new Promise", "placeCard", "placeCard"]);
-    expect(r.findings.map(({ file, line, severity, code, message }) => ({ file, line, severity, code, message }))).toEqual(r.findings);
+    // The findings themselves are the analyzer's: exactly these, without report fields; the report's copies add only
+    // `blockers`.
+    expect(r.findings.map((f) => `${f.file}:${f.line}:${f.severity}:${f.code}`)).toEqual([
+      "jobs.ts:9:manual:async-handler",
+      "jobs.ts:11:review:async-callback",
+      "jobs.ts:21:manual:async-handler",
+      "jobs.ts:29:manual:async-handler",
+      "lib/places.ts:6:manual:async-helper",
+      "lib/places.ts:13:manual:async-helper",
+      "limits.ts:1:manual:convex-component",
+      "places.ts:7:manual:async-handler",
+      "places.ts:14:manual:async-handler",
+      "places.ts:15:review:async-callback",
+      "places.ts:21:manual:async-handler",
+    ]);
+    for (const f of r.findings) expect(Object.keys(f).sort()).toEqual(["code", "file", "line", "message", "severity"]);
     expect(r.roots.findings.map(({ blockers: _, ...f }) => f)).toEqual(r.findings);
   });
 
@@ -80,8 +101,8 @@ describe("ember migrate convex: the root-cause report", () => {
     const md = r.report;
     expect(md.indexOf("## Root causes")).toBeGreaterThan(md.indexOf("## Summary"));
     expect(md.indexOf("## Root causes")).toBeLessThan(md.indexOf("## Needs a decision"));
-    expect(md).toContain("1. fix `geocode` (lib/geo.ts:2) [async-function]: unblocks 5 manual items (3 handlers); blocks 6 (4 handlers)");
-    expect(md).toContain("2. fix `new Promise` (jobs.ts:10) [new-promise]: unblocks 1 manual item (1 handler); blocks 2 (2 handlers)");
+    expect(md).toContain("1. fix `geocode` (lib/geo.ts:2) [async-function]: unblocks 5 manual items (3 handlers); blocks 7 (5 handlers)");
+    expect(md).toContain("2. fix `new Promise` (jobs.ts:12) [new-promise]: unblocks 1 manual item (1 handler); blocks 2 (2 handlers)");
     expect(md).toContain('"Unblocks alone" is an estimate over the blocker graph');
     const json = JSON.parse(rootsJson(r)) as { version: number; manual: number; review: number; rootItems: number; rootCauses: number; roots: unknown[]; findings: unknown[] };
     expect(json.version).toBe(1);
@@ -99,10 +120,12 @@ describe("ember migrate convex: the root-cause report", () => {
   });
 
   it("'unblocks alone' matches the codemod run again with that root resolved", () => {
-    // geocode synchronous: the chain, cards, pair and card convert; `both` still awaits new Promise.
+    // geocode synchronous: the chain, cards, pair and card convert; `both` still awaits new Promise, and notify's
+    // callback, now scanned with the checker, still awaits mailer.send (what the report read from its declaration).
     const geo = variant("geo", { "lib/geo.ts": "export function geocode(address: string): { lat: number; lng: number } {\n  return { lat: address.length, lng: 0 };\n}\n" });
     expect(r.manual - geo.manual).toBe(r.roots.roots[0]!.unblocks);
-    expect(geo.findings.filter((f) => f.severity === "manual").map((f) => `${f.file}:${f.code}`)).toEqual(["jobs.ts:async-handler", "jobs.ts:async-handler", "limits.ts:convex-component"]);
+    expect(geo.findings.filter((f) => f.severity === "manual").map((f) => `${f.file}:${f.line}:${f.code}`)).toEqual(["jobs.ts:9:async-handler", "jobs.ts:21:async-handler", "jobs.ts:29:async-handler", "limits.ts:1:convex-component"]);
+    expect(geo.findings.find((f) => f.file === "jobs.ts" && f.line === 33)!.message).toContain("`mailer.send(id)` is a Promise");
     // The timer gone from throttle's callback: throttle converts, `both` (blocked by both roots) does not.
     const jobs = readFileSync(join(FIXTURE, "jobs.ts"), "utf8").replace("        await new Promise((resolve) => setTimeout(resolve, 10));\n", "");
     const timer = variant("timer", { "jobs.ts": jobs });
@@ -129,7 +152,7 @@ describe("ember migrate convex --json", () => {
     const json = readFileSync(join(dir, "r.json"), "utf8");
     const direct = migrateConvex({ src: join(dir, "convex"), dryRun: true });
     expect(json).toBe(rootsJson(direct));
-    expect(JSON.parse(json)).toMatchObject({ version: 1, manual: 8, rootItems: 4, rootCauses: 3 });
+    expect(JSON.parse(json)).toMatchObject({ version: 1, manual: 9, rootItems: 5, rootCauses: 4 });
     expect(readFileSync(join(dir, "r.md"), "utf8")).toContain("## Root causes");
   });
 });

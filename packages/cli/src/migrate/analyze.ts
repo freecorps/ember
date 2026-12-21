@@ -100,6 +100,11 @@ export class Analysis {
   readonly findings: Finding[] = [];
   /** The finding `reportBlocked` made for each candidate that stays async (for the root-cause report). */
   readonly findingOf = new Map<Candidate, Finding>();
+  /**
+   * Report only (roots.ts): classify without asking the checker for the type of an expression, which would type-check
+   * function bodies the fixed point never needed (memory). `byDeclaration` reads the declared annotation instead.
+   */
+  typeless = false;
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
@@ -543,6 +548,7 @@ export class Analysis {
   private byType(e: ts.Expression): Klass {
     const what = e.getText().replace(/\s+/g, " ").slice(0, 60);
     if (ts.isIdentifier(skipOuter(e)) && ["setTimeout", "setInterval"].includes(e.getText())) return { k: "promise", why: "timer (I/O)", io: true, root: { kind: "timer", at: e } };
+    if (this.typeless) return this.byDeclaration(e, what);
     let t: ts.Type;
     try {
       t = this.checker.getTypeAtLocation(e);
@@ -553,6 +559,27 @@ export class Analysis {
     const parts = t.isUnion() ? t.types : [t];
     if (parts.some((p) => this.checker.getPropertyOfType(this.checker.getApparentType(p), "then"))) return { k: "promise", why: `\`${what}\` is a Promise (${this.checker.typeToString(t).slice(0, 60)})`, io: true, root: { kind: "promise-type", at: e } };
     return { k: "value" };
+  }
+
+  /**
+   * `byType` from declarations alone (the report's typeless mode): a call's or a name's declared annotation (return
+   * type, or a function type) that is a Promise makes a Promise, nothing resolving makes it unknown, anything else
+   * (no annotation included) is taken as a value.
+   */
+  private byDeclaration(e: ts.Expression, what: string): Klass {
+    const x = skipOuter(e);
+    const called = ts.isCallExpression(x);
+    const target = called ? skipOuter(x.expression) : x;
+    const name = ts.isPropertyAccessExpression(target) ? target.name : ts.isIdentifier(target) ? target : undefined;
+    if (!name) return { k: "value" };
+    const d = this.declOf(name);
+    if (!d) return { k: "unknown", why: `\`${what}\` has no known type (unresolved import?)`, root: { kind: "unknown-type", at: e } };
+    let t = (d as { type?: ts.TypeNode }).type;
+    if (called && t && ts.isFunctionTypeNode(t)) t = t.type;
+    else if (called && !ts.isFunctionLike(d)) t = undefined;
+    const promise = (n: ts.TypeNode | undefined): boolean =>
+      !!n && (ts.isParenthesizedTypeNode(n) ? promise(n.type) : ts.isUnionTypeNode(n) ? n.types.some(promise) : ts.isTypeReferenceNode(n) && PROMISE_TYPES.has(ts.isQualifiedName(n.typeName) ? n.typeName.right.text : n.typeName.text));
+    return promise(t) ? { k: "promise", why: `\`${what}\` is a Promise (declared ${t!.getText().slice(0, 60)})`, io: true, root: { kind: "promise-type", at: e } } : { k: "value" };
   }
 
   /** `Promise.all(X)` over values that are synchronous: `[a, b]`, `xs.map(fn)` with `fn` sync, or a const of those. */

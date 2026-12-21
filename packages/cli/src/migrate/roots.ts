@@ -3,7 +3,9 @@
 //
 // After the fixed point (`Analysis.settle`), every candidate that stays async is explained again against the FINAL
 // sync set (a candidate's own `blockers` are the ones found when it dropped, which can miss callees that dropped
-// later). Each blocker is either
+// later). A nested function that dropped only because its parent did was never scanned: its awaits are classified
+// from declarations, not types (`Analysis.typeless`; asking the checker would type-check its body, for the report
+// alone). Each blocker is either
 // - a cascade: a call to a candidate that stays async, `inside X` for a nested function, or a `Promise.all` element
 //   that is such a call (the element and its callee are named), or
 // - a root, with a stable key: the declaration (file:line and name) of an async function that is not a candidate, or
@@ -178,7 +180,15 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   const explain = (c: Candidate): Edge[] => {
     const out: Edge[] = [];
     if (c.parent && !a.sync.has(c.parent.node)) out.push({ node: c.node, label: `inside ${c.parent.name} (${a.where(c.parent.node)}), which stays async`, to: c.parent });
-    for (const b of a.ownBlocks(c.node)) out.push(...edgesOf(b.node, b.klass, b.returned ? "returns" : "awaits", 0));
+    // A nested function that dropped only because its parent did was never scanned by the fixed point: asking the
+    // checker for its awaits' types would type-check its body for the report alone (≈1 GB on a large app), so those
+    // are read from declarations (Analysis.typeless).
+    a.typeless = !!c.parent && c.blockers.length === 1 && c.blockers[0]!.why.startsWith("inside ");
+    try {
+      for (const b of a.ownBlocks(c.node)) out.push(...edgesOf(b.node, b.klass, b.returned ? "returns" : "awaits", 0));
+    } finally {
+      a.typeless = false;
+    }
     return out;
   };
 
