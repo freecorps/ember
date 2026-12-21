@@ -19,7 +19,7 @@ import { parseId } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
 import { BACKFILL_START, classicTables, toClassic } from "./migrate.ts";
-import type { SchemaManifest } from "./schema.ts";
+import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import type { Doc, RowChange } from "./types.ts";
 
@@ -101,17 +101,19 @@ export const storageDigestDoc = (r: { id: string; sha256: string | null; size: n
 /**
  * An imported document as the shard writes it, or why it is refused. The one check of the import: the shard runs it
  * on every document, `ember import convex --dry-run` and `ember import verify` on the documents they recompute.
+ *
+ * `t` is the table's manifest entry, whole: its plaintext `document`, its `.e2ee()` (`_e2ee` and `_bi_*` are then
+ * imported, with the engine's checks) and a union table's `variants` (the document must match one,
+ * docs/design/union-tables.md). Taking the entry rather than its parts keeps a caller from checking a document
+ * against part of the table (Gitar, #472).
  */
 export function checkImportDoc(
   table: string,
-  shape: ObjectShape,
+  t: Pick<TableManifest, "document" | "variants" | "e2ee">,
   raw: unknown,
   o: { tableOfId: (id: string) => string | undefined; documentSize: number },
-  /** The table's `.e2ee()` (`shape` is then its plaintext document): `_e2ee` and `_bi_*` are imported, with the engine's checks. */
-  e2ee?: E2eeManifest,
-  /** A union table's variants (docs/design/union-tables.md): the document must match one. */
-  variants?: ObjectShape[],
 ): Doc | string {
+  const { document: shape, e2ee } = t;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "expected a document object";
   const { _id: id, _creationTime: ct, ...rest } = raw as Record<string, unknown>;
   if (typeof id !== "string" || !id) return "_id must be a string";
@@ -130,7 +132,7 @@ export function checkImportDoc(
     fields = storedDocument(shape, e2ee).fields;
   } else {
     for (const k of Object.keys(rest)) if (k.startsWith("_")) return `system field ${k} cannot be imported`;
-    const r = validate(writeShapeOf({ document: shape, ...(variants ? { variants } : {}) }), rest, { tableOfId: o.tableOfId });
+    const r = validate(writeShapeOf(t), rest, { tableOfId: o.tableOfId });
     if (!r.ok) return `${r.path}: ${r.message}`;
   }
   const size = valueSize(rest);
@@ -216,7 +218,7 @@ export class Importer {
     const invalid: ImportInvalid[] = [];
     const good: Doc[] = [];
     docs.forEach((raw, index) => {
-      const r = checkImportDoc(table, t.document, raw, this.d, t.e2ee, t.variants);
+      const r = checkImportDoc(table, t, raw, this.d);
       if (typeof r === "string") {
         const id = raw && typeof raw === "object" && typeof (raw as { _id?: unknown })._id === "string" ? ((raw as { _id: string })._id) : null;
         invalid.push({ index, id, message: r });

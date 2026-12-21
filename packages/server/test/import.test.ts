@@ -180,7 +180,7 @@ describe("engine import", () => {
     expect(() => fresh.engine.importer.delete("tasks", [good._id])).toThrow(expect.objectContaining({ code: "ImportNotBegun" }));
     // The check the shard runs is the one `ember import` runs before uploading (dry run, verify).
     const tableOfId = (id: string): string | undefined => (isConvexId(id) ? (foreignIds.convex as Record<string, string>)[String(convexTableNumber(id))] : undefined);
-    const shape = schema.manifest.tables.tasks!.document;
+    const shape = schema.manifest.tables.tasks!;
     expect(typeof checkImportDoc("tasks", shape, good, { tableOfId, documentSize: 1 << 20 })).toBe("object");
     expect(bad.map((d) => checkImportDoc("tasks", shape, d, { tableOfId, documentSize: 1 << 20 }))).toEqual(r.invalid.map((x) => x.message));
     expect(checkImportDoc("tasks", shape, good, { tableOfId, documentSize: 10 })).toMatch(/limit 10/);

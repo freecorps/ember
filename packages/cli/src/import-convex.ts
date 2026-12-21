@@ -22,6 +22,7 @@ import {
   parseId,
   storageDigestDoc,
   storedDocument,
+  writeShapeOf,
   type ForeignIds,
   type ImportConfig,
   type ImportDoc,
@@ -246,12 +247,12 @@ export function documentShape(m: SchemaManifest, table: string): ObjectShape {
 }
 
 /**
- * What the shard's import checks a document of `table` with: its plaintext shape and `.e2ee()` (`checkImportDoc`), and
- * the stored document whose files it counts (an encrypted document's are its `_e2ee.files`).
+ * What the shard's import checks a document of `table` with: the table's whole manifest entry (`checkImportDoc`: its
+ * document, `.e2ee()` and a union table's variants), and the stored document whose files it counts (an encrypted
+ * document's are its `_e2ee.files`).
  */
 function importShapes(m: SchemaManifest, table: string) {
-  const t = m.tables[table]!;
-  return { shape: t.document, variants: t.variants, e2ee: t.e2ee, files: storedShape(m, table) };
+  return { manifest: m.tables[table]!, files: storedShape(m, table) };
 }
 
 /** The document a shard stores for `table` (`storedDocument`): its plaintext one without `.e2ee()`. */
@@ -372,6 +373,8 @@ async function sampleCheck(snap: ConvexSnapshot, m: SchemaManifest, tables: stri
   for (const t of tables) {
     // The stored document: `_e2ee` and `_bi_*` are fields of an `.e2ee()` table, and an envelope's bytes decode.
     const shape = storedShape(m, t);
+    // What a write must match: a union table's variants (a document mixing two is refused by the import too).
+    const write = m.tables[t]!.e2ee ? shape : writeShapeOf(m.tables[t]!);
     const unknown = new Map<string, number>();
     const invalid = new Map<string, number>();
     let i = 0;
@@ -380,7 +383,7 @@ async function sampleCheck(snap: ConvexSnapshot, m: SchemaManifest, tables: stri
       const raw = JSON.parse(line) as Record<string, unknown>;
       const { _id: _i, _creationTime: _c, ...rest } = raw;
       for (const k of Object.keys(rest)) if (!shape.fields[k]) unknown.set(k, (unknown.get(k) ?? 0) + 1);
-      const r = validate(shape, fromConvexJson(shape, rest), { tableOfId });
+      const r = validate(write, fromConvexJson(shape, rest), { tableOfId });
       if (!r.ok) invalid.set(r.path, (invalid.get(r.path) ?? 0) + 1);
     }
     const inferred = snap.inferred.get(t);
@@ -558,13 +561,13 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
     for (const table of pipe.order) {
       const tr = report.tables[table]!;
       const ts = state ? (state.tables[table] ??= { line: 0, done: false, imported: 0, invalid: 0 }) : null;
-      const { shape, variants, e2ee, files: filesShape } = importShapes(manifest, table);
+      const { manifest: tm, files: filesShape } = importShapes(manifest, table);
       const sending = upload.has(table) && !o.dryRun;
       // Lines up to the last checkpoint were sent by an earlier run: read again (routes, file references), not sent.
       const resumeAt = ts?.line ?? 0;
       tr.imported = ts?.imported ?? 0;
       tr.invalid = ts?.invalid ?? 0;
-      if (ts?.done && !pipe.parents.has(table) && !shapeHasFileFields(shape)) {
+      if (ts?.done && !pipe.parents.has(table) && !shapeHasFileFields(tm.document)) {
         log(`${table}: already imported (${ts.imported} documents)`);
         continue;
       }
@@ -610,7 +613,7 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
         }
         if (o.dryRun) {
           // The shard's own check (`checkImportDoc`): what it would refuse is reported as invalid here.
-          const c = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize }, e2ee, variants);
+          const c = checkImportDoc(table, tm, r.doc, { tableOfId, documentSize });
           if (typeof c === "string") {
             tr.invalid++;
             recordInvalid(table, r.shard, typeof r.doc._id === "string" ? r.doc._id : null, c);
@@ -826,12 +829,12 @@ export async function verifyConvex(o: { project: Project; zip: string; target: I
     const shards = new Set<string>();
     const refs = new Map<string, Set<string>>();
     for (const table of pipe.order) {
-      const { shape, e2ee, files: filesShape } = importShapes(manifest, table);
+      const { manifest: tm, files: filesShape } = importShapes(manifest, table);
       for await (const text of snap.zip.lines(snap.tables.get(table)!)) {
         const r = pipe.route(table, JSON.parse(text) as Record<string, unknown>);
         if (!r.shard) continue;
         // What the shard refused is not expected there (the import reported it as invalid).
-        const doc = checkImportDoc(table, shape, r.doc, { tableOfId, documentSize }, e2ee);
+        const doc = checkImportDoc(table, tm, r.doc, { tableOfId, documentSize });
         if (typeof doc === "string") continue;
         shards.add(r.shard);
         for (const id of collectFiles(filesShape, r.doc)) {

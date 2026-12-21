@@ -11,6 +11,7 @@ import {
   defineSchema,
   defineShard,
   defineTable,
+  documentsIn,
   localSchema,
   mergeVariants,
   mutationGeneric,
@@ -135,8 +136,8 @@ describe("union table: writes", () => {
     const t = schema2.manifest.tables.events!;
     const o = { tableOfId: () => "events", documentSize: 1 << 20 };
     const id = "evt_01J00000000000000000000000";
-    expect(typeof checkImportDoc("events", t.document, { _id: id, _creationTime: 1, kind: "view", page: "/", durationMs: 1 }, o, undefined, t.variants)).toBe("object");
-    expect(checkImportDoc("events", t.document, { _id: id, _creationTime: 1, kind: "view", page: "/", x: 1 }, o, undefined, t.variants)).toMatch(/./);
+    expect(typeof checkImportDoc("events", t, { _id: id, _creationTime: 1, kind: "view", page: "/", durationMs: 1 }, o)).toBe("object");
+    expect(checkImportDoc("events", t, { _id: id, _creationTime: 1, kind: "view", page: "/", x: 1 }, o)).toMatch(/./);
   });
 });
 
@@ -173,6 +174,10 @@ describe("union table: indexes and reads", () => {
     for (const d of all) w.upsert("events", d);
     const reader = sqlLocalReader(local, ls);
     expect(all.map((d) => reader.get("events", d._id))).toEqual(all);
+    // What an offline store replicates from a result: stored documents only. A computed object carrying a document's
+    // `_id` and `_creationTime` but mixing two variants is not one, even though every field is the merged document's.
+    const mixed = { ...all[0]!, durationMs: 1 };
+    expect(documentsIn(schema2.manifest, [all[1], mixed]).map((x) => x.doc)).toEqual([all[1]]);
   });
 });
 

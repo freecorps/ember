@@ -41,6 +41,10 @@ non-object member.
 the path of the member that got furthest). This applies in the engine, in local optimistic mutations
 (`local-mutation.ts`) and in `ember import`. `schemaValidation: false` turns it off, as it does today.
 
+The import's one check, `checkImportDoc(table, t, raw, o)`, takes the table's whole manifest entry (document,
+`variants`, `.e2ee()`) rather than its parts, so no caller can check a document against part of the table. The shard's
+import, `ember import convex` (dry run, sample check) and `ember import verify` all run it.
+
 ## Indexes
 
 - `.index()` on any field of any variant, as on an object table, where a field some variants lack is an optional
@@ -99,7 +103,8 @@ document because the variant that made it optional was removed. The property tes
 - **DDL**: the merged fields get columns by the usual layout rules. A union table and the object table with the same
   merged fields have the same DDL.
 - **Wire, `runLocalQuery`, offline caches**: documents are plain objects, so nothing changes on the wire or in stored
-  caches. Local queries read with the merged document. Local optimistic writes validate against the union like the
+  caches. Local queries read with the merged document. `documentsIn` (what an offline store replicates from a result)
+  takes an object for a stored document only when it matches a variant, so a computed object mixing two is skipped. Local optimistic writes validate against the union like the
   server's, so an optimistic write the server would refuse is refused locally too.
 - **Replicas**: a `.replicated()` union table copies its rows as any table does. The copy's manifest carries `variants`.
 - **Old clients**: they only see documents, and a document of a union table is one valid object, so an old client is
@@ -120,6 +125,8 @@ document because the variant that made it optional was removed. The property tes
 
 - `.e2ee()` on a union table (`defineSchema` refuses it): the envelope's field split per variant needs its own design.
 - Variants that are not objects, and `v.optional` around the union.
+- `@freecorps/ember-testing/synthetic` refuses a union table: its generator fills a table's fields, and a union
+  table's rows must each match one variant, which needs a variant chosen per row.
 
 ## Acceptance tests
 
