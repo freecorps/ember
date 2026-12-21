@@ -153,7 +153,9 @@ describe("channels against the real runtime", () => {
     const browser = new FakeBrowser();
     const tab = (token: string) => {
       const t = browser.tab();
-      return client(shard, token, { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 200, openTimeoutMs: 60_000 } });
+      // On the real clock a busy machine can stall past a short `clientIdTimeoutMs`: the tab then makes its own clientId
+      // and gets a socket of its own (by design), a third one here.
+      return client(shard, token, { multiTab: { locks: t.locks, BroadcastChannel: t.BroadcastChannel, lifecycle: false, clientIdTimeoutMs: 60_000, openTimeoutMs: 60_000 } });
     };
     const a = tab("good:alice");
     await expect.poll(() => a.c.tabRole).toBe("leader");

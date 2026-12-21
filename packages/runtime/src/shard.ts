@@ -146,6 +146,7 @@ import { LEGACY_HAS_MAX } from "./revoke-targets.ts";
 import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
+import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
@@ -257,6 +258,9 @@ const OUTBOX_RESEND_LOCAL_MS = 15_000;
 interface IndexQueue {
   sendBatch(messages: Array<{ body: IndexMessage }>): Promise<unknown>;
 }
+/** #235: Auth commands that failed without an `onComplete` (§6.1), counted for good in `_ember_rt_meta`. */
+const AUTH_CMD_FAILED_META = "auth_cmd_failed";
+
 /** Bumped when RUNTIME_DDL needs an upgrade step for shards created by an older runtime. */
 const RUNTIME_SCHEMA = 5;
 
@@ -619,6 +623,16 @@ export interface ShardStatus {
   lastMigrationError: MigrationErrorInfo | null;
   version: number;
   databaseSize: number;
+  /**
+   * #235 (docs/design/auth-commands.md §4.3, §6.1): this shard's Auth commands, once it wrote one. `stuckAuthCommands`:
+   * each pair whose head has failed for 10 minutes or more; `failed`: failures without an `onComplete` (logged as
+   * `AuthCommandFailed`), counted for good.
+   */
+  authCommands?: {
+    pending: number;
+    failed: number;
+    stuckAuthCommands: Array<{ target: number; since: number; head: string; error: string | null }>;
+  };
   /** #217 c5c (§5.2): at N Auth shards, the users whose newest profile row keeps failing (`ember auth events skip`). */
   authInbox?: {
     /** The first 100 by user id (`uver` null: a row waiting to be reconciled through the user's home). */
@@ -1157,6 +1171,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private nextInboxAt: number | null | undefined = undefined;
   /** #217 c5c: whether this shard holds `_ember_auth_inbox` (probed once, only at N Auth shards: `cfg.auth.appSync`). */
   private inboxTables: boolean | undefined = undefined;
+  /** #235: whether this shard holds `_ember_auth_commands` (its first command creates it), probed once, set by a commit that wrote one. */
+  private cmdTables: boolean | undefined = undefined;
+  /** #235: when the Auth commands' first pair is next due, as `armAlarm` last read it; dropped by a commit that wrote one and by each send. */
+  private nextCmdAt: number | null | undefined = undefined;
+  /** #235: stuck pairs already warned about in this object's life (`stuckAuthCommands`), by target and since. */
+  private cmdStuckWarned = new Set<string>();
   /** Stuck warnings in this alarm turn (`inboxFail`). */
   private stuckWarned = 0;
   /**
@@ -4704,12 +4724,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const jobs: Job[] = [];
           const cancelled: string[] = [];
           let files = false;
+          let cmds = 0;
           for (const r of results) {
             if (r.ok) {
               all.push(...r.changes);
               jobs.push(...r.scheduled);
               cancelled.push(...(r.cancelled ?? []));
               if (r.files !== false) files = true;
+              cmds += r.authCommands ?? 0;
             }
           }
           // The commit's version is known before its row is written: outcomes of socket mutations go in that row.
@@ -4726,7 +4748,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             if (!d || (!out.ok && d.okOnly)) return;
             const e: OutcomeEntry = [d.identity, d.clientId, d.mid, (encoded[i] = stringify(out))];
             if (!batch[i]!.origin) inTable.push(e);
-            else if (batch[i]!.acks && (!r.ok || (!wroteRows && !r.changes.length && !r.scheduled.length && !r.cancelled?.length && r.files === false))) {
+            else if (batch[i]!.acks && (!r.ok || (!wroteRows && !r.changes.length && !r.scheduled.length && !r.cancelled?.length && r.files === false && !r.authCommands))) {
               // No effect (an error is undone by its savepoint), for a client that acknowledges: in the ring row if
               // there is one (flagged: never spilled), else in memory (a large one in the dedup table, as before).
               if (all.length) inRing.push([e[0], e[1], e[2], e[3], 1]);
@@ -4736,7 +4758,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           });
           if (this.recordCommit(all, jobs, cancelled, inRing) !== v) throw new Error("commit version mismatch");
           for (const e of inTable) this.spill(e, now);
-          return { v, all, jobs: jobs.length + cancelled.length, files, volatile };
+          return { v, all, jobs: jobs.length + cancelled.length, files, volatile, cmds };
         });
         this.version = res.v;
         this.applyRing();
@@ -4744,7 +4766,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         changes = res.all;
         if (changes.length) this.lastWrite = Date.now();
         hasJobs = res.jobs > 0 || changes.length > 0;
-        alarmInputs = res.jobs > 0 || res.files || this.touchesExternal(changes) || this.maintNew || this.bcastNew || this.due.needsArm;
+        // #235: Auth commands written by the batch: their tables exist now, and their pair is due.
+        if (res.cmds) this.authCommandsWritten();
+        alarmInputs = res.jobs > 0 || res.files || this.touchesExternal(changes) || this.maintNew || this.bcastNew || res.cmds > 0 || this.due.needsArm;
         this.maintNew = false;
       } catch (e) {
         this.ringPending = null;
@@ -4982,6 +5006,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Every subsystem is read again on the next arm (an alarm turn, an outbox flush, a restore, a boot). */
   private resetAlarmCache(): void {
     this.nextInboxAt = undefined;
+    this.nextCmdAt = undefined;
     this.nextJobAt = undefined;
     this.nextFilesAt = undefined;
     this.nextOutboxAt = undefined;
@@ -5054,6 +5079,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.alarmStats.alarmFileReads++;
     }
     if (this.nextFilesAt !== null) candidates.push(Math.max(this.nextFilesAt, now));
+    // #235: the Auth commands' pairs (nothing is read on a shard that never wrote one).
+    if (this.hasAuthCommands()) {
+      if (this.nextCmdAt === undefined) this.nextCmdAt = cmdNextAt(this.driver);
+      if (this.nextCmdAt !== null) candidates.push(Math.max(this.nextCmdAt, now));
+    }
     // #217 c5c: the auth inbox and its restore audit, by construction on every arm (none at N = 1: nothing is read).
     if (this.cfg.auth?.appSync) {
       if (this.nextInboxAt === undefined) this.nextInboxAt = this.inboxAlarmAt();
@@ -5182,6 +5212,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let committed: { v: number; changes: RowChange[] } | null = null;
     const at = Date.now();
     let points: Parameters<Shard["emitAfterCommit"]>[1] = [];
+    // #235: a job wrote Auth commands. Noted once the transaction committed: a rollback takes their tables away again.
+    let cmds = false;
     try {
       committed = this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
@@ -5203,6 +5235,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               if (i < jobs.length - 1 && r.scheduled.some((j) => j.runAt <= lastRunAt)) throw new BatchCut(i + 1);
               this.limitAdvice(job.fn as string, r.usage);
               all.push(...r.changes);
+              if (r.authCommands) cmds = true;
               for (const j of r.scheduled) this.insertJob({ jobId: j.id, fn: j.fn, args: j.args, kind: j.kind, runAt: j.runAt });
               for (const id of r.cancelled ?? []) this.cancelRow(id);
               this.succeedJob(job);
@@ -5235,6 +5268,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (committed) this.applyRing();
     else this.ringPending = null;
     if (committed) {
+      if (cmds) this.authCommandsWritten();
       if (committed.changes.length) this.lastWrite = Date.now();
       this.version = committed.v;
       this.publish(committed.v, committed.changes);
@@ -5247,6 +5281,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let committed: { v: number; changes: RowChange[] } | null = null;
     const at = Date.now();
     let jobPoint: Parameters<Shard["emitAfterCommit"]>[1][number] | null = null;
+    let cmds = false;
     try {
       // The job, its effects and its state update share one transaction (alarm writes are never rolled back: R5).
       committed = this.driver.transaction(() => {
@@ -5261,6 +5296,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           return null;
         }
         const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []);
+        if (r.authCommands) cmds = true;
         this.succeedJob(job);
         return { v, changes: r.changes };
       });
@@ -5272,6 +5308,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (committed) this.applyRing();
     else this.ringPending = null;
     if (committed) {
+      if (cmds) this.authCommandsWritten();
       if (committed.changes.length) this.lastWrite = Date.now();
       this.version = committed.v;
       this.publish(committed.v, committed.changes);
@@ -5297,6 +5334,117 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.cfg.auth?.appSync || this.runtimeAhead) return false;
     this.inboxTables ??= this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_inbox'").rows.length > 0;
     return this.inboxTables;
+  }
+
+  /** #235: whether `_ember_auth_commands` exists here (this shard wrote a command once), probed once per instance. */
+  private hasAuthCommands(): boolean {
+    if (this.runtimeAhead) return false;
+    this.cmdTables ??= cmdTablesExist(this.driver);
+    return this.cmdTables;
+  }
+
+  /**
+   * #235: a commit wrote Auth commands (their tables exist, their pair is due): the alarm reads them again. Only after
+   * the commit: set inside a transaction that rolls back, `cmdTables` would name tables that are gone.
+   */
+  private authCommandsWritten(): void {
+    this.cmdTables = true;
+    this.nextCmdAt = undefined;
+  }
+
+  /** #235 (§4.3): the backoff of a failed call or a `retry`: 1 s, doubling, capped at 5 minutes. */
+  private cmdBackoff(attempts: number): number {
+    const base = this.cfg.authCommands?.backoffBaseMs ?? AUTH_COMMANDS_BACKOFF_BASE_MS;
+    const max = this.cfg.authCommands?.backoffMaxMs ?? AUTH_COMMANDS_BACKOFF_MAX_MS;
+    return Math.min(base * 2 ** Math.max(0, attempts - 1), max);
+  }
+
+  /**
+   * #235 (docs/design/auth-commands.md §4.3): every pair whose head is due gets one call, the pairs side by side (one
+   * pair's failing Auth shard delays no other, nor its stuck warning). Never rejects: a failed call backs its pair off,
+   * and so does an answer that could not be recorded (its rows are sent again, §5.4).
+   */
+  private async authCommandsTurn(): Promise<void> {
+    try {
+      const now = Date.now();
+      const due = cmdPairs(this.driver).filter((p) => p.dueAt <= now);
+      await Promise.all(due.map((p) => this.sendAuthCommands(p.target).catch((e: unknown) => this.authCommandsFailed(p.target, e))));
+      for (const s of cmdStuck(this.driver, Date.now())) {
+        const k = `${s.target}:${s.since}`;
+        if (this.cmdStuckWarned.has(k) || this.cmdStuckWarned.size >= 64) continue;
+        this.cmdStuckWarned.add(k);
+        console.warn(`ember: stuckAuthCommands: the commands to Auth shard ${s.target} have been failing since ${new Date(s.since).toISOString()} (head ${s.head}; retried, never parked): ${s.error ?? "?"}`);
+      }
+    } catch (e) {
+      console.error("ember: the Auth commands turn failed", e);
+    } finally {
+      this.nextCmdAt = undefined;
+    }
+  }
+
+  /** #235: one pair's send threw (its answer could not be recorded, §4.3): backed off as a failed call. */
+  private authCommandsFailed(target: number, e: unknown): void {
+    console.error(`ember: the commands to Auth shard ${target} could not be sent or recorded (retried)`, e);
+    try {
+      this.driver.transaction(() => cmdCallFailed(this.driver, target, errInfo(e, "internal").message, Date.now(), (a) => this.cmdBackoff(a)));
+    } catch (again) {
+      console.error(`ember: the backoff of Auth shard ${target}'s commands could not be written`, again);
+    }
+  }
+
+  /**
+   * #235 (§4.3): one pair's call. Its first rows go to the Auth shard as one `applyCommands(source, rows)` (`source`:
+   * this shard's own name); the answer is recorded in one transaction (`cmdRecord`). A call that throws, times out or
+   * answers what the rows cannot be matched with is a failed call: nothing is recorded, the pair backs off, and the
+   * same rows go again (the Auth shard answers the ones it applied from `seen`, §5). An answer that comes after the
+   * timeout is dropped.
+   */
+  private async sendAuthCommands(target: number): Promise<void> {
+    const rows = cmdBatch(this.driver, target, this.cfg.authCommands?.batch ?? AUTH_COMMANDS_BATCH);
+    if (!rows.length) return;
+    const hook = this.cfg.auth?.commands;
+    const source = this.shardName;
+    const timeoutMs = this.cfg.authCommands?.timeoutMs ?? AUTH_COMMANDS_TIMEOUT_MS;
+    let answers: unknown;
+    let failure: string | null = null;
+    if (!hook) failure = "no Auth commands sender: the app has no @freecorps/ember-auth Auth DO (or one before #235), so its commands wait";
+    else if (!source) failure = "this shard does not know its name yet";
+    else {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const call = hook.apply(this.env, target, source, rows.map(cmdSend));
+        // The call may still answer after the timeout: dropped, never unhandled.
+        call.catch(() => {});
+        answers = await Promise.race([call, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`applyCommands: no answer within ${timeoutMs} ms`)), timeoutMs)))]);
+        failure = cmdCheckAnswer(rows, answers);
+      } catch (e) {
+        failure = e instanceof Error ? e.message : String(e);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    if (failure !== null) {
+      const why = failure;
+      this.driver.transaction(() => cmdCallFailed(this.driver, target, why, Date.now(), (a) => this.cmdBackoff(a)));
+      return;
+    }
+    this.driver.transaction(() =>
+      cmdRecord(this.driver, target, rows, answers as AuthCommandAnswer[], Date.now(), {
+        backoff: (a) => this.cmdBackoff(a),
+        onComplete: (fn, args) => {
+          this.insertJob({ fn, args, kind: "mutation", runAt: Date.now() });
+        },
+        failed: (row, e) => {
+          this.setMeta(AUTH_CMD_FAILED_META, String(Number(this.getMeta(AUTH_CMD_FAILED_META) ?? 0) + 1));
+          console.warn(`ember: AuthCommandFailed: ${e.code}: ${e.message} (command ${row.id}, authCommands.${row.model}.${row.op}, no onComplete)`);
+        },
+      }),
+    );
+  }
+
+  /** #235: `status().authCommands`. */
+  private authCommandsStatus(): NonNullable<ShardStatus["authCommands"]> {
+    return { pending: cmdPending(this.driver), failed: Number(this.getMeta(AUTH_CMD_FAILED_META) ?? 0), stuckAuthCommands: cmdStuck(this.driver, Date.now()) };
   }
 
   /** The inbox's next due user, a lineage sweep (now), or the restore audit's next try. */
@@ -5481,6 +5629,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private applyInboxRow(row: InboxRow): void {
     this.warmAll();
     let committed: { v: number; changes: RowChange[] } | null = null;
+    let cmds = false;
     const { event, user, key } = row.args;
     try {
       committed = this.driver.transaction(() => {
@@ -5491,6 +5640,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           return null;
         }
         const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []);
+        if (r.authCommands) cmds = true;
         inboxApplied(this.driver, row, Date.now());
         return { v, changes: r.changes };
       });
@@ -5501,6 +5651,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (committed) {
       this.applyRing();
+      if (cmds) this.authCommandsWritten();
       if (committed.changes.length) this.lastWrite = Date.now();
       this.version = committed.v;
       this.publish(committed.v, committed.changes);
@@ -5786,6 +5937,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let ran = 0;
     /** The catalog registration failed in this turn (the due turn does not ask again). */
     let gateFailed = false;
+    let commands: Promise<void> | undefined;
     try {
       if (this.refused) {
         // Runtime tables of a newer runtime: the alarm that fired was theirs (jobs, leases, maintenance). It is armed
@@ -5845,6 +5997,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       if (this.due.active) await this.dueTurn(gateFailed);
       if (this.cfg.auth?.appSync) await this.authInboxTurn();
+      // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
+      // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
+      if (this.hasAuthCommands()) commands = this.authCommandsTurn();
       const maint = this.getMeta("next_maint");
       if (maint !== null && Number(maint) <= Date.now()) await this.maintenance();
       await this.filesGc();
@@ -5864,6 +6019,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       console.error("ember: alarm failed", e);
     }
+    // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
+    if (commands) await commands;
     this.alarmBudget = null;
     this.lastArmed = undefined;
     this.resetAlarmCache();
@@ -7086,6 +7243,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       version: this.version,
       databaseSize: this.ctx.storage.sql.databaseSize,
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
+      ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
     };
   }
 
@@ -7449,6 +7607,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           } else this.driver.exec("INSERT INTO _ember_bookmarks(id, at, bookmark, reason) VALUES (?, ?, ?, ?)", r.id, r.at, r.bookmark, r.reason);
         }
         if (info.undo) this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", at, info.undo, `undo:${info.label}`);
+        // #235: the restored timeline keeps the commands it had at the bookmark, with their ids (§5.5): probed again.
+        this.cmdTables = undefined;
+        this.nextCmdAt = undefined;
         // #217 c5c (B2): the auth inbox's marks of the bookmarks the restore carried, and the undo bookmark's: those of
         // this restore's `pre-restore` row, taken before it in the same timeline.
         this.inboxTables = undefined;

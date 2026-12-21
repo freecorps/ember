@@ -99,6 +99,8 @@ export interface EmberAuthLazy {
   admin: EmberAuth["admin"];
   /** See `EmberAuth.appSync` (#217 c5c): absent at N = 1. */
   appSync?: EmberAuth["appSync"];
+  /** See `EmberAuth.commands` (#235). */
+  commands: EmberAuth["commands"];
   /**
    * This isolate's `/token` refresh counters (`EmberAuth.workerStats()`'s refresh part, shared with the loaded
    * `emberAuth`); on Auth shards (N > 1) also the timing pad's failed lookups routed by this entry point.
@@ -395,6 +397,9 @@ export function emberAuthLazy(
     adminRevoke(...args: Parameters<AuthRpc["adminRevoke"]>) {
       return this.inner.adminRevoke(...args);
     }
+    applyCommands(...args: Parameters<AuthRpc["applyCommands"]>) {
+      return this.inner.applyCommands(...args);
+    }
     async reserve(...args: Parameters<AuthRpc["reserve"]>) {
       return this.inner.reserve(...args);
     }
@@ -544,6 +549,7 @@ export function emberAuthLazy(
         return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
       },
     },
+    commands: { apply: (env, target, source, batch) => stubOf(env, target).applyCommands(source, batch) },
     workerStats: (): RefreshWorkerStats & { shardPadFailures?: number } => {
       const full = loaded?.workerStats();
       // The pad's failures of both routers: this one's, and the loaded `emberAuth`'s when it served a request.

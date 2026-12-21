@@ -23,6 +23,7 @@ const NONE: Calls = { counts: { global: 0, system: 0, auth: 0 }, calls: [] };
 const ALLOWED = {
   sessionCheck: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.lookupSession"] },
   jwksFetch: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.getJwks"] },
+  authCommands: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.applyCommands"] },
 } satisfies Record<string, Calls>;
 
 const BASE = "http://localhost:8787";
@@ -201,6 +202,25 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
     await evict(shard);
     expect(await singletonCalls(steady), "cold").toEqual(NONE);
     expect(await singletonCalls(steady), "warm again").toEqual(NONE);
+  });
+
+  it("a mutation's Auth command is one applyCommands from the shard's alarm (authCommands, #235); the next mutation none", async () => {
+    const eva = await signUp("Eva");
+    const nameOf = () => runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), (_i, state: DurableObjectState) => state.storage.sql.exec(`SELECT "name" FROM "user" WHERE "id" = ?`, eva.id).one().name);
+    // Through the shard's own stub (uncounted): global:main is the only source Auth takes commands from until slice 3,
+    // and the Worker's route to it would count as `global`.
+    const mutate = (shard: string, fn: string, args: unknown) => async () =>
+      expect(await (shardStub(shard) as unknown as { mutation(s: string, f: string, a: unknown, i: null, internal: boolean): Promise<unknown> }).mutation(shard, fn, args, null, false)).toMatchObject({ ok: true });
+    await mutate("global:main", "testing:clearUploads", {})();
+    expect(await singletonCalls(mutate("global:main", "testing:renameUser", { userId: eva.id, name: "Renamed" })), "one command").toEqual(ALLOWED.authCommands);
+    expect(await nameOf()).toBe("Renamed");
+    expect(await singletonCalls(mutate("global:main", "testing:clearUploads", {})), "none").toEqual(NONE);
+    // A non-global shard makes the same one call; Auth refuses the command.
+    const shard = `org:commands-${Date.now()}`;
+    await mutate(shard, "testing:clearUploads", {})();
+    await until(() => registeredAt(shard), (at) => at !== null);
+    expect(await singletonCalls(mutate(shard, "testing:renameUser", { userId: eva.id, name: "Refused" })), "an org shard's").toEqual(ALLOWED.authCommands);
+    expect(await nameOf()).toBe("Renamed");
   });
 
   describe("Worker refresh (ember.refresh mode \"worker\", #217 b5)", () => {
