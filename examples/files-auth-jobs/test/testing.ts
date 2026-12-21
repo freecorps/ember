@@ -26,6 +26,12 @@ export const clearUploads = mutation({
   },
 });
 
+/** Issues one Auth command (#235): the shard's alarm sends it to the Auth DO (singletons.test.ts). */
+export const renameUser = mutation({
+  args: { userId: v.string(), name: v.string() },
+  handler: (ctx, { userId, name }) => void ctx.authCommands.user.update([{ field: "id", value: userId }], { name }),
+});
+
 /** Tries to write a replica table from app code (refused: `ReadOnlyTable`). */
 export const writeMember = mutation({
   shard: "org",
