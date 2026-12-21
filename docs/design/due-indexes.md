@@ -1,6 +1,6 @@
 # Due indexes (#247)
 
-> **Status:** proposed (design PR, revision 2: the first review round's findings folded in, listed in §16). Nothing
+> **Status:** proposed (design PR, revision 3: the review rounds' findings folded in, listed in §16). Nothing
 > here is implemented. The approval points for the owner are in §15; every decision below names its alternative. The
 > protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
@@ -169,17 +169,25 @@ Alternatives considered:
 
 `fn({ ids, now })` runs as an internal mutation in the shard (`ctx` is a normal `MutationCtx`: triggers, aggregates,
 reactivity and the scheduler work as in any mutation). `ids` are the batch, in index order, each **existing and due at
-`now`** when the handler starts (same transaction, §4.2). `now` is the instant the turn selected the batch, equal to
-the handler's `ctx.now`; the post-check uses the same value.
+`now`** when the handler starts (same transaction, §4.2). `now` is **the batch's transaction clock**: read at the
+start of the batch's transaction, after the turn's await (§4.2), equal to the handler's `ctx.now` and, in workerd, to
+`Date.now()` anywhere in the handler (the clock does not move inside a synchronous section). The selection used an
+earlier clock; a row due then is due at `now`.
 
 It must make each row not due: delete it, clear the field, move it past `now` (a reschedule), or move it out of the
 `where` prefix. It may instead return `{ leaseJob }`, the id of a job it scheduled in the same transaction, to lease
 the rows it leaves due until that job ends (§8.2).
 
-Reschedule relative to `now`, never `Date.now()`: the post-check runs at `now`, so a row moved to `Date.now()` (later
-than `now`, since the turn awaited the marker's sync) is not due at `now` and ends its episode, and it is due again at
-once: delivered every turn, uncharged. The engine cannot tell it from a real reschedule; the docs say so and `ember
-dev` prints a line when a binding delivers the same row more than 10 times in a minute.
+**The rule: a row whose due time after the handler is at or before the post-check clock is left due**, whatever moved
+it there, and is charged (§5.2), so it parks after `maxAttempts`. The post-check clock is `max(now, Date.now())` read
+in the transaction after the handler: `now` in workerd, the later of the two where the clock moves during the handler
+(the Node harness without fake timers). So a reschedule to the present, `Date.now()` or `now`, is charged and bounded,
+never an uncharged redelivery every turn (seeded bug `postcheck-at-selection`: with the selection's clock as `now`, the
+await put `Date.now()` past it and such a row ended its episode uncharged). A reschedule ahead of the present,
+`now + d` for any `d > 0`, is never charged in workerd: the next selection serves it when it is due. Where the clock
+moves during the handler, a `d` shorter than the handler's own run time is charged, which is right: the row is already
+due again. A catch-up schedule that steps from the old due value (`due + period` still in the past) is charged too;
+compute the next time from `now`.
 
 ### 2.4 Manifest
 
@@ -253,11 +261,12 @@ not want that imports before deploying the `.due`).
 
 ### 3.3 Time
 
-`now` is `Date.now()` read once per turn at selection, after the alarm fired. A row is never delivered before
+The selection reads `Date.now()` once per turn, after the alarm fired; each batch reads its own `now` at the start of
+its transaction (§2.3), at or after the selection's clock. A row is never delivered before
 `value + after` (alarm accuracy is p50 2 ms, p95 15 ms, PLAN §8). Far-future due times use the existing 30-day chaining:
 a binding whose earliest row is due beyond 30 days keeps the chained alarm, which fires, delivers nothing and chains
-again. A shard whose clock is frozen inside a synchronous section (workerd) sees one `now` for the whole batch, which is
-the contract anyway.
+again. A shard's clock is frozen inside a synchronous section (workerd), so the whole batch, handler included, sees one
+`now`.
 
 ### 3.4 The binding's alarm candidate
 
@@ -286,18 +295,19 @@ literally. Two kinds of binding are **not** re-armed at `now`, since their next 
 
 ### 4.2 Batches and transactions
 
-1. **Select**, for each binding that runs: up to `batch` ids in the §3.1 range at `now`, `ORDER BY key`, skipping rows
-   with a parked or leased entry or a retry entry whose `next_at > now`, and respecting bisection caps (§5.3): a row
+1. **Select**, for each binding that runs, at the turn's selection clock `t`: up to `batch` ids in the §3.1 range at
+   `t`, `ORDER BY key`, skipping rows with a parked or leased entry or a retry entry whose `next_at > t`, and respecting bisection caps (§5.3): a row
    joins the batch only while the batch stays within every member's cap. A selection that finds no row deletes the
    binding's retry entries whose row is gone or no longer in the binding (bounded by the entry count): a leftover can
    neither drive the alarm (the join) nor survive an empty turn.
 2. **Make the turn durable**, one write for the whole turn: the marker `due_inflight = [{ binding, ids }]` for every
-   batch selected and the fallback alarm `setAlarm(now + DUE_FALLBACK_MS)` (60 s), then **one** `await
+   batch selected and the fallback alarm `setAlarm(t + DUE_FALLBACK_MS)` (60 s), then **one** `await
    ctx.storage.sync()`. Nothing else runs before it.
-3. **Per batch, one `transactionSync`**: re-check the ids: an id no longer in the marker (written since the selection,
-   §4.4) or no longer selectable at `now` is dropped, and an empty batch runs no handler. Run `fn({ ids, now })` through
-   the engine (validation, triggers, change log, reactivity as for a mutation job). Then the **post-check**: re-read each
-   id by `_id` and decide *still due* with `dueKeys` at the same `now`; delete the entries of rows no longer due; lease
+3. **Per batch, one `transactionSync`**: read the batch's `now` (`Date.now()`, at or after `t`); re-check the ids: an id
+   no longer in the marker (written since the selection, §4.4) or no longer selectable at `now` is dropped, and an
+   empty batch runs no handler. Run `fn({ ids, now })` through the engine (validation, triggers, change log, reactivity
+   as for a mutation job). Then the **post-check**: re-read each id by `_id` and decide *still due* with `dueKeys` at
+   the post-check clock `max(now, Date.now())` (§2.3); delete the entries of rows no longer due; lease
    (§8.2) or charge (§5.2) the others; remove the batch from the marker. The handler's writes, the entries and the
    marker commit or roll back together.
 4. **If the handler threw** (or exceeded a limit), the transaction is rolled back and the failure is handled like a
@@ -562,23 +572,25 @@ rows forever, so it would need its own bound).
 
 [`packages/runtime/test/due-model/model.ts`](../../packages/runtime/test/due-model/model.ts) is an explicit-state model of
 one binding on one shard; `due.test.ts` and `due-bugs.test.ts` run it in the `runtime` Vitest project (pure
-TypeScript, no workerd API): 80 tests, about 20 s in workerd on the dev laptop, so no CI row of its own yet (approval
+TypeScript, no workerd API): 83 tests, about 20 s in workerd on the dev laptop, so no CI row of its own yet (approval
 point 15).
 
 - **State:** 2 rows (due value null or 0..3, their `_ember_due` entry with attempts, `next_at`, cap and the lease's
   `rewritten` flag, their pending scheduled job), the durable marker, the persisted alarm, the platform retries used by
   the current turn, whether the last turn crashed, the catalog gate and the binding's durable deferral, the instance
-  (booted, the cached minimum `{ at, head }` or unknown, the turn's phase), the clock 0..2, whether the binding exists,
+  (booted, the cached minimum `{ at, head }` or unknown, the turn's phase), the clock 0..2 (it can move during the
+  turn's await, between the selection and the batch's transaction), whether the binding exists,
   a pending arm walk after a deploy that added it. Bounds: `maxAttempts` 2, `batch` 2 (bisection reduces to "one row
   at a time"), backoff `n` ticks after attempt `n`, fallback alarm and gate deferral of one tick; 2 app writes, **2
   crashes** (as many as `maxAttempts`, so a good row parked by crashes is explored), 1 platform retry per turn, the
   job's deploy, one closing of the gate.
-- **Handler behaviors:** `good` (clears or reschedules), `leave`, `throw`, `flaky` (any of the three), `patch` (leaves
+- **Handler behaviors:** `good` (clears or reschedules one tick after the batch's `now`), `datenow` (reschedules to
+  `Date.now()`, the present at the transaction), `leave`, `throw`, `flaky` (any of the three), `patch` (leaves
   the row due and schedules a job that patches another field: the handler-caused write of B2), `lease` (returns
   `{ leaseJob }`; the job patches the row, then makes it not due or fails), `mover` (clears its row and moves the
   other row, outside `ids`, to later or deletes it).
-- **Jobs (54, 4,070,971 states, 14,525,948 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
-  remove, add): 30; `mover`, `patch` and `lease` against the others: 11; the catalog gate on 3 pairs; `coalesceMs` of
+- **Jobs (56, 4,413,923 states, 15,627,240 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
+  remove, add): 30; `datenow`, `mover`, `patch` and `lease` against the others: 13; the catalog gate on 3 pairs; `coalesceMs` of
   one tick on the 10 pairs. `due.test.ts` asserts each job's exact state and transition counts (the exploration is
   deterministic).
 - **Steps:** app write, in the idle and selected phases (un-park only on a due change, marker update, incremental
@@ -591,18 +603,22 @@ point 15).
   time, allowing `coalesceMs`, the gate's deferral and, after a crash, the fallback); I2 an idle shard arms nothing; I3
   at most `maxAttempts` deliveries per episode plus one per thrown multi-row batch; I4 a row whose handler always
   succeeds parks only through `maxAttempts` crash charges; I5 a parked row had `maxAttempts` deliveries in its episode.
-  Per transition: I6 the handler receives only rows due at `now`, not parked, not leased; I7 a row is never leased
+  Per transition: I6 the handler receives only rows due at the batch's `now`, not parked, not leased; I7 a row is never leased
   twice. **Liveness:** no cycle in the reachable graph (all budgets are finite, so a cycle is a busy loop), and once
   the clock is spent no quiescent state with a row due and undelivered.
-- **Seeded bugs (18, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
+- **Seeded bugs (19, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
   `head-kept` (I2), `parked-in-min` (I2), `no-park` (I3), `handler-unparks` (I3), `batch-charges-all` (I4), `no-solo`
   (I3), `no-unpark` (I4), `no-inflight` (I6), `inflight-survives-write` (I6); revision 2's `outside-ids-kept` (I4),
   `write-resets-budget` (I3), `write-drops-lease` (I7), `no-fallback` (I1), `no-recheck` (I6), `no-arm-walk` (I1),
-  `gated-rearm-now` (a busy loop only), and `min-no-join` (the join and the empty-turn cleanup removed). Liveness alone
+  `gated-rearm-now` (a busy loop only), and `min-no-join` (the join and the empty-turn cleanup removed); revision 3's
+  `postcheck-at-selection` (I3: the selection's clock as the batch's `now`). Liveness alone
   (invariants off) finds `stale-cache`, `no-fallback` and `no-arm-walk` (a quiescent due row), `parked-in-min`,
   `no-park`, `no-solo`, `write-resets-budget` and `gated-rearm-now` (busy loops), and B1's pair `outside-ids-kept` +
   `min-no-join` (a busy loop on an entry whose row is gone). `min-no-join` alone has no counterexample: with the write
   side fixed, no path leaves such an entry; the join and the cleanup are the defence in depth B1 asked for.
+  `postcheck-at-selection` is not a cycle in the model: each uncharged escape needs the clock to move during the await,
+  and the model's clock is bounded, so the unbounded redelivery shows as a broken budget (I3; the model's own episode
+  bookkeeping ends only when the row is past the present, not when the engine thinks so).
 
 Not modeled: several bindings (independent: each its own cache, entries and deferral; one marker per turn; the alarm is
 their minimum), several batches per turn (each its own transaction over its slice of the marker), the parked cap (above
@@ -612,7 +628,10 @@ What the model found: in revision 1, a batch that crashes the isolate redelivere
 marker, and a marker that app writes did not clear charged a new episode for an old one's crash. In revision 2, with
 crashes up to `maxAttempts`: a gate deferral kept only in memory, lost by a restart, let the alarm (at the deferral)
 look later than the row allows; the deferral is a meta row. And a lease dropped by a due-field change let the row be
-leased twice; the lease now lasts until its job ends and the change only marks it `rewritten`. Slice 2 keeps the model
+leased twice; the lease now lasts until its job ends and the change only marks it `rewritten`. In revision 3 (from
+review), with the clock moving during the await: a post-check at the selection's clock let a row rescheduled to the
+present (`Date.now()`, or `now + 1` from the stale `now`) end its episode uncharged; `now` is now the transaction's
+clock (§2.3). Slice 2 keeps the model
 next to the code and adds a seeded bug for any guard it adds.
 
 ## 10. Observability (approval point 13)
@@ -631,7 +650,7 @@ next to the code and adds a seeded bug for any guard it adds.
   halted, deferred), the parked rows with their errors, and Retry (admin role, audited like `jobs/run`). A runtime
   below level 39 shows the section as unavailable (`runtime_outdated`).
 - **`ember dev`:** the dev dashboard shows the same; the terminal prints one line when a row parks, a binding halts, or
-  a binding delivers the same row more than 10 times in a minute (§2.3).
+  a binding delivers the same row more than 10 times in a minute (a handler that re-queues it on purpose, §5.4).
 - **CLI:** `ember due ls|parked|retry|arm --shard <s>` over the same endpoints; `ember due arm` without `--shard` is the
   walk.
 - **Telemetry:** each batch emits the execution data point of a mutation run of `fn` (rows read/written, CPU), with the
@@ -704,7 +723,7 @@ fleet-wide parked count; `.retain` (#222) and `v.blob` retention (#244) on top o
 |---|---|
 | A shard with no due rows sets no alarm for due indexes (workerd) | `due-indexes.test.ts` "idle": a shard with due bindings and no deliverable row (null, undefined, outside `where`, parked, leased) → `getAlarm()` is null after boot, after commits, after a drain; `alarmDueReads` is 0 for a commit to another table. A row due beyond 30 days is the one exception: the alarm is the 30-day chain (`MAX_ALARM_AHEAD_MS`), which fires, delivers nothing and chains again. Model: I2. |
 | 10,000 due rows drain in batches of `batch`, one transaction each, re-armed between | "draining": 10,000 rows due, `batch: 100` → 100 handler calls of exactly 100 ids in index order, each its own transaction (one change-log version each), an alarm set between them, all rows not due at the end, one `storage.sync()` per turn; the wall time is recorded (expected 5–7 s, §4.3); a client mutation issued mid-drain commits between two batches; a row written during the `await` is not delivered. |
-| A handler that leaves a row due parks it after the retry budget and does not loop | "parking": a handler leaving one row due → `maxAttempts` deliveries at backoff times, then parked, no further alarm for it, listed by `due/parked`; a client write to another field keeps it parked; a write of its due field, `due/retry` or an admin edit un-parks it. "self-patch": a handler that schedules a patch of the row it leaves due still parks after `maxAttempts`. "throw": a batch of 8 with one throwing row → the others succeed within ⌈log₂ 8⌉ extra deliveries, the bad one parks. "crash": a handler that exceeds the CPU limit → charged through the marker, parks; with the platform's retries exhausted the fallback alarm still wakes the shard. "outside": a handler that deletes a row outside its `ids` that had a retry entry → the entry is gone and the alarm is not armed for it. Model: I1–I7, no cycle. |
+| A handler that leaves a row due parks it after the retry budget and does not loop | "parking": a handler leaving one row due → `maxAttempts` deliveries at backoff times, then parked, no further alarm for it, listed by `due/parked`; a client write to another field keeps it parked; a write of its due field, `due/retry` or an admin edit un-parks it. "self-patch": a handler that schedules a patch of the row it leaves due still parks after `maxAttempts`. "present": a handler that sets the due field to `Date.now()` (in workerd, and in the Node harness with the clock moving during the handler) is charged and parks after `maxAttempts`; one that sets `now + 1` is not charged and is delivered again at that time. "throw": a batch of 8 with one throwing row → the others succeed within ⌈log₂ 8⌉ extra deliveries, the bad one parks. "crash": a handler that exceeds the CPU limit → charged through the marker, parks; with the platform's retries exhausted the fallback alarm still wakes the shard. "outside": a handler that deletes a row outside its `ids` that had a retry entry → the entry is gone and the alarm is not armed for it. Model: I1–I7, no cycle. |
 | The codemod suggests `.due` for 38 sweeps, per-tenant schedules for the 3 fan-outs, leaves ≤ 4 global (+ read model) on `System` | `packages/cli/test/migrate-due.test.ts` over the fixture: each class reported with its snippet, negatives kept global. The reference app itself is private: the owner runs the codemod there and records the counts on #247. |
 
 Also: leases ("lease": rows leased by `{ leaseJob }` are not delivered while the job runs or after its progress patch;
@@ -749,9 +768,9 @@ acceptance, component binding, singleton guard 0.
 15. **The model runs in the `runtime` project** (about 20 s). *Alternative:* the Node model config and a CI row, like
     the catalog's.
 
-## 16. Revision 2 (first review round)
+## 16. Revisions
 
-What changed since revision 1, by finding:
+Revision 2 (the first review round), by finding:
 - **Leftover entries (B1):** the minimum joins entries to rows still in the binding (§3.1); the handler's writes of
   rows outside `ids` follow the write rules; every delete deletes the entry; an empty selection cleans leftovers
   (§4.2). Seeds `outside-ids-kept`, `min-no-join`.
@@ -768,3 +787,8 @@ What changed since revision 1, by finding:
   (§4.2, seed `no-recheck`); crashes up to `maxAttempts` in the model (§9); the idle test's 30-day row (§14);
   `RUNTIME_SCHEMA` (§5.1); bisection (§5.3); `dueArgs`, `by_creation_time`, the return type (§2); the bound wording,
   one `dueKeys`, `Date.now()`, the PLAN pointer's options; exact model counts in `due.test.ts`.
+
+Revision 3 (Gitar on revision 2): a handler that rescheduled its row to `Date.now()` passed a post-check made at the
+selection's clock and was redelivered every turn, uncharged. The batch's `now` is now its transaction's clock and the
+post-check runs at `max(now, Date.now())`: a row moved to the present is left due and charged (§2.3, §3.3, §4.2). The
+model's clock can move during the await, the `datenow` behavior and the seed `postcheck-at-selection` are added (§9).

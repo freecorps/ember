@@ -63,6 +63,11 @@ describe("due indexes: seeded bugs", () => {
     ["no-recheck", "good+good, deploy none", I6],
     // M5: a deploy that adds a binding leaves idle shards unarmed.
     ["no-arm-walk", "good+good, deploy add", I1],
+    // Gitar on revision 2: the batch's `now` is the selection's clock, earlier than the transaction's after the await. A
+    // row the handler reschedules to the present (`Date.now()`, or `now + 1` from the stale `now`) passes the
+    // post-check, so its episode ends uncharged and it is delivered again at once, every turn. Each such escape needs
+    // the clock to move, so in the bounded clock it is a broken budget (I3), not a cycle: liveness alone cannot see it.
+    ["postcheck-at-selection", "good+good, deploy none", I3],
   ];
   test.each(BUGS)("%s", (bug, job, property) => {
     const found = violation([bug], job, true);

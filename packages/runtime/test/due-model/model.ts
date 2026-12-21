@@ -10,13 +10,15 @@
 // crashes, 1 platform retry of a failed alarm per turn, the job's deploy, and (gate jobs) one closing of the catalog gate.
 //
 // Per job: each row's handler behavior and options.
-//   good    clears the field or reschedules it one tick ahead
+//   good    clears the field or reschedules it one tick after the batch's `now`
 //   leave   returns and leaves the row due (it wrote another field)
 //   throw   throws
 //   flaky   any of clear, leave, throw on each delivery
 //   patch   leaves the row due and schedules a job that patches another field of it (a handler-caused write)
 //   lease   returns `{ leaseJob }`: schedules an action job that later patches the row (progress), then either makes it
 //           not due or fails; the row is leased (not selectable) until that job is terminal
+//   datenow reschedules its row to `Date.now()`: the present at the transaction, which the clock may have moved past the
+//           selection's during the await
 //   mover   clears its own row and either moves the OTHER row (not in `ids`) to the horizon or deletes it: a write
 //           outside the batch
 // Options: deploy (none; one that removes the `.due`; one that adds it, with the deploy's arm walk), the catalog gate,
@@ -42,7 +44,7 @@
 //
 // Seeded bugs: see `DueBug` and due-bugs.test.ts.
 
-export type Behavior = "good" | "leave" | "throw" | "flaky" | "patch" | "lease" | "mover";
+export type Behavior = "good" | "leave" | "throw" | "flaky" | "patch" | "lease" | "mover" | "datenow";
 export type DeployKind = "none" | "remove" | "add";
 export type DueBug =
   // Revision 1's seeds.
@@ -64,7 +66,9 @@ export type DueBug =
   | "gated-rearm-now" // Gitar: a deferred binding is re-armed at `now`
   | "no-fallback" // M2: no fallback alarm: a crash past the platform's retries loses the alarm
   | "no-recheck" // minor 3: the transaction runs the ids selected before the await, unchecked
-  | "no-arm-walk"; // M5: a deploy that adds a binding does not arm idle shards
+  | "no-arm-walk" // M5: a deploy that adds a binding does not arm idle shards
+  // Revision 3's seed (Gitar on revision 2).
+  | "postcheck-at-selection"; // the batch's `now` (handler and post-check) is the selection's clock, not the transaction's
 export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean };
 
 const R = 2;
@@ -142,6 +146,8 @@ export function dueJobs(): DueJob[] {
   const out: DueJob[] = [];
   for (const behaviors of PAIRS(core)) for (const deploy of ["none", "remove", "add"] as const) out.push({ behaviors, deploy });
   for (const behaviors of [
+    ["datenow", "good"],
+    ["datenow", "throw"],
     ["mover", "good"],
     ["mover", "leave"],
     ["mover", "throw"],
@@ -373,8 +379,11 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
       // The transaction re-checks the selection: rows written since (out of the marker) are dropped.
       const batch = bug("no-recheck") || bug("no-inflight") ? s.phase.batch : s.phase.batch.filter((r) => s.inflight?.includes(r));
       let bad: string | undefined;
-      for (const r of batch) if ((eff(s, r) ?? Infinity) > tnow) bad = "I6: the handler received a row that is not due (or is parked or leased)";
-      type O = "clear" | "resched" | "leave" | "throw" | "patch" | "lease" | "mover" | "mover-del";
+      // The batch's `now`: the transaction's own clock, read after the await (`Date.now()` inside the synchronous
+      // transaction returns it); the seed keeps the selection's.
+      const hnow = bug("postcheck-at-selection") ? tnow : s.now;
+      for (const r of batch) if ((eff(s, r) ?? Infinity) > hnow) bad = "I6: the handler received a row that is not due (or is parked or leased)";
+      type O = "clear" | "resched" | "leave" | "throw" | "patch" | "lease" | "mover" | "mover-del" | "datenow";
       const options = (r: number): O[] => {
         switch (job.behaviors[r]!) {
           case "good":
@@ -391,6 +400,8 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
             return ["lease"];
           case "mover":
             return ["mover", "mover-del"];
+          case "datenow":
+            return ["datenow"];
         }
       };
       const combos = batch.reduce<O[][]>((acc, r) => acc.flatMap((c) => options(r).map((o) => [...c, o])), [[]]);
@@ -413,7 +424,8 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
           const o = combo[i]!;
           if (bug("handler-unparks")) n.entry[r] = null;
           if (o === "clear" || o === "mover" || o === "mover-del") n.due[r] = null;
-          else if (o === "resched") n.due[r] = Math.min(tnow + 1, HORIZON);
+          else if (o === "resched") n.due[r] = Math.min(hnow + 1, HORIZON);
+          else if (o === "datenow") n.due[r] = s.now;
           else if (o === "patch") {
             if (!n.job[r]) n.job[r] = "patch";
           } else if (o === "lease") {
@@ -427,12 +439,14 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
         });
         // The engine's post-check, in the handler's transaction.
         for (const r of batch) {
-          const still = n.due[r] !== null && n.due[r]! <= tnow;
+          const still = n.due[r] !== null && n.due[r]! <= hnow;
           if (!still) {
             n.entry[r] = null;
-            endEpisode(n, r);
+            // The checks' own episode ends only when the row is really past the present (the seed's engine thinks
+            // a row moved to the present is done; the bookkeeping does not).
+            if (n.due[r] === null || n.due[r]! > s.now) endEpisode(n, r);
           } else if (leased.has(r)) n.entry[r] = { st: "leased", att: n.entry[r]?.att ?? 0, next: HORIZON, cap: n.entry[r]?.cap ?? B };
-          else if (!bug("no-park")) charge(n, r, tnow, false);
+          else if (!bug("no-park")) charge(n, r, hnow, false);
         }
         n.cache = null;
         n.inflight = null;
