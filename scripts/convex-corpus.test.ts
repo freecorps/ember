@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlink
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { compare, readBaselines, summary, updated, type Baselines } from "./convex-corpus-ci.ts";
-import { formatError, formatMeasure, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
+import { formatError, formatMeasure, inside, parseMeasure, REPO, type Measure } from "./convex-corpus.ts";
 
 const SCRIPT = join(REPO, "scripts", "convex-corpus.ts");
 const CI = join(REPO, "scripts", "convex-corpus-ci.ts");
@@ -83,6 +83,15 @@ describe("convex-corpus: the four fields", () => {
     const missing = corpus(["--app", join(TMP, S.APP, S.DIR)]);
     expect(missing).toEqual({ stdout: "error=app\n", stderr: "", status: 2 });
     expect(corpus(["--app", join(TMP, S.APP), "--json"]).stdout).toBe('{"error":"app"}\n');
+  });
+
+  test("inside(): only `..` and `../` lead out (a child named `..x` is inside)", () => {
+    expect(inside(REPO, REPO)).toBe(true);
+    expect(inside(join(REPO, "a", "b"), REPO)).toBe(true);
+    expect(inside(join(REPO, "..corpus"), REPO)).toBe(true);
+    expect(inside(join(REPO, ".."), REPO)).toBe(false);
+    expect(inside(join(REPO, "..", "sibling"), REPO)).toBe(false);
+    expect(inside(TMP, REPO)).toBe(false);
   });
 
   test("an app inside this repository is refused (nothing is ever written into the repo)", () => {

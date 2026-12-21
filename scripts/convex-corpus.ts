@@ -29,7 +29,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -137,10 +137,11 @@ class Refused extends Error {
   }
 }
 
-const inside = (dir: string, parent: string) => {
+/** `dir` is `parent` or under it (a child named `..x` is under it: only `..` and `../` lead out). */
+export function inside(dir: string, parent: string): boolean {
   const r = relative(parent, dir);
-  return r === "" || (!r.startsWith("..") && !isAbsolute(r));
-};
+  return r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r);
+}
 
 /** The workspace packages to link: `@freecorps/<x>` → packages/<dir>. */
 function workspacePackages(): Array<{ name: string; dir: string }> {
