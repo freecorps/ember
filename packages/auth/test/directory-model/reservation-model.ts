@@ -53,6 +53,12 @@
 //             while age + skew < tomb, provided `sentAt` is fixed when the request id is drawn and every re-send of
 //             that id carries it (the job "remote 2/0/1 clock all" failed with re-sends stamped at the current time).
 //
+// #235 slice 2 (docs/design/auth-commands.md §6.2) adds one thing, off in the jobs above (`state`): D's conflict names the
+// state of the entry it met, and an Auth command takes an active one as its permanent result; a pending one, or a stale
+// answer, it retries. So in every reachable state:
+//   U4  a conflict answered as active names a binding its home committed: no command ends in a conflict with a request
+//       that never commits, whatever is lost, duplicated or crashes after the answer.
+//
 // Fairness assumed (review A-3): D's check of a due entry (a pending one past its timeout, or a disputed one) may fire
 // at any time, whatever other entries are due. The code provides it in `reservations.ts`'s alarm (`CHECK_PAGE`,
 // `CHECK_PAGES`, `CHECK_HOMES`): due entries oldest first, the homes asked in parallel, and a home that fails skipped
@@ -68,7 +74,10 @@ import { check, formatStats, Violation, type Model, type Step } from "../../../r
 
 type Ph = 0 | 1 | 2 | 3; // idle, reserving, granted (transaction running), conflicted
 type MsgT = "reserve" | "grant" | "conflict" | "confirm" | "cancel" | "release" | "query" | "held" | "free";
-/** r: the request id; b: the binding id the row would hold (= r, except in the old-protocol seeded bugs). */
+/**
+ * r: the request id; b: the binding id the row would hold (= r, except in the old-protocol seeded bugs). o: the row's
+ * owner, or, on a conflict answered as active (`state`), the entry's request (times 10, as an owner's id is).
+ */
 interface Msg { t: MsgT; h: number; r: number; b: number; o?: number; s?: number }
 interface Home {
   row: number; // 0 = holds nothing, else the binding id of the row holding K
@@ -114,6 +123,7 @@ export type Bug =
   | "rerun-fences" // review RB4: a rollback for a re-run fences and cancels its grant, as an abort does
   | "tomb-expiry-without-age" // CodeRabbit r4828402788: tombstones expire, and D does not check the reserve's age
   | "skew-beyond-margin" // the same, with the age check, but a sender clock ahead by more than tomb - age
+  | "pending-as-active" // #235: D answers a conflict with a pending entry as it answers one with an active entry
   | "resend-refreshes-sentat"; // a re-send of a request id is stamped with the current time, not the id's own sentAt
 
 export interface Bounds {
@@ -126,6 +136,8 @@ export interface Bounds {
   timely?: boolean;
   /** No exogenous abort (only a fenced grant aborts), and every quiescent state must have A's row committed. */
   mustCommit?: boolean;
+  /** #235: D's conflict names the entry's state, and the home (a command) gives up on an active one only (U4). */
+  state?: boolean;
   /** Safety only, with the checker's sleep-set partial-order reduction over the steps' channels (no liveness pass). */
   por?: boolean;
 }
@@ -165,6 +177,11 @@ export const JOBS: Array<{ scenario: Scenario; label: string; bounds: Bounds }> 
   // The re-send rule's own jobs: the seeded bug "resend-refreshes-sentat" fails at these bounds' shape.
   { scenario: "remote", label: "R3 remote 1/0/1 clock loss dup", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 1, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 4 } } },
   { scenario: "remote", label: "R3 remote 1/0/1 clock all", bounds: { createsA: 1, createsB: 0, tries: 1, ...ALL, clock: { age: 1, tomb: 3, skew: 1, tmax: 4 } } },
+  // #235 slice 2: the entry's state in the conflict answer, against a competitor, a home's own old entry, and re-runs.
+  { scenario: "remote", label: "S2 remote 1/1/2 state all", bounds: { createsA: 1, createsB: 1, tries: 2, ...ALL, state: true } },
+  { scenario: "colo", label: "S2 colo 2/1/2 state all", bounds: { createsA: 2, createsB: 1, tries: 2, ...ALL, state: true } },
+  { scenario: "remote", label: "S2 remote 2/0/2 state all", bounds: { createsA: 2, createsB: 0, tries: 2, ...ALL, state: true } },
+  { scenario: "colo", label: "S2 colo 1/1/2 state rerun1 all", bounds: { createsA: 1, createsB: 1, tries: 2, ...ALL, reruns: 1, state: true } },
 ];
 
 const A = 0;
@@ -630,7 +647,8 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
               n.net.push({ t: "grant", h: m.h, r: m.r, b: m.b });
             } else {
               if (d.st === 2) d.disputed = true; // a pending entry is asked only on its timeout
-              n.net.push({ t: "conflict", h: m.h, r: m.r, b: m.b });
+              const active = bounds.state && (d.st === 2 || bug === "pending-as-active");
+              n.net.push({ t: "conflict", h: m.h, r: m.r, b: m.b, ...(active ? { o: ownerOf(d.req, 0) } : {}) });
             }
           }
           break;
@@ -645,7 +663,8 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
           }
           break;
         case "conflict":
-          if (home.ph === 1 && home.r === m.r) home.ph = 3;
+          // A command ends on an active entry (its permanent conflict); anything else it may try again.
+          if (home.ph === 1 && home.r === m.r) home.ph = m.o !== undefined ? 0 : 3;
           break;
         case "confirm":
           if (d.st === 1 && d.home === m.h && (bug === "confirm-without-request" || d.req === m.r)) n.dir = { ...d, st: 2, owner: m.o ?? d.owner };
@@ -744,6 +763,12 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
         if (h.row !== 0 && !(s.dir.st !== 0 && s.dir.home === i && s.dir.ver === h.row)) return `U2 violated: ${name(i)} holds K b${h.row} but the entry does not name it`;
         if (h.row !== 0 && s.dir.st === 2 && s.dir.owner !== h.rowOwn) return `U2 violated: the active entry names owner ${s.dir.owner}, but ${name(i)}'s row holding K is ${h.rowOwn}`;
       }
+      for (const m of s.net) {
+        if (m.t !== "conflict" || m.o === undefined) continue;
+        // A co-located create commits its entry and its row in one transaction, with no grant.
+        const [r, i] = [Math.floor(m.o / 10), m.o >= 200 ? B : A];
+        if (!(colo && i === A) && grantOf(s.homes[i]!, r) !== "u") return `U4 violated: a conflict was answered as active for r${r}, which ${name(i)} has not committed`;
+      }
       return null;
     },
     goal: (s) => {
@@ -768,7 +793,7 @@ export function reservationModel(scenario: Scenario, bounds: Bounds = S_BOUNDS, 
 // Each seeded bug runs at the smallest bounds that reach it (the checker's liveness pass runs only after the full
 // safety pass, so a bug caught by U3 needs a state space small enough to finish within its time limit).
 const NO_FAULTS = { losses: 0, dups: 0, crashes: 0 };
-// `why` is the property a caught bug must violate (a prefix: U1, U2 or "liveness"); a catch for another reason fails
+// `why` is the property a caught bug must violate (a prefix: U1, U2, U4 or "liveness"); a catch for another reason fails
 // the run (CodeRabbit r4830239443). Each seeded run is preceded by the unmutated model at the same bounds, which must
 // pass, so a catch cannot come from the bounds themselves. One seed is its bounds: `skew-beyond-margin` is the correct
 // protocol with a sender clock outside the margin (tomb - age), so its baseline runs the same shape at the margin
@@ -795,6 +820,8 @@ export const SEEDED: Array<{ bug: Bug; scenario: Scenario; bounds: Bounds; expec
   { bug: "rerun-fences", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 2, ...NO_FAULTS, reruns: 1, timely: true, mustCommit: true }, expect: "caught", why: "liveness" },
   { bug: "tomb-expiry-without-age", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 5 } }, expect: "caught", why: "liveness" },
   { bug: "skew-beyond-margin", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 2, tmax: 6 } }, expect: "caught", why: "liveness", baseline: { createsA: 1, createsB: 0, tries: 1, losses: 0, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 1, tmax: 6 } } },
+  // #235 slice 2.
+  { bug: "pending-as-active", scenario: "remote", bounds: { createsA: 1, createsB: 1, tries: 1, ...NO_FAULTS, state: true }, expect: "caught", why: "U4" },
   { bug: "resend-refreshes-sentat", scenario: "remote", bounds: { createsA: 1, createsB: 0, tries: 1, losses: 1, dups: 1, crashes: 0, clock: { age: 1, tomb: 3, skew: 0, tmax: 3 } }, expect: "caught", why: "liveness" },
 ];
 
