@@ -53,7 +53,11 @@ An array held in a `const` is judged by everything that gets into it, not by how
 | A write between the call and the await | Manual when it writes a table that a later step of the load reads (or the load's later steps write one used in between), or when the analysis cannot tell. A load of one step, or other tables, converts: Convex had issued the first step at the call. |
 | `Promise.all` of writes in a `try`/`catch` (here or in a caller) that lets the mutation go on | Manual: in Convex the other elements' writes had started and stay; one after another, those past the failure would not run. Catch per element, inside the callback. A `catch` that always rethrows converts, since everything is undone either way. |
 
-The declared type of such a variable loses its `Promise` (`const ps: Promise<Doc>[] = []` → `Doc[]`).
+**Helpers that run a function they are given** (`asyncMap(list, fn)`, `eachRow(ctx, fn)`, a loader passed as a parameter): one without a ctx becomes synchronous for the calls that hand it synchronous functions, in place when that is every call, else as a copy (`<name>Sync`, listed as `sync-twin`) next to the original, which the calls with real I/O keep. One with a query or mutation ctx has no copy: a single call that hands it I/O keeps it, and its callers, async. convex-helpers' `asyncMap(list, fn)` becomes `Array.from(list, fn)`, and its import goes with its last use.
+
+**Elements that share a row.** In `Promise.all(ids.map(fn))` Convex starts every element at once, so all of them can read a row before any writes it, and all but one write is lost. In Ember they run one after another, each seeing the one before. When `fn` reads a row that does not come from its element, in a table it also writes, the call converts and is listed for review (`parallel-writes`).
+
+The declared type of a variable that held Promises loses its `Promise` (`const ps: Promise<Doc>[] = []` → `Doc[]`).
 
 **Never touches** `action`, `internalAction`, or `httpAction` (nor anything inside them): I/O is allowed there and `ctx.runQuery`/`runMutation` remain async.
 
@@ -303,6 +307,6 @@ It prints the four fields and nothing else, on success and on failure: the codem
 ## Known limits
 
 - Anything decided by type name (`QueryCtx`...) assumes Convex's naming. An untyped parameter (`ctx`) is only tracked inside handlers and functions that are already candidates.
-- `Promise.all` is only removed when trivially safe (array literal, `xs.map(fn)` or `xs.flatMap(fn)` with synchronous `fn`, or a `const` holding one to which only synchronous values are added); anything else keeps the function async and appears in the report.
+- `Promise.all` is only removed when trivially safe (array literal, `xs.map(fn)`, `xs.flatMap(fn)` or `Array.from(xs, fn)` with synchronous `fn`, a conditional of those, or a `const` holding one to which only synchronous values are added); `.filter(...)` or `.concat(...)` on the array of Promises stays async (a `null` would be dropped, a list flattened, once synchronous: use a loop); anything else keeps the function async and appears in the report.
 - `v.any()` in Ember is `unknown` (D13): code reading a `v.any()` field without narrowing will be flagged by `tsc`.
 - The codemod is idempotent: running it again on its output changes nothing.

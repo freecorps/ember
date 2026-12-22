@@ -115,7 +115,7 @@ export class FileRewriter {
       const st = t.c.mixed!.stmt;
       if (st.getSourceFile() !== this.sf) continue;
       const copy = this.e.renderWith(st.getStart(this.sf), st.end, t.edits.list);
-      const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, actions keep the original. Keep the two in step. */`;
+      const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, ${t.c.callbacks ? "for calls that hand it synchronous functions; the others" : "actions"} keep the original. Keep the two in step. */`;
       this.e.insert(st.end, `\n\n${doc}\n${copy}`);
       this.count("synchronous copies of mixed-ctx helpers");
     }
@@ -541,6 +541,19 @@ export class FileRewriter {
     return uses > 0 && !this.refsOutside(s);
   }
 
+  /** An import every use of which was replaced by something else (`asyncMap` → `Array.from`). */
+  private replaced(spec: ts.ImportSpecifier): boolean {
+    const s = this.a.symbolOf(spec.name);
+    const uses: ts.Identifier[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n)) return;
+      if (ts.isIdentifier(n) && n.text === spec.name.text && (this.a.symbolOf(n) === s || ts.isShorthandPropertyAssignment(n.parent) || ts.isExportSpecifier(n.parent))) uses.push(n);
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    return uses.length > 0 && uses.every((u) => this.a.replaced.has(u));
+  }
+
   /** Deletes a statement with its line break. */
   deleteLine(n: ts.Node): void {
     const text = this.sf.text;
@@ -631,7 +644,7 @@ export class FileRewriter {
         continue;
       }
       if (m === "convex-helpers" || m.startsWith("convex-helpers/")) {
-        const rest = specs.filter((s) => used(s));
+        const rest = specs.filter((s) => used(s) && !this.replaced(s.node));
         for (const s of rest) this.find(s.node, "manual", "convex-helpers", `convex-helpers \`${s.imported}\` (${m}): no automatic port. ${helperHint(s.imported)}`);
         if (rest.length === specs.length && specs.length) continue;
         if (rest.length) keep.set(d, rest);

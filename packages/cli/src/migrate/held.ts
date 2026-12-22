@@ -111,7 +111,11 @@ export class Held {
     this.cache.set(fn, out);
     forEachDirect(fn, (n) => {
       if (ts.isVariableDeclaration(n) && n.initializer && ts.isIdentifier(n.name) && ts.isVariableDeclarationList(n.parent) && n.parent.flags & ts.NodeFlags.Const) this.ofConst(fn, n, out);
-      else if (ts.isCallExpression(n) && promiseStatic(n) === "all") this.ofAll(n, out);
+      else if (ts.isCallExpression(n) && promiseStatic(n) === "all" && n.arguments[0]) this.ofAll(n, n.arguments[0], () => this.a.arrayOfSync(n.arguments[0]!), out);
+      else if (ts.isCallExpression(n)) {
+        const each = this.a.asyncMapOf(n)?.fn; // (a `Promise.all` in convex-helpers)
+        if (each) this.ofAll(n, each, () => this.a.classify(n).k === "sync", out);
+      }
     });
     return out;
   }
@@ -125,7 +129,12 @@ export class Held {
     const refs = this.refs(d);
     const alls = refs.filter((r) => this.inAll(r));
     // An array of promises: started where each value gets in, awaited at the `Promise.all`.
-    const array = alls.length > 0 && (ts.isArrayLiteralExpression(init) || (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && ["map", "flatMap"].includes(init.expression.name.text)));
+    const isArray = (x: ts.Expression): boolean => {
+      const e = skipOuter(x);
+      if (ts.isConditionalExpression(e)) return isArray(e.whenTrue) && isArray(e.whenFalse);
+      return ts.isArrayLiteralExpression(e) || (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && ["map", "flatMap", "from"].includes(e.expression.name.text));
+    };
+    const array = alls.length > 0 && isArray(init);
     if (!array && !ts.isCallExpression(init) && !ts.isConditionalExpression(init) && !(ts.isBinaryExpression(init) && LOGICAL.has(init.operatorToken.kind))) return;
     if (!array && !this.wasPromise(fn, d, refs)) return;
     const when = array ? () => this.a.arrayOfSync(d.name as ts.Identifier) : () => this.a.classify(d.initializer!).k === "sync";
@@ -349,16 +358,14 @@ export class Held {
 
   // ------------------------------------------------------------------------------- a caught Promise.all (d)
 
-  private ofAll(n: ts.CallExpression, out: Hazard[]): void {
-    const arg = n.arguments[0];
-    if (!arg) return;
+  private ofAll(n: ts.CallExpression, arg: ts.Expression, when: () => boolean, out: Hazard[]): void {
     const w = this.writesPastFirst(arg);
     if (!w) return;
     const at = this.swallowed(n);
     if (!at) return;
     out.push({
       node: n,
-      when: () => this.a.arrayOfSync(arg),
+      when,
       why: `\`${norm(n, 60)}\`, whose failure ${ts.isTryStatement(at) || ts.isCallExpression(at) ? "is" : "may be"} caught at ${this.a.where(at)} while the mutation goes on: in Convex the writes of the other elements (\`${norm(w, 40)}\`) had started and stay, and one after another the ones past the failure would not run. Catch per element, inside the callback, or rethrow`,
     });
   }
@@ -375,7 +382,7 @@ export class Held {
         of = ts.isIdentifier(i) ? this.a.constDecl(i) : undefined;
       }
       const values = d ? [d.initializer!, ...this.a.valuesAdded(d)] : [e];
-      for (const v of values) if (this.total(v).writes.size) return v;
+      for (const v of values) if (this.total(this.a.callbackOf(v) ?? v).writes.size) return v;
     }
     return undefined;
   }
@@ -503,8 +510,9 @@ export class Held {
         return out;
       }
       const f = this.a.functionOf(n.expression);
-      if (f) {
-        follow(f);
+      const given = f ? [f] : this.a.handedTo(n.expression); // (`fn(x)` in `asyncMap(list, fn)`: what its callers hand it)
+      if (given) {
+        for (const g of given) follow(g);
         return out;
       }
     }
@@ -546,6 +554,82 @@ export class Held {
     return names.size === 1 ? [...names][0]! : "*";
   }
 
+  /**
+   * A read, in what `each` runs for one element, of a row that does not come from the element (nothing in the read
+   * mentions it), in a table `each` also writes: every element reads and writes the same row.
+   */
+  sharedRow(each: FnNode): { read: ts.Node; table: string } | undefined {
+    const writes = this.total(each).writes;
+    if (!writes.size) return undefined;
+    let hit: { read: ts.Node; table: string } | undefined;
+    const seen = new Set<FnNode>();
+    const run = (f: FnNode, given: ReadonlySet<ts.Symbol>): void => {
+      if (seen.has(f)) return;
+      seen.add(f);
+      const own = new Set(given);
+      const mentions = (n: ts.Node | undefined): boolean => {
+        let yes = false;
+        const look = (x: ts.Node): void => {
+          if (ts.isIdentifier(x)) {
+            const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(x.parent) ? x.parent : x);
+            if (s && own.has(s)) yes = true;
+          }
+          if (!yes) ts.forEachChild(x, look);
+        };
+        if (n) look(n);
+        return yes;
+      };
+      const bind = (n: ts.BindingName): void => {
+        if (ts.isIdentifier(n)) {
+          const s = this.a.symbolOf(n);
+          if (s) own.add(s);
+        } else for (const e of n.elements) if (ts.isBindingElement(e)) bind(e.name);
+      };
+      const visit = (n: ts.Node): void => {
+        if (hit) return;
+        if (ts.isVariableDeclaration(n)) {
+          const list = n.parent.parent;
+          if (mentions(n.initializer) || (ts.isForOfStatement(list) && mentions(list.expression))) bind(n.name);
+        }
+        if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left) && mentions(n.right)) bind(n.left);
+        if (ts.isCallExpression(n)) {
+          const segs = this.a.ctxPath(n.expression);
+          if (segs?.length === 3 && segs[1] === "db" && DB_READS.has(segs[2]!)) {
+            // The whole chain: `ctx.db.query("t").withIndex("by_k", (q) => q.eq("k", row.k)).first()`.
+            let all: ts.Node = n;
+            while ((ts.isPropertyAccessExpression(all.parent) || ts.isCallExpression(all.parent)) && all.parent.expression === all) all = all.parent;
+            const table = mentions(all) ? undefined : shared(new Set([this.tableOf(segs[2]!, n.arguments)]), writes);
+            if (table !== undefined) hit = { read: all, table };
+          } else {
+            const g = this.a.functionOf(n.expression);
+            if (g) {
+              const passed = new Set<ts.Symbol>();
+              g.parameters.forEach((p, i) => {
+                const s = ts.isIdentifier(p.name) ? this.a.symbolOf(p.name) : undefined;
+                if (!(p.dotDotDotToken ? n.arguments.slice(i) : n.arguments.slice(i, i + 1)).some(mentions)) return;
+                if (s) passed.add(s);
+                else for (const e of (p.name as ts.BindingPattern).elements) if (ts.isBindingElement(e) && ts.isIdentifier(e.name)) passed.add(this.a.symbolOf(e.name)!);
+              });
+              run(g, new Set([...own, ...passed]));
+            }
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      if (f.body) visit(f.body);
+    };
+    const first = new Set<ts.Symbol>();
+    const params = (n: ts.BindingName): void => {
+      if (ts.isIdentifier(n)) first.add(this.a.symbolOf(n)!);
+      else for (const e of n.elements) if (ts.isBindingElement(e)) params(e.name);
+    };
+    for (const p of each.parameters) params(p.name);
+    // (A helper mapped by name with a ctx bound elsewhere has its ctx as a parameter: it is not the element.)
+    for (const s of [...first]) if (this.a.isCtx(s)) first.delete(s);
+    run(each, first);
+    return hit;
+  }
+
   private readonly laters = new Map<FnNode, Effects>();
   /** What a load does after the step it issues at the call (a direct `ctx.db` call has nothing more to do). */
   later(e: ts.Node): Effects {
@@ -559,7 +643,8 @@ export class Held {
         if (isSettle(n)) for (const a of n.arguments) merge(out, this.total(this.a.callbackOf(a) ?? a));
         else {
           const f = this.a.functionOf(n.expression);
-          if (f) merge(out, this.laterFn(f));
+          const given = f ? [f] : this.a.handedTo(n.expression);
+          if (given) for (const g of given) merge(out, this.laterFn(g));
           else if (!this.a.ctxPath(n.expression)) merge(out, this.direct(n, () => {}));
           for (const a of n.arguments) {
             const g = isFnNode(skipOuter(a)) ? undefined : this.a.callbackOf(a);
