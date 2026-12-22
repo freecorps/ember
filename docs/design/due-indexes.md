@@ -912,10 +912,12 @@ the codemod's existing call graph) is classified as:
   signature (`dueArgs`, rescheduling from `now`), a `coalesceMs` equal to the old cron's interval (the latency the app
   already accepted; at most 1 h, `.due()`'s limit), and, when the handler does I/O per row (an action, or `runAction`/`fetch` reachable), the lease
   shape of §8.2.
+  A range inside a loop over constants is one sweep per value: one index (a copy) and `.due()` each, one handler.
 - **Per-tenant schedule → due row** (`due-schedule`, `manual`). The handler iterates every row of a table (`collect`,
-  `paginate`, a `for` over a query) and, per row, schedules or runs a function with that row's id (the fan-out). The
-  suggestion: a per-tenant settings row with `next<Name>At`, `.due(...)` on it, and a handler that runs the work and
-  sets the next time from the old cron's schedule and time zone (`nextCronMatch(parseCron(schedule), now, tz)` from
+  pages it continues itself with `continueCursor`, a `for` over a query) and, per row, schedules or runs a function
+  with that row's id or the field that names the tenant (the fan-out). Tested before the read model. The suggestion: a
+  per-tenant settings row with `next<Name>At`, `.due(...)` on it, and a handler that runs the work and sets the next
+  time from the old cron's schedule and time zone (`nextCronMatch(parseCron(schedule), now, tz)` from
   `packages/server/src/cron-expr.ts`, which the package exports).
 - **Global** (everything else): kept on `System` as today (`cronJobs({ shard: "global:main" })`), listed under
   "Crons kept on global:main" with a one-line reason (no index range on `Date.now()`, a `gt` bound, a read across tables
@@ -1129,3 +1131,15 @@ Revision 8 (slice 4, the codemod), what it settled (§11):
   likely a queue, so that cron stays global and its reason names the per-tenant row as the other reading.
 - **A comparison made in code after a scan** is not matched (its direction is not read); the reason names the scan.
 - **The suggestions are code that compiles:** the test puts all of the fixture's together and runs codegen and `tsc`.
+- **A handler is read with the cron's own arguments:** one the cron does not pass is absent, so a bound that defaults to
+  the clock is the clock and a branch that needs the argument is not read. An undecided condition keeps both branches;
+  a custom builder that can add arguments leaves the missing ones undecided.
+- **A tenant needs evidence.** In a fan-out: another table holds the row's id, the function run reads another table by the
+  value, or the app reads the table one row at a time by the field. In a sweep's equality: the iterated row's own id, a
+  field with the same name on both sides, or such a one-row read. Any field of an iterated row was enough before, and a
+  table of stored states was taken for the tenants.
+- **Every row includes the pages a function continues itself;** skips in code do not make it a queue. A skip by local hour
+  becomes the next time in the row's own time zone.
+- **A retention that is a policy stays global,** per row or per tenant, also through a fan-out: `after` is a constant.
+- **No guessed default:** what was not read is a hole that does not compile, or that throws when the module loads. A cron
+  part that is not a literal (shorthand, spread, left out) reads as unknown; it read as 0, a midnight nobody wrote.
