@@ -457,15 +457,22 @@ export const expire = internalMutation({
 - **The handler makes each row not due.** A row it leaves due is retried with backoff and then parked, so a mistake shows up in `ember dev`, `ember due ls` and the dashboard instead of looping.
 - **I/O goes in a job, and the row is leased to it:** `return { leaseJob: ctx.scheduler.runAfter(0, internal.files.process, { id }) }`. [`examples/files-auth-jobs`](../../examples/files-auth-jobs) does this for stuck uploads.
 
-**Use `now`, not `Date.now()`, for the next time.** On Cloudflare the clock does not move while a handler runs, so `Date.now()` equals `now`. A row moved to `Date.now()` is still due: it is charged, and it parks.
+**Use `now`, not `Date.now()`, for the next time.** On Cloudflare the clock does not move while a handler runs, so `Date.now()` equals `now`. A row moved to `Date.now()` is still due: it is charged, and it parks. A row that comes back every hour:
 
 ```ts
-handler: (ctx, { ids, now }) => {
-  for (const id of ids) {
-    ctx.db.patch(id, { nextRunAt: Date.now() });     // still due: retried, then parked
-    ctx.db.patch(id, { nextRunAt: now + 3_600_000 }); // one hour after this delivery
-  }
-}
+// schema.ts
+reports: defineTable({ nextRunAt: v.number() })
+  .index("by_nextRunAt", ["nextRunAt"])
+  .due("nextRunAt", internal.reports.run),
+
+// reports.ts
+export const run = internalMutation({
+  args: dueArgs("reports"),
+  handler: (ctx, { ids, now }) => {
+    // One hour after this delivery. With `Date.now()` alone the row would still be due.
+    for (const id of ids) ctx.db.patch(id, { nextRunAt: now + 3_600_000 });
+  },
+});
 ```
 
 In `emberTest` the two clocks differ (`now` is the test's, `Date.now()` the host's), so the wrong version can pass there; the harness warns once when a handler writes one. For a schedule, `nextCronMatch(parseCron("0 9 * * *"), now, "UTC")` gives the next time, and a row that is days late gets one delivery, not one per day missed.

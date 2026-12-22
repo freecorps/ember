@@ -153,8 +153,9 @@ export const sweep = internalMutation({
  */
 export const countUploads = internalMutation({
   handler: (ctx) => {
-    const totals = { processing: 0, ready: 0, failed: 0 };
-    for (const u of ctx.db.query("uploads").collect()) totals[u.status]++;
+    const uploads = ctx.db.aggregate("uploads", "count_by_status"); // kept by the engine: no scan of the table
+    const count = (status: "processing" | "ready" | "failed") => uploads.get([status]).count;
+    const totals = { processing: count("processing"), ready: count("ready"), failed: count("failed") };
     const day = new Date(ctx.now).toISOString().slice(0, 10);
     const row = ctx.db.query("uploadTotals").withIndex("by_day", (q) => q.eq("day", day)).unique();
     if (row) ctx.db.patch(row._id, totals);

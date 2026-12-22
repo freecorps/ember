@@ -33,7 +33,9 @@ export default defineSchema({
       // `files.retry`. One that finished in time is outside `where`, so it wakes nothing. `batch: 1`: each upload gets a
       // job and a lease of its own, so a file whose job keeps failing is charged alone.
       .index("by_status", ["status"])
-      .due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS, batch: 1 }),
+      .due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS, batch: 1 })
+      // The number of uploads in each status, for the daily cron.
+      .aggregate("count_by_status", { by: ["status"], count: true }),
     // One row per day, written by a cron (crons.ts).
     uploadTotals: defineTable({ day: v.string(), processing: v.number(), ready: v.number(), failed: v.number() }).index("by_day", ["day"]),
   },
