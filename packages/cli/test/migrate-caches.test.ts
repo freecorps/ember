@@ -288,6 +288,77 @@ async function row(ctx: QueryCtx, key: ItemId, caches?: Caches) {
     await same(source, r.out);
   });
 
+  const MEMO = `function memo<V>(cache: Map<string, Promise<V>>, key: string, read: () => Promise<V>) {
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const p = read();
+  cache.set(key, p);
+  return p;
+}
+`;
+  const BY_DB = `const byDb = new WeakMap<object, Map<string, Promise<unknown>>>();
+async function once<T>(ctx: QueryCtx, key: string, load: () => Promise<T>): Promise<T> {
+  let entries = byDb.get(ctx.db);
+  if (!entries) {
+    entries = new Map();
+    byDb.set(ctx.db, entries);
+  }
+  const hit = entries.get(key) as Promise<T> | undefined;
+  if (hit) return hit;
+  const p = load();
+  entries.set(key, p);
+  return p;
+}
+`;
+  const CONTEXT = `${CACHES}type Context = { first: Item | null; caches: Caches };
+async function boundary(ctx: QueryCtx, id: ItemId): Promise<Context> {
+  const first = await item(ctx, id);
+  return { first, caches: ${NEW} };
+}
+async function get(ctx: QueryCtx, k: ItemId, caches: Pick<Caches, "items" | "sizes">, ns: Caches["sizes"]) {
+  if (!caches.items.has(k)) caches.items.set(k, item(ctx, k));
+  const d = await caches.items.get(k)!;
+  if (d && !ns.has(k)) ns.set(k, size(ctx, k));
+  return [d, await ns.get(k)];
+}
+async function build(ctx: QueryCtx, c: Context, ids: ItemId[]) {
+  const out = [];
+  for (const k of ids) out.push(await get(ctx, k, c.caches, c.caches.sizes));
+  return [out, c.first];
+}
+`;
+  const typed = (s: string) => s.replace("caches.items.get(k)!", "caches.items.get(k) as Item | null");
+  it.each<[string, string, string, ((s: string) => string)?]>([
+    ["a helper that is given the map and the load", q(`  const caches: Caches = ${NEW};\n  const out = [];\n  for (const k of ids) out.push(await memo(caches.items, k, async () => await item(ctx, k)));\n  return [out, await memo(caches.items, id, () => item(ctx, id)), ids.length ? await memo(caches.sizes, "n", async () => 0) : null];`), CACHES + MEMO, (s) => s.replace("if (hit)", "if (hit !== undefined)")],
+    ["the same, over results that can be undefined", q("  const cache = new Map<string, Promise<string | undefined>>();\n  const out = [];\n  for (const k of [...ids, id, id]) out.push((await memo(cache, k, () => nick(ctx, k))) ?? null);\n  return [out, cache.size];"), MEMO, (s) => s.replace("if (hit) return hit;", "if (cache.has(key)) return hit as V;").replace("(memo(cache, k, () => nick(ctx, k)))", "memo(cache, k, () => nick(ctx, k))")],
+    ["the same, for anything, kept per call by `ctx.db`", q("  const out = [];\n  for (const k of ids) out.push(await once(ctx, `i:${k}`, () => item(ctx, k)), (await once(ctx, `n:${k}`, () => nick(ctx, k))) ?? null);\n  return out;"), BY_DB, (s) => s.replace("Promise<unknown>", "unknown").replace("load: () => Promise<T>): Promise<T>", "load: () => T): T").replace("as Promise<T>", "as T").replace("if (hit) return hit;", "if (entries.has(key)) return hit as T;").replace("(once(ctx, `n:${k}`, () => nick(ctx, k)))", "once(ctx, `n:${k}`, () => nick(ctx, k))")],
+    ["a field of what an async helper returns, handed on with no variable, by parts of its type", q("  return await build(ctx, await boundary(ctx, id), ids);"), CONTEXT, (s) => typed(s).replace("Promise<Context>", "Context")],
+    ["the same, taken from a `Promise.all`", q("  const [c, d] = await Promise.all([boundary(ctx, id), item(ctx, id)]);\n  return [await build(ctx, c, ids), d];"), CONTEXT, (s) => typed(s).replace("Promise<Context>", "Context").replace("Promise.all([boundary(ctx, id), item(ctx, id)])", "[boundary(ctx, id), item(ctx, id)]")],
+    ["a result that can be undefined, asked by its value", q(`  const cache = new Map<ItemId, Promise<string | undefined>>();\n${LOAD("nick")}  return [(await load(id)) ?? null, (await load(id)) ?? null, cache.size];`), "", (s) => s.replace("if (!p) {", "if (!cache.has(key)) {").replace(/\((load\(id\))\)/g, "$1")],
+    ["the same through `??`", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  cache.set(id, nick(ctx, id));\n  return (await (cache.get(id) ?? nick(ctx, id))) ?? null;"), "", (s) => s.replace("((cache.get(id) ?? nick(ctx, id)))", "(cache.has(id) ? cache.get(id) : nick(ctx, id))")],
+    ["a result of an unknown type", q("  const cache = new Map<ItemId, Promise<any>>();\n  cache.set(id, item(ctx, id));\n  return [await (cache.get(id) ?? item(ctx, id))];"), "", (s) => s.replace("Promise<any>", "any").replace("(cache.get(id) ?? item(ctx, id))", "(cache.has(id) ? cache.get(id) : item(ctx, id))")],
+  ])("%s", async (_, body, before, edit = (s) => s) => {
+    const source = before + body;
+    const r = run(source);
+    expect(r.why).toBe("");
+    expect(r.out).toBe(edit(plain(source).replace(/Promise<(V|string \| undefined)>/g, "$1")));
+    await same(source, r.out);
+  });
+
+  it.each<[string, string, RegExp]>([
+    ["the entry may have changed before it is asked for", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  const hit = cache.get(id);\n  cache.set(id, nick(ctx, id));\n  if (hit) return await hit;\n  return await cache.get(id);"), /`hit` .*its type includes `undefined`/],
+    ["the key may have", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  let k = id;\n  const hit = cache.get(k);\n  k = ids[0]!;\n  if (hit) return await hit;\n  cache.set(k, nick(ctx, k));\n  return await cache.get(k);"), /`hit` .*its type includes `undefined`/],
+    ["a helper with the map and the load, one of whose loads is I/O", `${MEMO}${q("  const cache = new Map<string, Promise<Item | null>>();\n  return await memo(cache, id, () => item(ctx, id));")}export const g = action({ handler: async (_ctx, { u }: { u: string }) => await memo(new Map<string, Promise<string>>(), u, async () => await (await fetch(u)).text()) });\n`, /`memo` \(a\.ts:24\), which stays async because/],
+    ["a helper with the map and the load, whose failure is caught, and asked again after a write", `${MEMO}${m('  const cache = new Map<string, Promise<Item>>();\n  try {\n    await memo(cache, id, () => sure(ctx, id));\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return await memo(cache, id, () => sure(ctx, id));')}`, /in Convex `cache` keeps the failed load/],
+    ["a type taken apart by keys that are not written there", `${CACHES}type Key = "items";\nasync function get(ctx: QueryCtx, id: ItemId, caches: Pick<Caches, Key>) {\n  if (!caches.items.has(id)) caches.items.set(id, item(ctx, id));\n  return await caches.items.get(id)!;\n}\n${q(`  const caches: Caches = ${NEW};\n  return await get(ctx, id, caches);`)}`, /`Pick<Caches, Key>` \(a\.ts:26\) uses it where the analysis does not look/],
+    ["made by a factory that a record holds: the reason is that its calls are not seen", `type Run = { load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null> };\nfunction createRun(): Run {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  return {\n    load: async (ctx: QueryCtx, id: ItemId) => {\n      if (!cache.has(id)) cache.set(id, item(ctx, id));\n      return await cache.get(id)!;\n    },\n  };\n}\nconst RUNS: Record<string, () => Run> = { one: createRun };\n${q("  return await RUNS[ids[0]!]!().load(ctx, id);")}`, /`cache` \(a\.ts:26\), which stays one of Promises: it is made in `createRun` \(a\.ts:25\), which is handed over, so not every call of it can be followed\. Call it by its name/],
+  ])("negative: %s", (_, source, why) => {
+    const r = run(source);
+    expect(r.out).toBe(source);
+    expect(r.why).toMatch(why);
+    expect(r.why).not.toContain("lives as long as the isolate");
+  });
+
   const USE = "  if (!caches.items.has(id)) caches.items.set(id, item(ctx, id));\n  return await caches.items.get(id)!;";
   it.each<[string, string, RegExp]>([
     ["at module level", `${CACHES}const caches: Caches = ${NEW};\n${q(USE)}`, /it is at module level: one isolate serves several shards/],
@@ -296,8 +367,6 @@ async function row(ctx: QueryCtx, key: ItemId, caches?: Caches) {
     ["read through `[...]`", `${CACHES}${q(`  const caches: Caches = ${NEW};\n  const k = "items" as const;\n  if (!caches[k].has(id)) caches[k].set(id, item(ctx, id));\n${USE}`)}`, /`caches\[k\]` \(a\.ts:28\) uses it where the analysis does not look/],
     ["read by a method of the object", `${q("  const caches = {\n    items: new Map<ItemId, Promise<Item | null>>(),\n    get(k: ItemId) {\n      return this.items.get(k);\n    },\n  };\n  caches.items.set(id, item(ctx, id));\n  return await caches.get(id);")}`, /`this\.items` \(a\.ts:28\) uses it where the analysis does not look/],
     ["handed to code outside the project", `import { log } from "./other";\n${CACHES}${q(`  const caches: Caches = ${NEW};\n  log(caches);\n${USE}`)}`, /`log\(caches\)` \(a\.ts:28\) uses it where the analysis does not look/],
-    ["part of a type the analysis does not take apart", `${CACHES}async function get(ctx: QueryCtx, id: ItemId, caches: Pick<Caches, "items">) {\n${USE}\n}\n${q(`  const caches: Caches = ${NEW};\n  return await get(ctx, id, caches);`)}`, /`Pick<Caches, "items">` \(a\.ts:25\) uses it where the analysis does not look/],
-    ["a result that can be undefined, asked by its value", `type Caches = { nicks: Map<ItemId, Promise<string | undefined>> };\n${q("  const caches: Caches = { nicks: new Map() };\n  return await (caches.nicks.get(id) ?? nick(ctx, id));")}`, /a result can be `undefined`.*Ask `caches\.nicks\.has\(key\)`/],
     ["one Promise in a field that starts as `null`, which its load can answer too", `type Caches = { pending: Promise<Item | null> | null };\n${q("  const caches: Caches = { pending: null };\n  if (!caches.pending) caches.pending = item(ctx, id);\n  return await caches.pending;")}`, /`caches\.pending` can be `null` while nothing was loaded, and its load can answer `null` too\. Leave it `undefined` until then/],
     ["the same, given by a conditional", `type Caches = { pending?: Promise<Item | null> | null };\n${q("  const caches: Caches = {};\n  caches.pending = ids.length ? item(ctx, id) : null;\n  if (!caches.pending) return 1;\n  return await caches.pending;")}`, /`caches\.pending` can be `null` while nothing was loaded, and its load can answer `null` too\. Leave it `undefined` until then/],
     ["one Promise in a field, cleared when it ends", `type Caches = { pending?: Promise<Item | null> };\n${q("  const caches: Caches = {};\n  const p = item(ctx, id).finally(() => {\n    caches.pending = undefined;\n  });\n  caches.pending = p;\n  return await caches.pending;")}`, /the `\.finally` at a\.ts:28 changes it when a load ends/],
@@ -332,13 +401,6 @@ ${q("  return await get(ctx, id, { items: new Map() });")}`;
 
 describe("a cache that stays as it was", () => {
   it.each<[string, string, RegExp[]]>([
-    [
-      "a result that can be undefined, asked by its value",
-      q(`  const cache = new Map<ItemId, Promise<string | undefined>>();\n${LOAD("nick")}  return await load(id);`),
-      [/its type includes `undefined`/],
-    ],
-    ["the same through `??`", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  return await (cache.get(id) ?? nick(ctx, id));"), [/the cache `cache` \(a\.ts:25\)/, /a result can be `undefined`/, /Ask `cache\.has\(key\)`/]],
-    ["a result of an unknown type", q("  const cache = new Map<ItemId, Promise<any>>();\n  return await (cache.get(id) ?? item(ctx, id));"), [/what its loads return is not known/, /Ask `cache\.has\(key\)`/]],
     ["a comparison with null, which a Promise never is", q(`${NULLABLE}  if (cache.get(id) === null) return null;\n  cache.set(id, item(ctx, id));\n  return await cache.get(id)!;`), [/compares it with `null`, which it never was in Convex/]],
     ["a key that is computed where it is asked for", q(`${NULLABLE}  return await (cache.get(ids.pop()!) ?? item(ctx, id));`), [/a key that is computed there\. Put the key in a `const`/]],
     ["an entry removed when its load ends", q(`${NULLABLE}  const p = item(ctx, id).finally(() => cache.delete(id));\n  cache.set(id, p);\n  return await p;`), [/the `\.finally` at a\.ts:26 changes it when a load ends/, /remove it, the cache lives as long as the call/]],

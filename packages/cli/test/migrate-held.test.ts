@@ -73,10 +73,9 @@ describe("a. a held promise tested for whether it was started", () => {
   });
 
   it.each([
-    ["it starts as something else", '    const p = id ? item(ctx, id) : "";\n    return p ? await p : 0;', "is not a plain `null` or `undefined`"],
-    ["it starts as the left side of &&", "    const p = ids.length > 0 && item(ctx, id);\n    return p ? await p : 0;", "is not a plain `null` or `undefined`"],
+    ["another variable, which may hold nothing", "    const q = id ? maybe(ctx, id) : undefined;\n    const p = ids.length ? q : undefined;\n    if (q) await q;\n    return p ? await p : 0;", "its type includes `undefined`"],
+    ["a value that may be empty or not", '    const p = id ? maybe(ctx, id) : ids[0];\n    return p ? await p : 0;', "its type includes `undefined`"],
     ["tested under another name", "    const p = id ? item(ctx, id) : null;\n    const q = p;\n    return q ? await q : 0;", "it has another name"],
-    ["a box would hide `.then`", "    const p = id ? maybe(ctx, id) : null;\n    return p ? await p.then((d) => d?.name) : 0;", "its type includes `undefined`"],
   ])("negative: %s: manual, naming the replacement", (_, body, why) => {
     const { why: message, handler } = run("query", body, "async function maybe(ctx: QueryCtx, id: Id<\"items\">): Promise<Item | undefined> {\n  return (await ctx.db.get(id)) ?? undefined;\n}\nasync function loose(ctx: QueryCtx, id: Id<\"items\">): Promise<any> {\n  return await ctx.db.get(id);\n}\n");
     expect(handler).toContain(kept(body));
@@ -106,6 +105,13 @@ async function loose(ctx: QueryCtx, id: Id<"items">): Promise<any> {
     ["a test for the empty value it never holds", "    const p = ids.length ? item(ctx, id) : null;\n    return p === undefined ? 0 : await p;", "    const p = ids.length ? { value: item(ctx, id) } : null;\n    return p === undefined ? 0 : (p ? p.value : null);"],
     ["a declared type, `??` and `&&`", "    const p: Promise<Item | undefined> | undefined = ids.length ? maybe(ctx, id) : undefined;\n    const n = p && (await p);\n    return [n, await (p ?? item(ctx, id))];", "    const p: { value: Item | undefined } | undefined = ids.length ? { value: maybe(ctx, id) } : undefined;\n    const n = p && p.value;\n    return [n, (p ? p.value : item(ctx, id))];"],
     ["a `let`, filled when it is asked for", "    let p: Promise<Item | undefined> | undefined;\n    const get = () => (p ??= maybe(ctx, id));\n    if (ids.length) await get();\n    return [p ? 1 : 0, await get()];", "    let p: { value: Item | undefined } | undefined;\n    const get = () => (p ??= { value: maybe(ctx, id) }).value;\n    if (ids.length) get();\n    return [p ? 1 : 0, get()];"],
+    ["the left side of &&, whichever empty value it is", '    const n = ids.length && maybe(ctx, id);\n    return [n ? await n : "none", await n];', '    const n = ids.length && { value: maybe(ctx, id) };\n    return [n ? n.value : "none", (n ? n.value : n)];'],
+    ["another start that is no load", '    const p = ids.length ? maybe(ctx, id) : "";\n    return p ? await p : 0;', '    const p = ids.length ? { value: maybe(ctx, id) } : "";\n    return p ? p.value : 0;'],
+    ["a list, or a Promise of nothing, where nothing is loaded", "    const p = ids.length ? maybe(ctx, id) : Promise.resolve(undefined);\n    return p ? [await p] : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : { value: undefined };\n    return p ? [p.value] : 0;"],
+    ["a `.then` where it was started", "    const p = ids.length ? maybe(ctx, id) : null;\n    return p ? await p.then((d) => [d?.name]) : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : null;\n    return p ? ((d) => [d?.name])(p.value) : 0;"],
+    ["casts", "    const p = (ids.length ? (maybe(ctx, id) as Promise<any>) : undefined) as Promise<any> | undefined;\n    return p ? [await p] : 0;", "    const p = (ids.length ? { value: (maybe(ctx, id) as any) } : undefined) as { value: any } | undefined;\n    return p ? [p.value] : 0;"],
+    ["`ReturnType<typeof load>`", "    let p: ReturnType<typeof maybe> | undefined;\n    if (ids.length) p = maybe(ctx, id);\n    return p ? [await p] : 0;", "    let p: { value: ReturnType<typeof maybe> } | undefined;\n    if (ids.length) p = { value: maybe(ctx, id) };\n    return p ? [p.value] : 0;"],
+    ["put in a list", "    const ps: Promise<unknown>[] = [];\n    const p = ids.length ? maybe(ctx, id) : undefined;\n    if (p) ps.push(p);\n    const all = await Promise.all(ps);\n    return [all.length, p ? await p : 0];", "    const ps: unknown[] = [];\n    const p = ids.length ? { value: maybe(ctx, id) } : undefined;\n    if (p) ps.push(p.value);\n    const all = ps;\n    return [all.length, p ? p.value : 0];"],
   ])("a result that can be empty in more ways (%s): the readable form where it says the same, else a box", async (_, body, want) => {
     const { manual, handler, r } = run("query", body, LOADS);
     expect(manual).toEqual([]);
@@ -247,11 +253,6 @@ describe("d. a Promise.all of writes whose failure is caught", () => {
   });
 
   it.each<[string, string, RegExp, string?]>([
-    ["an element that goes on in a table the catch uses", '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        await ctx.db.insert("logs", { x });\n      }));\n    } catch {\n      await ctx.db.insert("logs", { failed: true });\n    }', /an element goes on after its first step, and what follows the `catch` \(a\.ts:\d+\) uses `logs` too: in Convex the two are mixed/],
-    ["the same, further on", '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        await ctx.db.insert("logs", { x });\n      }));\n    } catch {}\n    return (await ctx.db.query("logs").collect()).length;', /uses `logs` too/],
-    ["the same, in a loop around it", '    for (const id of ids)\n      try {\n        await Promise.all(ids.map(async (x) => {\n          await ctx.db.get(id);\n          await ctx.db.insert("logs", { x });\n        }));\n      } catch {}', /uses `logs` too/],
-    ["the same, in the caller", "    try {\n      await wipe(ctx, ids);\n    } catch {}\n    return (await ctx.db.query(\"logs\").collect()).length;", /uses `logs` too/, 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  await Promise.all(ids.map(async (x) => {\n    await ctx.db.delete(x);\n    await ctx.db.insert("logs", { x });\n  }));\n}\n'],
-    ["a catch that keeps an error that may not be the first in time", '    try {\n      await Promise.all(ids.map(async (x) => {\n        if (x === id) throw new Error("mine");\n        await ctx.db.delete(x);\n      }));\n    } catch (e) {\n      return String(e);\n    }', /looks at the error, which in Convex is the first in time and not the first in the list/],
     ["elements that count what they did", "    let n = 0;\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        n++;\n      }));\n    } catch {}\n    return n;", /an element changes `n\+\+` \(line \d+\)/],
     ["elements that list what they did", '    const done: string[] = [];\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        done.push(x);\n      }));\n    } catch {}\n    return done;', /an element changes `done\.push`/],
     ["elements that count what they did in a function", "    let n = 0;\n    const bump = () => {\n      n++;\n    };\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        bump();\n      }));\n    } catch {}\n    return n;", /an element changes `n\+\+`/],
@@ -267,6 +268,37 @@ describe("d. a Promise.all of writes whose failure is caught", () => {
     expect(why).toMatch(/(is|may be) caught at a\.ts:/);
     expect(why).toMatch(reason);
     expect(why).toContain("Catch per element, inside the callback, or rethrow");
+  });
+
+  it.each<[string, string, string?]>([
+    ["an element that goes on in a table the catch uses", '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        await ctx.db.insert("logs", { x });\n      }));\n    } catch {\n      await ctx.db.insert("logs", { failed: true });\n    }'],
+    ["the same, further on", '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        await ctx.db.insert("logs", { x });\n      }));\n    } catch {}\n    return (await ctx.db.query("logs").collect()).length;'],
+    ["the same, in a loop around it", '    for (const id of ids)\n      try {\n        await Promise.all(ids.map(async (x) => {\n          await ctx.db.get(id);\n          await ctx.db.insert("logs", { x });\n        }));\n      } catch {}'],
+    ["the same, in the caller", "    try {\n      await wipe(ctx, ids);\n    } catch {}\n    return (await ctx.db.query(\"logs\").collect()).length;", 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  await Promise.all(ids.map(async (x) => {\n    await ctx.db.delete(x);\n    await ctx.db.insert("logs", { x });\n  }));\n}\n'],
+    ["a catch that keeps an error that may not be the first in time", '    try {\n      await Promise.all(ids.map(async (x) => {\n        if (x === id) throw new Error("mine");\n        await ctx.db.delete(x);\n      }));\n    } catch (e) {\n      return String(e);\n    }'],
+  ])("%s: runAll, for a person to read", async (_, body, before = "") => {
+    const { manual, r } = run("mutation", body, before);
+    expect(manual).toEqual([]);
+    const out = r.outputs["a.ts"]!;
+    expect(out).toContain("runAll(ids.map((x) => () => {");
+    const review = r.findings.filter((x) => x.code === "run-all");
+    expect(review.map((x) => x.severity)).toEqual(["review"]);
+    expect(review[0]!.message).toMatch(/its failure is caught at a\.ts:\d+ and what the other elements write stays\. In Convex the elements still running went on beside the code after the `catch`, in no order to rely on; `runAll` ends every one of them before the `catch` runs, and the error it gets is the first in the order of the list/);
+    // The same rows, in the order `runAll` makes them.
+    const was = load(`${HEAD}${before}export const f = mutation({\n${kept(body)}\n});`, "f");
+    const is = load(out, "f", { "@freecorps/ember-server": { runAll } });
+    const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name, ownerId: "owners:1" })), owners: [], logs: [] };
+    const sorted = (o: Awaited<ReturnType<typeof runConvex>>) => Object.entries(o.rows).map(([t, list]) => [t, list.map((x) => JSON.stringify({ ...x, _id: 0, _creationTime: 0 })).sort()]);
+    for (const ids of [["items:a", "items:b"], ["items:x", "items:b", "items:c"], ["items:a", "items:x", "items:y"]])
+      expect(sorted(runEmber(is, { ids, id: "items:x" }, rows))).toEqual(sorted(await runConvex(was, { ids, id: "items:x" }, rows)));
+  });
+
+  it("no review where nothing can tell; a trigger is no place that catches", () => {
+    const one = run("mutation", `    try {\n      await Promise.all(${IDS});\n    } catch {}`);
+    expect(one.r.findings.filter((x) => x.code === "run-all")).toEqual([]);
+    const { r } = run("mutation", "    await ctx.db.delete(id);", 'import { Triggers } from "convex-helpers/server/triggers";\nimport type { DataModel } from "./_generated/dataModel";\nconst triggers = new Triggers<DataModel>();\ntriggers.register("items", async (ctx, change) => {\n  const rows = await ctx.db.query("logs").collect();\n  await Promise.all(rows.map((x) => ctx.db.delete(x._id)));\n});\n');
+    expect(JSON.stringify(r.outputs)).not.toContain("runAll");
+    expect(r.findings.filter((x) => /caught at/.test(x.message))).toEqual([]);
   });
 
   it("negative: caught in a caller: the helper stays, and is the root its callers name", () => {

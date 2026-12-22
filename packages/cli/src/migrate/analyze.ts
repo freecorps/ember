@@ -17,7 +17,7 @@
 
 import ts from "typescript";
 import { Caches, MODULE_WHY } from "./caches.ts";
-import { fnOf, Held, outer, type BoxPlan, type RunAll } from "./held.ts";
+import { fnOf, Held, outer, type BoxPlan, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -305,6 +305,10 @@ export function promiseText(t: ts.TypeNode | undefined): string | undefined {
   if (ts.isUnionTypeNode(t)) return t.types.map((x) => promiseText(x)).find(Boolean);
   return ts.isTypeReferenceNode(t) && PROMISE_TYPES.has(t.typeName.getText()) && t.typeArguments?.length === 1 ? t.typeArguments[0]!.getText() : undefined;
 }
+
+/** Whether `undefined` is one of the values of a type, as it is written: what `.get(key)` gives needs no cast to it. */
+const EMPTY_TYPES = new Set(["undefined", "void", "any", "unknown"]);
+const mayBeEmpty = (type: string | undefined): boolean => !!type?.split("|").some((t) => EMPTY_TYPES.has(t.trim()));
 
 /** `export default` on a declaration. */
 const isDefaultExport = (n: ts.Node): boolean => !!ts.getModifiers(n as ts.HasModifiers)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
@@ -962,13 +966,18 @@ export class Analysis {
       if (!c.mixed && c.role === "helper") c.callbacks = params;
       return;
     }
-    if (!(isAsync(fn) || promiseReturn(fn)) || this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn)) return;
+    if (!(isAsync(fn) || promiseReturn(fn) || (!fn.type && this.givesPromise(fn))) || this.actionHandlers.has(fn) || this.insideAction(fn) || this.takesAction(fn)) return;
     const shape = this.twinShape(fn);
     if (typeof shape === "string") return;
     const h = this.add(fn, "query", "helper", this.nameOf(fn));
     h.pure = true;
     h.mixed = { ...shape, param: params[0]! };
     h.callbacks = params;
+  }
+  /** Whether a function with no return type written returns a Promise, by its type. */
+  private givesPromise(fn: FnNode): boolean {
+    const s = this.checker.getSignatureFromDeclaration(fn);
+    return !!s && !!this.checker.getPropertyOfType(this.checker.getApparentType(s.getReturnType()), "then");
   }
   /** The candidate and the parameter a call to a callback parameter runs (`fn(x)` in `asyncMap(list, fn)`). */
   private callbackParam(e: ts.Expression): { c: Candidate; p: ts.ParameterDeclaration } | undefined {
@@ -1392,7 +1401,7 @@ export class Analysis {
       if (f) {
         const c = this.candidateOf(f);
         if (c) return this.sync.has(f) ? ((c.mixed && this.callbacksBlock(e, c, depth)) ?? { k: "sync" }) : { k: "promise", why: this.cascadeWhat(c), io: c.blockers.some((b) => b.io), via: c };
-        if (isAsync(f) || promiseReturn(f)) return { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } };
+        if (isAsync(f) || promiseReturn(f) || this.candidates.get(f)?.callbacks) return { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } };
         const k = this.byType(e);
         return k.k === "promise" && !this.typeless ? (this.inClass(e, f) ?? this.inFactory(e, f) ?? k) : k;
       }
@@ -1652,6 +1661,8 @@ export class Analysis {
       const p = n.parent;
       if (ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isNonNullExpression(p) || ts.isTypeAssertionExpression(p)) n = p;
       else if (ts.isConditionalExpression(p) && p.condition !== n) n = p;
+      else if (ts.isBinaryExpression(p) && p.right === n && LOGICAL.has(p.operatorToken.kind)) n = p;
+      else if (ts.isVariableDeclaration(p) && p.initializer === n && n !== call && ts.isIdentifier(p.name) && this.held.isPromise(p)) return true; // (`const p = c ? load() : Promise.resolve(null)`)
       else if (ts.isAwaitExpression(p) || ts.isReturnStatement(p)) return true;
       else if (ts.isArrowFunction(p)) return p.body === n;
       else if (this.caches.storedBy(p, n)) return true;
@@ -2139,6 +2150,10 @@ export class Analysis {
           this.find(n, "review", "return-in-try", `${c.name}: \`return ${norm(n.expression, 60)}\` inside a \`try\` with a \`catch\`: in Convex the returned Promise's rejection skipped that catch; synchronous, its error now reaches it. Check the catch should handle it`);
         } else if (ts.isVariableDeclaration(n)) {
           this.heldEdits(n, e, count);
+        } else if ((ts.isAsExpression(n) || ts.isSatisfiesExpression(n)) && promiseText(n.type) !== undefined && !this.boxed.has(n.type)) {
+          // `load(ctx) as Promise<Item>`: what it answers.
+          const k = this.classify(n.expression).k;
+          if (k === "sync" || (k === "value" && !ts.isAwaitExpression(skipOuter(n.expression)))) this.unpromise(n.type, e);
         } else if (ts.isForOfStatement(n) && n.awaitModifier) {
           e.delete(n.awaitModifier.getStart(sf), skipSpace(text, n.awaitModifier.end));
           if (this.isQueryValue(n.expression)) {
@@ -2159,6 +2174,7 @@ export class Analysis {
             if (plan) {
               e.replace(n.getStart(sf), n.arguments[0].getStart(sf), `${imp("@freecorps/ember-server", "runAll")}(`);
               this.runAllEdits(plan, e);
+              if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)} and what the other elements write stays. In Convex the elements still running went on beside the code after the \`catch\`, in no order to rely on; \`runAll\` ends every one of them before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
               count("Promise.all with a caught failure → runAll");
             } else {
               // `Promise.all(cache.values())`: the values, in an array.
@@ -2175,6 +2191,7 @@ export class Analysis {
             const plan = this.held.runAllOf(n);
             e.replace(id.getStart(sf), id.end, plan ? `${imp("@freecorps/ember-server", "runAll")}(Array.from` : "Array.from");
             if (plan) {
+              if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)}: every element ends before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
               this.runAllEdits(plan, e);
               e.insert(n.end, ")");
             }
@@ -2247,6 +2264,7 @@ export class Analysis {
     } else if (this.classifyLet(d.name, 0)?.k !== "sync" || !this.held.isPromise(d)) return;
     const plan = array ? null : this.held.slot(d);
     if (plan && typeof plan !== "string" && plan.box) return this.boxEdits(d, plan, e, count);
+    if (plan && typeof plan !== "string" && plan.has) return this.hasEdits(d, plan.has, e, count);
     if (d.type) this.unpromise(d.type, e, !!plan && typeof plan !== "string" && plan.nulls.length > 0);
     if (!plan || typeof plan === "string") return;
     const at = (n: ts.Node) => n.getStart();
@@ -2264,6 +2282,27 @@ export class Analysis {
     for (const r of plan.reads) e.replace(at(r), r.end, ts.isShorthandPropertyAssignment(r.parent) ? `${d.name.text}: ${d.name.text} ?? null` : `(${d.name.text} ?? null)`);
     count("presence test of a held Promise → === undefined");
   }
+  /** `const hit = cache.get(key); if (hit) return hit` → `if (cache.has(key)) return hit as Item`. */
+  private hasEdits(d: ts.VariableDeclaration, plan: NonNullable<SlotPlan["has"]>, e: Edits, count: (what: string) => void): void {
+    if (d.type) this.unpromise(d.type, e);
+    const name = d.name.getText();
+    const get = skipOuter(plan.get.expression) as ts.PropertyAccessExpression;
+    const text = d.getSourceFile().text;
+    const has = `${text.slice(plan.get.getStart(), get.name.getStart())}has${text.slice(get.name.end, plan.get.end)}`;
+    const cast = plan.get.parent;
+    const type = promiseText(d.type) ?? (ts.isAsExpression(cast) ? promiseText(cast.type) : undefined) ?? this.caches.typeText(this.caches.readBy(plan.get)!, plan.get);
+    // (The test no longer tells TypeScript that `hit` is there.)
+    const empty = mayBeEmpty(type) || (!type && this.caches.readBy(plan.get)!.value?.maybeUndefined);
+    const value = empty ? name : type ? `${name} as ${type}` : `${name}!`;
+    for (const t of plan.tests) e.replace(t.node.getStart(), t.node.end, `${t.missing ? "!" : ""}${has}`);
+    for (const o of plan.or) this.orEdits(o, has, type && !empty ? `(${value})` : value, e, name);
+    for (const r of plan.full) {
+      const alone = !type || empty || this.standsAlone(r);
+      e.replace(r.getStart(), r.end, `${ts.isShorthandPropertyAssignment(r.parent) ? `${name}: ` : ""}${alone ? value : `(${value})`}`);
+    }
+    count("cache.get(key) asked for presence → cache.has(key)");
+  }
+  private readonly boxed = new Set<ts.TypeNode>();
   /** `const p = c ? load() : null; p ? await p : x` → `const p = c ? { value: load() } : null; p ? p.value : x`. */
   private boxEdits(d: ts.VariableDeclaration, plan: BoxPlan, e: Edits, count: (what: string) => void): void {
     const name = d.name.getText();
@@ -2271,11 +2310,16 @@ export class Analysis {
       if (ts.isUnionTypeNode(t)) t.types.forEach(type);
       else if (ts.isParenthesizedTypeNode(t)) type(t.type);
       else if (ts.isTypeReferenceNode(t) && t.typeArguments?.length === 1) {
-        e.replace(t.getStart(), t.typeArguments[0]!.getStart(), "{ value: ");
-        e.replace(t.typeArguments[0]!.end, t.end, " }");
+        const whole = !PROMISE_TYPES.has(t.typeName.getText()); // `ReturnType<typeof load>`
+        e.replace(t.getStart(), whole ? t.getStart() : t.typeArguments[0]!.getStart(), "{ value: ");
+        e.replace(whole ? t.end : t.typeArguments[0]!.end, t.end, " }");
       }
     };
     if (d.type) type(d.type);
+    for (const t of plan.casts) {
+      this.boxed.add(t);
+      type(t);
+    }
     for (const s of plan.starts) e.rearrange(s.getStart(), s.end, ["{ value: ", [s.getStart(), s.end], " }"]);
     for (const { node, sure } of plan.reads) {
       const read = sure ? `${name}.value` : plan.empty === "undefined" ? `${name}?.value` : `(${name} ? ${name}.value : ${plan.empty === "p" ? name : "null"})`;
@@ -2293,13 +2337,13 @@ export class Analysis {
     count("presence test of a held Promise → { value }");
   }
   /** `p ?? x` → `test ? p : x`; `p ??= x` → `test ? p : (p = x)`, or as a statement `if (p === undefined) p = x`. */
-  private orEdits(n: ts.BinaryExpression, test: string, value: string, e: Edits): void {
+  private orEdits(n: ts.BinaryExpression, test: string, value: string, e: Edits, name?: string): void {
     const assigns = LOGICAL_ASSIGN.has(n.operatorToken.kind);
     const start = n.getStart();
     const right = n.right.getStart();
-    if (assigns && ts.isExpressionStatement(n.parent)) return e.replace(start, right, `if (${value} === undefined) ${value} = `);
+    if (assigns && ts.isExpressionStatement(n.parent)) return e.replace(start, right, name ? `if (!${test}) ${name} = ` : `if (${value} === undefined) ${value} = `);
     const bare = this.standsAlone(n);
-    e.replace(start, right, `${bare ? "" : "("}${test} ? ${value} : ${assigns ? `(${value} = ` : ""}`);
+    e.replace(start, right, `${bare ? "" : "("}${test} ? ${value} : ${assigns ? `(${name ?? value} = ` : ""}`);
     const close = `${assigns ? ")" : ""}${bare ? "" : ")"}`;
     if (close) e.insert(n.end, close);
   }
@@ -2350,7 +2394,7 @@ export class Analysis {
         if (!r || "why" in r) continue;
         if (r.to === "or") {
           const value = sf.text.slice(take.getStart(sf), take.end);
-          this.orEdits(r.node as ts.BinaryExpression, has(take), c.slot ? value : !c.value!.nullable ? `${value}!` : type ? `(${value} as ${type})` : `(${value} ?? null)`, e);
+          this.orEdits(r.node as ts.BinaryExpression, has(take), c.slot || c.value?.maybeUndefined || (!c.value && (!type || mayBeEmpty(type))) ? value : c.value && !c.value.nullable ? `${value}!` : type ? `(${value} as ${type})` : `(${value} ?? null)`, e);
         } else if (c.slot) e.replace(r.node.getStart(sf), r.node.end, ((test) => (this.standsAsTest(r.node) ? test : `(${test})`))(`${sf.text.slice(take.getStart(sf), take.end)} ${r.to === "missing" ? "===" : "!=="} undefined`));
         else e.replace(r.node.getStart(sf), r.node.end, `${r.to === "missing" ? "!" : ""}${has(take)}`);
         count(c.slot ? "presence test of a held Promise → === undefined" : "cache.get(key) asked for presence → cache.has(key)");
