@@ -1187,7 +1187,7 @@ class EngineImpl implements Engine {
       },
       /**
        * How far this shard's copy of a `.replicated()` (or replica) table is. Reactive through the table's rows: a
-       * query re-runs when a delivery changes them (a delivery that changes no row does not move it).
+       * query re-runs when a delivery changes them, or completes the copy (the runtime's `replicasReady`).
        */
       replicaStatus: (logical: string): ReplicaStatus => {
         const table = this.phys(scope, logical);

@@ -6,6 +6,8 @@ import {
   createMatchIndex,
   errorInfo,
   kindReceivesReplicated,
+  readReplicaStatus,
+  replicaTablesOf,
   replicatedGroupOf,
   replicatedGroups,
   replicatedTargets,
@@ -4728,6 +4730,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       toRun.push(i);
     }
 
+    const copying = this.replicasPending(batch);
     let changes: RowChange[] = [];
     let hasJobs = false;
     /** The batch wrote something the alarm depends on: jobs, `_files` rows, the outbox, `next_maint` or a due time. */
@@ -4852,6 +4855,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       l.push(o.mid);
     }
     this.publish(this.version, changes, mids);
+    if (copying.length) this.replicasReady(copying);
     if (this.touchesExternal(changes)) this.kickOutbox();
     // Jobs, `_files` rows (uploads, refcounts reaching zero) whose GC the alarm must schedule, the outbox, the hourly
     // maintenance. A commit that touched none of them cannot move the alarm (5 SQL reads saved per commit); the first
@@ -5018,7 +5022,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const ids = [...this.changedJobs];
     this.changedJobs.clear();
     if (!ids.length || (!this.queries.size && !this.gates.size)) return;
-    const changes = ids.map((id) => ({ table: JOBS_TABLE, id, before: { _id: id }, after: { _id: id } }) as unknown as RowChange);
+    this.rerunWithoutCommit(ids.map((id) => ({ table: JOBS_TABLE, id, before: { _id: id }, after: { _id: id } }) as unknown as RowChange));
+  }
+
+  /** Re-runs what read something that moved with no row change of its own: `changes` stand for it, at the same version. */
+  private rerunWithoutCommit(changes: RowChange[]): void {
     const { exact } = this.index.match(changes);
     if (!exact.size) return;
     this.memoGen++;
@@ -5034,6 +5042,39 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
     }
     this.rerun(stale, this.version, undefined, true, gates);
+  }
+
+  /** Replica sources whose copy this shard has seen complete (`replicaStatus` `ready`): no read per delivery after that. */
+  private readonly readyReplicas = new Set<string>();
+
+  /**
+   * The sources a batch delivers whose copy is not complete here yet. Empty with no live query to tell (`replicasReady`).
+   */
+  private replicasPending(batch: readonly Pending[]): string[] {
+    const out = new Set<string>();
+    for (const it of batch) {
+      if (it.fn !== REPLICA_APPLY_FN) continue;
+      const { source, snapshot } = it.args as { source?: unknown; snapshot?: { end?: unknown } };
+      if (typeof source !== "string") continue;
+      const live = this.queries.size > 0 || this.gates.size > 0;
+      if (live && !this.readyReplicas.has(source) && !this.replicaReady(source)) out.add(source);
+      // A page of a longer resync: `syncing` until its last one.
+      if (snapshot && !snapshot.end) this.readyReplicas.delete(source);
+    }
+    return [...out];
+  }
+  private replicaReady(source: string): boolean {
+    if (readReplicaStatus((sql, ...params) => this.driver.exec(sql, ...params).rows, source).state !== "ready") return false;
+    this.readyReplicas.add(source);
+    return true;
+  }
+  /**
+   * After the batch: a copy that is complete now changes what `ctx.db.replicaStatus` and `ctx.auth.user()` answer, also
+   * for a query none of whose rows came with the delivery that completed it (its last page, or an empty copy).
+   */
+  private replicasReady(pending: readonly string[]): void {
+    const tables = new Set(pending.filter((s) => this.replicaReady(s)).flatMap((s) => replicaTablesOf(this.cfg.schema.manifest, s)));
+    if (tables.size) this.rerunWithoutCommit([...tables].map((table) => ({ table, id: "", before: { _id: "", _creationTime: 0 }, after: { _id: "", _creationTime: 0 } }) as unknown as RowChange));
   }
 
   /** Every subsystem is read again on the next arm (an alarm turn, an outbox flush, a restore, a boot). */

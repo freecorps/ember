@@ -1,6 +1,9 @@
 import { describe, expect, test } from "vitest";
 import {
+  composeApp,
   createEngine,
+  defineApp,
+  defineComponent,
   defineSchema,
   defineShard,
   defineTable,
@@ -377,5 +380,25 @@ describe("ctx.auth.user()", () => {
     const plain = createEngine({ schema: base, functions: { "t:me": me }, driver: createNodeSqliteDriver() });
     plain.migrate();
     expect(code(() => plain.runQuery("t:me", {}, as("u1")))).toBe("InvalidFunction");
+  });
+
+  test("refuses a component's function, which has no table of the app's", () => {
+    const c = defineComponent({ name: "c", schema: defineSchema({ tables: { rows: defineTable({ n: v.number() }) } }), functions: { lib: { me } } });
+    const { schema: all, functions } = composeApp({ schema, functions: { t: { me } }, app: defineApp().use(c) });
+    const e = createEngine({ schema: all, functions: { ...functions, "_ember:replicaApply": replicaApplyFunction(() => all.manifest) }, driver: createNodeSqliteDriver(), shardName: () => "org:acme" });
+    e.migrate();
+    deliver(e as never);
+    expect(e.runQuery("t:me", {}, as("u1")).value).toMatchObject({ name: "Ana" });
+    const name = [...Object.keys(functions)].find((f) => f.endsWith("lib:me"))!;
+    expect(() => e.runQuery(name, {}, as("u1"))).toThrow(/a component takes the user as an argument/);
+  });
+
+  test("finds a user with a numeric id (the token's subject is text)", () => {
+    const numeric = withReplicas(base, [{ ...user, idType: "number" }]);
+    const e = createEngine({ schema: numeric, functions: { "_ember:replicaApply": replicaApplyFunction(() => numeric.manifest), "t:me": me }, driver: createNodeSqliteDriver(), shardName: () => "org:acme" });
+    e.migrate();
+    e.runMutation("_ember:replicaApply", { source: "auth", snapshot: { id: "s1", first: true, rows: [{ table: "auth:user", id: 7, doc: { name: "Ana" } }], end: { cut: 1 } } });
+    expect(e.runQuery("t:me", {}, as("7")).value).toMatchObject({ id: 7, name: "Ana" });
+    expect(e.runQuery("t:me", {}, as("8")).value).toBeNull();
   });
 });
