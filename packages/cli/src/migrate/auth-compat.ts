@@ -294,10 +294,11 @@ function copyParts(copies: boolean): Record<CopyPart, Block> {
  */
 export function authCommands<M extends keyof MutationCtx["authCommands"]>(ctx: MutationCtx, model: M): MutationCtx["authCommands"][M] {
   const commands = ctx.authCommands[model];
-  const named = (where: { field: string; value: unknown }[]) => Object.fromEntries(where.map((w) => [w.field, w.value]));
+  // What a row must be to match: plain equalities only, and none of them where the list has an OR.
+  const named = (where: { field: string; value: unknown; operator?: string; connector?: string }[]) => Object.fromEntries(where.some((w) => w.connector === "OR") ? [] : where.filter((w) => (w.operator ?? "eq") === "eq").map((w) => [w.field, w.value]));
   const allowed: MutationCtx["authCommands"][M] = {
     create: (data, options) => (assertMayWrite(ctx, model, data, data), commands.create(data, options)),
-    update: (where, data, options) => (assertMayWrite(ctx, model, named(where), data), commands.update(where, data, options)),
+    update: (where, data, options) => (assertMayWrite(ctx, model, model === "member" && "userId" in data ? {} : named(where), data), commands.update(where, data, options)),
     delete: (where, options) => (assertMayWrite(ctx, model, named(where)), commands.delete(where, options)),
     deleteMany: (where, options) => (assertMayWrite(ctx, model, named(where)), commands.deleteMany(where, options)),
   };

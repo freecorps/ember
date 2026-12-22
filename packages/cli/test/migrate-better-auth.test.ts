@@ -153,6 +153,25 @@ describe("the fixture app: a local install with organizations", () => {
     expect(await send("organization", "update", id("acme"), { slug: "new" })("org:acme")).toEqual(refused);
     expect(await send("user", "update", id("u1"), { banned: true })("org:acme")).toEqual(refused);
     expect(await send("session", "deleteMany", id("u1", "userId"))("org:acme")).toEqual(refused);
+    expect(await send("member", "update", id("m1"), { role: "admin" })("org:acme")).toEqual(sent);
+    expect(await send("member", "update", id("m1"), { userId: "u2" })("org:acme")).toEqual(refused);
+  });
+
+  it("only a plain equality that every row must meet names the row a mutation writes", async () => {
+    const { authCommands } = (await import(pathToFileURL(join(out, "authCompat.ts")).href)) as { authCommands: (ctx: unknown, model: string) => Record<string, (...a: unknown[]) => unknown> };
+    const issued: unknown[] = [];
+    const command = (...a: unknown[]) => issued.push(a);
+    const none = { withIndex: () => none, first: () => null };
+    const member = authCommands({ shard: "org:acme", db: { query: () => none }, authCommands: { member: { update: command, delete: command, deleteMany: command } } }, "member");
+    const own = { field: "organizationId", value: "acme" };
+    const other = { field: "id", value: "m9" };
+    for (const where of [[{ ...own, operator: "ne" }], [{ ...own, operator: "in", value: ["acme"] }], [{ ...own, connector: "OR" }, { ...other, connector: "OR" }], [own, { ...other, connector: "OR" }]]) {
+      for (const op of ["delete", "deleteMany"]) expect(() => member[op]!(where)).toThrow(expect.objectContaining({ code: "WrongShard" }));
+      expect(() => member.update!(where, { role: "admin" })).toThrow(expect.objectContaining({ code: "WrongShard" }));
+    }
+    expect(issued).toEqual([]);
+    member.deleteMany!([{ ...own, operator: "eq", connector: "AND" }]);
+    expect(issued).toHaveLength(1);
   });
 
   it("its action helpers never take another organization's row for no row", async () => {
