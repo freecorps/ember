@@ -60,6 +60,12 @@ export class TurnGuard {
     if (this.made !== "no") this.made = "yes";
   }
 
+  /** The savepoint at `depth` was released: what it opened and created is its parent's now, and only the parent's rollback undoes it. */
+  released(depth: number): void {
+    if (this.open >= depth) this.open = depth - 1;
+    if (typeof this.made === "number" && this.made >= depth) this.made = depth - 1;
+  }
+
   /** The transaction or savepoint at `depth` rolled back, with what was written in it. */
   rolledBack(depth: number): void {
     if (this.open >= depth) this.open = 0;

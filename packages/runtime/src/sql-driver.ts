@@ -181,6 +181,7 @@ export class DoSqlDriver implements SqlDriver {
       });
       if (CUT_TEST_FLAG && cut) throw cut;
       if (this.depth === 0) this.guard.committed();
+      else this.guard.released(this.depth + 1);
       return out;
     } catch (e) {
       this.guard.rolledBack(this.depth + 1);

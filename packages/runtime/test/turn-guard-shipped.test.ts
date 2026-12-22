@@ -4,6 +4,7 @@
 // stops every write turn at every write is test/turn-guard.test.ts (the `cut` project).
 import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { seededRandom } from "@freecorps/ember-server";
 import { CUT_TEST_FLAG } from "../src/cut-test.ts";
 import { forgetVerifiedInIsolate, type Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
@@ -112,6 +113,100 @@ describe("the driver's guard", () => {
     expect(out).toEqual({ inSavepoint: 1, flag: true, reopened: 1, after: null, stillOpen: 1, flagOutside: true, rolledBack: null, next: 1, rows: [1, 2, 4], end: null });
   });
 
+  // A released savepoint's writes belong to its parent, the guard's opening and its tables among them: a later savepoint
+  // that rolls back takes neither away.
+  describe("a savepoint that opened the guard is released, then a sibling rolls back", () => {
+    const boom = () => {
+      throw new Error("boom");
+    };
+    const write = (d: DoSqlDriver, v: number) => d.exec("INSERT INTO t VALUES (?)", v);
+    const failing = (d: DoSqlDriver, fn = () => void write(d, 99)) => {
+      try {
+        d.transaction(() => (fn(), boom()));
+      } catch {
+        // caught by the caller, as a mutation that catches its nested one
+      }
+    };
+    const cases: Record<string, (d: DoSqlDriver) => void> = {
+      "no write after it": (d) => (d.transaction(() => void write(d, 1)), failing(d)),
+      "a write after it": (d) => (d.transaction(() => void write(d, 1)), failing(d), void write(d, 1)),
+      "three levels": (d) => {
+        d.transaction(() => {
+          d.transaction(() => void write(d, 1));
+          failing(d, () => d.transaction(() => void write(d, 98)));
+        });
+        failing(d);
+      },
+    };
+    for (const [name, body] of Object.entries(cases)) {
+      for (const made of [false, true]) {
+        it(`${name}, the guard's tables ${made ? "there" : "made in it"}: it commits`, async () => {
+          const out = await withDriver(`release-${name}-${made}`, (d, open) => {
+            if (made) d.transaction(() => void write(d, 0));
+            d.transaction(() => {
+              body(d);
+              expect(d.guard.isOpen).toBe(open() === 1);
+            });
+            return { open: open() ?? null, bad: [...new Set(d.exec("SELECT v FROM t").rows.map((r) => r.v))] };
+          });
+          expect(out).toEqual({ open: null, bad: made ? [0, 1] : [1] });
+        });
+      }
+    }
+
+    it("random nested savepoints: the flag is the row's state after every step, and a transaction that ends well commits", async () => {
+      const rng = seededRandom(493);
+      const out = await withDriver("random", (d, stored) => {
+        const isOpen = () => {
+          try {
+            return stored() === 1;
+          } catch {
+            return false; // its tables were rolled back
+          }
+        };
+        let kept = 0;
+        const seen = { commits: 0, rollbacks: 0, savepoints: 0 };
+        for (let run = 0; run < 400; run++) {
+          if (rng() < 0.2) {
+            // As a new shard: the tables are made again, wherever the first write is.
+            d.exec("DROP TABLE IF EXISTS _ember_guard");
+            d.exec("DROP TABLE IF EXISTS _ember_never");
+            d.guard.known(false);
+          }
+          /** Writes that stay if this level is released. */
+          const level = (depth: number): number => {
+            let mine = 0;
+            for (let n = Math.floor(rng() * 5); n > 0; n--) {
+              const r = rng();
+              if (r < 0.4) (write(d, 1), mine++);
+              else if (r < 0.9 && depth < 4) {
+                seen.savepoints++;
+                try {
+                  mine += d.transaction(() => level(depth + 1));
+                } catch (e) {
+                  if ((e as Error).message !== "boom") throw e;
+                }
+              }
+              if (d.guard.isOpen !== isOpen()) throw new Error(`run ${run}, depth ${depth}: the flag says ${d.guard.isOpen}, the row ${isOpen()}`);
+            }
+            return rng() < 0.3 ? boom() : mine;
+          };
+          try {
+            kept += d.transaction(() => level(1));
+            seen.commits++;
+          } catch (e) {
+            if ((e as Error).message !== "boom") throw e;
+            seen.rollbacks++;
+          }
+          if (d.guard.isOpen || isOpen()) throw new Error(`run ${run}: open after its end`);
+        }
+        return { ...seen, kept, rows: d.exec("SELECT COUNT(*) AS n FROM t").rows[0]!.n };
+      });
+      expect(out.rows).toBe(out.kept);
+      expect(Math.min(out.commits, out.rollbacks, out.savepoints)).toBeGreaterThan(50);
+    });
+  });
+
   it("DDL, renames, cascades and FTS5 run under an open guard", async () => {
     const out = await withDriver("ddl", (d) =>
       d.transaction(() => {
@@ -132,6 +227,25 @@ describe("the driver's guard", () => {
     );
     expect(out).toEqual({ t: [{ v: 1 }], c: [], f: [{ body: "hello world" }] });
   });
+});
+
+describe("a group whose first mutation succeeds and whose last one fails", () => {
+  // Without a change record or a dedup row, nothing writes after the failed one's savepoint: the guard its predecessor
+  // opened, in a savepoint of its own, still has to be closed.
+  const mutate = (i: Inner, shard: string, fn: string, args: unknown) => (i as unknown as Shard).mutation(shard, fn, args as never, null, true);
+  for (const [name, fn, args, table] of [["writes no document", "files:generate", {}, "_files"], ["writes one", "messages:send", { channel: "g", body: "ok" }, "messages"]] as const) {
+    it(`commits when the first ${name}`, async () => {
+      const shard = `guard:group-${table}`;
+      const r = await inside(shard, async (i, s) => {
+        const out = await Promise.all([mutate(i, shard, fn, args), mutate(i, shard, "messages:send", { channel: "g", body: "fail" })]);
+        await s.storage.sync();
+        return out.map((o) => (o as { ok: boolean }).ok);
+      });
+      expect(r).toEqual([true, false]);
+      await evictDurableObject(shardStub(shard));
+      expect(await inside(shard, (_i, s) => s.storage.sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).toArray())).toEqual([{ n: 1 }]);
+    });
+  }
 });
 
 describe("a stored open guard", () => {
