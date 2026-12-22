@@ -78,28 +78,91 @@ export function resolveModule(files: ReadonlySet<string>, from: string, spec: st
   return undefined;
 }
 
-/** `process`, `globalThis` or `import.meta`, however it is read. */
-function readsPlatform(n: ts.Node): boolean {
-  if (ts.isMetaProperty(n)) return true;
-  if (ts.isIdentifier(n) && (n.text === "process" || n.text === "globalThis") && (n.parent as { name?: ts.Node }).name !== n) return true;
-  return ts.forEachChild(n, readsPlatform) ?? false;
+/** What the modules ember/auth.config.ts imports use of the platform. */
+export interface ModuleReads {
+  /** The variables each file reads, through `process.env` or the module-level `env`. */
+  env: Map<string, Set<string>>;
+  /** Why one of them cannot run in the Auth Durable Object. */
+  why?: string;
+}
+
+/** A variable only Convex sets (or, for `NODE_ENV`, that a deploy's build replaces). */
+const convexOnly = (name: string): boolean => name === "NODE_ENV" || name.startsWith("CONVEX_");
+const GENERATED = /(^|\/)_generated(\/|$)/;
+const GENERATED_SERVER = /^\.{1,2}\/(.*\/)?_generated\/server(\.js|\.ts)?$/;
+
+/** The name `x.NAME` or `x["NAME"]` reads; undefined when it is computed, or `x` is used in any other way. */
+function readOf(x: ts.Node): { name: string; node: ts.Expression } | undefined {
+  const p = x.parent;
+  const name = ts.isPropertyAccessExpression(p) && p.expression === x ? p.name.text : ts.isElementAccessExpression(p) && p.expression === x && ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : undefined;
+  if (name === undefined) return undefined;
+  const by = p.parent;
+  const written = (ts.isBinaryExpression(by) && by.left === p && by.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && by.operatorToken.kind <= ts.SyntaxKind.LastAssignment) || ts.isDeleteExpression(by);
+  return written ? undefined : { name, node: p as ts.Expression };
+}
+
+/** The local name of the module-level `env` an import of `_generated/server` brings, when that is all it brings. */
+function envImport(st: ts.ImportDeclaration): string | undefined {
+  const named = st.importClause?.namedBindings;
+  if (!GENERATED_SERVER.test((st.moduleSpecifier as ts.StringLiteral).text) || st.importClause!.name || !named || !ts.isNamedImports(named)) return undefined;
+  const values = st.importClause!.isTypeOnly ? [] : named.elements.filter((s) => !s.isTypeOnly);
+  return values.length === 1 && (values[0]!.propertyName ?? values[0]!.name).text === "env" ? values[0]!.name.text : undefined;
 }
 
 /**
- * A module that is plain code: it and what it imports use neither Convex nor `_generated`, nor (for `config`) read
- * `process.env`, which codegen evaluates without the app's variables. `read` gives a file's text.
+ * The variables a module reads, or why it cannot run in the Auth Durable Object. There, `process.env.NAME` and the
+ * module-level `env.NAME` have the Worker's variables (packages/cli/test/auth-module-env.test.ts); `CONVEX_*` and
+ * `NODE_ENV` are not what they were, and any other use of the platform is not known to work.
  */
-export function plainModule(files: ReadonlySet<string>, file: string, read: (f: string) => string, config: boolean, seen = new Set<string>()): boolean {
+function variablesOf(sf: ts.SourceFile): { names: Set<string>; why?: string } {
+  const names = new Set<string>();
+  const locals = new Set(sf.statements.flatMap((st) => (ts.isImportDeclaration(st) ? (envImport(st) ?? []) : [])));
+  let why: string | undefined;
+  const bad = (n: ts.Node): void => void (why ??= `\`${n.getText(sf).replace(/\s+/g, " ").slice(0, 60)}\` (line ${sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1})`);
+  const read = (x: ts.Node): void => {
+    const r = readOf(x);
+    if (!r || convexOnly(r.name)) bad(r?.node ?? x.parent);
+    else names.add(r.name);
+  };
+  const visit = (n: ts.Node): void => {
+    if (why || ts.isImportDeclaration(n) || ts.isTypeNode(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
+    if (ts.isMetaProperty(n)) return bad(n);
+    if (ts.isPropertyAccessExpression(n) && n.name.text === "env" && ts.isIdentifier(n.expression) && n.expression.text === "process") return read(n);
+    const key = ts.isIdentifier(n) && (n.parent as { name?: ts.Node }).name === n && !ts.isShorthandPropertyAssignment(n.parent) && !ts.isExportSpecifier(n.parent);
+    if (ts.isIdentifier(n) && !key) {
+      if (n.text === "process" || n.text === "globalThis") return bad(n.parent);
+      if (locals.has(n.text)) return read(n);
+    } else if (key && locals.has((n as ts.Identifier).text) && !ts.isPropertyAccessExpression(n.parent) && !ts.isPropertyAssignment(n.parent)) return bad(n.parent); // another `env`
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return why ? { names, why } : { names };
+}
+
+/**
+ * A module that is plain code: it and what it imports use neither Convex nor `_generated`, but, for `config`
+ * (ember/auth.config.ts), the variables of `variablesOf`, which `reads` collects. `read` gives a file's text.
+ */
+export function plainModule(files: ReadonlySet<string>, file: string, read: (f: string) => string, config: ModuleReads | null, seen = new Set<string>()): boolean {
   if (seen.has(file)) return true;
   seen.add(file);
   if (!/\.(ts|tsx|js|mjs)$/.test(file)) return false;
   const text = read(file);
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-  if (config && readsPlatform(sf)) return false;
+  if (config) {
+    const v = variablesOf(sf);
+    if (v.why) config.why ??= `${file} has ${v.why}`;
+    if (v.why) return false;
+    if (v.names.size) config.env.set(file, v.names);
+  }
   for (const st of sf.statements) {
     if (!(ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) || !st.moduleSpecifier) continue;
     const m = (st.moduleSpecifier as ts.StringLiteral).text;
-    if (CONVEX.test(m) || BETTER_AUTH_PKG.test(m) || /(^|\/)_generated(\/|$)/.test(m)) return false;
+    if (config && ts.isImportDeclaration(st) && envImport(st) !== undefined) continue;
+    if (CONVEX.test(m) || BETTER_AUTH_PKG.test(m) || GENERATED.test(m)) {
+      if (config) config.why ??= `${file} imports ${m}`;
+      return false;
+    }
     if (!m.startsWith(".")) continue;
     const to = resolveModule(files, file, m);
     if (!to || !plainModule(files, to, read, config, seen)) return false;
@@ -165,6 +228,8 @@ export class AuthConfigWriter {
   private readonly ember: string[] = [];
   private readonly plugins: Plugins = { organization: false, unknown: [], teams: false, roles: false, calls: new Map() };
   private usesEnv = false;
+  /** The variables the modules it imports read by themselves, by file. */
+  private readonly moduleEnv = new Map<string, Set<string>>();
   private readonly envSeen = new Set<ts.Node>();
   private usesNotPorted = false;
   /** The statement that changes a constant after it is made, if any (better-auth.ts looks in every file). */
@@ -385,6 +450,12 @@ export class AuthConfigWriter {
       let decl: ts.Node = d;
       while (!ts.isImportDeclaration(decl)) decl = decl.parent;
       const m = (decl.moduleSpecifier as ts.StringLiteral).text;
+      if (envImport(decl) === id.text) {
+        const r = readOf(id);
+        if (!r || convexOnly(r.name)) return `\`${this.short(r?.node ?? id.parent)}\``;
+        need.imports.set("./_generated/server", new Set([id.text === "env" ? "env" : `env as ${id.text}`]));
+        return null;
+      }
       if (BETTER_AUTH_PKG.test(m) || CONVEX.test(m) || m.includes("_generated")) return `\`${id.text}\` (${m})`;
       // Through an alias of tsconfig.json, a module of the project is one all the same.
       const file = m.startsWith(".") ? undefined : this.a.checker.getSymbolAtLocation(decl.moduleSpecifier)?.declarations?.[0]?.getSourceFile().fileName;
@@ -392,7 +463,8 @@ export class AuthConfigWriter {
       const local = m.startsWith(".") ? m : path && (path.startsWith(".") ? path : `./${path}`).replace(/\.\w+$/, "");
       if (local !== undefined) {
         const to = resolveModule(this.files, this.rel, local);
-        if (!to || !plainModule(this.files, to, this.read, true)) return `\`${id.text}\` (${m})`;
+        const reads: ModuleReads = { env: new Map() };
+        if (!to || !plainModule(this.files, to, this.read, reads)) return `\`${id.text}\` (${m})${reads.why ? `: ${reads.why}` : ""}`;
         const value = this.a.declOf(id);
         const change = value && ts.isVariableDeclaration(value) ? this.changed(value) : undefined;
         if (change && change.getSourceFile() !== value!.getSourceFile()) return `\`${id.text}\` (${m}), which ${this.a.where(change)} changes`;
@@ -521,7 +593,15 @@ export class AuthConfigWriter {
     if (this.blocked(n, need, new Set())) return false;
     for (const m of need.imports.keys()) {
       const file = m.startsWith(".") ? resolveModule(this.files, "auth.config.ts", m) : undefined;
-      if (file) this.modules.add(file);
+      if (!file) continue;
+      this.modules.add(file);
+      const reads: ModuleReads = { env: new Map() };
+      plainModule(this.files, file, this.read, reads);
+      for (const [f, names] of reads.env) {
+        if (this.moduleEnv.has(f)) continue;
+        this.moduleEnv.set(f, names);
+        this.dropped.push({ node: n, message: `ember/auth.config.ts imports ${f}, which reads ${[...names].sort().map((x) => `\`${x}\``).join(", ")} of the environment by itself: the Auth Durable Object has the Worker's variables there too. Set each one (\`ember env set\`)` });
+      }
     }
     for (const [m, specs] of need.imports) for (const s of specs) this.need.imports.set(m, (this.need.imports.get(m) ?? new Set()).add(s));
     for (const d of need.decls) {
@@ -614,7 +694,8 @@ export class AuthConfigWriter {
     }
     const decls = [...this.need.decls].sort((x, y) => x.pos - y.pos).map((d) => this.dedent(this.e.renderWith(d.getStart(this.sf), d.end, []).replace(/^export /, ""), this.indentOf(d.getStart(this.sf))));
     const closed = this.closed.map((what) => `notPorted(${JSON.stringify(what)});`);
-    const factory = this.usesEnv || decls.length > 0 || closed.length > 0;
+    const moduleEnv = this.moduleEnv.size > 0 || this.need.imports.has("./_generated/server");
+    const factory = this.usesEnv || moduleEnv || decls.length > 0 || closed.length > 0;
     let body = this.dedent(this.e.renderWith(options.getStart(this.sf), options.end, []), this.indentOf(options.end - 1));
     const settings = [...(organization ? [`replicate: { ${this.replicate(indexes)} }`] : []), ...this.ember];
     const note = organization ? "  // Better Auth's organization tables, copied read-only into each organization's shard (`auth:member`, …).\n" : "";
@@ -625,9 +706,19 @@ export class AuthConfigWriter {
     else {
       const env = [...decls, body].some((t) => /(^|[^.\w$])env(?![\w$:])/.test(t)) ? "authEnv" : "env";
       const pad = (s: string) => s.replace(/\n(?=[^\n])/g, "\n  ");
-      out.push(`export default defineAuth((${this.usesEnv ? env : ""}) => {`, ...(this.usesEnv ? [`  const ${this.vars} = ${env} as Record<string, string | undefined>;`] : []), ...decls.map((d) => `  ${pad(d)}`), ...closed.map((c) => `  ${c}`), `  return ${pad(body)};`, "});");
+      out.push(`export default defineAuth((${this.usesEnv || moduleEnv ? env : ""}) => {`, ...(moduleEnv ? this.populated(env) : []), ...(this.usesEnv ? [`  const ${this.vars} = ${env} as Record<string, string | undefined>;`] : []), ...decls.map((d) => `  ${pad(d)}`), ...closed.map((c) => `  ${c}`), `  return ${pad(body)};`, "});");
     }
     return `${out.join("\n")}\n`;
+  }
+  /** Throws in a Worker where the variables that modules read by themselves are missing: an option would change silently. */
+  private populated(env: string): string[] {
+    const files = [...this.moduleEnv.keys()].sort();
+    return [
+      `  // ${files.length ? `${files.join(", ")} ${files.length > 1 ? "read" : "reads"}` : "The options read"} the environment outside this function, which a Worker has from compatibility date 2025-04-01.`,
+      `  if (${env}.EMBER_PROJECT !== undefined && process.env.EMBER_PROJECT === undefined) {`,
+      '    throw new Error("ember/auth.config.ts needs \\"compatibilityDate\\" 2025-04-01 or later in ember.json: before it, a module reads no variable as it loads");',
+      "  }",
+    ];
   }
   private replicate(indexes: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>): string {
     const of = (m: string) => {

@@ -260,15 +260,16 @@ describe("tsconfig paths", () => {
     expect(copy).toContain('import { plain } from "../../../lib/plain";');
   });
 
-  it("Better Auth's options read an aliased module as the app's: one that reads process.env is not carried", () => {
+  it("Better Auth's options read an aliased module as the app's: one that reads what only Convex sets is not carried", () => {
     const options = 'import { createClient } from "@convex-dev/better-auth";\nimport { betterAuth } from "better-auth";\nimport { components } from "./_generated/api";\nimport { NAME } from "@/shared/brand";\nexport const authComponent = createClient(components.betterAuth);\nexport const createAuth = (ctx: any) => betterAuth({ appName: NAME, database: authComponent.adapter(ctx), emailVerification: { sendOnSignUp: NAME === "x" } });\n';
     const run = (brand: string) => convert({ "tsconfig.json": tsconfig, "convex/convex.config.ts": CONFIG, "convex/auth.ts": options, "shared/brand.ts": brand }).outputs["auth.config.ts"]!;
     expect(run('export const NAME = "x";\n')).toContain('import { NAME } from "../shared/brand";');
-    const closed = run('export const NAME = process.env.NAME ?? "x";\n');
+    expect(run('export const NAME = process.env.NAME ?? "x";\n')).toContain("../shared/brand.ts reads the environment");
+    const closed = run('export const NAME = process.env.CONVEX_SITE_URL ?? "x";\n');
     expect(closed).not.toContain("shared/brand");
     expect(closed).toContain("notPorted(");
     // Through a barrel, what it names is another package's: it is the barrel that would be imported.
-    expect(run('export { version as NAME } from "typescript";\nexport const at = process.env.AT;\n')).toContain("notPorted(");
+    expect(run('export { version as NAME } from "typescript";\nexport const at = process.env.CONVEX_CLOUD_URL;\n')).toContain("notPorted(");
   });
 
   it("negative: an alias that names nothing is a manual item; one into another package is that package's", () => {
