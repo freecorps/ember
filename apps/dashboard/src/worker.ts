@@ -107,6 +107,10 @@ const SQL_ROWS_MAX = 5000;
 const SQL_PARAMS_MAX = 100;
 /** Keys (orphans) or ids (stuck rows) per storage cleanup write: the runtime's ORPHAN_DELETE_MAX. */
 const ORPHAN_KEYS_MAX = 100;
+/** A `.due()` index's table (a component's is `rl$buckets`) or its name, as `GET /api/due` lists them. */
+const DUE_NAME = /^[A-Za-z_][A-Za-z0-9_$]{0,199}$/;
+/** Ids per `due/retry` (the runtime's DUE_PARKED_PAGE). */
+const DUE_IDS_MAX = 500;
 /** An R2 object key as the listing shows it (Ember keys are `f/<b64url shard>/<sha256>` and `t/<b64url shard>/<id>`). */
 const OBJECT_KEY = /^[\x21-\x7e]{1,512}$/;
 /** `data/list` arguments of admin API level 16 (`id`, range bounds, `search`): older runtimes would ignore them. */
@@ -845,6 +849,36 @@ export const ROUTES: Route[] = [
         args: { fn, fields: Object.keys(args as Record<string, unknown>).slice(0, 50) },
         confirm: fn,
         run: async (c, t) => pass(await projectAdmin(c.env, t, "/api/_ember/jobs/run", c.fetch, { method: "POST", body: { shard: s.shard, fn, args } }), t, "jobs/run"),
+      };
+    },
+  },
+  adminGet("/api/due", "due", ["shard"], "a shard's `.due()` indexes: next due time, rows due now, retrying, leased and parked, whether each is halted or held"),
+  adminGet("/api/due/parked", "due/parked", ["shard", "table", "index", "cursor", "limit"], "a page of one due index's parked rows (id, due time, attempts, last error)"),
+  {
+    method: "POST",
+    path: "/api/due/retry",
+    role: "admin",
+    action: "due.retry",
+    destructive: false,
+    feature: "due/retry",
+    summary: "deliver parked rows of a due index again, with fresh attempts: 1 to 500 ids, or every parked row without `ids`",
+    plan(b) {
+      const s = bodyScope(b, true);
+      if (s instanceof Response) return s;
+      const table = str(b.table);
+      const index = str(b.index);
+      if (!DUE_NAME.test(table) || !DUE_NAME.test(index)) return err(400, "bad_request", "table and index: a due index, as GET /api/due lists it");
+      // `ids` left out means every parked row: a malformed one is refused, never read as absent.
+      const ids = b.ids === undefined ? null : Array.isArray(b.ids) ? (b.ids as unknown[]) : [];
+      if (ids && (!ids.length || ids.length > DUE_IDS_MAX || !ids.every((i): i is string => typeof i === "string" && DOC_ID.test(i)))) return err(400, "bad_request", `ids: 1 to ${DUE_IDS_MAX} row ids (leave it out for every parked row)`);
+      const unique = ids && [...new Set(ids)];
+      const at = `${table}.${index}`;
+      return {
+        ...s,
+        target: unique?.length === 1 ? `${at} ${String(unique[0])}` : at,
+        args: { table, index, ...(unique ? { count: unique.length, ids: unique.slice(0, 20) } : { all: true }) },
+        confirm: at,
+        run: async (c, t) => pass(await projectAdmin(c.env, t, "/api/_ember/due/retry", c.fetch, { method: "POST", body: { shard: s.shard, table, index, ...(unique ? { ids: unique } : {}) } }), t, "due/retry"),
       };
     },
   },

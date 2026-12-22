@@ -143,6 +143,8 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
   const calls: string[] = [];
   /** Stuck rows of `org:pages` queued for GC (gone from later listings). */
   const stuckGone = new Set<string>();
+  /** Parked rows of `sessions.by_expiresAt` on `global:main`, two pages of them; a retry takes them out. */
+  let parkedRows = Array.from({ length: 51 }, (_, i) => `sessions_p${String(i).padStart(2, "0")}`);
   /** Writes held until released (`@lab/lib:add` with label "slow"): a write in flight. */
   const held: Array<() => void> = [];
   const svc = {
@@ -182,6 +184,12 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
         if (p === "keys/rotate") return json({ ok: true, kids: ["k1", "k2"] });
         if (p === "auth/revoke") return json({ ok: true, value: { revoked: body.sessionId ? 1 : 2, sockets: 3, shards: (body.shards as unknown[]).length } });
         if (p === "jobs/cancel" || p === "jobs/run" || p === "crons/run") return json({ ok: true, value: "job_new" });
+        if (p === "due/retry") {
+          const ids = body.ids as string[] | undefined;
+          const before = parkedRows.length;
+          parkedRows = ids ? parkedRows.filter((id) => !ids.includes(id)) : [];
+          return json({ ok: true, value: { retried: before - parkedRows.length } });
+        }
         if (p === "files/delete") return json({ ok: true, value: { deleted: url.searchParams.get("id") } });
         if (p === "run") {
           const as = body.as as { subject: string } | undefined;
@@ -216,7 +224,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
       if (p === "capabilities" && state.userShards?.capsDown) return json({ ok: false, error: { code: "internal", message: "capabilities unavailable" } }, 500);
       if (p === "capabilities") {
         if (o.legacy) return json({ ok: false, error: { code: "not_found", message: "not found" } }, 404);
-        return json({ ok: true, level: 3, features: ["capabilities", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons", ...(state.userShards?.old ? [] : ["auth/users-cursor"])], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
+        return json({ ok: true, level: 3, features: ["capabilities", "status", "data", "crons", "inspect", "bookmarks", "bookmark", "restore", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "due", "due/parked", "due/retry", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "dashboards/embed", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "metrics/singletons", ...(state.userShards?.old ? [] : ["auth/users-cursor"])], auth: !state.authFrom, ...(state.authFrom ? { authFrom: state.authFrom } : {}), files: true, system: true, ...(state.directory ? { directory: { layout: state.directory, n: state.directory === "buckets" ? 32 : null, protocol: 1, gen: 0, born: state.directory === "buckets", instance: null } } : {}) });
       }
       if (p === "dashboards") return json({ ok: true, dashboards: o.legacy ? [] : [POOL_SPEC, LAB_SPEC] });
       if (p === "dashboards/embed") {
@@ -269,6 +277,25 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
             "global:main": { enabled: true, journal: 0, seq: 77, targets: [target({ target: "org:beta", kind: "org", last_seq: 70, scan_seq: 70, attempts: 2, pending: 7, oldest_at: now - 90_000, last_error: "timeout" })], next: now + 5000, outbox: { seq: 77, depth: 7, parked: 0, oldestAt: now - 90_000 }, maxAttempts: 10 },
           },
         });
+      }
+      if (p === "due") {
+        const now = Date.now();
+        const row = (d: Record<string, unknown>) => ({ next: null, dueNow: 0, retrying: 0, leased: 0, parked: 0, halted: false, deferredUntil: null, ready: true, ...d });
+        if (url.searchParams.get("shard") !== "global:main") return json({ ok: true, value: [] });
+        return json({
+          ok: true,
+          value: [
+            row({ table: "sessions", index: "by_expiresAt", fn: "sessions:sweep", next: now + 60_000, dueNow: 12, retrying: 3, parked: parkedRows.length, halted: parkedRows.length > 50 }),
+            row({ table: "tasks", index: "by_state_at", fn: "tasks:expire", dueNow: 10_000, leased: 2, deferredUntil: now + 3_600_000 }),
+          ],
+        });
+      }
+      if (p === "due/parked") {
+        const after = url.searchParams.get("cursor");
+        const limit = Number(url.searchParams.get("limit"));
+        const rest = parkedRows.filter((id) => !after || id > after);
+        const rows = rest.slice(0, limit).map((id) => ({ id, due: Date.now() - 600_000, attempts: 10, lastError: `boom ${XSS}`, parkedAt: Date.now() - 60_000 }));
+        return json({ ok: true, value: { rows, cursor: rest.length > limit ? rows.at(-1)!.id : null } });
       }
       if (p === "files/stuck" && url.searchParams.get("shard") === "org:pages") {
         // 51 stuck rows: 50 on the first page (with the totals), the rest after `p49`.
