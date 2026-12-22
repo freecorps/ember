@@ -1,11 +1,13 @@
 // `ember migrate convex`: the crons section (docs/design/due-indexes.md §11, §14, #247 slice 4). The fixture
 // (test/fixtures/migrate-due, a synthetic app) has one cron per case: each class is recognized with what to write in
 // its place, the negatives stay on `global:main` with the reason, and nothing is rewritten. The suggested code itself
-// passes `ember codegen` and `tsc` when put together as an app. The cases below it are single handlers.
+// passes `ember codegen` and `tsc` when put together as an app, and runs: a sweep, a sweep with I/O and a per-tenant
+// schedule are delivered by the due turns of `emberTest`. The cases below it are single handlers.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { parseCron } from "@freecorps/ember-server";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { nextCronMatch, parseCron, type GenericShards, type GenericTables, type SchemaDefinition } from "@freecorps/ember-server";
+import { emberTest } from "@freecorps/ember-testing";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, verifyMigration, type CronReport, type MigrateResult } from "../src/migrate/index.ts";
@@ -275,6 +277,118 @@ describe("ember migrate convex: the crons of the fixture", () => {
     const v = await tmp("apply", files, (dir) => verifyMigration(dir, { compilerOptions: { customConditions: ["@freecorps/ember-source"], types: [] } }));
     expect(v.codegenError).toBeUndefined();
     expect(v.diagnostics).toEqual([]);
+  }, 120_000);
+});
+
+describe("the suggested code, run by the due turns of emberTest", () => {
+  const T0 = Date.UTC(2026, 0, 5, 8, 30);
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+
+  /** The app the developer ends with: the suggestions as written, with only what they leave to write filled in. */
+  async function app<T>(run: (t: ReturnType<typeof emberTest>) => Promise<T>): Promise<T> {
+    const sweep = one("reclaim leases");
+    const io = one("send reminders");
+    const schedule = one("daily digest");
+    // The one thing the sweep leaves to write: what the old handler did to a row (the fixture's `requeue`).
+    const todo = /\n {6}\/\/ What `reclaim` does to one row[^\n]*\n {6}\/\/ Compute a next time from `now`[^\n]*\n/;
+    expect(sweep.handler).toMatch(todo);
+    const files = {
+      "schema.ts": `import { defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
+import { internal } from "./_generated/api";
+
+export default defineSchema({
+  shards: { org: defineShard({ key: v.string() }) },
+  tables: {
+    tasks: defineTable({ state: v.union(v.literal("queued"), v.literal("leased"), v.literal("done")), leaseExpiresAt: v.optional(v.number()) })
+${sweep.schema},
+    reminders: defineTable({ sent: v.boolean(), dueAt: v.number() })
+${io.schema},
+    ${schedule.schema}
+    sentDigests: defineTable({ n: v.number() }),
+  },
+});
+`,
+      "tasks.ts": sweep.handler.replace(todo, '\n      ctx.db.patch(id, { state: "queued", leaseExpiresAt: undefined });\n'),
+      // The functions the other two schedule are the app's own.
+      "reminders.ts": `import { v } from "@freecorps/ember-server";
+import { internalAction } from "./_generated/server";
+${io.handler}
+export const sendDueWork = internalAction({
+  args: { ids: v.array(v.id("reminders")) },
+  handler: async (ctx, { ids }) => ctx.runMutation(internal.reminders.sent, { ids }),
+});
+export const sent = internalMutation({
+  args: { ids: v.array(v.id("reminders")) },
+  handler: (ctx, { ids }) => {
+    for (const id of ids) ctx.db.patch(id, { sent: true });
+  },
+});
+`,
+      "digest.ts": `import { internalAction } from "./_generated/server";
+${schedule.handler}
+export const send = internalAction({ args: {}, handler: async (ctx) => ctx.runMutation(internal.digest.sent, {}) });
+export const sent = internalMutation({ args: {}, handler: (ctx) => void ctx.db.insert("sentDigests", { n: 1 }) });
+`,
+    };
+    return tmp("run", files, async (dir) => {
+      const checked = await verifyMigration(dir, { compilerOptions: { customConditions: ["@freecorps/ember-source"], types: [] } });
+      expect(checked.codegenError).toBeUndefined();
+      expect(checked.diagnostics).toEqual([]);
+      const load = async (f: string) => (await import(pathToFileURL(join(dir, f)).href)) as Record<string, unknown>;
+      const schema = (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>;
+      return run(emberTest({ schema, modules: { tasks: await load("tasks.ts"), reminders: await load("reminders.ts"), digest: await load("digest.ts") }, now: T0 }));
+    });
+  }
+
+  it("a sweep, a sweep with I/O and a per-tenant schedule", async () => {
+    await app(async (t) => {
+      const a = { shard: "org:a" };
+      const b = { shard: "org:b" };
+      const count = (o: { shard: string }) => t.run((ctx) => ctx.db.query("sentDigests").collect().length, o);
+
+      // The sweep: `reclaim` empties the leases that ended (`coalesceMs` is the old cron's minute), and nothing else.
+      const [ended, held, done] = await t.run((ctx) => [
+        ctx.db.insert("tasks", { state: "leased", leaseExpiresAt: T0 + 5_000 }),
+        ctx.db.insert("tasks", { state: "leased", leaseExpiresAt: T0 + 2 * HOUR }),
+        ctx.db.insert("tasks", { state: "done", leaseExpiresAt: T0 + 5_000 }),
+      ], a);
+      const task = (id: string) => t.run((ctx) => ctx.db.get(id) as { state: string; leaseExpiresAt?: number }, a);
+      await t.advance(64_999);
+      expect((await task(ended!)).state).toBe("leased");
+      await t.advance(1);
+      const { _id, _creationTime, ...freed } = (await task(ended!)) as Record<string, unknown>;
+      expect(freed).toEqual({ state: "queued" });
+      expect((await task(held!)).state).toBe("leased");
+      expect((await task(done!)).state).toBe("done");
+
+      // The sweep with I/O: the rows stay leased to the action the handler scheduled, then are sent.
+      const reminder = await t.run((ctx) => ctx.db.insert("reminders", { sent: false, dueAt: t.now() }), a);
+      await t.advance(120_000);
+      expect(await t.run((ctx) => (ctx.db.get(reminder) as { sent: boolean }).sent, a)).toBe(true);
+      expect(t.due.rows()).toEqual([]);
+
+      // The schedule ("0 9 * * *"): each tenant at 9:00 by its own row, once a day, set again from the handler's `now`.
+      const next = (o: { shard: string }) => t.run((ctx) => ctx.db.query("tenantSettings").collect().map((r) => (r as { nextDailyDigestAt?: number }).nextDailyDigestAt), o);
+      const nine = Date.UTC(2026, 0, 5, 9);
+      const first = nextCronMatch(parseCron("0 9 * * *"), t.now(), "UTC")!;
+      expect(first).toBe(nine);
+      await t.run((ctx) => ctx.db.insert("tenantSettings", { nextDailyDigestAt: first }), a);
+      // This tenant's row is five days behind: one digest now, not one per day missed.
+      await t.run((ctx) => ctx.db.insert("tenantSettings", { nextDailyDigestAt: nine - 5 * DAY }), b);
+      await t.advance(1);
+      expect([await count(a), await count(b)]).toEqual([0, 1]);
+      expect(await next(b)).toEqual([nine]);
+      await t.advance(nine - t.now() - 1);
+      expect([await count(a), await count(b)]).toEqual([0, 1]);
+      await t.advance(1);
+      expect([await count(a), await count(b)]).toEqual([1, 2]);
+      expect([await next(a), await next(b)]).toEqual([[nine + DAY], [nine + DAY]]);
+      await t.advance(3 * DAY);
+      expect([await count(a), await count(b)]).toEqual([4, 5]);
+      expect(t.due.rows()).toEqual([]);
+      expect((await task(held!)).state).toBe("queued");
+    });
   }, 120_000);
 });
 
