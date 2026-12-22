@@ -39,6 +39,8 @@
  *   sets by the answer's `unknownUser` once no command of its own creates that user (§4.2).
  * - A user's delete reaches the shards that hold rows naming the user before the answer, best effort (§4.4).
  *
+ * `read` answers `ctx.authAdmin`'s reads (§11) by the same authority, public fields only.
+ *
  * What a command may do (§7): by its source's authority, system, one organization's or one user's
  * (`command-classes.ts`), checked against stored rows (`command-authority.ts`). Whatever the source, only the models of
  * `COMMAND_MODELS`, so never a row that carries a credential (`account`, `verification`, `passkey`, `apikey`,
@@ -49,17 +51,17 @@ import { isAPIError } from "better-auth/api";
 import { getAuthTables, getWithHooks } from "better-auth/db";
 import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransaction } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
-import { checkActive, checkTeam, ownRows, owns, Permanent, refusal, tenantFields, visible } from "./command-authority.ts";
+import { checkActive, checkTeam, ownRows, owns, Permanent, READ_OPS, refusal, tenantFields, visible } from "./command-authority.ts";
 import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
 import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
 import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
 import type { CapturedHooks, DatabaseHooksEntry } from "./plugin-hooks.ts";
-import { AUTH_NOT_ROUTABLE } from "./routing.ts";
+import { AUTH_NOT_ROUTABLE, shardOf } from "./routing.ts";
 import { dirEntry, holds } from "./shards/directory.ts";
 import { unknownUserOf } from "./shards/refs.ts";
 import { AUTH_BUSY, KEY_RETRY_MS, KeyTaken } from "./shards/reservations.ts";
-import { isTooManyNeeds } from "./shards/router.ts";
+import { isTooManyNeeds, LOCAL_MODELS } from "./shards/router.ts";
 
 /** One command as the app shard sends it (the runtime's `AuthCommandSend`). */
 export interface AuthCommandIn {
@@ -86,6 +88,21 @@ export type AuthCommandOut =
   | { id: string; retry: string; /** The user it names, which its home has no trace of (§4.2). */ unknownUser?: string }
   | { id: string; redirect: { holder: number; bid: string } }
   | { id: string; notHeld: string };
+
+/** One read of `ctx.authAdmin` (§11), as the app shard sends it (`@freecorps/ember-server`'s `AuthReadQuery`). */
+export interface AuthReadIn {
+  model: string;
+  op: "findOne" | "findMany" | "count";
+  where: unknown[];
+  select?: string[];
+  limit?: number;
+  offset?: number;
+  sortBy?: { field: string; direction: "asc" | "desc" };
+}
+/** Its answer: the row, the rows or the count; a refusal; or `retry`, when a shard it needs did not answer. */
+export type AuthReadOut = { ok: true; value: unknown } | { ok: false; error: { code: string; message: string } } | { retry: string };
+/** The most rows one `findMany` reads into this object (`@freecorps/ember-server`'s `AUTH_READ_LIMIT_MAX`). */
+export const READ_LIMIT_MAX = 1000;
 
 /** `seen` rows are kept 31 days after their last write: PITR's 30 days and a day (§5.2). */
 export const SEEN_RETENTION_MS = 31 * 86_400_000;
@@ -155,6 +172,11 @@ export interface CommandApplierDeps {
     carrying<T>(rowId: string, fn: () => Promise<T>): Promise<T>;
     /** Whether this shard is the key's directory shard. */
     isDirOf(kind: string, key: string): Promise<boolean>;
+    /** Runs a read in the router's request scope: it reads the shards its `where` names. */
+    read<T>(fn: () => Promise<T>): Promise<T>;
+    /** The shards, and what a read of `model` may name its own by (`Router.namedBy`). */
+    n: number;
+    namedBy(model: string): string[];
   };
   now?: () => number;
 }
@@ -687,7 +709,60 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     }
   };
 
+  /** §11: one read, by its source's authority: the same rows and the same fields as its commands (`command-authority.ts`). */
+  const read = async (ctx: CommandContext, source: string, q: AuthReadIn): Promise<unknown> => {
+    const a = commandAuthority(deps.ember, source, usesNumericIds(ctx.options));
+    const names = [...(q.select ?? []), ...(q.sortBy ? [q.sortBy.field] : [])];
+    const c: AuthCommandIn = { id: "", model: q.model, op: q.op, where: q.where, data: {}, createdAt: 0 };
+    const tables = getAuthTables(ctx.options);
+    const hidden = hiddenFieldsOf(q.model, tables[q.model]?.fields ?? {}, deps.hiddenUserFields);
+    const no = refusal(a, source, { ...c, names }, tables, hidden);
+    if (no) throw no;
+    const fields = fieldsOf(ctx.options, q.model);
+    for (const f of names) fieldOf(fields, q.model, f);
+    const asked = whereToDb(ctx.options, q.model, q.where);
+    // These rows are each shard's own, and the router answers them from the shard it runs on: only an id says which.
+    if (shards && LOCAL_MODELS.has(q.model) && !asked.some((w) => w.field === "id" && (w.operator ?? "eq") === "eq" && w.connector !== "OR" && shardOf(w.value, shards.n) === shards.self)) {
+      throw new Permanent("CommandNotRoutable", `with more than one Auth shard a ${q.model} row is named by its id`);
+    }
+    const db = ctx.adapter;
+    const own = await ownRows(a, db, c);
+    const none = q.op === "count" ? 0 : q.op === "findMany" ? [] : null;
+    if (!own) return none;
+    // The source's clause first: the router goes by the first clause on a field, and this one always names the shard.
+    const where = [...own, ...asked];
+    // `owns` says whose a row is where no column does, and `ownRows` then let through one row, or one team's: the first tells for all.
+    if (q.op === "count" && a.as !== "org") return db.count({ model: q.model, where });
+    const first = q.op === "findMany" ? null : await db.findOne<Record<string, unknown>>({ model: q.model, where });
+    if (q.op === "findOne") return first && (await owns(a, db, q.model, first)) ? pick(publicRow(ctx.options, a, c, first), q.select) : none;
+    if (q.op === "count") return first && (await owns(a, db, q.model, first)) ? db.count({ model: q.model, where }) : none;
+    const rows = await db.findMany<Record<string, unknown>>({ model: q.model, where, limit: q.limit!, ...(q.offset ? { offset: q.offset } : {}), ...(q.sortBy ? { sortBy: q.sortBy } : {}) });
+    if (rows[0] && !(await owns(a, db, q.model, rows[0]))) return none;
+    return rows.map((r) => pick(publicRow(ctx.options, a, c, r), q.select));
+  };
+  const pick = (row: Record<string, unknown>, select: readonly string[] | undefined) => (select ? Object.fromEntries(select.filter((f) => Object.hasOwn(row, f)).map((f) => [f, row[f]])) : row);
+
   return {
+    /** `ctx.authAdmin`'s reads (§11). */
+    async read(source: string, query: unknown): Promise<AuthReadOut> {
+      const q = query as Partial<AuthReadIn> | null;
+      const ok = typeof source === "string" && !!source && !!q && typeof q.model === "string" && READ_OPS.has(q.op as string) && Array.isArray(q.where) && (q.op !== "findMany" || (Number.isInteger(q.limit) && q.limit! >= 1 && q.limit! <= READ_LIMIT_MAX));
+      if (!ok) throw new Error("readRows: malformed read");
+      const ctx = await deps.context();
+      const run = () => read(ctx, source, q as AuthReadIn);
+      try {
+        return { ok: true, value: await (shards ? shards.read(run) : run()) };
+      } catch (e) {
+        if (e instanceof Permanent) return { ok: false, error: { code: e.code, message: e.message } };
+        if ((e as { name?: unknown } | null | undefined)?.name === AUTH_NOT_ROUTABLE) {
+          const model = q!.model!;
+          const hidden = hiddenFieldsOf(model, getAuthTables(ctx.options)[model]?.fields ?? {}, deps.hiddenUserFields);
+          const by = shards!.namedBy(model).filter((k) => !k.split(" + ").some((f) => hidden.has(f)));
+          return { ok: false, error: { code: "CommandNotRoutable", message: `with more than one Auth shard this ${model} ${q!.op} names no shard: name it by ${by.join(", or by ")} (docs/design/auth-commands.md §11)` } };
+        }
+        return { retry: messageOf(e).slice(0, 500) };
+      }
+    },
     async apply(source: string, batch: unknown): Promise<AuthCommandOut[]> {
       if (typeof source !== "string" || !source) throw new Error("applyCommands: no source");
       const commands = checkBatch(batch);

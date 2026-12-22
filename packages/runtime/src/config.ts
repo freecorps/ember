@@ -4,6 +4,7 @@ import {
   cronList,
   flattenFunctions,
   type AppDefinition,
+  type AuthReadQuery,
   type CronsExport,
   type HttpRouter,
   type ReplicaTableSpec,
@@ -186,6 +187,8 @@ export interface EmberAuthHook {
     shards?: number;
     resolve?(env: EmberEnv, kind: string, key: string): Promise<number>;
     apply(env: EmberEnv, target: number, source: string, batch: AuthCommandSend[]): Promise<AuthCommandAnswer[]>;
+    /** `ctx.authAdmin`'s reads (§11), answered by Auth shard `target` (its `readRows`). Absent: an `@freecorps/ember-auth` before them. */
+    read?(env: EmberEnv, target: number, source: string, query: AuthReadQuery): Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string } } | { retry: string }>;
   };
   /**
    * Users and sessions for the dashboard's admin endpoints (`@freecorps/ember-auth` provides it): never credentials

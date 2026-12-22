@@ -1,5 +1,5 @@
 /** The Ember app on the other side: who `ctx.auth` says is calling, and the profile copy the outbox keeps in sync. */
-import { authCommandResult, defineSchema, defineTable, internalMutation, mutation, query, v, type AuthCommandModel, type AuthCommandOptions, type AuthCommandValue, type AuthCommandWhere } from "@freecorps/ember-server";
+import { action, authCommandResult, defineSchema, defineTable, internalMutation, mutation, query, unsafeRef, v, type AuthAdminModel, type AuthCommandModel, type AuthCommandOptions, type AuthCommandValue, type AuthCommandWhere } from "@freecorps/ember-server";
 
 export const schema = defineSchema({
   tables: {
@@ -62,4 +62,30 @@ export const issue = mutation({
 export const commandResults = query({
   args: { ids: v.array(v.string()) },
   handler: (ctx, { ids }) => ids.map((id) => ctx.db.query("commandResults").withIndex("by_command", (q) => q.eq("commandId", id)).collect().map((r) => r.result as unknown)),
+});
+
+type AdminCall = { model: string; op: "create" | "update" | "delete" | "deleteMany"; where?: AuthCommandWhere[]; data?: Record<string, AuthCommandValue>; key?: string };
+/** Makes the writes through `ctx.authAdmin`, one after the other, and records what each answered (`commandResults`, under `mark`). */
+export const adminWrites = action({
+  args: { calls: v.array(v.any()), mark: v.string() },
+  handler: async (ctx, { calls, mark }): Promise<void> => {
+    const results: unknown[] = [];
+    for (const { model, op, where = [], data = {}, key } of calls as AdminCall[]) {
+      const m = (ctx.authAdmin as unknown as Record<string, AuthAdminModel>)[model]!;
+      const opts = key === undefined ? {} : { key };
+      results.push((await (op === "create" ? m.create(data, opts) : op === "update" ? m.update(where, data, opts) : op === "delete" ? m.delete(where, opts) : m.deleteMany(where, opts))) ?? null);
+    }
+    await ctx.runMutation(unsafeRef<"mutation">("app:recorded"), { mark, results });
+  },
+});
+export const recorded = internalMutation({
+  args: { mark: v.string(), results: v.array(v.any()) },
+  handler: (ctx, { mark, results }) => {
+    ctx.db.insert("commandResults", { commandId: mark, result: results });
+  },
+});
+/** Runs `adminWrites` as a job of this shard. */
+export const scheduleAdminWrites = mutation({
+  args: { calls: v.array(v.any()), mark: v.string() },
+  handler: (ctx, args) => ctx.scheduler.runAfter(0, unsafeRef<"action">("app:adminWrites"), args),
 });

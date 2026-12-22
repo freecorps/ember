@@ -962,7 +962,7 @@ The sections above apply wherever `ember.shards` > 1 (they were reachable only u
 - **`ember auth shards restore-place-key --env <e>`** (admin token): reads the key from stdin or a hidden prompt, asks the status for every shard's `placeKeyFp` (serving and refused shards alike), and sets the secret only when the key's fingerprint matches every recorded one; a shard that did not answer (its error quoted), a serving shard without a record (a runtime before c6d), a key that is not 32 bytes or another key is refused, "nothing was written". With no record on any shard (none booted with a key, so no user is placed) any 32-byte key is set. No message names the key.
 - **`ember dev`** at N > 1 binds a place key generated on first use in `<project>/.ember/auth-place-key` (0600), which never leaves that directory, and the record `EMBER_AUTH_SHARDS`. Its local Auth shards keep boot records too: after an edit of `ember.shards` or `ember.locationHint` they refuse until `<project>/.ember/state` is deleted (all local data).
 
-### Auth commands: `ctx.authCommands` (#235 slices 1 to 3; docs/design/auth-commands.md)
+### Auth commands: `ctx.authCommands` (#235 slices 1 to 4; docs/design/auth-commands.md)
 A mutation writes to Better Auth's tables without leaving its transaction: each call writes a row on the app shard, and the shard's alarm sends it to the Auth DO, which applies it through Better Auth's adapter and database hooks. This section is what is built so far, kept current by each slice; the design note has the reasons.
 - **API** (server `auth-commands.ts`), in the app's own mutations only (a component function throws `InvalidFunction`; a local offline or optimistic run records nothing). `ctx.authCommands.<model>`, for `user`, `session`, `organization`, `member`, `invitation`, `team`, `teamMember`, `organizationRole` and `subscription`:
   - `create(data, opts?) → { id, rowId }`: `rowId` is the new row's id, drawn at once;
@@ -993,12 +993,70 @@ A mutation writes to Better Auth's tables without leaving its transaction: each 
   - **A session's active organization or team**, from any source, `global:main` included, is set only where Better Auth's `set-active` would: the user is a member of that organization, and of that team of it. Otherwise `CommandRefused`. A new active organization clears the old one's team.
   - **`where` and results:** these shards may not name a hidden field in `where`. An organization's shard gets, of a user, `id`, `name`, `email`, `image`, `emailVerified`, `createdAt` and `updatedAt`; of a session, `id`, `userId`, the active organization and team, `createdAt`, `updatedAt` and `expiresAt`; and the fields the command set. It may name only those in `where`, and names a user by `id` or `email` and a team member by `id` or `teamId` (`CommandNotRoutable` otherwise, at one Auth DO too).
   - **From no source:** any model but the nine, a session create, a session's `token` or `userId`.
-- **Team memberships:** a `teamMember` row is never moved to another team or user, whatever the source (`CommandRefused`): delete it and create the new one. A second row for the same user and team is a `Conflict`. The team's member count follows, but `maximumMembersPerTeam` is not checked: a command is a raw write. Likewise, deleting a `member` leaves the user's team memberships there, which Better Auth's `remove-member` deletes: delete them too.
+- **Team memberships:** a `teamMember` row is never moved to another team or user, whatever the source (`CommandRefused`): delete it and create the new one. A second row for the same user and team is a `Conflict`. The team's member count follows, but `maximumMembersPerTeam` is not checked: a command is a raw write.
+- **Removing a member is two deletes, for security.** A command deletes the row it names and nothing else, where Better Auth's `remove-member` also deletes the user's `teamMember` rows in the organization. Leave those there and:
+  - while the removed user has a session with the organization still active, `/organization/set-active-team` lets it make that team active: it checks the session's active organization and the `teamMember` row, not the `member` row;
+  - the row stays in the organization's shard (`auth:teamMember`), and a user added to the organization again is back in their old teams.
+
+  So delete the user's rows in every team of the organization, then the member:
+  ```ts
+  // On the organization's shard, with its teams replicated (or from ids of your own).
+  for (const team of ctx.db.query("auth:team").collect()) {
+    ctx.authCommands.teamMember.deleteMany([{ field: "teamId", value: team.id }, { field: "userId", value: userId }]);
+  }
+  ctx.authCommands.member.delete([{ field: "id", value: memberId }]);
+  ```
 - **Your database hooks and tenants:** a hook runs with the app's full authority, is not told which shard the command is from, and never runs for a row that shard may not write. A `before` hook may change the row's other fields, but if it changes whose row it is (its organization, team or user), the command answers `CommandRefused` and nothing is written (from a system source, only a session's active organization or team that the command sets is held to this). The message of an error a hook throws reaches the shard's `onComplete`: keep other tenants' data out of it.
 - **Mixed versions:** a command from a shard other than `global:main` waits while its Auth DO still runs a version without the tenant checks, and applies once it is updated. One from `global:main` that sets a session's active organization or team is refused by such an Auth DO, for good.
 - **Wire:** Auth RPC `applyCommands(source, [{ id, model, op, where, data, createdAt, retrySince?, key?, bid?, notHeld? }])`, up to 32 commands or 1 MiB, (`applyTenantCommands`, the same, from any source but `global:main`) `→` one answer per command, in order, up to the first `{ id, retry, unknownUser? }` (`unknownUser`: the user it names, which its home has no trace of; `retrySince`: since when the shard waits for one). A command by a directory key (`key: { kind, key }`) goes to the key's directory shard first, which applies it or answers `{ id, redirect: { holder, bid } }`; it is then sent to that shard with the `bid`, which applies it or answers `{ id, notHeld: bid }`; and that goes back to the directory shard as `notHeld`. The runtime reaches it through `EmberConfig.auth.commands`: `apply`, and at `ember.shards` > 1 `shards` and `resolve` (a key's directory shard). One call per batch, off the mutation's ack path (the singleton allowlist's `authCommands`).
 - **Internal tables**, each created on first use. App shard: `_ember_auth_commands` (the rows waiting) and `_ember_auth_cmd_pairs` (the call backoff and how long the head has failed). Auth DO: `_ember_auth_cmd_seen` (results, 31 days) and `_ember_auth_cmd_hook_fails` (`HookFailed`'s count).
 - **Status:** `status().authCommands` on a shard that ever issued one: `{ pending, failed, stuckAuthCommands: [{ target, since, head, error }] }`: commands waiting, failures without an `onComplete`, and the pairs whose first command has been failing for 10 minutes (`target`: the Auth shard, or −1 while the directory shard of a key cannot be computed, when nothing is sent; `since` in ms, `head`: the command's id). Each stuck pair is also logged, once per wake of the shard.
+
+### `ctx.authAdmin`: Better Auth's rows in an action (#235 slice 4; docs/design/auth-commands.md §11)
+An action reads Better Auth's tables, and writes them with the result in hand. Each call goes to the Auth DO (at `ember.shards` > 1, to the Auth shard that holds the row) and follows the rules of Auth commands above.
+- **API** (server `auth-admin.ts`), in the app's own actions only (a component's action gets `InvalidFunction`; `emberTest` does not emulate it). `await ctx.authAdmin.<model>`:
+  - `findOne(where, { select? })` → the row or `null`; `findMany(where, { limit?, offset?, sortBy?: { field, direction? }, select? })` → rows; `count(where)` → a number. `where` as for commands; `[]` is every row, in `findMany` and `count`;
+  - **`limit` is 100 by default and at most 1000.** A higher one is a `ValidationError`, never cut in silence: read the next page with `offset` and a `sortBy`;
+  - `create(data)` → the row, `update(where, data)` → the row, `delete(where)`, `deleteMany(where)` → `{ count }`, each with `{ key? }`, on the nine models of `ctx.authCommands`. There is no `onComplete`: the call answers its result, or throws an `EmberError` with a command's error code;
+  - there is no `join` and no `updateMany`.
+- **Who may read and write what:** by the shard the action runs on, as for commands (the table above), whose functions decide. **An action without a `shard:` runs on whichever shard its caller names, `global:main` included, whose authority is the system's.** So an action that uses `ctx.authAdmin` needs a `shard:` or its own access check, or to be internal, as a mutation that issues commands does.
+
+  | Reads | System shard | Organization's shard | User's shard |
+  |---|---|---|---|
+  | `organization`, `member`, `invitation`, `team`, `teamMember`, `organizationRole`, `subscription` | any row | its own | none |
+  | `user` | any row | its members', only with `ember.commands.orgMemberUsers: true`, and the fields it sees in a command's result | its own |
+  | `session`, `account`, `verification`, `twoFactor`, `jwks`, `passkey`, `apikey`, and every other model | any row | none | none |
+
+  - Another tenant's row is not there: `null`, `[]` or 0, as for a row that does not exist (a write: `NotFound`).
+  - **A user's own sessions and accounts are system only too.** `CommandRefused` says what to do: run the action on `global:main`, or on a shard of a kind listed in `ember.commands.system`.
+- **Secret fields never leave the Auth DO**, whatever the shard. No result carries them, and a read that names one in `where` (equality included), `sortBy` or `select` is `CommandRefused`: the list that filters results is the one that refuses. They are every field the schema marks `returned: false`, the app's own included, `ember.hiddenUserFields`, and a fixed list; with Better Auth 1.7.28 and its first-party plugins:
+
+  | Model | Secret fields |
+  |---|---|
+  | `session` | `token` |
+  | `account` | `accessToken`, `accessTokenExpiresAt`, `idToken`, `password`, `refreshToken`, `refreshTokenExpiresAt` |
+  | `verification` | `identifier`, `value` |
+  | `twoFactor` | `backupCodes`, `failedVerificationCount`, `lockedUntil`, `secret`, `userId` |
+  | `jwks` | `privateKey` |
+  | `passkey` | `publicKey` |
+  | `apikey` | `key` |
+  | `ssoProvider` | `oidcConfig`, `samlConfig` |
+  | `deviceCode` | `deviceCode`, `userCode` |
+  | `oauthClient` | `clientSecret` |
+  | `oauthAccessToken` | `token` |
+  | `oauthRefreshToken` | `rotationReplayResponse`, `token` |
+  | `team` | `memberCount` |
+  | `teamMember` | `membershipKey` |
+
+  `verification.identifier` is there because Better Auth writes tokens into it (`reset-password:<token>`, a magic link's). `twoFactor.userId` is Better Auth's own mark: whether a user has two factors is `user.twoFactorEnabled`.
+- **At `ember.shards` > 1 a read names its shard:** by the row's `id` (one, or a list with `in`), its owner's (`userId`, `organizationId`, `teamId`, `referenceId`), a membership's `userId`, an invitation's `email`, or a unique key (a user's `email`, an organization's `slug`, …). An organization's or a user's shard names its own by itself. Anything else, `findMany([])` from a system shard included, is `CommandNotRoutable`, whose message lists the fields that would route it. `verification` and `jwks` rows are read by `id` only there. An organization's shard names a user by `id` or `email` and a team member by `id` or `teamId`, at one Auth DO too.
+- **A write is applied once per id:**
+  - with `opts.key`: as for commands, and in one space with them (the same key on the same shard is the same command, for 31 days);
+  - else, **in an action run by a job** (`ctx.scheduler`, a cron, a workpool item, a workflow step): from the job and the write's place among the run's writes **of the same model and operation**. The job's next run after a crash sends the same ids and gets the first run's results, a failure included, whatever its arguments are by then. An action called with `ctx.runAction` counts with its caller. Writes of one model and operation started in parallel, or whose number or order changes between runs, need a `key`;
+  - else it is random, and sending it again writes again.
+- **`Unavailable`, with `data: { reason: "auth" }`,** when the Auth DO has not answered 2 s after the call began, is down, or could not apply the write yet (a user still being created, a key changing hands; the call tries again within its 2 s). Nothing is queued. A read can be made again; **a write may have been applied**: make it again under the same `key`, or let the job run again.
+- **Order:** a call does not wait for the Auth commands the shard's mutations have issued and its alarm has not sent.
+- **Wire:** Auth RPC `readRows(source, { model, op, where, select?, limit?, offset?, sortBy? })` → `{ ok: true, value }`, `{ ok: false, error }` or `{ retry }`; a write is `applyCommands` / `applyTenantCommands` with one command. The runtime reaches them through `EmberConfig.auth.commands` (`read`, `apply`, `shards`, `resolve`). An Auth DO of a version before this one fails a read: `Unavailable`. Each call counts in the invocation's budget of RPCs and in the singleton allowlist's `authAdmin`.
 
 ### Better Auth plugins: tested flows (L3)
 

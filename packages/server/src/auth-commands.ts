@@ -78,8 +78,8 @@ export const AUTH_COMMAND_DATA_MAX_BYTES = 64 * 1024;
 /** `opts.key`, at most (characters, §2). */
 export const AUTH_COMMAND_KEY_MAX = 128;
 const WHERE_MAX = 16;
-const MODEL_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+export const MODEL_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+export const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
 export const AUTH_COMMANDS_TABLE = "_ember_auth_commands";
 
@@ -133,7 +133,7 @@ const PLACED_BY: Readonly<Record<string, readonly string[]>> = {
   user: [],
   organization: [],
 };
-const placedBy = (model: string): readonly string[] => (Object.hasOwn(PLACED_BY, model) ? PLACED_BY[model]! : ["organizationId", "referenceId", "userId"]);
+export const placedBy = (model: string): readonly string[] => (Object.hasOwn(PLACED_BY, model) ? PLACED_BY[model]! : ["organizationId", "referenceId", "userId"]);
 
 /**
  * Tagged ids (auth-sharding.md §2.2, `packages/auth/src/routing.ts`, which this package cannot import: a test there
@@ -180,7 +180,8 @@ export function authCommandRoute(model: string, op: AuthCommandOp, where: readon
     // The key as Better Auth stores it, and so as the directory holds it: an email in lower case.
     if (w) return { rule: "key", kind, key: kind === "email" ? (w.value as string).toLowerCase() : (w.value as string) };
   }
-  return { rule: "none", why: `a ${model} ${op} by ${where.map((w) => w.field).join(", ") || "nothing"} names neither an id nor a directory key` };
+  const keys = Object.keys(Object.hasOwn(DIRECTORY_KEYS, model) ? DIRECTORY_KEYS[model]! : {});
+  return { rule: "none", why: `a ${model} ${op} by ${where.map((w) => w.field).join(", ") || "nothing"} names no single row's shard: name it by ${["id", ...keys].join(" or ")}` };
 }
 
 /** Throws ValidationError unless `x` is a JSON value (finite numbers, plain objects and arrays). */
@@ -205,7 +206,7 @@ function checkJson(x: unknown, path: string, depth = 0): void {
   throw new EmberError("ValidationError", `authCommands: ${path} is not a JSON value (${x === undefined ? "undefined" : typeof x})`);
 }
 
-function checkWhere(where: unknown, op: AuthCommandOp): AuthCommandWhere[] {
+export function checkWhere(where: unknown, op: string): AuthCommandWhere[] {
   if (!Array.isArray(where) || where.length === 0 || where.length > WHERE_MAX) {
     throw new EmberError("ValidationError", `authCommands: ${op} needs a where of 1 to ${WHERE_MAX} clauses ([{ field, value }])`);
   }
@@ -293,8 +294,9 @@ function placeCommand(route: AuthCommandRoute, shards: number, rowId: string): {
  * Checks one call of `ctx.authCommands.<model>.<op>`, draws its ids and routes it at `shards` Auth shards (§2, §4.1,
  * §4.2). Throws ValidationError, and at N > 1 CommandNotRoutable for a command that names no single owner (rule 4), or
  * for an update that gives its row an owner on another shard: a row never moves (the Auth shard checks the others).
+ * `unkeyed`: the ids of a call without `opts.key` (default: random).
  */
-export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined, shards = 1): PreparedAuthCommand {
+export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined, shards = 1, unkeyed?: () => { id: string; rowId: string }): PreparedAuthCommand {
   if (!MODEL_NAME.test(model)) throw new EmberError("ValidationError", `authCommands: ${JSON.stringify(model)} is not a model name`);
   if (!OPS.has(op)) throw new EmberError("ValidationError", `authCommands: unknown operation ${op}`);
   if (opts !== undefined && (opts === null || typeof opts !== "object")) throw new EmberError("ValidationError", "authCommands: options must be an object ({ onComplete?, key? })");
@@ -308,7 +310,7 @@ export function prepareAuthCommand(source: string, model: string, op: AuthComman
   const d = op === "create" || op === "update" ? checkData(data, op) : {};
   const route = authCommandRoute(model, op, w, op === "create" ? d : null);
   if (route.rule === "none" && shards > 1) throw new EmberError("CommandNotRoutable", `authCommands.${model}.${op}: ${route.why} (docs/design/auth-commands.md §4.2)`);
-  const drawn = authCommandIds(source, key);
+  const drawn = key === undefined && unkeyed ? unkeyed() : authCommandIds(source, key);
   const { target, rowId } = placeCommand(route, shards, drawn.rowId);
   if (op === "update" && target !== null) {
     const field = placedBy(model)[0];

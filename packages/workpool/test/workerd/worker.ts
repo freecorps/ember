@@ -7,15 +7,16 @@
 import { anyComponents, actionGeneric, defineApp, defineSchema, defineTable, internalActionGeneric, internalMutationGeneric, mutationGeneric, queryGeneric, unsafeRef, v } from "@freecorps/ember-server";
 import { createEmberWorker, type ActionJobMessage } from "@freecorps/ember-runtime";
 import { Workpool, vOnCompleteArgs, workpool, type OnCompleteArgs } from "../../src/index.ts";
-import type { FunctionReference } from "@freecorps/ember-server";
+import type { ActionCtx, FunctionReference } from "@freecorps/ember-server";
 
 export { Shard } from "@freecorps/ember-runtime";
 
-export const probes = { actions: [] as ActionJobMessage[], inFlight: 0, max: 0, started: [] as string[] };
+export const probes = { actions: [] as ActionJobMessage[], inFlight: 0, max: 0, started: [] as string[], commands: [] as Array<{ source: string; id: string; rowId: unknown }>, failures: 0 };
 
 export const schema = defineSchema({ tables: { done: defineTable({ workId: v.string(), label: v.string(), result: v.any() }) } });
 
 const call = unsafeRef<"action">("work:call");
+const adminWrites = unsafeRef<"action">("work:adminWrites");
 const done = unsafeRef("work:done") as FunctionReference<"mutation", "internal", OnCompleteArgs>;
 const pool = (maxParallelism: number) => new Workpool(anyComponents.aiPool, { maxParallelism });
 const globalPool = new Workpool(anyComponents.globalPool, { maxParallelism: 2, shard: "global:main" });
@@ -36,6 +37,18 @@ export const functions = {
         }
       },
     }),
+    /** Two writes through `ctx.authAdmin`, then a failure, `probes.failures` times in all. */
+    adminWrites: internalActionGeneric({
+      args: {},
+      handler: async (ctx: ActionCtx) => {
+        for (const userId of ["u1", "u2"]) await ctx.authAdmin.member.create({ organizationId: "o", userId, role: "member" });
+        if (probes.failures > 0) {
+          probes.failures--;
+          throw new Error("synthetic: dies after its writes");
+        }
+        return null;
+      },
+    }),
     done: internalMutationGeneric({
       args: vOnCompleteArgs,
       handler: (ctx: any, a: any) => void ctx.db.insert("done", { workId: a.workId, label: a.context.label, result: a.result }),
@@ -46,6 +59,7 @@ export const functions = {
       args: { labels: v.array(v.string()), max: v.number() },
       handler: (ctx: any, a: { labels: string[]; max: number }) => a.labels.map((label) => pool(a.max).enqueueAction(ctx, call, { label }, { onComplete: done, context: { label } })),
     }),
+    enqueueAdmin: mutationGeneric({ args: {}, handler: (ctx: any) => pool(1).enqueueAction(ctx, adminWrites, {}, { retry: { maxAttempts: 2, initialBackoffMs: 10, base: 2 } }) }),
     /** On any shard: enqueues into the pool pinned to global:main (one cap for every shard). */
     enqueueGlobal: actionGeneric({
       args: { labels: v.array(v.string()) },
@@ -66,5 +80,16 @@ export default createEmberWorker({
   schema,
   functions,
   app,
+  // Stands in for the Auth DO: records the commands of `ctx.authAdmin`.
+  auth: {
+    verify: () => null,
+    commands: {
+      apply: async (_env, _target, source, batch) => {
+        for (const c of batch) probes.commands.push({ source, id: c.id, rowId: c.data.id });
+        return batch.map((c) => ({ id: c.id, ok: true as const, result: {} }));
+      },
+      read: async () => ({ ok: true, value: null }),
+    },
+  },
   dispatchAction: async (_env, msg) => void probes.actions.push(msg),
 });

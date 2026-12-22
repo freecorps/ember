@@ -1,6 +1,6 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards) and 3 (tenant checks) are built, and contracts.md's "Auth commands" says what they do.
+Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks) and 4 (`ctx.authAdmin`) are built, and contracts.md's "Auth commands" and "`ctx.authAdmin`" say what they do.
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
@@ -338,7 +338,18 @@ At N = 1, the same checks run on the one shard, the member read inside the trans
 - **A team belongs to the active organization.** A command that changes `activeOrganizationId` without naming a team clears `activeTeamId`; so does clearing the organization, except from a system source, which clears what it names, as slices 1 and 2 did.
 - **Integer ids** (`generateId: "serial"`): Better Auth converts an id's value with `Number` on its way to SQLite, so `org:05`, `org:5.0`, `org: 5` and `org:0x5` would all name organization 5. A source whose key is not the canonical text of a safe integer has no class. For the same reason `set-active`'s checks accept, in every id mode, only a value identical to the id of the row they read: it is stored as given and goes into the JWT's `org` claim. With text ids nothing on that path folds case, trims or collates (the columns are `TEXT` with SQLite's binary comparison, and `Number` applies to integer ids only); the one folding is a user's email in lower case, in `where` and `data`, which only finds a row that is then checked. A lone surrogate in a shard's name does become U+FFFD in SQLite, which could only name an id that holds that character: no generator makes one.
 - **What Better Auth keeps beside a `teamMember` row** (`command-teams.ts`). It looks a membership up first by `membershipKey`, a unique hash of (team, user), and checks `maximumMembersPerTeam` against `team.memberCount`, which it only ever raises to the rows there are. A raw write would leave both wrong: a moved row keeps the old pair's key (hence no move), a row without its key could be doubled, and a delete that left the count alone would keep a full team full for ever. So a command creates the row with its key, answers `Conflict` for a pair that has one, and sets the count to the rows in the same transaction. The limit itself is not checked: a command is a raw write.
-- **Deleting a `member` row deletes that row only.** Better Auth's `remove-member` also deletes the user's team memberships in the organization; a command does not, so an app that removes a member by command deletes those too.
+- **Deleting a `member` row deletes that row only**: a command deletes the row it names, with no hidden cascade. Better Auth's `remove-member` also deletes the user's team memberships in the organization, and an app that removes a member by command has to, for security. A `teamMember` row left behind has two effects (checked in Better Auth 1.7.28, whose `list-team-members` and `list-user-teams` do require membership of the organization):
+  - `/organization/set-active-team` checks only the session's active organization and the `teamMember` row, not `member`. So a removed user whose session still has the organization active can still make that team active;
+  - the row stays in the org shard's `auth:teamMember` replica, and if the user is added to the organization again, their old teams come back.
+
+  The two commands go together, the teams first (`commands-tenant.test.ts` holds it, from an org shard at N = 1 and 4):
+  ```ts
+  // On the organization's shard, with its teams replicated (or from ids of your own).
+  for (const team of ctx.db.query("auth:team").collect()) {
+    ctx.authCommands.teamMember.deleteMany([{ field: "teamId", value: team.id }, { field: "userId", value: userId }]);
+  }
+  ctx.authCommands.member.delete([{ field: "id", value: memberId }]);
+  ```
 - **An older Auth DO.** Commands from every source but `global:main` go by an RPC of their own, `applyTenantCommands`, which a version without these checks does not have: the call fails, the rows wait (and show as stuck after 10 minutes) and apply once it is updated. That version would have refused them for good, and kept the refusal for 31 days under their `opts.key`. `global:main`'s keep `applyCommands`; the one command of its own that an older Auth DO refuses for good is setting a session's active organization or team.
 - **The app's database hooks** run with the app's authority, not the source's, and are not told the source. The checks come before them, so no hook runs for a row the source may not write. A `before` hook may still change any field of the row, but not whose it is: when the written row's organization, team, user or active organization is not what was checked, the command rolls back and answers `CommandRefused` (at N > 1, where a new user is another shard's to register, `CommandNotRoutable`). A system source's row is held to this only when the command sets a session's active org or team, or updates a `teamMember`. What a hook throws reaches the source's `onComplete`, so a hook must not put another tenant's data in an error message.
 
@@ -473,6 +484,18 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
   - `authCommands`: `auth.applyCommands`, one call per pair per batch, "by design": a command is an Auth write, which has to reach its Auth shard;
   - `authAdmin`: `auth.<op>`, one per call, "by design", for the same reason.
   `sevResync` and `sevAudit` are recovery calls (a 10-minute gap, a restore), at 0 in the steady state the guard measures, and get no entry. **PLAN D16 amendment**: D16's list of what singletons serve by design gains "Auth commands from a mutation's alarm, and `ctx.authAdmin` from actions (#235)". Decision 13.
+
+**As built (slice 4)**, in server `auth-admin.ts` (types, a read's checks and target, a job's ids), runtime `auth-admin.ts` (the calls) and `read` in `packages/auth/src/commands.ts`. contracts.md has the public contract. What the text above leaves open:
+- **One decision for reads and writes.** A read goes through slice 3's own functions: `commandAuthority`, `refusal` (which knows the three read operations), `ownRows`, `owns`, and the public filter of a command's result. The source's clause joins the `where`, first, so the router goes by it. A row outside it is `null`, `[]` or 0, where a write answers `NotFound`.
+- **A hidden field is refused where it is asked**, for a system source too: in `where`, `sortBy` and `select`, equality included, by the set that filters the results. Otherwise a `starts_with` per call, or an order, would read a password hash out. Two fields joined the list: `verification.identifier` (Better Auth puts reset, magic-link and deletion tokens in it) and `oauthRefreshToken.rotationReplayResponse`.
+- **`session` and the credential models are system-only**, a user's own included, as are the models no command writes. The refusal says where to run the action.
+- **`limit`** is 100 by default and at most 1000, refused beyond: one call never reads a whole table into the Auth DO's memory, nor cuts a result in silence.
+- **Routing.** The call goes to the shard its `where` names, and that shard's router routes the read itself (§4.1 of auth-sharding.md: the directory, the membership mirror, `in` lists, the listed scatters), so a wrong first guess costs a hop, never a wrong answer. `verification` and `jwks`, which the router answers from the shard it runs on, are read only by an `id` of that shard. `CommandNotRoutable` names the fields that would route the read.
+- **The ordinal is counted per model and operation**, not over all the run's writes: two different writes started in another order then never take each other's place.
+- **"A workpool step" is not one job.** Every attempt of a workpool item or a workflow step is a job of its own, so the two components say what their attempts have in common (`runActionAs`: the item's id, the workflow's and the step's index), and the ids derive from that.
+- **The issuance time** (§5.2) of a call is when it is sent: nothing waits to be delivered, so `CommandExpired` cannot happen, and dedup is good for the 31 days of `seen`, whether by key or by job.
+- **The source's name** is the shard the action runs on. The Worker reached the shard by it; an action a shard runs itself is checked against the shard's own id, as its commands are (decision 28).
+- **Not in v1:** component functions, `join`, `updateMany`, and `onComplete` on a write.
 
 ## 12. Interactions with #396, #332 and #408
 
@@ -760,6 +783,16 @@ Made in slice 3 and confirmed by the manager on PR #487, whose security review a
 29. **A `teamMember` row is never moved**, by any source, and a command keeps its `membershipKey` and the team's `memberCount` (§7.2).
 30. **An RPC of its own for tenant sources**, so an older Auth DO holds their commands instead of refusing them (§7.2).
 
+Decided by the manager for slice 4:
+
+31. **The read surface is §11's**, without `join` or `updateMany`; secret fields are never returned, nor accepted in `where`, `sortBy` or `select`; `session` and the credential models stay system-only, a user's own included, and the refusal says where to run the action; `limit` has a default and a maximum, refused beyond.
+32. **A `member` delete does not cascade** (§7.2): the docs give the two commands, as a security instruction.
+
+Made in slice 4 (§11 "As built"), for the review of its PR:
+
+33. **The ordinal per model and operation**, and **the workpool item or workflow step in place of the job**, whose attempts are jobs of their own.
+34. **`verification.identifier` and `oauthRefreshToken.rotationReplayResponse` are hidden fields.**
+
 ## 17. Open risks
 
 - **The authority TOCTOU** (§7.2): one command already admitted can pass a concurrent membership removal when H ≠ O. The same holds for `set-active`'s checks: a session can be pointed at an org the user was removed from after the read, as with Better Auth's own `set-active` at N > 1.
@@ -769,6 +802,7 @@ Made in slice 3 and confirmed by the manager on PR #487, whose security review a
 - **A member create hands over the user's public profile** (§8 pattern 10): the new member's `user` row (its public fields) is replicated to `org:X` as `auth:user`, without `orgMemberUsers`. An app that lets a request choose the `userId` must check it; an invitation the user accepts is the usual way.
 - **`orgMemberUsers` when on** (§7.1): an org shard reaches any user's row through a member create. The option documents it; Ember cannot close it while org authority creates members.
 - **`ctx.authAdmin` without an id** (§11): an action not run by a job, with no key, that gets `Unavailable` after its write committed and calls again writes twice.
+- **`ctx.authAdmin` in an action any caller can place** (§11): with no `shard:`, a caller names `global:main` and the action has the system's authority. The same holds for a mutation with `ctx.authCommands`. contracts.md says to declare `shard:` or check access.
 - **`CommandExpired` after 24 days** (§5.2): a command not delivered within 24 days is never applied, and a re-send after its results expired learns only that it may have applied.
 - **Independent Auth-shard restores** (§5.5): restoring D or a holder alone can apply a keyed command twice. Not supported today; a follow-up for #332.
 - **`KeyUnstable`** (§4.3): a keyed command fails after its key moved eight times while it was in flight.

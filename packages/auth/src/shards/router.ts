@@ -173,7 +173,7 @@ const ROUTE_FIELDS: Readonly<Record<string, readonly string[]>> = {
   ssoProvider: ["organizationId", "id"],
 };
 /** Models partitioned, not replicated: each shard reads and scans its own part (§4.1, A-N5). */
-const LOCAL_MODELS: ReadonlySet<string> = new Set(["verification", "rateLimit", "jwks"]);
+export const LOCAL_MODELS: ReadonlySet<string> = new Set(["verification", "rateLimit", "jwks"]);
 /**
  * Sweeps of expired rows, local (§4.1: each shard's scan cleans its own part): `deleteMany` of these models whose every
  * clause is on the field named (the api-key plugin's `deleteAllExpiredApiKeys`: `expiresAt lt now`, `expiresAt ne null`).
@@ -1873,6 +1873,17 @@ export function createRouter(h: RouterHost) {
     probe(id: string): void {
       const t = tx.getStore();
       if (t) need(t, { kind: "probe", id: `probe\0${id}` });
+    },
+    /**
+     * What names the shard of a read of `modelKey` (§4.1), for the message of one that names none: its owner's fields and
+     * its id, a membership's user, an invitation's email, and each directory key (its columns, joined by ` + `).
+     */
+    namedBy(modelKey: string): string[] {
+      if (LOCAL_MODELS.has(modelKey)) return ["id"];
+      const names = base!.names;
+      const own = [...(ROUTE_FIELDS[modelKey] ?? OTHER_FIELDS), ...(MIRROR.has(modelKey) ? ["userId"] : []), ...(modelKey === "invitation" ? ["email"] : [])];
+      const keys = h.keys().filter((k) => k.table === names.table?.(modelKey)).map((k) => k.columns.map((c) => logicalOf(names, modelKey, c)).join(" + "));
+      return [...new Set([...own.filter((f) => names.has(modelKey, f)), ...keys])];
     },
     /** `Auth.remote` (§4.2): runs the operation here, or names the key's home; errors as data. */
     async serve(m: RemoteOp): Promise<RemoteAnswer> {

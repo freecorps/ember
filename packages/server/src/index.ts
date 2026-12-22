@@ -66,7 +66,27 @@ export {
   type AuthCommands,
   type AuthCommandValue,
   type AuthCommandWhere,
+  prepareAuthCommand,
 } from "./auth-commands.ts";
+export {
+  authAdminCtx,
+  authJobIds,
+  prepareAuthRead,
+  runActionAs,
+  AUTH_READ_LIMIT,
+  AUTH_READ_LIMIT_MAX,
+  type AuthAdmin,
+  type AuthAdminFindManyOptions,
+  type AuthAdminFindOptions,
+  type AuthAdminHost,
+  type AuthAdminModel,
+  type AuthAdminReadModelName,
+  type AuthAdminReads,
+  type AuthAdminRow,
+  type AuthAdminWriteOptions,
+  type AuthReadOp,
+  type AuthReadQuery,
+} from "./auth-admin.ts";
 export { errorCodesOf, isLazyFunction, lazyActions, loadFunction, type LazyActionMeta } from "./lazy.ts";
 export * from "./crons.ts";
 export * from "./triggers.ts";

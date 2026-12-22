@@ -1,6 +1,6 @@
 // Test-only functions (not part of the app).
 import { v } from "@freecorps/ember-server";
-import { mutation, query } from "../ember/_generated/server";
+import { action, mutation, query } from "../ember/_generated/server";
 
 /** Uploads as the app would have left them after losing their jobs: `processing`, and no job scheduled. In one transaction. */
 export const insertStuck = mutation({
@@ -35,6 +35,16 @@ export const totals = query({ args: {}, handler: (ctx) => ctx.db.query("uploadTo
 export const renameUser = mutation({
   args: { userId: v.string(), name: v.string() },
   handler: (ctx, { userId, name }) => void ctx.authCommands.user.update([{ field: "id", value: userId }], { name }),
+});
+
+/** One read, one write or none of `ctx.authAdmin` (#235), with the authority of the shard it runs on (singletons.test.ts). */
+export const authAdmin = action({
+  args: { op: v.string(), userId: v.string() },
+  handler: async (ctx, { op, userId }) => {
+    const where = [{ field: "id", value: userId }];
+    if (op === "read") return ctx.authAdmin.user.findOne(where, { select: ["id", "name"] });
+    return op === "write" ? ctx.authAdmin.user.update(where, { name: "Renamed" }) : null;
+  },
 });
 
 /** Organization data written by Auth commands (#235): what a server-side admin task of `global:main` does (orgs.test.ts). */

@@ -5856,7 +5856,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.jobChanged(job.job_id as string | null);
       // Durably, before awaiting the action: if the object dies mid-run, this alarm brings the job back.
       this.armAlarm();
-      const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true });
+      const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true, ...(job.job_id === null ? {} : { job: msg.jobId }) });
       if (!out.ok) throw Object.assign(new Error(out.error.message), { code: out.error.code });
       this.succeedJob(job);
     } catch (e) {
@@ -5988,7 +5988,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private actionRunner(): ActionRunner {
     const self: ShardApi = this;
     const raw = (shard: string) => (shard === this.shardName ? self : (shardStub(this.env, this.cfg.schema.manifest, shard) as unknown as ShardApi));
-    return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
+    return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName, misnamed: !isShardId(this.env, this.ctx.id, this.shardName) } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
   }
 
   override async alarm(): Promise<void> {

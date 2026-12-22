@@ -831,6 +831,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         }),
         images: unsupported("ctx.images"),
         browser: unsupported("ctx.browser"),
+        authAdmin: new Proxy({}, { get: (_t, m) => (typeof m === "string" && m !== "then" ? unsupported(`ctx.authAdmin.${m}`) : undefined) }),
         vectorSearch: () => Promise.reject(new Error("ctx.vectorSearch is not emulated by @freecorps/ember-testing")),
         aiSearch: () => Promise.reject(new Error("ctx.aiSearch is not emulated by @freecorps/ember-testing")),
       };
