@@ -18,6 +18,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import {
+  actionRun,
   checkAccess,
   checkShard,
   composeApp,
@@ -731,7 +732,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       if (!r.ok) throw errorFromWire({ code: "ValidationError", message: `Invalid arguments for ${name}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
       try {
         checkShard(name, f.shard, shard, a, auth);
-        return await f.handler({ ...actionCtx(shard, splitFunctionName(name).path), fail: failApi(f) }, a);
+        return await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path)), fail: failApi(f) }, a));
       } catch (e) {
         return asClientError(e);
       }
@@ -929,7 +930,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       if ("methodMismatch" in hit) return new Response(JSON.stringify({ ok: false, error: { code: "method_not_allowed", message: `${request.method} is not allowed on ${url.pathname}` } }), { status: 405 });
       const route = hit.route;
       const shard = typeof route.shard === "function" ? route.shard(request) : (route.shard ?? defaultShard);
-      const res = await route.handler.handler(actionCtx(shard, route.scope) as never, request);
+      const res = await actionRun((own) => route.handler.handler(own(actionCtx(shard, route.scope)) as never, request));
       if (!(res instanceof Response)) throw new Error(`fetch(): ${route.method} ${url.pathname} did not return a Response`);
       return res;
     };
