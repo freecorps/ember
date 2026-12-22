@@ -268,7 +268,8 @@ export async function deployWithDashboard<T>(
     io: DashboardIo;
     client: () => CfClient;
     registry: (client: CfClient) => Promise<D1Registry>;
-    deploy: (dashboardAdminToken: string | undefined) => Promise<T>;
+    /** `finish` links the dashboard once the version is live; without a call it is linked when this resolves. */
+    deploy: (dashboardAdminToken: string | undefined, finish: () => Promise<void>) => Promise<T>;
     name?: string;
   },
 ): Promise<T> {
@@ -287,13 +288,17 @@ export async function deployWithDashboard<T>(
       }
     }
   }
-  const result = await o.deploy(link?.token ?? undefined);
-  if (link && client) {
+  const finish = async () => {
+    if (!link || !client) return;
+    const l = link;
+    link = null;
     try {
-      await finishDashboardLink(client, link, await o.registry(client), { io: o.io, project, dir: project.root });
+      await finishDashboardLink(client, l, await o.registry(client), { io: o.io, project, dir: project.root });
     } catch (e) {
       o.io.log(`  warning: the deploy succeeded but the Ember Dashboard was not updated: ${(e as Error).message}. Run \`ember deploy\` again or \`ember dashboard deploy\`.`);
     }
-  }
+  };
+  const result = await o.deploy(link?.token ?? undefined, finish);
+  await finish();
   return result;
 }

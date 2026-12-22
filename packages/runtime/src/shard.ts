@@ -64,7 +64,7 @@ import {
   parseE2eeAllow,
   type E2eeAllow,
 } from "@freecorps/ember-server";
-import type { ShardPreflight } from "./admin-api.ts";
+import type { DueArmAnswer, ShardPreflight } from "./admin-api.ts";
 import { runReadOnlySql, type SqlQueryInput, type SqlQueryOutcome } from "./admin-sql.ts";
 import {
   deliverIndexBatch,
@@ -116,7 +116,7 @@ import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
 import { directoryRoleAtBoot, dirRoleName, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -137,7 +137,7 @@ import {
 import { REPLICA_APPLY_FN } from "./replication.ts";
 import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
-import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, leaseOf, type DueInspection, type DueItem } from "./due.ts";
+import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem } from "./due.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
@@ -1494,22 +1494,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // After a migration (possibly fixing an earlier refusal, during which the alarm stood down) re-arm for jobs too.
     // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
     // boot after a crash finds the marker.
-    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) await this.armAtBoot(migrated || this.getMeta("backfill") !== null);
+    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) await this.armEarlier(migrated || this.getMeta("backfill") !== null);
   }
 
   /**
-   * The boot's arm: only ever moves the stored alarm earlier. Not every subsystem's next time is known yet (a target's
+   * The arm of an instance that has not armed yet (its boot, `dueArm`): only ever moves the stored alarm earlier. Not every subsystem's next time is known yet (a target's
    * puller is made by the shard's first request, `global:main`'s publisher boots in its first turn), so a later or absent
    * target here says nothing about an alarm one of them set: overwritten, its subscribers would wait for the hourly tick.
    * An alarm nobody needs any more fires once and its turn arms from the tables. `all`: every known candidate (a
    * migration, a backfill), else the due bindings' alone.
    */
-  private async armAtBoot(all: boolean): Promise<void> {
+  private async armEarlier(all: boolean): Promise<void> {
     const now = Date.now();
     const candidates = all ? this.alarmCandidates(now) : this.due.candidates(now);
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
     const stored = await this.ctx.storage.getAlarm();
+    // Another call armed meanwhile, from every subsystem it knows.
+    if (this.lastArmed !== undefined) return this.armAlarm();
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
     if (stored === null || stored > target) await this.ctx.storage.setAlarm(target);
   }
@@ -5046,7 +5048,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     void this.ctx.storage.setAlarm(target);
   }
 
-  /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armAtBoot`). */
+  /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). */
   private alarmCandidates(now: number, jobsOnly = false): number[] {
     this.maintNew = false;
     this.alarmStats.alarmArms++;
@@ -6094,7 +6096,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (DUE_TEST_FLAG && dueTest.kill?.(item.b.key, ran)) this.ctx.abort("test: the isolate died in a due batch");
         if (!r.ok) throw new DueThrown(r.error);
         this.limitAdvice(item.b.fn, r.usage);
-        const lease = leaseOf(r.value, r.scheduled);
+        const lease = dueLeaseOf(r.value, r.scheduled);
         const leftDue = due.postCheck(item, ran, now, Math.max(now, Date.now()), lease);
         due.batchDone(item, item.ids, true);
         return { v: this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []), changes: r.changes, leftDue, cmds: !!r.authCommands };
@@ -7204,6 +7206,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return ok;
   }
 
+  /**
+   * RPC (admin `POST /api/_ember/due/arm`, due-indexes.md §6.1): the arm walk's call. Reaching the shard booted it, which
+   * already armed; this releases the leases whose job is gone, reads the due bindings again and arms for them, whatever
+   * the instance held. A refused shard arms nothing (`refused`).
+   */
+  async dueArm(shard: string): Promise<DueArmAnswer> {
+    this.setShardName(shard);
+    const bindings = this.due.keys;
+    if (this.refused) return { bindings, armed: null, refused: { code: this.refused.code, message: this.refused.message } };
+    const now = Date.now();
+    this.driver.transaction(() => this.due.releaseEnded(now));
+    this.due.reset();
+    const next = this.due.candidates(now);
+    if (this.lastArmed === undefined) await this.armEarlier(false);
+    else this.armAlarm();
+    return { bindings, armed: next.length ? Math.max(now, Math.min(...next)) : null, refused: null };
+  }
+
   /** Migration / backfill state for `GET /api/_ember/status` (waking the shard runs its migration first). */
   async status(shard: string): Promise<ShardStatus> {
     this.setShardName(shard);
@@ -8020,6 +8040,7 @@ export const SHARD_ENTRY_POINTS = [
   "checkIdentity",
   "enqueueJob",
   "cancelJob",
+  "dueArm",
   "status",
   "browse",
   "inspect",

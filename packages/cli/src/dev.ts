@@ -9,6 +9,7 @@ import { codegen } from "./codegen/index.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
+import { armLocal, dueBindingKeys } from "./due.ts";
 import { DEV_VARS_FILE, loadDevVars } from "./env.ts";
 import { planRemote, remoteEnv, remoteFingerprint, startRemote, type RemoteSession } from "./remote.ts";
 import type { SchemaManifestLike } from "./deploy/ai.ts";
@@ -217,6 +218,7 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       adopt(b);
       project = target;
       pending = null;
+      await armDue();
       // The local dashboard compares each shard's reported schema with the running build's.
       if (dashboard) await dashboard.sync({ schemaVersion }).catch((e: unknown) => log(`warning: the local dashboard's registry still has the previous schema (${(e as Error).message}): its "behind" states may be wrong until the next reload`));
       if (remote && remoteKeys() !== boundKeys) log("warning: the schema's external indexes changed (added, removed or now a different index): restart `ember dev --remote` to bind (and create) them remotely");
@@ -225,7 +227,16 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
       log(`error: ${(e as Error).message}`);
     }
   };
-  let running: Promise<void> = Promise.resolve();
+  // Due indexes: the shards of the local state arm for the bindings a build adds, as a deploy's walk does. The session's
+  // first build counts as adding them all: the schema may have changed while it was stopped.
+  let dueArmed: string[] = [];
+  const armDue = async () => {
+    const keys = dueBindingKeys(schema);
+    const added = keys.some((k) => !dueArmed.includes(k));
+    dueArmed = keys;
+    if (added) await armLocal({ url: url.origin, adminToken: sessionToken }, keys, log);
+  };
+  let running: Promise<void> = armDue();
   const reload = (kind: "code" | "config" | "vars") => (running = running.then(() => reloadNow(kind)));
 
   // Debounced per kind (a save often fires several events); a code change wins over a vars one in the same burst.

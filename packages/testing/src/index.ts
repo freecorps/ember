@@ -87,6 +87,9 @@ import {
 import { collectFiles, MemoryBucket, memoryStorage, serveStorage, STORAGE_ORIGIN, testSigner } from "./storage.ts";
 import { harnessCatalog } from "./catalog-layout.ts";
 import { harnessReplicas } from "./replicas-layout.ts";
+import { HarnessDue, type DueRow } from "./due.ts";
+
+export type { DueRow } from "./due.ts";
 
 type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, Visibility, object, unknown, ErrorSpec, ShardSpec | null>;
 type Options = { shard?: string };
@@ -160,9 +163,16 @@ export interface EmberTest {
   run<R>(fn: (ctx: MutationCtx) => R, opts?: Options): Promise<R>;
   /** Jobs scheduled and not run yet, soonest first. */
   scheduled(): ReadonlyArray<Job & { shard: string }>;
-  /** Advances the clock by `ms`, then runs the jobs due by then (and what they schedule, while due). */
+  /**
+   * Advances the clock by `ms`, running on the way, in time order, the jobs due by then (and what they schedule, while
+   * due) and the due turns of `.due()` indexes. Returns how many jobs ran.
+   */
   advance(ms: number): Promise<number>;
-  /** Runs every scheduled job (the clock jumps to each), until none is left (at most `maxJobs`). Returns how many ran. */
+  /**
+   * Runs every scheduled job (the clock jumps to each), until none is left (at most `maxJobs`). Returns how many ran.
+   * On the way it delivers the `.due()` rows due before each job, each at its own time (at a tie the job runs first), at
+   * most `maxJobs` turns between two jobs. A row due after the last job stays: the clock goes there with `advance`.
+   */
   finishScheduled(maxJobs?: number): Promise<number>;
   /** Runs the scheduled job `id` now, if it is still pending (false: unknown, cancelled or already run). */
   runScheduled(id: string): Promise<boolean>;
@@ -187,6 +197,20 @@ export interface EmberTest {
    * does in the background. `finishScheduled` and `advance` sync first too. Returns the rows applied.
    */
   syncReplicas(): Promise<number>;
+  /** Due indexes (`.index(...).due(field, handler)`): `advance` and `finishScheduled` run their turns too. */
+  due: {
+    /**
+     * Runs the due turns of every shard the test has used until no row is due at the current clock (which does not
+     * move). Returns how many batches ran. With an outside clock (`options.clock`), the only way to run them besides
+     * `finishScheduled`.
+     */
+    run(): Promise<number>;
+    /**
+     * The rows a delivery left behind (of `shard`, default all): to be retried, parked after their last attempt, or
+     * leased to a job. A due handler that throws does not fail `advance`: its error is `lastError` here.
+     */
+    rows(shard?: string): DueRow[];
+  };
   /**
    * Runs `fn` and returns what it returned with the usage of every query and mutation it ran through this harness
    * (nested in actions, and scheduled jobs it ran with `finishScheduled`/`advance` too): `const { stats } = await
@@ -443,6 +467,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   const bcast: ReplicaRow[] = [];
   const bcastAt = new Map<string, { scanned: number; delivered: number }>();
   const logChanges = (shard: string, changes: readonly RowChange[]) => {
+    due.onChanges(shard, changes);
+    logReplicated(shard, changes);
+  };
+  const logReplicated = (shard: string, changes: readonly RowChange[]) => {
     if (shard !== REPLICATED_SOURCE || !replicated.size) return;
     for (const c of changes) {
       if (!replicated.has(c.table)) continue;
@@ -556,6 +584,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       if (i >= 0) {
         jobs.splice(i, 1);
         setState(id, { kind: "canceled" });
+        due.jobEnded(shard, id);
       }
     }
     for (const j of scheduled) {
@@ -564,6 +593,42 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     }
     if (options.onSchedule) for (const j of scheduled) options.onSchedule({ ...j, shard });
     jobs.sort((a, b) => a.runAt - b.runAt);
+  };
+
+  const due = new HarnessDue(schema.manifest, {
+    now,
+    shards: () => engines.keys(),
+    engine: engineOf,
+    driver: (shard) => {
+      engineOf(shard);
+      return drivers.get(shard)!;
+    },
+    admitted: (shard) => {
+      try {
+        gated(shard, "job", () => undefined);
+        return true;
+      } catch (e) {
+        if (e instanceof Deferred) return false;
+        throw e;
+      }
+    },
+    committed: (shard, r) => {
+      logReplicated(shard, r.changes);
+      queue(shard, r.scheduled, r.cancelled);
+    },
+    used: record,
+  });
+  /** One due turn of `shard`: a call of its own for `lastStats`, as a job. Batches run. */
+  const dueTurn = (shard: string): Promise<number> => tracked(async () => due.turn(shard), true);
+  /** The due turns at the current clock, until no row is due (at most `max` batches). */
+  const runDue = async (max: number): Promise<number> => {
+    let n = 0;
+    for (let d = due.next(); d && d.at <= now(); d = due.next()) {
+      if (n >= max) throw new Error(`more than ${max} due batches at one time (a due handler that always leaves new rows due?)`);
+      n += await dueTurn(d.shard);
+      syncReplicated();
+    }
+    return n;
   };
 
   /** The pull layout (`harnessReplicas`): one lineage, the snapshot then coalesced catch-ups through the pull applier. */
@@ -692,6 +757,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
             if (i >= 0) {
               jobs.splice(i, 1);
               setState(id, { kind: "canceled" });
+              due.jobEnded(s, id);
             }
             return i >= 0;
           },
@@ -795,9 +861,11 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           return;
         }
         setState(j.id, { kind: "failed", error: `${(e as { code?: string }).code ?? "Error"}: ${(e as Error)?.message ?? String(e)}` });
+        due.jobEnded(j.shard, j.id);
         throw e;
       }
       setState(j.id, { kind: "success" });
+      due.jobEnded(j.shard, j.id);
     };
 
     const runInline = async <R>(fn: (ctx: MutationCtx) => R, opts?: Options): Promise<R> => {
@@ -891,12 +959,21 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         const until = own + ms;
         syncReplicated();
         let n = 0;
-        // Jobs and the ends of the gate's periods, in time order (a period's end first at a tie): the mutations a
-        // period's attempt releases run before a job due at that moment, and the jobs they schedule run in this call.
+        // Jobs, due turns and the ends of the gate's periods, in time order (at a tie a period's end first, then the
+        // jobs, as a shard's alarm): the mutations a period's attempt releases run before a job due at that moment, and
+        // the jobs they schedule run in this call.
         for (;;) {
           const gateAt = nextGateAt();
           const jobAt = jobs.length ? jobs[0]!.runAt : Infinity;
-          if (Math.min(gateAt, jobAt) > until) break;
+          const d = due.next();
+          const dueAt = d?.at ?? Infinity;
+          if (Math.min(gateAt, jobAt, dueAt) > until) break;
+          if (d && dueAt < gateAt && dueAt < jobAt) {
+            reach(dueAt);
+            await dueTurn(d.shard);
+            syncReplicated();
+            continue;
+          }
           if (gateAt <= jobAt) {
             reach(gateAt);
             gateTick();
@@ -916,16 +993,28 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       },
       async finishScheduled(maxJobs = 1000) {
         let n = 0;
+        let turns = 0;
         syncReplicated();
-        while (jobs.length) {
+        for (;;) {
+          // As `advance`: what is due before the next job runs before it, each at its own time; at a tie the job first.
+          const d = due.next();
+          if (d && (jobs.length ? d.at < jobs[0]!.runAt && (!external || d.at <= now()) : d.at <= now())) {
+            if (turns++ >= maxJobs) throw new Error(`finishScheduled: more than ${maxJobs} due turns before the next job (a due handler that always leaves rows due, or reschedules them often?)`);
+            reach(d.at);
+            await dueTurn(d.shard);
+            syncReplicated();
+            continue;
+          }
+          if (!jobs.length) return n;
           if (n >= maxJobs) throw new Error(`finishScheduled: more than ${maxJobs} jobs (a job that always reschedules itself?)`);
           await runJob(jobs[0]!);
           syncReplicated();
           n++;
+          turns = 0;
         }
-        return n;
       },
       syncReplicas: async () => syncReplicated(),
+      due: { run: () => runDue(10_000), rows: (shard) => due.rows(shard) },
       async runScheduled(id) {
         // An outside clock (convexTest) moves time without `advance`: a period it carried past releases here.
         gateTick();

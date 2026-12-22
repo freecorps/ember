@@ -32,6 +32,31 @@ await t.finishScheduled();     // or every job left
   that shard reads an empty table and `ctx.db.replicaStatus(table).state` is `pending`. `ctx.shards.list/fanOut` in
   actions go over the shards the test has used.
 
+## Due indexes: `.due()`
+
+`t.advance(ms)` runs due turns and jobs in time order, in every shard the test has used:
+
+```ts
+const id = await t.mutation(api.sessions.create, { ttl: 60_000 });   // expiresAt = now + 60 s
+await t.advance(60_000);                                             // internal.sessions.expire received it
+expect(await t.query(api.sessions.get, { id })).toBeNull();
+```
+
+- `t.finishScheduled()` delivers, in time order, the rows due before each job it runs (at a tie the job runs first). A row
+  due after the last job stays: use `advance`.
+- `t.due.run()` runs what is due at the current clock (with `options.clock`, move your clock first).
+- `t.due.rows()` lists the rows a delivery left behind: `retry` (with the time of the next attempt), `parked` or
+  `leased`, with `lastError`. A handler that throws does not fail `advance`; assert `t.due.rows()` is empty.
+
+Batches, retries, bisection, parking and leases are the runtime's own code. Crashes are not emulated. Two things differ
+from a shard:
+
+- **`Date.now()` in a due handler.** In a shard it equals the handler's `now`, so moving a row to `Date.now()` leaves it
+  due: it is retried and then parked. Here `Date.now()` is the host's clock and `now` the test's, so the same row can look
+  rescheduled and the test passes. The harness prints a warning when it sees one; compute new times from `now`.
+- **Writes after an `await` in `t.run`** are outside its transaction. They do not end a row's retry or parked state (a
+  mutation's write of the due field does): do them before the first `await`, or in another `t.run`.
+
 ## Files: `ctx.storage`
 
 `ctx.storage` of actions and HTTP actions (`store`, `get`, `getUrl`, `getMetadata`, `delete`, `generateUploadUrl`)

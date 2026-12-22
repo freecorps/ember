@@ -1,7 +1,7 @@
 // Due indexes, codegen side (docs/design/due-indexes.md §2.2, §13 slice 1): `dueArgs` in `_generated/server` typed by
 // the DataModel, the manifest's `due` entries, the handler-exists and exact-args checks, and the per-table handler type
 // through the generated `internal` references (a handler of another table fails `tsc`, naming the table and index).
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -65,14 +65,27 @@ describe("codegen: due indexes", () => {
   });
   afterAll(() => cleanup(project));
 
+  it("warns on a runtime that does not deliver due rows (no marker in its package.json)", async () => {
+    writeFileSync(join(project.dir, "schema.ts"), schema());
+    const old = join(project.root, "node_modules", "@freecorps", "ember-runtime");
+    expect(existsSync(old)).toBe(false);
+    mkdirSync(old, { recursive: true });
+    try {
+      writeFileSync(join(old, "package.json"), JSON.stringify({ name: "@freecorps/ember-runtime", version: "0.0.1", ember: { directoryProtocol: 1 } }));
+      expect((await codegen(project)).warnings.filter((w) => w.includes("does not deliver them"))).toHaveLength(1);
+    } finally {
+      rmSync(old, { recursive: true, force: true });
+    }
+  });
+
   it("writes the bindings in the manifest and dueArgs in _generated/server", async () => {
     writeFileSync(join(project.dir, "schema.ts"), schema());
     const r = await codegen(project);
     const due = (r.manifest.schema.tables.sessions as { due?: unknown[] }).due;
     expect(due).toEqual([{ index: "by_expiresAt", field: "expiresAt", batch: 50, fn: "sessions:expire", binding: expect.stringMatching(/^sessions\.by_expiresAt#[0-9a-f]{8}$/) }]);
     expect("due" in (r.manifest.schema.tables.messages as object)).toBe(false);
-    // The runtime in this repo does not deliver due rows yet (slice 2 sets its marker): codegen warns, deploy and dev refuse.
-    expect(r.warnings.filter((w) => w.includes("does not deliver them"))).toHaveLength(1);
+    // This repo's runtime delivers due rows (its package.json marker): nothing to warn about.
+    expect(r.warnings.filter((w) => w.includes("does not deliver them"))).toEqual([]);
     expect(JSON.parse(readFileSync(join(project.generatedDir, "manifest.json"), "utf8")).schema.tables.sessions.due).toEqual(due);
     expect(readFileSync(join(project.generatedDir, "server.js"), "utf8")).toMatch(/^\s+dueArgs,$/m);
     expect(readFileSync(join(project.generatedDir, "server.d.ts"), "utf8")).toContain("export declare const dueArgs: DueArgsBuilder<DataModel>;");

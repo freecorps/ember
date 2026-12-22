@@ -551,7 +551,7 @@ export async function e2eeDeployGuard(o: PreflightOptions): Promise<E2eeGuardRep
  * (X-m1): an unreachable root is a note, never a gap. A runtime without the endpoint is in the `global` layout with no
  * root (W3).
  */
-async function catalogGaps(o: PreflightOptions, support: { features?: string[]; directory?: { protocol: number | null } }, pin: Record<string, string>, log: (l: string) => void): Promise<Array<{ shard: string; error: string }>> {
+async function catalogGaps(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs" | "sleep" | "registryLosses">, support: { features?: string[]; directory?: { protocol: number | null } }, pin: Record<string, string>, log: (l: string) => void): Promise<Array<{ shard: string; error: string }>> {
   if (!(support.features ?? []).includes("shards-migration")) return [];
   // The guard's own deadline per request, not the admin client's longer default.
   const t = { url: o.url, adminToken: o.adminToken, headers: pin, timeoutMs: o.timeoutMs ?? PREFLIGHT_TIMEOUT_MS, ...(o.fetch ? { fetch: o.fetch } : {}) };
@@ -597,6 +597,12 @@ async function catalogGaps(o: PreflightOptions, support: { features?: string[]; 
     for (const q of reg?.quarantined ?? []) out.push({ shard: q, error: "quarantined in the registry by `ember shards directory migrate`" });
   }
   return out;
+}
+
+/** Why the shard catalog of the running Worker may miss shards (the conditions above); []: it is complete. */
+export async function catalogProblems(o: Pick<PreflightOptions, "url" | "adminToken" | "fetch" | "timeoutMs" | "sleep" | "registryLosses"> & { headers?: Record<string, string> }): Promise<string[]> {
+  const gaps = await catalogGaps(o, await preflightSupport(o), o.headers ?? {}, () => {});
+  return gaps.map((g) => (g.shard === "*" ? g.error : `${g.shard}: ${g.error}`));
 }
 
 /** Throws the guard's error for `report` (nothing when no `.e2ee()` refusal). */
