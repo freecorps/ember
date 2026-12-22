@@ -231,7 +231,7 @@ const of = (fn: string) => calls.filter((c) => c.fn === fn);
 const count = (id: string) => calls.filter((c) => c.ids.includes(id)).length;
 
 /** The shard's `DueIndexes`, for the tests that stub one method of an instance (gone with the next restart). */
-const dueOf = (inst: Shard) => (inst as unknown as { due: { onChanges(c: unknown): void; candidates(now: number): number[] } }).due;
+const dueOf = (inst: Shard) => (inst as unknown as { due: { onChanges(c: unknown): void; candidates(now: number): number[]; resetStore(): void } }).due;
 /** Stops the shard from arming for its due rows until its next restart: a test writes a backlog, then `restart`s. */
 const hold = (shard: string) => inside(shard, (inst) => void (dueOf(inst).candidates = () => []));
 /** No hourly tick, and no alarm stored for it (a boot leaves an alarm it knows nothing about). */
@@ -1728,6 +1728,34 @@ describe("operations", () => {
         await until("the line held back", () => said().length === 4, 10_000);
         expect(said()[3]).toEqual([shard, "sessions.by_expiresAt", iso(t + HOUR)]);
         expect(Date.now() - t1).toBeGreaterThanOrEqual(DUE_NEXT_LINE_MS - 50);
+      });
+
+      it("a restore or an import drops the time it knew and the line held back, and keeps the limit", async () => {
+        const shard = "due:ops-dev-next-reset";
+        await rows(shard, "plain");
+        await dev(shard);
+        const t = Date.now();
+        await put(shard, "sessions", [{ expiresAt: t + 2 * HOUR }]);
+        await put(shard, "sessions", [{ expiresAt: t + HOUR }]); // Held back.
+        const timers = () => inside(shard, (inst) => [...(dueOf(inst) as unknown as { told: Map<unknown, { timer?: unknown }> }).told.values()].filter((x) => x.timer !== undefined).length);
+        expect(await timers()).toBe(1);
+        await inside(shard, (inst) => dueOf(inst).resetStore());
+        expect(await timers()).toBe(0);
+        const arm = () => inside(shard, (inst) => void dueOf(inst).candidates(Date.now()));
+        await arm(); // Within the limit still: held back again.
+        expect(await timers()).toBe(1);
+        expect(said()).toHaveLength(1);
+        await free(shard);
+        await inside(shard, (inst) => dueOf(inst).resetStore());
+        await arm();
+        expect(said().slice(1)).toEqual([[shard, "sessions.by_expiresAt", iso(t + HOUR)]]);
+        // The same time once more: after a restore it is news again.
+        await free(shard);
+        await arm();
+        expect(said()).toHaveLength(2);
+        await inside(shard, (inst) => dueOf(inst).resetStore());
+        await arm();
+        expect(said()).toHaveLength(3);
       });
 
       it("not while the binding is halted; printed once the halt ends", async () => {
