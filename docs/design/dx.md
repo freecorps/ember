@@ -3,7 +3,7 @@
 > Status: accepted (2026-11-12), with the recommendations in §7, and implemented: Phases A–C in PR #73 (`D13`), D in PR #74 (`D14`), E in PR 3 (`D15`); contracts in `contracts.md`.
 > Incremental codegen, `ember types`/`ember openapi` via `manifest.json`, and identity claims typed from `auth.config.ts`: PR 5a (v0.10).
 > Left out (for later): the language service plugin (§3.12, optional); the `push` component (generic boundary of the device registry) and polymorphic parts of `email` still contain `any`, within the `bun run lint:any` budget.
-> Evidence: the current Ember codebase (with reproductions performed in this analysis) and `groceryops`, a large production app on Convex 1.46 (215 modules in `convex/`, 1,208 lines of `api.d.ts`).
+> Evidence: the current Ember codebase (with reproductions performed in this analysis) and "the reference app", a large private production app on Convex 1.46 (215 modules in `convex/`, 1,208 lines of `api.d.ts`).
 
 **Goal:** hover over `api.messages.send` in VS Code and see, without opening the server: the args, the return type with readable names (`Doc<"messages">`, not 40 expanded lines), **the errors the function can throw and each one's payload**, the shard it runs on, its documentation, and a link to the handler. All of this with zero `any` on the public surface and without the client typechecking server code.
 
@@ -14,13 +14,13 @@
 | # | Proposal | Why | Does Convex have it? |
 |---|---|---|---|
 | DX1 | **Per-function contract** statically generated: args, return type, **errors**, shard, visibility, docs, source | foundation for everything else | partial (no errors and no shard) |
-| DX2 | **Per-function typed errors** (`defineErrors`, `throw errors.X(...)`), inferred by codegen and shown on hover | today `code: string` and `data: unknown`; groceryops reinvents this with casts | no (`ConvexError<any>`) |
+| DX2 | **Per-function typed errors** (`defineErrors`, `throw errors.X(...)`), inferred by codegen and shown on hover | today `code: string` and `data: unknown`; the reference app reinvents this with casts | no (`ConvexError<any>`) |
 | DX3 | **Zero public `any`**: `unknown` instead of `any`, string refs only via `unsafeRef()` | today `useQuery("x:y", { anything: 1 })` compiles | no |
 | DX4 | **Truly required args** on the client | today `useMutation(api.messages.send)()` compiles without args (reproduced) | yes |
 | DX5 | **Convergent and incremental codegen** (fixed point, reused TS program, `--check` in CI) | today a clean clone silently generates `any` (reproduced) | n/a (Convex imports modules) |
 | DX6 | **Short hover + Go to Definition** (named types, propagated JSDoc, declaration map) | today the return type is expanded inline, with no docs and no F12 | F12 yes, at the cost of typechecking the entire server |
 | DX7 | **Typed shards and routing from args** | today `shard?: string` built by hand | does not exist (no shards) |
-| DX8 | **Typed middleware on the builder** (`query.use(...)`) that adds ctx, args, and errors | groceryops relies on `convex-helpers` for this | via `convex-helpers` |
+| DX8 | **Typed middleware on the builder** (`query.use(...)`) that adds ctx, args, and errors | the reference app relies on `convex-helpers` for this | via `convex-helpers` |
 | DX9 | **Context types**: `ctx.env`, identity claims, generated components | today `Record<string, unknown>` and hand-written `Ref<>` | partial |
 | DX10 | **Validators v2**: `pick/omit/partial/extend`, `schema.doc()`, pagination, refinements, Standard Schema, client pre-validation | the `chat` example recreates `paginationOpts` by hand | partial |
 | DX11 | **Typed HTTP routes** + typed fetch client + OpenAPI | `httpAction` today is raw `Request → Response` | no |
@@ -32,9 +32,9 @@
 
 ### 1.1 What Ember already does better than Convex (keep)
 
-- **Static `api.d.ts` with no server imports** (`packages/cli/src/codegen/index.ts`). Convex generates `import type * as accounts from "../accounts.js"` for **every** module and builds `api` with `ApiFromModules<typeof fullApi>`. Measured consequences in groceryops:
-  - typechecking the root project uses **~3.6 GB of RAM** and only became tolerable after migrating to TypeScript 7 (`scripts/typecheck.mjs`: "about five times faster than 5.9");
-  - **inference cycles**: `api` depends on modules, which depend on `api`. The official Convex guide (`convex/_generated/ai/guidelines.md`) tells you to annotate the handler's return type; groceryops has **35 `makeFunctionReference("mod:fn")` by name** and comments such as `// inference across the pair is circular and resolves to any for both` (`convex/emailAutomationActions.ts:196`). It also wrote **1,745 `returns:` validators**, largely to break cycles and make typechecking cheaper.
+- **Static `api.d.ts` with no server imports** (`packages/cli/src/codegen/index.ts`). Convex generates `import type * as accounts from "../accounts.js"` for **every** module and builds `api` with `ApiFromModules<typeof fullApi>`. Measured consequences in the reference app:
+  - typechecking the root project uses **~3.6 GB of RAM** and only became tolerable after migrating to TypeScript 7 (about five times faster than 5.9);
+  - **inference cycles**: `api` depends on modules, which depend on `api`. The official Convex guide (`convex/_generated/ai/guidelines.md`) tells you to annotate the handler's return type; the reference app has **35 `makeFunctionReference("mod:fn")` by name**, with comments that say the inference is circular and gives `any`. It also wrote **1,745 `returns:` validators**, largely to break cycles and make typechecking cheaper.
   - In Ember, the server imports the static `api.d.ts` and the cycle does not exist. **This advantage is structural and must be preserved in any redesign.**
 - Synchronous handlers checked at the type level (`SyncOnly<R>`), `ctx.vectorSearch`/`ctx.aiSearch` typed per index, `ctx.db.increment` restricted to numeric fields, `IndexRangeBuilder` following the index's field order.
 - The examples (`examples/*/ember`) have zero `any`.
@@ -49,28 +49,28 @@ All were reproduced in this analysis in a copy of `examples/chat` (since deleted
 | B2 | **String refs are accepted across the entire API and become `unknown`/`Record<string, unknown>`.** | `QueryRef = FunctionReference<"query"> \| string` (react, react-query, client) | `useQuery("rooms:get", { nope: 1 })` compiles. A typo in the function name only appears at runtime (`FunctionNotFound`). |
 | B3 | **Codegen does not converge: in a clean clone, return types depending on `ctx.runQuery` silently come out as `any`.** Step 1 writes the stub `export declare const api: any` (`codegen/index.ts:72`), and inference runs once against it. | `codegen/index.ts`, `codegen/returnTypes.ts` | `outer = query({ handler: (ctx) => ctx.runQuery(internal.rooms.inner) })` → 1st run: `FunctionReference<"query","public",{},any>`; 2nd: the right type. For the same reason, when the callee changes, the caller stays **one generation behind**. Because `_generated/` is not committed, every CI run and every fresh clone hits this. |
 | B4 | **Untyped errors.** `EmberError.code` is `string` and `data` is `unknown` on the client; on the server, `code` is restricted to `EmberErrorCode`, and the app has no way to throw a custom code. `throw new Error("No such room")` arrives as `code: "Error"`. | `server/src/errors.ts:27`, `client/src/errors.ts` | The email component does `new EmberError("RateLimited" as any, …)` (`email/src/component.ts:249`). |
-| B5 | **Poor hover.** The return type is printed inline and expanded (without `Doc<"rooms">`), with no function JSDoc and no Go to Definition (the `.d.ts` has no declaration map). | `codegen/returnTypes.ts` (`TypePrinter`), `apiDts()` | On `api.messages.list`, the hover is ~20 lines of object literal. In an app like groceryops, it reaches hundreds. |
+| B5 | **Poor hover.** The return type is printed inline and expanded (without `Doc<"rooms">`), with no function JSDoc and no Go to Definition (the `.d.ts` has no declaration map). | `codegen/returnTypes.ts` (`TypePrinter`), `apiDts()` | On `api.messages.list`, the hover is ~20 lines of object literal. In an app like the reference app, it reaches hundreds. |
 | B6 | **`any` leaking to the user.** `v.any()` infers `any` (`values/src/validators.ts:84`), `AnyDataModel.document: any`, `OptimisticUpdate<Args = any>`, `MutationOptions<Args = any>`, `anyApi: any`, `anyComponents: any`. | `values`, `server`, `client` | A `v.any()` on a field turns off typechecking for everything that reads that document. |
 | B7 | **Components write their own types by hand.** Client refs are duplicated `Ref<"query", {...}, ...>` (`email/src/client.ts:92+`, `workflows/src/index.ts:37+`), and internal helpers use `type Ctx = { db: any; … }` (`email/src/component.ts:108`) because `componentBuilders` does not export ctx types. | `email`, `workflows`, `push`, `rate-limit` | Accounts for most of the ~330 `any` occurrences (regex count) in `packages/*/src`: email 97, server 83, workflows 33, push 27, client 20. |
 | B8 | **Shards are strings.** `ShardOptions.shard?: string`, and a function does not declare which shard kind it runs on (PLAN §3 envisioned `shard: "mailbox"` on the definition; this was never done). | `client/src/client.ts:104`, `server/src/functions.ts` | Calling a `mailbox` function on shard `org:acme` compiles. |
 | B9 | **Untyped context:** `ctx.env: Record<string, unknown>` and `Identity.claims?: Record<string, unknown>`. | `functions.ts:222`, `types.ts:59` | `ctx.env.STRIPE_KEY` is `unknown` and requires a cast. |
 | B10 | **Missing validator helpers:** `paginationOptsValidator` (chat recreates it by hand in `examples/chat/ember/messages.ts:7`), `paginationResultValidator`, `.pick/.omit/.partial/.extend`, `schema.doc(table)`, `v.record(keys, values)`. | `values` | — |
 | B11 | **Duplicated and divergent pagination type:** React declares `continueCursor: string \| null` (`react/src/index.ts:147`) while the server declares `string` (`server/src/query.ts`). | `react`, `server` | — |
-| B12 | **Codegen cost:** a fresh `ts.createProgram` on every save in `ember dev`, without reusing the previous program. Takes ~550 ms in chat (8 functions); will grow with the app. Moreover, TS 7 (which groceryops already uses) has no JavaScript API. | `returnTypes.ts` | — |
+| B12 | **Codegen cost:** a fresh `ts.createProgram` on every save in `ember dev`, without reusing the previous program. Takes ~550 ms in chat (8 functions); will grow with the app. Moreover, TS 7 (which the reference app already uses) has no JavaScript API. | `returnTypes.ts` | — |
 
-### 1.3 What groceryops teaches about Convex in production
+### 1.3 What the reference app teaches about Convex in production
 
-Counts are occurrences across `apps/`, `packages/`, and `convex/`.
+Counts are occurrences in the whole repository of that app.
 
 | Signal | Numbers | What it means for Ember |
 |---|---|---|
-| Types hand-derived from `api` | 476× `FunctionReturnType<typeof api.x.y>`, 100× `FunctionArgs<>`, patterns like `FunctionReturnType<typeof api.buyerPortalInvoices.listInvoices>["page"][number]` | Generate **named aliases** per function (`Returns<>`, `Item<>` for pages) and export user-declared server types |
+| Types hand-derived from `api` | 476× `FunctionReturnType<typeof api.x.y>`, 100× `FunctionArgs<>`, patterns like `FunctionReturnType<typeof api.x.list>["page"][number]` | Generate **named aliases** per function (`Returns<>`, `Item<>` for pages) and export user-declared server types |
 | `Doc<>` and `Id<>` everywhere | 2,624× `Doc<"…">`, 3,720× `Id<"…">` | Keep `Doc`/`Id` and print them **by name** in the generated return type (B5) |
-| Application errors | `convex/lib/appError.ts`: a global union with 50+ codes, untyped `details: Record<string, Value>`, `appErrorCode(error: unknown)` with `(error as { data?: { code?: string } })` | **Per-function** errors, with payload typed by validator (DX2) |
-| Client error handling | `apps/web/lib/app-errors.ts` normalizes `error.data` and `error.cause` and even has `inferCodeFromMessage(...)`; dialogs check `if (data?.code !== "STOCK_SHORTFALL") return false` and then `readStockShortfall(data.details)` to validate the payload at runtime | `isError(e, api.orders.confirm, "StockShortfall")` narrows the type; `e.data` arrives already validated |
+| Application errors | one global union with 50+ codes, untyped details, and a cast to read the code | **Per-function** errors, with payload typed by validator (DX2) |
+| Client error handling | a helper normalizes `error.data` and `error.cause` and even infers the code from the message; dialogs compare the code as a string and then validate the payload at runtime | `isError(e, api.orders.confirm, "StockShortfall")` narrows the type; `e.data` arrives already validated |
 | Did it commit or not? | the mobile app uses `!(error instanceof ConvexError)` to mark work as `uncertain` | Errors need to say whether the mutation **was rejected** or whether the outcome **is unknown** (network) |
-| Messages | `DEFAULT_MESSAGES` on the server, `DEFAULT_ERROR_MESSAGES` and `ERROR_TITLES` on web | Default message per code on the server and typed map per code on the client (i18n) |
-| Middleware | `convex-helpers` `customMutation` + `Triggers`, with 7 "accumulators" executed at the end of the mutation (`convex/lib/functions.ts`) | First-class `query.use()` / `mutation.use()`, with `onSuccess` (DX8) |
+| Messages | one map of default messages on the server, and two more maps on web | Default message per code on the server and typed map per code on the client (i18n) |
+| Middleware | `convex-helpers` `customMutation` + `Triggers`, with 7 "accumulators" executed at the end of the mutation | First-class `query.use()` / `mutation.use()`, with `onSuccess` (DX8) |
 | Type cycles | 35 refs by name, annotated handlers, 1,745 `returns:` | Ember already solves this; codegen just needs to converge (B3) |
 | Typecheck cost | TS 7, `--checkers 2`, ~3.6 GB | The client must not import the server (already true); codegen needs a TS 7 strategy (B12) |
 
@@ -157,10 +157,10 @@ export const send = mutation({
 });
 ```
 
-- `errors.X(data)` returns an `AppError<"X", Data>` (subclass of `EmberError`) and works anywhere: handlers and `lib/` helpers (groceryops's `throwAppError` becomes this).
+- `errors.X(data)` returns an `AppError<"X", Data>` (subclass of `EmberError`) and works anywhere: handlers and `lib/` helpers (the reference app's own throwing helper becomes this).
 - **On the wire:** `{ kind: "app", code, message, data }`. The server validates `data` against the validator before sending: a malformed payload becomes a system error and is logged, never leaked.
 - **System errors** remain `EmberErrorCode` (`ValidationError`, `TooManyReads`, …), with `kind: "system"`. A user's `throw new Error(...)` becomes `{ kind: "system", code: "Internal" }`, with the message hidden in production (as Convex does) and visible in `ember dev`.
-- **On the client side, the error says whether a commit happened:** `error.outcome: "rejected"` (the server responded and nothing was written) or `"unknown"` (network dropped after send; dedup by `mid` makes resending safe). This replaces groceryops's `instanceof ConvexError → uncertain`.
+- **On the client side, the error says whether a commit happened:** `error.outcome: "rejected"` (the server responded and nothing was written) or `"unknown"` (network dropped after send; dedup by `mid` makes resending safe). This replaces the reference app's `instanceof ConvexError → uncertain`.
 
 **How codegen discovers errors** (since TypeScript has no `throws`):
 
@@ -400,7 +400,7 @@ http.route({
   - `no-async-query-handler` (reinforces `SyncOnly`, with a better message);
   - `require-args-validators`;
   - ✅ `no-db-in-loop` (performance hint), `no-nondeterministic-in-sync` (`ctx.now` / `ctx.random()`), `no-collect-length`, `no-throw-raw-error` (the syntactic half of `throw-declared-errors` above: `throw new Error` in a public function), and `no-async-query-handler` covering `defineTriggers` and builders with `.use()`.
-- **Project-generated AI guide:** `_generated/ai/guidelines.md`. Convex ships a static guide (groceryops has its own); Ember's can include this app's tables, indexes, shards, errors, and builders, and be much better.
+- **Project-generated AI guide:** `_generated/ai/guidelines.md`. Convex ships a static guide (the reference app has its own); Ember's can include this app's tables, indexes, shards, errors, and builders, and be much better.
 - **Typed test harness:** promote `examples/_testing` to `@freecorps/ember-testing`, with:
   - `const t = emberTest({ schema, modules })`; with components, `emberTest({ schema, modules, app })` (`ember.config.ts`), composed just like in the Worker;
   - typed `await t.mutation(api.messages.send, args)`;
@@ -483,7 +483,7 @@ In `emberTest` the two clocks differ (`now` is the test's, `Date.now()` the host
 
 | Capability | Convex | Ember today | Ember proposed |
 |---|---|---|---|
-| Client typechecks the server | yes (slow; ~3.6 GB in groceryops) | no | no |
+| Client typechecks the server | yes (slow; ~3.6 GB in the reference app) | no | no |
 | Server ↔ `api` inference cycles | yes (annotate or ref by name) | no | no |
 | Codegen converges on its own | n/a | **no (B3)** | yes, fixed point |
 | Required args on the client | yes | **no (B1)** | yes |
@@ -546,7 +546,7 @@ Each phase consists of small PRs (conventional commits) and type tests:
 - ESLint plugin, generated AI guide, and `@freecorps/ember-testing`.
 - Language service plugin (optional).
 
-**Suggested order:** A → B → C can move in quick succession (A is cheap and unblocks the rest). D and E can interleave according to the needs of the email app and an eventual groceryops port.
+**Suggested order:** A → B → C can move in quick succession (A is cheap and unblocks the rest). D and E can interleave according to the needs of the email app and an eventual port of the reference app.
 
 ---
 
@@ -566,7 +566,7 @@ Each phase consists of small PRs (conventional commits) and type tests:
 
 1. **Errors: inferred by default or required declaration?** Proposal: infer by default; `--strict` requires declaration on public functions.
 2. **Error syntax:** `throw errors.X(data)` (works in helpers) and/or `ctx.fail.X(data)` (type-checked)? Proposal: both, with `throw` as the primary form.
-3. **Where errors live:** `ember/errors.ts` by convention (a global registry, like groceryops's `appError.ts`) or `defineErrors` in any module? Proposal: any module, with codegen checking code uniqueness.
+3. **Where errors live:** `ember/errors.ts` by convention (a global registry, like the reference app's) or `defineErrors` in any module? Proposal: any module, with codegen checking code uniqueness.
 4. **Function shard:** `shard: { room: "roomId" }` (declarative, goes into the manifest) or `shardKey: (args) => …` (closure, which the client cannot run without importing the server)? Proposal: declarative.
 5. **Keep `useQuery` identical to Convex** (value or `undefined`, throws to boundary) and add `useQueryState`, or change the default? Proposal: keep (easy migration from Convex) and add.
 6. **Client pre-validation:** opt-in (manifest in the bundle) or default? Proposal: opt-in, defaulted on only for the offline queue.
