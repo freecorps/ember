@@ -695,7 +695,7 @@ export class Analysis {
     return this.everywhere(d);
   }
   /** Why a function that uses a cache keeps its Promises; undefined when it does not. */
-  runs(f: FnNode): Klass | undefined {
+  runs(f: FnNode, seen: ReadonlySet<FnNode> = new Set()): Klass | undefined {
     const c = this.candidateOf(f);
     if (!c) {
       const action = this.actionHandlers.has(f) || this.insideAction(f) || this.takesAction(f);
@@ -708,9 +708,20 @@ export class Analysis {
         const home = call && fnOf(call);
         const k = call && this.callbacksBlock(call, c, 0);
         if (k) return k;
-        if (!home || !this.candidates.has(home) || !this.sync.has(home)) return { k: "promise", why: `\`${c.name}\` (${this.where(f)}), which code that stays async calls too`, root: { kind: "async-function", at: f, decl: f } };
+        // What gets a copy keeps its original too, and that one makes this call as well.
+        const kept = call && home && this.copiedAround(call).some((o) => o !== c && !seen.has(o.node) && !!this.runs(o.node, new Set([...seen, f])));
+        if (kept || !home || !this.candidates.has(home) || !this.sync.has(home)) return { k: "promise", why: `\`${c.name}\` (${this.where(f)}), which code that stays async calls too`, root: { kind: "async-function", at: f, decl: f } };
       }
     return undefined;
+  }
+  /** The functions around `n` that get a synchronous copy: their originals, which stay async, hold `n` too. */
+  private copiedAround(n: ts.Node): Candidate[] {
+    const out: Candidate[] = [];
+    for (let f = homeOf(n); f; f = homeOf(f)) {
+      const c = this.candidates.get(f);
+      if (c?.mixed) out.push(c);
+    }
+    return out;
   }
 
   /** The function a declaration declares (`function f`, `const f = () => ...`, a method), in the project. */
@@ -1098,10 +1109,22 @@ export class Analysis {
       const callee = r && upParens(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
       const call = callee?.parent;
       if (!call || !ts.isCallExpression(call) || call.expression !== callee || call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return { k: "promise", why: `\`${name}\`, a function its callers hand over, and not every call of \`${c.name}\` can be followed`, root: { kind: "async-function", at: p, decl: c.node } };
-      const b = this.callbackBlock(call.arguments[i], depth);
+      const b = this.callbackBlock(call.arguments[i], depth) ?? this.originalBlock(call, call.arguments[i], depth);
       if (b) return { ...b, why: `\`${name}\`, which the call at ${this.where(call)} hands over: ${b.why}` };
     }
     return undefined;
+  }
+  /**
+   * The same, where the call stays in code that is not converted: an action's, and the original of a function that gets a
+   * synchronous copy. What it hands over there is the original too.
+   */
+  private originalBlock(call: ts.CallExpression, arg: ts.Expression | undefined, depth: number): Klass | undefined {
+    const home = homeOf(call);
+    if (!arg || (home && this.candidates.has(home) && this.sync.has(home) && !this.copiedAround(call).length)) return undefined;
+    const own = this.callbackParam(arg);
+    if (own) return own.c.mixed ? this.siteBlock(own.c, own.p, depth + 1) : undefined;
+    const f = this.callbackOf(arg);
+    return f && this.candidateOf(f)?.mixed ? { k: "promise", why: `its callback ${this.asyncFnWhat(f)}`, root: { kind: "async-function", at: arg, decl: f } } : undefined;
   }
   /** What keeps a call of a helper that takes callbacks from being synchronous at this place. */
   private callbacksBlock(call: ts.CallExpression, c: Candidate, depth: number): Klass | undefined {
@@ -2550,17 +2573,22 @@ export class Analysis {
    * it (code inside another such helper counts once that one gets its copy), named `<name>Sync` (or a free variant).
    */
   private planTwins(): void {
-    // A helper that takes callbacks and is only called from synchronous code, with synchronous ones, needs no copy.
-    for (const c of this.candidates.values()) {
-      if (!c.callbacks || !c.mixed || !this.sync.has(c.node)) continue;
-      const refs = this.refsTo(c.node)!.filter((r) => !inType(r));
-      const converts = (r: ts.Identifier): boolean => {
-        const callee = upParens(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
-        const home = homeOf(r);
-        return ts.isCallExpression(callee.parent) && callee.parent.expression === callee && !!home && this.candidates.has(home) && this.sync.has(home) && this.classify(callee.parent).k === "sync";
-      };
-      if (refs.length && refs.every(converts)) delete c.mixed;
+    // A helper that takes callbacks and is only called from synchronous code, with synchronous ones, needs no copy. Code of
+    // a function that gets a copy is not that: the original keeps its calls, with what is async.
+    const alone = new Set([...this.candidates.values()].filter((c) => c.callbacks && c.mixed && this.sync.has(c.node)));
+    for (let size = -1; size !== alone.size; ) {
+      size = alone.size;
+      for (const c of alone) {
+        const refs = this.refsTo(c.node)!.filter((r) => !inType(r));
+        const converts = (r: ts.Identifier): boolean => {
+          const callee = upParens(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
+          const home = homeOf(r);
+          return ts.isCallExpression(callee.parent) && callee.parent.expression === callee && !!home && this.candidates.has(home) && this.sync.has(home) && this.copiedAround(r).every((o) => alone.has(o)) && this.classify(callee.parent).k === "sync";
+        };
+        if (!refs.length || !refs.every(converts)) alone.delete(c);
+      }
     }
+    for (const c of alone) delete c.mixed;
     const mixed = [...this.candidates.values()].filter((c) => c.mixed && this.sync.has(c.node));
     if (!mixed.length) return;
     const all = [...this.candidates.values()].filter((c) => c.mixed);

@@ -89,7 +89,7 @@ const SHAPES: Record<string, Shape> = {
 const files = (kind: keyof typeof FUNCTIONS, s: Shape): Files => ({
   "f.ts": `${HEAD}${FUNCTIONS[kind]}${G}${YES}`,
   ...s.more,
-  "a.ts": `${HEAD}import { F, G, Y } from "./f";\n${RULE}${s.pre ?? ""}\nexport const see = query({ handler: async (ctx: QueryCtx, { id, kind }: { id: string; kind: string }) => {\n  ${s.before ?? ""}\n  if (!(await ${/^(Promise|\(await|kind)/.test(s.ask) ? `(${s.ask})` : s.ask})) return "denied";\n  return "secret";\n} });\nexport const act = action({ handler: async (ctx: ActionCtx) => {\n  await F(ctx as never, "x");\n} });\n`,
+  "a.ts": `${HEAD}import { F, G, Y } from "./f";\n${RULE}${s.pre ?? ""}\nexport const see = query({ handler: async (ctx: QueryCtx, { id, kind }: { id: string; kind: string }) => {\n  ${s.before ?? ""}\n  if (!(await ${/^(Promise|\(await|kind)/.test(s.ask) ? `(${s.ask})` : s.ask})) return "denied";\n  return "secret";\n} });\nexport const act = action({ handler: async (ctx: ActionCtx) => {\n  ${kind === "own" ? "" : 'await F(ctx as never, "x");'}\n} });\n`,
 });
 
 /** Where every step from the function to the call is seen, and nothing can put another one there. */
@@ -112,3 +112,37 @@ for (const kind of ["own", "shared", "remote"] as const)
         if (got !== "denied") expect(r.findings.some((f) => f.severity === "manual" && / see stays async/.test(f.message))).toBe(true);
       });
   });
+
+// A helper that runs the function it is given, called by a query and by an action: what the query hands it may become
+// synchronous, what the action hands it may not. The action's check is asked too: it is the one that has no engine behind it.
+const STEP = "step: (ctx: any, id: string) => Promise<boolean>";
+/** `W` runs what it is given, some of them through another helper. */
+const HELPERS: Record<string, string> = {
+  "one helper": `const W = async (ctx: any, id: string, ${STEP}) => {\n  if (!(await step(ctx, id))) throw new Error("denied");\n};`,
+  "one of queries": `const W = async (ctx: QueryCtx, id: string, ${STEP}) => {\n  if (!(await step(ctx, id))) throw new Error("denied");\n};`,
+  "two helpers": `const I = async (ctx: any, id: string, ${STEP}) => {\n  if (!(await step(ctx, id))) throw new Error("denied");\n};\nconst W = async (ctx: any, id: string, ${STEP}) => {\n  await I(ctx, id, step);\n};`,
+  "two, the inner of queries": `const I = async (ctx: QueryCtx, id: string, ${STEP}) => {\n  if (!(await step(ctx, id))) throw new Error("denied");\n};\nconst W = async (ctx: any, id: string, ${STEP}) => {\n  await I(ctx, id, step);\n};`,
+  "two, in the other order": `const W = async (ctx: any, id: string, ${STEP}) => {\n  await I(ctx, id, step);\n};\nconst I = async (ctx: any, id: string, ${STEP}) => {\n  if (!(await step(ctx, id))) throw new Error("denied");\n};`,
+  "two, that give the answer": `const I = async (ctx: any, id: string, ${STEP}) => {\n  return await step(ctx, id);\n};\nconst W = async (ctx: any, id: string, ${STEP}) => {\n  if (!(await I(ctx, id, step))) throw new Error("denied");\n};`,
+  "two, inside a map": `const I = async (ctx: any, id: string, ${STEP}) => {\n  return await step(ctx, id);\n};\nconst W = async (ctx: any, id: string, ${STEP}) => {\n  const all = await Promise.all([id].map(async (x) => await I(ctx, x, step)));\n  if (!all[0]) throw new Error("denied");\n};`,
+  "three helpers": `const I = async (ctx: any, id: string, ${STEP}) => {\n  if (!(await step(ctx, id))) throw new Error("denied");\n};\nconst J = async (ctx: any, id: string, ${STEP}) => {\n  await I(ctx, id, step);\n};\nconst W = async (ctx: any, id: string, ${STEP}) => {\n  await J(ctx, id, step);\n};`,
+  "a helper with a check of its own": `async function own(ctx: QueryCtx | ActionCtx): Promise<boolean> {\n  return (await ctx.auth.getUserIdentity()) !== null;\n}\nconst I = async (ctx: any, id: string, ${STEP}) => {\n  if (!(await step(ctx, id))) throw new Error("denied");\n};\nasync function W(ctx: QueryCtx | ActionCtx, id: string, f: any) {\n  await I(ctx, id, own);\n}`,
+};
+describe("a check handed to a helper that queries and actions call", () => {
+  // What the query hands over, and what the action does.
+  for (const [given, q, a] of [["the action's asks a service", "own", "G"], ["the same check", "shared", "F"], ["both ask a service", "remote", "F"]] as const)
+    for (const [name, pre] of Object.entries(HELPERS))
+      it(`${name}: ${given}`, async () => {
+        const app: Files = {
+          "f.ts": `${HEAD}${FUNCTIONS[q]}${G}`,
+          "a.ts": `${HEAD}import { F, G } from "./f";\n${pre}\nexport const see = query({ handler: async (ctx: QueryCtx, { id }: { id: string }) => {\n  await W(ctx, id, F);\n  return "secret";\n} });\nexport const act = action({ handler: async (ctx: ActionCtx, { id }: { id: string }) => {\n  await W(ctx as any, id, ${a});\n  return "secret";\n} });\n`,
+        };
+        const r = migrateFiles(app);
+        const out = { ...app, ...r.outputs };
+        for (const fn of ["see", "act"] as const) expect(await onConvex(app, [], fn), fn).toBe("denied");
+        expect(await onEmber(out, [], "act")).toBe("denied");
+        const got = await onEmber(out);
+        expect(["denied", "AsyncHandler"]).toContain(got);
+        if (got !== "denied") expect(r.findings.some((f) => f.severity === "manual" && / see stays async/.test(f.message))).toBe(true);
+      });
+});

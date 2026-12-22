@@ -57,24 +57,26 @@ const answer = async (run: () => unknown): Promise<unknown> => {
   try {
     return await run();
   } catch (e) {
-    return (e as { code?: string }).code ?? (e as Error).message;
+    const { code, message } = e as Error & { code?: string };
+    return code && code !== "Error" ? code : message;
   }
 };
 
-/** What `see` of `a.ts` answers on Convex: every call of `ctx` gives a Promise, and nobody is signed in. An error is its message. */
-export async function onConvex(files: Files, asked: string[] = []): Promise<unknown> {
+/** What `see` (or the action `act`) of `a.ts` answers on Convex: every call of `ctx` gives a Promise, and nobody is signed in. An error is its message. */
+export async function onConvex(files: Files, asked: string[] = [], fn: "see" | "act" = "see"): Promise<unknown> {
   const item = async (id: string) => ({ _id: id, open: true });
-  return answer(() => (load(files, { query: plain, mutation: plain, action: plain }, asked).see as Handler)({ db: { get: item }, auth: { getUserIdentity: async () => null } }, { id: "x", kind: "b", ids: ["x", "y"] }));
+  return answer(() => (load(files, { query: plain, mutation: plain, action: plain }, asked)[fn] as Handler)({ db: { get: item }, auth: { getUserIdentity: async () => null } }, { id: "x", kind: "b", ids: ["x", "y"] }));
 }
 const schema = server.defineSchema({ tables: { items: server.defineTable({ open: server.v.boolean() }) } });
 /** What it answers on Ember's engine; an error is its code (`AsyncHandler`: the run was refused), or its message. */
-export async function onEmber(files: Files, asked: string[] = []): Promise<unknown> {
+export async function onEmber(files: Files, asked: string[] = [], fn: "see" | "act" = "see"): Promise<unknown> {
   const on = (make: (d: { args: Record<string, never>; handler: Handler }) => unknown): Builder => (d) => make({ args: ARGS, handler: plain(d) as Handler });
   const ARGS = { id: server.v.any(), kind: server.v.any(), ids: server.v.any() } as unknown as Record<string, never>;
   return answer(async () => {
     const a = load(files, { query: on(server.queryGeneric as never), mutation: on(server.mutationGeneric as never), action: on(server.actionGeneric as never) }, asked);
     const t = emberTest({ schema, modules: { a } as never });
     const [id, other] = await t.run((ctx) => [ctx.db.insert("items", { open: true }), ctx.db.insert("items", { open: true })]);
-    return await t.query(server.unsafeRef("a:see"), { id, kind: "b", ids: [id, other] });
+    const args = { id, kind: "b", ids: [id, other] };
+    return await (fn === "see" ? t.query(server.unsafeRef("a:see"), args) : t.action(server.unsafeRef("a:act"), args));
   });
 }
