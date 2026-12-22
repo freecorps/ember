@@ -29,7 +29,7 @@ const sleep = (ms: number) => new Promise<void>((go) => setTimeout(go, ms));
 
 /** `p`, or `Unavailable` at `until`: its answer is then dropped. A call that fails is `Unavailable` too. */
 async function answered<T>(p: Promise<T>, until: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   const late = new Promise<never>((_, no) => {
     timer = setTimeout(() => no(new Error(`the Auth shard did not answer within ${AUTH_ADMIN_DEADLINE_MS} ms`)), Math.max(0, until - Date.now()));
   });
