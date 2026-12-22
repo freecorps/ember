@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { loadProject } from "../src/config.ts";
 import { dev, type DevSession } from "../src/dev.ts";
-import { dueArmShard } from "../src/due.ts";
+import { dueArmShard, dueLs, dueParked, dueRetry } from "../src/due.ts";
 import { init } from "../src/init.ts";
 import { TMP } from "./helpers.ts";
 
@@ -27,6 +27,8 @@ export default defineSchema({
   tables: {
     sessions: defineTable({ expiresAt: v.number() }).index("by_expiresAt", ["expiresAt"]).due("expiresAt", internal.sessions.expire),
     tasks: defineTable({ at: v.union(v.number(), v.null()), doneAt: v.optional(v.number()) }).index("by_at", ["at"])${due},
+    stubborn: defineTable({ at: v.number() }).index("by_at", ["at"]).due("at", internal.stubborn.sweep, { maxAttempts: 1 }),
+    fixes: defineTable({}),
   },
 });
 `);
@@ -49,6 +51,19 @@ export const add = mutation({ args: { at: v.number() }, handler: (ctx, { at }) =
 export const all = query({ args: {}, handler: (ctx) => ctx.db.query("tasks").collect() });
 export const done = internalMutation({ args: { ids: v.array(v.id("tasks")), now: v.number() }, handler: (ctx, { ids, now }) => { for (const id of ids) ctx.db.patch(id, { at: null, doneAt: now }); } });
 `);
+  writeFileSync(join(dir, "ember/stubborn.ts"), `import { v } from "@freecorps/ember-server";
+import { dueArgs, internalMutation, mutation, query } from "./_generated/server";
+export const add = mutation({ args: {}, handler: (ctx) => ctx.db.insert("stubborn", { at: Date.now() - 1 }) });
+export const fix = mutation({ args: {}, handler: (ctx) => void ctx.db.insert("fixes", {}) });
+export const count = query({ args: {}, handler: (ctx) => ctx.db.query("stubborn").collect().length });
+export const sweep = internalMutation({
+  args: dueArgs("stubborn"),
+  handler: (ctx, { ids }) => {
+    if (!ctx.db.query("fixes").collect().length) throw new Error("not fixed yet");
+    for (const id of ids) ctx.db.delete(id);
+  },
+});
+`);
   vi.stubEnv("EMBER_ADMIN_TOKEN", "admin-secret"); // `ember dev` opens the admin endpoints with the shell's token
   session = await dev(loadProject(dir), { port: 0, persist: false, log: () => {} });
 });
@@ -60,7 +75,7 @@ afterAll(async () => {
 
 it("delivers a row at its time and leaves a later one; ember due arm reads the shard's bindings and next time", async () => {
   const target = { url: session.url.origin, adminToken: "admin-secret" };
-  expect(await dueArmShard(target, "global:main")).toMatchObject({ armed: null, refused: null, bindings: [expect.stringMatching(/^sessions\.by_expiresAt#/)] });
+  expect(await dueArmShard(target, "global:main")).toMatchObject({ armed: null, refused: null, bindings: expect.arrayContaining([expect.stringMatching(/^sessions\.by_expiresAt#/)]) as string[] });
   const later = Date.now() + 3_600_000;
   await call("mutation", "sessions:add", { ms: 3_600_000 });
   await call("mutation", "sessions:add", { ms: 300 });
@@ -68,6 +83,22 @@ it("delivers a row at its time and leaves a later one; ember due arm reads the s
   for (const end = Date.now() + 10_000; (await call("query", "sessions:count")) !== 1; await new Promise((r) => setTimeout(r, 25))) if (Date.now() > end) throw new Error("the due row was not delivered within 10 s");
   const { armed } = await dueArmShard(target, "global:main");
   expect(armed).toBeGreaterThanOrEqual(later);
+});
+
+it("ember due ls, parked and retry against the real admin endpoints: a parked row with its error, delivered after the fix", async () => {
+  const one = { target: { url: session.url.origin, adminToken: "admin-secret" }, shard: "room:ops", known: () => Promise.reject(new Error("--force asks no catalog")), force: true };
+  const until = async (ok: () => Promise<boolean>) => {
+    for (const end = Date.now() + 10_000; !(await ok()); await new Promise((r) => setTimeout(r, 25))) if (Date.now() > end) throw new Error("timed out after 10 s");
+  };
+  const stubborn = async () => (await dueLs(one)).find((d) => d.table === "stubborn")!;
+  const id = (await call("mutation", "stubborn:add", {}, one.shard)) as string;
+  await until(async () => (await stubborn()).parked === 1);
+  expect(await stubborn()).toMatchObject({ index: "by_at", ready: true, dueNow: 0, retrying: 0, next: null });
+  expect(await dueParked(one)).toEqual([{ table: "stubborn", index: "by_at", parked: 1, rows: [{ id, due: expect.any(Number) as number, attempts: 1, lastError: expect.stringContaining("not fixed yet") as string, parkedAt: expect.any(Number) as number }] }]);
+  await call("mutation", "stubborn:fix", {}, one.shard);
+  expect(await dueRetry({ ...one, index: "stubborn.by_at", ids: null })).toBe(1);
+  await until(async () => (await call("query", "stubborn:count", {}, one.shard)) === 0);
+  expect(await dueParked(one)).toEqual([]);
 });
 
 it("a reload that adds a binding wakes the local shards: a row already due in an idle one is delivered", async () => {

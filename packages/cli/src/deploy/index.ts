@@ -1,7 +1,7 @@
 // `ember deploy [--env] [--gradual N] [--dry-run]`; `--preflight` is preflight.ts.
 
 import { registryShards } from "../catalog.ts";
-import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, stampDeployed, type DueArmOutcome } from "../due.ts";
+import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, parkedIn, parkedLines, stampDeployed, type DueArmOutcome } from "../due.ts";
 import type { AdminTarget } from "../shards.ts";
 import { activeVersionIds, directoryLosses } from "../directory-losses.ts";
 import { randomBytes } from "node:crypto";
@@ -1149,13 +1149,20 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     const base = opts.e2eeGuardUrl ?? wait?.url ?? url;
     const target: AdminTarget | string = !adminToken ? "no EMBER_ADMIN_TOKEN" : !base ? "no deployment URL: pass --url" : { url: base, adminToken, headers: { "x-ember-env": env.name }, ...(opts.fetch ? { fetch: opts.fetch } : {}) };
     const skip = opts.dueArm === false ? "--no-due-arm" : splitDeploy() ? "a gradual deployment: the previous version still answers" : locked ? "a migration's deploy" : failed instanceof MigrationRefusedError ? "shards refuse this deploy's migration: fix it and deploy again" : undefined;
+    /** The shards this deploy talks to anyway: their parked rows are counted whichever shards the walk asks (§6.2). */
+    const near = ["global:main", ...(wait?.shards ?? [])];
     const due = await armDeployed({
+      countParked: near,
       ...dueEnv, keys: dueKeys, had: armedNow, exec: dueExec, versionId, target, fresh: !current.exists,
       ...(skip ? { skip } : {}),
       ...(opts.dueArm && opts.dueArm.rate !== undefined ? { rate: opts.dueArm.rate } : {}),
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
       ...(opts.beforeDueArm && failed === undefined ? { before: opts.beforeDueArm } : {}),
     });
+    // A walk's report has the parked rows. Without one, those of the shards this deploy talks to.
+    if (dueKeys.length && current.exists && typeof target !== "string" && (skip === undefined || opts.dueArm === false) && !(due && "report" in due)) {
+      for (const l of parkedLines(await parkedIn(target, near), env.name)) log(l);
+    }
     return due ? { dueArm: due } : {};
   };
   if (wait) {

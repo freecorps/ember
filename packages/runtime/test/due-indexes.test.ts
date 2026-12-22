@@ -4,9 +4,8 @@
 // (docs/spikes/remote/due-alarm-r20.md): every write since the last `sync()` is lost, an alarm that was synced fires at
 // its own time as a fresh invocation, and with none synced the platform retries (`isRetry`). The `due` Vitest project
 // builds with `__EMBER_DUE_TEST__`, which only turns the seams of `dueTest` (src/due.ts) on.
-// Not here: `due/retry`, `due/parked` and the admin edit that un-parks a row (slice 3).
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   action,
   anyComponents as components,
@@ -15,6 +14,7 @@ import {
   defineComponent,
   defineSchema,
   defineTable,
+  defineTriggers,
   dueArgs,
   DUE_DDL,
   DUE_PARKED_MAX,
@@ -28,7 +28,7 @@ import {
   type MutationCtx,
 } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection } from "../src/due.ts";
+import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection, type DueListed, type DueParkedPage } from "../src/due.ts";
 import { createEmberWorker, Shard, type EmberConfig } from "../src/index.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -180,18 +180,20 @@ async function call<T = unknown>(kind: "query" | "mutation", shard: string, fn: 
   if (res.status !== 200) throw new Error(`${fn}: ${res.status} ${JSON.stringify(body)}`);
   return body.value as T;
 }
-type Armed = { ok: boolean; shard: string; bindings: string[]; armed: number | null; refused: { code: string } | null };
-/** `POST /api/_ember/due/arm`, as the CLI's arm walk sends it. */
-async function arm(body: unknown, method = "POST", token = "admin-secret"): Promise<{ status: number; body: Armed }> {
+/** An admin call: a POST with `body`, or a GET without one. */
+async function admin<T = { ok: boolean; value?: unknown; error?: { code: string; message: string } }>(path: string, body?: unknown, method = body === undefined ? "GET" : "POST", token = "admin-secret"): Promise<{ status: number; body: T }> {
   const ctx = createExecutionContext();
   const res = await worker.fetch(
-    new Request("http://ember/api/_ember/due/arm", { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(method === "POST" ? { body: JSON.stringify(body) } : {}) }),
+    new Request(`http://ember/api/_ember/${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(method === "POST" ? { body: JSON.stringify(body) } : {}) }),
     { ...env, EMBER_ADMIN_TOKEN: "admin-secret" } as never,
     ctx,
   );
   await waitOnExecutionContext(ctx);
-  return { status: res.status, body: (await res.json()) as Armed };
+  return { status: res.status, body: (await res.json()) as T };
 }
+type Armed = { ok: boolean; shard: string; bindings: string[]; armed: number | null; refused: { code: string } | null; parked: Record<string, number> };
+/** `POST /api/_ember/due/arm`, as the CLI's arm walk sends it. */
+const arm = (body: unknown, method = "POST", token = "admin-secret") => admin<Armed>("due/arm", body, method, token);
 const put = (shard: string, table: string, docs: Array<Record<string, unknown>>) => call<string[]>("mutation", shard, "t:put", { table, docs });
 const patch = (shard: string, id: string, fields: Record<string, unknown>) => call("mutation", shard, "t:patch", { id, fields });
 const rows = (shard: string, table: string) => call<Row[]>("query", shard, "t:all", { table });
@@ -1095,7 +1097,7 @@ describe("lifecycle", () => {
     const at = Date.now();
     const { status, body } = await arm({ shard });
     expect(status).toBe(200);
-    expect(body).toEqual({ ok: true, shard, bindings: expect.arrayContaining([expect.stringMatching(/^sessions\.by_expiresAt#/)]) as string[], armed: expect.any(Number) as number, refused: null });
+    expect(body).toEqual({ ok: true, shard, bindings: expect.arrayContaining([expect.stringMatching(/^sessions\.by_expiresAt#/)]) as string[], armed: expect.any(Number) as number, refused: null, parked: {} });
     expect(body.armed).toBeGreaterThanOrEqual(at);
     await until("the drain", () => ids.every((id) => count(id) === 1));
 
@@ -1427,5 +1429,259 @@ describe("lifecycle", () => {
 
   it("the fallback's delays: 2 s doubling, at most 60 s", () => {
     expect([0, 1, 2, 3, 4, 5, 6, 100].map(dueFallbackMs)).toEqual([2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000, 60_000]);
+  });
+});
+
+// ------------------------------------------------------------------ the operator (§5.4, §10; level 40)
+
+describe("operations", () => {
+  const list = async (shard: string, table: string) => ((await admin(`due?shard=${shard}`)).body.value as DueListed[]).find((d) => d.table === table)!;
+  const parkedPage = async (shard: string, qs = "") => (await admin(`due/parked?shard=${shard}&table=sessions&index=by_expiresAt${qs}`)).body.value as DueParkedPage;
+  const retry = (shard: string, o: Record<string, unknown> = {}) => admin("due/retry", { shard, table: "sessions", index: "by_expiresAt", ...o });
+  /** `n` rows of `sessions` parked by a handler that leaves them due; their due times are 1, 2, 3... */
+  const park = async (shard: string, n: number): Promise<string[]> => {
+    on.sessions = () => null;
+    const ids = await put(shard, "sessions", Array.from({ length: n }, (_, i) => ({ expiresAt: i + 1 })));
+    await until("parked", async () => (await entries(shard)).filter((e) => e.state === "parked").length === n);
+    delete on.sessions;
+    calls.length = 0;
+    return ids;
+  };
+
+  it("`GET due` lists each binding: its next time, the rows due now, and what is held back", async () => {
+    const shard = "due:ops-list";
+    const later = Date.now() + 3_600_000;
+    await hold(shard);
+    await put(shard, "sessions", [{ expiresAt: 1 }, { expiresAt: 2 }, { expiresAt: later }]);
+    expect(await list(shard, "sessions")).toMatchObject({ index: "by_expiresAt", fn: "t:sessions", next: 1, dueNow: 2, retrying: 0, leased: 0, parked: 0, halted: false, deferredUntil: null, ready: true });
+    expect(await list(shard, "coal")).toMatchObject({ next: null, dueNow: 0 });
+    // Rows in a retry's wait, parked or leased are not deliverable now.
+    const binding = (await inspectDue(shard, "sessions")).binding;
+    const [a, b, c] = await put(shard, "sessions", [{ expiresAt: 3 }, { expiresAt: 4 }, { expiresAt: 5 }]);
+    await inside(shard, (_i, s) => {
+      for (const d of DUE_DDL) s.storage.sql.exec(d);
+      for (const [id, state, next] of [[a, "parked", null], [b, "leased", null], [c, "retry", later]] as const) s.storage.sql.exec("INSERT INTO _ember_due (binding, id, state, attempts, next_at, updated_at) VALUES (?, ?, ?, 1, ?, 0)", binding, id!, state, next);
+    });
+    // The live instance has not seen what was written under it; its hold stays, so nothing is delivered meanwhile.
+    await inside(shard, (inst) => {
+      const { due } = inst as unknown as { due: { states: Array<{ cache: unknown; entries: unknown }>; store: { reset(): void } } };
+      for (const st of due.states) st.cache = st.entries = undefined;
+      due.store.reset();
+    });
+    expect(await list(shard, "sessions")).toMatchObject({ retrying: 1, leased: 1, parked: 1, dueNow: 2 });
+    // Its wait over, the retry is due like the others.
+    await sql(shard, "UPDATE _ember_due SET next_at = 1 WHERE state = 'retry'");
+    expect(await list(shard, "sessions")).toMatchObject({ retrying: 1, leased: 1, parked: 1, dueNow: 3 });
+    expect(calls).toEqual([]);
+  });
+
+  it("an index being built is listed as such, with no next time and nothing due, until its backfill ends", async () => {
+    const shard = "due:ops-staged";
+    deploy(withTables({ ...tables, sessions: defineTable(expiry) }));
+    await restart(shard).catch(() => {});
+    const ids = await put(shard, "sessions", Array.from({ length: 9 }, () => ({ expiresAt: Date.now() - 1000 })));
+    deploy(dueConfig);
+    await restart(shard);
+    // `backfillChunk` is 2: the call that boots the shard finds the index still being built.
+    expect(await list(shard, "sessions")).toMatchObject({ ready: false, next: null, dueNow: 0 });
+    expect(await list(shard, "solo")).toMatchObject({ ready: true });
+    await until("the delivery", () => ids.every((id) => count(id) === 1));
+    expect(await list(shard, "sessions")).toMatchObject({ ready: true, next: null, dueNow: 0 });
+  });
+
+  it("`GET due/parked` pages through the parked rows with their due time, attempts and error", async () => {
+    const shard = "due:ops-parked";
+    const ids = await park(shard, 5);
+    const first = await parkedPage(shard, "&limit=2");
+    expect(first.rows).toHaveLength(2);
+    const second = await parkedPage(shard, `&limit=2&cursor=${first.cursor}`);
+    const last = await parkedPage(shard, `&limit=2&cursor=${second.cursor}`);
+    expect(last.cursor).toBeNull();
+    const all = [...first.rows, ...second.rows, ...last.rows];
+    expect(all.map((r) => r.id)).toEqual([...ids].sort());
+    for (const r of all) expect(r).toEqual({ id: r.id, due: ids.indexOf(r.id) + 1, attempts: 3, lastError: "left due", parkedAt: expect.any(Number) as number });
+    // Exactly one page: no cursor to an empty one.
+    expect((await parkedPage(shard, "&limit=5")).cursor).toBeNull();
+    expect((await arm({ shard })).body.parked).toEqual({ [(await inspectDue(shard, "sessions")).binding]: 5 });
+  });
+
+  it("`POST due/retry` delivers the parked rows it names, then all of them, each a new episode", async () => {
+    const shard = "due:ops-retry";
+    const ids = await park(shard, 3);
+    expect((await retry(shard, { ids: [ids[1], "no-such-row"] })).body).toEqual({ ok: true, value: { retried: 1 } });
+    await until("the row's delivery", () => count(ids[1]!) === 1);
+    expect((await entries(shard)).map((e) => e.id).sort()).toEqual([ids[0]!, ids[2]!].sort());
+    // Still broken: the retried rows get every attempt again, then park again.
+    on.sessions = () => null;
+    expect((await retry(shard)).body).toEqual({ ok: true, value: { retried: 2 } });
+    await until("parked again", async () => (await entries(shard)).filter((e) => e.state === "parked").length === 2);
+    expect([count(ids[0]!), count(ids[2]!)]).toEqual([3, 3]);
+    delete on.sessions;
+    expect((await retry(shard)).body).toEqual({ ok: true, value: { retried: 2 } });
+    await until("the end", async () => (await entries(shard)).length === 0);
+    expect((await retry(shard)).body).toEqual({ ok: true, value: { retried: 0 } });
+  });
+
+  it("a retry on a restarted shard wakes it for the rows, and ends a halt", async () => {
+    const shard = "due:ops-halt";
+    const ids = await put(shard, "sessions", Array.from({ length: DUE_PARKED_MAX }, () => ({ expiresAt: null })));
+    const binding = (await inspectDue(shard, "sessions")).binding;
+    await inside(shard, (inst, s) => {
+      for (const d of DUE_DDL) s.storage.sql.exec(d);
+      dueOf(inst).onChanges = () => {}; // due without the write rules, which would end their entries
+      for (const id of ids) s.storage.sql.exec("INSERT INTO _ember_due (binding, id, state, attempts, parked_at, updated_at) VALUES (?, ?, 'parked', 3, 0, 0)", binding, id);
+    });
+    for (const id of ids.slice(0, 2)) await patch(shard, id, { expiresAt: 1 });
+    await restart(shard);
+    const failed = vi.spyOn(console, "error");
+    expect(await list(shard, "sessions")).toMatchObject({ halted: true, parked: DUE_PARKED_MAX, dueNow: 0 });
+    for (let i = 0; i < 2; i++) await arm({ shard });
+    // The terminal (and the logs) say so, once per wake.
+    expect(failed.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("halted"))).toEqual([`ember: due index sessions.by_expiresAt halted: ${DUE_PARKED_MAX} parked rows (t:sessions leaves them due or throws); retry them once it is fixed`]);
+    failed.mockRestore();
+    expect((await retry(shard)).body).toEqual({ ok: true, value: { retried: DUE_PARKED_MAX } });
+    await until("the two due rows' delivery", () => ids.slice(0, 2).every((id) => count(id) === 1));
+    expect(await list(shard, "sessions")).toMatchObject({ halted: false, parked: 0 });
+  });
+
+  it("a retry leaves a leased row to its job and a waiting retry to its time", async () => {
+    const shard = "due:ops-lease";
+    on.sessions = (ctx, ids) => ({ leaseJob: ctx.scheduler.runAfter(3_600_000, ref("t:work"), { id: ids[0], fields: {} }) });
+    const [id] = await put(shard, "sessions", [{ expiresAt: 1 }]);
+    await until("leased", async () => (await entries(shard))[0]?.state === "leased");
+    expect((await retry(shard, { ids: [id] })).body).toEqual({ ok: true, value: { retried: 0 } });
+    expect((await retry(shard)).body).toEqual({ ok: true, value: { retried: 0 } });
+    expect(await entries(shard)).toMatchObject([{ id, state: "leased" }]);
+    await sleep(50);
+    expect(count(id!)).toBe(1);
+  });
+
+  it("a Data Browser edit of a parked row gives it back, whatever the field; a client's write of that field does not", async () => {
+    const shard = "due:ops-edit";
+    const [a, b, c] = await park(shard, 3);
+    await patch(shard, a!, { note: "client" });
+    expect(await entries(shard)).toHaveLength(3);
+    expect((await admin("data/patch", { shard, table: "sessions", id: a, fields: { note: "fixed" } })).status).toBe(200);
+    await until("the edited row's delivery", () => count(a!) === 1);
+    expect((await admin("data/replace", { shard, table: "sessions", id: b, doc: { expiresAt: 2, note: "fixed" } })).status).toBe(200);
+    await until("the replaced row's delivery", () => count(b!) === 1);
+    // A refused edit changes nothing.
+    expect((await admin("data/patch", { shard, table: "sessions", id: c, fields: { note: 1 } })).status).toBe(400);
+    expect(await entries(shard)).toMatchObject([{ id: c, state: "parked" }]);
+    // A row waiting for its retry keeps its attempts: an edit is no way around the budget.
+    const binding = (await inspectDue(shard, "sessions")).binding;
+    await sql(shard, "UPDATE _ember_due SET state = 'retry', attempts = 2, next_at = ? WHERE binding = ?", Date.now() + 3_600_000, binding);
+    expect((await admin("data/patch", { shard, table: "sessions", id: c, fields: { note: "seen" } })).status).toBe(200);
+    expect(await entries(shard)).toMatchObject([{ id: c, state: "retry", attempts: 2 }]);
+  });
+
+  it("a Data Browser edit gives back the row it names, not the parked rows a trigger writes with it", async () => {
+    const shard = "due:ops-edit-trigger";
+    const [a, b] = await park(shard, 2);
+    deploy({
+      ...dueConfig,
+      triggers: defineTriggers({
+        sessions: (ctx, change) => {
+          if (change.id === a && (change.newDoc as Row | null)?.note === "fixed") app(ctx).db.patch(b!, { note: "by the trigger" });
+        },
+      }),
+    });
+    await restart(shard);
+    expect((await admin("data/patch", { shard, table: "sessions", id: a, fields: { note: "fixed" } })).status).toBe(200);
+    await until("the edited row's delivery", () => count(a!) === 1);
+    expect((await rows(shard, "sessions")).find((r) => r._id === b)).toMatchObject({ note: "by the trigger" });
+    expect(await entries(shard)).toMatchObject([{ id: b, state: "parked" }]);
+    expect(count(b!)).toBe(0);
+  });
+
+  it("refuses what it cannot serve: input, an index without .due(), a refused shard", async () => {
+    const shard = "due:ops-refused";
+    await put(shard, "plain", [{ n: 1 }]);
+    expect((await admin("due?shard=no shard")).status).toBe(400);
+    expect((await admin("due", {})).status).toBe(405);
+    expect((await admin("due/retry")).status).toBe(405);
+    expect((await admin(`due/parked?shard=${shard}`)).status).toBe(400);
+    for (const limit of ["0", "501", "x"]) expect((await admin(`due/parked?shard=${shard}&table=sessions&index=by_expiresAt&limit=${limit}`)).status, limit).toBe(400);
+    // `ids` left out means every row: a malformed one is never read as that.
+    for (const ids of [[], null, "a", [1], [""], Array.from({ length: 501 }, String)]) expect((await retry(shard, { ids })).status, JSON.stringify(ids)?.slice(0, 20)).toBe(400);
+    expect((await retry(shard, { index: "by_nothing" })).body).toMatchObject({ ok: false, error: { code: "NotFound" } });
+    expect((await admin(`due/parked?shard=${shard}&table=plain&index=by_creation_time`)).status).toBe(404);
+    expect((await admin("due/retry", { shard, table: "sessions", index: "by_expiresAt" }, "POST", "wrong")).status).toBe(401);
+    await restart(shard);
+    deploy(withTables({ ...tables, plain: defineTable({ n: v.string() }) }));
+    expect(await admin(`due?shard=${shard}`)).toMatchObject({ status: 409, body: { error: { code: "MigrationRefused" } } });
+    expect(await retry(shard)).toMatchObject({ status: 409, body: { error: { code: "MigrationRefused" } } });
+  });
+
+  describe("`ember dev`'s terminal", () => {
+    // The isolate's shards share one `env`: what a test turns on, it turns off.
+    let shared: Record<string, unknown> | undefined;
+    const dev = (shard: string) => inside(shard, (inst) => void ((shared = (inst as unknown as { env: Record<string, unknown> }).env).EMBER_DEV_PERF = "1"));
+    afterEach(() => void delete shared?.EMBER_DEV_PERF);
+    const warned = vi.spyOn(console, "warn");
+    const lines = () => warned.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("due index "));
+    beforeEach(() => void warned.mockClear());
+    afterAll(() => warned.mockRestore());
+
+    it("one line when rows park, with the handler's error", async () => {
+      const shard = "due:ops-dev-park";
+      await rows(shard, "plain");
+      await dev(shard);
+      on.sessions = () => {
+        throw new Error("no such mailbox\nand more");
+      };
+      const [id] = await put(shard, "sessions", [{ expiresAt: 1 }]);
+      await until("parked", async () => (await entries(shard))[0]?.state === "parked");
+      expect(lines()).toEqual([expect.stringMatching(new RegExp(`^ember: ${shard}: due index sessions.by_expiresAt: row ${id} parked after its last attempt of t:sessions: .*no such mailbox\\. Not delivered`))]);
+      warned.mockClear();
+      // Released from a lease by a job that left it due, at its last attempt.
+      delete on.sessions;
+      on.solo = (ctx, ids) => ({ leaseJob: ctx.scheduler.runAfter(0, ref("t:work"), { id: ids[0], fields: {} }) });
+      await put(shard, "solo", [{ at: 1 }]);
+      await until("parked by its lease's end", () => lines().length > 0);
+      expect(lines()).toEqual([expect.stringContaining("left due after its lease")]);
+    });
+
+    it("one line for a row its handler keeps moving to a time already due", async () => {
+      const shard = "due:ops-dev-loop";
+      await rows(shard, "plain");
+      await dev(shard);
+      let n = 0;
+      on.sessions = (ctx, ids) => (++n < 14 ? ids.forEach((id) => ctx.db.patch(id, { expiresAt: Date.now() + 1 })) : take.sessions!(ctx, ids, 0));
+      const [id] = await put(shard, "sessions", [{ expiresAt: 1 }]);
+      await until("the last delivery", () => n >= 14, 20_000);
+      expect(lines()).toEqual([expect.stringContaining(`t:sessions got row ${id} more than 10 times in a minute`)]);
+    });
+
+    it("a rolled-back transaction says nothing of what it parked, then or later", async () => {
+      const shard = "due:ops-dev-rollback";
+      await rows(shard, "plain");
+      await dev(shard);
+      on.sessions = (ctx, ids) => ({ leaseJob: ctx.scheduler.runAfter(3_600_000, ref("t:work"), { id: ids[0], fields: {} }) });
+      const [id] = await put(shard, "sessions", [{ expiresAt: 1 }]);
+      await until("leased", async () => (await entries(shard))[0]?.state === "leased");
+      await sql(shard, "UPDATE _ember_due SET attempts = 2"); // of 3: the lease's end parks it
+      const [{ job_id }] = (await sql<{ job_id: string }>(shard, "SELECT job_id FROM _ember_due")) as [{ job_id: string }];
+      await inside(shard, (inst) => {
+        const { driver, due } = inst as unknown as { driver: { transaction(f: () => void): void }; due: { jobEnded(job: string, now: number): void } };
+        expect(() =>
+          driver.transaction(() => {
+            due.jobEnded(job_id, Date.now());
+            throw new Error("rolled back");
+          }),
+        ).toThrow("rolled back");
+      });
+      expect(await entries(shard)).toMatchObject([{ id, state: "leased" }]);
+      await put(shard, "plain", [{ n: 1 }]); // a commit, after which what is left to say is printed
+      expect(lines()).toEqual([]);
+      await call("mutation", shard, "t:cancel", { id: job_id });
+      expect(await entries(shard)).toMatchObject([{ id, state: "parked" }]);
+      expect(lines()).toEqual([expect.stringContaining(`row ${id} parked`)]);
+    });
+
+    it("nothing outside `ember dev`", async () => {
+      await park("due:ops-prod", 1);
+      expect(lines()).toEqual([]);
+    });
   });
 });

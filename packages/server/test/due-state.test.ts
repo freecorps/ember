@@ -218,6 +218,18 @@ describe("the write rules and leases", () => {
     expect(store.timeAfterWrite(lease, patch(l!, { state: "leased" }), false)).toBe(15);
   });
 
+  test("the rows due now are counted up to 10,000, without the held ones", () => {
+    const { ttl, store, put } = open();
+    const ids = [1, 2, 3].flatMap(() => put("ttl", Array.from({ length: 3_334 }, () => ({ at: 1 }))));
+    expect(store.countDue(ttl, 0)).toBe(0);
+    expect(store.countDue(ttl, 10)).toBe(10_000);
+    expect(store.countDue(ttl, 10, 20_000)).toBe(10_002);
+    store.charge(ttl, ids[0]!, 10, "left due", policy); // due again at 110
+    store.postCheck(ttl, [ids[1]!], 10, 10, "job", policy);
+    expect(store.countDue(ttl, 10, 20_000)).toBe(10_000);
+    expect(store.countDue(ttl, 110, 20_000)).toBe(10_001);
+  });
+
   test("a lease's end charges a row still due, drops one that is not, and starts over a rewritten one", () => {
     const { ttl, store, put, patch } = open();
     const [due, done, rewritten] = put("ttl", [{ at: 1 }, { at: 1 }, { at: 1 }]);
@@ -229,7 +241,7 @@ describe("the write rules and leases", () => {
     store.onWrite(ttl, patch(rewritten!, { at: 2 }), true);
     expect(store.counts(ttl).leased).toBe(3); // a write never ends a lease
     expect(store.release("another", bindings, 50, policy).size).toBe(0);
-    expect([...store.release("job-1", bindings, 50, policy)]).toEqual([ttl.key]);
+    expect([...store.release("job-1", bindings, 50, policy)]).toEqual([[ttl.key, []]]);
     expect(store.entries(ttl)).toEqual(new Map([[due, expect.objectContaining({ state: "retry", attempts: 1, nextAt: 150 })]]));
     expect(store.select(ttl, 50, 8)).toEqual([rewritten]);
   });

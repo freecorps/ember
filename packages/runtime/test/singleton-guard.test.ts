@@ -25,7 +25,7 @@
 //   awaited (`wakeBuckets`), so a wake is in a window only where a test makes one (explicitly evicted).
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { action, bucketOf, defineSchema, defineShard, defineTable, mutation, query, tmpKey, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
+import { action, bucketOf, defineSchema, defineShard, defineTable, dueArgs, internalMutation, mutation, query, tmpKey, unsafeRef, v, type ActionCtx, type E2eeEnvelope, type MutationCtx, type QueryCtx } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
 import { DIR_TEST_FLAG, dirTest } from "../src/directory.ts";
 import { ActionRunner, createEmberWorker, shardStub as publicShardStub, type ActionJobMessage, type EmberConfig, type IndexMessage, type R2EventMessage, type Shard, type ShardApi, type VectorizeLike } from "../src/index.ts";
@@ -708,6 +708,63 @@ const indexConfig: EmberConfig = {
   functions: { notes: { add: mutation({ args: { lang: v.string(), vec: v.array(v.number()) }, handler: (ctx: MutationCtx, a: { lang: string; vec: number[] }) => ctx.db.insert("notes", a) }) } },
   externalIndexes: { env: () => ({ EMBER_INDEXING: { sendBatch: async (ms: Array<{ body: IndexMessage }>) => void sent.push(...ms.map((m) => m.body)) }, EMBER_VEC__notes__by_vec: vectorize }) },
 };
+
+/** The ids a due turn handed `dueApp:sweep` (this isolate's): a wait that sends the shard nothing. */
+const swept: string[] = [];
+type LeaseDb = { insert(table: string, doc: Record<string, unknown>): string; patch(id: string, fields: Record<string, unknown>): void };
+const dueConfig: EmberConfig = {
+  ...base,
+  app: appWithoutScreens,
+  schema: defineSchema({ tables: { leases: defineTable({ at: v.union(v.number(), v.null()), fails: v.boolean() }).index("by_at", ["at"]).due("at", unsafeRef<"mutation">("dueApp:sweep")) } }),
+  functions: {
+    dueApp: {
+      put: mutation({ args: { at: v.number(), fails: v.boolean() }, handler: (ctx: MutationCtx, a: { at: number; fails: boolean }) => (ctx.db as unknown as LeaseDb).insert("leases", a) }),
+      sweep: internalMutation({
+        args: dueArgs("leases"),
+        handler: (ctx, a) => {
+          for (const id of a.ids) {
+            const seen = swept.includes(id);
+            swept.push(id);
+            const db = ctx.db as unknown as LeaseDb & { get(id: string): { fails: boolean } };
+            if (db.get(id).fails && !seen) throw new Error("fails its first delivery");
+            db.patch(id, { at: null });
+          }
+        },
+      }),
+    },
+  },
+};
+
+describe("singleton guard: a due index", () => {
+  afterAll(() => setEmberConfig(config));
+
+  it("arm, turn, delivery, a failed one and its retry: 0 on a warm shard, and on a cold one its alarm wakes", async () => {
+    const dueWorker = createEmberWorker(dueConfig); // shards constructed from here on run this config
+    const shard = newShard();
+    const put = async (at: number, fails = false) => {
+      const ctx = createExecutionContext();
+      const res = await dueWorker.fetch(new Request("http://ember/api/mutation", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "dueApp:put", args: { at, fails }, shard }) }), env as never, ctx);
+      await waitOnExecutionContext(ctx);
+      const out = (await res.json()) as { ok: boolean; value: string };
+      expect(out).toMatchObject({ ok: true });
+      return out.value;
+    };
+    const times = (id: string) => swept.filter((x) => x === id).length;
+    await registered(shard, () => put(Date.now() + 3_600_000));
+
+    const warm = async () => {
+      const [ok, bad] = [await put(Date.now()), await put(Date.now(), true)];
+      await until(() => times(ok) >= 1 && times(bad) >= 2, (x) => x, 15_000);
+    };
+    expect(await singletonCalls(warm), "warm").toEqual(NONE);
+
+    // Cold: the row is written before the eviction, and nothing but its alarm wakes the shard.
+    const later = await put(Date.now() + 2_000);
+    await evict(shard);
+    expect(times(later), "delivered before the measure").toBe(0);
+    expect(await singletonCalls(() => until(() => times(later), (x) => x === 1, 15_000)), "cold").toEqual(NONE);
+  }, 45_000);
+});
 
 describe("singleton guard: an index outbox flush", () => {
   afterAll(() => setEmberConfig(config));

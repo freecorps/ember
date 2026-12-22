@@ -652,3 +652,79 @@ describe("ember due arm", () => {
     expect(await one("global:main", async () => [])).toMatchObject({ armed: null });
   });
 });
+
+describe("ember deploy: parked rows (§6.2)", () => {
+  /** `GET due` of each shard: its parked rows of A. */
+  const parkedOn = (w: ReturnType<typeof world>, rows: Record<string, number>) => {
+    const asked: string[] = [];
+    w.live.api.due = (url) => {
+      const shard = url.searchParams.get("shard")!;
+      asked.push(shard);
+      return { ok: true, value: [{ table: "sessions", index: "by_expiresAt", binding: A, parked: rows[shard] ?? 0 }] };
+    };
+    return asked;
+  };
+
+  it("a deploy that walks says how many rows of each binding stay parked, where, and how to retry them", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(8));
+    w.live.others = () => ({ parked: { [A]: 2 } });
+    const r = await w.run(p, [A]);
+    expect(r.dueArm).toMatchObject({ report: { shards: 9, parked: [{ binding: A, rows: 16, shards: 8, first: rooms(5) }] } });
+    expect(w.due()).toContain("  due indexes: 16 parked rows of sessions.by_expiresAt in room:000, room:001, room:002, room:003, room:004 and 3 more shards: they stay undelivered, also after this deploy. If it fixes the handler: ember due retry --env prod --shard room:000 --index sessions.by_expiresAt --all");
+    // By hand: the same lines.
+    await w.command();
+    expect(w.due()).toContain("16 parked rows of sessions.by_expiresAt");
+  });
+
+  it("a deploy that goes on with a walk counts global:main and --wait's shards too, each once", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(6));
+    // The first walk leaves room:004 alone unarmed, so the next one asks global:main and room:004.
+    w.live.fail["room:004"] = busy;
+    await w.run(p, [A]);
+    expect(w.record()!.walk).toEqual({ bindings: [A], after: "room:005", failed: ["room:004"] });
+    const rows: Record<string, number> = { "global:main": 1, "room:001": 3, "room:002": 9, "room:004": 5 };
+    const asked = parkedOn(w, rows);
+    w.live.fail = Object.fromEntries(Object.entries(rows).map(([s, n]) => [s, () => ({ parked: { [A]: n } })]));
+    w.live.api.status = (url) => ({ ok: true, expectedVersion: "1".repeat(64), shards: url.searchParams.getAll("shard").map((shard) => ({ shard, ready: true, schemaVersion: "1".repeat(64), staged: [], migrationError: null })) });
+    const r = await w.run(p, [A], { wait: { shards: ["room:001", "room:004", "room:001"] } });
+    expect(w.live.asked.sort()).toEqual(["global:main", "room:004"]);
+    expect(asked).toEqual(["room:001"]);
+    expect(r.dueArm).toMatchObject({ report: { shards: 2, parked: [{ binding: A, rows: 9, shards: 3, first: ["global:main", "room:001", "room:004"] }] } });
+    expect(w.due()).toContain("9 parked rows of sessions.by_expiresAt in global:main, room:001, room:004:");
+  });
+
+  it("a deploy that walks nothing asks global:main, and the shards --wait names, for theirs; it wakes no other", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, [A]);
+    w.shards(rooms(4));
+    const asked = parkedOn(w, { "global:main": 1, "room:001": 3, "room:002": 9 });
+    expect((await w.run(p, [A])).dueArm).toBeUndefined();
+    expect(asked).toEqual(["global:main"]);
+    expect(w.live.asked).toEqual([]);
+    expect(w.due()).toMatch(/^ {2}due indexes: 1 parked row of sessions\.by_expiresAt in global:main: it stays undelivered/);
+
+    asked.length = 0;
+    w.live.api.status = (url) => ({ ok: true, expectedVersion: "1".repeat(64), shards: url.searchParams.getAll("shard").map((shard) => ({ shard, ready: true, schemaVersion: "1".repeat(64), staged: [], migrationError: null })) });
+    await w.run(p, [A], { wait: { shards: ["room:001", "room:003"] } });
+    expect(asked.sort()).toEqual(["global:main", "room:001", "room:003"]);
+    expect(w.due()).toContain("4 parked rows of sessions.by_expiresAt in global:main, room:001:");
+  });
+
+  it("says nothing with none parked, on an older runtime, or when no shard answers, and never fails the deploy", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, [A]);
+    for (const answer of [{ ok: true, value: [] }, Response.json({ ok: false, error: { code: "not_found", message: "not found" } }, { status: 404 }), busy()]) {
+      w.live.api.due = () => (answer instanceof Response ? answer.clone() : answer);
+      expect((await w.run(p, [A])).versionId).toEqual(expect.any(String));
+      expect(w.due()).toBe("");
+    }
+  });
+});

@@ -8,7 +8,8 @@
 // (1 in one job: a crash charge must not park a row by itself),
 // batch B = 2 (so bisection, which halves a thrown batch's cap, reduces to "one row at a time"), the backoff after
 // attempt n is n ticks, the fallback alarm and the gate's deferral are one tick. Environment budgets: 2 app writes, 2
-// crashes, 1 platform retry of a failed alarm per turn, the job's deploy, and (gate jobs) one closing of the catalog gate.
+// crashes, 1 platform retry of a failed alarm per turn, the job's deploy, (gate jobs) one closing of the catalog gate, and
+// (operator jobs) one `due/retry`.
 //
 // Per job: each row's handler behavior and options.
 //   good    clears the field or reschedules it one tick after the batch's `now`
@@ -26,7 +27,8 @@
 // Options: deploy (none; one that removes the `.due`; one that adds it, with the deploy's arm walk; `rollback`: two, back
 // to a runtime that knows nothing of due rows, so nobody maintains the entries, the leases or the marker while rows are
 // written and jobs end, then forward again, with the arm walk), the catalog gate,
-// coalescing (`coalesceMs` = 1 tick), and `multi`: each row is its own binding (a batch of one row each), so one turn
+// coalescing (`coalesceMs` = 1 tick), `operator` (`due/retry`, or a Data Browser edit of a parked row: the parked rows'
+// entries go and each starts a new episode, between turns or during a turn's await), and `multi`: each row is its own binding (a batch of one row each), so one turn
 // runs both batches, one transaction each, with nothing made durable between them: a crash in the turn rolls back every
 // batch it committed, and the marker comes back holding them all (revision 5, M1 of the review of #474). A multi turn's
 // rollback is the durable state at its sync (`dur`); app writes run between turns there (the single-binding jobs cover
@@ -89,8 +91,12 @@ export type DueBug =
   | "crash-parks-first" // m1: a crash charge parks at maxAttempts even when it is the episode's first
   | "rows-by-length" // m2: a crashed batch is charged when one row is left in the marker, whatever it was written with
   | "rollback-kept" // M2: entries nobody maintained during a rollback are kept
-  | "rollback-drops-lease"; // M2: a lease whose job still runs is dropped with them
-export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean; multi?: boolean; attempts?: 1 };
+  | "rollback-drops-lease" // M2: a lease whose job still runs is dropped with them
+  // Revision 8's seeds (slice 3, the operator's retry).
+  | "retry-no-arm" // a retry deletes the entries but keeps the cached minimum: nothing wakes the shard for the rows
+  | "retry-keeps-attempts" // a retry makes the rows deliverable with the attempts of the episode that parked them
+  | "retry-drops-lease"; // a retry drops every entry of the binding, the leased rows' too
+export type DueJob = { behaviors: [Behavior, Behavior]; deploy: DeployKind; gate?: boolean; coalesce?: boolean; multi?: boolean; attempts?: 1; operator?: boolean };
 
 const R = 2;
 const T = 2;
@@ -147,6 +153,8 @@ interface State {
   crashes: number;
   deploys: number;
   gateCloses: number;
+  /** `due/retry` calls left (operator jobs). */
+  retries: number;
 }
 
 export class ModelViolation extends Error {
@@ -226,10 +234,17 @@ export function dueJobs(): DueJob[] {
     ["lease", "good"],
   ] as Array<[Behavior, Behavior]>)
     out.push({ behaviors, deploy: "rollback" });
+  // Revision 8: the operator's retry, over rows that park again, that succeed the next time, and beside a lease.
+  for (const behaviors of [
+    ["leave", "good"],
+    ["flaky", "flaky"],
+    ["lease", "leave"],
+  ] as Array<[Behavior, Behavior]>)
+    out.push({ behaviors, deploy: "none", operator: true });
   return out;
 }
 
-export const jobName = (j: DueJob): string => `${j.behaviors.join("+")}, deploy ${j.deploy}${j.gate ? ", gate" : ""}${j.coalesce ? ", coalesce" : ""}${j.multi ? ", multi" : ""}${j.attempts ? `, maxAttempts ${j.attempts}` : ""}`;
+export const jobName = (j: DueJob): string => `${j.behaviors.join("+")}, deploy ${j.deploy}${j.gate ? ", gate" : ""}${j.coalesce ? ", coalesce" : ""}${j.multi ? ", multi" : ""}${j.attempts ? `, maxAttempts ${j.attempts}` : ""}${j.operator ? ", operator" : ""}`;
 
 /** `safety: false` leaves the per-state and per-transition invariants out, so the liveness checks alone must find a bug. */
 export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opts: { safety?: boolean } = {}): { states: number; transitions: number } {
@@ -391,6 +406,25 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
           if (idle) arm(n);
           out.push({ label: `write r${r}=${v}`, next: n, progress: false });
         }
+      }
+    }
+    // The operator's retry (`due/retry`; an admin edit of a parked row does the same to that row): the parked rows' entries
+    // go. Like an app write, between turns or during the turn's await.
+    if (s.retries > 0 && (idle || s.phase.stage === "selected")) {
+      const parked = [...Array(R).keys()].filter((r) => s.entry[r]?.st === "parked");
+      if (parked.length) {
+        const n = clone(s);
+        n.retries--;
+        if (idle) boot(n);
+        for (const r of parked) {
+          const e = n.entry[r]!;
+          n.entry[r] = bug("retry-keeps-attempts") ? { ...e, st: "retry", next: n.now } : null;
+          endEpisode(n, r);
+        }
+        if (bug("retry-drops-lease")) n.entry = n.entry.map(() => null);
+        if (!bug("retry-no-arm")) n.cache = null;
+        if (idle) arm(n);
+        out.push({ label: `the operator retries [${parked.join(",")}]`, next: n, progress: false });
       }
     }
     // Scheduled jobs (handler-caused writes; no budget: they run eventually).
@@ -784,6 +818,7 @@ export function checkDue(job: DueJob, bugs: ReadonlySet<DueBug> = new Set(), opt
         crashes: CRASHES,
         deploys: job.deploy === "none" ? 0 : job.deploy === "rollback" ? 2 : 1,
         gateCloses: job.gate ? 1 : 0,
+        retries: job.operator ? 1 : 0,
       };
       arm(s);
       initial.push(s);

@@ -737,6 +737,46 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     await close();
   });
 
+  it("schedules: the shard's due indexes, their parked rows by page with the errors as text, retried one by one and all at once", async () => {
+    const { page, problems, close } = await open("#/p/chat/prod/crons");
+    const due = page.getByRole("table", { name: "Due indexes" });
+    const sessions = due.locator("tr", { hasText: "sessions.by_expiresAt" });
+    await sessions.getByText("halted").waitFor();
+    const tasks = due.locator("tr", { hasText: "tasks.by_state_at" });
+    expect(await tasks.textContent()).toMatch(/held until/);
+    expect(await tasks.textContent()).toContain("10,000+");
+    // An app's "never", past what a Date holds.
+    expect(await tasks.textContent()).toContain("past any date");
+    const parked = page.getByRole("table", { name: "Parked rows of sessions.by_expiresAt" });
+    await expect.poll(() => parked.locator("tbody tr").count()).toBe(50);
+    expect(await parked.locator("tbody tr").first().textContent()).toContain("boom <img");
+    expect(await parked.locator("img").count()).toBe(0);
+    await shot(page, "due-indexes");
+    const section = page.locator('section[aria-labelledby="due"]');
+    await section.getByRole("button", { name: "Next →" }).click();
+    await parked.locator("tr", { hasText: "sessions_p50" }).waitFor();
+    // Refresh starts the parked rows over at their first page.
+    await section.getByRole("button", { name: "Refresh" }).click();
+    await expect.poll(() => parked.locator("tbody tr").count()).toBe(50);
+    await section.getByText("page 1", { exact: true }).waitFor();
+    await section.getByRole("button", { name: "Next →" }).click();
+    await parked.locator("tr", { hasText: "sessions_p50" }).getByRole("button", { name: "Retry" }).click();
+    expect(await page.getByRole("dialog").textContent()).toContain("sessions_p50");
+    await page.getByRole("dialog").getByRole("button", { name: "Retry" }).click();
+    await page.getByText("1 row of sessions.by_expiresAt will be delivered again").waitFor();
+    expect(prod.posts.at(-1)).toEqual({ path: "due/retry", body: { shard: "global:main", table: "sessions", index: "by_expiresAt", ids: ["sessions_p50"] } });
+    // Back on the first page, no longer halted.
+    await expect.poll(() => parked.locator("tbody tr").count()).toBe(50);
+    await expect.poll(() => sessions.getByText("halted").count()).toBe(0);
+    await section.getByRole("button", { name: "Retry all…" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Retry all" }).click();
+    await page.getByText("50 rows of sessions.by_expiresAt will be delivered again").waitFor();
+    expect(prod.posts.at(-1)).toEqual({ path: "due/retry", body: { shard: "global:main", table: "sessions", index: "by_expiresAt" } });
+    await expect.poll(() => parked.count()).toBe(0);
+    expect(problems).toEqual([]);
+    await close();
+  });
+
   it("files: images and text previewed safely, HTML and SVG never rendered; upload; delete with the typed id on prod", async () => {
     const { page, problems, close } = await open("#/p/chat/prod/files/global%3Amain");
     const files = page.getByRole("table", { name: "Files" });
