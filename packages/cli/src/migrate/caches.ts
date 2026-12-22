@@ -366,13 +366,11 @@ export class Caches {
     /** What a field that holds one Promise is given. */
     const start = (e: ts.Expression, by: ts.Node): void => {
       const x = skipOuter(e);
-      if (isUndefined(x)) return;
-      if (isNull(x)) return void (nulls = true);
+      if (isNull(x) || isUndefined(x)) return;
       if (ts.isPropertyAccessExpression(x) && a.declOf(x.name) === c.slot) return lost(x); // (copied from another)
       c.starts.push({ e, set: by });
       this.sets.set(by, e);
     };
-    let nulls = false;
     /** A read of a field that holds one Promise, or an assignment to it. */
     const slotUse = (p: ts.PropertyAccessExpression): void => {
       const f = fnOf(p);
@@ -491,7 +489,8 @@ export class Caches {
         if (node) values.push(this.held.answerOf(node));
       }
     c.value = either(values);
-    if (nulls && c.value?.nullable) c.problem ??= `\`${c.name}\` starts as \`null\`, which its load can answer too. Start it as \`undefined\``;
+    // (By its type: `caches.pending = c ? load() : null` gives it one too.)
+    if (c.slot && c.value?.nullable && this.parts(a.checker.getTypeFromTypeNode(c.slot.type!)).some((t) => t.flags & ts.TypeFlags.Null)) c.problem ??= `\`${c.name}\` can be \`null\` while nothing was loaded, and its load can answer \`null\` too. Leave it \`undefined\` until then`;
     if (!c.problem) this.checkQueue(c);
     if (!c.problem) this.checkTypes(c);
     if (!c.problem) for (const t of c.asks) {
