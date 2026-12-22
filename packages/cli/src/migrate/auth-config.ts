@@ -13,7 +13,7 @@ import { posix } from "node:path";
 import ts from "typescript";
 import type { AuthTodoAdds } from "@freecorps/ember-auth";
 import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
-import { quiet, type OptionsPath, type Problem, sharedPackage } from "./auth-path.ts";
+import { loadedBy, quiet, type OptionsPath, type Problem, sharedPackage } from "./auth-path.ts";
 import { Edits, reindent } from "./edits.ts";
 
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
@@ -36,6 +36,8 @@ export interface AuthConfigResult {
   unknownPlugins: ts.Node[];
   /** Files of the app it imports. */
   modules: string[];
+  /** The ones it loads only when a callback runs (`await import("./policy")`). */
+  later: string[];
   /** The packages its own code imports, but those that keep nothing the app can change (`sharedPackage`). */
   packages: string[];
   /** The constants and functions of the options' module it has a copy of. */
@@ -108,6 +110,8 @@ const CONVEX_SETS = ", which Convex sets on every deployment and Ember does not"
 const convexOnly = (name: string): boolean => name === "NODE_ENV" || name.startsWith("CONVEX_");
 /** The module whose `env` is `process.env` by another name. */
 const PROCESS = /^(node:)?process$/;
+/** What a bundler gives each module, by where the module is. */
+const OF_MODULE = /^(require|module|exports|__dirname|__filename)$/;
 const GENERATED = /(^|\/)_generated(\/|$)/;
 const GENERATED_SERVER = /^\.{1,2}\/(.*\/)?_generated\/server(\.js|\.ts)?$/;
 
@@ -189,7 +193,21 @@ export function plainModule(files: ReadonlySet<string>, file: string, read: (f: 
     const to = resolveModule(files, file, m);
     if (!to || !plainModule(files, to, read, config, seen)) return false;
   }
-  return true;
+  if (!config || !/\b(import|require)\s*\(/.test(text)) return true;
+  // What it loads as it runs is part of it too.
+  const later = (n: ts.Node): boolean => {
+    const spec = loadedBy(n);
+    if (spec !== undefined) {
+      const m = spec?.text;
+      const to = m?.startsWith(".") ? resolveModule(files, file, m) : undefined;
+      if (m === undefined || CONVEX.test(m) || BETTER_AUTH_PKG.test(m) || GENERATED.test(m) || PROCESS.test(m) || (m.startsWith(".") && (!to || !plainModule(files, to, read, config, seen)))) {
+        config.why ??= `${file} has \`${quiet(n)}\``;
+        return false;
+      }
+    }
+    return !ts.forEachChild(n, (x) => (later(x) ? undefined : true));
+  };
+  return later(sf);
 }
 
 interface Need {
@@ -305,6 +323,8 @@ export class AuthConfigWriter {
   /** What was left out without closing the file. */
   private readonly open = new Set<ts.Node>();
   private readonly modules = new Set<string>();
+  /** The ones a callback loads as it runs. */
+  private readonly later = new Set<string>();
 
   constructor(a: Analysis, fn: FnNode | undefined, sf: ts.SourceFile, files: ReadonlySet<string>, read: (f: string) => string, path: OptionsPath, linked: ReadonlySet<string> = new Set()) {
     this.a = a;
@@ -329,6 +349,7 @@ export class AuthConfigWriter {
       roles: this.plugins.roles,
       unknownPlugins: this.plugins.unknown,
       modules: [...this.modules],
+      later: [...this.later],
       packages: [...this.need.imports.keys()].filter(sharedPackage),
       copied: [...this.need.decls].filter((d) => ts.isSourceFile(d.parent)),
       dropped: this.dropped,
@@ -638,10 +659,44 @@ export class AuthConfigWriter {
       if (ts.isMetaProperty(x)) why = `\`${x.getText(this.sf)}\``;
       if (isTypeOnly(x)) return; // types are checked by tsc, and dropped with what holds them
       if (ts.isIdentifier(x) && this.isReference(x)) why = this.refBlocked(x, n, need, seen);
+      why ??= this.laterBlocked(x, need);
       ts.forEachChild(x, visit);
     };
     visit(n);
     return why;
+  }
+  /** Why a module that code loads as it runs (`import("./policy")`, `require(…)`) cannot be loaded from ember/auth.config.ts. */
+  private laterBlocked(x: ts.Node, need: Need): string | null {
+    const spec = loadedBy(x);
+    if (spec === undefined) return null;
+    if (spec === null) return `\`${this.short(x)}\`, a module whose name is not written there`;
+    if (PROCESS.test(spec.text) || BETTER_AUTH_PKG.test(spec.text) || CONVEX.test(spec.text) || GENERATED.test(spec.text)) return `\`${this.short(x)}\` (${spec.text})`;
+    const { local, from } = this.moduleAt(spec);
+    if (local !== undefined) {
+      const why = this.moduleBlocked(local);
+      if (why !== undefined) return `\`${this.short(x)}\` (${spec.text})${why}`;
+      for (const d of this.path_.uses(x)) {
+        const p = this.path_.problem(d);
+        if (p) return `\`${this.short(x)}\` (${spec.text}), of which something ${p.kind === "made" ? `uses ${this.unproven(p)}` : `${this.a.where(p.node)} ${p.kind === "change" ? "changes" : `may change (\`${this.short(p.node)}\`)`}`}`;
+      }
+    }
+    need.imports.set(from, need.imports.get(from) ?? new Set());
+    return null;
+  }
+  /** Where a specifier of the options' file leads: `local`, as this file would name a module of the app; `from`, as ember/auth.config.ts does. */
+  private moduleAt(spec: ts.StringLiteralLike): { local: string | undefined; from: string } {
+    const m = spec.text;
+    // Through an alias of tsconfig.json, a module of the project is one all the same.
+    const file = m.startsWith(".") ? undefined : this.a.checker.getSymbolAtLocation(spec)?.declarations?.[0]?.getSourceFile().fileName;
+    const path = file === undefined || !this.files.has(this.a.rel(file)) ? undefined : posix.relative(posix.dirname(this.rel), this.a.rel(file));
+    const local = m.startsWith(".") ? m : path && (path.startsWith(".") ? path : `./${path}`).replace(/\.\w+$/, "");
+    return { local, from: local !== undefined && !(path !== undefined && this.linked.has(this.a.rel(file!))) ? this.fromRoot(local) : m };
+  }
+  /** Why ember/auth.config.ts cannot load a module of the app (`: it imports …`, or nothing to add). */
+  private moduleBlocked(local: string): string | undefined {
+    const to = resolveModule(this.files, this.rel, local);
+    const reads: ModuleReads = { env: new Map() };
+    return to && plainModule(this.files, to, this.read, reads) ? undefined : reads.why ? `: ${reads.why}` : "";
   }
   private isReference(id: ts.Identifier): boolean {
     const p = id.parent;
@@ -654,7 +709,7 @@ export class AuthConfigWriter {
     const d = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id)?.declarations?.[0];
     if (!d || d.getSourceFile() !== this.sf) {
       // A global. Of `process`, only its variables have a counterpart.
-      if (id.text !== "process") return id.text === "globalThis" ? `\`${this.short(id.parent)}\`` : null;
+      if (id.text !== "process") return id.text === "globalThis" || (OF_MODULE.test(id.text) && loadedBy(id.parent) === undefined) ? `\`${this.short(id.parent)}\`` : null;
       const env = this.isEnv(id.parent) ? id.parent : undefined;
       return env ? this.envBlocked(env) : `\`${this.short(id.parent)}\``;
     }
@@ -676,14 +731,10 @@ export class AuthConfigWriter {
         return null;
       }
       if (BETTER_AUTH_PKG.test(m) || CONVEX.test(m) || m.includes("_generated")) return `\`${id.text}\` (${m})`;
-      // Through an alias of tsconfig.json, a module of the project is one all the same.
-      const file = m.startsWith(".") ? undefined : this.a.checker.getSymbolAtLocation(decl.moduleSpecifier)?.declarations?.[0]?.getSourceFile().fileName;
-      const path = file === undefined || !this.files.has(this.a.rel(file)) ? undefined : posix.relative(posix.dirname(this.rel), this.a.rel(file));
-      const local = m.startsWith(".") ? m : path && (path.startsWith(".") ? path : `./${path}`).replace(/\.\w+$/, "");
+      const { local, from: at_ } = this.moduleAt(decl.moduleSpecifier as ts.StringLiteral);
       if (local !== undefined) {
-        const to = resolveModule(this.files, this.rel, local);
-        const reads: ModuleReads = { env: new Map() };
-        if (!to || !plainModule(this.files, to, this.read, reads)) return `\`${id.text}\` (${m})${reads.why ? `: ${reads.why}` : ""}`;
+        const why = this.moduleBlocked(local);
+        if (why !== undefined) return `\`${id.text}\` (${m})${why}`;
         // (`ns.x` is x; the module as a whole could be anything.)
         const at = ts.isNamespaceImport(d) && ts.isPropertyAccessExpression(id.parent) && id.parent.expression === id ? id.parent.name : id;
         const value = this.a.declOf(at);
@@ -691,7 +742,7 @@ export class AuthConfigWriter {
         if (p) return `\`${id.text}\` (${m}), which ${p.kind === "made" ? `uses ${this.unproven(p)}` : `${this.a.where(p.node)} ${p.kind === "change" ? "changes" : `may change (\`${this.short(p.node)}\`)`}`}`;
       }
       const spec = ts.isImportSpecifier(d) ? (d.propertyName ? `${d.propertyName.text} as ${d.name.text}` : d.name.text) : ts.isNamespaceImport(d) ? `* as ${d.name.text}` : `default as ${id.text}`;
-      const from = local !== undefined && !(path !== undefined && this.linked.has(this.a.rel(file!))) ? this.fromRoot(local) : ts.isImportSpecifier(d) && EMBER_PLUGINS.test(m) ? "@freecorps/ember-auth/plugins" : m;
+      const from = local === undefined && ts.isImportSpecifier(d) && EMBER_PLUGINS.test(m) ? "@freecorps/ember-auth/plugins" : at_;
       need.imports.set(from, (need.imports.get(from) ?? new Set()).add(spec));
       return null;
     }
@@ -790,7 +841,7 @@ export class AuthConfigWriter {
     const where = `${this.name}:${this.a.line(n)}`;
     const target = "Better Auth runs in the Auth Durable Object, without a Convex ctx: write it there from what `defineAuth((env) => …)` has (bindings, variables, fetch)";
     const needs = because ?? (why ? `it needs ${why}` : "what it holds is not known here");
-    if (name !== undefined && HARMLESS.has(name) && n.parent && !this.path(n).includes(".")) {
+    if (name !== undefined && HARMLESS.has(name) && n.parent && !this.path(n).includes(".") && this.idle(n)) {
       this.drop(n);
       this.manual.push({ node: n, message: `${what} was left out of ember/auth.config.ts: ${needs}. ${target}` });
       return;
@@ -810,6 +861,13 @@ export class AuthConfigWriter {
       else this.e.replace(start, n.end, `${key}${this.todo(label, isPlugin ? "plugin" : this.addsTables(n) ? "tables" : undefined)}`);
     }
     this.manual.push({ node: n, message: `${what} did not move to ember/auth.config.ts: ${needs}. ${HOOK.test(this.path(n)) ? "A `todo(…)` throws there, which does not refuse all that it guards (an `after` hook runs once the row is written), so `ember deploy` refuses" : "`todo(…)` is in its place, so auth does not load and `ember deploy` refuses,"} until you port it. ${target}` });
+  }
+  /** Whether what makes a value does nothing to the app: a call that may do more is a package's, and has nothing of the app's. */
+  private idle(n: ts.Node): boolean {
+    if (this.path_.pure(n)) return true;
+    if (ts.isCallExpression(n) || ts.isNewExpression(n)) return this.a.importOf(n.expression) !== undefined && this.path_.uses(n).length === 0;
+    const parts = ts.isObjectLiteralExpression(n) || ts.isArrayLiteralExpression(n) || ts.isPropertyAssignment(n) || ts.isSpreadAssignment(n) || ts.isSpreadElement(n) || ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isConditionalExpression(n);
+    return parts && !ts.forEachChild(n, (x) => (this.idle(x) ? undefined : true));
   }
   /**
    * `() => { todo(…); }` in place of `n`. Not a plain throw: some callbacks' errors are only logged, or come after what
@@ -860,10 +918,10 @@ export class AuthConfigWriter {
   private keep(n: ts.Node): boolean {
     const need: Need = { imports: new Map(), decls: new Set() };
     if (this.blocked(n, need, new Set())) return false;
-    for (const m of need.imports.keys()) {
+    for (const [m, specs] of need.imports) {
       const file = m.startsWith(".") ? resolveModule(this.files, "auth.config.ts", m) : undefined;
       if (!file) continue;
-      this.modules.add(file);
+      (specs.size ? this.modules : this.later).add(file);
       const reads: ModuleReads = { env: new Map() };
       plainModule(this.files, file, this.read, reads);
       for (const [f, names] of reads.env) {
@@ -872,12 +930,14 @@ export class AuthConfigWriter {
         this.dropped.push({ node: n, message: `ember/auth.config.ts imports ${f}, which reads ${[...names].sort().map((x) => `\`${x}\``).join(", ")} of the environment by itself: the Auth Durable Object has the Worker's variables there too. Set each one (\`ember env set\`)` });
       }
     }
-    for (const [m, specs] of need.imports) for (const s of specs) this.need.imports.set(m, (this.need.imports.get(m) ?? new Set()).add(s));
+    for (const [m, specs] of need.imports) this.need.imports.set(m, new Set([...(this.need.imports.get(m) ?? []), ...specs]));
     for (const d of need.decls) {
       this.need.decls.add(d);
       this.envReads(d);
+      this.specifiers(d);
     }
     this.envReads(n);
+    this.specifiers(n);
     return true;
   }
   /** Keeps `n`, or what of it can move: callbacks that cannot become stubs, options that cannot are left out. */
@@ -912,6 +972,20 @@ export class AuthConfigWriter {
   /** The object the variables are read from. */
   private get vars(): string {
     return ["vars", "envVars", "emberVars"].find((x) => !new RegExp(`\\b${x}\\b`).test(this.sf.text)) ?? "vars_";
+  }
+  /** The text is written in ember/auth.config.ts, at the root: a relative module it loads as it runs, or whose type it names, is named from there. */
+  private specifiers(n: ts.Node): void {
+    const visit = (x: ts.Node): void => {
+      if (this.out.has(x) || this.envSeen.has(x)) return;
+      const spec = ts.isImportTypeNode(x) && ts.isLiteralTypeNode(x.argument) && ts.isStringLiteral(x.argument.literal) ? x.argument.literal : loadedBy(x);
+      if (spec) {
+        this.envSeen.add(x);
+        const { from } = this.moduleAt(spec);
+        if (from !== spec.text) this.e.replace(spec.getStart(this.sf), spec.end, JSON.stringify(from));
+      }
+      ts.forEachChild(x, visit);
+    };
+    visit(n);
   }
   /** `process.env` → `vars`, one typed object, so a test of it narrows it as it did (`vars.X ? { id: vars.X } : {}`). */
   private envReads(n: ts.Node): void {

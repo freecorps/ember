@@ -238,6 +238,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       sources: () => every,
       inOptions: (n) => this.inOptions(n),
       clientMethod: (call) => this.clientMethod(call),
+      builds: (fn) => this.own.has(fn),
       imported: (n) => !!this.options && n.getSourceFile() !== this.options.node.getSourceFile(),
     });
     this.app = new Set(this.sources.map((sf) => a.rel(sf.fileName)));
@@ -355,6 +356,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         const other = name && ts.isIdentifier(name) ? this.path.factory(d as ts.Declaration, name.text, (call) => (this.taken.has(call) ? undefined : call)) : undefined;
         if (other) this.touched({ node: other, kind: "touch" });
       }
+      for (const fn of this.path.wrappers) this.own.add(fn);
       if (!this.created.length) this.gaps.push({ node: this.options.node, what: "what is done with these options: no `betterAuth(…)` call that takes them was found, so they may be changed before Better Auth gets them" });
     }
     this.findAliases();
@@ -646,7 +648,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       for (const x of config.manual) this.find(x.node, "manual", "auth-config", x.message);
       for (const x of config.review) this.find(x.node, "review", "auth-config", x.message);
       for (const x of config.dropped) this.find(x.node, "info", "auth-config", x.message);
-      for (const f of config.modules) this.carry(f);
+      for (const f of [...config.modules, ...config.later]) this.carry(f);
       for (const o of this.otherOptions) {
         this.find(o, "manual", "auth-config", `a second set of Better Auth options: ember/auth.config.ts has those of ${this.a.where(this.options.node)}. Ember has one Better Auth: add what differs here to it by hand. A \`todo(…)\` there makes \`ember deploy\` refuse until you do`);
         config.close(`the second set of options of ${this.a.where(o)}`, "tables");
@@ -839,6 +841,11 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       auth = skipOuter(init);
     }
     return ts.isCallExpression(auth) && !this.created.includes(auth) && auth.arguments.length === 1 && is(auth.arguments[0], ctx);
+  }
+  /** Whether code is in what `authComponent.registerRoutes(…)` is given. */
+  private inRegister(n: ts.Node): boolean {
+    for (let x = n; x.parent; x = x.parent) if (ts.isCallExpression(x.parent) && x.parent.arguments.includes(x as ts.Expression) && /^registerRoutes(Lazy)?$/.test(this.clientMethod(x.parent) ?? "")) return true;
+    return false;
   }
   /** What routes.ts asks. */
   get routes(): AuthRoutes {
@@ -1197,7 +1204,8 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           continue;
         }
         // An argument of `authComponent.registerRoutes(http, createAuth)` or `getAuth(createAuth, ctx)` goes with the call.
-        if (ts.isCallExpression(id.parent) && id.parent.arguments.includes(id) && /^registerRoutes(Lazy)?$/.test(this.clientMethod(id.parent) ?? "")) continue;
+        // So does a function written there, `(ctx) => createAuth(ctx)`: what else it does is a gap already (auth-path.ts).
+        if (this.inRegister(id)) continue;
         const made = ts.isIdentifier(this.whole(id)) ? this.staticInstance(id) : undefined;
         if (made) {
           this.edit(made, (rw) => rw.deleteLine(made));

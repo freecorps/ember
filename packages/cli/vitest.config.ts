@@ -3,7 +3,9 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 
 // Recorded durations (seconds) for the heaviest CLI test files so `--shard=1/2` / `2/2` stay balanced.
 const CLI_WEIGHTS: Record<string, number> = {
-  "test/migrate-auth-property.test.ts": 45,
+  "test/migrate-auth-property.test.ts": 85,
+  "test/migrate-auth-touches.test.ts": 60,
+  "test/migrate-auth-load.test.ts": 25,
   "test/mcp.test.ts": 24,
   "test/codegen-claims.test.ts": 20,
   "test/deploy-queues.test.ts": 16,

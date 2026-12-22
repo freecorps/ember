@@ -25,6 +25,14 @@ const AUTH_PACKAGE = /^(better-auth|@better-auth\/[^/]+|@convex-dev\/better-auth
 const DECLARES = /^(convex|convex-helpers)(\/|$)|(^|\/)_generated\//;
 /** Whether a module is a package that may keep something the app's code can change: a registry, a client's settings. */
 export const sharedPackage = (m: string): boolean => !/^(\.{0,2}\/|node:|cloudflare:)/.test(m) && !AUTH_PACKAGE.test(m) && !DECLARES.test(m);
+/** The package a specifier is of: `acme/config` is `acme`, `@acme/rules/config` is `@acme/rules`. */
+export const packageName = (m: string): string => m.split("/", m.startsWith("@") ? 2 : 1).join("/");
+/** The module a call of `import(…)` or `require(…)` loads as it runs: its specifier, null when it is not written there. */
+export function loadedBy(n: ts.Node): ts.StringLiteralLike | null | undefined {
+  if (!ts.isCallExpression(n) || !(n.expression.kind === K.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require"))) return undefined;
+  const e = n.arguments[0] && skipOuter(n.arguments[0]);
+  return e && ts.isStringLiteralLike(e) ? e : null;
+}
 const GENERATED_SERVER = /(^|\/)_generated\/server(\.js|\.ts)?$/;
 const K = ts.SyntaxKind;
 const assigns = (k: ts.SyntaxKind) => k >= K.FirstAssignment && k <= K.LastAssignment;
@@ -53,6 +61,8 @@ export interface PathHooks {
   inOptions: (n: ts.Node) => boolean;
   /** Whether ember/auth.config.ts imports the module `n` is in, instead of having a copy of what it needs of it. */
   imported: (n: ts.Node) => boolean;
+  /** Whether a function has a `betterAuth(…)` of its own: what else it does is looked at with its options. */
+  builds: (fn: FnNode) => boolean;
   /** The method of the app's Better Auth client a call is (`authComponent.registerRoutes(...)`). */
   clientMethod: (call: ts.CallExpression) => string | undefined;
 }
@@ -112,6 +122,9 @@ export class OptionsPath {
   private readonly spaces = new Map<ts.SourceFile, ts.Node | undefined>();
   /** The clients of packages that were carried, with the package of each. */
   readonly clients = new Map<ts.VariableDeclaration, string>();
+
+  /** Functions of a module that are one call of what makes the instance, and nothing else (`only`): they go with it. */
+  readonly wrappers = new Set<FnNode>();
 
   constructor(a: Analysis, on: PathHooks) {
     this.a = a;
@@ -271,7 +284,7 @@ export class OptionsPath {
     const callee = skipOuter(x.expression);
     const root = ts.isPropertyAccessExpression(callee) && ts.isIdentifier(skipOuter(callee.expression)) && this.isSpace(skipOuter(callee.expression)) ? skipOuter(callee.expression) : callee;
     const m = ts.isIdentifier(root) ? this.importOf(root) : undefined;
-    return m !== undefined && sharedPackage(m) && !this.mine(this.a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee)) && (x.arguments ?? []).every((y) => !this.form(y)) ? m : undefined;
+    return m !== undefined && sharedPackage(m) && !this.mine(this.a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee)) && (x.arguments ?? []).every((y) => !this.form(y)) ? packageName(m) : undefined;
   }
   /** Whether code runs only when Better Auth calls a callback of the options: in one, or in a function only those use. */
   private inCallback(x: ts.Node, seen = new Set<ts.Node>()): boolean {
@@ -442,7 +455,7 @@ export class OptionsPath {
     while (!ts.isCallExpression(n) && !ts.isNewExpression(n) && !ts.isStatement(n.parent) && !ts.isVariableDeclaration(n) && !isFnNode(n.parent)) n = n.parent;
     return n;
   }
-  /** The constants, functions and classes of the app that code uses, but its own. */
+  /** The constants, functions and classes of the app that code uses, but its own; of a module it loads as it runs, all. */
   uses(n: ts.Node): ts.Declaration[] {
     const out = new Set<ts.Declaration>();
     const visit = (x: ts.Node): void => {
@@ -451,6 +464,12 @@ export class OptionsPath {
         const d = this.a.declOf(x);
         const own = d?.getSourceFile() === n.getSourceFile() && d.pos >= n.pos && d.end <= n.end;
         if (d && !own && this.mine(d) && isHolder(d)) out.add(d);
+      }
+      const later = loadedBy(x);
+      const module = later ? this.a.checker.getSymbolAtLocation(later) : undefined;
+      for (const s of module ? this.a.checker.getExportsOfModule(module) : []) {
+        const d = (s.flags & ts.SymbolFlags.Alias ? this.a.checker.getAliasedSymbol(s) : s).valueDeclaration;
+        if (d && this.mine(d) && isHolder(d)) out.add(d);
       }
       ts.forEachChild(x, visit);
     };
@@ -604,13 +623,23 @@ export class OptionsPath {
     if (ts.isVariableDeclaration(p) && p.initializer === x) return this.bound(p, seen);
     const fn = ts.isReturnStatement(p) ? this.around(p) : ts.isArrowFunction(p) && p.body === x ? p : undefined;
     if (!fn) return p;
+    // (What a wrapper does besides that one call, a check that throws say, has no place in the converted app.)
+    if (!this.on.builds(fn) && !this.only(fn, p, e)) return fn;
     const f = outer(fn);
     if (ts.isCallExpression(f.parent) && f.parent.expression === f) return this.instance(f.parent, seen);
     // (`registerRoutes(http, (ctx) => createAuth(ctx))`.)
     if (ts.isCallExpression(f.parent)) return this.ofBetterAuth(f.parent) || /^registerRoutes(Lazy)?$/.test(this.on.clientMethod(f.parent) ?? "") ? undefined : f.parent;
     const d = ts.isFunctionDeclaration(fn) ? fn : ts.isVariableDeclaration(f.parent) && this.init(f.parent) ? f.parent : undefined;
     if (!d) return ts.isExportAssignment(f.parent) ? undefined : fn;
+    if (!this.on.builds(fn) && ts.isSourceFile((ts.isFunctionDeclaration(d) ? d : d.parent.parent).parent)) this.wrappers.add(fn);
     return this.factory(d, d.name ? (d.name as ts.Identifier).text : "default", (call) => this.instance(call, seen), seen);
+  }
+  /** Whether the whole of a function is one call, given its own parameters or plain data: `(ctx) => createAuth(ctx)`. */
+  private only(fn: FnNode, answer: ts.Node, e: ts.Node): boolean {
+    const call = skipOuter(e as ts.Expression);
+    const whole_ = answer === fn || (!!fn.body && ts.isBlock(fn.body) && answer.parent === fn.body && fn.body.statements.length === 1);
+    const given = (x: ts.Expression) => (ts.isIdentifier(skipOuter(x)) && fn.parameters.includes(this.a.declOf(skipOuter(x)) as ts.ParameterDeclaration)) || this.data(x);
+    return whole_ && ts.isCallExpression(call) && call.arguments.every(given) && !(fn as ts.FunctionExpression).asteriskToken && fn.parameters.every((q) => ts.isIdentifier(q.name) && !q.initializer);
   }
   private around(n: ts.Node): FnNode | undefined {
     let fn: ts.Node | undefined = n;
@@ -715,7 +744,7 @@ export class OptionsPath {
     const f = run && skipOuter(run);
     if (f && !(ts.isArrowFunction(f) ? !ts.isBlock(f.body) && this.pure(f.body, new Set([...given, ...f.parameters]), depth + 1) : this.shape(f) === "primitive" || (/^(Boolean|String|Number)$/.test(f.getText()) && !this.mine(this.a.declOf(f))))) return false;
     if (!this.mine(d) && /^(Object\.(keys|values|entries|fromEntries)|JSON\.(stringify|parse)|Array\.(isArray|from|of)|String|Boolean|Number|parseInt|parseFloat|Number\.\w+|Math\.\w+|Date\.now|structuredClone|console\.\w+|crypto\.randomUUID|Symbol(\.for)?)$/.test(callee.getText())) return true;
-    return ts.isPropertyAccessExpression(callee) && this.reads(callee, given);
+    return ts.isPropertyAccessExpression(callee) && (this.reads(callee, given) || this.callOf(e)?.method === "Object.freeze");
   }
   /** A method of a string or of a list that reads it, by what the value is and not by its type. */
   private reads(callee: ts.PropertyAccessExpression, given: ReadonlySet<ts.Node>): boolean {

@@ -10,15 +10,15 @@ import ts from "typescript";
 import { Analysis, keyOf, type Finding } from "./analyze.ts";
 import { compatFile, NOT_CONVERTED_FILE } from "./auth-compat.ts";
 import { BETTER_AUTH_PKG } from "./auth-config.ts";
-import { quiet } from "./auth-path.ts";
+import { packageName, quiet } from "./auth-path.ts";
 import { BetterAuth, promotedFiles } from "./better-auth.ts";
 import { updateOneThrew } from "./component-version.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
-import { isDiscovered } from "../modules.ts";
-import { effectsOf, loadedFrom, onlyActions, packagesOf, usersOf } from "./module-effects.ts";
+import { isDiscovered, RESERVED } from "../modules.ts";
+import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
 import { renderReport } from "./report.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
@@ -255,8 +255,8 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       parsed.set(f, sf);
       return sf;
     };
-    const roots = [...code].filter((f) => !outside.copies.has(f) && isDiscovered(f) && !/^import\.config\./.test(f) && !(sourceOf(f) && onlyActions(a, sourceOf(f)!)));
-    const loaded = loadedFrom([...roots, ...(auth.config?.modules ?? [])], written, resolveIn, true);
+    const roots = [...code].filter((f) => !outside.copies.has(f) && isDiscovered(f) && !/^import\.config\./.test(f) && (RESERVED.has(f.replace(/\.\w+$/, "")) || !(sourceOf(f) && mayLoadLater(a, sourceOf(f)!))));
+    const loaded = loadedFrom([...roots, ...(auth.config?.modules ?? [])], written, resolveIn, { used: true });
     const imported = loadedFrom([...code].filter((f) => !outside.copies.has(f)), written, resolveIn);
     for (const f of code) if (outside.copies.has(f)) a.findings.push(outside.review(f, imported.has(f) ? "imported" : "unused"));
     if (!auth.active) return;
@@ -270,7 +270,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       auth.config?.close(`what ${a.name(sf.fileName)} does as it loads (${effects.map((st) => `line ${a.line(st)}`).join(", ")})`, "tables");
     }
     const config = auth.config;
-    const shared = new Set([...(config?.packages ?? []), ...packagesOf(loadedFrom(config?.modules ?? [], written, resolveIn), written)]);
+    const shared = new Set([...(config?.packages ?? []).map(packageName), ...packagesOf(loadedFrom([...(config?.modules ?? []), ...(config?.later ?? [])], written, resolveIn, { later: true }), written)]);
     // A client of a package (`new Resend(key)`) that the options' callbacks use may keep what the package was told before it was
     // made, and the two apps do not load their modules in the same order: nothing else may do something with that package.
     const clients = new Map([...(auth.active && config ? auth.path.clients : [])].map(([d, by]) => [d, { by, file: rel(d.getSourceFile().fileName) }]));
@@ -285,6 +285,18 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       told.add(f);
       a.find(effects[0]!, "manual", "auth-config", `${effects.map((st) => `\`${quiet(st)}\` (line ${a.line(st)})`).join(", ")}: what this module does as it loads. It uses \`${c.by}\`, and so does a client that Better Auth's callbacks use (${c.file}). Ember loads the app's modules in another order than Convex did, so what one tells the package may reach the client in one app and not in the other. Check it: a \`todo(…)\` in ember/auth.config.ts makes \`ember deploy\` refuse until you do`);
       config?.close(`what ${a.name(sf.fileName)} does to \`${c.by}\` as it loads, which a client in ${c.file} uses too`);
+    }
+    // What two modules tell one package that the options reach: the last one may win, and it need not be the same one in both.
+    for (const by of shared) {
+      const all = [...usersOf(new Set([...original, ...imported]), new Set([by]), sourceOf, resolveIn).keys()].filter((f) => !told.has(f)).sort();
+      const acts = all.flatMap((f) => {
+        const st = effectsOf(sourceOf(f)!, auth.path).filter((x) => !declares(x, a, auth.path) && !(ts.isVariableStatement(x) && x.declarationList.declarations.every((d) => clients.has(d))));
+        return st.length ? [{ f, st }] : [];
+      });
+      if (acts.length < 2 || !config) continue;
+      const where = acts.map(({ f, st }) => `${a.name(sourceOf(f)!.fileName)}: ${st.map((x) => `\`${quiet(x)}\` (line ${a.line(x)})`).join(", ")}`).join("; ");
+      a.find(acts[0]!.st[0]!, "manual", "auth-config", `${acts.length} modules that use \`${by}\`, as Better Auth's options do, do something as they load (${where}). Ember loads the app's modules in another order than Convex did, so what one tells the package may be what another replaces. Do it in one module, in the order that counts: a \`todo(…)\` in ember/auth.config.ts makes \`ember deploy\` refuse until you do`);
+      config.close(`what ${acts.length} modules do to \`${by}\` as they load, in an order that is not the same now`, "tables");
     }
     for (const [f, by] of usersOf(shared.size ? imported : [], shared, written, resolveIn)) {
       const sf = original.has(f) || told.has(f) ? undefined : sourceOf(f);
