@@ -107,6 +107,8 @@ interface Query {
   limited: boolean;
   /** `.paginate()`: one page. */
   paged: boolean;
+  /** What `.paginate()` is given. */
+  page?: ts.Expression;
   /** Read again and again, from a `while`. */
   again: boolean;
   loop: boolean;
@@ -458,7 +460,10 @@ class HandlerReader {
       const c = ts.isPropertyAccessExpression(p) ? outer(p).parent : undefined;
       if (!ts.isPropertyAccessExpression(p) || !c || !ts.isCallExpression(c)) return [q];
       const [x, y] = c.arguments;
-      if (p.name.text === "paginate") q.paged = true;
+      if (p.name.text === "paginate") {
+        q.paged = true;
+        if (x) q.page = x;
+      }
       if (p.name.text === "withIndex" && x) {
         q.index = ts.isStringLiteralLike(x) ? x.text : norm(x);
         q.range = y ? this.rangeOf(y, f) : [];
@@ -646,6 +651,10 @@ class HandlerReader {
   }
   isUndefined(v: Value): boolean {
     return isAbsent(this.resolve(v).e);
+  }
+  /** Certainly `undefined` or `null`. */
+  nothing(v: Value): boolean {
+    return isNothing(this.resolve(v).e);
   }
   /** The clock plus `offset` (null: an offset that is not a constant), or undefined when it is not the clock. */
   now(v: Value, depth = 0): { offset: number | null } | undefined {
@@ -843,6 +852,18 @@ function returnsOf(fn: FnNode): ts.Expression[] {
 
 // ----------------------------------------------------------------------------------- references and the schema
 
+/** A read of a table through an index, by the values of `fields`. */
+interface Lookup {
+  table: string;
+  fields: string[];
+  /** By one field's value and nothing else: by another one too, there are several rows of the field alone. */
+  alone: boolean;
+  /** Ends in `.unique()` or `.first()`. */
+  one: boolean;
+  /** Ends in `.unique()`, with no `.filter()` before it. */
+  unique: boolean;
+}
+
 /** `internal.module.fn` and the schema's tables, looked up in the program. */
 class References {
   private readonly tables = new Map<string, TableInfo>();
@@ -914,11 +935,28 @@ class References {
       const name = this.a.importOf(e.expression)?.name;
       if (!name || !CUSTOM_BUILDERS.has(name) || !base || !mod) return true;
       const m = this.valueOf(mod);
-      const ctxOnly = ts.isCallExpression(m) && this.a.importOf(m.expression)?.name === "customCtx";
+      const ctxOnly = ts.isCallExpression(m) ? this.a.importOf(m.expression)?.name === "customCtx" : this.addsNone(m);
       return !ctxOnly || this.addsArgs(base, depth + 1);
     }
     const d = ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) ? this.a.declOf(ts.isPropertyAccessExpression(e) ? e.name : e) : undefined;
     return !d || !ts.isVariableDeclaration(d) || !d.initializer || this.addsArgs(d.initializer, depth + 1);
+  }
+
+  /** Whether `{ args, input }` certainly adds no argument: `args: {}`, there and in all that `input` returns. */
+  private addsNone(mod: ts.Expression): boolean {
+    const short = ts.isObjectLiteralExpression(mod) ? mod.properties.find((p) => ts.isShorthandPropertyAssignment(p) && p.name.text === "input") : undefined;
+    const input = short ? this.a.fnOfDecl(this.a.declOf(short)) : this.a.middlewareOf(mod);
+    const returns = input ? returnsOf(input) : [];
+    return returns.length > 0 && [mod, ...returns].every((e) => {
+      const o = skipOuter(e);
+      // Every property by name: a spread may hold any.
+      if (!ts.isObjectLiteralExpression(o) || !o.properties.every((p) => p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)))) return false;
+      return o.properties.some((p) => {
+        if (!ts.isPropertyAssignment(p) || (p.name as ts.Identifier).text !== "args") return false;
+        const args = skipOuter(p.initializer);
+        return ts.isObjectLiteralExpression(args) && !args.properties.length;
+      });
+    });
   }
 
   /** Whether another table holds ids of `name`; undefined when the schema was not read. */
@@ -926,18 +964,20 @@ class References {
     if (!this.tables.has(name)) return undefined;
     return [...this.tables].some(([t, info]) => t !== name && info.refs.has(name));
   }
-  /** How the app reads `table` by `field`: `one` row at a time (`.unique()`, `.first()`), or `many`. */
-  lookups(table: string, field: string): { one: boolean; many: boolean } {
+  /**
+   * How the app reads `table` by `field`: `one` row at a time (`.unique()`, `.first()`), or `many`. `unique`: by exactly
+   * the field with `.unique()`, which throws on a second row, so the app itself says that the field names one.
+   */
+  lookups(table: string, field: string): { unique: boolean; one: boolean; many: boolean } {
     if (!this.reads) {
       this.reads = [];
       for (const sf of this.modules.values()) if (sf.text.includes("withIndex") || sf.text.includes("From")) this.readLookups(sf, this.reads);
     }
     const of = this.reads.filter((x) => x.table === table && x.fields.includes(field));
-    // By this field and another one: there are several rows of the field alone.
-    return { one: of.some((x) => x.one && x.fields.length === 1), many: of.some((x) => !x.one || x.fields.length > 1) };
+    return { unique: of.some((x) => x.unique && x.alone), one: of.some((x) => x.one && x.alone), many: of.some((x) => !x.one || !x.alone) };
   }
-  private reads: Array<{ table: string; fields: string[]; one: boolean }> | undefined;
-  private readLookups(sf: ts.SourceFile, out: Array<{ table: string; fields: string[]; one: boolean }>): void {
+  private reads: Lookup[] | undefined;
+  private readLookups(sf: ts.SourceFile, out: Lookup[]): void {
     const visit = (n: ts.Node): void => {
       ts.forEachChild(n, visit);
       if (!ts.isCallExpression(n)) return;
@@ -946,7 +986,7 @@ class References {
       const [, t, i] = n.arguments;
       if (helper && t && i && ts.isStringLiteralLike(t) && ts.isStringLiteralLike(i)) {
         const field = this.tables.get(t.text)?.indexes.get(i.text)?.[0];
-        if (field) out.push({ table: t.text, fields: [field], one: helper[1] === "One" });
+        if (field) out.push({ table: t.text, fields: [field], alone: true, one: helper[1] === "One", unique: helper[1] === "One" });
         return;
       }
       const m = methodOf(n);
@@ -956,22 +996,26 @@ class References {
       const range = cb && returnsOf(cb);
       if (!q || !ts.isStringLiteralLike(q) || range?.length !== 1) return;
       const fields: string[] = [];
+      let alone = true;
       for (let e = skipOuter(range[0]!); ts.isCallExpression(e); ) {
         const op = methodOf(e);
         const f = e.arguments[0];
         if (!op) return;
         if (op.name === "eq" && f && ts.isStringLiteralLike(f)) fields.push(f.text);
+        else alone = false;
         e = op.on;
       }
       let last = "";
+      let filtered = false;
       for (let e: ts.Node = n; ; ) {
         const p = outer(e).parent;
         const c = ts.isPropertyAccessExpression(p) ? outer(p).parent : undefined;
         if (!ts.isPropertyAccessExpression(p) || !c || !ts.isCallExpression(c)) break;
         last = p.name.text;
+        filtered ||= last === "filter";
         e = c;
       }
-      if (last) out.push({ table: q.text, fields, one: last === "unique" || last === "first" });
+      if (last) out.push({ table: q.text, fields, alone: alone && fields.length === 1, one: last === "unique" || last === "first", unique: last === "unique" && !filtered });
     };
     visit(sf);
   }
@@ -1201,7 +1245,8 @@ interface FanOut {
 /**
  * A function run for every row of a table that holds one row per tenant: the fan-out, why it is not one, or undefined.
  * What says a row is a tenant: another table holds its id, the app reads the table one row at a time by the field, or
- * the function reads another table by the value it is handed. Several rows of one value anywhere say it is not.
+ * the function reads another table by the value it is handed. Several rows of one value read anywhere say it is not,
+ * unless the app reads the table by that field with `.unique()`: then such a read is only a cautious one.
  */
 function fanOut(r: HandlerReader, refs: References): FanOut | string | undefined {
   let why: string | undefined;
@@ -1232,7 +1277,7 @@ function fanOut(r: HandlerReader, refs: References): FanOut | string | undefined
       const field = x.s.path[0]!;
       const read = refs.lookups(table, field);
       const other = keyed(field);
-      if (read.many || (!read.one && (id || !other))) continue;
+      if (!read.unique && (read.many || (!read.one && (id || !other)))) continue;
       const evidence = read.one ? `the app reads \`${table}\` one row at a time by it` : `\`${run.ref}\` reads \`${other}\` by it`;
       return { run, query, field, arg: x.arg, reason: `runs \`${run.ref}\` for every row of \`${table}\`, whose \`${field}\` is taken for the tenant (${evidence}): a due row in each tenant's shard replaces the fan-out` };
     }
@@ -1246,11 +1291,19 @@ function everyPage(r: HandlerReader, q: Query): boolean {
   if (!q.paged || q.again) return true;
   return r.runs.some((x) => {
     const onward = x.fn && q.f.stack.includes(x.fn) && x.args;
-    return !!onward && some(onward, (v) => {
+    return !!onward && !fromStart(r, q, x.fn!, onward) && some(onward, (v) => {
       const s = r.source(v);
       return s?.query.call === q.call && s.path[s.path.length - 1] === "continueCursor";
     });
   });
+}
+/** Whether `fn`, run with `args`, certainly reads the first page again: its `.paginate()` takes no cursor from them. */
+function fromStart(r: HandlerReader, q: Query, fn: FnNode, args: Value): boolean {
+  const param = fn.parameters[1];
+  // A query of another function gets the cursor through a call: not followed again.
+  if (!param || !q.page || q.f.stack[q.f.stack.length - 1] !== fn) return false;
+  const cursor = r.member({ e: q.page, f: { ...q.f, bind: new Map(q.f.bind).set(param, args) } }, "cursor");
+  return !!cursor && r.nothing(cursor);
 }
 
 /** A write to one row (or one new row) of another table per run, whatever rows are due: state of the whole app. */
@@ -1295,7 +1348,6 @@ export function classifyCrons(a: Analysis): CronReport[] {
     const why: string[] = [];
     const sweeps: Sweep[] = [];
     const scans: Sweep[] = [];
-    const seen = new Set<string>();
     /** A range whose bound is a policy of the row or the tenant, over rows the handler handles. */
     let policy: string | undefined;
     for (const q of r.queries) {
@@ -1321,10 +1373,6 @@ export function classifyCrons(a: Analysis): CronReport[] {
         why.push(`it reads the due rows of \`${q.table}\` and neither changes them nor hands them on`);
         continue;
       }
-      // The same query reached twice (a helper called from two places) is one sweep.
-      const key = `${q.table}.${q.index ?? ""}.${s.field}.${s.after}.${JSON.stringify(s.where)}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
       list.push(s);
     }
 
@@ -1336,6 +1384,7 @@ export function classifyCrons(a: Analysis): CronReport[] {
       // The values of a loop over constants: the same code, so one handler with a binding per value.
       const groups = new Map<string, Sweep[]>();
       for (const s of found) {
+        // Reached twice (a helper called from two places, two crons of one function), it is one sweep.
         const same = JSON.stringify([fn, s.q.table, s.q.index, s.field, s.after, s.where]);
         if (first.has(same)) continue;
         first.set(same, c.name);

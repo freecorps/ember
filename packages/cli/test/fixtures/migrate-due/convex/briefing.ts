@@ -30,3 +30,12 @@ export const run = internalMutation({
     if (settings) await ctx.db.insert("briefings", { companyId, total: invoices.length });
   },
 });
+
+// Defensive: it deletes whatever is there. The `.unique()` above says that there is one.
+export const removeSettings = internalMutation({
+  args: { companyId: v.string() },
+  handler: async (ctx, { companyId }) => {
+    const all = await ctx.db.query("companySettings").withIndex("by_company", (q) => q.eq("companyId", companyId)).collect();
+    for (const settings of all) await ctx.db.delete(settings._id);
+  },
+});

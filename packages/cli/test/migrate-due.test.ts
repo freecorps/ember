@@ -48,10 +48,10 @@ const one = (name: string) => {
 describe("ember migrate convex: the crons of the fixture", () => {
   it("puts every cron in its class", () => {
     const by = (c: CronReport["class"]) => r.crons.filter((x) => x.class === c).map((x) => x.name);
-    expect(by("sweep")).toEqual(["expire sessions", "reclaim leases", "expire invites per org", "purge messages", "send reminders", "trash and drafts", "release holds", "fail stuck tasks", "release uploads", "expire links", "purge events", "expire quotes"]);
+    expect(by("sweep")).toEqual(["expire sessions", "reclaim leases", "expire invites per org", "purge messages", "send reminders", "trash and drafts", "release holds", "fail stuck tasks", "release uploads", "expire links", "purge events", "expire quotes", "purge exports"]);
     expect(by("scan")).toEqual(["close polls"]);
     expect(by("schedule")).toEqual(["daily digest", "sync-crm", "weekly report", "morning briefing"]);
-    expect(by("global")).toEqual(["usage rollup", "ping", "upcoming events", "expiring soon", "filter after index", "sweep with a global counter", "overdue mail", "pending jobs", "scan in code", "built elsewhere", "stored states", "purge events until", "expire some quotes", "page of jobs", "every job", "tenant retention"]);
+    expect(by("global")).toEqual(["usage rollup", "ping", "upcoming events", "expiring soon", "filter after index", "sweep with a global counter", "overdue mail", "pending jobs", "scan in code", "built elsewhere", "stored states", "purge events until", "expire some quotes", "page of jobs", "every job", "tenant retention", "purge exports timed", "count letters"]);
   });
 
   it("makes a finding of each cron to change: manual, or review for a scan; none for the ones kept", () => {
@@ -62,7 +62,7 @@ describe("ember migrate convex: the crons of the fixture", () => {
     expect(lines("due-index", "manual")).toEqual(at("sweep"));
     expect(lines("due-index", "review")).toEqual(at("scan"));
     expect(lines("due-schedule", "manual")).toEqual(at("schedule"));
-    expect(found).toHaveLength(17);
+    expect(found).toHaveLength(18);
   });
 
   it("rewrites neither the schema nor a handler for it", () => {
@@ -148,6 +148,8 @@ describe("ember migrate convex: the crons of the fixture", () => {
     const s = one("purge events");
     expect(s.schema).toBe('.index("by_start", ["startsAt"])\n.due("startsAt", internal.retention.purgeEvents, { coalesceMs: 3_600_000 })');
     expect(s.handler).not.toContain("leaseJob");
+    // The same through the app's own builder, which only wraps the ctx.
+    expect(one("purge exports").schema).toBe('.index("by_expiresAt", ["expiresAt"])\n.due("expiresAt", internal.exports.purge, { coalesceMs: 3_600_000 })');
   });
 
   it("a branch taken only with an argument the cron does not pass is not read", () => {
@@ -204,6 +206,8 @@ describe("ember migrate convex: the crons of the fixture", () => {
     expect(why("expire some quotes")).toContain("the equality on `orgId` of `quotes.by_org_status_expiresAt` is not a literal");
     expect(why("page of jobs")).toContain("for the rows of `jobs` a query selects");
     expect(why("every job")).toContain("nothing shows that a row is one tenant's");
+    expect(why("count letters")).toContain("nothing shows that a row is one tenant's");
+    expect(why("purge exports timed")).toBe("no index range on Date.now()");
     expect(why("tenant retention")).toContain("a value that is not a constant");
     expect(why("built elsewhere")).toBe("its handler was not found statically");
     expect(r.crons.filter((c) => c.class === "global").every((c) => c.suggestions.length === 0)).toBe(true);
@@ -212,10 +216,10 @@ describe("ember migrate convex: the crons of the fixture", () => {
   it("the report's section: a count per class, a snippet per cron, the ones kept with their reason", () => {
     const from = r.report.indexOf("## Crons\n");
     const section = r.report.slice(from, r.report.indexOf("\n## ", from));
-    expect(section).toContain("| Sweeps an index up to now: `.due()` replaces it | 12 |");
+    expect(section).toContain("| Sweeps an index up to now: `.due()` replaces it | 13 |");
     expect(section).toContain("| Scans up to now: `.due()` replaces it once there is an index | 1 |");
     expect(section).toContain("| Runs a function per tenant: a due row per tenant replaces it | 4 |");
-    expect(section).toContain("| Kept on `global:main` | 16 |");
+    expect(section).toContain("| Kept on `global:main` | 18 |");
     for (const c of r.crons) for (const s of c.suggestions) for (const text of [s.schema, s.handler, ...s.notes]) expect(section).toContain(text);
     const kept = section.slice(section.indexOf("### Crons kept on global:main"));
     for (const c of r.crons) expect(kept.includes(`- ${c.name} (\`crons.ts:${c.line}\``)).toBe(c.class === "global");
@@ -236,6 +240,7 @@ describe("ember migrate convex: the crons of the fixture", () => {
       uploads: "{ state: v.string(), leaseUntil: v.number() }",
       links: "{ kind: v.string(), expiresAt: v.number() }",
       events: "{ startsAt: v.number() }",
+      exports: "{ expiresAt: v.number() }",
       quotes: "{ status: v.string(), expiresAt: v.number() }",
       companySettings: "{ nextMorningBriefingAt: v.optional(v.number()), companyId: v.string() }",
     };
@@ -349,9 +354,36 @@ describe("ember migrate convex: one cron at a time", () => {
 
   it("a function builder that adds arguments leaves them unknown; one that only wraps the ctx does not", () => {
     const body = `const cutoff = args.cutoff ?? Date.now();\nfor (const i of await ctx.db.query("items").withIndex("by_at", (q) => q.lt("at", cutoff)).collect()) await ctx.db.delete(i._id);`;
-    const wrapped = (mod: string) => handler(`import { customCtx, customMutation } from "convex-helpers/server/customFunctions";\nconst built = customMutation(internalMutation, ${mod});\n${mutation(body).replace("internalMutation(", "built(")}`);
+    const wrapped = (mod: string, before = "") => handler(`import { customCtx, customMutation } from "convex-helpers/server/customFunctions";\n${before}const built = customMutation(internalMutation, ${mod});\n${mutation(body).replace("internalMutation(", "built(")}`);
     expect(wrapped("customCtx((ctx) => ctx)").class).toBe("sweep");
-    expect(wrapped("{ args: {}, input: async (ctx) => ({ ctx, args: { cutoff: 5 } }) }").class).toBe("global");
+    // `{ args, input }` with `args: {}` in both adds nothing, however `input` is given.
+    const NONE = [
+      "{ args: {}, input: async (ctx) => ({ ctx, args: {} }) }",
+      "{ args: {}, input: (ctx) => { if (pick()) return { ctx, args: {} }; return { ctx: { ...ctx }, args: {}, onSuccess: () => { return 1; } }; } }",
+      "{ args: {}, async input(ctx) { return { ctx, args: {} }; } }",
+    ];
+    expect(wrapped("{ args: {}, input: wrap }", "async function wrap(ctx) { return { ctx, args: {} }; }\n").class).toBe("sweep");
+    expect(wrapped("mod", "const input = (ctx) => ({ ctx, args: {} });\nconst mod = { args: {}, input };\n").class).toBe("sweep");
+    expect(wrapped("mod", "const input = (ctx) => ({ ctx, args: { cutoff: 5 } });\nconst mod = { args: {}, input };\n").class).toBe("global");
+    for (const mod of NONE) expect(wrapped(mod).class, mod).toBe("sweep");
+    const SOME = [
+      "{ args: {}, input: async (ctx) => ({ ctx, args: { cutoff: 5 } }) }",
+      "{ args: {}, input: async (ctx) => ({ ctx, args: {}, ...pick() }) }",
+      "{ args: {}, input: async (ctx) => ({ ctx, args: { ...pick() } }) }",
+      "{ args: {}, input: async (ctx, args) => ({ ctx, args }) }",
+      "{ args: {}, input: async (ctx) => { if (pick()) return { ctx, args: { cutoff: 5 } }; return { ctx, args: {} }; } }",
+      "{ args: {}, input: async (ctx) => build(ctx) }",
+      "{ args: {}, input: async (ctx) => ({ ctx, args: pick() }) }",
+      "{ args: {}, input: async (ctx) => ({ ctx: {}, args: { cutoff: 5 } }) }",
+      "{ args: {}, input: async (ctx) => ({ ctx }) }",
+      "{ args: { cutoff: v.number() }, input: async (ctx) => ({ ctx, args: {} }) }",
+      "{ args: {}, input: pick() }",
+      "{ args: {}, input: async (ctx) => ({ ctx, args: {} }), ...pick() }",
+    ];
+    for (const mod of SOME) expect(wrapped(mod).class, mod).toBe("global");
+    // Built on a builder that does.
+    const on = `import { customCtx, customMutation } from "convex-helpers/server/customFunctions";\nconst inner = customMutation(internalMutation, ${SOME[0]});\nconst built = customMutation(inner, ${NONE[0]});\n`;
+    expect(handler(on + mutation(body).replace("internalMutation(", "built(")).class).toBe("global");
   });
 
   it("code that does not run for the cron is not read", () => {
@@ -374,6 +406,13 @@ describe("ember migrate convex: one cron at a time", () => {
     expect(wheres(handler(mutation(`const q = ctx.db.query("items").withIndex("by_at", (q) => q.lt("at", Date.now()));\nconst rows = await q.take(10);\nfor (const i of rows) await ctx.db.delete(i._id);`)))).toEqual([undefined]);
     const two = handler(mutation('const items = ctx.db.query("items");\nconst due = pick() ? items.withIndex("by_kind_at", (q) => q.eq("kind", "a").lt("at", Date.now())) : items.withIndex("by_kind_at", (q) => q.eq("kind", other()).lt("at", Date.now()));\nfor (const i of await due.collect()) await ctx.db.delete(i._id);'));
     expect(wheres(two)).toEqual(['{ kind: "a" }']);
+    // Two uses, each with its own range and its own rows: two sweeps. The same range twice is one.
+    const each = (range: string) => `for (const i of await items.withIndex(${range}).collect()) await ctx.db.delete(i._id);\n`;
+    const byAt = '"by_at", (q) => q.lt("at", Date.now() - 5000)';
+    const byKindAt = '"by_kind_at", (q) => q.eq("kind", "a").lt("at", Date.now())';
+    const uses = (...ranges: string[]) => handler(mutation(`const items = ctx.db.query("items");\n${ranges.map(each).join("")}`)).suggestions.map((s) => s.schema.split("\n")[1]);
+    expect(uses(byAt, byKindAt)).toEqual([expect.stringContaining("{ after: 5_000, "), expect.stringContaining('{ where: { kind: "a" }, coalesceMs')]);
+    expect(uses(byAt, byAt)).toHaveLength(1);
     // Used in a branch the cron does not take.
     expect(wheres(handler(mutation('const items = ctx.db.query("items");\nif (args.kind) for (const i of await items.withIndex("by_kind_at", (q) => q.eq("kind", "a").lt("at", Date.now())).collect()) await ctx.db.delete(i._id);\nelse for (const i of await items.withIndex("by_at", (q) => q.lt("at", Date.now())).collect()) await ctx.db.delete(i._id);')))).toEqual([undefined]);
     const dead = handler(mutation('const items = ctx.db.query("items");\nif (args.kind) for (const i of await items.withIndex("by_at", (q) => q.lt("at", Date.now())).collect()) await ctx.db.delete(i._id);'));
@@ -400,8 +439,20 @@ describe("ember migrate convex: one cron at a time", () => {
     expect(fan(both, work(BILLS)).class).toBe("global");
     const single = 'export const get = internalQuery({ args: {}, handler: async (ctx, args) => await ctx.db.query("settings").withIndex("by_team", (q) => q.eq("team", args.team)).unique() });\n';
     expect(fan(both, work(BILLS) + single).class).toBe("schedule");
+    // `.unique()` by exactly the field decides, whatever else reads the table; `.first()` does not.
+    expect(fan(both, work(BILLS) + single + many).class).toBe("schedule");
+    expect(fan(EACH, work("") + single + many).class).toBe("schedule");
+    const first = single.replace(".unique()", ".first()");
+    expect(fan(both, work(BILLS) + first).class).toBe("schedule");
+    expect(fan(both, work(BILLS) + first + many).class).toBe("global");
+    // Not by exactly the field: filtered, or with another field in the range.
+    expect(fan(EACH, work(BILLS) + single.replace(".unique()", ".filter((q) => q.eq(q.field(\"on\"), true)).unique()") + many).class).toBe("global");
+    expect(fan(EACH, work(BILLS) + single.replace('q.eq("team", args.team)', 'q.eq("team", args.team).gt("_creationTime", 5)')).class).toBe("global");
+    expect(fan(EACH, work(BILLS) + single.replace('q.eq("team", args.team)', 'q.eq("team", args.team).eq("on", true)')).class).toBe("global");
     const helpers = 'import { getOneFrom } from "convex-helpers/server/relationships";\nexport const get = internalQuery({ args: {}, handler: async (ctx, args) => await getOneFrom(ctx.db, "settings", "by_team", args.team) });\n';
     expect(fan(both, work(BILLS) + helpers).class).toBe("schedule");
+    expect(fan(both, work(BILLS) + helpers + many).class).toBe("schedule");
+    expect(fan(EACH, work(BILLS) + helpers.replaceAll("getOneFrom", "getManyFrom")).class).toBe("global");
   });
 
   it("a range over a policy keeps the cron global when its rows are handled, not when they are only read", () => {
@@ -417,6 +468,18 @@ describe("ember migrate convex: one cron at a time", () => {
     // It runs again from the start: the next rows of a queue.
     expect(page("await ctx.scheduler.runAfter(0, internal.a.run, {});").class).toBe("global");
     expect(page("await ctx.scheduler.runAfter(0, internal.a.run, { more: !r.isDone, last: r.isDone });").class).toBe("global");
+    // The cursor goes to an argument its `.paginate()` does not take, or to another function: the first page again.
+    expect(page("await ctx.scheduler.runAfter(0, internal.a.run, { last: r.continueCursor });").class).toBe("global");
+    expect(page("await ctx.scheduler.runAfter(0, internal.a.audit, { cursor: r.continueCursor });\n} });\nexport const audit = internalMutation({ args: {}, handler: async () => {").class).toBe("global");
+    expect(page("await ctx.scheduler.runAfter(0, internal.a.run, { cursor: r.isDone });").class).toBe("global");
+    const opts = (onward: string, given = "args.paginationOpts ?? { cursor: null, numItems: 10 }") => fan(`const r = await ctx.db.query("settings").paginate(${given});\nfor (const s of r.page) await ctx.scheduler.runAfter(0, internal.a.work, { team: s.team });\nawait ctx.scheduler.runAfter(0, internal.a.run, ${onward});`, work(BILLS));
+    expect(opts("{ paginationOpts: { cursor: r.continueCursor, numItems: 10 } }").class).toBe("schedule");
+    // A cursor that cannot be read is not taken for none.
+    expect(opts("{ paginationOpts: { cursor: r.continueCursor } }", "{ ...args.paginationOpts, numItems: 10 }").class).toBe("schedule");
+    expect(opts("{ paginationOpts: { cursor: null, numItems: 10 }, last: r.continueCursor }").class).toBe("global");
+    // Read by a helper of the function: the cursor's way there is not followed again.
+    const helped = fan("const r = await pageOf(ctx, args.cursor);\nfor (const s of r.page) await ctx.scheduler.runAfter(0, internal.a.work, { team: s.team });\nawait ctx.scheduler.runAfter(0, internal.a.run, { cursor: r.continueCursor });", `${work(BILLS)}async function pageOf(ctx, cursor) { return await ctx.db.query("settings").paginate({ cursor: cursor ?? null, numItems: 10 }); }\n`);
+    expect(helped.class).toBe("schedule");
     const loop = handler(`export const list = internalQuery({ args: {}, handler: async (ctx, args) => await ctx.db.query("settings").paginate({ cursor: args.cursor, numItems: 10 }) });
 ${work(BILLS)}export const run = internalAction({ args: {}, handler: async (ctx) => {
   let cursor = null;
@@ -432,9 +495,13 @@ ${work(BILLS)}export const run = internalAction({ args: {}, handler: async (ctx)
   });
 
   it("the tenant of a sweep is a key, not any value read from another table", () => {
-    const over = (value: string) => fan(`for (const s of await ctx.db.query("settings").collect()) for (const b of await ctx.db.query("bills").withIndex("by_team", (q) => q.eq("team", ${value}).lt("_creationTime", Date.now())).collect()) await ctx.db.delete(b._id);`, "");
+    const over = (value: string, rest = "") => fan(`for (const s of await ctx.db.query("settings").collect()) for (const b of await ctx.db.query("bills").withIndex("by_team", (q) => q.eq("team", ${value}).lt("_creationTime", Date.now())).collect()) await ctx.db.delete(b._id);`, rest);
     expect(over("s.team").suggestions[0]!.schema).toContain('.index("by_created", ["_creationTime"])');
     expect(over("s.label")).toMatchObject({ class: "global", reason: expect.stringContaining("is not a literal") });
+    // Another name: a key when the app reads one row by it, not by it and something else.
+    const by = (range: string) => over("s.label", `export const get = internalQuery({ args: {}, handler: async (ctx, args) => await ctx.db.query("settings").withIndex("by_label", (q) => ${range}).unique() });\n`).class;
+    expect(by('q.eq("label", args.label)')).toBe("sweep");
+    expect(by('q.eq("label", args.label).eq("on", true)')).toBe("global");
   });
 
   it("one row per run: writes keyed on the swept row are the row's, a write per run is the app's", () => {

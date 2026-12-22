@@ -18,6 +18,7 @@ crons.interval("release uploads", { minutes: 2 }, internal.uploads.release);
 crons.interval("expire links", { hours: 1 }, internal.uploads.expireLinks);
 crons.daily("purge events", { hourUTC: 4, minuteUTC: 0 }, internal.retention.purgeEvents);
 crons.interval("expire quotes", { minutes: 30 }, internal.quotes.expire);
+crons.interval("purge exports", { hours: 1 }, internal.exports.purge);
 
 // A scan that needs an index.
 crons.interval("close polls", { minutes: 15 }, internal.polls.close);
@@ -45,5 +46,7 @@ crons.interval("expire some quotes", { minutes: 5 }, internal.negatives.someQuot
 crons.interval("page of jobs", { minutes: 1 }, internal.negatives.pageOfJobs);
 crons.interval("every job", { hours: 1 }, internal.negatives.everyJob);
 crons.daily("tenant retention", { hourUTC: 2, minuteUTC: 0 }, internal.negatives.tenantRetention);
+crons.interval("purge exports timed", { hours: 1 }, internal.exports.purgeTimed);
+crons.interval("count letters", { hours: 1 }, internal.negatives.countLetters);
 
 export default crons;

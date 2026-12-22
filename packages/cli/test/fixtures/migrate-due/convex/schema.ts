@@ -28,6 +28,9 @@ export default defineSchema({
   companySettings: defineTable({ companyId: v.string(), briefing: v.boolean(), timeZone: v.string(), retentionDays: v.number() }).index("by_company", ["companyId"]),
   invoices: defineTable({ companyId: v.string(), total: v.number(), at: v.number() }).index("by_company_at", ["companyId", "at"]),
   briefings: defineTable({ companyId: v.string(), total: v.number() }),
+  exports: defineTable({ expiresAt: v.number() }).index("by_expiresAt", ["expiresAt"]),
+  mailboxes: defineTable({ address: v.string() }).index("by_address", ["address"]),
+  letters: defineTable({ address: v.string() }).index("by_address", ["address"]),
   counters: defineTable({ name: v.string(), value: v.number() }),
   usage: defineTable({ orgs: v.number(), users: v.number() }),
 });

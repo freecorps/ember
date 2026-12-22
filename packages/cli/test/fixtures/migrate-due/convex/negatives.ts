@@ -136,3 +136,19 @@ export const purgeInvoices = internalMutation(async (ctx, { companyId, before }:
   const invoices = await ctx.db.query("invoices").withIndex("by_company_at", (q) => q.eq("companyId", companyId).lt("at", before)).collect();
   for (const invoice of invoices) await ctx.db.delete(invoice._id);
 });
+
+// `.first()` does not say that there is one mailbox per address, and another function reads several.
+export const countLetters = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    for (const mailbox of await ctx.db.query("mailboxes").collect()) await ctx.runMutation(internal.negatives.countOf, { address: mailbox.address });
+  },
+});
+export const countOf = internalMutation(async (ctx, { address }: { address: string }) => {
+  const mailbox = await ctx.db.query("mailboxes").withIndex("by_address", (q) => q.eq("address", address)).first();
+  const letters = await ctx.db.query("letters").withIndex("by_address", (q) => q.eq("address", address)).collect();
+  console.log(mailbox?._id, letters.length);
+});
+export const mailboxesOf = internalMutation(async (ctx, { address }: { address: string }) => {
+  return await ctx.db.query("mailboxes").withIndex("by_address", (q) => q.eq("address", address)).take(5);
+});
