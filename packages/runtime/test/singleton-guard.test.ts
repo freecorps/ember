@@ -438,8 +438,10 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     // The crons' shard (worker.ts: `org:crons`) contacted first: its own first registration is not the cron's.
     await api("query", { fn: "runs:list", args: {}, shard: "org:crons" });
     await until(() => registeredAt("org:crons"), (at) => at !== null);
-    // A minute the `every-5` cron matches.
-    const scheduledTime = Math.floor(Date.now() / 300_000) * 300_000;
+    // The last minute the `every-5` cron matches and no daily one does. Those run on the hour, and the component's `sweep`
+    // (components-app.ts, 03:00 UTC) would add its own shard's first registration to the count.
+    let scheduledTime = Math.floor(Date.now() / 300_000) * 300_000;
+    if (scheduledTime % 3_600_000 === 0) scheduledTime -= 300_000;
     const ctx = createExecutionContext();
     const res = await singletonCalls(async () => {
       await worker.scheduled({ scheduledTime, cron: "* * * * *", noRetry() {} } as ScheduledController, env as never, ctx);
