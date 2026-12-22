@@ -137,6 +137,7 @@ describe("the fixture app: a local install with organizations", () => {
       });
       if (shard !== "org:new") await f.seedReplica("auth:organization", [{ id: "acme", name: "Acme", slug: "acme", createdAt: 1 }]);
       if (shard !== "org:new") await f.seedReplica("auth:member", [{ id: "m1", organizationId: "acme", userId: "u1", role: "owner", createdAt: 1 }]);
+      if (shard !== "org:new") await f.seedReplica("auth:invitation", [{ id: "i1", organizationId: "acme", email: "b@example.test", status: "pending", expiresAt: 5, createdAt: 1, inviterId: "u1" }]);
       const code = await f.mutation((anyApi as any).w.send, {}).then(() => "sent", (e: { code?: string }) => e.code);
       return [code, (await f.query((anyApi as any).w.all, {}) as unknown[]).length];
     };
@@ -185,6 +186,26 @@ describe("the fixture app: a local install with organizations", () => {
     expect(await send("member", "update", [...id("m9"), ...id("acme", "organizationId")], { role: "admin" })("org:acme")).toEqual(missing);
     expect(await send("member", "update", [...id("m1"), ...id("admin", "role")], { role: "owner" })("org:acme")).toEqual(missing);
     expect(await send("member", "update", [...id("m1"), ...id("owner", "role")], { role: "admin" })("org:acme")).toEqual(sent);
+    // …and every other clause, as Better Auth's SQL answers it: the invitation's `role` is null.
+    const update = (model: string, row: string, field: string, operator: string, value: unknown) => send(model, "update", [...id(row), { field, operator, value }], model === "member" ? { role: "admin" } : { status: "canceled" })("org:acme");
+    expect(await update("member", "m1", "role", "in", ["admin", "owner"])).toEqual(sent);
+    expect(await update("member", "m1", "role", "in", ["admin", "member"])).toEqual(missing);
+    expect(await update("member", "m1", "role", "in", [])).toEqual(missing);
+    expect(await update("member", "m1", "role", "not_in", ["admin", "member"])).toEqual(sent);
+    expect(await update("member", "m1", "role", "not_in", ["admin", "owner"])).toEqual(missing);
+    expect(await update("member", "m1", "role", "not_in", [])).toEqual(sent);
+    expect(await update("invitation", "i1", "status", "in", ["pending"])).toEqual(sent);
+    expect(await update("invitation", "i1", "role", "eq", "admin")).toEqual(missing);
+    expect(await update("invitation", "i1", "role", "in", ["admin"])).toEqual(missing);
+    expect(await update("invitation", "i1", "role", "not_in", ["admin"])).toEqual(missing);
+    expect(await update("invitation", "i1", "role", "not_in", [])).toEqual(sent);
+    for (const operator of ["in", "not_in"]) expect(await update("invitation", "i1", "role", operator, ["admin", null])).toEqual(invalid);
+    for (const operator of ["ne", "lt", "lte", "gt", "gte", "contains", "starts_with", "ends_with"]) expect(await update("member", "m1", "role", operator, "owner"), operator).toEqual(invalid);
+    expect(await update("invitation", "i1", "expiresAt", "not_in", [6])).toEqual(sent);
+    expect(await update("invitation", "i1", "expiresAt", "not_in", [5.5])).toEqual(invalid);
+    // An OR, and a row that no `id` names: not "no such row", which is not known.
+    expect(await send("member", "update", [...id("acme", "organizationId"), ...id("u1", "userId")], { role: "admin" })("org:acme")).toEqual(invalid);
+    expect(await send("organization", "update", [...id("acme"), { field: "name", value: "Acme", connector: "OR" }], { name: "x" })("org:acme")).toEqual(refused);
     expect(await send("organization", "update", id("acme"), { name: "x" })("global:main")).toEqual(refused);
     expect(await send("organization", "update", id("new"), { name: "x" })("org:new")).toEqual(["Unavailable", 0]);
   });
@@ -219,6 +240,25 @@ describe("the fixture app: a local install with organizations", () => {
     }
     expect(issued).toEqual([]);
     member.deleteMany!([{ ...own, operator: "eq", connector: "AND" }]);
+    expect(issued).toHaveLength(1);
+  });
+
+  it("an update does not look for its row by a field that holds a list", async () => {
+    const r = app(`export const f = mutation({ args: { a: v.string() }, handler: async (ctx, args) => { await ctx.runMutation(components.betterAuth.adapter.updateOne, { input: { model: "member", where: [{ field: "_id", value: args.a }], update: { role: "admin" } } }); } });\n`, {
+      plugins: 'organization({ schema: { member: { additionalFields: { tags: { type: "string[]", required: false } } } } }), ',
+    });
+    const file = join(project("lists"), "authCompat.ts");
+    writeFileSync(file, r.outputs["authCompat.ts"]!);
+    const { authCommands } = (await import(pathToFileURL(file).href)) as { authCommands: (ctx: unknown, model: string) => Record<string, (...a: unknown[]) => unknown> };
+    const table = { withIndex: () => table, first: () => ({ id: "m1", role: "owner", tags: ["a"] }) };
+    const issued: unknown[] = [];
+    const member = authCommands({ shard: "org:acme", db: { query: () => table, replicaStatus: () => ({ state: "ready" }) }, authCommands: { member: { update: (...a: unknown[]) => issued.push(a) } } }, "member");
+    const id = { field: "id", value: "m1" };
+    for (const tags of [{ field: "tags", value: ["a"] }, { field: "tags", operator: "in", value: [["a"]] }, { field: "tags", operator: "not_in", value: [["b"]] }]) {
+      expect(() => member.update!([id, tags], { role: "admin" })).toThrow(expect.objectContaining({ code: "ValidationError", message: expect.stringContaining('takes no "tags" here') }));
+    }
+    expect(issued).toEqual([]);
+    member.update!([id], { role: "admin" });
     expect(issued).toHaveLength(1);
   });
 
