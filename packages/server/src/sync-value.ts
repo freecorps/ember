@@ -32,6 +32,20 @@ const state: SyncState = ((globalThis as Record<symbol, unknown>)[SLOT] as SyncS
 
 const isThenable = (x: unknown): x is PromiseLike<unknown> => (typeof x === "object" || typeof x === "function") && x !== null && typeof (x as { then?: unknown }).then === "function";
 
+const ignore = (): void => {};
+/**
+ * A Promise that nobody will await: its failure must not become an unhandled rejection. Only a real one, and never through
+ * a `then` of its own: calling that one starts what a lazy thenable does (a query builder's, for one).
+ */
+function silence(x: unknown): void {
+  if (!(x instanceof Promise)) return;
+  try {
+    Promise.prototype.then.call(x, undefined, ignore);
+  } catch {
+    // A subclass whose constructor is no Promise's: it has not started either.
+  }
+}
+
 /** A value that is not a Promise (`never` for one). */
 export type SyncValue<T> = T extends PromiseLike<unknown> ? never : T;
 
@@ -41,14 +55,16 @@ function refuse(promises: ReadonlyArray<PromiseLike<unknown>>): never {
     `syncValue() was given a Promise${state.running === null ? "" : ` in ${state.running} ${state.fn}`}: this code is synchronous, for queries and mutations, and a Promise is always truthy, so a check on it would pass for everyone. ` +
       "In an action, calls on ctx return Promises: use an async version of this function that awaits them, or call a query or a mutation with ctx.runQuery / ctx.runMutation. In a query or a mutation, call nothing async.",
   );
+  for (const p of promises) silence(p);
   if (state.running !== null) state.refused ??= error;
-  // Nothing says what a refused run was doing but this line, when the app catches the error.
-  else console.error(`ember: ${error.code}: ${error.message}`);
-  for (const p of promises) {
-    const mark = state.actions.get(p);
-    if (mark) mark.refused ??= error;
-    // Refused, not awaited: its own failure must not become an unhandled rejection.
-    Promise.resolve(p).catch(() => {});
+  else {
+    // Nothing says what a refused run was doing but this line, when the app catches the error.
+    console.error(`ember: ${error.code}: ${error.message}`);
+    // No slot says which action runs: the one whose `ctx` made the Promise is refused.
+    for (const p of promises) {
+      const mark = state.actions.get(p);
+      if (mark) mark.refused ??= error;
+    }
   }
   throw error;
 }
@@ -94,6 +110,7 @@ export function syncRun<R>(kind: string, fn: string, run: () => R): R {
   if (refused) {
     // The outermost run is over: the next one is another's. (A nested one leaves it for those around it.)
     if (outer === null) state.refused = null;
+    silence(value); // an async handler's: nobody gets it
     throw refused;
   }
   if (failure) throw failure.thrown;

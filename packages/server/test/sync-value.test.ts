@@ -61,6 +61,12 @@ const functions = {
       throw new Error("another error");
     }),
     gated: queryGeneric({ authorize: () => swallow(), handler: () => "secret" }),
+    /** Async, so its own Promise fails too, and nobody gets it. */
+    badAsync: q(async () => syncValue(Promise.resolve(1))),
+    badAsyncAdd: m(async (ctx, { a }) => {
+      ctx.db.insert("books", { title: a });
+      syncValue(Promise.resolve(1));
+    }),
     nested: q((ctx) => ctx.runQuery("books:bad")),
     nestedCaught: q((ctx) => {
       try {
@@ -144,6 +150,26 @@ describe("syncValue", () => {
     expect(log.mock.calls[0]![0]).toMatch(/^ember: AsyncHandler: syncValue\(\) was given a Promise: /);
   });
 
+  it("a lazy thenable is refused without being started", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let started = 0;
+    const lazy = { then: () => void started++ };
+    /** As the lazy Promises of some packages: the executor runs at the first `then`. */
+    class Lazy extends Promise<number> {
+      constructor(private readonly start: () => void) {
+        super(() => {});
+      }
+      override then(): never {
+        this.start();
+        return undefined as never;
+      }
+    }
+    for (const x of [lazy, new Lazy(() => void started++)]) expect(thrown(() => syncValue(x))).toEqual(refused);
+    expect(thrown(() => syncValues([lazy, new Lazy(() => void started++)]))).toEqual(refused);
+    await new Promise((r) => setTimeout(r, 0)); // a `then` would be called in a microtask
+    expect(started).toBe(0);
+  });
+
   it("types: a Promise is `never`", () => {
     const typeOnly = () => {
       expectTypeOf(syncValue("a" as string | null)).toEqualTypeOf<string | null>();
@@ -161,11 +187,12 @@ describe("a run in which syncValue refused a Promise ends with its error, whatev
   it("a query, its authorize, and a nested query; the next run is clean", () => {
     const { query, mutation } = engine();
     mutation("books:add", "one");
-    for (const fn of ["bad", "badThenThrows", "gated", "nested", "nestedCaught"]) {
+    for (const fn of ["bad", "badThenThrows", "badAsync", "gated", "nested", "nestedCaught"]) {
       expect(thrown(() => query(`books:${fn}`)), fn).toEqual(refused);
       expect(query("books:titles"), fn).toEqual(["one"]);
     }
     expect((thrown(() => query("books:bad")) as Error).message).toContain("in query books:bad:");
+    expect((thrown(() => query("books:gated")) as Error).message).toContain("in authorize books:gated:");
   });
 
   it("a nested query's value is not kept for the next caller", () => {
@@ -177,7 +204,7 @@ describe("a run in which syncValue refused a Promise ends with its error, whatev
 
   it("a mutation, a nested one and a component's: nothing written or scheduled", () => {
     const { query, mutation } = engine();
-    for (const [fn, a] of [["badAdd", "x"], ["nestedAdd", "x"], ["lend", "bad"]] as const) {
+    for (const [fn, a] of [["badAdd", "x"], ["badAsyncAdd", "x"], ["nestedAdd", "x"], ["lend", "bad"]] as const) {
       expect(thrown(() => mutation(`books:${fn}`, a)), fn).toEqual(refused);
       expect([query("books:titles"), query("books:shelf"), query("books:lent")], fn).toEqual([[], 0, 0]);
     }
@@ -242,5 +269,25 @@ describe("actionRun", () => {
     expect(await attempt(caught(() => Promise.resolve(1)))).toBe("secret");
     expect(log).toHaveBeenCalledTimes(7);
     await expect(attempt(() => syncValue(Promise.resolve(1)))).rejects.toEqual(refused);
+  });
+
+  it("a query or a mutation that refuses an action's Promise fails alone; another action that does fails the one that made it", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { e } = engine();
+    let kept: Promise<unknown> | undefined;
+    /** Makes a Promise, and lets `during` run before it ends. */
+    const maker = (during: () => unknown) =>
+      actionRun(async (own) => {
+        kept = own(ctxOf()).auth.getUserIdentity();
+        await during();
+        return "made";
+      });
+    const run = { bad: q(() => syncValue(kept)), badAdd: m(() => syncValue(kept)) };
+    expect(await maker(() => void expect(thrown(() => e.runQuery(run.bad as any))).toEqual(refused))).toBe("made");
+    expect(await maker(() => void expect(thrown(() => e.runMutation(run.badAdd as any))).toEqual(refused))).toBe("made");
+    const other = () => actionRun(() => void thrown(() => syncValue(kept)));
+    await expect(maker(other)).rejects.toEqual(refused);
+    // The other one goes on: this is the limit that contracts.md names.
+    await expect(other()).resolves.toBeUndefined();
   });
 });
