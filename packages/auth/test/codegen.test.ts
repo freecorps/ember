@@ -230,6 +230,48 @@ describe("organization replication (PLAN §22 L3)", () => {
     expect(() => authReplicaSpec(withOrgs({ organization: { shard: "global" } }))).toThrow(/shard kind/);
   });
 
+  it("ember.replicate.<model>.indexes: the app's own compound indexes, without a new version (no resync)", () => {
+    const plain = authReplicaSpec(withOrgs())!;
+    const spec = authReplicaSpec(
+      withOrgs({ organization: { indexes: { by_name_slug: ["name", "slug"] } }, member: { indexes: { by_organizationId_userId: ["organizationId", "userId"], by_role: ["role", "id"] } }, user: { indexes: {} } }),
+    )!;
+    const of = (s: typeof spec, model: string) => s.tables.find((t) => t.model === model)!;
+    // Appended after the automatic ones, which stay.
+    expect(of(spec, "member").indexes).toEqual([...of(plain, "member").indexes, { name: "by_organizationId_userId", fields: ["organizationId", "userId"] }, { name: "by_role", fields: ["role", "id"] }]);
+    expect(of(spec, "organization").indexes).toEqual([...of(plain, "organization").indexes, { name: "by_name_slug", fields: ["name", "slug"] }]);
+    expect(of(spec, "user")).toEqual(of(plain, "user"));
+    expect(spec.shardKind).toBe("org");
+    // The Auth DO resyncs every organization when the version changes: indexes alone never do that.
+    expect(spec.version).toBe(plain.version);
+    expect(authReplicaTables(withOrgs({ organization: true, member: { indexes: { by_a: ["userId", "role"] } } })).find((t) => t.name === "auth:member")!.indexes).toContainEqual({ name: "by_a", fields: ["userId", "role"] });
+    // The function form too.
+    expect(of(authReplicaSpec(defineAuth(() => ({ plugins: [organization()], ember: { replicate: { organization: true, member: { indexes: { by_a: ["userId", "role"] } } } } })))!, "member").indexes).toContainEqual({ name: "by_a", fields: ["userId", "role"] });
+  });
+
+  it.each([
+    ["an unknown model", { organization: true, members: { indexes: { by_a: ["role"] } } }, /ember\.replicate\.members: members is not copied into the organization shards \(models that are: organization, member/],
+    ["a model that is not replicated", { organization: true, session: { indexes: { by_a: ["userId"] } } }, /ember\.replicate\.session: session is not copied/],
+    ["an unknown field", { organization: true, member: { indexes: { by_a: ["userId", "rol"] } } }, /member\.indexes\.by_a: member has no field "rol" \(fields: id, organizationId/],
+    ["a hidden field", { organization: true, team: { indexes: { by_a: ["memberCount"] } } }, /team\.indexes\.by_a: memberCount is a hidden field of team/],
+    ["the name of an automatic index", { organization: true, member: { indexes: { by_userId: ["userId", "role"] } } }, /auth:member already has the index by_userId on userId/],
+    ["two names that differ in case only", { organization: true, member: { indexes: { by_a: ["role"], BY_A: ["userId", "role"] } } }, /already has the index by_a/],
+    ["a reserved name", { organization: true, member: { indexes: { by_source_id: ["role"] } } }, /the name is reserved/],
+    ["a name with __", { organization: true, member: { indexes: { by__role: ["role"] } } }, /invalid index name/],
+    ["no fields", { organization: true, member: { indexes: { by_a: [] } } }, /must be a list of field names/],
+    ["_creationTime", { organization: true, member: { indexes: { by_a: ["role", "_creationTime"] } } }, /every index ends with it/],
+    ["a field twice", { organization: true, member: { indexes: { by_a: ["role", "role"] } } }, /role is listed twice/],
+    ["an option it does not have", { organization: true, member: { index: { by_a: ["role"] } } }, /member\.index: unknown option \(indexes\)/],
+    ["indexes without the replication", { member: { indexes: { by_a: ["role"] } } }, /nothing is replicated; set ember\.replicate\.organization/],
+  ])("ember.replicate refuses %s", (_what, replicate, message) => {
+    expect(() => authReplicaSpec(withOrgs(replicate))).toThrow(message);
+    expect(() => authReplicaTables(withOrgs(replicate))).toThrow(message);
+  });
+
+  it("ember.replicate refuses indexes of a model this config does not have", () => {
+    const noTeams = defineAuth({ plugins: [organization()], ember: { replicate: { organization: true, team: { indexes: { by_a: ["name"] } } } } });
+    expect(() => authReplicaSpec(noTeams)).toThrow(/this auth config has no team model/);
+  });
+
   it("replicaJournalDDL: writes journal with their organization, team members with their team's, a cascade before it happens", async () => {
     const box = () => env.SQLBOX.get(env.SQLBOX.idFromName(`replication-${crypto.randomUUID()}`));
     await runInDurableObject(box(), (_i, state) => {

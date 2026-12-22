@@ -1,5 +1,5 @@
 /**
- * `ember.passwordRules` and `ember.hiddenUserFields` of ember/auth.config.ts: the build carries the rules into the
+ * `ember.passwordRules`, `ember.hiddenUserFields` and `ember.replicate.<model>.indexes` of ember/auth.config.ts: the build carries the rules into the
  * generated entry's static settings (so `emberAuthLazy` routes them without Better Auth), and codegen hides the
  * fields from `auth:user` (and fails on a name that is not a user field). No Miniflare: codegen and the build only.
  */
@@ -10,6 +10,7 @@ import { buildWorker } from "../src/build.ts";
 import { codegen } from "../src/codegen/index.ts";
 import { loadProject, type Project } from "../src/config.ts";
 import { init } from "../src/init.ts";
+import { verifyMigration } from "../src/migrate/index.ts";
 import { cleanup, TMP } from "./helpers.ts";
 
 const CONFIG = `import { defineAuth } from "@freecorps/ember-auth";
@@ -67,6 +68,33 @@ describe("ember.passwordRules / ember.hiddenUserFields in auth.config.ts", () =>
     expect(src).toContain(`"worker":{"hasher":"default","passwordRules":{"/vault/unlock":{"verify":{"field":"secret","by":"email"}}}}`);
     // The replica spec embedded for the org shards has no hidden field either.
     expect(src).not.toContain("vaultSecret");
+  });
+
+  it("ember.replicate.<model>.indexes: a typed compound index on the replica table; a wrong field fails codegen (#238)", async () => {
+    const withIndexes = (fields: string) => CONFIG.replace("replicate: { organization: true }", `replicate: { organization: true, member: { indexes: { by_user_role: [${fields}] } } }`);
+    const reads = join(project.dir, "members.ts");
+    try {
+      writeFileSync(configFile, withIndexes('"userId", "role"'));
+      writeFileSync(
+        reads,
+        `import { query } from "./_generated/server";
+export const ok = query({ handler: (ctx) => ctx.db.query("auth:member").withIndex("by_user_role", (q) => q.eq("userId", "u").eq("role", "owner")).first()?.id ?? null });
+export const wrong = query({ handler: (ctx) => ctx.db.query("auth:member").withIndex("by_user_role", (q) => q.eq("role", "owner")).first()?.id ?? null });
+`,
+      );
+      const v = await verifyMigration(project.dir, { root: project.root });
+      expect(v.codegenError).toBeUndefined();
+      // Only the line that skips the index's first field.
+      expect(v.diagnostics.map((d) => d.split(":").slice(0, 2).join(":"))).toEqual(["members.ts:3"]);
+      const manifest = JSON.parse(readFileSync(join(project.generatedDir, "manifest.json"), "utf8"));
+      type Index = { name: string; fields: string[] };
+      expect((manifest.auth.replicas as { name: string; indexes: Index[] }[]).find((t) => t.name === "auth:member")!.indexes).toContainEqual({ name: "by_user_role", fields: ["userId", "role"] });
+      writeFileSync(configFile, withIndexes('"user", "role"'));
+      await expect(codegen(project)).rejects.toThrow(/ember\.replicate\.member\.indexes\.by_user_role: member has no field "user"/);
+    } finally {
+      rmSync(reads, { force: true });
+      writeFileSync(configFile, CONFIG);
+    }
   });
 
   it("codegen refuses a hidden name that is not a user field", async () => {

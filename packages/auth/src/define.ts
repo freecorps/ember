@@ -28,6 +28,19 @@ export type AuthSession = {
   session: { id: string; userId: string; expiresAt: Date } & Record<string, unknown>;
 };
 
+/** The app's own indexes of a replica table: index name → fields, in order (`_creationTime` is added last). */
+export type ReplicaIndexes = Record<string, readonly string[]>;
+
+/** `ember.replicate` in `auth.config.ts`. */
+export interface EmberAuthReplicate {
+  organization?: boolean | { shard?: string; indexes?: ReplicaIndexes };
+  member?: { indexes?: ReplicaIndexes };
+  invitation?: { indexes?: ReplicaIndexes };
+  team?: { indexes?: ReplicaIndexes };
+  teamMember?: { indexes?: ReplicaIndexes };
+  user?: { indexes?: ReplicaIndexes };
+}
+
 export interface EmberAuthExtras {
   /**
    * Auth shards (docs/design/auth-sharding.md §2.1, §11.1): N, a power of two from 1 to 64; default 1. Sticky: set it
@@ -52,8 +65,16 @@ export interface EmberAuthExtras {
    * replication"). `organization: true` (or `{ shard: "<kind>" }`, default `"org"`): `organization`, `member`,
    * `invitation`, `team` and `teamMember` rows go to the shard `<kind>:<organizationId>`, and the `user` row of every
    * member goes to each organization shard the user belongs to. Needs the `organization()` plugin.
+   *
+   * Each copied table has an index per reference, unique and indexed field (`by_userId`, `by_organizationId`, ...).
+   * `<model>.indexes` adds the app's own, compound ones included, as `.index(name, fields)` does on an app table:
+   *
+   *   replicate: { organization: true, member: { indexes: { by_user_role: ["userId", "role"] } } }
+   *
+   * `organization` is both the switch and a model: its `indexes` are those of `auth:organization`. Changing indexes
+   * needs no resync: each shard builds them over the rows it has.
    */
-  replicate?: { organization?: boolean | { shard?: string } };
+  replicate?: EmberAuthReplicate;
   /**
    * Who may write what with `ctx.authCommands` (docs/design/auth-commands.md §7, contracts.md "Auth commands").
    * `global:main` writes any row. The shard of an organization (`org:<id>`, or `replicate.organization.shard`'s kind)
