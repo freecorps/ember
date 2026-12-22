@@ -127,3 +127,108 @@ prefix, on success, error or signal, and checks by listing Workers, namespaces, 
 if it had succeeded, and the object is aborted. It must show half-written states without the guard and none with it. Not for `migration`: a boot that throws is always
 rolled back there, so only its cuts and log lines are checked (the runtime's own cut sweep covers its half state). Questions 2b, 2c
 and 3b's billing need the platform.
+
+## Results
+
+One run on 2026-12-22, 09:49-10:26 UTC, account `<ACCOUNT_ID>`, Workers `ember-bench-tg-e1972c-*`, harness c54c9de6, runtime of e62b5b73.
+2 of 360 repeats are invalid (their kill did not happen). It was not run again. Evidence:
+[`evidence/turn-guard-r24.json`](evidence/turn-guard-r24.json), [`evidence/turn-guard-r24-log.txt`](evidence/turn-guard-r24-log.txt).
+
+**With the guard, no half-written transaction was found in 176 memory kills inside one. Without it, 52 of 60 were half-written.** The
+driver still reports question 1 as failed for four cases, on 9 repeats. They are read one by one below. Question 2c was not measured, and
+`import` ran without its documents.
+
+### Question 1
+
+*As the driver counted it, by the plan's rule:*
+
+| Case | Memory kills inside, guard on | Counted (`after` included) | Guard off: half-written | CPU, guard on: nothing left | Driver's verdict |
+|---|---|---|---|---|---|
+| `commit` | 24 absent | 26 of 32 | 6 of 9 | 5 of 5 | pass |
+| `nested` | 24 absent | 27 of 32 | 5 of 9 | 5 of 5 | pass |
+| `nochange` | 24 absent | 27 of 32 | 5 of 6 | 5 of 5 | pass |
+| `migration` | 9 absent | 9 of 9 | 4 of 6 | 2 of 2 | pass |
+| `grouped` | 23 absent | 26 of 32 | 7 of 8 | 5 of 5 | **fail**, 2 repeats |
+| `due` | 21 absent, 3 flagged | 30 of 32 | 9 of 9 | 4 of 5 | **fail**, 4 repeats |
+| `job` | 23 absent, 1 flagged | 29 of 32 | 8 of 9 | 5 of 5 | **fail**, 1 repeat |
+| `import` | 24 absent | 25 of 32 | 8 of 9 | 5 of 5 | **fail**, 2 repeats |
+
+*The 9 flagged repeats, from the database that the evidence keeps for them:*
+
+| Repeat | What its boot found |
+|---|---|
+| `due/first/heap/0`, `due/mid/buffer/1`, `due/first/buffer/3` | Absent. The three rows are undelivered, and there is no row, version or record of the batch. The one change is the in-flight marker, which its turn commits before the batch. For the last two the tail lost the line that names that state |
+| `job/first/buffer/1` | Absent: exactly the state at the arming (`s0`), the job still pending. The driver compared a later boot instead |
+| `grouped/after/buffer/3` | Whole: the group's 3 mutations, one version. The fourth call reached the new instance, committed by itself and was answered 200. The driver's check took its 3 rows for a difference |
+| `grouped/after/heap/6` | Whole: 4 mutations, one version, and its change record lists exactly their 12 rows. The line was lost |
+| `import/after/buffer/3`, `import/after/buffer/5` | The delete is there and the guard is closed, which is the transaction's last statement: whole. The line was lost |
+| `due/last/cpu/1` (the CPU control) | **Not known.** The state is neither the one at the kill nor one from before, and the driver did not save it. No guard was open in it, and the three rows were each delivered once |
+
+So eight are faults of the harness, and one is unexplained. This reading was made after the run: the plan's rule, as the driver applied it, is
+not met for these four cases.
+
+- **The guard is what did it.** Of the 176, 129 ended as `exception` with the violated foreign key. `job` ends as `exceededMemory` with the
+  guard too (22), and `due` does not. 7 were ended by the CPU limit before the memory was full, and 18 have no line in the
+  tail; 11 of those callers got the text that only the violated key produces.
+- **What a half-written turn does,** without the guard: in all 6 `job` repeats cut at `first` or `mid`, the job ran again on top of what the
+  first try had left, so its row was inserted twice.
+- **The 8 memory kills without the guard that are not half-written:** 5 are `commit` and `nested` at `last`, after `setAlarm` (question 2); 2 are
+  `migration` at `first`, whose first write creates a table that exists; 1 (`job`) is a later state. **So the control does not
+  cover a cut after `setAlarm`:** there nothing stays with or without the guard.
+- **A transaction that had finished** (`after`) was kept whole in `due`, `grouped`, `import` and `job`, unless the CPU limit struck. In `commit`,
+  `nested` and `nochange`, which set the alarm, it was lost whole, 24 of 24. No caller had been told `ok`.
+- **Not covered:** `import` had no documents. Its generated ids were refused as invalid, so the transaction was one delete, and the
+  epoch in two tables. The local run had the same fault, and nobody noticed: the driver looked at the status only.
+
+### Question 2
+
+**(a) Pass.** With the key, the alarm was the one from before in 24 of 24 memory kills (set over none, set over a later one, deleted), and in
+12 of 12 CPU kills and 6 of 6 thrown errors. In Ember, 16 of 16.
+
+Without the key the two differ. After `setAlarm` and a memory kill, **nothing of the turn stays**: neither the alarm nor the row (8
+of 8). After `deleteAlarm`, both stay: the alarm is gone and the row is there (4 of 4). This fits a platform that stores a new alarm
+outside the object before it commits the turn, which the kill prevents. That is a reading, not a measurement.
+
+**(b) Pass, and the state differs from Miniflare.** The platform tried 7 times, the last at 151 to 157 s. After that `getAlarm()` gave
+**`null`**, not the past time, and nothing fired in 20 s. An alarm set then fired after 0.33 s, in 3 of 3.
+
+**(c) Not measured, by a fault of the harness.** The job logged `ctx.shard`, which does not exist, so the driver recognized none of its
+tries and gave up. The typecheck warned about it in every deploy. Nothing is known about Ember here from this run.
+
+### Question 3
+
+**(a)** 46 of 48 were answered as the rule says, so the driver reports a failure. The other two (`nested/first/heap/0`,
+`nested/last/heap/2`) were ended by the CPU limit (`exceededCpu`) and got the text for that: "did not answer; the mutation may have run: retry". All
+that were ended by memory got the exact text.
+
+| Caller | Memory kill, guard on | CPU kill, or guard off |
+|---|---|---|
+| Mutation over HTTP | 503, `Retry-After: 1`, "... was reset before a transaction finished ..." | 503, "... did not answer; the mutation may have run: retry" |
+| Public action whose mutation is killed | 400, code `Error`, the same text (5 of 5) | not run |
+| SDK client on its WebSocket | the promise resolves and the mutation is committed once (5 of 5) | not run |
+| First call of a shard whose migration is killed | 503, the same text (9 of 9) | memory without the guard: 503 "could not be reached". CPU: no answer in 30 s (2 of 2) |
+| `POST /api/_ember/import/batch` | **500 `internal`, "internal error"** (23 of 23) | 503 "the shard could not be reached: retry" |
+
+**The last row is a defect that the guard brings.** The platform does not mark the refused commit as retryable, and the admin routes do not go
+through the function that turns it into a 503. `ember import` tries again after any 5xx, so it is not stopped by it, but the message hides the cause.
+
+A shard answered again 0.36 s after a kill, at the median (0.32 to 0.64 s).
+
+**(b)** Rows written per operation. Cloudflare's analytics gave exactly the engine's own count, in every operation and both builds:
+
+| Operation | Expected | Guard on | Guard off | Rule |
+|---|---|---|---|---|
+| Insert | 3 | **3** | 2 | pass |
+| A nested insert that rolls back, then an insert | 5 | **5** | 3 | pass |
+| Write nothing | 0 | **0** | 0 | pass |
+| Schedule a job, moving the alarm | 6 | **5** | 3 | **fail** |
+| Schedule a job and run it | 11.13 | **10** | 7 | **fail** |
+
+Both failures are lower than expected, by the alarm: the design's table counts a `setAlarm` as a row, and the analytics do not show one. This is
+what the analytics report, not an invoice.
+
+### Cleanup
+
+Created: 4 Workers with 7 Durable Object namespaces, and the registry database. No queue and no bucket. All were deleted; listing Workers,
+namespaces, queues, buckets and databases shows no `ember-bench-tg-e1972c-*`. Cloudflare counted 47,196 rows written for `on` and 16,853 for
+`off`. The other two Workers were not read; they had 3 shards and 57 small objects.
