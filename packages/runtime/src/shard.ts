@@ -1539,7 +1539,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         indexReady: (table, index) => this.engine.indexReady(table, index),
         jobLive: (id) => this.driver.exec(`SELECT 1 AS x FROM _jobs WHERE job_id = ? AND state NOT IN ${TERMINAL_STATES}`, id).rows.length > 0,
         inTransaction: () => this.driver.depth > 0,
-        dev: () => (this.devPerf ? (line) => console.warn(`ember: ${this.shardName ?? "?"}: ${line}`) : null),
+        dev: () => (this.devPerf ? (line, info) => console[info ? "log" : "warn"](`ember: ${this.shardName ?? "?"}: ${line}`) : null),
       },
       this.cfg.schema.manifest,
     );

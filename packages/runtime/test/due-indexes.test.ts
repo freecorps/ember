@@ -28,7 +28,7 @@ import {
   type MutationCtx,
 } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection, type DueListed, type DueParkedPage } from "../src/due.ts";
+import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_NEXT_LINE_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection, type DueListed, type DueParkedPage } from "../src/due.ts";
 import { createEmberWorker, Shard, type EmberConfig } from "../src/index.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -1619,9 +1619,17 @@ describe("operations", () => {
     const dev = (shard: string) => inside(shard, (inst) => void ((shared = (inst as unknown as { env: Record<string, unknown> }).env).EMBER_DEV_PERF = "1"));
     afterEach(() => void delete shared?.EMBER_DEV_PERF);
     const warned = vi.spyOn(console, "warn");
+    const logged = vi.spyOn(console, "log");
     const lines = () => warned.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("due index "));
-    beforeEach(() => void warned.mockClear());
-    afterAll(() => warned.mockRestore());
+    const nextLines = () => logged.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("due index "));
+    beforeEach(() => {
+      warned.mockClear();
+      logged.mockClear();
+    });
+    afterAll(() => {
+      warned.mockRestore();
+      logged.mockRestore();
+    });
 
     it("one line when rows park, with the handler's error", async () => {
       const shard = "due:ops-dev-park";
@@ -1681,7 +1689,57 @@ describe("operations", () => {
 
     it("nothing outside `ember dev`", async () => {
       await park("due:ops-prod", 1);
-      expect(lines()).toEqual([]);
+      await put("due:ops-prod", "sessions", [{ expiresAt: Date.now() + 3_600_000 }]);
+      await restart("due:ops-prod");
+      await rows("due:ops-prod", "sessions");
+      expect(await inspectDue("due:ops-prod", "sessions")).toMatchObject({ next: expect.any(Number) as number }); // It has a time to say.
+      expect([...lines(), ...nextLines()]).toEqual([]);
+    });
+
+    describe("a binding's next time", () => {
+      const HOUR = 3_600_000;
+      /** What the lines say: the shard, the index and the time. */
+      const said = () => nextLines().map((l) => /^ember: (\S+): due index (\S+): next due (\S+)( \(in \d+ (?:s|min|h|d)\))?$/.exec(l)!.slice(1, 4));
+      const iso = (t: number) => new Date(t).toISOString();
+
+      it("printed when it appears and when it moves earlier; not when it moves later, nor again for another row", async () => {
+        const shard = "due:ops-dev-next";
+        await rows(shard, "plain");
+        await dev(shard);
+        const t = Date.now();
+        const [first] = await put(shard, "sessions", [{ expiresAt: t + 2 * HOUR }]);
+        expect(said()).toEqual([[shard, "sessions.by_expiresAt", iso(t + 2 * HOUR)]]);
+        expect(nextLines()[0]).toMatch(/\(in 2 h\)$/);
+        await put(shard, "sessions", [{ expiresAt: t + 3 * HOUR }]); // Later than the next one.
+        await put(shard, "plain", [{ n: 1 }]);
+        await patch(shard, first!, { expiresAt: null }); // The next one is 3 h away: later, so nothing is said.
+        // Another binding has its own line and its own limit.
+        await put(shard, "solo", [{ at: t + 5 * 60_000 }]);
+        expect(said().slice(1)).toEqual([[shard, "solo.by_at", iso(t + 5 * 60_000)]]);
+        // Earlier than 3 h, within the 5 s: held back, and only the last of them is printed.
+        for (const h of [2.5, 1.5, 1]) await put(shard, "sessions", [{ expiresAt: t + h * HOUR }]);
+        expect(said()).toHaveLength(2);
+        await until("the line held back", () => said().length === 3, 10_000);
+        expect(said()[2]).toEqual([shard, "sessions.by_expiresAt", iso(t + HOUR)]);
+        expect(Date.now() - t).toBeGreaterThanOrEqual(DUE_NEXT_LINE_MS);
+      });
+
+      it("a restarted shard prints the time it finds, once; a line reads no minimum", async () => {
+        const shard = "due:ops-dev-next-boot";
+        await rows(shard, "plain");
+        await dev(shard);
+        const at = Date.now() + HOUR;
+        await put(shard, "sessions", [{ expiresAt: at }]);
+        logged.mockClear();
+        await restart(shard);
+        for (let i = 0; i < 3; i++) await put(shard, "plain", [{ n: i }]);
+        expect(said()).toEqual([[shard, "sessions.by_expiresAt", iso(at)]]);
+        const reads = async () => (await shardStub(shard).inspect()).stats.alarmDueReads;
+        await reads();
+        const r0 = await reads();
+        await put(shard, "sessions", [{ expiresAt: at - 1000 }]);
+        expect((await reads()) - r0).toBe(0);
+      });
     });
   });
 });

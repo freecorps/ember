@@ -76,8 +76,8 @@ export interface DueHost {
   jobLive(jobId: string): boolean;
   /** Whether a transaction is open: what is read now may still be rolled back. */
   inTransaction(): boolean;
-  /** `ember dev`'s terminal (§10); null outside it: nothing is counted or kept for it. */
-  dev(): ((line: string) => void) | null;
+  /** `ember dev`'s terminal (§10), `info`: not a warning; null outside it: nothing is counted or kept for it. */
+  dev(): ((line: string, info?: boolean) => void) | null;
 }
 
 /** Counters since the object started (`inspect().due`). */
@@ -129,6 +129,8 @@ export const DUE_REPEATS = 10;
 const REPEATS_MS = 60_000;
 /** The rows whose deliveries `ember dev` counts at once. */
 const REPEATS_ROWS = 10_000;
+/** `ember dev` prints a binding's next time at most once in this long. */
+export const DUE_NEXT_LINE_MS = 5_000;
 
 /** `last_error` of a crash charge: the marker cannot tell a handler's kill from a death before it ran (§4.4). */
 const CRASH_ERROR = "crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)";
@@ -164,6 +166,8 @@ export class DueIndexes {
   private news: string[] = [];
   /** `ember dev`: deliveries per binding and row in the minute that began at `since`. */
   private readonly repeats = new Map<string, { since: number; n: number }>();
+  /** `ember dev`: per binding, the next time its terminal knows, when a line was last printed, and the line held back. */
+  private readonly told = new Map<BindingState, { at: number | null; printed: number; timer?: ReturnType<typeof setTimeout> | undefined }>();
   /** `inspect().stats.alarmDueReads`: the §3.1 reads the alarm made. */
   reads = 0;
 
@@ -338,6 +342,7 @@ export class DueIndexes {
     }
     if (!this.host.inTransaction()) this.unsettled.clear();
     this.tellDev();
+    if (this.host.dev() && !this.host.inTransaction()) for (const st of this.states) this.tellNext(st, now);
     return out;
   }
 
@@ -760,6 +765,37 @@ export class DueIndexes {
     if (!this.news.length || this.host.inTransaction()) return;
     const print = this.host.dev();
     for (const line of this.news.splice(0)) print?.(line);
+  }
+
+  /**
+   * Prints a binding's next time when it appears or moves earlier (the cached minimum: no SQL), at most one line per
+   * `DUE_NEXT_LINE_MS`; one held back is printed by a timer, if it still holds. A time already past is a drain, or a row
+   * about to be delivered: nothing is said, and the next time after it is a new one.
+   */
+  private tellNext(st: BindingState, now: number): void {
+    const at = st.cache?.at;
+    if (at === undefined || (at !== null && at <= now)) return;
+    let told = this.told.get(st);
+    if (!told) this.told.set(st, (told = { at: null, printed: -Infinity }));
+    if (at === null || (told.at !== null && told.at > now && at >= told.at) || st.cache!.parked >= DUE_PARKED_MAX) {
+      told.at = at;
+      return;
+    }
+    const wait = told.printed + DUE_NEXT_LINE_MS - now;
+    if (wait > 0) {
+      told.timer ??= setTimeout(() => {
+        told.timer = undefined;
+        this.tellNext(st, Date.now());
+      }, wait);
+      return;
+    }
+    told.at = at;
+    told.printed = now;
+    const left = at - now;
+    const [unit, ms] = left < 60_000 ? (["s", 1000] as const) : left < 3_600_000 ? (["min", 60_000] as const) : left < 86_400_000 ? (["h", 3_600_000] as const) : (["d", 86_400_000] as const);
+    // Past what a Date holds (an app's "never"): the number, as `ember due ls`.
+    const when = at <= 8.64e15 ? `${new Date(at).toISOString()} (in ${Math.max(1, Math.round(left / ms))} ${unit})` : String(at);
+    this.host.dev()?.(`due index ${st.b.table}.${st.b.index}: next due ${when}`, true);
   }
 
   // ------------------------------------------------------------------ inspect (§10)

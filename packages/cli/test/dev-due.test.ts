@@ -2,7 +2,7 @@
 // ships (no test flag), delivered by a real shard's alarm in Miniflare, and the runtime's own answer to `ember due arm`.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, vi, type MockInstance } from "vitest";
 import { loadProject } from "../src/config.ts";
 import { dev, type DevSession } from "../src/dev.ts";
 import { dueArmShard, dueLs, dueParked, dueRetry } from "../src/due.ts";
@@ -11,6 +11,9 @@ import { TMP } from "./helpers.ts";
 
 const dir = join(TMP, `dev-due-${process.pid}`);
 let session: DevSession;
+let printed: MockInstance<typeof console.log>;
+/** What the terminal said of a shard's next due times. */
+const nextLines = (shard: string) => printed.mock.calls.map((c) => String(c[0])).filter((l) => l.includes(`ember: ${shard}: due index `) && l.includes(": next due "));
 
 const call = async (kind: "query" | "mutation", fn: string, args: unknown = {}, shard = "global:main") => {
   const res = await fetch(new URL(`/api/${kind}`, session.url), { method: "POST", headers: { "content-type": "application/json", origin: session.url.origin }, body: JSON.stringify({ fn, args, shard }) });
@@ -42,6 +45,7 @@ beforeAll(async () => {
   writeFileSync(join(dir, "ember/sessions.ts"), `import { v } from "@freecorps/ember-server";
 import { dueArgs, internalMutation, mutation, query } from "./_generated/server";
 export const add = mutation({ args: { ms: v.number() }, handler: (ctx, a) => void ctx.db.insert("sessions", { expiresAt: Date.now() + a.ms }) });
+export const fill = mutation({ args: { n: v.number(), from: v.number(), step: v.number() }, handler: (ctx, a) => { for (let i = 0; i < a.n; i++) ctx.db.insert("sessions", { expiresAt: a.from + i * a.step }); } });
 export const count = query({ args: {}, handler: (ctx) => ctx.db.query("sessions").collect().length });
 export const expire = internalMutation({ args: dueArgs("sessions"), handler: (ctx, { ids }) => { for (const id of ids) ctx.db.delete(id); } });
 `);
@@ -65,10 +69,12 @@ export const sweep = internalMutation({
 });
 `);
   vi.stubEnv("EMBER_ADMIN_TOKEN", "admin-secret"); // `ember dev` opens the admin endpoints with the shell's token
+  printed = vi.spyOn(console, "log"); // Miniflare prints the runtime's console with it.
   session = await dev(loadProject(dir), { port: 0, persist: false, log: () => {} });
 });
 afterAll(async () => {
   vi.unstubAllEnvs();
+  printed?.mockRestore();
   await session?.close();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -111,4 +117,25 @@ it("a reload that adds a binding wakes the local shards: a row already due in an
   const [task] = (await call("query", "tasks:all", {}, "room:idle")) as Array<{ at: number | null; doneAt?: number }>;
   expect(task).toMatchObject({ at: null, doneAt: expect.any(Number) as number });
   expect(task!.doneAt).toBeLessThan(asked - 500);
+});
+
+it("the terminal says when a shard's next row is due, and a drain of many rows prints a bounded number of lines", async () => {
+  const drained = async (shard: string, left: number) => {
+    for (const end = Date.now() + 40_000; (await call("query", "sessions:count", {}, shard)) !== left; await new Promise((r) => setTimeout(r, 100))) if (Date.now() > end) throw new Error("not drained after 40 s");
+  };
+  // 3,000 rows already due (30 turns) before one due in 10 hours: only that one has a time to say.
+  const later = Date.now() + 36_000_000;
+  await call("mutation", "sessions:fill", { n: 3_000, from: Date.now() - 10_000, step: 1 }, "room:backlog");
+  await call("mutation", "sessions:fill", { n: 1, from: later, step: 0 }, "room:backlog");
+  await drained("room:backlog", 1);
+  await vi.waitFor(() => expect(nextLines("room:backlog")).toHaveLength(1), { timeout: 5_000 });
+  expect(nextLines("room:backlog")[0]).toBe(`ember: room:backlog: due index sessions.by_expiresAt: next due ${new Date(later).toISOString()} (in 10 h)`);
+
+  // 600 rows, one falling due every 20 ms: a new next time at every turn for 12 s, a line every 5 s at most.
+  const t = Date.now();
+  await call("mutation", "sessions:fill", { n: 600, from: t + 1_000, step: 20 }, "room:stream");
+  await drained("room:stream", 0);
+  const lines = nextLines("room:stream").length;
+  expect(lines).toBeGreaterThanOrEqual(2);
+  expect(lines).toBeLessThanOrEqual(1 + Math.ceil((Date.now() - t) / 5_000));
 });
