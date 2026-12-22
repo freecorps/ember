@@ -15,6 +15,7 @@ import { notMigratedWarning } from "../src/not-migrated.ts";
 import { migrateCommand } from "../src/migrate/command.ts";
 import { CLAIMS, convexGenerated, oracle } from "./convex-oracle.ts";
 import { TMP } from "./helpers.ts";
+import { missedReferences } from "./references-check.ts";
 
 const root = join(TMP, `migrate-builders-${process.pid}`);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -55,6 +56,8 @@ async function app(name: string, b: string, files: Record<string, string> = {}, 
   for (const [path, text] of Object.entries(PACKAGES)) write(`node_modules/${path}`, text);
   for (const p of ["guards", "zod"]) write(`node_modules/${p}/package.json`, JSON.stringify({ name: p, version: "0.0.0", type: "module", main: "index.js", ...(p === "guards" ? { types: "index.d.ts" } : {}) }));
   convexGenerated(dir);
+  // The index of who calls what misses nothing that TypeScript's own finds, in any app here.
+  expect(missedReferences(join(dir, "convex")).missed, `${name}: references the index misses`).toEqual([]);
   const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
   // (Of some apps only what the codemod says is asked: they do not run.)
   if (onlyConverted) return { r } as never;
@@ -179,10 +182,18 @@ const SHAPES: Record<string, Shape> = {
   argsOtherPattern: { is: inputOf(`return { ctx: { who: (await ctx.auth.getUserIdentity())?.subject ?? who }, args: {} };`, "ctx, { who }: any"), ...mallory },
   argsConstant: { is: inputOf(`return { ctx: { ${WHO}, sessionId }, args: {} };`, "ctx, { sessionId }", "SessionIdArg"), ...mallory, sent: { who: "mallory", sessionId: "s" } },
   argsConstantWhole: { is: inputOf(`return { ctx: { who: (await ctx.auth.getUserIdentity())?.subject ?? whoOf(args) }, args: {} };`, "ctx, args", "SessionIdArg"), ...mallory, sent: { who: "mallory", sessionId: "s" } },
+  // The function is what another one returns, async or not known to be.
+  ctxFactory: { is: `customQuery(query, customCtx(needRole("admin")))`, pre: `const needRole = (role: string) => async (ctx: QueryCtx) => { ${SIGNED} return { role }; };`, stops: /`needRole\("admin"\)` is not one function/ },
+  ctxFactoryCalled: { is: `customQuery(query, customCtx((ctx) => needOne("admin")(ctx)))`, pre: `const needOne = (role: string) => async (ctx: QueryCtx) => { ${SIGNED} return { role }; };`, stops: /object literal/ },
+  ctxFactoryAwaited: { is: ctxOf(`await needTwo("admin")(ctx); return {};`), pre: `const needTwo = (_role: string) => async (ctx: QueryCtx) => { ${SIGNED} };`, stops: /`ctx`/ },
+  ctxFactoryConst: { is: `customQuery(query, customCtx(needAdmin))`, pre: `const needThree = (role: string) => async (ctx: QueryCtx) => { ${SIGNED} return { role }; };\nconst needAdmin = needThree("admin");`, stops: /`needAdmin` is not one function/ },
+  ctxFactoryInput: { is: `customQuery(query, { args: {}, input: needFour("admin") })`, pre: `const needFour = (role: string) => async (ctx: QueryCtx) => { ${SIGNED} return { ctx: { role }, args: {} }; };`, stops: /is not one function/ },
 
   // It replaces `ctx.db`, in every way the review of #521 found (B3), and some more.
   db: { is: ctxOf(`return { db: secured(ctx) };`), stops: /replaces `ctx\.db`/ },
   dbInline: { is: `customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: { db: secured(ctx) }, args: {} }) })`, stops: /replaces `ctx\.db`/ },
+  // Row-level security in a function of its own, whose handler calls a helper with the `ctx`.
+  dbRules: { is: `customQuery(query, customCtx(withRules))`, pre: `const withRules = async (ctx: QueryCtx) => ({ db: secured(ctx), user: await ctx.auth.getUserIdentity() });\nconst bodyOf = async (ctx: any, id: any) => { const doc = await ctx.db.get(id); if (!doc) throw new Error("missing"); return doc.body; };`, stops: /replaces `ctx\.db`: .* must be synchronous/, handler: `async (ctx: any, { id }: any) => await bodyOf(ctx, id)` },
   dbSpread: { is: ctxOf(`return { ...rules(ctx) };`), stops: /object literal/ },
   dbLater: { is: ctxOf(`const out: { db?: unknown } = {}; out.db = secured(ctx); return out;`), stops: /object literal/ },
   dbInPlace: { is: ctxOf(`(ctx as any).db = secured(ctx); return ctx;`), stops: /what it does with `ctx`/ },
@@ -382,6 +393,19 @@ describe("ember migrate convex: builders convert whole or refuse every call", ()
     expect([strict.warnings, strict.errors].map((x) => x.filter((w) => /not migrated yet/.test(w)).length)).toEqual([1, 0]);
   }, 120_000);
 
+  it("a builder that replaces `ctx.db` is one thing to do, however much is built with it", async () => {
+    const a = await app(
+      "rules",
+      `${HEAD}const authed = customQuery(query, customCtx(async (ctx) => ({ db: secured(ctx) })));
+const bodyOf = async (ctx: QueryCtx, id: any) => { const doc = await ctx.db.get(id); if (!doc) throw new Error("missing"); return (doc as any).body; };
+${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => await bodyOf(ctx, id) } as any);`).join("\n")}\n`,
+    );
+    const out = await compare(a, ["one", "two", "three"].map((fn): Call => ({ fn, kind: "query" })));
+    for (const fn of ["one", "two", "three"]) expect(out[fn], fn).toEqual({ original: [{ error: "missing" }, { value: "secret" }], converted: [REFUSED, REFUSED] });
+    expect(a.r.findings.filter((f) => f.severity === "manual").map((f) => f.code)).toEqual(["custom-builder"]);
+    expect([a.r.roots.rootItems, a.r.roots.rootCauses]).toEqual([1, 1]);
+  }, 60_000);
+
   // M3, M2: `customCtx(triggers.wrapDB)` is Convex's own builder in Ember only when every trigger fires there.
   const GUARD = `async (ctx: any, change: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); if (change.operation === "insert") await ctx.db.insert("audit", { by: change.newDoc.body }); }`;
   const TRIGGERS: Record<string, { source: string; stops?: RegExp }> = {
@@ -491,6 +515,30 @@ export const copiedQueryFn = copiedQuery({ args: { id: v.id("docs") }, handler: 
       expect(reasons(a.r, "guarded"), name).toMatch(/not every trigger/);
       expect(reasons(a.r, "spread"), name).toMatch(/object literal/);
     }
+  }, 60_000);
+
+  it("`in` reads a claim, and a value that only falls back is to review", async () => {
+    const a = await app(
+      "claims-in",
+      `${HEAD}export const inQ = query({ args: { id: v.id("docs") }, handler: async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (!who || "banned" in who) throw new Error("denied"); return "secret"; } });
+export const others = query({ args: { id: v.id("docs") }, handler: async (ctx) => {
+  const who = (await ctx.auth.getUserIdentity())!;
+  const deny = () => { throw new Error("denied"); };
+  const label = who.nickname || "";
+  const plan = who.plan ?? "free";
+  who.allowed || deny();
+  if (who.org || who.aud) deny();
+  return plan === "free" ? label : who.pictureUrl || "none";
+} });
+export const authed = customQuery(query, customCtx(async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (!who || "banned" in who) throw new Error("denied"); return {}; }));
+export const builtIn = authed({ args: { id: v.id("docs") }, handler: async () => "secret" });
+`,
+    );
+    const found = Object.fromEntries(a.r.findings.filter((f) => f.code === "identity-field").map((f) => [/^`(.*?)`:/.exec(f.message)![1]!, `${f.severity} ${f.message}`]));
+    expect(Object.entries(found).map(([k, m]) => `${m.split(" ")[0]} ${k}`).sort()).toEqual([`manual "banned" in who`, "manual who.allowed", "manual who.aud", "manual who.org", "manual who.plan", "review who.nickname", "review who.pictureUrl"]);
+    expect(found["who.org"]).toMatch(/with Better Auth's `organization\(\)` plugin/);
+    expect(found["who.aud"]).toMatch(/`ember\.claims` cannot add that name/);
+    expect((await compare(a, [{ fn: "builtIn", kind: "query" }])).builtIn!.converted).toEqual([REFUSED, REFUSED]);
   }, 60_000);
 
   it("a claim that decides something is a manual item, in any function; one only read is to review", async () => {
@@ -925,6 +973,144 @@ export const named = internalQuery({ args: {}, handler: shared });
     expect(text).toContain("export function check(ctx: QueryCtx)");
   }, 60_000);
 
+  // `need` is `requireUser` in other files only; a module that leaves takes with it what it exports from others.
+  const REQ = `import type { QueryCtx } from "./_generated/server";\nexport async function requireUser(ctx: QueryCtx) { ${CHECK} }\n`;
+  const ROUTES: Record<string, { files: Record<string, string>; imports: string; call: string }> = {
+    renamed: { files: { "req.ts": `${REQ}export { requireUser as need };\n` }, imports: `import { need } from "./req";`, call: "await need(ctx as any);" },
+    barrel: { files: { "req.ts": REQ, "bar.ts": `export { requireUser as need } from "./req";\n` }, imports: `import { need } from "./bar";`, call: "await need(ctx as any);" },
+    barrels: { files: { "req.ts": REQ, "bar.ts": `export { requireUser as need } from "./req";\n`, "bar2.ts": `export { need as must } from "./bar";\n`, "bar3.ts": `export * from "./bar2";\n` }, imports: `import { must as last } from "./bar3";`, call: "await last(ctx as any);" },
+    space: { files: { "req.ts": REQ, "bar.ts": `export { requireUser as need } from "./req";\n` }, imports: `import * as bar from "./bar";`, call: "await bar.need(ctx as any);" },
+    byDefault: { files: { "req.ts": `${REQ}export default requireUser;\n`, "bar.ts": `export { default as need } from "./req";\n` }, imports: `import { need } from "./bar";`, call: "await need(ctx as any);" },
+    asDefault: { files: { "req.ts": `${REQ}export { requireUser as default };\n` }, imports: `import need from "./req";`, call: "await need(ctx as any);" },
+    held: { files: { "req.ts": `${REQ}const checks = { user: requireUser };\nexport { checks as guards };\n` }, imports: `import { guards } from "./req";`, call: "await (guards as any).user(ctx);" },
+    asSpace: { files: { "req.ts": REQ, "bar.ts": `export * from "./req";\n`, "top.ts": `export * as lib from "./bar";\n` }, imports: `import { lib } from "./top";`, call: "await (lib as any).requireUser(ctx);" },
+    dynamic: { files: { "req.ts": REQ, "bar.ts": `export * from "./req";\n` }, imports: "", call: `const lib: any = await import("./bar"); await lib.requireUser(ctx);` },
+    whole: { files: { "req.ts": REQ, "bar.ts": `export * from "./req";\n`, "bar2.ts": `export * from "./bar";\n` }, imports: `import * as bar from "./bar2";`, call: "await (bar as any).requireUser(ctx);" },
+    named: { files: { "req.ts": REQ, "bar.ts": `import { requireUser } from "./req";\nexport { requireUser as need };\n` }, imports: "", call: `const lib: any = await import("./bar"); await lib.need(ctx);` },
+    exported: { files: { "req.ts": REQ, "bar.ts": `import * as lib from "./req";\nexport { lib };\n` }, imports: `import { lib } from "./bar";`, call: "await (lib as any).requireUser(ctx);" },
+    inside: { files: { "req.ts": REQ, "bar.ts": `export * as lib from "./req";\n` }, imports: `import * as bar from "./bar";`, call: "await (bar as any).lib.requireUser(ctx);" },
+  };
+  it.each(Object.entries(ROUTES))("an action that has it under another name, or in a module taken whole: %s", async (name, { files, imports, call }) => {
+    const source = `${HEAD}import { requireUser } from "./req";\n${imports}\n${QUERY("plainQ", "await requireUser(ctx);")}${ACTION("callsA", call)}`;
+    const plain = await app(`route-${name}`, source, files);
+    const calls: Call[] = [{ fn: "plainQ", kind: "query" }, { fn: "callsA", kind: "action" }];
+    // The action keeps its check. The query has a copy with it, or stays async: Ember refuses it, and a manual item says so.
+    const kept = (a: App, out: Awaited<ReturnType<typeof compare>>) => {
+      expect(out.callsA!.converted).toEqual([{ error: "denied" }, { value: "secret" }]);
+      if (a.text.includes("requireUserSync")) return expect(out.plainQ!.converted).toEqual([{ error: "denied" }, { value: "secret" }]);
+      expect(out.plainQ!.converted).toEqual([1, 2].map(() => ({ error: expect.stringMatching(/returned a Promise/) })));
+      expect(a.r.findings.some((f) => f.severity === "manual" && f.code === "async-handler" && f.message.includes("plainQ"))).toBe(true);
+    };
+    kept(plain, await compare(plain, calls));
+    // The same with a builder: it refuses.
+    const built = await app(`route-built-${name}`, `${source}export const authed = customQuery(query, customCtx(requireUser));\nexport const builtQ = authed({ args: { id: v.id("docs") }, handler: async () => "secret" });\n`, files);
+    const again = await compare(built, [...calls, { fn: "builtQ", kind: "query" }]);
+    kept(built, again);
+    expect(again.builtQ!.converted).toEqual([REFUSED, REFUSED]);
+  }, 60_000);
+
+  it("a trigger registered through a module taken whole, behind a barrel, refuses", async () => {
+    for (const [name, { files, call }] of Object.entries({
+      space: { files: { "bar.ts": `export * from "./trig";\n`, "top.ts": `export * as trig from "./bar";\n`, "reg.ts": `import { trig } from "./top";\n(trig as any).triggers.register("docs", async (ctx: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); });\n` }, call: "" },
+      dynamic: { files: { "bar.ts": `export * from "./trig";\n`, "reg.ts": `const t: any = await import("./bar");\nt.triggers.register("docs", async (ctx: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); });\n` }, call: "" },
+    } as Record<string, { files: Record<string, string>; call: string }>)) {
+      const a = await app(
+        `route-trigger-${name}`,
+        `${HEAD}import { triggers } from "./trig";\nimport "./reg";\n${call}export const authed = customMutation(mutation, customCtx(triggers.wrapDB));\nexport const add = authed({ args: { id: v.id("docs") }, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); } });\n`,
+        { "trig.ts": `import { Triggers } from "convex-helpers/server/triggers";\nexport const triggers = new Triggers<any>();\n`, ...files },
+      );
+      const out = await compare(a, [{ fn: "add", kind: "mutation" }]);
+      expect(out.add!.converted, name).toEqual([REFUSED, REFUSED]);
+    }
+  }, 60_000);
+
+  it("a function outside the app's folder is no known caller", async () => {
+    const a = await app(
+      "route-outside",
+      `${HEAD}import { requireUser } from "./req";\nimport { run } from "../shared/act";\n${QUERY("outQ", "await requireUser(ctx);")}${ACTION("outA", "await run(ctx);")}`,
+      { "req.ts": REQ, "../shared/act.ts": `import { requireUser } from "../convex/req";\nexport const run = async (ctx: any) => { await requireUser(ctx); };\n` },
+    );
+    const text = readFileSync(join(a.dir, "ember", "req.ts"), "utf8");
+    expect(text).toContain("export async function requireUser(ctx: QueryCtx)");
+    expect(text).toContain("export function requireUserSync(ctx: QueryCtx)");
+    expect(a.r.findings.find((f) => f.code === "sync-twin")!.message).toMatch(/`requireUser\(ctx\)`, .*act\.ts:2/);
+  }, 60_000);
+
+  it("an import that does not resolve, or a file that is not converted, may be of a function: it keeps its await", async () => {
+    const source = `${HEAD}import { requireUser } from "./lib/req";\n${QUERY("lostQ", "await requireUser(ctx);")}`;
+    const lib = { "lib/req.ts": REQ.replace("./_generated", "../_generated") };
+    const act = (imports: string, call: string) => `import { action } from "./_generated/server";\n${imports}\nexport const run = action({ args: {}, handler: async (ctx: any) => { ${call} } });\n`;
+    const LOST: Record<string, Record<string, string>> = {
+      named: { "act.ts": act(`import { requireUser as need } from "@/lib/req";`, "await need(ctx);") },
+      renamedThere: { "act.ts": act(`import { need } from "./bar";`, "await need(ctx);"), "bar.ts": `export { requireUser as need } from "@/lib/req";\n` },
+      star: { "act.ts": act(`import { requireUser } from "./bar";`, "await requireUser(ctx);"), "bar.ts": `export * from "@/lib/req";\n` },
+      space: { "act.ts": act(`import * as req from "~lib/req.js";`, "await req.requireUser(ctx);") },
+      dynamic: { "act.ts": act("", `await (await import("@/lib/req")).requireUser(ctx);`) },
+      component: { "bill/convex.config.ts": `import { defineComponent } from "convex/server";\nexport default defineComponent("bill");\n`, "bill/act.ts": `import { requireUser } from "../lib/req";\nimport { actionGeneric } from "convex/server";\nexport const run = actionGeneric(async (ctx: any) => { await requireUser(ctx); });\n` },
+    };
+    for (const [name, files] of Object.entries(LOST)) {
+      const { r } = await app(`lost-${name}`, source, { ...lib, ...files }, true);
+      const text = r.outputs["lib/req.ts"]!;
+      expect(text, name).toContain("export async function requireUser(ctx: QueryCtx)");
+      expect(text, name).toContain("export function requireUserSync(ctx: QueryCtx)");
+    }
+    // A package that is not installed has nothing of the app.
+    const { r } = await app("lost-package", source, { ...lib, "act.ts": act(`import Thing, { other } from "not-installed";\nimport * as all from "not-installed-either";`, "await other(Thing, all);") }, true);
+    expect(r.outputs["lib/req.ts"]).toContain("export function requireUser(ctx: QueryCtx)");
+  }, 60_000);
+
+  it("a copy has a name free in the app, and none is made of a function used as an object or with overloads", async () => {
+    const barrel = await app(
+      "copy-name",
+      `${HEAD}import { requireUser } from "./bar";\n${QUERY("nameQ", "await requireUser(ctx);")}${ACTION("nameA", "await requireUser(ctx as any);")}`,
+      { "req.ts": REQ, "bar.ts": `export * from "./req";\nexport const requireUserSync = (_: any) => "anyone";\n` },
+    );
+    const out = await compare(barrel, [{ fn: "nameQ", kind: "query" }, { fn: "nameA", kind: "action" }]);
+    expect(holes(out)).toEqual({});
+    expect(out.nameQ!.converted).toEqual([{ error: "denied" }, { value: "secret" }]);
+    const none = await app(
+      "copy-none",
+      `${HEAD}
+async function locked(ctx: QueryCtx) { const who = await ctx.auth.getUserIdentity(); if (!who || (locked as any).on) throw new Error("denied"); }
+(locked as any).on = true;
+async function assigned(ctx: QueryCtx) { const who = await ctx.auth.getUserIdentity(); if (!who || (assigned as any)["on"]) throw new Error("denied"); }
+Object.assign(assigned, { on: true });
+async function several(ctx: QueryCtx): Promise<string>;
+async function several(ctx: QueryCtx, more: string): Promise<string>;
+async function several(ctx: QueryCtx, _more?: string) { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); return "x"; }
+${["locked", "assigned", "several"].map((f) => `${QUERY(`${f}Q`, `await ${f}(ctx);`)}${ACTION(`${f}A`, `await ${f}(ctx as any);`)}`).join("")}`,
+    );
+    const own = await compare(none, ["locked", "assigned", "several"].map((f): Call => ({ fn: `${f}A`, kind: "action" })));
+    expect(holes(own)).toEqual({});
+    expect(none.text).not.toMatch(/(locked|assigned|several)Sync/);
+    const manual = none.r.findings.filter((f) => f.code === "mixed-ctx").map((f) => /no synchronous copy can be made \((.*)\): split/.exec(f.message)?.[1]);
+    expect(manual).toEqual([expect.stringMatching(/uses it as an object/), expect.stringMatching(/uses it as an object/), "it has overloads"]);
+  }, 60_000);
+
+  it("the fields of a class say nothing about who calls its methods", async () => {
+    const guard = (name: string) => `class ${name} { name = "x"; constructor(public id: string) {} async check(ctx: QueryCtx) { ${CHECK} } label() { return this.name + this.id; } again = async (ctx: QueryCtx) => { await this.check(ctx); return this.label(); }; }\n`;
+    const use = (name: string) => `const g = new ${name}("a"); await g.check(ctx as any); void g.id;`;
+    const a = await app("class-fields", `${HEAD}${guard("Known")}${guard("Shared")}${QUERY("knownQ", use("Known"))}${QUERY("sharedQ", use("Shared"))}${ACTION("sharedA", use("Shared"))}`);
+    const out = await compare(a, [{ fn: "knownQ", kind: "query" }, { fn: "sharedA", kind: "action" }]);
+    for (const x of Object.values(out)) expect(x.converted).toEqual([{ error: "denied" }, { value: "secret" }]);
+    expect(a.text).toMatch(/class Known \{[^\n]*\} check\(ctx: QueryCtx\)/);
+    expect(a.text).toMatch(/class Shared \{[^\n]*async check\(ctx: QueryCtx\)/);
+  }, 60_000);
+
+  it("a factory of the app that keeps the function it is given registers nothing", async () => {
+    const a = await app(
+      "copy-factory",
+      `${HEAD}const kept: any = {};
+const make = (base: any, guard: any) => { kept.guard = guard; return customQuery(query, customCtx(async (ctx) => { await guard(ctx); return {}; })); };
+async function check(ctx: QueryCtx) { ${CHECK} }
+export const authed = make(query, check);
+${ACTION("keptA", "await kept.guard(ctx);")}`,
+    );
+    const out = await compare(a, [{ fn: "keptA", kind: "action" }]);
+    expect(holes(out)).toEqual({});
+    expect(out.keptA!.converted).toEqual([{ error: "denied" }, { value: "secret" }]);
+  }, 60_000);
+
   it("one that cannot have a synchronous copy stays async, with a manual item when queries use it", async () => {
     const a = await app(
       "reach-manual",
@@ -953,5 +1139,14 @@ ${ACTION("handlerA", "await handler(ctx as any, {});")}`,
     expect(manual.find((m) => m.includes("defaultQ"))).toMatch(/awaits `usedByBoth` \(both\.ts:2\), an async function that is not a database helper: not only queries and mutations may call it \(`usedByBoth\(ctx as any\)`, b\.ts:\d+\)/);
     // Nothing to do for the two that only actions use.
     expect(manual.some((m) => /onlyActions|own/.test(m))).toBe(false);
+  }, 60_000);
+});
+
+describe("the index of who calls what", () => {
+  // (Every app of this file is checked too: `app`.)
+  it.each(["convex-app/convex", "convex-libs", "convex-roots", "migrate-due"])("misses no reference that TypeScript's findReferences has: %s", (dir) => {
+    const r = missedReferences(join(import.meta.dirname, "fixtures", dir));
+    expect(r.missed).toEqual([]);
+    expect(r.checked).toBeGreaterThan(0);
   }, 60_000);
 });

@@ -154,7 +154,9 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   }
   const code = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && !skipped.has(f) && !inComponent.has(f));
   const abs = new Map(code.map((f) => [join(src, f), f]));
-  const program = ts.createProgram([...abs.keys()], compilerOptions(src));
+  // (With what is not converted: its calls of the app's functions are read, callers.ts.)
+  const others = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts")).map((f) => join(src, f)).filter((f) => !abs.has(f));
+  const program = ts.createProgram([...abs.keys(), ...others], compilerOptions(src));
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
   const a = new Analysis(program, new Set(abs.keys()), rel);
   a.run();

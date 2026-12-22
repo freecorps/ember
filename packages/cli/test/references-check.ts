@@ -1,0 +1,91 @@
+// Holds the index of `ember migrate convex` (src/migrate/references.ts) to TypeScript's own: for every function of an app
+// that has a name, each use the language service's `findReferences` gives is in the index too, or the function is already
+// one whose callers are not all seen. What is returned is what the index misses.
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import ts from "typescript";
+import { Analysis, isFnNode } from "../src/migrate/analyze.ts";
+import { isTest } from "../src/migrate/references.ts";
+
+const OPTIONS: ts.CompilerOptions = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true, strict: true, noEmit: true, skipLibCheck: true, types: [] };
+// The same libraries are parsed once for every app.
+const registry = ts.createDocumentRegistry();
+
+export function missedReferences(dir: string): { missed: string[]; checked: number; found: number } {
+  const files = (readdirSync(dir, { recursive: true }) as string[]).filter((f) => /\.[cm]?[jt]sx?$/.test(f) && !/\.d\.ts$|(^|\/)(_generated|node_modules)\//.test(f)).map((f) => join(dir, f));
+  const service = ts.createLanguageService(
+    {
+      getScriptFileNames: () => files,
+      getScriptVersion: () => "1",
+      getScriptSnapshot: (f) => (ts.sys.fileExists(f) ? ts.ScriptSnapshot.fromString(readFileSync(f, "utf8")) : undefined),
+      getCurrentDirectory: () => dir,
+      getCompilationSettings: () => OPTIONS,
+      getDefaultLibFileName: (o) => ts.getDefaultLibFilePath(o),
+      fileExists: ts.sys.fileExists,
+      readFile: ts.sys.readFile,
+      readDirectory: ts.sys.readDirectory,
+      directoryExists: ts.sys.directoryExists,
+      getDirectories: ts.sys.getDirectories,
+      ...(ts.sys.realpath ? { realpath: ts.sys.realpath } : {}),
+    },
+    registry,
+  );
+  try {
+    const program = service.getProgram()!;
+    const a = new Analysis(program, new Set(files), (f) => relative(dir, f));
+    a.run();
+    const missed: string[] = [];
+    let [checked, found] = [0, 0];
+    const visit = (n: ts.Node): void => {
+      const at = isFnNode(n) ? nameOf(n) : undefined;
+      if (isFnNode(n) && at) {
+        checked++;
+        const index = new Set<ts.Node>([...a.callers.references.of(at.of)]);
+        const unseen = a.callers.unseen(n);
+        for (const s of service.findReferences(at.name.getSourceFile().fileName, at.name.getStart()) ?? [])
+          for (const r of s.references) {
+            const sf = program.getSourceFile(r.fileName)!;
+            const u = tokenAt(sf, r.textSpan.start);
+            if (sf.isDeclarationFile || isTest(sf) || !isUse(u)) continue;
+            // (`{ handler }` declares another member of that name: a use of the variable `handler` only.)
+            if (ts.isShorthandPropertyAssignment(u.parent) && !ts.isVariableDeclaration(at.of) && !ts.isFunctionDeclaration(at.of)) continue;
+            found++;
+            if (!index.has(u) && !unseen) missed.push(`${at.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
+          }
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const f of files) {
+      const sf = program.getSourceFile(f)!;
+      if (!isTest(sf)) visit(sf);
+    }
+    return { missed: [...new Set(missed)], checked, found };
+  } finally {
+    service.dispose();
+  }
+}
+
+/** The declaration that names a function, and its name. */
+function nameOf(fn: ts.Node): { of: ts.Node; name: ts.Identifier } | undefined {
+  let at: ts.Node = fn;
+  if (!ts.isFunctionDeclaration(fn) && !ts.isMethodDeclaration(fn)) do at = at.parent; while (ts.isParenthesizedExpression(at) || ts.isAsExpression(at) || ts.isSatisfiesExpression(at));
+  const { name } = at as ts.FunctionDeclaration;
+  return (ts.isFunctionDeclaration(at) || ts.isMethodDeclaration(at) || ts.isVariableDeclaration(at) || ts.isPropertyAssignment(at) || ts.isPropertyDeclaration(at)) && name && ts.isIdentifier(name) ? { of: at, name } : undefined;
+}
+function tokenAt(sf: ts.SourceFile, pos: number): ts.Node {
+  let n: ts.Node = sf;
+  for (;;) {
+    const next: ts.Node | undefined = ts.forEachChild(n, (c) => (c.getStart(sf) <= pos && pos < c.end ? c : undefined));
+    if (!next) return n;
+    n = next;
+  }
+}
+/** Not a type, an import or an export (what they name is followed), nor the name of a declaration. */
+function isUse(n: ts.Node): boolean {
+  if ((n.parent as ts.VariableDeclaration).name === n && !ts.isPropertyAccessExpression(n.parent) && !ts.isShorthandPropertyAssignment(n.parent)) return false;
+  for (let p: ts.Node | undefined = n; p; p = p.parent) {
+    if (ts.isImportDeclaration(p) || ts.isExportDeclaration(p) || ts.isImportEqualsDeclaration(p)) return false;
+    if (ts.isTypeNode(p) && !ts.isExpressionWithTypeArguments(p)) return false;
+  }
+  return true;
+}

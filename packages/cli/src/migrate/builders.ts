@@ -69,7 +69,7 @@ const HOW = {
   args: "`input` returns arguments for the handler: return them in `ctx`",
   returns: "it must return an object literal with every key written out (or a constant that is one, used for nothing else)",
   ctx: (use: string) => `what it does with \`ctx\` cannot be followed: \`${use}\``,
-  replaces: (name: string) => (name === "db" ? "it replaces `ctx.db`: check access in the middleware, or in a query's `authorize`" : `it replaces \`ctx.${name}\`: keep Ember's, and give yours another name`),
+  replaces: (name: string) => (name === "db" ? "it replaces `ctx.db`: check access in the middleware, or in a query's `authorize` (its functions now call `ctx.db` without `await`, so one of your own must be synchronous)" : `it replaces \`ctx.${name}\`: keep Ember's, and give yours another name`),
   calls: (what: string) => `it calls \`${what}\`, which cannot be followed`,
   async: "it stays async, and the middleware of a query or a mutation is synchronous",
   shared: (name: string) => `\`${name}\` stays async because not only queries and mutations may call it, and their middleware is synchronous: give these a synchronous copy`,
@@ -189,7 +189,7 @@ function usesOf(a: Analysis, d: ts.Node): ts.Identifier[] | undefined {
     references.set(a, (index = all));
   }
   const s = targetOf(a, d);
-  if (s?.declarations?.some((x) => a.callers.isOpen(x.getSourceFile()))) return undefined;
+  if (s?.declarations?.some((x) => a.callers.references.exposed(x))) return undefined;
   return (s && index.get(s)) ?? [];
 }
 const isDeclaredName = (n: ts.Identifier): boolean =>

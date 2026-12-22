@@ -3,7 +3,7 @@
 // `undefined`, and a check that denies on a claim (`if (identity.banned) throw`) lets everyone in, in silence.
 
 import ts from "typescript";
-import { isFnNode, outerOf, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 
 export interface IdentityUse {
   /** Where: the member read, or what the identity is handed to. */
@@ -16,6 +16,8 @@ export interface IdentityUse {
 
 /** The claims every token of Ember has (`SessionClaims` of `@freecorps/ember-auth`). */
 const IN_TOKEN = new Set(["sid", "email", "name", "emailVerified"]);
+/** Those Ember sets itself or drops from what `ember.claims` returns (`REGISTERED_CLAIMS` there). */
+const RESERVED = new Set(["iss", "sub", "aud", "exp", "nbf", "iat", "jti"]);
 
 /** How a claim is read in Ember. */
 export const claimRead = (field: string): string => (field === "tokenIdentifier" ? "`${identity.issuer}|${identity.subject}`" : /^[A-Za-z_$][\w$]*$/.test(field) ? `identity.claims?.${field}` : `identity.claims?.[${JSON.stringify(field)}]`);
@@ -25,6 +27,8 @@ export function claimAdvice(field: string): string {
   const read = claimRead(field);
   if (field === "tokenIdentifier") return `use ${read}`;
   if (IN_TOKEN.has(field)) return `read it as \`${read}\` (Ember's tokens have it already)`;
+  if (field === "org") return `read it as \`${read}\` (Ember's tokens have the active organization there with Better Auth's \`organization()\` plugin)`;
+  if (RESERVED.has(field)) return `an Ember identity has no \`${field}\`, and \`ember.claims\` cannot add that name: check something else, or return the value from \`ember.claims\` in ember/auth.config.ts under another name`;
   return `add \`${field}\` to what \`ember.claims\` returns in ember/auth.config.ts, then read it as \`${read}\`. Only a JWT has it, not a session cookie or a session token, so refuse when it is missing`;
 }
 
@@ -54,6 +58,8 @@ export function identityUses(a: Analysis, call: ts.Node, within: (n: ts.Node) =>
     if (ts.isPropertyAccessExpression(p) && p.expression === x) return add(p, p.name.text, p);
     if (ts.isElementAccessExpression(p) && p.expression === x) return ts.isStringLiteralLike(p.argumentExpression) ? add(p, p.argumentExpression.text, p) : add(p);
     if (ts.isVariableDeclaration(p) && p.initializer === x) return named(p.name);
+    // `"banned" in who`: it reads that claim.
+    if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InKeyword && p.right === x) return add(p, ts.isStringLiteralLike(skipOuter(p.left)) ? (skipOuter(p.left) as ts.StringLiteralLike).text : undefined, p);
     if (isPresence(p, x)) return;
     if (ts.isBinaryExpression(p)) {
       const op = p.operatorToken.kind;
@@ -117,7 +123,9 @@ export function isTested(a: Analysis, value: ts.Node): boolean {
     if (isCondition(p, x)) return true;
     if (ts.isBinaryExpression(p)) {
       const op = p.operatorToken.kind;
-      if (p.left === x && (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken)) return true;
+      if (p.left === x && op === ts.SyntaxKind.AmpersandAmpersandToken) return true;
+      // `who.name || ""` only falls back; `who.allowed || deny()` decides.
+      if (p.left === x && (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) && acts(p.right)) return true;
       return visit(p);
     }
     if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isIdentifier(p.name) ? usesIn(a, p.name).some(visit) : p.name.elements.some((y) => ts.isBindingElement(y) && visit(y));
@@ -131,6 +139,12 @@ export function isTested(a: Analysis, value: ts.Node): boolean {
   return visit(value);
 }
 
+/** Whether an expression does something besides giving a value. */
+function acts(e: ts.Node): boolean {
+  if (ts.isCallExpression(e) || ts.isNewExpression(e) || ts.isAwaitExpression(e) || ts.isYieldExpression(e) || ts.isTaggedTemplateExpression(e) || ts.isDeleteExpression(e) || ts.isPostfixUnaryExpression(e)) return true;
+  if (ts.isBinaryExpression(e) && e.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && e.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return true;
+  return !isFnNode(e) && !!ts.forEachChild(e, (x) => acts(x) || undefined);
+}
 function enclosing(n: ts.Node): FnNode | undefined {
   let p = n.parent;
   while (p && !isFnNode(p)) p = p.parent;

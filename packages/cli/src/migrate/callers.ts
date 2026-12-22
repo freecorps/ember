@@ -6,16 +6,16 @@
 // - another function of the app for which the same holds,
 //
 // and calls it there (or gives it to `.map()` and the like). Every other reference is a caller nobody can see: an action,
-// a wrapper (`withLog(handler)`), a table of handlers, a library, a module taken whole. No type is asked: `ctx as any`,
-// or an `any` parameter, hides what a caller has.
+// a wrapper (`withLog(handler)`), a table of handlers, a library, a module taken whole, a function outside the app's
+// folder. No type is asked: `ctx as any`, or an `any` parameter, hides what a caller has. References: references.ts.
 
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
+import { isTest, References } from "./references.ts";
 
 /** Methods of arrays and Promises that call what they are given, there. */
 const CALLS_BACK = new Set(["map", "flatMap", "forEach", "filter", "find", "findIndex", "some", "every", "reduce", "sort", "then", "catch", "finally"]);
-const isTest = (sf: ts.SourceFile) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(sf.fileName);
 const isEmber = (module: string) => module.startsWith("@freecorps/ember-server");
 const isServer = (module: string) => module === "convex/server" || isEmber(module) || /(^|\/)_generated\/server(\.js)?$/.test(module);
 
@@ -26,28 +26,25 @@ export class Callers {
   private readonly a: Analysis;
   /** The functions a query or a mutation is registered with, and the calls that do. (An action builder's own: `guarded`.) */
   private readonly registered = new Map<FnNode, Set<ts.Node>>();
-  /** References to each function, class or object of the app that has a name, by its declaration. */
-  private readonly refs = new Map<ts.Node, ts.Identifier[]>();
-  /** Modules taken whole, where what is done with their exports is not seen: `import()`, `export * as`, `f(ns)`. */
-  private readonly opened = new Map<ts.SourceFile, ts.Node>();
+  /** The uses of each function, class or object of the app. */
+  readonly references: References;
+  /** The functions and classes that are judged. Any other (outside the app's folder, in no name) is not known. */
+  private readonly units = new Set<Unit>();
   /** Why a unit is not known: the reference to blame, or itself when it has no name to follow. */
   private readonly unknown = new Map<Unit, ts.Node>();
 
   /** `guarded`: the functions of the builders of actions. builders.ts reads all they reach, and refuses what became synchronous. */
   constructor(a: Analysis, guarded: ReadonlySet<FnNode>) {
     this.a = a;
-    // (A test is not deployed. A file out of the app's folder is read for what it does with the app's.)
+    this.references = new References(a);
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(sf));
-    const all = a.program.getSourceFiles().filter((sf) => !sf.isDeclarationFile && !/\/(node_modules|_generated)\//.test(sf.fileName) && !isTest(sf));
     for (const sf of app) this.register(sf, guarded);
-    const units = new Set<Unit>(this.registered.keys());
-    const names = new Set<string>(["default"]);
-    for (const sf of app) this.declare(sf, units, names);
-    for (const sf of all) this.index(sf, names);
+    for (const fn of this.registered.keys()) this.units.add(fn);
+    for (const sf of app) this.declare(sf);
     // Greatest fixed point: all are known until a reference says otherwise.
     for (let before = -1; before !== this.unknown.size; ) {
       before = this.unknown.size;
-      for (const u of units) {
+      for (const u of this.units) {
         const at = this.unknown.has(u) ? undefined : this.blame(u);
         if (at) this.unknown.set(u, at);
       }
@@ -70,16 +67,12 @@ export class Callers {
       if (isFnNode(p) && isStored(p)) return false;
       last = p;
     }
-    return !!last && (ts.isClassLike(last) || this.isNamed(last)) && !this.unknown.has(last);
+    return !!last && (ts.isClassLike(last) || this.isNamed(last)) && this.units.has(last) && !this.unknown.has(last);
   }
   /** Whether queries or mutations use it: they lose something when it stays asynchronous. */
   isUsed(fn: FnNode): boolean {
     const d = this.isNamed(fn) ? this.declOf(fn) : undefined;
-    return !d || (this.refs.get(d) ?? []).some((r) => this.isKnown(r) || this.registers(r, fn));
-  }
-  /** Whether every use of what a module declares can be seen. */
-  isOpen(sf: ts.SourceFile): boolean {
-    return this.opened.has(sf);
+    return !d || this.references.of(d).some((r) => this.isKnown(r) || this.registers(r, fn));
   }
 
   // ------------------------------------------------------------------------------------------ registrations
@@ -106,6 +99,12 @@ export class Callers {
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
     return init && this.kindOf(init, depth + 1);
   }
+  /** Whether a call makes a builder itself: convex-helpers' own, or `.use()`. */
+  private isMade(n: ts.CallExpression): boolean {
+    const callee = skipOuter(n.expression);
+    const h = this.a.importOf(callee);
+    return (!!h && CUSTOM_BUILDERS.has(h.name) && !h.module.startsWith(".")) || (ts.isPropertyAccessExpression(callee) && callee.name.text === "use");
+  }
   private register(sf: ts.SourceFile, guarded: ReadonlySet<FnNode>): void {
     const add = (fn: FnNode | undefined, call: ts.Node) => {
       if (fn) this.registered.set(fn, (this.registered.get(fn) ?? new Set()).add(call));
@@ -115,8 +114,8 @@ export class Callers {
         const kind = this.kindOf(n.expression);
         const own = this.kindOf(n);
         if (kind === "query" || kind === "mutation") add(this.a.handlerOf(n), n);
-        else if (own) {
-          // `customQuery(query, …)`, `query.use(…)`
+        else if (own && this.isMade(n)) {
+          // `customQuery(query, …)`, `query.use(…)` (not a factory of the app: what it does with an argument is its own)
           const mw = n.arguments.at(-1);
           const fn = mw && (this.a.middlewareOf(mw) ?? this.a.functionOf(mw) ?? this.a.handlerOf(n));
           if (fn && (own !== "action" || guarded.has(fn))) add(fn, n);
@@ -161,53 +160,10 @@ export class Callers {
     const d = this.declOf(fn);
     return d && ts.isClassLike(d.parent) ? d.parent : undefined;
   }
-  private declare(sf: ts.SourceFile, units: Set<Unit>, names: Set<string>): void {
+  private declare(sf: ts.SourceFile): void {
     const visit = (n: ts.Node): void => {
-      const named = isFnNode(n) ? this.declOf(n) : ts.isClassLike(n) ? n : undefined;
-      if (named) {
-        units.add((isFnNode(n) ? this.unitOf(n) : undefined) ?? (n as Unit));
-        const holder = this.containerOf(named);
-        const own = ts.isClassLike(named) && ts.isVariableDeclaration(outerOf(named).parent) ? outerOf(named).parent : named;
-        for (const d of [own, ...(holder ? [holder] : [])]) {
-          this.refs.set(d, []);
-          const name = (d as ts.FunctionDeclaration).name;
-          if (name && (ts.isIdentifier(name) || ts.isStringLiteral(name))) names.add(name.text);
-        }
-      }
-      ts.forEachChild(n, visit);
-    };
-    visit(sf);
-  }
-  private index(sf: ts.SourceFile, names: ReadonlySet<string>): void {
-    // What they are called here: `import { f as g }`, `import f from`.
-    const here = new Set(names);
-    const open = (spec: ts.Node | undefined, at: ts.Node) => {
-      const m = spec && this.a.checker.getSymbolAtLocation(spec)?.valueDeclaration;
-      if (m && ts.isSourceFile(m) && !this.opened.has(m)) this.opened.set(m, at);
-    };
-    const imports = (n: ts.Node): void => {
-      if ((ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && n.propertyName) here.add(n.name.text).add(n.propertyName.text);
-      if (ts.isImportClause(n) && n.name) here.add(n.name.text);
-      if (!ts.isStatement(n) || ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) ts.forEachChild(n, imports);
-    };
-    for (const st of sf.statements) imports(st);
-    const visit = (n: ts.Node): void => {
-      if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
-      if (ts.isExportDeclaration(n) && n.exportClause && ts.isNamespaceExport(n.exportClause)) open(n.moduleSpecifier, n);
-      if (ts.isImportEqualsDeclaration(n) && ts.isExternalModuleReference(n.moduleReference)) open(n.moduleReference.expression, n);
-      if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require"))) open(n.arguments[0], n);
-      if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return;
-      if (ts.isIdentifier(n)) {
-        const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? n.parent : n);
-        const ns = s?.declarations?.find(ts.isNamespaceImport);
-        if (ns) {
-          const x = outerOf(n);
-          if (!(ts.isPropertyAccessExpression(x.parent) && x.parent.expression === x && x === n)) open(ns.parent.parent.moduleSpecifier, n);
-        } else if (here.has(n.text) || (ts.isPropertyAccessExpression(n.parent) && names.has(n.text))) {
-          const t = s && s.flags & ts.SymbolFlags.Alias ? this.a.checker.getAliasedSymbol(s) : s;
-          for (const d of t?.declarations ?? []) if (this.refs.has(d) && !isNameOf(n, d)) this.refs.get(d)!.push(n);
-        }
-      }
+      if (ts.isClassLike(n)) this.units.add(n);
+      else if (isFnNode(n) && this.isNamed(n)) this.units.add(this.unitOf(n) ?? n);
       ts.forEachChild(n, visit);
     };
     visit(sf);
@@ -219,13 +175,15 @@ export class Callers {
   private blame(u: Unit): ts.Node | undefined {
     if (ts.isClassLike(u)) {
       const own = ts.isVariableDeclaration(outerOf(u).parent) ? outerOf(u).parent : u;
-      if (!this.refs.has(own) || (own !== u && !isConst(own as ts.VariableDeclaration))) return u;
-      const open = this.opened.get(u.getSourceFile());
+      if (own !== u && !isConst(own as ts.VariableDeclaration)) return u;
+      const open = this.references.exposed(own);
       if (open) return open;
-      const bad = this.refs.get(own)!.find((r) => !(this.isClassUse(r) && this.isKnown(r)));
+      const bad = this.references.of(own).find((r) => !(this.isClassUse(r) && this.isKnown(r)));
       if (bad) return bad;
+      // (A field that holds no function is only data: `this.engineId`.)
       for (const m of u.members) {
-        const at = this.refs.get(m)?.find((r) => !this.isCall(r));
+        if (!isFnNode(m) && !(ts.isPropertyDeclaration(m) && m.initializer && isFnNode(skipOuter(m.initializer)))) continue;
+        const at = this.references.of(m).find((r) => !this.isCall(r));
         if (at) return at;
       }
       return undefined;
@@ -235,14 +193,14 @@ export class Callers {
     // (Written in the call that registers it: nothing else names it.)
     if (!d) return this.registered.has(u) ? undefined : u;
     if (u.parameters.some((p) => [...(this.a.ctxType(p.type)?.kinds ?? [])].join() === "action")) return u;
-    const open = this.opened.get(u.getSourceFile());
-    if (open) return open;
     const holder = this.containerOf(d);
+    const open = this.references.exposed(holder ?? d);
+    if (open) return open;
     if (holder) {
-      const at = this.refs.get(holder)?.find((r) => !(ts.isPropertyAccessExpression(r.parent) && r.parent.expression === r && !isWritten(r.parent)));
+      const at = this.references.of(holder).find((r) => !(ts.isPropertyAccessExpression(r.parent) && r.parent.expression === r && !isWritten(r.parent)));
       if (at) return at;
     }
-    return this.refs.get(d)?.find((r) => !this.registers(r, u) && !this.isCall(r));
+    return this.references.of(d).find((r) => !this.registers(r, u) && !this.isCall(r));
   }
   /** Called, or given to what calls it in place, in known code. */
   private isCall(r: ts.Identifier): boolean {

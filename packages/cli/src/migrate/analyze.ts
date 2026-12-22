@@ -815,10 +815,18 @@ export class Analysis {
     }
     const refs = this.refsTo(fn);
     if (!refs) return "it is a default export or re-exported";
+    if ((this.symbolOf(name)?.declarations?.length ?? 0) > 1) return "it has overloads";
     for (const r of refs) {
       const d = this.symbolOf(r)?.declarations?.[0];
       const named = (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r) || (d && (ts.isImportSpecifier(d) || d === name.parent || d === fn));
       if (!named) return `\`${norm(r.parent, 50)}\` (${this.where(r)}) names it in a form the copy cannot take`;
+      // `need.locked = true`: the copy would read its own.
+      const x = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
+      const q = x.parent;
+      const given = ts.isCallExpression(q) && q.expression !== x ? skipOuter(q.expression) : undefined;
+      const member = (ts.isPropertyAccessExpression(q) || ts.isElementAccessExpression(q)) && q.expression === x;
+      const asCall = member && ts.isPropertyAccessExpression(q) && ["call", "apply", "bind"].includes(q.name.text) && ts.isCallExpression(q.parent) && q.parent.expression === q;
+      if ((member && !asCall) || (given && ts.isPropertyAccessExpression(given) && ["Object", "Reflect"].includes(given.expression.getText()))) return `\`${norm(q, 50)}\` (${this.where(r)}) uses it as an object`;
     }
     return { param: p, stmt, name };
   }
@@ -900,6 +908,7 @@ export class Analysis {
       if (hasAction) continue;
       const caller = this.callers.unseen(fn);
       if (caller && !this.candidates.has(fn)) {
+        if (!fn.body) return; // (An overload: the one with a body answers.)
         // Not only queries and mutations may run it: these get a copy, or it stays as it is.
         if (this.insideAction(fn) || this.sharedWithActions.has(fn)) return;
         const twin = this.twinShape(fn, p, false);
@@ -1659,6 +1668,7 @@ export class Analysis {
       return !!p && this.candidates.has(p) && this.sync.has(p);
     };
     const refs = new Map(mixed.map((c) => [c, this.refsTo(c.node)!.filter((r) => !inType(r) && syncCode(r))]));
+    const texts = this.program.getSourceFiles().flatMap((f) => (this.files.has(f.fileName) ? [f.text] : []));
     const emitted = new Set<Candidate>();
     for (let grew = true; grew; ) {
       grew = false;
@@ -1674,8 +1684,7 @@ export class Analysis {
       const sf = c.node.getSourceFile();
       const use = refs.get(c)!.filter((r) => { const h = holder(r); return !h || emitted.has(h); });
       const decl = c.mixed!.name.text;
-      // A name free in its file and in every file importing it by name.
-      const texts = [sf.text, ...use.map((r) => r.getSourceFile().text)];
+      // A name free in the whole app: a barrel (`export * from`) may bring it next to any other.
       const name = fresh(`${decl}Sync`, texts);
       const out: Twin["refs"] = [];
       for (const r of use) {
