@@ -1,7 +1,7 @@
 // `ember deploy [--env] [--gradual N] [--dry-run]`; `--preflight` is preflight.ts.
 
 import { registryShards } from "../catalog.ts";
-import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, stampDeployed, type DueArmOutcome } from "../due.ts";
+import { armDeployed, armedBefore, dueBindingKeys, forgetArmed, parkedIn, parkedLines, stampDeployed, type DueArmOutcome } from "../due.ts";
 import type { AdminTarget } from "../shards.ts";
 import { activeVersionIds, directoryLosses } from "../directory-losses.ts";
 import { randomBytes } from "node:crypto";
@@ -1156,6 +1156,10 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
       ...(opts.sleep ? { sleep: opts.sleep } : {}),
       ...(opts.beforeDueArm && failed === undefined ? { before: opts.beforeDueArm } : {}),
     });
+    // The walk counts the parked rows of every shard. Without one, those of the shards this deploy talks to (§6.2).
+    if (dueKeys.length && current.exists && typeof target !== "string" && (skip === undefined || opts.dueArm === false) && !(due && "report" in due)) {
+      for (const l of parkedLines(await parkedIn(target, ["global:main", ...(wait?.shards ?? [])]), env.name)) log(l);
+    }
     return due ? { dueArm: due } : {};
   };
   if (wait) {
