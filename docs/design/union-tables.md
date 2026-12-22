@@ -45,7 +45,7 @@ the variants' business: `writeShapeOf` is unchanged.
 | A write | Checked per variant, as any field: `{ kind: "text", value: 1 }` is refused when only `kind: "number"` takes a number. |
 | `v.id()` of several tables | Each variant checks its own table, foreign ids of an import included. The column is text, as for one table. |
 | `.index()` | Allowed. The index key orders every value Ember stores, whatever its type (missing < null < int64 < number < boolean < string < bytes < array < object, as on Convex) and reads back exactly. Property test: `union-fields.property.test.ts`. |
-| Search, vector, AI Search, aggregates, `.due()` | The index kind's own rule for a field of that union: refused by name where it needs a string, a number or a vector. |
+| Search, vector, AI Search, aggregates, `.due()` | The index kind's own rule for a field of that union: refused by name where it needs a string, a number or a vector. A search filter on a field stored in `_json` does not find bytes, `NaN`, `-0` or an infinity, on any table (a limit of `search.ts`, not of union tables). |
 | `.shard(kind, field)` | **Refused by name.** The shard key names the Durable Object, and one key has one type. Literal sets stay allowed, as before. |
 | `v.file()` beside text | **Refused by name**, below. |
 
@@ -56,7 +56,8 @@ counted too: a write whose text looks like a storage id would fail with `FileNot
 document does not reference. `defineSchema` refuses it and names the path (`cover`, `blocks[].src`, `meta.*`). The way
 around is another field name in one of the variants, or the same `v.union(v.file(), v.string())` in both, which says
 that text shaped like a storage id is a reference, as on an object table. A `v.file()` beside anything that is not text
-(a number, `v.null()`, an object without text at the same path) is allowed and counted exactly, with the rule every
+(a number, `v.null()`, an object without text at the same path), or beside a type that already counts the same text
+(`v.union(v.file(), v.any())`, when no variant has a file deeper in the value), is allowed and counted exactly, with the rule every
 `v.file()` inside a union has: a string that is not shaped like a storage id references nothing.
 
 Variants must be objects. A nested union is flattened. `v.optional(v.union(...))` is refused, and so is a union with a
@@ -136,17 +137,27 @@ never stands in for one.
 - *Another storage* (a `v.string()` column that becomes `string | number`, so `_json`, or the reverse): refused while the
   table has data, with the count of documents holding the field. The way around when a variant is added: give its
   field another name. When one is removed: keep the other type in one of the remaining variants (`v.optional()`).
-- *File references*: the counts were made with the old type. When the change could make old text read as a `v.file()`
-  reference, or an old reference read as plain text (`v.string()` becoming `v.union(v.string(), v.file())`, `v.file()`
-  inside a `_json` field becoming `v.any()`), each document's references are computed with both types, and the change
-  is refused with the count of documents where they differ (a count, never a value). The check has the bound of the row
-  check: past `VARIANT_CHECK_MAX_ROWS` documents it refuses without reading any. It applies to object tables too:
+- *File references*: the counts were made with the old type. When a changed field could count other references with the
+  new one, each document's references are computed with both types, and the change is refused with the count of
+  documents where they differ (a count, never a value). `fileRefsMayDiffer` (`files.ts`) decides from the types alone
+  whether documents need reading: it compares the file positions each type reads, where the old type can hold text, so
+  a "no" is exact and a "yes" only costs the comparison. The check has the bound of the row check: past
+  `VARIANT_CHECK_MAX_ROWS` documents it refuses without reading any. It runs whatever else is refused, since
+  `--allow-e2ee-*` may lift the other refusals. It applies to object tables too:
 
   | Change of a field with data | Before | Now |
   | --- | --- | --- |
   | Text gains `v.file()`: `v.string()` to `v.union(v.string(), v.file())` | A noop. Text shaped like a storage id then counted as a reference it had never added: deleting that document released another document's reference, and the file could be collected while still in use. | A noop when no document holds such text, else refused with the count. |
   | A reference stops counting: `v.array(v.file())` to `v.any()` | A noop. The reference was never released, so the file stayed forever. | A noop when no document holds a reference, else refused with the count. |
+  | A reference counts more often: `v.union(A, B)` gains an object `C` with the file fields of both. A union counts the most any one member does, so a document could go from 1 to 2 with no new file position. | A noop, with the wrong count. | A noop when no document counts more, else refused with the count. |
   | `v.file()` leaves a union: `v.union(v.string(), v.file())` to `v.string()` | Refused as a type change. | An object table: the same. A union table: the row check, then this one, so refused while a document holds a reference. |
+
+  *A table removed from the schema* keeps its data and its counts. Its last manifest entry is kept too
+  (`_ember_meta`, key `dropped_tables`), so when the table comes back its documents are compared with the types they
+  were counted with. **The exception:** a table removed by a deploy from before this change has no such entry. If it
+  comes back with a type that reads other references, nothing is compared and the change is applied.
+
+  An offline SQLite replica (`prepareLocalDatabase`) counts no references, so this check never resets it.
 
   A replica table is emptied and resynced instead, as for its other changes.
 
@@ -154,14 +165,16 @@ never stands in for one.
 
 **The check is bounded: `VARIANT_CHECK_MAX_ROWS` = 100,000 documents** (`migrate.ts`). It runs in the deploy's
 preflight and again in the migration's transaction when each shard boots on the new schema, where it shares the
-Durable Object's CPU budget with the rest of the boot. Decoding and validating a document costs about 1.7 µs on SQLite,
-so 100,000 documents is well under a second, while 10M would be about 17 s and could fail the boot on every wake
-until a rollback. Past the bound (found with one `LIMIT 1 OFFSET 100000` probe, no scan), the change is refused in
+Durable Object's CPU budget with the rest of the boot. Decoding and validating a document costs from about 2 µs (a small one)
+to 26 µs (one with 10 KB of JSON) on Node's SQLite, so 100,000 documents take from a fraction of a second to a few
+seconds, while 10M could fail the boot on every wake until a rollback. The file references check reads only the changed
+fields: a document's `_json` is decoded when one of them is stored there. Past the bound (found with one `LIMIT 1 OFFSET 100000` probe, no scan), the change is refused in
 preflight, and at boot the same plan refuses before reading a document. The way forward is to keep the old variant,
 or to move the documents to a new table with an explicit data migration. A widening (adding a variant) runs no row
 check, so it is applied at any size.
 
-The storage rules stay those of every table. A merged field that moves between `_json` and a column is refused while
+The storage rules stay those of every table. A field past the 64-column cap is in `_json` whatever its type, so gaining
+or losing a type moves nothing there. A merged field that moves between `_json` and a column is refused while
 the table has data, whatever the documents hold, and no data migration lifts that while the table has any document.
 On a union table such a move comes from a change of optionality, and the refusal names the way around it:
 
@@ -202,7 +215,10 @@ The property test models both rules (storage moves, and type changes other than 
   `variants` beside `document`. `ember codegen`'s AI guidelines print a union table as the union of its variants.
 - **`ember import convex --dry-run`** checks each document against the variants, as the shard's import does. A snapshot
   writes an int64 as a string and bytes as base64, so a document is converted with the first variant it then matches
-  (never with the merged field, where `"7"` could be either). A document that matches none is converted with the merged
+  (never with the merged field, where `"7"` could be either). Without a discriminator that is a guess: a row that
+  matches several variants which read it as different types (`"7"` as an int64 or as text) takes the first, and the
+  import warns with the table, the field and the number of documents, never a value (`--dry-run` and
+  `--from-deployment` too). A `transform` in the import config sets the type. A document that matches none is converted with the merged
   document, handed to `transform`, and checked after it. `via` accepts a field whose variants have ids of several
   tables: each of them is a parent.
 
@@ -229,7 +245,9 @@ The property test models both rules (storage moves, and type changes other than 
 - `packages/server/test/union-fields.test.ts` and `union-fields.property.test.ts`: fields with several types. Over
   random types per variant, every document reads back as written, an index on such a field returns the documents in the
   order of `compareValues` for any range, file refcounts equal the references a per-variant oracle counts, and a change
-  of types keeps every document or is refused.
+  of types is refused or keeps every document with every refcount equal to the references counted under the new types
+  (compared before anything is deleted). `fileRefsMayDiffer` saying no is checked against `collectFiles` over random
+  pairs of types.
 - `packages/server/test/union-tables.typecheck.ts` (`tsc -b`): `DataModel` narrowing, typed inserts, and a mixed
   document as a type error.
 - `packages/cli/test/codegen-union.test.ts`: the generated `Doc<"t">` is the union and narrowing type-checks in a

@@ -11,6 +11,7 @@ import { describe, expect, test } from "vitest";
 import { columnSpecFor, compareValues, decodeKey, encodeKey, type GenericValidator, type ObjectShape } from "@freecorps/ember-values";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import { createEngine, defineSchema, defineTable, FileStore, mutationGeneric, v, type SchemaDefinition } from "../src/index.ts";
+import { collectFiles, fileRefsMayDiffer } from "../src/files.ts";
 import { addFile, prng } from "./fixtures.ts";
 
 type Ids = { user: string; team: string; files: string[] };
@@ -22,7 +23,25 @@ type Kind = {
   /** Its strings are text (never a file reference), file references, or either (a storage id is then a reference). */
   strings?: "text" | "file" | "either";
   files?: (x: any) => string[];
+  /** As `strings`, for what it holds inside: `text`, or a union whose count another union of the same objects changes. */
+  inside?: "text" | "pairs" | "pairsBoth";
 };
+const isFile = (x: unknown): x is string => typeof x === "string" && x.startsWith("_storage_");
+const PAIRS = [
+  v.object({ k: v.literal("a"), p: v.file(), q: v.string() }),
+  v.object({ k: v.literal("b"), p: v.string(), q: v.file() }),
+  v.object({ k: v.literal("c"), p: v.file(), q: v.file() }),
+] as unknown as [GenericValidator, GenericValidator, GenericValidator];
+const pairs = ({ files: [f, g] }: Ids) => [
+  { k: "a", p: f, q: f },
+  { k: "a", p: f, q: "7" },
+  { k: "a", p: f, q: g },
+  { k: "b", p: "7", q: g },
+  { k: "b", p: f, q: f },
+  { k: "c", p: f, q: f },
+  { k: "c", p: f, q: g },
+];
+const isPair = (x: unknown, ks: string) => isObject(x) && Object.keys(x).join() === "k,p,q" && ks.includes(String(x.k)) && (x.k === "b" || isFile(x.p)) && (x.k === "a" || isFile(x.q));
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x) && !(x instanceof Uint8Array);
 const KINDS: Record<string, Kind> = {
   string: { validator: v.string(), values: (i) => ["", "7", "a\u0000b", "é", "\u{1F600}", i.files[0]], fits: (x) => typeof x === "string", strings: "text" },
@@ -40,6 +59,25 @@ const KINDS: Record<string, Kind> = {
   file: { validator: v.file(), values: (i) => i.files, fits: (x) => typeof x === "string", strings: "file", files: (x) => [x] },
   textOrFile: { validator: v.union(v.string(), v.file()), values: (i) => ["7", ...i.files], fits: (x) => typeof x === "string", strings: "either", files: (x) => (x.startsWith("_storage_") ? [x] : []) },
   fileIn: { validator: v.object({ f: v.file() }), values: (i) => i.files.map((f) => ({ f })), fits: (x) => isObject(x) && Object.keys(x).join() === "f" && typeof x.f === "string", files: (x) => [x.f] },
+  textIn: { validator: v.object({ f: v.string() }), values: (i) => ["7", ...i.files].map((f) => ({ f })), fits: (x) => isObject(x) && Object.keys(x).join() === "f" && typeof x.f === "string", inside: "text" },
+  // Its text is never a reference, and it holds what every other kind does.
+  any: { validator: v.any(), values: (i) => [7, 7n, "7", i.files[0], { f: i.files[1] }, { p: i.files[0], q: i.files[1] }], fits: () => true, strings: "text", inside: "text" },
+  // Two members that count one position each, and a third one that counts both.
+  pairs: { validator: v.union(PAIRS[0]!, PAIRS[1]!), values: (i) => pairs(i).slice(0, 5), fits: (x) => isPair(x, "ab"), files: (x) => [...new Set([x.p, x.q])].filter(isFile), inside: "pairs" },
+  pairsBoth: { validator: v.union(...PAIRS), values: pairs, fits: (x) => isPair(x, "abc"), files: (x) => [x.p, x.q].filter(isFile), inside: "pairsBoth" },
+};
+KINDS.textOrFileIn = { validator: v.object({ f: v.union(v.string(), v.file()) }), values: KINDS.textIn!.values, fits: KINDS.textIn!.fits, files: (x) => [x.f].filter(isFile) };
+/** Types that take each other's values and read other references in them: a random pair is seldom one of these. */
+const NEAR: Record<string, readonly string[]> = {
+  string: ["textOrFile", "any"],
+  textOrFile: ["string", "any", "file"],
+  file: ["textOrFile", "any"],
+  textIn: ["textOrFileIn", "any"],
+  textOrFileIn: ["textIn", "any", "fileIn"],
+  fileIn: ["textOrFileIn", "any"],
+  any: ["textOrFileIn", "textOrFile"],
+  pairs: ["pairsBoth", "any"],
+  pairsBoth: ["pairs", "any"],
 };
 const NAMES = ["a", "b"] as const;
 /** One variant: a kind per field (or none: the variant lacks it), and whether it is optional. */
@@ -64,7 +102,14 @@ const schemaOf = (variants: Array<{ tag: number; variant: Variant }>): SchemaDef
 const conflicts = (variants: readonly Variant[]) =>
   NAMES.some((n) => {
     const s = variants.map((x) => x[n] && KINDS[x[n]!.kind]!.strings);
-    return (s.includes("file") || s.includes("either")) && s.includes("text");
+    const inside = variants.map((x) => x[n] && KINDS[x[n]!.kind]!.inside);
+    const holdsFiles = variants.some((x) => x[n] && KINDS[x[n]!.kind]!.files && !KINDS[x[n]!.kind]!.strings);
+    return (
+      ((s.includes("file") || s.includes("either")) && s.includes("text")) ||
+      (inside.includes("text") && holdsFiles) ||
+      // Both unions in one field: the merged one counts the first's values as the second does (not refused).
+      (inside.includes("pairs") && inside.includes("pairsBoth"))
+    );
   });
 const plain = (d: Record<string, unknown>) => {
   const { _id, _creationTime, ...rest } = d;
@@ -185,9 +230,57 @@ describe("fields with several types: property", () => {
     expect(stored).toBeGreaterThan(1000);
   });
 
+  // What lets a change skip the documents: when the types alone say "the same", every value counts the same.
+  test("types said to read the same references do, over random types and their values", () => {
+    const FILES = ["_storage_01ARZ3NDEKTSV4RRFFQ69G5FAV", "_storage_01ARZ3NDEKTSV4RRFFQ69G5FAW"];
+    const r = prng(77);
+    const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(r() * xs.length)]!;
+    const type = (depth: number): GenericValidator => {
+      const k = pick(depth ? ["file", "file", "string", "number", "any", "object", "object", "array", "record", "union", "union"] : ["file", "file", "string", "number", "any"]);
+      if (k === "object") return v.object(Object.fromEntries(["p", "q"].filter(() => r() < 0.7).map((f) => [f, r() < 0.3 ? v.optional(type(depth - 1)) : type(depth - 1)])));
+      if (k === "array") return v.array(type(depth - 1));
+      if (k === "record") return v.record(type(depth - 1));
+      if (k === "union") return v.union(type(depth - 1), type(depth - 1), ...(r() < 0.4 ? [type(depth - 1)] : []));
+      return (v as any)[k]();
+    };
+    // A value of the type, as a write takes it: a plain `v.file()` holds a stored file's id, never other text.
+    const value = (s: any, inUnion = false): unknown => {
+      switch (s.kind) {
+        case "file": return inUnion && r() < 0.2 ? "text" : pick(FILES);
+        case "string": return r() < 0.6 ? pick(FILES) : "text";
+        case "number": return 7;
+        case "any": return r() < 0.3 ? pick(FILES) : value(type(2).shape, true);
+        case "array": return Array.from({ length: Math.floor(r() * 3) }, () => value(s.item, inUnion));
+        case "record": return Object.fromEntries(["p", "q", "z"].filter(() => r() < 0.6).map((k) => [k, value(s.value, inUnion)]));
+        case "union": return value(pick(s.members), true);
+        default: return Object.fromEntries(Object.entries<any>(s.fields).filter(([, f]) => !f.optional || r() < 0.6).map(([k, f]) => [k, value(f.shape, inUnion)]));
+      }
+    };
+    const seen = { same: 0, sameWithFiles: 0, differ: 0, differShown: 0 };
+    for (let i = 0; i < 6000; i++) {
+      const from = type(3).shape;
+      // Mostly a relative of the first type: two unrelated ones seldom read the same references.
+      const other = type(2);
+      const to = pick([from, { kind: "union", members: [from, other.shape] }, { kind: "union", members: [from, ...(from.kind === "union" ? from.members.slice(1) : [])] }, other.shape] as const) as typeof from;
+      const differ = fileRefsMayDiffer(from, to);
+      let shown = false;
+      for (let k = 0; k < 12; k++) {
+        const x = value(from);
+        const [a, b] = [from, to].map((s) => collectFiles(s, x).sort());
+        if (!differ) expect({ from, to, x, refs: b }).toEqual({ from, to, x, refs: a });
+        shown ||= a!.join() !== b!.join();
+      }
+      if (differ) seen.differ++, (seen.differShown += shown ? 1 : 0);
+      else seen.same++, (seen.sameWithFiles += JSON.stringify(from).includes('"file"') && JSON.stringify(from) !== JSON.stringify(to) ? 1 : 0);
+    }
+    expect(seen.sameWithFiles).toBeGreaterThan(300);
+    // Hardly ever a false alarm.
+    expect(seen.differShown / seen.differ).toBeGreaterThan(0.7);
+  });
+
   test("a change of types keeps every document and refcount, or is refused", () => {
     const seen = { kept: 0, refused: 0, addedInPlace: 0, typesChanged: 0 };
-    for (let seed = 5000; seed < 5800; seed++) {
+    for (let seed = 5000; seed < 6200; seed++) {
       const w = world(seed);
       const before = w.variants(1 + Math.floor(w.r() * 3));
       const old = schemaOf(before.map((variant, tag) => ({ tag, variant })));
@@ -202,8 +295,9 @@ describe("fields with several types: property", () => {
         for (const x of after) {
           x.variant = { ...x.variant };
           for (const n of NAMES)
-            if (x.variant[n] && w.r() < 0.3) {
-              x.variant[n] = { kind: w.pick(Object.keys(KINDS)), optional: x.variant[n]!.optional };
+            if (x.variant[n] && w.r() < 0.5) {
+              const near = w.r() < 0.8 ? NEAR[x.variant[n]!.kind] : undefined;
+              x.variant[n] = { kind: w.pick(near ?? Object.keys(KINDS)), optional: x.variant[n]!.optional };
               retyped = true;
             }
         }
@@ -232,6 +326,10 @@ describe("fields with several types: property", () => {
           const x = after.find((y) => y.tag === d.variant)!.variant;
           for (const [n, value] of Object.entries(d.fields)) expect(KINDS[x[n as "a"]!.kind]!.fits(value, ids)).toBe(true);
         }
+        // The counts are those of the new types too. Checked before the deletes, which stop at 0 and hide one too many.
+        const now = new Map(after.map((x) => [x.tag, x.variant]));
+        const counted = (f: string) => refsOf(Array.from({ length: before.length + 1 }, (_, tag) => now.get(tag)!), docs, f);
+        expect({ seed, refs: ids.files.map((f) => w.store.get(f)!.refcount) }).toEqual({ seed, refs: ids.files.map(counted) });
         mutate(live, (db) => db.query("t").collect().forEach((d: any) => db.delete(d._id)));
         expect(ids.files.map((f) => w.store.get(f)!.refcount)).toEqual([0, 0]);
       } else {

@@ -36,7 +36,7 @@ import {
 } from "./ddl.ts";
 import { STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
 import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
-import { collectFiles, shapeHasFiles, textReadAsFile } from "./files.ts";
+import { collectFiles, fileRefsMayDiffer, shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamilySql } from "./replica.ts";
@@ -184,6 +184,8 @@ type IntrospectedTable = {
 export type Introspection = {
   tables: Map<string, IntrospectedTable>;
   stored: SchemaManifest | undefined;
+  /** What the schema said of the tables it no longer has, whose data is kept (`DROPPED_TABLES_META`). */
+  dropped: Readonly<Record<string, TableManifest>>;
   /** `_ember_meta.storage` (storage.ts), undefined when absent or blank. */
   storageMarker: string | undefined;
 };
@@ -226,7 +228,7 @@ export function introspect(driver: SqlDriver): Introspection {
     }
   }
   const hasMeta = master.some((m) => m.name === "_ember_meta");
-  return { tables, stored: readStoredManifest(driver, hasMeta), storageMarker: hasMeta ? readStorageMarker(driver) : undefined };
+  return { tables, stored: readStoredManifest(driver, hasMeta), dropped: hasMeta ? readDroppedTables(driver) : {}, storageMarker: hasMeta ? readStorageMarker(driver) : undefined };
 }
 
 function readStorageMarker(driver: SqlDriver): string | undefined {
@@ -238,6 +240,23 @@ function readStoredManifest(driver: SqlDriver, hasMeta: boolean): SchemaManifest
   if (!hasMeta) return undefined;
   const row = rows(driver, `SELECT value FROM "_ember_meta" WHERE key = 'manifest'`)[0];
   return row ? (JSON.parse(String(row.value)) as SchemaManifest) : undefined;
+}
+
+/**
+ * `_ember_meta` key: `{ table: TableManifest }` of the tables removed from the schema with their data kept. The manifest
+ * no longer names them, and what their documents' file references were counted with is needed if they come back.
+ */
+export const DROPPED_TABLES_META = "dropped_tables";
+
+function readDroppedTables(driver: SqlDriver): Record<string, TableManifest> {
+  const row = rows(driver, `SELECT value FROM "_ember_meta" WHERE key = ?`, DROPPED_TABLES_META)[0];
+  return row ? (JSON.parse(String(row.value)) as Record<string, TableManifest>) : {};
+}
+
+/** The dropped tables once `next` applies: those it leaves out as the schema before it had them, never one it has. */
+function droppedTables(driver: SqlDriver, next: SchemaManifest): Record<string, TableManifest> {
+  const kept = { ...readDroppedTables(driver), ...readStoredManifest(driver, true)?.tables };
+  return Object.fromEntries(Object.entries(kept).filter(([table]) => !Object.hasOwn(next.tables, table)));
 }
 
 export function storedVersion(driver: SqlDriver): string | null {
@@ -312,6 +331,11 @@ export type PlanOptions = {
    * the same as without `.e2ee()` guards relaxed. A relaxed refusal stays in the plan as a `noop` with its `e2ee`.
    */
   e2eeAllow?: E2eeAllow;
+  /**
+   * Whether this database counts its documents' file references (`_files`): default true. A local replica does not (the
+   * server's counts are the ones that matter), so a type change is never refused there for what it does to them.
+   */
+  countsFiles?: boolean;
 };
 
 /** `_ember_meta` key: JSON array of the tables pinned to classic storage (an import put foreign ids in them). */
@@ -373,7 +397,7 @@ export function planMigration(driver: SqlDriver, next: SchemaManifest, kinds: Re
       steps.push({ op: "refuse", table, reason: `${table} becomes .replicated() but this shard (${opts.shard}, not ${REPLICATED_SOURCE}) has documents of its own; move them to ${REPLICATED_SOURCE} or delete them (a data migration), then deploy again` });
       continue;
     }
-    steps.push(...planTable(driver, table, t, have, prev, kinds, compact, format, tableOfId, target, opts.e2eeAllow));
+    steps.push(...planTable(driver, table, t, have, prev, kinds, compact, format, tableOfId, target, opts.e2eeAllow, opts.countsFiles === false ? undefined : (prev ?? cur.dropped[table])));
   }
   for (const [table] of cur.tables) {
     if (!(table in next.tables)) steps.push({ op: "keepTable", table, reason: "table removed from the schema; its data is kept" });
@@ -409,9 +433,9 @@ function idResolver(driver: SqlDriver, next: SchemaManifest): (id: string) => st
 /**
  * The most documents the union tables' row check reads (docs/design/union-tables.md "Migration planner"). It runs in
  * the deploy's preflight and again when the shard boots on the new schema, where it shares the Durable Object's CPU
- * budget with everything else the boot does: about 1.7 µs a document on SQLite, so 100,000 documents is a fraction of
- * a second, while 10M would be seconds and could fail the boot on every wake. Past it, the change is refused before
- * reading any document.
+ * budget with everything else the boot does: from about 2 µs for a small document to 26 µs for one with 10 KB of JSON
+ * (Node's SQLite), so 100,000 documents take from a fraction of a second to a few seconds, while 10M could fail the
+ * boot on every wake. Past it, the change is refused before reading any document.
  */
 const VARIANT_CHECK_MAX_ROWS = 100_000;
 
@@ -435,11 +459,14 @@ function countOutsideVariants(
 /** Whether the table has more documents than a row check reads (found by offset, without a scan). */
 const overBound = (driver: SqlDriver, table: string): boolean => rows(driver, `SELECT 1 AS x FROM ${q(table)} LIMIT 1 OFFSET ${VARIANT_CHECK_MAX_ROWS}`).length > 0;
 
-/** Stored documents (their fields, decoded with the previous manifest's layout) for which `test` holds. */
-function countStored(driver: SqlDriver, table: string, prev: TableManifest, have: IntrospectedTable, test: (fields: Record<string, unknown>) => boolean): number {
+/**
+ * Stored documents (decoded with the previous manifest's layout) for which `test` holds. `only`: the fields `test`
+ * reads, so that a document's other columns, and its `_json` when those are all in columns, are not read.
+ */
+function countStored(driver: SqlDriver, table: string, prev: TableManifest, have: IntrospectedTable, test: (fields: Record<string, unknown>) => boolean, only?: readonly string[]): number {
   const stored = tableLayout(table, prev);
-  const { layout } = projectLayout(stored, Object.keys(stored.document.fields).filter((f) => !stored.column(f) || have.columns.has(f)));
-  const cols = ["_rowid", ...layout.dataColumns].map(q).join(", ");
+  const { layout, select } = projectLayout(stored, (only ?? Object.keys(stored.document.fields)).filter((f) => !stored.column(f) || have.columns.has(f)));
+  const cols = `"_rowid", ${select}`;
   let n = 0;
   for (let cursor = Number.MIN_SAFE_INTEGER; ; ) {
     const batch = rows(driver, `SELECT ${cols} FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT 1000`, cursor);
@@ -465,6 +492,8 @@ function planTable(
   /** A `.replicated()` table in a shard that only holds a copy of it. */
   replicatedCopy = false,
   e2eeAllow?: E2eeAllow,
+  /** The table's manifest its documents' file references were counted with (`prev`, or from before it was dropped). */
+  countedAs?: TableManifest,
 ): MigrationStep[] {
   const layout = tableLayout(table, t);
   const refuse: MigrationStep[] = [];
@@ -498,11 +527,11 @@ function planTable(
   // A union table's merged field that gains or loses a type and with it its storage (docs/design/union-tables.md "A
   // field that gains or loses a type"): its values would have to be moved, which no schema change does.
   const typeMove = (field: string, pf: FieldShape, f: FieldShape, gains: boolean) => {
-    const stored = (x: FieldShape) => {
-      const c = columnSpecFor(x);
+    const stored = (l: Layout) => {
+      const c = l.column(field)?.spec;
       return c ? `a ${c.nullable ? "nullable " : ""}${c.cls} column` : "JSON";
     };
-    const reason = `field ${field} ${gains ? "gains" : "loses"} a type and moves from ${stored(pf)} to ${stored(f)}`;
+    const reason = `field ${field} ${gains ? "gains" : "loses"} a type and moves from ${stored(tableLayout(table, prev!))} to ${stored(layout)}`;
     if (!have.hasData || replica) {
       rebuild ??= reason;
       return;
@@ -659,9 +688,8 @@ function planTable(
   const prevDoc = prevStored;
   // Union tables (docs/design/union-tables.md): fields narrowed in place, left to the variants' check below.
   const union = !!(prev?.variants || t.variants);
+  const prevLayout = prev && tableLayout(table, prev);
   const narrowed: string[] = [];
-  // Fields changed in place whose file references may read differently with the new type: compared document by document.
-  const refsMayDiffer: string[] = [];
   for (const [field, f] of Object.entries(doc.fields)) {
     const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
@@ -676,22 +704,23 @@ function planTable(
         continue;
       }
     } else if (pf && !same(pf, f)) {
-      if (union && layoutKey(pf) !== layoutKey(f) && same(storageShape(pf.shape), storageShape(f.shape))) {
+      // A union table's field past the columns' cap is in `_json` whatever its type, so its type may change in place.
+      const [was, now] = union ? [prevLayout!.column(field) ? layoutKey(pf) : "json", col ? layoutKey(f) : "json"] : [layoutKey(pf), layoutKey(f)];
+      if (union && was !== now && same(storageShape(pf.shape), storageShape(f.shape))) {
         // A union table's merged field changes storage only because its optionality did: a variant added without it
         // (or declaring it optional), or the last variant without it removed.
-        variantMove(field, layoutKey(f) === "json");
+        variantMove(field, now === "json");
         continue;
       }
-      if (union && layoutKey(pf) !== layoutKey(f) && (shapeAccepts(pf.shape, f.shape) || shapeAccepts(f.shape, pf.shape))) {
+      if (union && was !== now && (shapeAccepts(pf.shape, f.shape) || shapeAccepts(f.shape, pf.shape))) {
         typeMove(field, pf, f, shapeAccepts(pf.shape, f.shape));
         continue;
       }
-      if (layoutKey(pf) === layoutKey(f) && (textReadAsFile(pf.shape, f.shape) ?? textReadAsFile(f.shape, pf.shape)) !== undefined) refsMayDiffer.push(field);
-      const relaxOnly = same(pf.shape, f.shape) && !pf.optional && f.optional && layoutKey(pf) === layoutKey(f);
+      const relaxOnly = same(pf.shape, f.shape) && !pf.optional && f.optional && was === now;
       // Widened in place (same storage): every stored value is still valid, nothing to move.
-      const widened = !relaxOnly && (!pf.optional || f.optional) && layoutKey(pf) === layoutKey(f) && shapeAccepts(pf.shape, f.shape);
+      const widened = !relaxOnly && (!pf.optional || f.optional) && was === now && shapeAccepts(pf.shape, f.shape);
       // Made required in place (same storage, same or wider shape): fine once every document has the field.
-      const required = !relaxOnly && !widened && pf.optional && !f.optional && layoutKey(pf) === layoutKey(f) && shapeAccepts(pf.shape, f.shape);
+      const required = !relaxOnly && !widened && pf.optional && !f.optional && was === now && shapeAccepts(pf.shape, f.shape);
       if (relaxOnly) notes.push({ op: "noop", table, field, reason: `${field} becomes optional` });
       else if (widened) notes.push({ op: "noop", table, field, reason: `${field} is widened (stored values stay valid)` });
       else if (required) {
@@ -706,13 +735,12 @@ function planTable(
           continue;
         }
         notes.push({ op: "noop", table, field, reason: `${field} becomes required (every document has it)` });
-      } else if (union && layoutKey(pf) === layoutKey(f) && ((isLiteralSet(storageShape(pf.shape)) && isLiteralSet(storageShape(f.shape))) || shapeAccepts(f.shape, pf.shape))) {
+      } else if (union && was === now && ((isLiteralSet(storageShape(pf.shape)) && isLiteralSet(storageShape(f.shape))) || shapeAccepts(f.shape, pf.shape))) {
         // A union table's merged field narrowed in place (a variant removed, with its literal or its type): what each
         // stored document holds is checked below, against the new variants (a document matching one fits every merged
         // field, stored as it is). Any other change (a string becoming an id or a file, an id of another table) is a
         // type change, as on an object table.
         narrowed.push(field);
-        if (!refsMayDiffer.includes(field) && (shapeHasFiles(pf.shape) || shapeHasFiles(f.shape))) refsMayDiffer.push(field);
       } else typeChange(field, `field ${field} changes type`);
     }
     if (col) {
@@ -769,13 +797,18 @@ function planTable(
 
   // File references (files.ts `collectFiles`) are counted with the document's type as each write commits. A type change
   // that reads other references in the same bytes would leave those counts wrong: a file released while a document
-  // points at it, or never released.
-  if (prevDoc && refsMayDiffer.length && have.hasData && !refuse.length) {
+  // points at it, or never released. Checked whatever else is refused: a flag may lift that (`e2eeAllow`, below).
+  const countedDoc = countedAs && storedDocument(countedAs.document, countedAs.e2ee);
+  const refsMayDiffer = Object.keys(doc.fields).filter((k) => {
+    const [pf, f] = [countedDoc && Object.hasOwn(countedDoc.fields, k) ? countedDoc.fields[k]! : undefined, doc.fields[k]!];
+    return pf !== undefined && fileRefsMayDiffer(pf.shape, f.shape);
+  });
+  if (countedAs && countedDoc && refsMayDiffer.length && have.hasData) {
     const names = refsMayDiffer.join(", ");
     const pick = (d: ObjectShape): ObjectShape => ({ kind: "object", fields: Object.fromEntries(refsMayDiffer.map((k) => [k, d.fields[k]!])) });
-    const [was, now] = [pick(prevDoc), pick(doc)];
+    const [was, now] = [pick(countedDoc), pick(doc)];
     const refs = (shape: ObjectShape, fields: Record<string, unknown>) => collectFiles(shape, fields).sort().join("\n");
-    const n = overBound(driver, table) ? undefined : countStored(driver, table, prev!, have, (fields) => refs(was, fields) !== refs(now, fields));
+    const n = overBound(driver, table) ? undefined : countStored(driver, table, countedAs, have, (fields) => refs(was, fields) !== refs(now, fields), refsMayDiffer);
     if (n !== 0 && replica) rebuild ??= `the file references of ${names} may read differently with the new type (replica: refilled by a resync)`;
     else if (n === undefined) refuse.push({ op: "refuse", table, field: refsMayDiffer[0]!, reason: `the file references of ${names} may read differently with the new type and the table has more than ${VARIANT_CHECK_MAX_ROWS} documents, too many to check while deploying (add a new field for the v.file() values instead)` });
     else if (n) refuse.push({ op: "refuse", table, field: refsMayDiffer[0]!, reason: `${n} document(s) hold text in ${names} that is a v.file() reference with one of the two types and not with the other, so the files' reference counts would be wrong (add a new field for the v.file() values, or rewrite those documents first)` });
@@ -887,8 +920,11 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
     }
     const put = (key: string, value: string) =>
       driver.exec(`INSERT INTO "_ember_meta" ("key", "value") VALUES (?, ?) ON CONFLICT ("key") DO UPDATE SET "value" = excluded."value"`, key, value);
+    // Written only when it changes: most schemas never drop a table.
+    const [was, dropped] = [JSON.stringify(readDroppedTables(driver)), JSON.stringify(droppedTables(driver, next))];
     put("manifest", JSON.stringify(next));
     put("version", next.version);
+    if (dropped !== was) put(DROPPED_TABLES_META, dropped);
     // Format 3 tables: older runtimes must refuse the shard (storage.ts), from the same transaction that creates them.
     if (plan.steps.some((s) => (s.op === "createTable" || s.op === "rebuildTable") && s.compact === 3)) put("storage", STORAGE_FORMAT_V3);
   });

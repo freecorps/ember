@@ -240,6 +240,8 @@ export interface Pipeline {
   parents: Set<string>;
   parentShard: Map<string, Map<string, string | null>>;
   route(table: string, raw: Record<string, unknown>): Routed;
+  /** What to warn about the rows routed so far whose variant the source does not tell (`convertRow`): field and count. */
+  unsure(table: string): string[];
 }
 
 export function documentShape(m: SchemaManifest, table: string): ObjectShape {
@@ -276,15 +278,30 @@ const conversionShape = (m: SchemaManifest, table: string): ObjectShape => {
 /**
  * A snapshot row as the Ember document `config.transform` gets. A union table's is converted with the first variant it
  * then matches: the export writes an int64 as a string and bytes as base64, so with the merged field (`int64 | string`)
- * one variant's `"7"` could become the other's `7n`. A row that matches none goes through the merged document.
+ * one variant's `"7"` could become the other's `7n`. A row that matches none goes through the merged document. Without a
+ * discriminator a row may match several that read a field in different ways: the snapshot does not say which one it
+ * was, so the first is taken and `unsure` is told the field.
  */
-function convertRow(m: SchemaManifest, table: string, raw: Record<string, unknown>, tableOfId?: (id: string) => string | undefined): Record<string, unknown> {
+function convertRow(
+  m: SchemaManifest,
+  table: string,
+  raw: Record<string, unknown>,
+  tableOfId?: (id: string) => string | undefined,
+  unsure?: (field: string) => void,
+): Record<string, unknown> {
   const { _id: _i, _creationTime: _c, ...rest } = raw;
+  let first: Record<string, unknown> | undefined;
+  const differ = new Set<string>();
   for (const variant of m.tables[table]!.variants ?? []) {
     const fields = fromConvexJson(variant, rest) as Record<string, unknown>;
-    if (validate(variant, fields, tableOfId ? { tableOfId } : {}).ok) return { ...raw, ...fields };
+    if (!validate(variant, fields, tableOfId ? { tableOfId } : {}).ok) continue;
+    if (!first) {
+      first = fields;
+      if (!unsure) break;
+    } else for (const k of Object.keys(first)) if (encodeJson(first[k]) !== encodeJson(fields[k])) differ.add(k);
   }
-  return fromConvexJson(conversionShape(m, table), raw) as Record<string, unknown>;
+  for (const k of differ) unsure?.(k);
+  return first ? { ...raw, ...first } : (fromConvexJson(conversionShape(m, table), raw) as Record<string, unknown>);
 }
 
 /** The tables a field's ids belong to: one, or several in a union (a union table's variants included). */
@@ -317,15 +334,24 @@ export function makePipeline(m: SchemaManifest, config: ImportConfig, tables: st
   for (const t of [...tables].sort()) visit(t, []);
   const parents = new Set([...via.values()].flatMap((v) => v.parents));
   const parentShard = new Map<string, Map<string, string | null>>([...parents].map((p) => [p, new Map()]));
+  const unsure = new Map<string, Map<string, number>>();
   return {
     order,
     parents,
     parentShard,
+    unsure: (table) =>
+      [...(unsure.get(table) ?? [])].map(
+        ([field, n]) => `${table}.${field}: ${n} document(s) match several variants that read it as different types; the first of them was used (give the variants a discriminator, or set the type in config.transform)`,
+      ),
     route(table, raw) {
       // Converted with the plaintext fields and `_e2ee`/`_bi_*` (`conversionShape`): an `.e2ee()` table's `_e2ee` has
       // bytes (`wk`, `iv`, `ct`, `kc`) to decode from base64, and covered fields in clear keep their types for the
       // transform. The stored shape still decides files and the final check.
-      const converted = convertRow(m, table, raw, tableOfId) as ImportDoc;
+      const converted = convertRow(m, table, raw, tableOfId, (field) => {
+        let fields = unsure.get(table);
+        if (!fields) unsure.set(table, (fields = new Map()));
+        fields.set(field, (fields.get(field) ?? 0) + 1);
+      }) as ImportDoc;
       const doc = config.transform ? config.transform(table, converted) : converted;
       let shard: string | null;
       let why: Routed["why"];
@@ -654,6 +680,10 @@ export async function importConvex(o: ConvexImportOptions): Promise<ConvexImport
             break;
           }
         }
+      }
+      for (const w of pipe.unsure(table)) {
+        warnings.push(w);
+        log(`warning: ${w}`);
       }
       if (interrupted) {
         // As a crash would leave it: the state file points at the last checkpoint.

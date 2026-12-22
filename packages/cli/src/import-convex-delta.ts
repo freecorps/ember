@@ -295,6 +295,10 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
     const tables = Object.keys(manifest.tables).filter((t) => !t.includes("$") && !skip.has(t) && (!remote || remote.includes(t))).sort();
     for (const t of remote ?? []) if (!t.startsWith("_") && !manifest.tables[t] && !skip.has(t)) log(`warning: table ${t} of the deployment is not in ember/schema.ts: not imported`);
     const pipe = makePipeline(manifest, config, tables, store);
+    const told = new Set<string>();
+    const warnUnsure = (table: string) => {
+      for (const w of pipe.unsure(table)) if (!told.has(w)) log(`warning: ${w}`), told.add(w);
+    };
     const numbers: Record<string, string> = JSON.parse(getMeta("numbers") ?? "{}");
     const foreign = (): ForeignIds => ({ convex: { ...numbers } });
     const learn = (table: string, id: unknown): boolean => {
@@ -360,6 +364,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
         db.prepare(`DELETE FROM meta WHERE key = 'table_cursor'`).run();
         setMeta("table_index", String(i + 1));
         log(`${table}: snapshot imported`);
+        warnUnsure(table);
       }
       await up.finish();
       setMeta("cursor", snapshot);
@@ -407,6 +412,7 @@ export async function importConvexDeltas(o: ConvexDeltaOptions): Promise<ConvexD
       await up.finish();
       report.deltas.rounds++;
       log(`deltas: round ${report.deltas.rounds}, cursor ${cursor}`);
+      for (const table of pipe.order) warnUnsure(table);
       if (!o.watch || o.signal?.aborted || (o.maxRounds !== undefined && report.deltas.rounds >= o.maxRounds)) break;
       await sleep(o.intervalMs ?? 5000, o.signal);
       if (o.signal?.aborted) break;

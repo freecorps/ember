@@ -6,8 +6,9 @@
 import { describe, expect, test } from "vitest";
 import type { GenericValidator } from "@freecorps/ember-values";
 import { createNodeSqliteDriver } from "../src/testing.ts";
-import { createEngine, defineSchema, defineShard, defineTable, FileStore, mergeVariants, mutationGeneric, v, type Doc, type EmberError, type SchemaDefinition } from "../src/index.ts";
-import { textReadAsFile } from "../src/files.ts";
+import { createEngine, defineSchema, defineShard, defineTable, FileStore, mergeVariants, mutationGeneric, v, type Doc, type EmberError, type GenericTables, type SchemaDefinition } from "../src/index.ts";
+import { fileRefsMayDiffer, textReadAsFile } from "../src/files.ts";
+import { prepareLocalDatabase } from "../src/local.ts";
 import { addFile, fresh, schema } from "./fixtures.ts";
 
 type Fields = Record<string, GenericValidator>;
@@ -136,6 +137,8 @@ describe("fields with several types: v.file()", () => {
     ["text at another key", v.object({ src: v.file() }), v.object({ url: v.string() }), null],
     ["text at another depth", v.array(v.file()), v.string(), null],
     ["text the variant counts itself", v.union(v.file(), v.string()), v.file(), null],
+    ["any the variant counts itself", v.union(v.file(), v.any()), v.file(), null],
+    ["any that holds one deeper", v.object({ src: v.file() }), v.union(v.file(), v.any()), "x"],
   ];
   for (const [name, file, other, path] of cases) {
     test(`beside ${name}: ${path === null ? "allowed" : `refused at ${path}`}`, () => {
@@ -148,7 +151,8 @@ describe("fields with several types: v.file()", () => {
   }
 
   test("a third variant with the first one's type is not in conflict with it", () => {
-    const loose = v.union(v.file(), v.any());
+    // In conflict with itself, were it compared: its `any` may hold text where its object has a file.
+    const loose = v.union(v.file(), v.any(), v.object({ src: v.file() }));
     expect(code(() => schemaOf({ x: v.array(v.file()) }, { x: v.number() }, { x: v.array(v.file()) }))).toBe("ok");
     expect(textReadAsFile(loose.shape, loose.shape)).toBe("");
     expect(code(() => schemaOf({ x: loose }, { x: loose }))).toBe("ok");
@@ -285,6 +289,84 @@ describe("fields with several types: the migration planner", () => {
       expect(s.migrate(of(v.any()))).toBe("ok");
     });
   }
+
+  // No new file position, but a member that counts two of them at once: `collectFiles` takes the most any member counts.
+  test("a member that counts more references of the same value: refused with a count", () => {
+    const [a, b, c] = ([["file", "string"], ["string", "file"], ["file", "file"]] as const).map(([p, q], i) => v.object({ k: v.literal("abc"[i]!), p: v[p](), q: v[q]() }));
+    const of = (...m: GenericValidator[]) => defineSchema({ tables: { users, teams, t: defineTable({ x: v.union(...(m as [GenericValidator])) } as any) } });
+    const s = shard(of(a!, b!));
+    const file = addFile(s.driver);
+    const refs = () => FileStore.ofDriver(s.driver, { shard: () => "org:a" }).get(file)!.refcount;
+    const twice = s.insert("t", { x: { k: "a", p: file, q: file } });
+    s.insert("t", { x: { k: "a", p: file, q: "text" } });
+    expect(refs()).toBe(2);
+    const refused = s.migrate(of(a!, b!, c!));
+    s.run((db) => db.delete(twice));
+    // Accepted, the delete released both of the first document's positions: the second one's file was then collected.
+    expect(refs()).toBe(1);
+    expect(refused).toMatch(/^MigrationRefused: .*1 document\(s\) hold text in x that is a v\.file\(\) reference/s);
+    expect(s.migrate(of(a!, b!, c!))).toBe("ok");
+  });
+
+  const pair = (p: GenericValidator, q: GenericValidator) => v.object({ p, q });
+  const reads: Array<[string, GenericValidator, GenericValidator, boolean]> = [
+    ["a file field beside the one there is", v.object({ f: v.file() }), v.object({ f: v.file(), thumb: v.optional(v.file()) }), false],
+    ["a field that is no file", v.array(v.object({ f: v.file() })), v.array(v.object({ f: v.file(), name: v.optional(v.string()) })), false],
+    ["null beside a file", v.file(), v.nullable(v.file()), false],
+    ["a member with its own file position", v.object({ f: v.file() }), v.union(v.object({ f: v.file() }), v.object({ g: v.file() })), false],
+    ["a member that repeats a position", v.union(pair(v.file(), v.string()), pair(v.string(), v.file())), v.union(pair(v.string(), v.file()), pair(v.file(), v.string()), v.object({ p: v.file() })), false],
+    ["a record over the object's file", v.object({ f: v.file() }), v.union(v.object({ f: v.file() }), v.record(v.file())), true],
+    ["text that becomes a file or text", v.string(), v.union(v.string(), v.file()), true],
+    ["a number that becomes a file or a number", v.number(), v.union(v.number(), v.file()), false],
+    ["a union that becomes a plain file", v.nullable(v.file()), v.file(), true],
+    ["a file under any", v.array(v.file()), v.any(), true],
+    ["any beside a file", v.any(), v.union(v.file(), v.any()), true],
+  ];
+  for (const [name, from, to, differ] of reads) test(`the documents are compared only when they may differ: ${name}: ${differ}`, () => expect(fileRefsMayDiffer(from.shape, to.shape)).toBe(differ));
+
+  test("a table removed with its data kept, then added back with a type that reads more references: refused", () => {
+    const of = (x?: GenericValidator) => defineSchema({ tables: (x ? { users, teams, t: defineTable({ x, cover: v.optional(v.file()) }) } : { users, teams }) as GenericTables });
+    const s = shard(of(v.string()));
+    const file = addFile(s.driver);
+    s.insert("t", { x: "hello", cover: file });
+    s.insert("t", { x: file });
+    const kept = () => Object.keys(JSON.parse(String(s.driver.exec(`SELECT value FROM "_ember_meta" WHERE key = 'dropped_tables'`).rows[0]?.value ?? "null")) ?? {});
+    expect(kept()).toEqual([]);
+    expect(s.migrate(of())).toBe("ok");
+    expect(kept()).toEqual(["t"]);
+    // Still known after a deploy that does not bring it back.
+    expect(s.migrate(defineSchema({ tables: { users } }))).toBe("ok");
+    expect(kept()).toEqual(["t", "teams"]);
+    expect(s.migrate(of(v.union(v.string(), v.file())))).toMatch(/1 document\(s\) hold text in x that is a v\.file\(\) reference/);
+    expect(s.migrate(of(v.string()))).toBe("ok");
+    expect(kept()).toEqual([]);
+    expect(FileStore.ofDriver(s.driver, { shard: () => "org:a" }).get(file)!.refcount).toBe(1);
+  });
+
+  test("a local replica counts no references: it is not emptied for what a change does to them", () => {
+    const of = (x: GenericValidator) => defineSchema({ tables: { users, teams, t: defineTable({ x } as any) } });
+    const s = shard(of(v.string()));
+    s.insert("t", { x: FILE });
+    const next = of(v.union(v.string(), v.file()));
+    expect(createEngine({ schema: next, driver: s.driver }).planMigration().ok).toBe(false);
+    expect(prepareLocalDatabase(s.driver, next)).toEqual({ reset: false });
+    expect(s.driver.exec(`SELECT "x" FROM "t"`).rows).toEqual([{ x: FILE }]);
+  });
+
+  test("past the columns' cap a field is in JSON whatever its type: it changes in place, both ways", () => {
+    const many = Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`c${i}`, v.string()]));
+    const values = Object.fromEntries(Object.keys(many).map((k) => [k, "a"]));
+    const [one, two] = [schemaOf({ ...many, x: v.optional(v.string()) }), schemaOf({ ...many, x: v.optional(v.string()) }, { ...many, x: v.number() })];
+    const s = shard(one);
+    s.insert("t", { kind: "v0", ...values, x: "7" });
+    expect(s.migrate(two)).toBe("ok");
+    s.insert("t", { kind: "v1", ...values, x: 7 });
+    expect(s.all().map((d: any) => d.x)).toEqual(["7", 7]);
+    expect(s.migrate(one)).toMatch(/1 document\(s\) match none of the new ones/);
+    s.run((db) => db.query("t").collect().filter((d: any) => d.kind === "v1").forEach((d: any) => db.delete(d._id)));
+    expect(s.migrate(one)).toBe("ok");
+    expect(s.all().map((d: any) => d.x)).toEqual(["7"]);
+  });
 
   test("v.file() removed from a union: a type change on an object table, checked by the documents on a union table", () => {
     const [both, text] = [v.union(v.string(), v.file()), v.string()];
