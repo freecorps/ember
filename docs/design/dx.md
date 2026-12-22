@@ -434,6 +434,49 @@ export const list = query({
 - Nested calls (`ctx.runQuery`) and HTTP run `authorize` followed by the handler, like a regular query.
 - **Per-user view over shared data** ("liked by me", read markers): the part everyone sees lives in a query without `ctx.auth`, and the per-user query calls it via `ctx.runQuery(api.feed.list, args)` and merges only the user's own data. On a commit, the shard runs the list once and serves the other nested calls from a per-version memo (`NestedQueryMemo`): each user gets their own copy of the value (safe to mutate), the list's read set merges into each caller's, and the nested query's `authorize` still runs per user. A nested call that reads identity is not reused. Measured: 300 users, list of 50 + one join per user, 58.5 → 28.9 ms CPU per commit (`docs/spikes/local-bench/RESULTS.md`). `ember dev` displays `a shared ctx.runQuery reused N×` on the commit line and recommends this pattern in the warning for queries that read `ctx.auth`; the AI guide (`_generated/ai/guidelines.md`) does too.
 
+### 3.14 Due indexes: `.due()`
+
+✅ (#247, [due-indexes.md](due-indexes.md); contract in contracts.md "Due indexes".) What a row waits for (an expiry, a lease, a stuck job, a tenant's next digest) is declared on the index that a sweep would have scanned:
+
+```ts
+// schema.ts
+sessions: defineTable({ userId: v.id("users"), expiresAt: v.number() })
+  .index("by_expiresAt", ["expiresAt"])
+  .due("expiresAt", internal.sessions.expire),
+
+// sessions.ts
+export const expire = internalMutation({
+  args: dueArgs("sessions"),
+  handler: (ctx, { ids }) => {
+    for (const id of ids) ctx.db.delete(id);
+  },
+});
+```
+
+- **Typed end to end.** `field` must be a numeric field of that index, `where` takes exactly the index fields before it, and `ids` are `Id<"sessions">[]`. A handler of another table, a public mutation or a string is an error in `tsc` or codegen.
+- **The handler makes each row not due.** A row it leaves due is retried with backoff and then parked, so a mistake shows up in `ember dev`, `ember due ls` and the dashboard instead of looping.
+- **I/O goes in a job, and the row is leased to it:** `return { leaseJob: ctx.scheduler.runAfter(0, internal.files.process, { id }) }`. [`examples/files-auth-jobs`](../../examples/files-auth-jobs) does this for stuck uploads.
+
+**Use `now`, not `Date.now()`, for the next time.** On Cloudflare the clock does not move while a handler runs, so `Date.now()` equals `now`. A row moved to `Date.now()` is still due: it is charged, and it parks. A row that comes back every hour:
+
+```ts
+// schema.ts
+reports: defineTable({ nextRunAt: v.number() })
+  .index("by_nextRunAt", ["nextRunAt"])
+  .due("nextRunAt", internal.reports.run),
+
+// reports.ts
+export const run = internalMutation({
+  args: dueArgs("reports"),
+  handler: (ctx, { ids, now }) => {
+    // One hour after this delivery. With `Date.now()` alone the row would still be due.
+    for (const id of ids) ctx.db.patch(id, { nextRunAt: now + 3_600_000 });
+  },
+});
+```
+
+In `emberTest` the two clocks differ (`now` is the test's, `Date.now()` the host's), so the wrong version can pass there; the harness warns once when a handler writes one. For a schedule, `nextCronMatch(parseCron("0 9 * * *"), now, "UTC")` gives the next time, and a row that is days late gets one delivery, not one per day missed.
+
 ---
 
 ## 4. Comparison

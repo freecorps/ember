@@ -12,10 +12,10 @@
     "compact3": "c958bec2d1d6d586c882308d5fa9f9542a684d23c030c1f56f4765b38d5b98be"
   },
   "examples/files-auth-jobs": {
-    "hash": "b671ccb004e5b324e3a1824c9a35513ac30dae62d57d538f161193c83c85d32a",
-    "classic": "30bcb1c67de96721d256990f72f5969fb78ba8e8290c0b2085ea6b3e5bb06b2a",
-    "compact2": "121704dd9c8c514f0ad66615ac273981c20a4ce6338787cb1f1c90f70c99f8b4",
-    "compact3": "c04b18c6cb5a7dcabaf5e027ceb6ab180157dc072fbf54a28e4edde7cd63e9b0"
+    "hash": "d8a368b4f9ca71d11fe63b34acccea0ff0517b5b0d78cf2dcd25812a89461331",
+    "classic": "15044d254efa649e1665a3f577fccf4f35956be0390901c6be98c3d28c56a8f8",
+    "compact2": "909d8961fbbe055618b07aac8da2b2ec093d72cf463b2b3e7aa62e3066072b95",
+    "compact3": "b3925f3bcf6605dbc921158cf9d1b2e04e490258c930dac2df81f1a00fc18bef"
   },
   "examples/todo": {
     "hash": "40eb2bc55d6ce2829c7fb5914694009c1d2a7a20b5294a62f3e6212bc6ec7658",

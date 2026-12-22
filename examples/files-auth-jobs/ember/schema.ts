@@ -1,5 +1,9 @@
 import { defineSchema, defineShard, defineTable, v } from "@freecorps/ember-server";
+import { internal } from "./_generated/api";
 import { metadata } from "./_metadata";
+
+/** How long an upload may stay `processing` before its shard hands it to a new job. */
+export const STUCK_AFTER_MS = 5 * 60_000;
 
 export default defineSchema({
   // One shard per Better Auth organization (`org:<organizationId>`): its members, invitations and teams are replicated
@@ -25,6 +29,14 @@ export default defineSchema({
       error: v.optional(v.string()),
     })
       .index("by_user", ["userId"])
-      .index("by_status", ["status"]),
+      // A due index: an upload still `processing` 5 minutes after it was created wakes its shard, which hands it to
+      // `files.retry`. One that finished in time is outside `where`, so it wakes nothing. `batch: 1`: each upload gets a
+      // job and a lease of its own, so a file whose job keeps failing is charged alone.
+      .index("by_status", ["status"])
+      .due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS, batch: 1 })
+      // The number of uploads in each status, for the daily cron.
+      .aggregate("count_by_status", { by: ["status"], count: true }),
+    // One row per day, written by a cron (crons.ts).
+    uploadTotals: defineTable({ day: v.string(), processing: v.number(), ready: v.number(), failed: v.number() }).index("by_day", ["day"]),
   },
 });
