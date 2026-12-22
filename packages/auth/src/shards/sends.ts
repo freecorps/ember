@@ -9,16 +9,16 @@
  * two-factor) are called outside any transaction, so they are not wrapped.
  *
  * A wrapper holds no router: the open run's queue is found in `sendScope`, which the router enters for each run of a
- * transaction (and leaves before the run's sends go out). So one wrapper serves every shard of an isolate (the plugin's
- * options object is the app's, shared by them) and keeps none of them alive (Gitar on #376).
+ * transaction (and leaves before the run's sends go out), so it keeps no shard alive (Gitar on #376). The app's options
+ * are never written: each shard has its own view of them (`overlay.ts`, #497), which reads the callback at each send.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { BetterAuthOptions } from "better-auth";
+import { overlay } from "../overlay.ts";
 
 /** The open run's send queue (the router's `transaction`): a send called here is queued, not run. */
 export const sendScope = new AsyncLocalStorage<(send: () => Promise<unknown>) => void>();
 
-type Send = (...a: never[]) => unknown;
 /** The core callbacks: the option object that holds each one, by path in the options. */
 const CORE: ReadonlyArray<readonly [section: string, sub: string | null, name: string]> = [
   ["emailVerification", null, "sendVerificationEmail"],
@@ -27,45 +27,38 @@ const CORE: ReadonlyArray<readonly [section: string, sub: string | null, name: s
   ["user", "deleteUser", "sendDeleteAccountVerification"],
 ];
 
-/** Marks a wrapper, so a callback is wrapped once whatever the number of shards that wrap it. */
+/** Marks a wrapper, so a callback is wrapped once. */
 export const DEFERRED = Symbol.for("ember.auth.deferredSend");
 
-/** `fn`, queued in the open run of a transaction when it is called inside one (or `fn` itself, already wrapped). */
-function wrap(fn: unknown): Send | undefined {
-  if (typeof fn !== "function") return undefined;
-  if ((fn as { [DEFERRED]?: true })[DEFERRED]) return fn as Send;
-  const orig = fn as Send;
-  const w = function (this: unknown, ...a: never[]) {
+/**
+ * `fn`, a callback of the options `holder` (its `this`, as Better Auth calls it), queued in the open run of a transaction
+ * when it is called inside one (or `fn` itself: already wrapped, or no function).
+ */
+export function deferSend<F>(fn: F, holder: object): F {
+  if (typeof fn !== "function" || (fn as { [DEFERRED]?: true })[DEFERRED]) return fn;
+  const send = (...a: unknown[]): unknown => {
+    const run = () => Reflect.apply(fn, holder, a) as unknown;
     const queue = sendScope.getStore();
-    if (!queue) return orig.apply(this, a);
-    const self = this;
-    queue(async () => orig.apply(self, a));
+    if (!queue) return run();
+    queue(async () => run());
     return Promise.resolve();
   };
-  Object.defineProperty(w, DEFERRED, { value: true });
-  return w;
+  return Object.defineProperty(send, DEFERRED, { value: true }) as F;
 }
 
 /**
- * Wraps the send callbacks of the options an Auth shard hands to `betterAuth()`, before it does: Better Auth's context
- * then holds the wrappers (`test/node/send-sites.test.ts` checks the context's callbacks, and that without the wrap a
- * re-run sends twice). The core sections are replaced by copies (the sections are the app's, shared by every shard of an
- * isolate); the organization plugin's options are its closure's, wrapped in place (idempotent).
+ * Wraps the core send callbacks of the options an Auth shard hands to `betterAuth()`, before it does: Better Auth's
+ * context then holds the wrappers (`test/node/send-sites.test.ts` checks the context's callbacks, and that without the
+ * wrap a re-run sends twice). Each section becomes a view of the app's. The organization plugin's `sendInvitationEmail`
+ * is wrapped where Ember rebuilds that plugin (`options.ts` `rebuildOrganization`).
  */
 export function deferSends(options: BetterAuthOptions): void {
-  const o = options as unknown as Record<string, Record<string, unknown> | undefined>;
+  type Section = Record<string, unknown>;
+  const o = options as unknown as Record<string, Section | undefined>;
   for (const [section, sub, name] of CORE) {
     const sec = o[section];
-    const holder = sub ? (sec?.[sub] as Record<string, unknown> | undefined) : sec;
-    const w = wrap(holder?.[name]);
-    if (!sec || !holder || !w) continue;
-    const copy = { ...holder, [name]: w };
-    o[section] = sub ? { ...sec, [sub]: copy } : copy;
-  }
-  for (const p of options.plugins ?? []) {
-    if (p.id !== "organization") continue;
-    const po = (p as { options?: Record<string, unknown> }).options;
-    const w = po && wrap(po.sendInvitationEmail);
-    if (po && w) po.sendInvitationEmail = w;
+    if (!sec) continue;
+    const deferred = (h: Section): Section => overlay(h, { get [name]() { return deferSend(h[name], h); } });
+    o[section] = sub ? overlay(sec, { get [sub]() { const h = sec[sub] as Section | undefined; return h && deferred(h); } }) : deferred(sec);
   }
 }

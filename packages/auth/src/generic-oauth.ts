@@ -21,6 +21,7 @@ import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { genericOAuth, type GenericOAuthConfig, type GenericOAuthOptions } from "better-auth/plugins";
 import { currentFetchTimeoutMs, waitAtMost } from "./fetch-timeout.ts";
+import { overlay } from "./overlay.ts";
 
 /** The context fields genericOAuth's `init` sets and its hook reads. */
 type DiscoveryContext = {
@@ -93,7 +94,7 @@ async function discoverInBackground(options: GenericOAuthOptions, c: GenericOAut
       socialProviders: { value: [], writable: true },
       genericOAuthPendingDiscovery: { value: new Map(), writable: true },
     }) as DiscoveryContext;
-    const built = (await genericOAuth({ ...options, config: [c] }).init!(probe as unknown as Parameters<PluginInit>[0])) as
+    const built = (await genericOAuth(overlay(options, { config: [c] })).init!(probe as unknown as Parameters<PluginInit>[0])) as
       | { context?: Partial<DiscoveryContext> }
       | undefined;
     const provider = built?.context?.socialProviders?.find((p) => p.id === c.providerId);
@@ -110,7 +111,7 @@ export function deferGenericOAuthDiscovery(plugin: BetterAuthPlugin): BetterAuth
   const deferred = options.config.filter((c) => c.discoveryUrl);
   if (deferred.length === 0) return plugin;
   const original = plugin.init;
-  const withoutDiscovery = genericOAuth({ ...options, config: options.config.filter((c) => !c.discoveryUrl) });
+  const withoutDiscovery = genericOAuth(overlay(options, { config: options.config.filter((c) => !c.discoveryUrl) }));
 
   type InitContext = Parameters<PluginInit>[0];
   const init = async (ctx: InitContext): Promise<unknown> => {
@@ -118,7 +119,7 @@ export function deferGenericOAuthDiscovery(plugin: BetterAuthPlugin): BetterAuth
     const context = result?.context;
     const pending = context?.genericOAuthPendingDiscovery;
     // Not the pending state this file relies on (a Better Auth release changed it): upstream's boot discovery.
-    if (!(pending instanceof Map) || !Array.isArray(context?.socialProviders)) return original(ctx);
+    if (!(pending instanceof Map) || !Array.isArray(context?.socialProviders)) return original.call(plugin, ctx);
     for (const c of deferred) pending.set(c.providerId, c);
     const discovering = new Map<string, Promise<void>>();
     (context as Partial<DiscoveryContext>).emberGenericOAuthDiscovering = discovering;
@@ -169,9 +170,8 @@ export function deferGenericOAuthDiscovery(plugin: BetterAuthPlugin): BetterAuth
     }),
   } as Hook;
 
-  return {
-    ...plugin,
+  return overlay(plugin, {
     init: init as PluginInit,
-    hooks: { ...plugin.hooks, before: [...(plugin.hooks?.before ?? []), failClearly, awaitAccountDiscovery] },
-  };
+    hooks: overlay(plugin.hooks ?? {}, { before: [...(plugin.hooks?.before ?? []), failClearly, awaitAccountDiscovery] }),
+  });
 }
