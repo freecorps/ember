@@ -11,7 +11,7 @@ import { constants as vmConstants, runInThisContext } from "node:vm";
 import { cronList, setEnvSource, type EnvSource } from "@freecorps/ember-server";
 import * as esbuild from "esbuild";
 import type { AuthStaticSettings } from "@freecorps/ember-auth";
-import { authTodoRecorder, explainAuthTodos, type AuthTodo, type AuthTodoRecorder } from "./auth-todo.ts";
+import { authTodoRecorder, authTodosLeft, explainAuthTodos, type AuthTodo, type AuthTodoRecorder } from "./auth-todo.ts";
 import type { RefreshDeployOptions } from "./deploy/claims.ts";
 import { authSettings, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { discover, ident, type ProjectFiles } from "./modules.ts";
@@ -504,15 +504,23 @@ function envPlaceholders(): () => void {
 
 /**
  * ember/auth.config.ts's default export, whose function form (`defineAuth((env) => …)`) the CLI calls after the
- * evaluation, for the tables and the settings: it runs as the module scope did, with placeholders for the unset vars.
+ * evaluation, for the tables and the settings. One that fails with an option missing is called again as the module scope
+ * ran, with placeholders for the unset vars: nothing of it deploys. A config with none never gets a placeholder here, which
+ * could end in a table's name.
  */
 function evaluatedAuth(config: unknown, todos: readonly AuthTodo[]): unknown {
   const factory = typeof config === "object" && config !== null ? (config as { factory?: unknown }).factory : undefined;
   if (typeof factory !== "function") return config;
   const called = (env: unknown): unknown => {
+    const call = () => (factory as (env: unknown) => unknown)(env);
+    try {
+      return call();
+    } catch (e) {
+      if (!todos.length) throw e;
+    }
     const done = envPlaceholders();
     try {
-      return explainAuthTodos(todos, () => (factory as (env: unknown) => unknown)(env));
+      return explainAuthTodos(todos, call);
     } finally {
       done();
     }
@@ -521,11 +529,11 @@ function evaluatedAuth(config: unknown, todos: readonly AuthTodo[]): unknown {
 }
 
 /** The files of a bundle's metafile, absolute: not stdin nor a plugin's namespace (`ember-virtual:...`). */
-function bundledInputs(meta: esbuild.Metafile | undefined): string[] {
+function bundledInputs(meta: esbuild.Metafile | undefined, workingDir = process.cwd()): string[] {
   if (!meta) return [];
   return Object.keys(meta.inputs)
     .filter((p) => !p.startsWith("<") && !/^[A-Za-z][\w-]+:/.test(p))
-    .map((p) => resolve(process.cwd(), p));
+    .map((p) => resolve(workingDir, p));
 }
 
 /** What `import.meta` reads as in the CommonJS evaluation: the bundle file's, as an ES module there would have. */
@@ -571,7 +579,7 @@ async function importEsm(outDir: string, code: string): Promise<{ authTodos: Aut
   const out = join(outDir, `eval-${id}.mjs`);
   // The recorder of this file, found by name: a module has no arguments. Node evaluates a file once, so the same code
   // again answers what that evaluation recorded.
-  const all = ((globalThis as Record<symbol, unknown>)[ESM_TODOS] ??= new Map<string, { todos: AuthTodo[]; record: AuthTodoRecorder }>()) as Map<string, { todos: AuthTodo[]; record: AuthTodoRecorder }>;
+  const all = esmTodos();
   let mine = all.get(out);
   if (!mine) {
     const todos: AuthTodo[] = [];
@@ -593,6 +601,13 @@ async function importEsm(outDir: string, code: string): Promise<{ authTodos: Aut
   }
 }
 const ESM_TODOS = Symbol.for("ember.cli.authTodos");
+type EsmTodos = Map<string, { todos: AuthTodo[]; record: AuthTodoRecorder }>;
+/** The recorders by file, in a slot of the process the evaluated code cannot replace. */
+function esmTodos(): EsmTodos {
+  if (!Object.hasOwn(globalThis, ESM_TODOS)) Object.defineProperty(globalThis, ESM_TODOS, { value: new Map() });
+  return (globalThis as unknown as Record<symbol, EsmTodos>)[ESM_TODOS]!;
+}
+esmTodos();
 
 /** A build through the caller's context: reused while the options are the same, else replaced. */
 async function incremental(c: WorkerBuildContext, options: esbuild.BuildOptions & { write: false; metafile: true }) {
@@ -668,6 +683,8 @@ export interface WorkerBuild {
   authRefreshNotes?: string[];
   /** The options missing in ember/auth.config.ts (`todo()`): a deploy refuses the build, a `--prebuilt` one too. */
   authTodos?: AuthTodo[];
+  /** Where the built code still has a `todo()` (`authTodosLeft`), one codegen did not reach too: refused the same way. */
+  authTodosLeft?: string[];
   /** The bundled runtime's directory protocol (`runtimeDirectoryProtocol`); null or absent: no bucket support. */
   directoryProtocol?: number | null;
   /** The bundled runtime's replicated tables' layout version (`runtimeReplicasLayout`); null or absent: push only. */
@@ -731,7 +748,8 @@ async function localAuthStatic(project: Project, files: ProjectFiles, auth: Extr
   }
   // An older @freecorps/ember-auth has no replication.
   const spec = "authReplicaSpec" in mod && typeof mod.authReplicaSpec === "function" ? mod.authReplicaSpec(cfg, { project: auth.project }) : null;
-  // With an option missing (`ember dev`), the Worker embeds nothing of an incomplete config: it loads the file, which throws.
+  // With an option missing (`ember dev`), the Worker embeds no settings of an incomplete config (its replicas' list is
+  // there, which lets nobody in): it loads the file, which throws.
   return { settings: loaded?.authTodos?.length ? null : authStaticSettings(cfg), replicate: spec };
 }
 
@@ -838,6 +856,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     });
   const hash = createHash("sha256").update(code);
   for (const m of modules) hash.update(`\0${m.name}\0`).update(m.code);
+  const left = authTodosLeft([code, ...modules.map((m) => m.code)], bundledInputs(result.metafile, project.root), project.root);
   const bytes = Buffer.byteLength(code) + modules.reduce((n, m) => n + Buffer.byteLength(m.code), 0);
   return {
     code,
@@ -852,6 +871,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     ...(authRefreshMissing ? { authRefreshMissing } : {}),
     ...(authRefreshNotes.length ? { authRefreshNotes } : {}),
     ...(todos.length ? { authTodos: todos } : {}),
+    ...(left ? { authTodosLeft: left } : {}),
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
     replicasLayout: runtimeReplicasLayout(project.dir),
     dueIndexes: runtimeDueIndexes(project.dir),

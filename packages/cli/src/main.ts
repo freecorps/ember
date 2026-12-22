@@ -619,7 +619,8 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
 
 /**
  * Before a command that takes the environment's lock and then deploys: what `ember deploy` refuses of the project's own
- * files (`todo()` in ember/auth.config.ts), while nothing has been locked or written.
+ * files (`todo()` in ember/auth.config.ts), while nothing has been locked or written. It builds nothing, so a `todo()`
+ * codegen does not reach (in a callback, behind a condition) is only refused by the deploy itself.
  */
 async function deployable(project: Project): Promise<void> {
   refuseAuthTodos((await codegen(project, { check: true })).loaded.authTodos);
@@ -1062,7 +1063,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const env = resolveEnv(project, values.env).name;
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("ember replicas migrate uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
-      if (!values["dry-run"] && !values.abort && !values.unlock) await deployable(project);
       const client = accountClient(project, undefined, env);
       const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
       const worker = workerName(project.config.project, env);
@@ -1075,6 +1075,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           admin: { url, adminToken, headers: { "x-ember-env": env } },
           versions: () => workerVersions(client, worker),
           bundleSupports: () => (runtimeReplicasLayout(project.dir) ?? 0) >= 1,
+          deployable: () => deployable(project),
           bucket: () => ensureReplicasBucket(client, replicasBucketName(project.config.project, env)),
           deploy: async ({ holder, bundleHash }) => {
             await deploy(project, { env, adminToken, replicas: { holder, bundleHash, layout: "migrating" }, ...(values.registry ? { registryName: values.registry } : {}) });

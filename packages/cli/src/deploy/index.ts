@@ -370,8 +370,8 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     prepared = { build, hasCrons: gen.manifest.crons.length > 0, crons: gen.manifest.crons, schemaVersion: gen.manifest.schema.version, schema: gen.manifest.schema as unknown as SchemaManifestLike, env: gen.manifest.env ?? [] };
   }
   const { build, hasCrons, schemaVersion } = prepared;
-  // `todo()` left in ember/auth.config.ts (#238), before anything is read from or written to the account.
-  refuseAuthTodos(build.authTodos);
+  // `todo()` left in ember/auth.config.ts (#238), one codegen did not reach too, before anything is written to the account.
+  refuseAuthTodos(build.authTodos, build.authTodosLeft);
   // `.due()` on a runtime that does not deliver due rows (#247): refused before anything is uploaded.
   const dueProblem = dueRuntimeProblem(prepared.schema as { tables?: Record<string, unknown> } | undefined, build.dueIndexes);
   if (dueProblem) throw new Error(dueProblem);
