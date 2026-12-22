@@ -615,8 +615,9 @@ the row for the next one: the deploy lists it with the command to resume.
 
 **When it does not walk, or stops.** A gradual deployment, a deploy without an admin token or registry, and a migration's
 own deploys do not walk; nor does a deploy whose `--wait` found a refused migration, which it reports at once. Each prints
-why, and the next plain deploy walks. A walk whose `global:main` refuses asks no other shard, and one whose first 100
-shards all fail stops there: what fails them is not theirs alone. `ember due arm --shard <s>` refuses a shard the catalog
+why, and the next plain deploy walks. A walk whose `global:main` refuses asks no other shard, and one in which
+100 shards fail before any is armed stops there: what fails them is not theirs alone (a shard still on the older version
+does not count: it is asked again). `ember due arm --shard <s>` refuses a shard the catalog
 does not have, since asking would create it (`--force`).
 
 Seeded bug `no-arm-walk` (a lost row). Alternatives: refuse a deploy that adds

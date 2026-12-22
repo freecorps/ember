@@ -4,7 +4,7 @@
 // with a Worker that answers `POST /api/_ember/due/arm` as the runtime does (packages/runtime/test/due-indexes.test.ts).
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig, type Project } from "../src/config.ts";
 import { deploy, type DeployOptions } from "../src/deploy/index.ts";
 import { destroy } from "../src/destroy.ts";
@@ -209,7 +209,7 @@ describe("ember deploy: the arm walk", () => {
     expect(w.due()).toContain("  due indexes: 500 of 700 shards asked\n");
   });
 
-  it("a shard that hangs holds its own call only, and at most 50 are in flight at the default rate", async () => {
+  it("a shard that hangs holds its own call only", async () => {
     const w = world();
     const p = repo();
     await w.run(p, []);
@@ -222,7 +222,30 @@ describe("ember deploy: the arm walk", () => {
       else if (s === "room:199") release();
     };
     expect((await w.run(p, [A])).dueArm).toMatchObject({ report: { shards: 201, failed: [] } });
-    expect(w.live.most).toBeLessThanOrEqual(50);
+  });
+
+  it.each([
+    ["the default rate: a second's worth", undefined, 50],
+    ["a high rate: 100", 1_000, 100],
+  ])("calls in flight are capped when no shard answers, at %s", async (_name, rate, cap) => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(200));
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    w.live.hold = (s) => (s === "global:main" ? Promise.resolve() : held);
+    const run = w.run(p, [A], rate === undefined ? {} : { dueArm: { rate } });
+    try {
+      await vi.waitFor(() => expect(w.live.inFlight).toBe(cap), { timeout: 5_000 });
+      // The harness's sleep does not wait: a walk without the cap would go on to the 200th shard here.
+      for (let i = 0; i < 50; i++) await new Promise((r) => setTimeout(r));
+      expect(w.live.inFlight).toBe(cap);
+    } finally {
+      release();
+    }
+    expect((await run).dueArm).toMatchObject({ report: { shards: 201, failed: [] } });
+    expect(w.live.most).toBe(cap);
   });
 
   it("waits for the deployed version, and asks again a shard that still ran the old one", async () => {
@@ -343,6 +366,28 @@ describe("ember deploy: the arm walk", () => {
     expect((await w.run(p, [A])).dueArm).toMatchObject({ report: { shards: 1_001, failed: [] } });
     expect(w.live.asked[1]).toBe(rooms(1_000)[kept.failed.length]);
     expect(w.armed()).toEqual([A]);
+  });
+
+  it("the stop counts the shards that failed, not those still on the older version, which are asked again", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(1_000));
+    // One shard on the older version does not keep a walk going whose every other shard fails.
+    w.live.others = () => REFUSED;
+    w.live.fail["room:003"] = () => ({ bindings: [] });
+    expect((await w.run(p, [A])).dueArm).toMatchObject({ report: { stopped: expect.stringMatching(/^none of the first 1\d\d shards asked was armed$/) as string } });
+    expect(w.live.asked.length).toBeLessThanOrEqual(1 + 151);
+
+    // A version that takes its time to reach the shards: every one is asked, and again once they have it.
+    const slow = world();
+    const q = repo();
+    await slow.run(q, []);
+    slow.shards(rooms(300));
+    let old = 300;
+    slow.live.others = () => (old-- > 0 ? { bindings: [] } : {});
+    expect((await slow.run(q, [A])).dueArm).toMatchObject({ report: { shards: 301, failed: [] } });
+    expect(slow.armed()).toEqual([A]);
   });
 
   it("walks after --wait, also when the wait timed out", async () => {
@@ -567,6 +612,23 @@ describe("ember due arm", () => {
     w.outside("elsewhere");
     await w.command({ resume: true });
     expect(w.live.asked).toEqual(["global:main", "global:main", ...rooms(4)]);
+  });
+
+  it("--resume while global:main still answers from the version before says so, instead of nothing to resume", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, [A]);
+    w.shards(rooms(2));
+    w.live.fail["room:001"] = unauthorized;
+    await expect(w.command({ rate: 1 })).rejects.toThrow(/unauthorized/);
+    const before = w.record();
+    w.live.fail = {};
+    w.live.stale = 1;
+    await expect(w.command({ resume: true })).rejects.toThrow(/still answers from the version before the last deploy \(without sessions/);
+    expect(w.live.asked).toEqual(["global:main"]);
+    expect(w.record()).toEqual(before);
+    expect(await w.command({ resume: true })).toMatchObject({ failed: [] });
+    expect(w.armed()).toEqual([A]);
   });
 
   it("gives up when the deployed version never answers", async () => {

@@ -1456,8 +1456,9 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
   if (p === "/api/_ember/due/arm") {
     if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
     const b = await jsonBody(request);
-    const shard = b && typeof b.shard === "string" ? b.shard : "";
-    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b?.shard)}`);
+    if (!b) return deps.error(400, "bad_request", "body must be a JSON object { shard }");
+    const shard = typeof b.shard === "string" ? b.shard : "";
+    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
     return Response.json({ ok: true, shard, ...(await deps.stub(shard).dueArm(shard)) });
   }
   if (p === "/api/_ember/crons/run") {
