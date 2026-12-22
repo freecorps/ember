@@ -91,13 +91,25 @@ nothing more. Not measured on Cloudflare: if a cut turn kept its alarm there, an
 the later one of a cut cancellation would delay the job that stays. Slice 3 checks it. The file RPCs do the same. `enqueueJob` is one
 statement of its own, so it arms first.
 
+**The arm can write,** so it is not a read at the end of a transaction. Everything `alarmCandidates` reaches in
+`packages/runtime` and `packages/server` was read, and the writes made while arming were logged over the whole runtime suite. These
+are all of them:
+
+| Write | When | Where it happens |
+|---|---|---|
+| `pull_fns` in `_ember_rt_meta` (`pullLive`) | a live query began to read a replicated table and is not noted yet | inside the transaction, under its guard |
+| The broadcast log's tables (`readyBroadcast`; also `layoutCommitted`, on the first use of `publisher`) | the first arm of an instance of `global:main` | before the transaction (`beforeArmInside`), so a rollback cannot take the tables from an instance that counts on them |
+
+If the transaction rolls back, `insideEnded` forgets what the arm noted: the stored alarm, the noted functions, the Auth command
+tables and every cached time.
+
 **A past alarm is left alone at boot.** The platform is firing it or holds its retry, and that turn arms from every table. The boot
 used to move it to the next due row's time, up to 30 days away, while a job was overdue. It does not write `now` either. On
 workerd, `setAlarm` restarts the platform's count of 6 retries and its backoff, and since the alarm's own boot sees the past time
 too, an alarm that always kills the object fired again every 4 ms or so, without end. Only an alarm older than 5 minutes, which no
 retry can explain, is set to `now` (§9).
 
-**A boot that finds no alarm** looks for work once, at its first request, if the isolate has not verified this shard before. It
+**A boot that finds no alarm** looks for work once, at its first request or socket message, if the isolate has not verified this shard before. It
 covers rows left by a runtime from before this design, and an alarm the platform dropped after its last retry. A cached boot reads
 nothing for it. Not at the boot itself: an alarm's own boot may see no alarm, and setting one there restarts its retries.
 
@@ -186,8 +198,10 @@ its change record, which is written there anyway, clears the mark.
   `next_maint`, the due operator's updates, and the commit's alarm. A write after the record opens the guard again, which is safe but
   costs 2 rows; `inspect().stats.guardReopened` counts it, and in the runtime's own suite it throws.
 - **No guard** for a transaction that is a single write, since a kill does not split a statement. The commit declares it
-  (`loneWrite`) when all it has is one outcome to keep, and the driver throws at a second write, before running it. This keeps a
-  failed mutation at 1 row.
+  (`loneWrite`) when all it has is one outcome to keep, after its arm, which may write. This keeps a failed mutation at 1 row. A
+  second write after the declaration opens the guard late, at 2 rows, and is counted and thrown like the one above. That is safe: a
+  cut before it leaves the first write whole, which is what the declaration accepts, and a cut after it is refused. A missed case
+  costs 2 rows in production, never a failed mutation.
 - The boot reads the change log's newest version and an open mark in one query, so it reads no more than in slice 1.
 - Marking rewrites the slot's old row. With 256 KB in it the turn took the same time as with the guard's own row (0.08 ms), with
   1 MB 0.33 ms against 0.27.
