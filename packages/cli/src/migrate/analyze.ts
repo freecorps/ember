@@ -360,6 +360,13 @@ export class Analysis {
   }
   /** The declaration a name refers to, through imports (undefined when it does not resolve). */
   declOf(n: ts.Node): ts.Declaration | undefined {
+    if (this.decls.has(n)) return this.decls.get(n);
+    const d = this.resolve(n);
+    this.decls.set(n, d);
+    return d;
+  }
+  private readonly decls = new Map<ts.Node, ts.Declaration | undefined>();
+  private resolve(n: ts.Node): ts.Declaration | undefined {
     // `{ x }`: the value, not the property.
     let s = this.symbolOf(ts.isIdentifier(n) && ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n);
     if (s && s.flags & ts.SymbolFlags.Alias) {
@@ -517,19 +524,84 @@ export class Analysis {
     const uses = this.usesOf(f);
     return uses?.every((u) => (u.parent as ts.CallExpression).expression === u) ? uses.map((u) => u.parent as ts.CallExpression) : null;
   }
-  /** Every reference to a module-level variable or a type, in every file. */
-  private everywhere(d: ts.NamedDeclaration): ts.Identifier[] {
-    const out: ts.Identifier[] = [];
-    const name = d.name!.getText();
+  private index: { ids: Map<string, Map<ts.SourceFile, ts.Identifier[]>>; as: Map<string, Set<string>> } | undefined;
+  /**
+   * The project's identifiers by their text, in source order, and the other names one is imported or exported under
+   * (`a as b`, `export default a`). Made once: a walk of the project for each declaration would be quadratic.
+   */
+  private identifiers(): NonNullable<Analysis["index"]> {
+    if (this.index) return this.index;
+    const ids = new Map<string, Map<ts.SourceFile, ts.Identifier[]>>();
+    const as = new Map<string, Set<string>>();
+    const also = (name: string, other: string) => void (name !== other && as.set(name, (as.get(name) ?? new Set()).add(other)));
     for (const sf of this.program.getSourceFiles()) {
-      if (!this.files.has(sf.fileName) || !sf.text.includes(name)) continue;
+      if (!this.files.has(sf.fileName)) continue;
       const visit = (n: ts.Node): void => {
-        if (ts.isIdentifier(n) && n !== d.name && !ts.isImportSpecifier(n.parent) && !ts.isExportSpecifier(n.parent) && this.declOf(n) === d) out.push(n);
+        if (ts.isIdentifier(n)) {
+          const files = ids.get(n.text) ?? new Map<ts.SourceFile, ts.Identifier[]>();
+          const list = files.get(sf);
+          if (list) list.push(n);
+          else ids.set(n.text, files.set(sf, [n]));
+        } else if ((ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && n.propertyName) also(n.propertyName.text, n.name.text);
+        else if (ts.isImportClause(n) && n.name) also("default", n.name.text);
+        else if (ts.isExportAssignment(n) && ts.isIdentifier(skipOuter(n.expression))) also((skipOuter(n.expression) as ts.Identifier).text, "default");
+        else if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) && n.name && isDefaultExport(n)) also(n.name.text, "default");
         ts.forEachChild(n, visit);
       };
-      visit(sf); // (under another name too: `import { cache as c }`)
+      visit(sf);
     }
-    return out;
+    return (this.index = { ids, as });
+  }
+  /** The identifiers that read `name` inside `scope`, in source order. */
+  private within(scope: ts.Node, name: string): readonly ts.Identifier[] {
+    const all = this.identifiers().ids.get(name)?.get(scope.getSourceFile()) ?? [];
+    const first = (pos: number) => {
+      let [lo, hi] = [0, all.length];
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (all[mid]!.pos < pos) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    return ts.isSourceFile(scope) ? all : all.slice(first(scope.pos), first(scope.end));
+  }
+  private readonly groups = new Map<string, Map<ts.Node, ts.Identifier[]>>();
+  /** The identifiers that name `d` (a declaration, or a function by its own), under the names it is imported by too. */
+  private naming(d: ts.Node, name: string, by: "declaration" | "function"): ts.Identifier[] {
+    const { ids, as } = this.identifiers();
+    const names = new Set([name]);
+    for (const n of names) for (const other of as.get(n) ?? []) names.add(other);
+    const out: ts.Identifier[] = [];
+    let found = 0;
+    for (const n of names) {
+      let g = this.groups.get(`${by} ${n}`);
+      if (!g) {
+        this.groups.set(`${by} ${n}`, (g = new Map()));
+        for (const list of ids.get(n)?.values() ?? [])
+          for (const id of list) {
+            const to = by === "function" ? this.fnOfDecl(this.declOf(id)) : this.declOf(id);
+            if (!to) continue;
+            const same = g.get(to);
+            if (same) same.push(id);
+            else g.set(to, [id]);
+          }
+      }
+      const mine = g.get(d);
+      if (mine?.length) found++;
+      out.push(...(mine ?? []));
+    }
+    if (found < 2) return out;
+    const order = this.fileOrder;
+    return out.sort((x, y) => order.get(x.getSourceFile())! - order.get(y.getSourceFile())! || x.pos - y.pos);
+  }
+  private get fileOrder(): Map<ts.SourceFile, number> {
+    return (this.fileNumbers ??= new Map(this.program.getSourceFiles().map((f, i) => [f, i])));
+  }
+  private fileNumbers: Map<ts.SourceFile, number> | undefined;
+  /** Every reference to a declaration in every file. */
+  private everywhere(d: ts.NamedDeclaration): ts.Identifier[] {
+    return this.naming(d, d.name!.getText(), "declaration").filter((n) => n !== d.name && !ts.isImportSpecifier(n.parent) && !ts.isExportSpecifier(n.parent) && !ts.isImportClause(n.parent) && !ts.isExportAssignment(n.parent));
   }
   varRefs(d: ts.VariableDeclaration): ts.Identifier[] {
     const st = d.parent.parent;
@@ -592,11 +664,9 @@ export class Analysis {
     const name = d.name.getText();
     let scope: ts.Node = d;
     while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
-    const visit = (n: ts.Node): void => {
-      if (ts.isIdentifier(n) && n !== d.name && n.text === name && !inType(n) && (ts.isExportSpecifier(n.parent) || this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym)) out.push(n);
-      ts.forEachChild(n, visit);
-    };
-    if (sym) visit(scope);
+    if (sym)
+      for (const n of this.within(scope, name))
+        if (n !== d.name && !inType(n) && (ts.isExportSpecifier(n.parent) || this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym)) out.push(n);
     this.refs.set(d, out);
     return out;
   }
@@ -1033,32 +1103,13 @@ export class Analysis {
     if (hit !== undefined) return hit;
     const decl = this.declName(fn);
     let out: ts.Identifier[] | null = decl ? [] : null;
-    if (decl) {
-      const name = decl.text;
-      const resolves = (id: ts.Identifier) => this.fnOfDecl(this.declOf(id)) === fn;
-      for (const sf of this.program.getSourceFiles()) {
-        if (!out || !this.files.has(sf.fileName) || !sf.text.includes(name)) continue;
-        // Local names it is imported under in this file (`import { f as g }`).
-        const names = new Set([name]);
-        for (const st of sf.statements) {
-          const nb = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : undefined;
-          if (nb && ts.isNamedImports(nb)) for (const sp of nb.elements) if ((sp.propertyName ?? sp.name).text === name) names.add(sp.name.text);
-        }
-        const visit = (n: ts.Node): void => {
-          if (!out) return;
-          if (ts.isIdentifier(n) && n !== decl && names.has(n.text)) {
-            const p = n.parent;
-            if (ts.isImportSpecifier(p)) {
-              /* the binding: its references are visited */
-            } else if (ts.isExportSpecifier(p) || ts.isExportAssignment(p)) {
-              if (resolves(n) && (ts.isExportAssignment(p) || p.parent.parent.moduleSpecifier || (p.propertyName && p.propertyName.text !== p.name.text))) out = null;
-            } else if (resolves(n)) out.push(n);
-          }
-          ts.forEachChild(n, visit);
-        };
-        visit(sf);
+    if (decl)
+      for (const n of this.naming(fn, decl.text, "function")) {
+        const p = n.parent;
+        if (n === decl || ts.isImportSpecifier(p)) continue; // (a binding: its references are here too)
+        if (!ts.isExportSpecifier(p) && !ts.isExportAssignment(p)) out?.push(n);
+        else if (ts.isExportAssignment(p) || p.parent.parent.moduleSpecifier || (p.propertyName && p.propertyName.text !== p.name.text)) out = null;
       }
-    }
     this.refCache.set(fn, out);
     return out;
   }
@@ -1485,11 +1536,7 @@ export class Analysis {
     let scope: ts.Node = d;
     while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
     const name = d.name.getText();
-    const visit = (n: ts.Node): void => {
-      if (ts.isIdentifier(n) && n !== d.name && n.text === name && this.symbolOf(n) === sym) out.push(n);
-      ts.forEachChild(n, visit);
-    };
-    if (sym) visit(scope);
+    if (sym) for (const n of this.within(scope, name)) if (n !== d.name && this.symbolOf(n) === sym) out.push(n);
     return out;
   }
   /** The awaited result of a digest or a signature is read only as bytes (`new Uint8Array(x)`, `x.byteLength`). */

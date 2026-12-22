@@ -368,7 +368,11 @@ export class Held {
   }
   /** Everything the handlers that can reach `n` read and write; anything, when some cannot be seen. */
   private around(n: ts.Node): Effects {
+    const home = fnOf(n);
+    const hit = home && this.arounds.get(home);
+    if (hit) return hit;
     const out = noEffects();
+    if (home) this.arounds.set(home, out);
     const seen = new Set<FnNode>();
     const climb = (f: FnNode | undefined): void => {
       if (!f || seen.has(f)) return;
@@ -384,9 +388,10 @@ export class Held {
         out.writes.add("*");
       } else for (const u of uses) climb(fnOf(u));
     };
-    climb(fnOf(n));
+    climb(home);
     return out;
   }
+  private readonly arounds = new Map<FnNode, Effects>();
 
   // --------------------------------------------------------------------------------------------- variables
 
@@ -783,24 +788,60 @@ export class Held {
   // --------------------------------------------------------------------------------------------- effects
 
   private readonly totals = new Map<ts.Node, Effects>();
-  /** Everything `n` may read and write, through the functions it calls. */
+  /** What a node's own calls do, and the functions they run. */
+  private own(n: ts.Node): { effects: Effects; runs: Set<ts.Node> } {
+    const effects = noEffects();
+    const runs = new Set<ts.Node>();
+    const visit = (y: ts.Node): void => {
+      if (ts.isCallExpression(y) || ts.isNewExpression(y)) merge(effects, this.direct(y, (f) => void runs.add(f)));
+      ts.forEachChild(y, visit);
+    };
+    visit(n);
+    return { effects, runs };
+  }
+  /**
+   * Everything `n` may read and write, through the functions it calls. Each function is looked at once: the ones that
+   * call each other in a circle share one answer (Tarjan's components, on a stack of its own: a call chain can be long).
+   */
   total(n: ts.Node): Effects {
     const hit = this.totals.get(n);
     if (hit) return hit;
-    const out = noEffects();
-    const seen = new Set<ts.Node>();
-    const run = (x: ts.Node): void => {
-      if (seen.has(x)) return;
-      seen.add(x);
-      const visit = (y: ts.Node): void => {
-        if (ts.isCallExpression(y) || ts.isNewExpression(y)) merge(out, this.direct(y, run));
-        ts.forEachChild(y, visit);
-      };
-      visit(x);
+    type Frame = { n: ts.Node; index: number; low: number; effects: Effects; next: ts.Node[] };
+    const open = new Map<ts.Node, Frame>();
+    const component: Frame[] = [];
+    const work: Frame[] = [];
+    const enter = (x: ts.Node): void => {
+      const { effects, runs } = this.own(x);
+      const f = { n: x, index: open.size, low: open.size, effects, next: [...runs] };
+      open.set(x, f);
+      component.push(f);
+      work.push(f);
     };
-    run(n);
-    this.totals.set(n, out);
-    return out;
+    enter(n);
+    while (work.length) {
+      const f = work[work.length - 1]!;
+      const to = f.next.pop();
+      if (to) {
+        const done = this.totals.get(to);
+        const on = done ? undefined : open.get(to);
+        if (done) merge(f.effects, done);
+        else if (on) f.low = Math.min(f.low, on.index);
+        else enter(to);
+        continue;
+      }
+      work.pop();
+      if (f.low === f.index) {
+        const all = component.splice(component.lastIndexOf(f));
+        for (const m of all) if (m !== f) merge(f.effects, m.effects);
+        for (const m of all) this.totals.set(m.n, f.effects);
+      }
+      const up = work[work.length - 1];
+      if (up) {
+        up.low = Math.min(up.low, f.low);
+        merge(up.effects, f.effects);
+      }
+    }
+    return this.totals.get(n)!;
   }
   private ofCall(n: ts.CallExpression | ts.NewExpression): Effects {
     const out = noEffects();
@@ -809,6 +850,16 @@ export class Held {
   }
   /** What one call does itself; the functions it runs are handed to `follow`. */
   private direct(n: ts.CallExpression | ts.NewExpression, follow: (f: ts.Node) => void): Effects {
+    let hit = this.directs.get(n);
+    if (!hit) {
+      const runs: ts.Node[] = [];
+      this.directs.set(n, (hit = { effects: this.look(n, (f) => void runs.push(f)), runs }));
+    }
+    hit.runs.forEach(follow);
+    return hit.effects;
+  }
+  private readonly directs = new Map<ts.Node, { effects: Effects; runs: ts.Node[] }>();
+  private look(n: ts.CallExpression | ts.NewExpression, follow: (f: ts.Node) => void): Effects {
     const out = noEffects();
     const write = (t: string) => out.writes.add(this.a.triggerRegistrations.length ? "*" : t); // (a trigger writes other tables)
     const everything = () => {
