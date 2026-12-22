@@ -239,7 +239,7 @@ export class Held {
       }
       let again = f !== fnOf(d);
       for (let p: ts.Node = start; p !== f && p.parent; p = p.parent) if (isLoop(p) && !(p.pos <= d.pos && p.end >= d.end)) again = true;
-      const why = memo && again ? (this.askedAgain(start, name) ?? this.missed(start, refs.filter((r) => !this.isWritten(r)), name)) : undefined;
+      const why = memo && again ? (this.askedAgain(start, name, refs, fnOf(d)!) ?? this.missed(start, refs.filter((r) => !this.isWritten(r)), name, fnOf(d)!)) : undefined;
       if (why) out.push({ node: start, when, why });
     }
   }
@@ -259,7 +259,7 @@ export class Held {
           if (why) return why;
         }
         const alone = this.floats(f) && ends[0] ? this.leftRunning(start, ends[0], c.name) : undefined;
-        const why = alone ?? this.askedAgain(start, c.name) ?? this.missed(start, c.sees, c.name) ?? (c.takes.some((t) => fnOf(t) === f) ? undefined : this.marks(start, f, c));
+        const why = alone ?? this.askedAgain(start, c.name, c.sees, fnOf(c.at) ?? c.at) ?? this.missed(start, c.sees, c.name, fnOf(c.at) ?? c.at, this.twinLoads(start, c)) ?? (c.takes.some((t) => fnOf(t) === f) ? undefined : this.marks(start, f, c));
         if (why) return why;
       }
     }
@@ -325,22 +325,104 @@ export class Held {
    * A load that failed: Convex keeps its rejected Promise, and every later ask gets the same error; synchronous, nothing
    * is kept and it is asked again. The same error comes back unless something was written in between.
    */
-  private askedAgain(start: ts.Expression, name: string): string | undefined {
+  private askedAgain(start: ts.Expression, name: string, asks: readonly ts.Node[], lives: ts.Node): string | undefined {
     const own = this.total(start);
-    if (!own.writes.size && shared(own.reads, this.around(start).writes) === undefined) return undefined;
+    if (!own.writes.size) {
+      if (shared(own.reads, this.around(start).writes) === undefined) return undefined;
+      if (!this.follows(start, own.reads, asks, lives)) return undefined;
+    }
     const at = this.swallowed(start);
     return at ? `\`${norm(start, 40)}\` (line ${this.a.line(start)}), whose failure ${ts.isTryStatement(at) || ts.isCallExpression(at) ? "is" : "may be"} caught at ${this.a.where(at)} while the mutation goes on: in Convex \`${name}\` keeps the failed load and answers the next one that asks with the same error, and once synchronous it is loaded again. Let the error end the mutation, or keep the failure yourself` : undefined;
   }
-  /** A failed load that is caught, and something other than the load's own test that would have found it kept. */
-  private missed(start: ts.Expression, sees: readonly ts.Node[], name: string): string | undefined {
-    const f = fnOf(start)!;
-    const same = (n: ts.Node) => {
-      const [a, b] = [triesAround(n, f), triesAround(start, f)];
+  /**
+   * A failed load that is caught, and something that would have found it kept: other than its own test, and than the
+   * test of a load that is the same (asked again, it fails with the same error).
+   */
+  private missed(start: ts.Expression, sees: readonly ts.Node[], name: string, lives: ts.Node, twins: readonly ts.Expression[] = []): string | undefined {
+    const beside = (n: ts.Node, load: ts.Expression) => {
+      const f = fnOf(load)!;
+      const [a, b] = [triesAround(n, f), triesAround(load, f)];
       return fnOf(n) === f && a.length === b.length && a.every((t, i) => t === b[i]);
     };
-    const other = sees.find((n) => !same(n));
-    const at = other && this.swallowed(start);
-    return at ? `\`${norm(start, 40)}\` (line ${this.a.line(start)}), whose failure ${ts.isTryStatement(at) || ts.isCallExpression(at) ? "is" : "may be"} caught at ${this.a.where(at)}: in Convex \`${name}\` keeps the failed load, which line ${this.a.line(other!)} finds, and once synchronous nothing is kept. Keep what failed yourself, inside the \`catch\`` : undefined;
+    const others = sees.filter((n) => !beside(n, start) && !twins.some((t) => beside(n, t)));
+    const at = others.length && this.follows(start, undefined, others, lives) ? this.swallowed(start) : undefined;
+    return at ? `\`${norm(start, 40)}\` (line ${this.a.line(start)}), whose failure ${ts.isTryStatement(at) || ts.isCallExpression(at) ? "is" : "may be"} caught at ${this.a.where(at)}: in Convex \`${name}\` keeps the failed load, which line ${this.a.line(others[0]!)} finds, and once synchronous nothing is kept. Keep what failed yourself, inside the \`catch\`` : undefined;
+  }
+  /** The other loads of a cache that do what `start` does for a key: the same function, given the key and the same rest. */
+  private twinLoads(start: ts.Expression, c: Cache): ts.Expression[] {
+    const said = (e: ts.Expression): string | undefined => {
+      const x = skipOuter(e);
+      const f = ts.isCallExpression(x) ? this.a.functionOf(x.expression) : undefined;
+      const set = c.starts.find((s) => this.begun(s.e).includes(e))?.set;
+      if (!f || !set || !ts.isCallExpression(x)) return undefined;
+      const key = skipOuter(set.arguments[0]!).getText();
+      const args = x.arguments.map((a) => {
+        const y = skipOuter(a);
+        const path = this.a.ctxPath(y);
+        if (path) return path.join(".");
+        if (y.getText() === key) return "<key>";
+        const d = ts.isIdentifier(y) ? this.a.constDecl(y) : undefined;
+        return ts.isLiteralExpression(y) || (d && !fnOf(d)) ? y.getText() : undefined;
+      });
+      return args.some((a) => a === undefined) ? undefined : `${this.a.where(f)} ${f.pos} ${args.join(",")}`;
+    };
+    const mine = said(start);
+    return mine === undefined ? [] : c.starts.flatMap((s) => this.begun(s.e)).filter((e) => e !== start && said(e) === mine);
+  }
+  /**
+   * Whether one of `asks` may run after `start` and, with `tables`, after a write to one of them in between. In the
+   * order of the source; what is in a loop or in a callback runs in any order, and so does what a call does inside.
+   * Followed up to the callers, as far as `lives` (the function the cache is made in).
+   */
+  private follows(start: ts.Node, tables: ReadonlySet<string> | undefined, asks: readonly ts.Node[], lives: ts.Node): boolean {
+    const homes = new Set(asks.map(fnOf));
+    const reached = new Map<ts.Node, boolean>();
+    const asking = (n: ts.Node): boolean => {
+      const seen = new Set<ts.Node>([n]);
+      for (const f of seen) {
+        const hit = reached.get(f);
+        if (hit || (f !== n && homes.has(f as FnNode))) return true;
+        if (hit === undefined) for (const g of f === n && !isFnNode(n) ? this.own(n).runs : this.own(f).runs) seen.add(g);
+      }
+      for (const f of seen) reached.set(f, false);
+      return false;
+    };
+    const done = new Set<string>();
+    const go = (from: ts.Node, wrote: boolean): boolean => {
+      const f = fnOf(from);
+      if (!f || done.has(`${from.pos} ${from.end} ${wrote}`)) return false;
+      done.add(`${from.pos} ${from.end} ${wrote}`);
+      const events: Array<{ n: ts.Node; anyOrder: ts.Node | undefined }> = [];
+      const visit = (n: ts.Node, loop: ts.Node | undefined): void => {
+        const inner = loop ?? (isLoop(n) || (isFnNode(n) && n !== f) ? n : undefined);
+        ts.forEachChild(n, (c) => visit(c, inner));
+        const again = !!inner && inner.pos <= from.pos && inner.end >= from.end;
+        if ((ts.isCallExpression(n) || ts.isNewExpression(n) || asks.includes(n)) && (n.getStart() >= from.end || again)) events.push({ n, anyOrder: inner });
+      };
+      if (f.body) visit(f.body, undefined);
+      const loops = new Map<ts.Node, { writes: boolean; asks: boolean }>();
+      for (const { n, anyOrder } of events) {
+        const call = ts.isCallExpression(n) || ts.isNewExpression(n);
+        const w = !!tables && call && shared(tables, this.ofCall(n).writes) !== undefined;
+        const q = asks.includes(n) || (call && asking(n));
+        const loop = anyOrder && (loops.get(anyOrder) ?? { writes: false, asks: false });
+        if (loop) loops.set(anyOrder, { writes: loop.writes || w, asks: loop.asks || q });
+        const l = loop && loops.get(anyOrder!)!;
+        if (q && (wrote || !tables || w)) return true;
+        if (l?.writes && l.asks) return true;
+        if (w) wrote = true;
+      }
+      if (f === lives || this.a.candidates.get(f)?.role === "handler") return false;
+      const uses = this.a.usesOf(f);
+      if (!uses) return true; // (its callers cannot all be seen)
+      return uses.some((u) => {
+        const call = u.parent as ts.CallExpression;
+        // Handed over: run again for the next element, after what this one did.
+        if (call.expression !== u && (!tables || shared(tables, this.total(f).writes) !== undefined)) return true;
+        return go(call, wrote);
+      });
+    };
+    return go(start, false);
   }
   /** `if (seen.has(id)) return; seen.set(id, walk(id))`, where the load comes back here: the entry was there before it went on. */
   private marks(start: ts.Expression, f: FnNode, c: Cache): string | undefined {
