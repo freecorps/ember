@@ -17,6 +17,7 @@ import * as app from "./app.ts";
 import { shapes } from "./shapes.ts";
 
 export { Shard, System } from "@freecorps/ember-runtime";
+export { OrgStripeFourAuth, OrgStripeOneAuth } from "./org-stripe.ts";
 
 // The sso and genericOAuth plugins reach the IdP with the global fetch, from inside the Auth DO (same isolate); so do
 // haveIBeenPwned (the range API) and oneTap (Google's keys).
