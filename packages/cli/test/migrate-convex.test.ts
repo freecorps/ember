@@ -226,10 +226,10 @@ export const later = mutation(async (ctx: MutationCtx) => {
     expect(text).toContain("function depth(ctx: QueryCtx, id: Id<\"nodes\">, n = 0): number {\n  const node = ctx.db.get(id);");
     expect(text).toContain("  return depth(ctx, node.parent, n + 1);");
     expect(text).toContain("export function byOrg({ db }: OrgCtx, orgId: string) {\n  const reader = db;\n  return reader.query");
-    expect(text).toContain("  handler(ctx, { ids }) {\n    const loads = ids.map((id) => ctx.db.get(id));\n    const docs = loads;\n    ids.map((id) => { ctx.db.delete(id); });\n    ids.forEach((id) => { ctx.db.patch(id, { gone: true }); });");
+    expect(text).toContain("  handler(ctx, { ids }) {\n    const loads = ids.map((id) => ctx.db.get(id));\n    const docs = syncValues(loads);\n    syncValues(ids.map((id) => { ctx.db.delete(id); }));\n    ids.forEach((id) => { ctx.db.patch(id, { gone: true }); });");
     expect(text).toContain("export const later = mutation(async (ctx: MutationCtx) => {\n  const first = await ctx.db"); // untouched: it waits on a timer
-    expect(r.findings.map((f) => f.code)).toEqual(["async-handler"]);
-    expect(r.findings[0]!.message).toContain("new Promise");
+    expect(r.findings.map((f) => f.code).sort()).toEqual(["async-handler", "sync-value", "sync-value"]);
+    expect(r.findings.find((f) => f.code === "async-handler")!.message).toContain("new Promise");
   });
 
   it("ctx.db.system on _scheduled_functions → ctx.scheduler.get/list", () => {

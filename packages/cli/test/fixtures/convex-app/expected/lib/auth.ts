@@ -1,10 +1,11 @@
+import { syncValue } from "@freecorps/ember-server";
 import { errors } from "../errors";
 import type { QueryCtx } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 
 /** The signed-in user, or null. */
 export function currentUser(ctx: QueryCtx): Doc<"users"> | null {
-  const identity = ctx.auth.getUserIdentity();
+  const identity = syncValue(ctx.auth.getUserIdentity());
   if (!identity) return null;
   return ctx.db
     .query("users")

@@ -1877,7 +1877,7 @@ class EngineImpl implements Engine {
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
     if (fn.authorize && phase !== "handler") {
-      const ok = deterministicSection("query", fnName, () => fn.authorize!(c, args ?? {}));
+      const ok = deterministicSection("authorize", fnName, () => fn.authorize!(c, args ?? {}));
       if (isThenable(ok)) {
         Promise.resolve(ok).catch(() => {});
         throw new EmberError("AsyncHandler", `Query ${fnName} has an async authorize: it must be synchronous`);

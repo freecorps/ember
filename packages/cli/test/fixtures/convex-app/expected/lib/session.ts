@@ -1,5 +1,5 @@
 // #238 items 5 and 7: helpers shared by queries, mutations and actions, and WebCrypto hashing.
-import { sha256, hmacSha256 } from "@freecorps/ember-server";
+import { syncValue, sha256, hmacSha256 } from "@freecorps/ember-server";
 import { errors } from "../errors";
 import type { ActionCtx, MutationCtx, QueryCtx } from "../_generated/server";
 
@@ -13,8 +13,8 @@ export async function callerToken(ctx: AnyCtx): Promise<string | null> {
 
 /** `callerToken` for queries and mutations (synchronous): added by `ember migrate convex`, actions keep the original. Keep the two in step. */
 export function callerTokenSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {
-  const identity = ctx.auth.getUserIdentity();
-  return identity ? identity.subject : null;
+  const identity = syncValue(ctx.auth.getUserIdentity());
+  return syncValue(identity ? identity.subject : null);
 }
 
 /** The caller's token identifier, or UNAUTHENTICATED: an inline union, calling another mixed helper. */
@@ -43,5 +43,5 @@ export function signBody(secret: string, body: string): string {
   const enc = new TextEncoder();
   const key = enc.encode(secret);
   const mac = hmacSha256(key, enc.encode(body));
-  return btoa(String.fromCharCode(...new Uint8Array(mac)));
+  return syncValue(btoa(String.fromCharCode(...new Uint8Array(mac))));
 }

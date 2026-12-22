@@ -53,7 +53,7 @@ export async function viaAlias(db: ViaCount) {
     });
     const text = r.outputs["a.ts"]!;
     expect(text).toContain("export function count(db: Db) {\n  return (db.query(\"t\").collect()).length;");
-    expect(text).toContain("export function who(auth: Auth) {\n  return (auth.getUserIdentity())?.subject;");
+    expect(text).toContain("export function who(auth: Auth) {\n  return syncValue((syncValue(auth.getUserIdentity()))?.subject);");
     expect(text).toContain("export function viaHandler(ctx: Parameters<typeof handler>[0]) {\n  return ctx.db.query");
     expect(text).toContain("export function viaAlias(db: ViaCount) {\n  return db.get(");
     expect(manual(r)).toEqual([]);
@@ -108,7 +108,7 @@ export async function ok(ctx: QueryCtx, id: string | undefined) {
     });
     const text = r.outputs["a.ts"]!;
     expect(text).toContain("handler: async (ctx, { id }) => await (ctx.db.get(id as never) ?? null)");
-    expect(text).toContain("export function ok(ctx: QueryCtx, id: string | undefined) {\n  return (id && ctx.db.get(id as never));");
+    expect(text).toContain("export function ok(ctx: QueryCtx, id: string | undefined) {\n  return syncValue(id && ctx.db.get(id as never));");
     expect(manual(r)).toEqual(["5:async-handler"]);
   });
 
@@ -279,7 +279,7 @@ export const q = query({ args: { ids: v.array(v.string()) }, handler: async (ctx
 `,
     });
     const text = r.outputs["a.ts"]!;
-    expect(text).toContain("export function loadAll(ctx: any, ids: string[]) {\n  const one = (id: string) => loadOne(ctx, id);\n  return ids.map(one);");
+    expect(text).toContain("export function loadAll(ctx: any, ids: string[]) {\n  const one = (id: string) => loadOne(ctx, id);\n  return syncValues(ids.map(one));");
     expect(text).toContain("handler: (ctx, { ids }) => loadAll(ctx, ids) });");
     expect(manual(r)).toEqual([]);
   });
@@ -305,8 +305,8 @@ export const b = mutation({
     expect(text).toContain("handler: async (ctx, { id }) => await ctx.db.get(id as never).then(async (d) =>");
     expect(text).toContain("ctx.db.get(id as never).then((d) => d, () => null);");
     expect(text).toContain("ctx.db.get(id as never).catch(handlers.onError);");
-    expect(manual(r)).toEqual(["6:async-handler", "11:then-on-value", "12:then-on-value"]);
-    expect(r.findings.find((f) => f.line === 6)!.message).toContain("the `.then` callback `a (nested function)`");
+    expect(manual(r)).toEqual(["6:then-on-value", "6:async-handler", "11:then-on-value", "12:then-on-value"]);
+    expect(r.findings.find((f) => f.line === 6 && f.code === "async-handler")!.message).toContain("the `.then` callback `a (nested function)`");
   });
 
   it("rewrites .then/.catch/.finally keeping the inner rewrites, statement and expression forms", () => {
@@ -327,7 +327,7 @@ export const b = mutation({
     const text = r.outputs["a.ts"]!;
     // Inside a declaration the expression form keeps the binding (only an expression statement becomes a try statement).
     expect(text).toContain("const kept = (() => { try { return ctx.db.get(id as never); } catch { return (() => null)(); } })();\n    if (!kept) return null;");
-    expect(text).toContain("const n = ((x) => String(x))(((d) => d?.n)(ctx.db.get(id as never)));");
+    expect(text).toContain("const n = ((x) => String(x))(syncValue(((d) => d?.n)(ctx.db.get(id as never))));");
     expect(text).toContain("try { ctx.db.delete(id as never); } catch (error2: any) { ((e) => console.log(e, error))(error2); }");
     expect(text).toContain('return (() => { try { return ctx.db.get(id as never); } finally { (() => console.log("done"))(); } })();');
     expect(manual(r)).toEqual([]);
@@ -489,7 +489,7 @@ export const act = action(async (ctx) => await mustBe(ctx));
     });
     const lib = r.outputs["lib/auth.ts"]!;
     expect(lib).toContain("export async function who(ctx: AnyCtx): Promise<string | null> {\n  return (await ctx.auth"); // the original stays
-    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return (ctx.auth.getUserIdentity())?.subject ?? null;\n}");
+    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return syncValue((syncValue(ctx.auth.getUserIdentity()))?.subject ?? null);\n}");
     expect(lib).toContain("export const need = async (ctx: QueryCtx | ActionCtx) => {\n  const id = await who(ctx);");
     expect(lib).toContain("export const needSync = (ctx: QueryCtx) => {\n  const id = whoSync(ctx);");
     const a = r.outputs["a.ts"]!;
@@ -531,11 +531,11 @@ export const act = action(async (ctx) => await later(ctx, "y"));
     const lib = r.outputs["lib/later.ts"]!;
     expect(original(lib)).toBe(translated);
     expect(lib).toContain(`export function laterSync(ctx: MutationCtx, id: string): string {
-  const who = ctx.auth.getUserIdentity();
+  const who = syncValue(ctx.auth.getUserIdentity());
   if (!who) throw errors.Unauthenticated("UNAUTHENTICATED");
-  const ticket = ctx.storage.generateUploadUrl();
-  ctx.scheduler.runAfter(0, internal.a.work, { id, ticket });
-  return who.subject;
+  const ticket = syncValue(ctx.storage.generateUploadUrl());
+  syncValue(ctx.scheduler.runAfter(0, internal.a.work, { id, ticket }));
+  return syncValue(who.subject);
 }`);
     expect(r.outputs["a.ts"]).toContain('import { later, laterSync } from "./lib/later";');
     expect(r.findings.filter((f) => f.code === "upload-url").map((f) => `${f.file}:${f.line}`)).toEqual(["lib/later.ts:7"]);
@@ -641,9 +641,9 @@ export const m = mutation(async (ctx) => {
 `,
     });
     const a = r.outputs["a.ts"]!;
-    expect(a).toContain('import { sha256 as emberSha256, hmacSha256 } from "@freecorps/ember-server";');
+    expect(a).toContain('import { sha256 as emberSha256, syncValue, hmacSha256 } from "@freecorps/ember-server";');
     expect(a).toContain('function hex(text: string) {\n  const d = emberSha256(new TextEncoder().encode(text));');
-    expect(a).toContain("return new Uint8Array(emberSha256(bytes)).byteLength;");
+    expect(a).toContain("return syncValue(new Uint8Array(emberSha256(bytes)).byteLength);");
     expect(a).toContain("const key = secret;\n  const sig = hmacSha256(key, body);");
     expect(a).toContain("function both(text: string) {\n  return [hex(text), size(new Uint8Array(1))];");
     expect(a).toContain("export const m = mutation((ctx) => {");

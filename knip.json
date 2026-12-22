@@ -45,7 +45,9 @@
       "ignoreDependencies": [
         "@freecorps/ember-client",
         "@freecorps/ember-runtime",
-        "@freecorps/ember-migrations"
+        "@freecorps/ember-migrations",
+        "convex",
+        "convex-helpers"
       ]
     },
     "packages/client": {

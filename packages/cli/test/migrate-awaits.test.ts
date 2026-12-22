@@ -1,16 +1,12 @@
-// `ember migrate convex` (#238, #530): when an `await` may go (src/migrate/awaits.ts). Everything it can reach must be
-// synchronous after the conversion, asked again once the rules are done. An `await` left out before a Promise makes
-// `if (!(await allowed()))` pass for everyone.
+// `ember migrate convex` (#238, #530): when an `await` may go (src/migrate/awaits.ts): where nothing can wait, or where
+// the value is checked when it runs. An `await` left out before a Promise makes `if (!(await allowed()))` pass for everyone.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Analysis, forEachDirect } from "../src/migrate/analyze.ts";
-import { Awaits } from "../src/migrate/awaits.ts";
+import { Analysis } from "../src/migrate/analyze.ts";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
-import { Reach } from "../src/migrate/reach.ts";
 import { TMP } from "./helpers.ts";
-import { type Files, migrateFiles, see } from "./migrate-oracle.ts";
+import { type Files, migrateFiles, onConvex, onEmber } from "./migrate-oracle.ts";
 
 const HEAD = 'import { query, mutation, action, internalAction, type QueryCtx, type MutationCtx, type ActionCtx } from "./_generated/server";\n';
 let seq = 0;
@@ -26,25 +22,9 @@ function snippet(text: string): MigrateResult {
 }
 const manual = (r: MigrateResult) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.code} ${f.message}`);
 
-describe("the last check, with a rule that is wrong", () => {
+describe("with rules that are wrong", () => {
   afterEach(() => void vi.restoreAllMocks());
-  const DB = "{ visible: async (ctx: QueryCtx, id: string) => !!(await ctx.db.get(id as never)) }";
-  const IO = '{ visible: async (_ctx: QueryCtx, id: string) => (await fetch("https://rules.example/" + id)).ok }';
-  const see = (e: string) => `export const see = query({ handler: async (ctx: QueryCtx, { id, kind }: { id: string; kind: "a" | "b" }) => {\n  if (!(await ${e})) return "denied";\n  return "secret";\n} });\n`;
-
-  it("each entry of a record is asked, though the call is taken for the first (#530)", () => {
-    // (By their types. Of two objects of one type the checker keeps one: there only `Reach.others`, asked here too, can tell.)
-    vi.spyOn(Reach.prototype, "others").mockReturnValue(undefined);
-    const other = IO.replace("{ visible", "{ remote: true, visible");
-    for (const code of [`const RULES = { a: ${DB}, b: ${other} };\n${see("RULES[kind].visible(ctx, id)")}`, `const A = { ...${DB}, local: true };\nconst B = ${other};\n${see('(kind === "a" ? A : B).visible(ctx, id)')}`]) {
-      const r = snippet(code);
-      expect(r.outputs["a.ts"]).toContain("query({ handler: async (ctx: QueryCtx");
-      expect(r.outputs["a.ts"]).toMatch(/if \(!\(await .*visible\(ctx, id\)\)\) return "denied";/);
-      expect(manual(r).join("\n")).toMatch(/async-handler query see stays async because it may still wait on `visible` \(a\.ts:\d\), which stays async/);
-    }
-  });
-
-  it("whatever the rules say, what waits keeps its await", () => {
+  it("what waits is checked", () => {
     vi.spyOn(Analysis.prototype, "classify").mockReturnValue({ k: "sync" });
     vi.spyOn(Analysis.prototype, "allBlocks").mockReturnValue([]);
     const WAITS: Record<string, string> = {
@@ -59,17 +39,12 @@ describe("the last check, with a rule that is wrong", () => {
       "an element of a Promise.all": "await Promise.all([ctx.db.get(x), outside(1)])",
       "a mapped function": "await Promise.all([1, 2].map((n) => outside(n)))",
       "a mapped function by name": "await Promise.all([1, 2].map(outside))",
-      "a then": "await outside(1).then((n) => n)",
-      "a then that waits": "await ctx.db.get(x).then(() => outside(1))",
       "a function of a type": "await typed(1)",
       "of no known type": "await (x as any).load()",
-      "WebCrypto": 'await crypto.subtle.digest("SHA-512", new Uint8Array(1))',
     };
     for (const [name, e] of Object.entries(WAITS)) {
-      const code = `const outside = async (n: number) => (await fetch("x" + n)).ok;\ndeclare const typed: (n: number) => Promise<number>;\nexport const m = mutation({ handler: async (ctx: MutationCtx, { x }: { x: never }) => {\n  const held = outside(2);\n  const value = ${e};\n  return value;\n} });\n`;
-      const out = snippet(code).outputs["a.ts"] ?? HEAD + code;
-      expect(out, name).toContain(`const value = ${e};`);
-      expect(out, name).toContain("mutation({ handler: async (");
+      const code = `declare const typed: (n: number) => Promise<number>;\nexport const m = mutation({ handler: async (ctx: MutationCtx, { x, outside }: { x: never; outside: any }) => {\n  const held = outside(2);\n  const value = ${e};\n  return value;\n} });\n`;
+      expect(snippet(code).outputs["a.ts"], name).toMatch(/const value = syncValues?\(/);
     }
   });
 });
@@ -86,6 +61,14 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
   const handler = (body: string) => `export const see = query({ handler: async (ctx: QueryCtx, { id, ids, kind }: { id: string; ids: string[]; kind: "a" | "b" }) => {\n  ${body}\n  return "secret";\n} });\n`;
   const unless = (e: string, before = "") => handler(`${before}if (!(${e})) return "denied";`);
   const helper = (body: string, type = "") => `async function check(ctx: QueryCtx, id: string, ids: string[])${type} {\n  if (!(await ctx.db.get(id as never))) return false;\n  ${body}\n}\n${unless("await check(ctx, id, ids)")}`;
+  const FIRST = "async function first<T>(ctx: QueryCtx, v: T, id: string) {\n  await ctx.db.get(id as never);\n  return v;\n}\n";
+  /** The app's own guarded reader, and what reads through it. */
+  const WRAP = 'const wrap = (db: QueryCtx["db"]) => ({ ...db, get: async (x: string) => ((await fetch(x)).ok ? { _id: x } : null) }) as unknown as QueryCtx["db"];\n';
+  const LOAD_DB = 'async function load(db: QueryCtx["db"], id: string) {\n  return !!(await db.get(id as never));\n}\n';
+  const LOAD = "async function load(ctx: QueryCtx, id: string) {\n  return !!(await ctx.db.get(id as never));\n}\n";
+  const all = (fill: string, of = "Promise<boolean>") => handler(`const ps: ${of}[] = [];\n  ${fill}\n  const ok = await Promise.all(ps);\n  if (!ok.every(Boolean)) return "denied";`);
+  const RULES = "const A = { visible: async (ctx: QueryCtx, id: string): Promise<boolean> => !!(await ctx.db.get(id as never)) };\nconst IO = { visible: async (_ctx: unknown, id: string): Promise<boolean> => await remote(id) };\n";
+  const INSTALL = "function install(t: any, o: any) {\n  Object.assign(t, o);\n}\n";
   const CASES: Record<string, string | [code: string, more: Files]> = {
     // An array filled after its declaration.
     "an array that is pushed to": handler('const ps: Promise<boolean>[] = [];\n  for (const x of ids) ps.push(remote(x));\n  const ok = await Promise.all(ps);\n  if (!ok.every(Boolean)) return "denied";'),
@@ -120,7 +103,7 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "the elements of a `for await`": handler('for await (const ok of [local(ctx, id), remote(id)]) if (!ok) return "denied";'),
     "mapped elements of a `for await`": handler('await ctx.db.get(id as never);\n  for await (const ok of ids.map((x) => remote(x))) if (!ok) return "denied";'),
     "a `yield`": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) {\n    await ctx.db.get(x as never);\n    yield remote(x);\n  }\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
-    "a `yield*`": `async function* checks(ctx: QueryCtx) {\n  await ctx.db.get("x" as never);\n  yield* [remote("x")];\n}\n${handler('for await (const ok of checks(ctx)) if (!ok) return "denied";')}`,
+    "a `yield*`": `async function* checks(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  yield* [remote(id)];\n}\n${handler('for await (const ok of checks(ctx, id)) if (!ok) return "denied";')}`,
     // An object that holds what waits: the `await` of the object goes, the one of the field stays.
     "a field, destructured": `async function rules(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return { ok: remote(id) };\n}\n${unless("await ok", "const { ok } = await rules(ctx, id);\n  ")}`,
     "the same, of no known type": `async function rules(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return { ok: svc.allowed(id) };\n}\n${unless("await ok", "const { ok } = await rules(ctx, id);\n  ")}`,
@@ -136,42 +119,127 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "a db given to a helper": `async function load({ db }: { db: QueryCtx["db"] }, id: string) {\n  return await db.get(id as never);\n}\n${unless("await load({ db: { get: async (x: string) => ((await remote(x)) ? { _id: x } : null) } as never }, id)")}`,
     "a `let db` given another": unless("await db.get(id as never)", 'let db = ctx.db;\n  if (kind === "b") db = { get: async (x: string) => ((await remote(x)) ? { _id: x } : null) } as never;\n  '),
     "a db written on the ctx": unless("await ctx.db.get(id as never)", "(ctx as any).db = { get: async (x: string) => ((await remote(x)) ? { _id: x } : null) };\n  "),
+    // The second review of #534, by its numbers.
+    "N1: a returned type parameter": `const withUser = async <T,>(ctx: QueryCtx, fn: (user: string) => T, id: string) => {\n  const u = await ctx.db.get(id as never);\n  return fn(String(u));\n};\n${unless("await withUser(ctx, async () => await remote(id), id)")}`,
+    "N1: the same, given as a value": `async function settle<T>(ctx: QueryCtx, x: T, id: string) {\n  await ctx.db.get(id as never);\n  return x;\n}\n${unless("await settle(ctx, remote(id), id)")}`,
+    "N1: a field of what is given": `async function pick<T>(ctx: QueryCtx, o: { v: T }, id: string) {\n  await ctx.db.get(id as never);\n  return o.v;\n}\n${unless("await pick(ctx, { v: remote(id) }, id)")}`,
+    "N1: a class of a type parameter": `class Box<T> {\n  constructor(readonly v: T) {}\n  async get(ctx: QueryCtx, id: string) {\n    await ctx.db.get(id as never);\n    return this.v;\n  }\n}\n${unless("await new Box(remote(id)).get(ctx, id)")}`,
+    "N2: two calls in a conditional": `${FIRST}${unless('await (kind === "a" ? first(ctx, "x", id) : first(ctx, svc.allowed(id), id))')}`,
+    "N2: two calls in a Promise.all": `${FIRST}${unless('(await Promise.all([first(ctx, "x", id), first(ctx, svc.allowed(id), id)]))[1]')}`,
+    "N2: a call through another function": `${FIRST}async function outer<T>(ctx: QueryCtx, v: T, id: string) {\n  return await first(ctx, v, id);\n}\n${unless("await first(ctx, svc.allowed(id), id)", 'await outer(ctx, "x", id);\n  ')}`,
+    "N3: a record written later": helper("const by: Record<string, any> = {};\n  for (const x of ids) by[x] = svc.allowed(x);\n  return by[id];"),
+    "N3: a field of an `any` written later": helper("const st: any = {};\n  st.ok = svc.allowed(id);\n  return st.ok;"),
+    "N3: an optional field written later": helper("const st: { ok?: any } = {};\n  st.ok = svc.allowed(id);\n  return st.ok;"),
+    "N3: a field written on a row": helper("const row: any = await ctx.db.get(id as never);\n  row.ok = svc.allowed(id);\n  return row.ok;"),
+    "N3: a field written on the rows of a loop": helper("const rows: any[] = await Promise.all(ids.map((x) => ctx.db.get(x as never) as any));\n  for (const r of rows) r.ok = svc.allowed(r._id);\n  return rows[0].ok;"),
+    "N3: a field written on a parameter": `async function mark(ctx: QueryCtx, row: any) {\n  await ctx.db.get(row._id as never);\n  row.ok = svc.allowed(row._id);\n  return row.ok;\n}\n${unless("await mark(ctx, row)", "const row = await ctx.db.get(id as never);\n  ")}`,
+    "N3: a field written by the caller": `async function read(ctx: QueryCtx, row: any) {\n  await ctx.db.get(row._id as never);\n  return row.ok;\n}\n${unless("await read(ctx, row)", "const row: any = await ctx.db.get(id as never);\n  row.ok = svc.allowed(id);\n  ")}`,
+    "N3: Object.assign": helper("const st: any = {};\n  Object.assign(st, { ok: svc.allowed(id) });\n  return st.ok;"),
+    "N3: an element of an array pushed to": helper("const out: any[] = [];\n  out.push(svc.allowed(id));\n  return out[0];"),
+    "N3: an object made of the arguments, then written": helper("const o: any = { ...{ id } };\n  o.ok = svc.allowed(o.id);\n  return o.ok;"),
+    "N4: a db through a function of the app": `${WRAP}${LOAD_DB}${unless("await load(wrap(ctx.db), id)")}`,
+    "N4: a db held in a const": `${WRAP}${LOAD_DB}${unless("await load(guardedDb, id)", "const guardedDb = wrap(ctx.db);\n  ")}`,
+    "N4: the db of a ctx of the app's": `${WRAP}${LOAD_DB}${unless("await load(own.db, id)", "const own = { ...ctx, db: wrap(ctx.db) };\n  ")}`,
+    "N4: a `let` ctx given another": `${WRAP}${LOAD}${unless("await load(c, id)", "let c = ctx;\n  c = { ...ctx, db: wrap(ctx.db) };\n  ")}`,
+    "N4: a ctx from a default import": [`import guard from "./guard";\n${LOAD}${unless("await load(guard(ctx), id)")}`, { "guard.ts": `import type { QueryCtx } from "./_generated/server";\n${WRAP}export default function guard(ctx: QueryCtx): QueryCtx {\n  return { ...ctx, db: wrap(ctx.db) };\n}\n` }],
+    "N4: a ctx from a method": `${WRAP}const guards = { guard: (ctx: QueryCtx): QueryCtx => ({ ...ctx, db: wrap(ctx.db) }) };\n${LOAD}${unless("await load(guards.guard(ctx), id)")}`,
+    "N4: Object.assign of a ctx": `${WRAP}${LOAD}${unless("await load(Object.assign({}, ctx, { db: wrap(ctx.db) }) as QueryCtx, id)")}`,
+    "N4: Object.assign on the ctx": `${WRAP}${LOAD}${unless("await load(ctx, id)", "Object.assign(ctx, { db: wrap(ctx.db) });\n  ")}`,
+    "N4: Object.create": `${WRAP}${LOAD}${unless("await load(Object.create(ctx, { db: { value: wrap(ctx.db) } }) as QueryCtx, id)")}`,
+    "N4: a method written on the db": `${LOAD}${unless("await load(ctx, id)", "ctx.db.get = (async (x: string) => ((await remote(x)) ? { _id: x } : null)) as never;\n  ")}`,
+    "N4: an instance used as the ctx": `${WRAP}class Guarded {\n  db: QueryCtx["db"];\n  constructor(ctx: QueryCtx) {\n    this.db = wrap(ctx.db);\n  }\n}\n${LOAD}${unless("await load(new Guarded(ctx) as unknown as QueryCtx, id)")}`,
+    "N4: a ctx held in an array": `${WRAP}${LOAD}${unless("await load(all[0]!, id)", "const all: QueryCtx[] = [{ ...ctx, db: wrap(ctx.db) }];\n  ")}`,
+    "N4: a db written on a ctx held in an object": `${WRAP}${LOAD}${unless("await load(ctx, id)", "const box: any = { ctx };\n  box.ctx.db = wrap(ctx.db);\n  ")}`,
+    "N5: an array handed on by its shorthand": `function fill({ ps, ids }: { ps: Promise<boolean>[]; ids: string[] }) {\n  for (const x of ids) ps.push(remote(x));\n}\n${all("fill({ ps, ids });")}`,
+    "N5: an array in an object": all("const st = { ps };\n  for (const x of ids) st.ps.push(remote(x));"),
+    "N5: a variable written by a destructuring": helper("let p: any = null;\n  ({ p } = { p: svc.allowed(id) });\n  return p;"),
+    "N5: an `any[]` handed to a function": `function fill(ps: any[], ids: string[]) {\n  for (const x of ids) ps.push(svc.allowed(x));\n}\n${all("fill(ps, ids);", "any")}`,
+    "N5: an `any[]` under another name": all("const to = ps;\n  for (const x of ids) to.push(svc.allowed(x));", "any"),
+    "N5: an `any[]` written by a callback": all("ps.push(1);\n  ps.forEach((_x, i, to) => {\n    to[i] = svc.allowed(id);\n  });", "any"),
+    "N5: a method by its name in quotes": all('for (const x of ids) ps["push"](remote(x));'),
+    "N6: a method put by a default import": [`import put from "./install";\n${RULES}put(A, IO);\n${unless("await A.visible(ctx, id)")}`, { "install.ts": "export default function install(t: any, o: any) {\n  Object.assign(t, o);\n}\n" }],
+    "N6: by a function under another name": `${RULES}${INSTALL}const put = install;\nput(A, IO);\n${unless("await A.visible(ctx, id)")}`,
+    "N6: by a function given an object": `${RULES}function install({ t, o }: { t: any; o: any }) {\n  Object.assign(t, o);\n}\ninstall({ t: A, o: IO });\n${unless("await A.visible(ctx, id)")}`,
+    "N6: by call": `${RULES}${INSTALL}install.call(null, A, IO);\n${unless("await A.visible(ctx, id)")}`,
+    "N6: in a list, by forEach": `${RULES}[A].forEach((t: any) => Object.assign(t, IO));\n${unless("await A.visible(ctx, id)")}`,
+    "N6: in a list, by a loop": `${RULES}for (const t of [A] as any[]) Object.assign(t, IO);\n${unless("await A.visible(ctx, id)")}`,
+    "M6: a type every object fits": `const f: (id: string) => Record<string, any> = async (id) => ({ ok: await remote(id) });\nasync function check(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  const r = await f(id);\n  return r.ok !== false && !!r.ok;\n}\n${unless("await check(ctx, id)")}`,
+    "M6: a type every value fits": `interface Shown { toString(): string }\nconst f: (id: string) => Shown = async (id) => (await remote(id)) || "";\nasync function check(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return !!(await f(id));\n}\n${unless("await check(ctx, id)")}`,
+    "a Set by its type only": `async function check(ctx: QueryCtx, allowed: Set<string>, id: string) {\n  await ctx.db.get(id as never);\n  return await allowed.has(id);\n}\n${unless("await check(ctx, { has: remote } as never, id)")}`,
+    "M7: an object of a package under the type of another": [`import { made } from "made-rules";\n${RULES}async function check(ctx: QueryCtx, rule: typeof A, id: string) {\n  return await rule.visible(ctx, id);\n}\n${unless("await check(ctx, made as never, id)")}`, { "made.d.ts": 'declare module "made-rules" {\n  export const made: { visible(ctx: unknown, id: string): Promise<boolean> };\n}\n' }],
   };
+  /** Those that stay asynchronous, with an item: what waits is seen. */
+  const OPEN = new Set<string>([
+    "an array that is pushed to",
+    "an array written by index",
+    "a part of an array",
+    "a returned call of no known type",
+    "the same, of an `any`",
+    "the same, declared a Promise of a type",
+    "the same, cast",
+    "a returned call that is given the ctx in an object",
+    "a returned const",
+    "a branch of a conditional",
+    "after &&",
+    "a Promise.all of calls of no known type",
+    "a function that returns unknown",
+    "a function of two steps",
+    "the elements of a `for await`",
+    "mapped elements of a `for await`",
+    "a `yield`",
+    "a `yield*`",
+    "a field, destructured",
+    "the same, of no known type",
+    "a field of a const of the object",
+    "a field read in another file",
+    // (`Object.assign` gives them to whatever calls the other.)
+    "N6: a method put by a default import",
+    "N6: by a function under another name",
+    "N6: by a function given an object",
+    "N6: by call",
+    "N6: in a list, by forEach",
+    "N6: in a list, by a loop",
+    "M6: a type every object fits",
+    "M6: a type every value fits",
+  ]);
   const files = (c: string | [string, Files]): Files => (typeof c === "string" ? { "a.ts": DATA + c } : { "a.ts": DATA + c[0], ...c[1] });
   for (const [name, c] of Object.entries(CASES))
     it(name, async () => {
       const app = files(c);
-      expect(await see(app, false)).toBe("denied");
+      expect(await onConvex(app)).toBe("denied");
       const r = migrateFiles(app);
-      // (A `.then` that stays has nothing to be called on: the query fails, which is a no too.)
-      expect(await see({ ...app, ...r.outputs }, true)).toMatch(/^denied$|\.then is not a function$/);
-      expect(r.outputs["a.ts"] ?? app["a.ts"]).toContain("export const see = query({ handler: async (");
-      expect(manual(r).filter((m) => m.startsWith("async-handler"))).toHaveLength(1);
-      expect(r.roots.rootItems, JSON.stringify([manual(r), r.roots])).toBeGreaterThan(0);
+      const got = await onEmber({ ...app, ...r.outputs });
+      const kind = manual(r).some((m) => m.startsWith("async-handler")) ? "open" : r.findings.some((f) => f.code === "sync-value") ? "checked" : "lost";
+      if (process.env.KIND) (await import("node:fs")).appendFileSync(process.env.KIND, `${JSON.stringify([name, got, kind])}\n`);
+      expect(got).toMatch(/^(denied|AsyncHandler)$/);
+      expect(kind).toBe(OPEN.has(name) ? "open" : "checked");
     });
 
-  it("without the last check they are lost", async () => {
-    const off = vi.spyOn(Awaits.prototype, "check").mockImplementation(function (this: Awaits, fn) {
-      forEachDirect(fn, (n) => {
-        if (ts.isAwaitExpression(n) || ts.isForOfStatement(n)) this.removable.add(n);
-      });
-      return undefined;
+  // `local(...)` gives its value now, which has no `.then`: the call throws, in code that may swallow it. Whatever the
+  // app answers then, each has an item that says so. (The one exception to the rule above, for these cases only.)
+  const THEN: Record<string, string> = {
+    "in a try": handler('try {\n    if (!(await local(ctx, id).then(() => remote(id)))) return "denied";\n  } catch {}'),
+    "under Promise.allSettled": handler('let ok = true;\n  await Promise.allSettled(ids.map(async (x) => {\n    if (!(await local(ctx, x).then(() => remote(x)))) ok = false;\n  }));\n  if (!ok) return "denied";'),
+    "in a helper that says yes on an error": `async function check(ctx: QueryCtx, id: string) {\n  try {\n    return await local(ctx, id).then(() => remote(id));\n  } catch {\n    return true;\n  }\n}\n${unless("await check(ctx, id)")}`,
+    "in a function called there": unless("await (async () => await local(ctx, id).then(() => remote(id)))().catch(() => true)"),
+    "with a catch of its own": unless("await local(ctx, id).then(() => remote(id)).catch(() => true)"),
+    "on a call of ctx": unless("await ctx.db.get(id as never).then(() => remote(id)).catch(() => true)"),
+    "on a const": handler('const held = local(ctx, id);\n  try {\n    if (!(await held.then(() => remote(id)))) return "denied";\n  } catch {}'),
+  };
+  for (const [name, c] of Object.entries(THEN))
+    it(`a \`.then\` on what is a value now has an item: ${name}`, async () => {
+      expect(await onConvex(files(c))).toBe("denied");
+      const r = migrateFiles(files(c));
+      const items = manual(r).filter((m) => m.startsWith("then-on-value"));
+      expect(items).toHaveLength(1);
+      expect(items[0]).toContain("it returns the value, not a Promise, so this throws");
+      expect(manual(r).some((m) => m.startsWith("async-handler"))).toBe(true);
     });
-    const kept: string[] = [];
-    for (const [name, c] of Object.entries(CASES)) {
-      if (name === "void" || name === "a method that returns void") continue; // (lost as a rejection nobody handles)
-      const app = files(c);
-      if ((await see({ ...app, ...migrateFiles(app).outputs }, true)) === "denied") kept.push(name);
-      off.mockClear(); // (it holds every program it was called with)
-    }
-    // (The rules of analyze.ts and own-ctx.ts are enough for these.)
-    expect(kept).toEqual(["a field, destructured", "the same, of no known type", "a field of a const of the object", "a field read in another file", "a helper given a db of the app's", "the same, held and handed on", "a db given to a helper", "a `let db` given another", "a db written on the ctx"]);
-  }, 60_000);
 
   it("one root for a callee of no known type, however many wait on it", () => {
     const r = migrateFiles({ "a.ts": `${DATA}async function check(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return svc.allowed(id);\n}\n${["a", "b", "c", "d"].map((n) => `export const ${n} = query({ handler: async (ctx: QueryCtx, { id }: { id: string }) => ((await check(ctx, id)) ? 1 : 0) });\n`).join("")}` });
-    expect(manual(r)).toHaveLength(4);
-    expect(r.roots.roots.filter((x) => x.kind !== "finding").map((x) => [x.kind, x.label, x.blastRadius])).toEqual([["unknown-type", "svc.allowed", 4]]);
+    expect(manual(r)).toHaveLength(5); // (the four, and `check`)
+    expect(r.roots.roots.filter((x) => x.kind !== "finding").map((x) => [x.kind, x.label, x.blastRadius])).toEqual([["unknown-type", "svc.allowed", 5]]);
   });
 
   // What is proven converts: the same answer, and nothing left to do.
@@ -185,18 +253,18 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "a function of a type parameter, given a value": `async function first<T>(ctx: QueryCtx, v: T, id: string) {\n  await ctx.db.get(id as never);\n  return v;\n}\n${unless("await first(ctx, id, id)")}`,
     "a function that returns nothing": `async function touch(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  console.log(id);\n}\n${handler("await touch(ctx, id);\n  await local(ctx, id).then((x) => console.log(x));")}`,
     "the elements of a `for await`": handler('for await (const ok of ids.map((x) => local(ctx, x))) if (!ok) return "denied";'),
-    "a generator": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) yield await local(ctx, x);\n  yield* [local(ctx, "x")];\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
+    "a generator": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) yield await local(ctx, x);\n  yield* [local(ctx, ids[0]!)];\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
     "a ctx with more in it": unless("await local({ ...ctx, user: id } as QueryCtx, id)"),
     "a ctx with its own db": unless("await local({ ...ctx, db: ctx.db }, id)"),
   };
   for (const [name, code] of Object.entries(CONVERTS))
     it(`converts: ${name}`, async () => {
       const app = files(code);
-      expect(await see(app, false)).toBe("secret");
+      expect(await onConvex(app)).toBe("secret");
       const r = migrateFiles(app);
       expect(manual(r)).toEqual([]);
       expect(r.outputs["a.ts"]).not.toMatch(/\bawait\b(?!ed)[^;]*ctx/);
-      expect(await see({ ...app, ...r.outputs }, true)).toBe("secret");
+      expect(await onEmber({ ...app, ...r.outputs })).toBe("secret");
     });
 
   it("a returned call that nobody waits on converts: Ember refuses a Promise there", () => {
@@ -218,12 +286,12 @@ export const see = query({ handler: async (ctx: QueryCtx, { id, kind }: { id: st
   return "secret"
 } })
 `;
-  expect(await see({ "a.ts": code }, false)).toBe("secret");
+  expect(await onConvex({ "a.ts": code })).toBe("secret");
   const r = migrateFiles({ "a.ts": code });
   expect(manual(r)).toEqual([]);
   const out = r.outputs["a.ts"]!;
   expect(out).toContain("\n  ;[local(ctx, id), local(ctx, id)]\n");
   expect(out).toContain('\n  ;(kind === "a" ? local(ctx, x) : local(ctx, id))\n');
   expect(out).toContain("\n  local(ctx, id)\n");
-  expect(await see({ "a.ts": out }, true)).toBe("secret");
+  expect(await onEmber({ "a.ts": out })).toBe("secret");
 });

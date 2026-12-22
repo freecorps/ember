@@ -10,6 +10,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/eval-gc.test.ts": 15,
   "test/codegen-dx.test.ts": 14.5,
   "test/auth.test.ts": 11.5,
+  "test/migrate-builders.test.ts": 11,
   "test/codegen-incremental.test.ts": 7.6,
   "test/migrate-convex.test.ts": 6.2,
   "test/init.test.ts": 6,

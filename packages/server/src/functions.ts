@@ -3,6 +3,7 @@
 // Promises, and a handler that returns a Promise is rejected at the type level and at runtime.
 
 import {
+  isValidator,
   v,
   type Expand,
   type GenericId,
@@ -803,10 +804,42 @@ function queryCacheOf(c: unknown): QueryCache {
 type AnyMiddleware = { args?: PropertyValidators; errors?: readonly AnyErrorFactory[]; handler: (ctx: any, args: any) => unknown };
 const thenable = (x: unknown): x is PromiseLike<unknown> => (typeof x === "object" || typeof x === "function") && x !== null && typeof (x as { then?: unknown }).then === "function";
 
+/** On the middleware `notMigrated` returns: the builder's name. */
+const NOT_MIGRATED = Symbol.for("ember.notMigrated");
+
+/**
+ * `mutation.use(notMigrated("orgMutation"))`: what `ember migrate convex` writes for a builder it cannot convert whole
+ * (#240, docs/design/txn-state.md). Every function built with it is registered, with its arguments in the generated
+ * types, and refuses every call before any of the app's code runs: a check the builder made is never skipped silently.
+ * `Add`: the ctx fields the original added. `ember codegen` and `ember deploy` warn while one is left.
+ */
+export function notMigrated<Add extends object = {}>(name: string): (ctx: unknown, args: unknown) => { ctx: Add } {
+  const refuse = (): never => {
+    throw new EmberError("InvalidFunction", `${name} is not migrated yet, so every function built with it refuses its calls: port it to a .use() middleware (see the migration report)`);
+  };
+  return Object.assign(refuse, { [NOT_MIGRATED]: name });
+}
+
+const refusedName = (refuse: AnyMiddleware["handler"]) => (refuse as unknown as Record<symbol, string>)[NOT_MIGRATED]!;
+
+/** A function of a `notMigrated` builder: registered, and nothing of it runs. Validators of another library (zod) are left out. */
+function refusedFunction(type: FunctionType, visibility: Visibility, chain: readonly AnyMiddleware[], refuse: AnyMiddleware["handler"], d: AnyDef): Record<string | symbol, unknown> {
+  const fields: Record<string, unknown> = {};
+  // (An argument whose validator is not one of Ember's is left out: the calls are refused whatever they send.)
+  for (const args of [...chain.map((m) => m.args), d.args]) {
+    if (isValidator(args)) Object.assign(fields, args.shape.kind === "object" ? args.shape.fields : {});
+    else for (const [k, x] of Object.entries(args ?? {})) if (isValidator(x)) fields[k] = argsShape({ [k]: x }).fields[k];
+  }
+  const returns = (d.returns as { shape?: unknown } | undefined)?.shape;
+  return { [IS_FUNCTION]: true, type, visibility, args: { kind: "object", fields }, ...(returns ? { returns } : {}), handler: refuse, notMigrated: refusedName(refuse) };
+}
+
 function builder(type: FunctionType, visibility: Visibility, chain: readonly AnyMiddleware[] = []): any {
+  const refused = chain.find((m) => NOT_MIGRATED in m.handler)?.handler;
   const build = (def: AnyDef | ((ctx: any, args: any) => unknown)) => {
     const d: AnyDef = typeof def === "function" ? { handler: def } : def;
     if (typeof d?.handler !== "function") throw new Error(`${type}(): missing handler`);
+    if (refused) return Object.freeze(refusedFunction(type, visibility, chain, refused, d));
     const own = argsShape(d.args);
     const fields = { ...own.fields };
     const byMiddleware = new Set<string>();
@@ -880,10 +913,12 @@ function builder(type: FunctionType, visibility: Visibility, chain: readonly Any
     const m: AnyMiddleware = typeof mw === "function" ? { handler: mw } : mw;
     if (typeof m?.handler !== "function") throw new Error(`${type}.use(): missing handler`);
     if (m.errors !== undefined && (!Array.isArray(m.errors) || !m.errors.every((e) => isErrorFactory(e)))) throw new Error(`${type}.use(): \`errors\` must be a list of defineErrors() entries`);
-    if (m.args !== undefined) argsShape(m.args);
+    // (Those of a builder that refuses may be another library's: its functions leave them out.)
+    if (m.args !== undefined && !(NOT_MIGRATED in m.handler)) argsShape(m.args);
     return builder(type, visibility, [...chain, Object.freeze(m)]);
   };
-  return build;
+  // As its functions have it: codegen's warning counts one that no function is built with too.
+  return refused ? Object.assign(build, { handler: refused, notMigrated: refusedName(refused) }) : build;
 }
 
 /**

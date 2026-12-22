@@ -11,6 +11,10 @@
 // - a root, with a stable key: the declaration (file:line and name) of an async function that is not a candidate, or
 //   a reason class plus the normalized callee text (`fetch`, `ctx.runAction(<action>)`, timers, `new Promise`,
 //   `Promise.race`..., values of unknown or Promise type).
+// - an unknown caller (callers.ts): the one call or use, at the top, that is not known to be of a query or a mutation.
+//   Every function below it stays async or is copied for that one reason, so the first item that has it is the root
+//   item, and the others are its consequences.
+//
 // Manual findings that do not come from the async analysis (`convex-config`, `unsupported-api`, `mixed-ctx`...) are
 // roots by themselves, keyed by code and file:line.
 //
@@ -27,7 +31,7 @@
 // sorted before it leaves this module.
 
 import ts from "typescript";
-import { norm, skipOuter, type Analysis, type Candidate, type Finding, type FnNode, type Klass, type RootKind } from "./analyze.ts";
+import { isFnNode, norm, skipOuter, useText, type Analysis, type Candidate, type Finding, type FnNode, type Klass, type RootKind } from "./analyze.ts";
 
 export type RootCauseKind = RootKind | "finding";
 
@@ -105,10 +109,16 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   };
   const fnRoot = (kind: RootKind, f: FnNode): RootRef => located(kind, a.nameOf(f), f);
 
+  /** The caller that is not known, at the top of those of `f`. */
+  const callerRoot = (f: FnNode): RootRef => {
+    const at = a.callers.topOf(f) ?? f;
+    return located("unknown-caller", isFnNode(at) ? a.nameOf(at) : useText(at), at);
+  };
+
   /** The root a classification names (its key, label and, when located, its place). */
   const rootOf = (hint: NonNullable<Klass["root"]>): RootRef => {
     const { kind, at } = hint;
-    if (kind === "async-function" && hint.decl) return fnRoot(kind, hint.decl);
+    if (kind === "async-function" && hint.decl) return a.callers.unseen(hint.decl) && !a.isActionOnly(hint.decl) ? callerRoot(hint.decl) : fnRoot(kind, hint.decl);
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;
     if (kind === "promise-all") return located(kind, norm(e), e);
@@ -151,11 +161,8 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   /** Every reason `c` stays async, against the final sync set: its parent, then its own awaits and returns. */
   const explain = (c: Candidate): Edge[] => {
     const out: Edge[] = [];
-    // The last check (awaits.ts) keeps what no rule named: what it found is the reason, and what the rules say now (of
-    // the functions inside, which dropped with it) follows from it.
-    for (const b of c.blockers) if (b.last) out.push({ node: b.node, label: b.why, ...(b.via ? { to: b.via } : { root: rootOf(b.root ?? { kind: "unknown-type", at: b.node }) }) });
-    if (out.length) return out;
     if (c.parent && !a.sync.has(c.parent.node)) out.push({ node: c.node, label: `inside ${c.parent.name} (${a.where(c.parent.node)}), which stays async`, to: c.parent });
+    if (!c.parent && c.role !== "helper" && c.role !== "transitive" && a.callers.unseen(c.node)) out.push({ node: c.node, label: `cannot change: not only queries and mutations may call it (${a.useWhat(c.node)})`, root: callerRoot(c.node) });
     // A nested function that dropped only because its parent did was never scanned by the fixed point: asking the
     // checker for its awaits' types would type-check its body for the report alone (≈1 GB on a large app), so those
     // are read from declarations (Analysis.typeless).
@@ -227,12 +234,23 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
 
   // Root items: a manual finding whose function, or a nested function inside it that stays async, holds a root.
   const items = new Set<Finding>();
+  // (Of those with an unknown caller, one for each such caller: the first, preferably of a function it runs.)
+  const below = new Map<string, Finding[]>();
+  const holds = (key: string, f: Finding, first: boolean) => {
+    const all = below.get(key) ?? [];
+    if (first) all.unshift(f);
+    else all.push(f);
+    below.set(key, all);
+  };
+  const isCaller = (key: string) => key.startsWith("unknown-caller:");
   for (const c of blocked) {
     if (!own.get(c)!.length) continue;
     let x: Candidate | undefined = c;
     while (x && !manualOf(x) && x.role === "nested" && x.parent && !a.sync.has(x.parent.node)) x = x.parent;
     const f = x && manualOf(x);
-    if (f) items.add(f);
+    if (!f) continue;
+    if (own.get(c)!.some((k) => !isCaller(k))) items.add(f);
+    else for (const k of own.get(c)!) holds(k, f, false);
   }
 
   const out: RootCause[] = [];
@@ -272,12 +290,30 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   // Manual findings outside the async analysis: roots by themselves.
   const fromCandidates = new Map<Finding, Candidate>();
   for (const [c, f] of a.findingOf) fromCandidates.set(f, c);
+  const callers: Array<[Finding, RootRef]> = [];
   for (const f of findings) {
     if (f.severity !== "manual" || fromCandidates.has(f)) continue;
+    const unseen = a.unseenItems.get(f);
+    if (unseen) {
+      callers.push([f, callerRoot(unseen)]);
+      continue;
+    }
     items.add(f);
     const ref = { file: f.file, line: f.line, code: f.code };
     out.push({ key: `finding:${f.code}@${f.file}:${f.line}`, kind: "finding", file: f.file, line: f.line, label: f.code, unblocks: 1, unblocksHandlers: 0, blastRadius: 1, blastHandlers: 0, items: [ref] });
   }
+  // The functions with no copy, under the caller to blame: a root of its own when no function waits on it.
+  for (const [f, r] of callers) {
+    holds(r.key, f, true);
+    const ref = { file: f.file, line: f.line, code: f.code };
+    const prev = out.find((x) => x.key === r.key);
+    if (prev) {
+      prev.blastRadius++;
+      prev.unblocks++;
+      prev.items = [...prev.items, ref].sort((x, y) => byPlace(x, y) || cmp(x.code, y.code));
+    } else out.push({ key: r.key, kind: r.kind, file: r.at!.file, line: r.at!.line, label: r.label, unblocks: 1, unblocksHandlers: 0, blastRadius: 1, blastHandlers: 0, items: [ref] });
+  }
+  for (const all of below.values()) if (!all.some((f) => items.has(f))) items.add(all[0]!);
   // Two findings of the same code on one line share a key: one root cause, both items.
   const merged = new Map<string, RootCause>();
   for (const r of out) {
@@ -303,7 +339,9 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     roots: sorted,
     findings: findings.map((f) => {
       const c = fromCandidates.get(f);
-      return c ? { ...f, blockers: edges.get(c)!.map(info) } : { ...f };
+      if (c) return { ...f, blockers: edges.get(c)!.map(info) };
+      const unseen = a.unseenItems.get(f);
+      return unseen ? { ...f, blockers: [{ kind: "root" as const, line: f.line, label: `not only queries and mutations may call it (${a.useWhat(unseen)})`, key: callerRoot(unseen).key }] } : { ...f };
     }),
   };
 }

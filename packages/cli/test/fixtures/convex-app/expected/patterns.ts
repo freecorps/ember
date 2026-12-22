@@ -1,7 +1,7 @@
 // Promise plumbing and ctx types the codemod follows (#238 items 3 and 4). Everything here becomes plain synchronous
 // code; packages/cli/test/migrate-patterns.test.ts has the negative cases (what must stay async or be reported).
+import { syncValue, v } from "@freecorps/ember-server";
 import { errors } from "./errors";
-import { v } from "@freecorps/ember-server";
 import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 
@@ -50,7 +50,7 @@ export function noteOrCached(ctx: QueryCtx, id: Id<"notes">, cached: { body: str
 
 /** `Promise.reject(e)` returned: a `throw`. */
 export function requireNote(ctx: QueryCtx, id: Id<"notes">) {
-  const note = noteOrCached(ctx, id, null);
+  const note = syncValue(noteOrCached(ctx, id, null));
   if (!note) throw errors.NoteNotFound("NOTE_NOT_FOUND");
   return note;
 }
@@ -76,7 +76,7 @@ export const authorsOf = query({
     // `.flatMap` with arrays of reads, `.filter(...).map(...)`, and a callback passed by name.
     const pairs = notes.flatMap((n) => [ctx.db.get(n.authorId), ctx.db.get(n.teamId)]);
     const withFiles = notes.filter((n) => n.fileId !== undefined).map((n) => ctx.db.get(n.authorId));
-    const loadAuthor = (n: Doc<"notes">) => (authorOf(ctx, n))?.name ?? "?";
+    const loadAuthor = (n: Doc<"notes">) => syncValue((authorOf(ctx, n))?.name ?? "?");
     const names = notes.map(loadAuthor);
     const first = (notes[0] ? requireNote(ctx, notes[0]._id) : null);
     return { pairs: pairs.length, withFiles: withFiles.length, names, first: first?.body ?? null };
@@ -87,7 +87,7 @@ export const settle = mutation({
   args: { id: v.id("notes") },
   handler: (ctx, { id }) => {
     // `.then`/`.catch`/`.finally` on reads and writes that become synchronous.
-    const body = ((n) => n?.body ?? "")(ctx.db.get(id));
+    const body = syncValue(((n) => n?.body ?? "")(ctx.db.get(id)));
     const missing = (() => { try { return requireNote(ctx, "notes|none" as Id<"notes">); } catch { return (() => null)(); } })();
     let writes = 0;
     try { resetViews(ctx, id); } finally { (() => {

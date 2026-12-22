@@ -1,89 +1,164 @@
-// Which ctx is the function's own (#238): `ctx.db.get(id)` is synchronous in Ember because `ctx` is the one Ember
-// made. A helper called with `{ ...ctx, db: guarded }` reads through the app's own object, whose methods may wait: the
-// calls through that parameter are then calls like any other, and keep their `await`.
+// Which ctx is the function's own (#238): `ctx.db.get(id)` is synchronous in Ember because `ctx` is the one Ember made.
+// A helper called with `{ ...ctx, db: guarded }` reads through the app's own object, whose methods may wait. A ctx is
+// own when it is the parameter Ember fills (a handler's, a trigger's), or a parameter that every caller, by symbol,
+// gives its own ctx unchanged, and nothing here puts another member on it. The calls of any other are checked when they
+// run (awaits.ts): so this says yes only to what it follows, and a form it does not know costs a check, not a hole.
 import ts from "typescript";
-import { type Analysis, type FnNode, isFnNode, LOGICAL, skipOuter } from "./analyze.ts";
+import { type Analysis, isFnNode, outerOf, skipOuter, writeOf } from "./analyze.ts";
+import { CUSTOM_BUILDERS } from "./apis.ts";
 
 /** The members of a ctx whose calls the codemod makes synchronous. */
-const MEMBERS = ["db", "auth", "storage", "scheduler", "runQuery", "runMutation", "meta"];
+const MEMBERS = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation", "meta"]);
+/** `Object.assign(x, ...)` and the like: they write to their first argument. */
+const WRITERS = new Set(["assign", "defineProperty", "defineProperties", "setPrototypeOf", "set"]);
 
-/** The parameters (their symbols) that may be given a ctx, or a member of one, that the app made itself. */
-export function replacedCtx(a: Analysis): Set<ts.Symbol> {
-  const out = new Set<ts.Symbol>();
-  const seen = new Set<ts.Node>();
-  const name = (n: ts.ObjectLiteralElementLike) => (n.name && (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name)) ? n.name.text : undefined);
-  /** Whether an object literal is a ctx with a member of its own in place of Ember's. */
-  const replaces = (o: ts.ObjectLiteralExpression): boolean =>
-    o.properties.some((p) => {
-      const k = name(p);
-      if (!k || !MEMBERS.includes(k)) return false;
-      const v = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
-      const path = v && (ts.isShorthandPropertyAssignment(p) ? shorthand(p) : a.ctxPath(v));
-      return !(path?.length === 2 && path[0] === "ctx" && path[1] === k);
-    }) && (o.properties.some((p) => ts.isSpreadAssignment(p) && a.ctxPath(p.expression)?.length === 1) || o.properties.every((p) => MEMBERS.includes(name(p) ?? "")) || isArgument(o));
-  const shorthand = (p: ts.ShorthandPropertyAssignment) => {
-    const s = a.symbolOf(p);
-    return s && a.roots.get(s);
+/** The symbols bound to a ctx path (`Analysis.roots`) that are the ctx of Ember, or a part of it. */
+export function ownCtx(a: Analysis): Set<ts.Symbol> {
+  if (replacesMember(a)) return new Set();
+  const lost: ts.Symbol[] = [];
+  /** From a ctx to the parameters and variables that are given it. */
+  const given = new Map<ts.Symbol, ts.Symbol[]>();
+  const from = (value: ts.Expression | undefined, to: ts.Symbol, path: readonly string[]): void => {
+    const is = value && a.ctxPath(value);
+    const root = value && is?.join(".") === path.join(".") ? rootOf(a, value) : undefined;
+    if (!root) lost.push(to);
+    else given.set(root, [...(given.get(root) ?? []), to]);
   };
-  const isArgument = (n: ts.Expression): boolean => {
-    const p = outer(n);
-    return ts.isCallExpression(p.parent) && p.parent.arguments.includes(p);
-  };
-  const outer = (n: ts.Expression): ts.Expression => {
-    let x: ts.Node = n;
-    while (ts.isParenthesizedExpression(x.parent) || ts.isAsExpression(x.parent) || ts.isSatisfiesExpression(x.parent) || ts.isNonNullExpression(x.parent) || ts.isTypeAssertionExpression(x.parent) || ts.isAwaitExpression(x.parent) || (ts.isConditionalExpression(x.parent) && x.parent.condition !== x) || (ts.isBinaryExpression(x.parent) && LOGICAL.has(x.parent.operatorToken.kind))) x = x.parent;
-    return x as ts.Expression;
-  };
-  /** Where a replaced ctx (or member) goes from here: a variable, a return, an argument, another object. */
-  const flow = (from: ts.Expression): void => {
-    const x = outer(from);
-    if (seen.has(x)) return;
-    seen.add(x);
-    const p = x.parent;
-    if (ts.isVariableDeclaration(p) && p.initializer === x) names(p.name);
-    else if (ts.isCallExpression(p) && p.arguments.includes(x)) {
-      const at = p.arguments.indexOf(x);
-      const callee = skipOuter(p.expression);
-      const f = a.functionOf(callee);
-      for (const n of f ? [f] : a.mayRun(callee)) {
-        const fn = isFnNode(n) ? n : a.fnOfDecl(n as ts.Declaration);
-        if (fn?.parameters[at]) names(fn.parameters[at].name);
-      }
-    } else if (ts.isSpreadAssignment(p)) flow(p.parent);
-    else if ((ts.isPropertyAssignment(p) && p.initializer === x) || ts.isShorthandPropertyAssignment(p)) flow(p.parent as ts.ObjectLiteralExpression);
-    else if (ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === x)) {
-      let f: ts.Node = p;
-      while (f && !isFnNode(f)) f = f.parent;
-      for (const r of f ? (a.refsTo(f as FnNode) ?? []) : []) {
-        const callee = ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r;
-        if (ts.isCallExpression(callee.parent) && callee.parent.expression === callee) flow(callee.parent);
+  const changes = changesOf(a);
+  for (const [s, path] of a.roots) {
+    const d = s.valueDeclaration;
+    const [holder, whole] = holderOf(d, path);
+    if (!d || !holder || changes(d) || a.reassigned(d)) lost.push(s);
+    else if (ts.isVariableDeclaration(holder)) from(holder.initializer, s, whole);
+    else if (!isFnNode(holder.parent)) lost.push(s);
+    else {
+      const f = holder.parent;
+      const c = a.candidates.get(f);
+      const filled = f.parameters[0] === holder && (c?.role === "handler" || c?.role === "middleware" || c?.role === "trigger");
+      // (The synchronous copy of a helper that actions call too is called from queries and mutations only.)
+      if ((a.callers.unseen(f) && !c?.mixed) || (filled && !a.builtOver(f).every((e) => keepsCtx(a, e)))) lost.push(s);
+      // (A method of a class may be called through an interface.)
+      if (ts.isClassLike((ts.isMethodDeclaration(f) ? f : outerOf(f).parent).parent)) lost.push(s);
+      const at = f.parameters.indexOf(holder);
+      for (const e of a.callers.records.ends(f)) {
+        const call = e.at.parent;
+        if (c?.mixed && !a.callers.isKnown(e.at)) continue;
+        if (!e.call) {
+          if (!filled && !c?.mixed) lost.push(s);
+        } else if (!ts.isCallExpression(call) || call.expression !== e.at || call.arguments.slice(0, at + 1).some(ts.isSpreadElement)) lost.push(s);
+        else from(call.arguments[at], s, whole);
       }
     }
-  };
-  const names = (n: ts.BindingName): void => {
-    if (!ts.isIdentifier(n)) {
-      for (const el of n.elements) if (!ts.isOmittedExpression(el)) names(el.name);
-      return;
-    }
-    const s = a.symbolOf(n);
-    if (!s || out.has(s)) return;
-    out.add(s);
-    let scope: ts.Node = n;
-    while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
-    const visit = (r: ts.Node): void => {
-      if (ts.isIdentifier(r) && r !== n && r.text === n.text) {
-        if (ts.isShorthandPropertyAssignment(r.parent) ? a.symbolOf(r.parent) === s : a.symbolOf(r) === s) flow(r);
-      }
-      ts.forEachChild(r, visit);
-    };
-    visit(scope);
-  };
-  // `ctx.db = guarded`: from there on, and in what was handed the same object.
-  for (const e of a.reach.writtenTo(MEMBERS)) {
-    const x = skipOuter(e);
-    const d = ts.isIdentifier(x) && a.ctxPath(x)?.length === 1 ? a.declOf(x) : undefined;
-    if (d && (ts.isParameter(d) || ts.isVariableDeclaration(d))) names(d.name);
   }
-  for (const o of a.reach.objects(MEMBERS)) if (replaces(o)) flow(o);
-  return out;
+  const own = new Set(a.roots.keys());
+  for (let s = lost.pop(); s; s = lost.pop()) if (own.delete(s)) lost.push(...(given.get(s) ?? []));
+  return own;
+}
+
+/** The name a ctx path starts from: `ctx` of `ctx.db.query("t").collect()`. */
+export function rootOf(a: Analysis, e: ts.Expression): ts.Symbol | undefined {
+  let x = skipOuter(e);
+  while (ts.isCallExpression(x) || ts.isPropertyAccessExpression(x)) x = skipOuter(x.expression);
+  return ts.isIdentifier(x) ? a.symbolOf(x) : undefined;
+}
+/** The parameter or the variable a name is declared in, and the ctx path of the whole of it (`["ctx"]` for `{ db }`). */
+function holderOf(d: ts.Declaration | undefined, path: readonly string[]): [ts.ParameterDeclaration | ts.VariableDeclaration | undefined, readonly string[]] {
+  let n: ts.Node | undefined = d;
+  let whole = path;
+  while (n && (ts.isBindingElement(n) || ts.isObjectBindingPattern(n))) {
+    if (ts.isBindingElement(n)) {
+      if (n.initializer) return [undefined, path]; // (a default: another object)
+      whole = whole.slice(0, -1);
+    }
+    n = n.parent;
+  }
+  return [n && (ts.isParameter(n) || ts.isVariableDeclaration(n)) && !(ts.isParameter(n) && n.initializer) ? n : undefined, whole];
+}
+
+/** Whether something puts another member on the ctx a name stands for: `ctx.db = x`, `Object.assign(ctx, ...)`, `install(ctx)`. */
+function changesOf(a: Analysis): (d: ts.Declaration) => boolean {
+  const known = new Map<ts.Declaration, boolean>();
+  const changes = (d: ts.Declaration): boolean => {
+    const hit = known.get(d);
+    if (hit !== undefined) return hit;
+    known.set(d, false);
+    const is = a.references.of(d).some(changed);
+    known.set(d, is);
+    return is;
+  };
+  const named = (name: ts.BindingName): boolean => (ts.isIdentifier(name) ? changes(name.parent as ts.Declaration) : name.elements.some((x) => ts.isBindingElement(x) && named(x.name)));
+  const changed = (id: ts.Expression): boolean => {
+    let n = outerOf(id) as ts.Expression;
+    while ((ts.isPropertyAccessExpression(n.parent) || ts.isElementAccessExpression(n.parent)) && n.parent.expression === n) {
+      n = outerOf(n.parent) as ts.Expression;
+      if (writeOf(n) !== undefined || ts.isDeleteExpression(n.parent)) return true;
+    }
+    const p = n.parent;
+    if (ts.isVariableDeclaration(p) && p.initializer === n) return named(p.name);
+    if (!ts.isCallExpression(p) || p.expression === n) return false;
+    const at = p.arguments.indexOf(n);
+    if (writes(p)) return at === 0;
+    return (a.callers.records.calledAt(p.expression) ?? []).some((f) => !!f.parameters[at] && named(f.parameters[at].name));
+  };
+  return changes;
+}
+/** `Object.assign(x, ...)`, `Reflect.set(x, ...)`. */
+function writes(call: ts.CallExpression): boolean {
+  const callee = skipOuter(call.expression);
+  return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && (callee.expression.text === "Object" || callee.expression.text === "Reflect") && WRITERS.has(callee.name.text);
+}
+/** Whether the app writes a member of a ctx on an object that is not known to be one, nor to be another: `box.ctx.db = guarded`. */
+function replacesMember(a: Analysis): boolean {
+  let hit = false;
+  const isCtx = (e: ts.Expression) => !a.ctxPath(e) && !!a.checker.getPropertyOfType(a.checker.getApparentType(a.checker.getTypeAtLocation(e)), "db");
+  const visit = (n: ts.Node): void => {
+    if (hit || ts.isTypeNode(n)) return;
+    if (ts.isPropertyAccessExpression(n) && MEMBERS.has(n.name.text) && writeOf(n) !== undefined) hit = skipOuter(n.expression).kind !== ts.SyntaxKind.ThisKeyword && !a.ctxPath(n.expression);
+    else if (ts.isCallExpression(n) && n.arguments[0] && writes(n)) hit = isCtx(n.arguments[0]);
+    ts.forEachChild(n, visit);
+  };
+  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  return hit;
+}
+
+/** Whether a builder gives its handlers the ctx it is given: `query`, or a customQuery whose ctx has no `db` of its own. */
+function keepsCtx(a: Analysis, builder: ts.Expression, depth = 0): boolean {
+  const e = skipOuter(builder);
+  const from = a.importOf(e);
+  if (from && (/(^|\/)_generated\/server(\.js)?$/.test(from.module) || from.module === "convex/server")) return true;
+  if (depth > 8) return false;
+  if (!ts.isCallExpression(e)) {
+    const d = ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) ? a.declOf(ts.isPropertyAccessExpression(e) ? e.name : e) : undefined;
+    return !!d && ts.isVariableDeclaration(d) && !!d.initializer && keepsCtx(a, d.initializer, depth + 1);
+  }
+  const name = a.importOf(e.expression)?.name ?? (ts.isIdentifier(e.expression) ? e.expression.text : "");
+  if (!CUSTOM_BUILDERS.has(name) || !e.arguments[0] || !e.arguments[1] || !keepsCtx(a, e.arguments[0], depth + 1)) return false;
+  const by = skipOuter(e.arguments[1]);
+  const whole = ts.isCallExpression(by); // customCtx: what it returns is the ctx
+  // `customCtx(triggers.wrapDB)`: the rewrite leaves the builder under it (Ember runs the triggers itself).
+  const wrap = whole && by.arguments[0] ? skipOuter(by.arguments[0]) : undefined;
+  if (wrap && ts.isPropertyAccessExpression(wrap) && wrap.name.text === "wrapDB" && ts.isIdentifier(wrap.expression)) {
+    const made = a.constInit(wrap.expression);
+    return !!made && ts.isNewExpression(made) && a.importOf(made.expression)?.name === "Triggers";
+  }
+  const f = a.middlewareOf(by);
+  if (!f) return false;
+  const plain = (x: ts.Expression): boolean => {
+    const o = skipOuter(x);
+    if (a.ctxPath(o)?.length === 1) return true;
+    if (!ts.isObjectLiteralExpression(o)) {
+      const t = a.checker.getTypeAtLocation(o);
+      return !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && [...MEMBERS].every((m) => !a.checker.getPropertyOfType(t, m));
+    }
+    return o.properties.every((p) => (ts.isSpreadAssignment(p) ? plain(p.expression) : !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && (!MEMBERS.has(p.name.text) || (ts.isPropertyAssignment(p) && a.ctxPath(p.initializer)?.join(".") === `ctx.${p.name.text}`))));
+  };
+  const returned = a.returnsOf(f);
+  return returned.every((r) => {
+    if (!r) return true;
+    const o = skipOuter(r);
+    if (whole) return plain(o);
+    if (!ts.isObjectLiteralExpression(o) || o.properties.some(ts.isSpreadAssignment)) return false;
+    const c = o.properties.find((p) => p.name && ts.isIdentifier(p.name) && p.name.text === "ctx");
+    return !c || (ts.isPropertyAssignment(c) ? plain(c.initializer) : ts.isShorthandPropertyAssignment(c) && a.ctxPath(c.name)?.length === 1);
+  });
 }
