@@ -2,7 +2,7 @@
 // the `runtime` project builds without `__EMBER_CUT_TEST__`, as a deployed Worker does. What the guard costs, what stops a
 // shard whose storage holds an open one, and what callers are told when the platform refuses a commit. The sweep that
 // stops every write turn at every write is test/turn-guard.test.ts (the `cut` project).
-import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { seededRandom } from "@freecorps/ember-server";
 import { CUT_TEST_FLAG } from "../src/cut-test.ts";
@@ -760,7 +760,7 @@ describe("a commit and the alarm it needs", () => {
     expect(await alarmOf(shard)).toBe(runAt);
   });
 
-  it("an uncached boot that finds work and no alarm arms at its first request; a cached one does not look", async () => {
+  it("a boot that finds work and no alarm arms at its first request, in an isolate that knows the shard too", async () => {
     const shard = "guard:unarmed";
     expect((await send(shard)).body.ok).toBe(true);
     const runAt = Date.now() + 3_600_000;
@@ -774,11 +774,21 @@ describe("a commit and the alarm it needs", () => {
         const pending = (i as Armed).unarmed;
         const rows = i.driver.rowsRead;
         (i as unknown as { setShardName(n: string): void }).setShardName(shard);
-        return { pending, after: (i as Armed).unarmed, read: i.driver.rowsRead > rows };
+        return { pending, after: (i as Armed).unarmed, read: i.driver.rowsRead - rows };
       });
     };
-    expect(await looks(true)).toEqual({ pending: false, after: false, read: false });
-    expect(await looks(false)).toEqual({ pending: true, after: false, read: true });
+    // With nothing to arm: what every wake of an idle shard pays.
+    expect(await looks(true)).toEqual({ pending: true, after: false, read: 2 });
+    expect(await looks(false)).toEqual({ pending: true, after: false, read: 2 });
+    // Neither the jobs that ended nor the files in use add to it.
+    await inside(shard, async (_i, s) => {
+      for (let k = 0; k < 30; k++) {
+        s.storage.sql.exec("INSERT INTO _jobs(run_at, fn, args, kind, state, max_attempts, created_at, updated_at, job_id) VALUES (1, 'messages:send', '{}', 'mutation', ?, 5, 0, 0, ?)", ["success", "failed", "canceled"][k % 3]!, `ended${k}`);
+        s.storage.sql.exec("INSERT INTO _files(id, key, token, state, refcount, created_at, updated_at) VALUES (?, ?, 't', 'ready', 1, 0, 0)", `f${k}`, `k${k}`);
+      }
+      await s.storage.sync();
+    });
+    expect(await looks(true)).toEqual({ pending: true, after: false, read: 2 });
     expect(await alarmOf(shard)).toBeNull();
     // What a runtime before the guard could leave behind: the job without its alarm.
     await inside(shard, async (_i, s) => {
@@ -790,6 +800,36 @@ describe("a commit and the alarm it needs", () => {
     expect(await alarmOf(shard)).toBeNull(); // the boot itself sets none
     expect(await list(shard)).toEqual(["x"]);
     expect(await alarmOf(shard)).toBe(runAt);
+  });
+
+  it("a job killed at the platform's last try, in an isolate that lives on, runs after a request that commits nothing", async () => {
+    const shard = "guard:last-try";
+    expect((await send(shard)).body.ok).toBe(true);
+    await shardStub(shard).enqueueJob(shard, { fn: "messages:send", args: { channel: "g", body: "job" }, runAt: Date.now() + 3_600_000 });
+    await inside(shard, async (i, s) => {
+      s.storage.sql.exec("UPDATE _jobs SET run_at = 1");
+      await s.storage.sync();
+      const real = i.driver.transaction.bind(i.driver);
+      i.driver.transaction = (fn) =>
+        real(() => {
+          const r = fn();
+          if (s.storage.sql.exec("SELECT 1 FROM _jobs WHERE state = 'success'").toArray().length) s.abort("killed in the job's transaction");
+          return r;
+        });
+    });
+    await runDurableObjectAlarm(shardStub(shard)).catch(() => undefined);
+    // The kill took that try's writes back. It was the last one: the platform leaves no alarm (R25: `null` in 6 of 6).
+    await inside(shard, async (_i, s) => {
+      await s.storage.deleteAlarm();
+      await s.storage.sync();
+    });
+    await evictDurableObject(shardStub(shard));
+    const left = await inside(shard, async (_i, s) => ({ alarm: await s.storage.getAlarm(), jobs: s.storage.sql.exec("SELECT state FROM _jobs").toArray(), version: s.storage.sql.exec("SELECT MAX(version) AS v FROM _ember_changes").toArray()[0]!.v }));
+    expect(left).toEqual({ alarm: null, jobs: [{ state: "pending" }], version: 1 });
+    expect(await list(shard)).toEqual(["x"]);
+    for (let i = 0; i < 100 && (await list(shard)).length < 2; i++) await sleep(20);
+    expect(await list(shard)).toEqual(["x", "job"]);
+    expect(await inside(shard, (_i, s) => s.storage.sql.exec("SELECT state FROM _jobs").toArray())).toEqual([{ state: "success" }]);
   });
 
   it("so does a socket's message: a hibernated client that only subscribes may be all the instance hears", async () => {

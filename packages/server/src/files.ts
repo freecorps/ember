@@ -654,9 +654,11 @@ export class FileStore {
       `(SELECT "zero_since" FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED} AND "state" = '${state}'${extra} ORDER BY "zero_since" LIMIT 1)`;
     // Held `graceMs`: every GC state (GC_STATE_LIST, tied to FileState), a pending one only once explicitly deleted.
     const graced = GC_STATE_LIST.map((state, i) => `${oldest(state, state === "pending" ? ` AND "zero_since" <= 0` : "")} AS g${i}`);
+    // The WHERE: with nothing deleting or unreferenced (most shards, on every arm) two rows are read, not one per seek.
     const r = this.exec(
       `SELECT (SELECT "updated_at" FROM ${q(FILES_TABLE)} WHERE "state" = 'deleting' ORDER BY "updated_at" LIMIT 1) AS d, ` +
-        `${oldest("pending", ` AND "zero_since" > 0`)} AS p, ${graced.join(", ")}`,
+        `${oldest("pending", ` AND "zero_since" > 0`)} AS p, ${graced.join(", ")} ` +
+        `WHERE EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} WHERE ${UNREFERENCED}) OR EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} WHERE "state" = 'deleting')`,
     )[0];
     const at: number[] = [];
     const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));

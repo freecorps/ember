@@ -109,9 +109,18 @@ workerd, `setAlarm` restarts the platform's count of 6 retries and its backoff, 
 too, an alarm that always kills the object fired again every 4 ms or so, without end. Only an alarm older than 5 minutes, which no
 retry can explain, is set to `now` (§9).
 
-**A boot that finds no alarm** looks for work once, at its first request or socket message, if the isolate has not verified this shard before. It
-covers rows left by a runtime from before this design, and an alarm the platform dropped after its last retry. A cached boot reads
-nothing for it. Not at the boot itself: an alarm's own boot may see no alarm, and setting one there restarts its retries.
+**A boot that finds no alarm** looks for work once, at its first request or socket message. It covers rows left by a runtime from before
+this design, and an alarm the platform dropped after its last retry. Not at the boot itself: an alarm's own boot may see no alarm, and
+setting one there restarts its retries.
+
+It looks in an isolate that has verified this shard before, too. That was left out at first to save its reads, and a kill was taken to end the isolate. On Cloudflare
+the object came back in the same isolate after 8 of 60 CPU kills. If that happens at the platform's last try, a due job waits for the shard's next
+commit (seen on Miniflare only). A note in the isolate ("an alarm turn began and did not finish") would cost no read, but an
+object can move to another isolate, lose its alarm there, and come back to one that has no such note.
+
+Most wakes of an idle shard have no alarm, so the look must be cheap. As the arm's queries were, it read 79 rows, about as many as the whole
+boot; now 2 (up to 1 more where the shard has a catalog time stored, and 2 more with Auth shards), none written: the existence of a table comes from
+`pragma_table_info`, not from `sqlite_master`, and a query for the next time reads no row where there is none. Every arm uses the same queries.
 
 **What stays open:** a stored alarm in the future, later than the tables need. Nothing in this design leaves one, an older runtime
 could. The next commit of an instance arms from every table, and on a shard with writes the hourly tick does.

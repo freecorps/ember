@@ -187,8 +187,9 @@ const MIN_ACTION_LEASE_MS = 1000;
  * lease (`dispatched`, `claimed`).
  * The `_jobs_due (state, run_at)` index answers one state at a time in order: `state IN (…) ORDER BY run_at` sorts
  * every due row (per pick: O(N²) over an alarm turn). These ask each state for its first row and keep the earliest.
+ * NEXT_JOB_AT_SQL: a column per state, null where there is none. No such job, no row read (`MIN` over a UNION reads one per state).
  */
-const NEXT_JOB_AT_SQL = `SELECT MIN(m) AS m FROM (${["pending", "dispatched", "claimed", "running"].map((st) => `SELECT MIN(run_at) AS m FROM _jobs WHERE state = '${st}'`).join(" UNION ALL ")})`;
+const NEXT_JOB_AT_SQL = `SELECT ${["pending", "dispatched", "claimed", "running"].map((st) => `(SELECT run_at FROM _jobs WHERE state = '${st}' ORDER BY run_at LIMIT 1) AS ${st}`).join(", ")}`;
 const nextDueJobsSql = (limit: string) =>
   `SELECT * FROM (${["pending", "dispatched", "claimed"].map((st) => `SELECT * FROM (SELECT * FROM _jobs WHERE state = '${st}' AND run_at <= ?1 ORDER BY run_at, id LIMIT ${limit})`).join(" UNION ALL ")}) ORDER BY run_at, id LIMIT ${limit}`;
 const NEXT_DUE_JOB_SQL = nextDueJobsSql("1");
@@ -1117,7 +1118,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `armAlarm` stays synchronous when it must not lose an alarm an earlier instance set (#482).
    */
   private storedAlarm: number | null = null;
-  /** An uncached boot found stored state and no alarm: `armUnarmed` looks for work once, at the first request. */
+  /** The boot found stored state and no alarm: `armUnarmed` looks for work once, at the first request. */
   private unarmed = false;
   /** The alarm as it was before the arm inside the transaction now running (`armInside`). */
   private armedInside: { stored: number | null } | null = null;
@@ -1544,8 +1545,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const all = migrated || this.getMeta("backfill") !== null;
     if (all || this.due.active) this.armEarlier(all);
     else if (this.spentAlarm()) this.writeAlarm(Date.now());
-    // Uncached only: a cached boot (an eviction, most wakes) reads no row for it.
-    this.unarmed = !cached && stored !== null && this.storedAlarm === null;
+    // Cached or not: an isolate can outlive the kill that ended the platform's last retry (on Cloudflare 8 of 60 CPU kills
+    // did not end it, #493). Most wakes of an idle shard are cached, so with nothing to arm this must stay cheap: 2 rows.
+    this.unarmed = stored !== null && this.storedAlarm === null;
   }
 
   /**
@@ -1580,7 +1582,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * The first request of an instance whose uncached boot found no alarm: one is set if a table needs it (the platform dropped the
+   * The first request of an instance whose boot found no alarm: one is set if a table needs it (the platform dropped the
    * alarm after its last retry, or a runtime before the guard was killed between a commit and its arm). Not at boot: an
    * alarm's own boot might see none, and setting one there would restart its retries.
    */
@@ -5231,8 +5233,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const candidates: number[] = [];
     // `running` rows count too: their run_at is when they are given back if the object died mid-run.
     if (this.nextJobAt === undefined) {
-      const m = this.driver.exec(NEXT_JOB_AT_SQL).rows[0]?.m;
-      this.nextJobAt = m === null || m === undefined ? null : Number(m);
+      const at = Object.values(this.driver.exec(NEXT_JOB_AT_SQL).rows[0]!).filter((x) => x !== null).map(Number);
+      this.nextJobAt = at.length ? Math.min(...at) : null;
       this.alarmStats.alarmJobReads++;
     }
     if (this.nextJobAt !== null) candidates.push(this.nextJobAt);
@@ -5245,7 +5247,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.nextMaintAt !== null) candidates.push(this.nextMaintAt);
     if (this.backfillDue) candidates.push(now);
     // The legacy table's batched deletion after `open` (catalog §9.2): one batch per alarm turn until it is empty.
-    if (this.catalogMoved && this.isReplicatedSource && (this.legacyDeleteDue ??= this.getMeta("keep_legacy") === null)) candidates.push(now);
+    if (this.catalogMoved && this.isReplicatedSource && (this.legacyDeleteDue ??= this.legacy.deletable())) candidates.push(now);
     const gateAt = this.gateAlarmAt();
     if (gateAt !== null) candidates.push(Math.max(gateAt, now));
     const reregAt = this.reregAt();
@@ -5521,7 +5523,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Whether `_ember_auth_inbox` exists here: only at N Auth shards, probed once per instance (the boot's `probeInbox`). */
   private hasInbox(): boolean {
     if (!this.cfg.auth?.appSync || this.readOnlyStop) return false;
-    this.inboxTables ??= this.driver.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_inbox'").rows.length > 0;
+    // Not from `sqlite_master`, which reads a row per table and index of the shard (`cmdTablesExist` too).
+    this.inboxTables ??= this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_inbox') LIMIT 1").rows.length > 0;
     return this.inboxTables;
   }
 

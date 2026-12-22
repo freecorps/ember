@@ -35,6 +35,23 @@ describe("a born environment's global:main (N4)", () => {
     await evictDurableObject(gm());
     expect(await status()).toMatchObject({ maxRowid: 0, moved: true });
     expect(await rtSchema()).toMatch(/^\d+\+catalog$/);
+    // Idle, it wakes without an alarm: with no legacy row left to delete, its first request must not set one (each wake
+    // would cost an alarm turn).
+    await runInDurableObject(gm(), async (_i: Shard, state) => {
+      state.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'next_maint'");
+      await state.storage.deleteAlarm();
+      await state.storage.sync();
+    });
+    await evictDurableObject(gm());
+    const woken = await runInDurableObject(gm(), (i: Shard) => {
+      const s = i as unknown as { unarmed: boolean; writeAlarm(at: number | null): void; setShardName(n: string): void };
+      const armed: Array<number | null> = [];
+      s.writeAlarm = (at) => void armed.push(at);
+      const looks = s.unarmed;
+      s.setShardName("global:main");
+      return { looks, armed };
+    });
+    expect(woken).toEqual({ looks: true, armed: [] });
     delete dirTest.layout;
     expect(await gm().registerShard("plain:one").then(() => null, (e: unknown) => String(e))).toMatch(/catalog moved into the bucketed directory/);
     expect(await status()).toMatchObject({ maxRowid: 0 });
