@@ -17,7 +17,7 @@
 //   removed index                          dropIndex
 //   removed table                          keepTable (data kept)
 
-import { columnSpecFor, type FieldShape, type Shape, storageShape, validate } from "@freecorps/ember-values";
+import { columnSpecFor, type FieldShape, type ObjectShape, type Shape, storageShape, validate } from "@freecorps/ember-values";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import {
   createTableDdl,
@@ -36,7 +36,7 @@ import {
 } from "./ddl.ts";
 import { STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
 import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
-import { shapeHasFiles } from "./files.ts";
+import { collectFiles, shapeHasFiles, textReadAsFile } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
 import { EmberError } from "./errors.ts";
 import { REPLICA_STATE_DDL, REPLICA_STATE_TABLE, REPLICATED_SOURCE, sourceFamilySql } from "./replica.ts";
@@ -429,16 +429,24 @@ function countOutsideVariants(
   write: Shape,
   tableOfId: (id: string) => string | undefined,
 ): number {
+  return countStored(driver, table, prev, have, (fields) => fields._e2ee === undefined && !validate(write, fields, { tableOfId }).ok);
+}
+
+/** Whether the table has more documents than a row check reads (found by offset, without a scan). */
+const overBound = (driver: SqlDriver, table: string): boolean => rows(driver, `SELECT 1 AS x FROM ${q(table)} LIMIT 1 OFFSET ${VARIANT_CHECK_MAX_ROWS}`).length > 0;
+
+/** Stored documents (their fields, decoded with the previous manifest's layout) for which `test` holds. */
+function countStored(driver: SqlDriver, table: string, prev: TableManifest, have: IntrospectedTable, test: (fields: Record<string, unknown>) => boolean): number {
   const stored = tableLayout(table, prev);
   const { layout } = projectLayout(stored, Object.keys(stored.document.fields).filter((f) => !stored.column(f) || have.columns.has(f)));
   const cols = ["_rowid", ...layout.dataColumns].map(q).join(", ");
-  let off = 0;
+  let n = 0;
   for (let cursor = Number.MIN_SAFE_INTEGER; ; ) {
     const batch = rows(driver, `SELECT ${cols} FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT 1000`, cursor);
-    if (!batch.length) return off;
+    if (!batch.length) return n;
     for (const row of batch) {
       const { _id: _, _creationTime: __, ...fields } = decodeRow(layout, row) as Record<string, unknown>;
-      if (fields._e2ee === undefined && !validate(write, fields, { tableOfId }).ok) off++;
+      if (test(fields)) n++;
     }
     cursor = Number(batch[batch.length - 1]!._rowid);
   }
@@ -485,6 +493,23 @@ function planTable(
       ? `declare ${field} with the same validator in the new variant (in every variant): a nullable field that one variant lacks or declares optional merges as optional and nullable, which only _json stores`
       : `keep ${field} optional in one of the variants (v.optional(...)): required and nullable in every variant, it merges as a nullable column`;
     refuse.push({ op: "refuse", table, field, reason: `${reason}; a union table stores each field one way for all its variants, and the table has data (a storage move is refused while it has any document): ${how}` });
+  };
+
+  // A union table's merged field that gains or loses a type and with it its storage (docs/design/union-tables.md "A
+  // field that gains or loses a type"): its values would have to be moved, which no schema change does.
+  const typeMove = (field: string, pf: FieldShape, f: FieldShape, gains: boolean) => {
+    const stored = (x: FieldShape) => {
+      const c = columnSpecFor(x);
+      return c ? `a ${c.nullable ? "nullable " : ""}${c.cls} column` : "JSON";
+    };
+    const reason = `field ${field} ${gains ? "gains" : "loses"} a type and moves from ${stored(pf)} to ${stored(f)}`;
+    if (!have.hasData || replica) {
+      rebuild ??= reason;
+      return;
+    }
+    const held = Number(rows(driver, `SELECT COUNT(*) AS n FROM ${q(table)}`)[0]!.n) - (pf.optional ? countMissing(driver, table, field, have.columns.has(field)) : 0);
+    const how = gains ? "give the field another name in the variant that brings the new type" : `keep the other type in one of the remaining variants (v.optional(...))`;
+    refuse.push({ op: "refuse", table, field, reason: `${reason}; ${held} document(s) hold it and the table has data (a storage move is refused while it has any document): ${how}, or move the documents with an explicit data migration (@freecorps/ember-migrations) to a new field` });
   };
 
   // The generic rules' refusals over `_e2ee` are `.e2ee()` ones, named at the source (the deploy guard reads them):
@@ -635,6 +660,8 @@ function planTable(
   // Union tables (docs/design/union-tables.md): fields narrowed in place, left to the variants' check below.
   const union = !!(prev?.variants || t.variants);
   const narrowed: string[] = [];
+  // Fields changed in place whose file references may read differently with the new type: compared document by document.
+  const refsMayDiffer: string[] = [];
   for (const [field, f] of Object.entries(doc.fields)) {
     const pf = prevDoc && Object.hasOwn(prevDoc.fields, field) ? prevDoc.fields[field] : undefined;
     const col = layout.column(field);
@@ -655,6 +682,11 @@ function planTable(
         variantMove(field, layoutKey(f) === "json");
         continue;
       }
+      if (union && layoutKey(pf) !== layoutKey(f) && (shapeAccepts(pf.shape, f.shape) || shapeAccepts(f.shape, pf.shape))) {
+        typeMove(field, pf, f, shapeAccepts(pf.shape, f.shape));
+        continue;
+      }
+      if (layoutKey(pf) === layoutKey(f) && (textReadAsFile(pf.shape, f.shape) ?? textReadAsFile(f.shape, pf.shape)) !== undefined) refsMayDiffer.push(field);
       const relaxOnly = same(pf.shape, f.shape) && !pf.optional && f.optional && layoutKey(pf) === layoutKey(f);
       // Widened in place (same storage): every stored value is still valid, nothing to move.
       const widened = !relaxOnly && (!pf.optional || f.optional) && layoutKey(pf) === layoutKey(f) && shapeAccepts(pf.shape, f.shape);
@@ -674,12 +706,13 @@ function planTable(
           continue;
         }
         notes.push({ op: "noop", table, field, reason: `${field} becomes required (every document has it)` });
-      } else if (union && layoutKey(pf) === layoutKey(f) && isLiteralSet(storageShape(pf.shape)) && isLiteralSet(storageShape(f.shape))) {
-        // A union table's merged literal set narrowed in place (a variant removed, a literal dropped): what each stored
-        // document holds is checked below, against the new variants (a document matching one fits every merged field).
-        // Only literal sets: any other change (a string becoming an id or a file, an id of another table, a `_json`
-        // field's own type) is a type change, as on an object table.
+      } else if (union && layoutKey(pf) === layoutKey(f) && ((isLiteralSet(storageShape(pf.shape)) && isLiteralSet(storageShape(f.shape))) || shapeAccepts(f.shape, pf.shape))) {
+        // A union table's merged field narrowed in place (a variant removed, with its literal or its type): what each
+        // stored document holds is checked below, against the new variants (a document matching one fits every merged
+        // field, stored as it is). Any other change (a string becoming an id or a file, an id of another table) is a
+        // type change, as on an object table.
         narrowed.push(field);
+        if (!refsMayDiffer.includes(field) && (shapeHasFiles(pf.shape) || shapeHasFiles(f.shape))) refsMayDiffer.push(field);
       } else typeChange(field, `field ${field} changes type`);
     }
     if (col) {
@@ -725,14 +758,26 @@ function planTable(
   // old schema accepted; a write shape that does not (a variant removed or narrowed, an object table becoming a union)
   // is checked against the stored documents themselves, and refused with the count of those matching no variant.
   if (prev && union && (narrowed.length || !shapeAccepts(writeShapeOf(prev), writeShapeOf(t)))) {
-    // Bounded (VARIANT_CHECK_MAX_ROWS): one more document than the bound, found by its offset, without a scan.
-    const big = have.hasData && rows(driver, `SELECT 1 AS x FROM ${q(table)} LIMIT 1 OFFSET ${VARIANT_CHECK_MAX_ROWS}`).length > 0;
+    const big = have.hasData && overBound(driver, table);
     const off = have.hasData && !big ? countOutsideVariants(driver, table, prev, have, writeShapeOf(t), tableOfId) : 0;
     if (big && replica) rebuild ??= `the table's variants change and it has more than ${VARIANT_CHECK_MAX_ROWS} documents to check (replica: refilled by a resync)`;
     else if (big) refuse.push({ op: "refuse", table, reason: `the table's variants change but it has more than ${VARIANT_CHECK_MAX_ROWS} documents, too many to check while deploying (the check runs again when the shard boots, within its CPU limit); keep the old variant, or move the documents to a new table with an explicit data migration (@freecorps/ember-migrations)` });
     else if (off && replica) rebuild ??= `the table's variants change and ${off} document(s) match none of them (replica: refilled by a resync)`;
     else if (off) refuse.push({ op: "refuse", table, reason: `the table's variants change but ${off} document(s) match none of the new ones (keep the old variant until a data migration, @freecorps/ember-migrations, rewrites or deletes them)` });
     else notes.push({ op: "noop", table, reason: `the table's variants change (every document matches one of the new ones${narrowed.length ? `; narrowed: ${narrowed.join(", ")}` : ""})` });
+  }
+
+  // File references (files.ts `collectFiles`) are counted with the document's type as each write commits. A type change
+  // that reads other references in the same bytes would leave those counts wrong: a file released while a document
+  // points at it, or never released. A copy counts no files.
+  if (prevDoc && refsMayDiffer.length && have.hasData && !replica && !refuse.length) {
+    const names = refsMayDiffer.join(", ");
+    const pick = (d: ObjectShape): ObjectShape => ({ kind: "object", fields: Object.fromEntries(refsMayDiffer.map((k) => [k, d.fields[k]!])) });
+    const [was, now] = [pick(prevDoc), pick(doc)];
+    const refs = (shape: ObjectShape, fields: Record<string, unknown>) => collectFiles(shape, fields).sort().join("\n");
+    const n = overBound(driver, table) ? undefined : countStored(driver, table, prev!, have, (fields) => refs(was, fields) !== refs(now, fields));
+    if (n === undefined) refuse.push({ op: "refuse", table, field: refsMayDiffer[0]!, reason: `the file references of ${names} may read differently with the new type and the table has more than ${VARIANT_CHECK_MAX_ROWS} documents, too many to check while deploying (add a new field for the v.file() values instead)` });
+    else if (n) refuse.push({ op: "refuse", table, field: refsMayDiffer[0]!, reason: `${n} document(s) hold text in ${names} that is a v.file() reference with one of the two types and not with the other, so the files' reference counts would be wrong (add a new field for the v.file() values, or rewrite those documents first)` });
   }
 
   if (e2eeAllow && refuse.length) {

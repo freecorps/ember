@@ -332,6 +332,36 @@ export function collectFiles(shape: Shape, value: unknown, out: string[] = [], i
   return out;
 }
 
+const flatMembers = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(flatMembers) : [s]);
+
+/**
+ * Where `collectFiles` would read text of a `text` value as a file reference if the value were read as `text | files`:
+ * the path of a position where `files` has a `v.file()` and `text` has text it does not count itself (`v.string()`,
+ * `v.id()`, `v.any()`, a literal shaped like a storage id). `""` is the value itself; undefined: nowhere. It follows
+ * `collectFiles`: a record's value is read at every key of an object, and the other way round.
+ */
+export function textReadAsFile(text: Shape, files: Shape): string | undefined {
+  if (!shapeHasFiles(files)) return undefined;
+  const ts = flatMembers(text);
+  const fs = flatMembers(files);
+  if (ts.some((s) => s.kind === "any")) return "";
+  if (fs.some((s) => s.kind === "file") && !ts.some((s) => s.kind === "file")) {
+    if (ts.some((s) => s.kind === "string" || s.kind === "id" || (s.kind === "literal" && isStorageId(s.value)))) return "";
+  }
+  const deeper = (a: Shape[], b: Shape[], at: string): string | undefined => {
+    if (!a.length || !b.length) return undefined;
+    const sub = textReadAsFile({ kind: "union", members: a }, { kind: "union", members: b });
+    return sub === undefined ? undefined : `${at}${sub}`;
+  };
+  const items = (l: Shape[]) => l.flatMap((s) => (s.kind === "array" ? [s.item] : []));
+  const values = (l: Shape[]) => l.flatMap((s) => (s.kind === "record" ? [s.value] : []));
+  const at = (l: Shape[], k: string) => [...values(l), ...l.flatMap((s) => (s.kind === "object" && Object.hasOwn(s.fields, k) ? [s.fields[k]!.shape] : []))];
+  const keys = new Set([...ts, ...fs].flatMap((s) => (s.kind === "object" ? Object.keys(s.fields) : [])));
+  let found = deeper(items(ts), items(fs), "[]");
+  for (const k of keys) found ??= deeper(at(ts, k), at(fs, k), `.${k}`);
+  return found ?? deeper(values(ts), values(fs), ".*");
+}
+
 // ------------------------------------------------------------------------------------------------ store
 
 type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];

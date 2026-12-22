@@ -189,6 +189,35 @@ describe("convex values and the zip reader", () => {
     expect(seen).toEqual([7n]);
   });
 
+  it("a union table's rows are converted with their own variant: \"7\" stays text where the variant has text", () => {
+    const m = defineSchema({
+      tables: {
+        users: defineTable({ name: v.string() }),
+        teams: defineTable({ name: v.string() }),
+        t: defineTable(
+          v.union(
+            v.object({ kind: v.literal("count"), x: v.int64(), owner: v.id("users") }),
+            v.object({ kind: v.literal("text"), x: v.string(), owner: v.id("teams") }),
+            v.object({ kind: v.literal("raw"), x: v.bytes() }),
+          ),
+        ),
+      },
+    }).manifest;
+    const id = (t: string, n: number) => makeId(m.tables[t]!.idPrefix, 1000, seededRandom(n));
+    const [user, team] = [id("users", 1), id("teams", 2)];
+    // `via` a field with ids of two tables: each is a parent, read first, and gives the shard of its own children.
+    const pipe = makePipeline(m, defineImport<string>({ route: (t) => (t === "users" ? "org:u" : "org:t"), via: { t: "owner" } }), ["t", "teams", "users"]);
+    expect(pipe.order.at(-1)).toBe("t");
+    pipe.route("users", { _id: user, _creationTime: 1, name: "u" });
+    pipe.route("teams", { _id: team, _creationTime: 1, name: "t" });
+    const row = (fields: object) => pipe.route("t", { _id: id("t", 3), _creationTime: 1, ...fields });
+    expect(row({ kind: "count", x: "7", owner: user })).toMatchObject({ doc: { x: 7n }, shard: "org:u" });
+    expect(row({ kind: "text", x: "7", owner: team })).toMatchObject({ doc: { x: "7" }, shard: "org:t" });
+    expect(row({ kind: "raw", x: "AQID" })).toMatchObject({ doc: { x: Uint8Array.of(1, 2, 3) }, shard: null, why: "orphan" });
+    // The row's own key order and system fields are kept.
+    expect(Object.keys(row({ kind: "text", x: "7", owner: team }).doc)).toEqual(["_id", "_creationTime", "kind", "x", "owner"]);
+  });
+
   it("reads a ZIP written by another tool (stored and deflated entries)", async () => {
     const p = join(root, "py.zip");
     const { execFileSync } = await import("node:child_process");
