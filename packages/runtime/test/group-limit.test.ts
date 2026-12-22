@@ -234,6 +234,61 @@ describe("an identity revoked while its calls wait", () => {
     }),
   );
 
+  it("one that had run before, and was sent again, gets its own outcome", () =>
+    on({}, async (i, shard, docs) => {
+      const rpc = (n: number) => i.mutation(shard, "g:write", { n, mib: 0 }, who("u1"), false, { dedupKey: `k${n}` });
+      const first = [await rpc(0), await rpc(1)];
+      const token = `sess:u1:s1:${old}`;
+      const frame = (n: number) => ({ t: "mut", mid: n, fn: "g:write", args: { n, mib: 0 } }) as const;
+      const lost = await connect(shard);
+      await hello(lost, "c", token, ["ack"]);
+      for (const n of [2, 3]) lost.send(frame(n));
+      for (const n of [2, 3]) await lost.waitFor(is("mres", (m) => m.mid === n && m.ok));
+      lost.close();
+      const ran = docs();
+      expect(ran).toEqual(upTo(4));
+
+      // The client never saw those answers: it sends them again, and one more.
+      inner(i).cfg = { ...inner(i).cfg, groupCommit: { windowMs: 60_000 } };
+      const c = await connect(shard);
+      await hello(c, "c", token, ["ack"]);
+      for (const n of [2, 3, 4]) c.send(frame(n));
+      const calls = [rpc(0), rpc(1), rpc(5)];
+      while (inner(i).pending.length < 6) await sleep(1);
+      await i.revokeSockets(shard, { subject: "u1" });
+      expect(await Promise.all(calls)).toMatchObject([...first, REFUSED]);
+      await c.waitFor(is("authExpired"));
+      expect(c.frames.filter((f) => f.t === "mres")).toMatchObject([{ mid: 2, ok: true, value: 2 }, { mid: 3, ok: true, value: 3 }, { mid: 4, ...REFUSED }]);
+      inner(i).drain();
+      expect(docs()).toEqual(ran);
+      c.close();
+    }));
+
+  it.each(["behind the check of a session", "for a pull of the replicated tables"] as const)("a frame that waits %s on a socket closed by the revocation runs nothing, and is not answered", (why) =>
+    on({}, async (i, shard, docs) => {
+      const c = await connect(shard);
+      let closed = 0;
+      c.ws.addEventListener("close", (e) => void (closed = e.code));
+      await hello(c, "c", `sess:u1:s1:${old}`);
+      let waiting = 0;
+      let go!: () => void;
+      const gate = new Promise<void>((r) => (go = r));
+      if (why === "behind the check of a session") {
+        inner(i).cfg = { ...inner(i).cfg, auth: { verify: async () => (waiting++, await gate, who("u1")) } };
+        c.send({ t: "mut", mid: 1, fn: "g:secret", args: { n: 1 } });
+      } else inner(i).pullGate = () => (waiting++, gate);
+      c.send({ t: "mut", mid: 2, fn: "g:write", args: { n: 2, mib: 0 } });
+      while (!waiting) await sleep(1);
+      await sleep(20); // the second frame arrives
+      await i.revokeSockets(shard, { subject: "u1" }, { close: true, forMs: 0 });
+      go();
+      while (!closed) await sleep(1);
+      await sleep(20);
+      expect([docs(), inner(i).pending.length, closed]).toEqual([[], 0, 4401]);
+      expect(c.frames.filter((f) => f.t === "mres")).toEqual([]);
+    }),
+  );
+
   it("one whose call had arrived, and waited for something before it was queued", () =>
     on({}, async (i, shard, docs) => {
       // For a pull of the replicated tables.

@@ -6982,11 +6982,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       case "mut": {
         const ctx: AuthCtx = { identity: att.identity };
         const mid = msg.mid;
+        const dedup = { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) };
+        const answer = (o: MutationOutcome) => this.send(ws, o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error });
         const denied = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
-        if (denied) {
-          this.send(ws, { t: "mres", mid, ok: false, error: denied });
-          return;
-        }
+        if (denied) return answer("revoked" in denied ? this.refusal(dedup) : { ok: false, error: denied });
         // A cut socket (catalog §5, BB1): its held mutations were removed, so nothing it sent after them may commit
         // before the client resends them, whatever the gate state now. No `mres`, nothing queued.
         if (this.cut.has(ws)) return;
@@ -6994,14 +6993,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           fn: msg.fn,
           args: msg.args,
           ctx,
-          dedup: { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) },
+          dedup,
           origin: { sid: att.sid, mid },
           ...(att.ack ? { acks: true as const } : {}),
           at: Date.now(),
           // The outcome was encoded once for the dedup ring: the frame is that JSON behind `t`/`mid` (same keys, same
-          // order as the object form below), not a second encoding of the value.
-          resolve: (o, json) =>
-            this.send(ws, json !== undefined ? mresFrame(mid, json) : o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error }),
+          // order as `answer`'s object form), not a second encoding of the value.
+          resolve: (o, json) => (json !== undefined ? this.send(ws, mresFrame(mid, json)) : answer(o)),
         });
         return;
       }
@@ -7057,7 +7055,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * cannot be made (the hook threw: the session store out of reach) refuses the mutation as `auth_unavailable`, not as
    * an ended session (#424): nothing runs, and the client may send it again.
    */
-  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string } | null> {
+  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | null> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return null;
     const hook = this.cfg.auth;
     if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive: send {t:"auth"} with a fresh token` };
@@ -7467,9 +7465,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.setShardName(shard);
     const pulling = this.pullGate();
     const revoked = pulling ? await this.revokedWhile(identity, pulling) : null;
-    const denied = this.checkCallable(fn, "mutation", internal) ?? revoked ?? this.checkRevoked(identity);
-    if (denied) return { ok: false, error: denied };
     const dedup = opts.dedupKey ? { dedup: { identity: identityKey(identity), clientId: "\u0000rpc", mid: opts.dedupKey, okOnly: true } } : {};
+    const refused = this.checkCallable(fn, "mutation", internal);
+    if (!refused && revoked) return this.refusal(dedup.dedup);
+    const denied = refused ?? this.checkRevoked(identity);
+    if (denied) return { ok: false, error: denied };
     return new Promise((resolve) => this.enqueue({ fn, args, ctx: callerCtx(identity, internal && opts.system === true), resolve, at: Date.now(), ...(opts.caller ? { caller: true } : {}), ...(opts.gate ? { gate: true as const } : {}), ...dedup }));
   }
 
@@ -7482,8 +7482,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * (a new sign-in) is not affected. `{ claim: "sid", value }` reaches one session; `{ subject }` every session of a
    * user. A claim the socket's attachment had to drop (over 16 KB) is not matched. Returns the sockets reached.
    *
-   * No mutation of that identity commits once this returned: those still waiting for a group commit are refused, whatever
-   * `forMs` and the token's `iat` (`refuseWaiting`).
+   * No mutation this shard already holds under that identity commits once this returned, whatever `forMs` and the token's
+   * `iat` (`refuseWaiting`): those queued for a group commit, and calls whose identity is known and that wait to be queued.
+   * What waits behind a `hello` or `auth` still being verified has none yet.
    */
   async revokeSockets(shard: string, match: RevokeMatch, opts: { forMs?: number; close?: boolean } = {}): Promise<{ sockets: number }> {
     this.setShardName(shard);
@@ -7511,6 +7512,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!att?.sid || !att.identity || !revokeMatches(match, att.identity)) continue;
       reached++;
       if (opts.close) {
+        // Its frames still waiting (behind a session check or a pull) queue nothing: they were never answered.
+        this.cut.add(ws);
         this.closeNow(ws, 4401, "ember: access revoked");
         this.dropSocket(att.sid);
         continue;
@@ -7543,9 +7546,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return call.revoked ? revokedError() : null;
   }
 
+  /** A revoked identity's answer to a mutation: the outcome of one that had run already (sent again, its answer lost), else the refusal. */
+  private refusal(d: Pending["dedup"]): MutationOutcome {
+    const saved = d ? this.dedupLookup(d.identity, d.clientId, d.mid) : null;
+    return saved !== null ? (parse(saved) as MutationOutcome) : { ok: false, error: revokedError() };
+  }
+
   /**
-   * The mutations waiting for a group commit that `match` reaches leave the queue and are answered now, before their
-   * sockets are told (or closed, `close`): the backlog runs over several turns, and their identity was checked when
+   * The mutations waiting for a group commit that `match` reaches leave the queue and are answered now (`refusal`), before
+   * their sockets are told (or closed, `close`): the backlog runs over several turns, and their identity was checked when
    * they were queued. The same mutation sent under another identity keeps its place.
    */
   private refuseWaiting(match: RevokeMatch, close: boolean): void {
@@ -7563,7 +7572,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.zclosed.add(ws);
         this.outbox.delete(ws);
       }
-      p.resolve({ ok: false, error: revokedError() });
+      p.resolve(this.refusal(p.dedup));
     }
   }
 

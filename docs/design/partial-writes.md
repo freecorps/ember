@@ -330,7 +330,8 @@ changes:
   a group, its mutations commit one by one in one turn, as before.
 
 **What waits between two groups can lose its identity.** The identity is checked when a mutation is queued, so `revokeSockets` also
-takes that identity's mutations out of the queue and refuses them: none of them commits once it has returned. Sign-out over the socket
+takes that identity's mutations out of the queue and refuses them: none of them commits once it has returned. One that had run
+before, and was sent again because its answer was lost, gets its own outcome, or the client would undo it and save it twice. Sign-out over the socket
 (`auth` with another token or none) and a token that expires do not: a mutation runs as whoever sent it, if they were good when it
 arrived, and a `sensitive` one if its session was. That was so before too, for a wait of one turn or `windowMs`; now it holds for as
 long as the backlog takes.
