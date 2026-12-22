@@ -228,11 +228,12 @@ export interface RefAddMsg {
 }
 /**
  * H's answer: the user's row as stored (the copy's physical columns) with its `uver`; the user is gone (its meta
- * tombstone, or no row at all once that is gone: an id is never reused, RC22); or `stale`: H holds a newer `refDel` from
- * O than this `v` (O's own removal overtook a registration still in flight), so nothing was recorded and O registers
- * again with a fresh `v`, which is newer than any `refDel` it has sent.
+ * tombstone, or no row at all once that is gone: an id is never reused, RC22), `unknown` when H has no trace of the id
+ * (#235: a command may name the row another command has yet to create, so O keeps no tombstone of it); or `stale`: H
+ * holds a newer `refDel` from O than this `v` (O's own removal overtook a registration still in flight), so nothing was
+ * recorded and O registers again with a fresh `v`, which is newer than any `refDel` it has sent.
  */
-export type RefAddAnswer = { user: Record<string, unknown>; uver: number; rep?: Record<string, unknown> } | { deleted: true } | { stale: true };
+export type RefAddAnswer = { user: Record<string, unknown>; uver: number; rep?: Record<string, unknown> } | { deleted: true; gone?: true; unknown?: true } | { stale: true };
 
 /** The RPC one Auth shard serves to the others for this module (§12: counted per operation, like every Auth RPC). */
 export interface RefsRpc {
@@ -262,6 +263,15 @@ export interface RefsHost {
 
 /** The answer to a row naming a user who is gone: Better Auth's own code for a missing user. */
 export const userGone = (): APIError => new APIError("BAD_REQUEST", { code: "USER_NOT_FOUND", message: "User not found" });
+const unknown = new WeakMap<object, string>();
+/** `userGone()` for a user its home has no trace of: never created, or not yet (`unknownUserOf`). */
+const userUnknown = (userId: string): APIError => {
+  const e = userGone();
+  unknown.set(e, userId);
+  return e;
+};
+/** #235 (auth-commands.md §4.2): the user of that answer, which a command naming a user another command creates waits out. */
+export const unknownUserOf = (e: unknown): string | undefined => (typeof e === "object" && e !== null ? unknown.get(e) : undefined);
 
 /**
  * A commit trigger's refusal as the request answers it (null: not one): a tombstoned user is gone; a row with no
@@ -331,9 +341,9 @@ export function createRefs(h: RefsHost) {
   /** H's side of `refAdd`, synchronous (one transaction): O recorded with `v` unless H holds a newer one. */
   function answer(m: RefAddMsg): RefAddAnswer {
     const meta = sql.exec(`SELECT "uver", "deleted" FROM "${META}" WHERE "userId" = ?`, m.userId).toArray()[0];
-    if (Number(meta?.deleted) === 1) return { deleted: true };
+    if (Number(meta?.deleted) === 1) return { deleted: true, gone: true };
     const row = userRow(m.userId);
-    if (!row) return { deleted: true };
+    if (!row) return { deleted: true, ...(meta ? { gone: true } : { unknown: true }) };
     sql.exec(
       `INSERT INTO "${REFS}" ("userId", "shard", "v", "live", "at") VALUES (?, ?, ?, 1, ?) ON CONFLICT ("userId", "shard") DO UPDATE SET "v" = excluded."v", "live" = 1, "at" = excluded."at" WHERE excluded."v" > "${REFS}"."v"`,
       m.userId, m.o, m.v, h.now(),
@@ -351,7 +361,7 @@ export function createRefs(h: RefsHost) {
   function registerHere(userId: string): void {
     const now = h.now();
     const a = answer({ userId, o: self, v: nextV() });
-    if ("deleted" in a) throw userGone();
+    if ("deleted" in a) throw a.unknown ? userUnknown(userId) : userGone();
     // A fresh `v` is newer than every `refDel` this shard wrote: never stale here.
     if (!("user" in a)) throw new Error("auth: a local refAdd was answered stale");
     pending(userId, self, JSON.stringify(a.user), a.uver, now, repText(a.rep));
@@ -365,9 +375,11 @@ export function createRefs(h: RefsHost) {
     },
     /**
      * O registers with U's home before the first row naming U commits (§6.2), outside any transaction: the answer kept
-     * for 60 s. A user gone answers `USER_NOT_FOUND` (and O keeps a tombstone); a home that does not answer, `AUTH_BUSY`.
+     * for 60 s. A user gone answers `USER_NOT_FOUND` (and O keeps a tombstone of one its home deleted); a home that does not answer, `AUTH_BUSY`.
+     * `command` (#235): for an Auth command, a home that says neither `gone` nor `unknown` (an Auth shard of the version
+     * before them) has not said the user was deleted: another command may still be creating it.
      */
-    async register(userId: string): Promise<void> {
+    async register(userId: string, command = false): Promise<void> {
       // A user this shard knows is gone answers at once (§6.2: an id is never reused).
       if (sql.exec(`SELECT 1 FROM "${TOMBS}" WHERE "userId" = ?`, userId).toArray().length) throw userGone();
       const home = shardOf(userId, n);
@@ -395,11 +407,12 @@ export function createRefs(h: RefsHost) {
           continue;
         }
         if ("deleted" in a) {
+          const unknown = a.unknown === true || (command && !a.gone);
           await h.tx(() => {
             clearInflight(userId, v);
-            tombstone(userId, now);
+            if (!unknown) tombstone(userId, now);
           });
-          throw userGone();
+          throw unknown ? userUnknown(userId) : userGone();
         }
         // The check and the registration in one transaction: a `refDel` after it deletes the registration (`_d`). A
         // `userDeleted` applied since the answer leaves no registration holding the user's fields (review B n1), and it

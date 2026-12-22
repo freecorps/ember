@@ -3,7 +3,7 @@
  * reachable state (each state once, by its JSON key), the per-step invariants after every transition, and each model's
  * end check (`finish`: a deterministic completion with every fault off) from every state. It stops at the first
  * violation, whose path is then a shortest one. The lineage model (`../lineage-model/model.ts`) has the same shape,
- * written inline; this one is shared by the four models here.
+ * written inline; this one is shared by the five models here.
  */
 
 export type Violation = string;

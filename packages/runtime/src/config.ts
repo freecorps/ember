@@ -179,8 +179,12 @@ export interface EmberAuthHook {
    * to Auth shard `target` (its `applyCommands`, through `authStub`: counted under the `authCommands` allowlist entry)
    * with the shard's own name as `source`, and answers one result per command, in order, up to the first `retry`.
    * Absent (`remoteAuth`, an `@freecorps/ember-auth` before it): the rows wait, and their pair is reported as stuck.
+   * `shards` (default 1) is the app's number of Auth shards, by which a command is routed at insert; `resolve` answers
+   * the directory shard of a key (§4.2 rule 3), at more than one.
    */
   commands?: {
+    shards?: number;
+    resolve?(env: EmberEnv, kind: string, key: string): Promise<number>;
     apply(env: EmberEnv, target: number, source: string, batch: AuthCommandSend[]): Promise<AuthCommandAnswer[]>;
   };
   /**

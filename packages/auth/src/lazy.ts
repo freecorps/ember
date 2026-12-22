@@ -42,7 +42,7 @@ import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRu
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
-import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
+import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, place, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { placeKeyIn, testShardsOf, withShardsOption } from "./shards/flag.ts";
 import { tierStatus, tierUsers } from "./shards/admin.ts";
@@ -549,7 +549,10 @@ export function emberAuthLazy(
         return stubOf(env, ownerShard(o.userId)).adminRevoke(o);
       },
     },
-    commands: { apply: (env, target, source, batch) => stubOf(env, target).applyCommands(source, batch) },
+    commands: {
+      ...(routeHost ? { shards: routeHost.n, resolve: async (_env: AuthEnv, kind: string, key: string) => (await place(await routeHost.placeKey(), `${kind}:${key}`)) % routeHost.n } : {}),
+      apply: (env, target, source, batch) => stubOf(env, target).applyCommands(source, batch),
+    },
     workerStats: (): RefreshWorkerStats & { shardPadFailures?: number } => {
       const full = loaded?.workerStats();
       // The pad's failures of both routers: this one's, and the loaded `emberAuth`'s when it served a request.

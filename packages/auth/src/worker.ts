@@ -155,7 +155,7 @@ import { ownsVerification } from "./shards/probe.ts";
 import { busyAnswer, lazyConsume, routedRateLimit, type ConsumeAnswer, type ConsumeRpcAnswer, type RateLimitConsume, type RateLimitContext } from "./shards/rate-limit.ts";
 import { bootLines, checkBootRecord, shardsChanged, type ShardsBootRecord, type ShardZero } from "./shards/boot.ts";
 import { deployedMismatch, placeKeyIn, testShardsOf, withShardsOption, type RouteTrace } from "./shards/flag.ts";
-import { createPlacement } from "./shards/placement.ts";
+import { createPlacement, type ShardHooks } from "./shards/placement.ts";
 import { authReplicaSpec } from "./codegen.ts";
 import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs, type RepState } from "./shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
@@ -168,7 +168,7 @@ import { bodyKeys, createDirectory, type Directory } from "./shards/reservations
 import { deferSends } from "./shards/sends.ts";
 import { writeFirstOf } from "./shards/write-first.ts";
 import { captureDatabaseHooks, type CapturedHooks } from "./plugin-hooks.ts";
-import { createCommandApplier, type AuthCommandIn, type AuthCommandOut, type CommandContext } from "./commands.ts";
+import { createCommandApplier, type CommandApplierDeps, type AuthCommandIn, type AuthCommandOut, type CommandContext } from "./commands.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import { authBasePath, type Identity } from "./types.ts";
@@ -478,7 +478,12 @@ export interface EmberAuth {
   /** `GET /api/_ember/keys/rotate-emergency`: the Auth DO's current public JWKS, read from it (`AuthRpc.getJwks`). */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
   /** `EmberAuthHook.commands` (#235): an app shard's alarm hands a pair's first rows to its Auth shard. */
-  commands: { apply(env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> };
+  commands: {
+    /** N > 1 only: the number of Auth shards, and the directory shard of a key (auth-commands.md §4.2). */
+    shards?: number;
+    resolve?(env: AuthEnv, kind: string, key: string): Promise<number>;
+    apply(env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]>;
+  };
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
     /**
@@ -747,6 +752,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             deleteUser: (userId, own) => (this.#adapterRouter ? this.#adapterRouter.deleteUser(userId, own) : Promise.reject(notRoutable("deleteUser on an object that is no Auth shard"))),
           })
         : null;
+      this.#placement = placement;
       // While the feed is served, the outermost transaction records its safe point (§3.2) as it opens, and drops it
       // once it has committed or rolled back.
       const transaction: SqlExecutor["transaction"] = (fn) => {
@@ -820,7 +826,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               },
               reserve: (wanted, fn, to) => this.#dir().withKeys(wanted, fn, to),
               // §6.2–§6.3 (#217 c5a1): the registration with a user's home, and this shard's references and copy.
-              refAdd: (userId) => this.#ref().register(userId),
+              refAdd: (userId, command) => this.#ref().register(userId, command),
               // #412: Better Auth's own delete, unwrapped: a served `deleteUser` is never routed again.
               deleteUser: async (userId) => ownDeleteUser((await this.auth.$context).internalAdapter)!(userId),
               refs: {
@@ -958,6 +964,9 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       this.hiddenUser = hiddenFieldsOf("user", userFields, hiddenUserFieldsOf(config));
       if (!opts?.deferBoot) void ctx.blockConcurrencyWhile(() => this.boot());
     }
+
+    /** The bucket of each row created here (§2.2–§2.3), at N > 1. */
+    #placement: ShardHooks | null = null;
 
     #usernameNormalization: false | ((u: string) => string) | undefined;
 
@@ -2698,6 +2707,23 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
 
     #commands: ReturnType<typeof createCommandApplier> | null = null;
+    /** N > 1 (#235, auth-commands.md §4.4): one command in the request scopes of this shard's router and directory. */
+    #commandShards(): NonNullable<CommandApplierDeps["shards"]> {
+      const [self, router, placement] = [this.#shard, this.#adapterRouter, this.#placement];
+      if (typeof self !== "number" || !router || !placement) throw notRoutable("applyCommands reached an object that is no Auth shard");
+      return {
+        self,
+        // A command that failed fails for what the router recorded, whatever a hook made of it (a refusal it swallowed). One
+        // that did not is committed: only an after hook's own write to another shard may have failed.
+        run: async (fn, flushMs) => {
+          const out = await router.inRequest(() => this.#dir().inRequest([], fn, { deletes: flushMs }, true), { flow: "an Auth command", command: true });
+          if ("error" in out) throw out.failure ?? out.error;
+          return out.value;
+        },
+        carrying: placement.carrying,
+        isDirOf: (kind, key) => this.#dir().isDirOf(kind, key),
+      };
+    }
     async applyCommands(source: string, batch: AuthCommandIn[]) {
       this.#commands ??= createCommandApplier({
         sql: this.ctx.storage.sql,
@@ -2705,7 +2731,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         context: () => this.auth.$context as unknown as Promise<CommandContext>,
         hooks: this.#databaseHooks,
         hiddenUserFields: hiddenUserFieldsOf(config),
-        sharded: !!layout,
+        ...(layout ? { shards: this.#commandShards() } : {}),
       });
       const commands = this.#commands;
       return bounded(() => commands.apply(source, batch));
@@ -2879,7 +2905,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       },
     },
     /** `EmberAuthHook.commands` (#235): an app shard's alarm sends a pair's first rows to its Auth shard. */
-    commands: { apply: (env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]) => stubOf(env, target).applyCommands(source, batch) },
+    commands: {
+      ...(layout ? { shards: layout.n, resolve: async (_env: AuthEnv, kind: string, key: string) => (await place(await placeKeyOf(), `${kind}:${key}`)) % layout.n } : {}),
+      apply: (env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]) => stubOf(env, target).applyCommands(source, batch),
+    },
   };
 }
 

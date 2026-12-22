@@ -9,7 +9,7 @@
  * of this shard.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { apiKeySuffix, bucketOfTag, keepHighBits, place, randomBucketOf, taggedRandom, type PlaceKey } from "../routing.ts";
+import { apiKeySuffix, bucketOfTag, keepHighBits, notRoutable, place, randomBucketOf, taggedRandom, type PlaceKey } from "../routing.ts";
 
 /** What the Auth DO's options install at N > 1 (`ResolveOptions.shards`). */
 export interface ShardHooks {
@@ -34,6 +34,12 @@ export interface ShardHooks {
    * the hooks (the router's own check before each create still registers).
    */
   refAdd?(userId: string, organizationId: unknown): Promise<void>;
+  /**
+   * #235: runs `fn`, whose create carries `id`, drawn by the app shard that issued the command (`rowId`). A root's (a
+   * user, an organization) is kept when its bucket is this shard's, whatever its key's bucket; any other row's when it is
+   * its owner's, as for a create without a command. Refused (`AuthNotRoutable`) otherwise, never drawn again.
+   */
+  carrying<R>(id: string, fn: () => Promise<R>): Promise<R>;
   /** #412: Better Auth's `internalAdapter.deleteUser` (`own`, this shard's), for a user homed here or elsewhere (the router's). */
   deleteUser?(userId: string, own: (id: string) => Promise<unknown>): Promise<void>;
 }
@@ -46,6 +52,8 @@ const BY_ORG = new Set(["member", "invitation", "team", "organizationRole"]);
 const BY_REFERENCE = new Set(["apikey", "subscription"]);
 /** Models that stay on the shard that creates them, in its own bucket (§2.3: `jwks`, `verification`). */
 const LOCAL = new Set(["jwks", "verification"]);
+/** Models whose rows are the roots their references are placed by. */
+const ROOTS = new Set(["user", "organization"]);
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 
@@ -70,6 +78,7 @@ export function createPlacement(o: {
   const { n } = o;
   // One scope per create, around the factory's create only: what `generateId` reads is that row's bucket.
   const scope = new AsyncLocalStorage<number>();
+  const carried = new AsyncLocalStorage<string>();
   const self = (): number => {
     if (o.self === null) throw new Error("auth: this Auth DO is not one of the Auth shards (its name is not the instance's): it creates nothing");
     return o.self;
@@ -128,6 +137,11 @@ export function createPlacement(o: {
   function withId(model: string, data: Record<string, unknown>, v: number): Record<string, unknown> {
     const id = data.id;
     if (id === undefined || id === null || model === "verification" || bucketOfTag(id) === v) return data;
+    if (id === carried.getStore()) {
+      const b = bucketOfTag(id);
+      if (ROOTS.has(model) && b !== undefined && b % n === self()) return data;
+      throw notRoutable(`a ${model} created by command under an id of another bucket than its row's (${v}) on Auth shard ${self()}`);
+    }
     if (model === "invitation") return { ...data, id: drawn("invitation", v) };
     if (bucketOfTag(id) === undefined && self() === 0) return data;
     throw new Error(`auth: a ${model} row created with its own id on Auth shards: only Ember draws ids there (the row's bucket is ${v}, #217 c1)`);
@@ -158,6 +172,7 @@ export function createPlacement(o: {
       const v = ofOwner(userId);
       return { id: drawn("session", v), token: drawn("session.token", v) };
     },
+    carrying: (id, fn) => carried.run(id, fn),
     magicLinkToken: () => taggedRandom(self()),
     apiKeySuffix: (owner) => apiKeySuffix(owner === undefined || owner === null ? randomBucketOf(self(), n) : ofOwner(owner)),
     ...(o.deleteUser ? { deleteUser: o.deleteUser } : {}),

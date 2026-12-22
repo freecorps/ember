@@ -14,13 +14,13 @@
  * - the delete strips the user's fields from every `userRow` still queued, and a batch already in flight when it does
  *   still ends with nothing on O;
  * - the meta tombstone is stamped from H's clock in the delete's transaction and kept 30 days; `refAdd` answers
- *   `deleted` the same way before and after it is gone (RC22);
+ *   `deleted` before and after it is gone (RC22), after it as a user H has no trace of (#235), refused the same way;
  * - seeded code bugs (SQL rewritten), each caught.
  */
 import { organization } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import { shardOf } from "../../src/routing.ts";
-import { COPY_FIELDS, META_TOMBSTONE_MS, REGISTRATION_MS } from "../../src/shards/refs.ts";
+import { COPY_FIELDS, META_TOMBSTONE_MS, REF_TABLES, REGISTRATION_MS, unknownUserOf, USER_TOMBSTONE_MS } from "../../src/shards/refs.ts";
 import { cluster, ORIGIN, pluginsConfig, type Cluster } from "./directory-harness.ts";
 
 const O = 0;
@@ -499,7 +499,7 @@ describe("c5a2: the meta tombstone (D-c18)", () => {
   }
 
   for (const seeded of [false, true]) {
-    it(`${seeded ? "seeded (the delete's path does not stamp it): caught, unstamped" : "stamped from H's clock (not SQLite's) in the delete's transaction, kept 30 days on that clock; refAdd answers deleted the same before and after it goes (RC22)"}`, async () => {
+    it(`${seeded ? "seeded (the delete's path does not stamp it): caught, unstamped" : "stamped from H's clock (not SQLite's) in the delete's transaction, kept 30 days on that clock; refAdd answers deleted before and after it goes, and O refuses the user the same way (RC22)"}`, async () => {
       const w = await world(seeded ? { noStamp: true } : {});
       // H's clock 5 days ahead of SQLite's: a stamp from the trigger's clock would be 5 days off.
       w.c.clock.skew[H] = 5 * DAY;
@@ -511,7 +511,9 @@ describe("c5a2: the meta tombstone (D-c18)", () => {
       expect(Number(stamp)).toBeGreaterThanOrEqual(t0);
       expect(Number(stamp)).toBeLessThanOrEqual(t1);
       const ask = () => w.c.shards[H]!.refs.refAdd({ userId: w.invitee.id, o: O, v: 50 });
-      expect(await ask()).toEqual({ deleted: true });
+      const refused = () => w.c.shards[O]!.refs.register(w.invitee.id).then(() => "registered", (e: { body?: { code?: string } }) => e.body?.code);
+      expect(await ask()).toEqual({ deleted: true, gone: true });
+      expect(await refused()).toBe("USER_NOT_FOUND");
       // H's clock frozen at each instant (no runner pause moves it): kept at the 30-day mark exactly, gone 1 ms after.
       w.c.clock.at[H] = Number(stamp) + META_TOMBSTONE_MS;
       await alarmOf(w.c, H);
@@ -519,7 +521,12 @@ describe("c5a2: the meta tombstone (D-c18)", () => {
       w.c.clock.at[H] = Number(stamp) + META_TOMBSTONE_MS + 1;
       await alarmOf(w.c, H);
       expect(meta(w)).toBeUndefined();
-      expect(await ask()).toEqual({ deleted: true });
+      expect(await ask()).toEqual({ deleted: true, unknown: true });
+      // Past O's own 10-minute tombstone, so the answer is H's.
+      w.c.clock.at[O] = w.c.now(O) + USER_TOMBSTONE_MS + 1;
+      await alarmOf(w.c, O);
+      expect(await refused()).toBe("USER_NOT_FOUND");
+      expect(peek(w.c, O, `SELECT 1 AS "x" FROM "${REF_TABLES.tombs}" WHERE "userId" = ?`, w.invitee.id)).toEqual([]);
     });
   }
 
@@ -540,6 +547,28 @@ describe("c5a2: the meta tombstone (D-c18)", () => {
       expect(queued(w.c, H, O).filter((m) => m.t === "userDeleted")).toEqual([]);
     });
   }
+
+  it("a bare `deleted` (a home on the version before `gone` and `unknown`): a request's user is gone, a command's is not known yet (#235)", async () => {
+    const w = await world();
+    const o = w.c.shards[O]!.refs;
+    const tomb = (id: string) => peek(w.c, O, `SELECT 1 AS "x" FROM "${REF_TABLES.tombs}" WHERE "userId" = ?`, id).length;
+    const refused = async (id: string, command: boolean) => {
+      const e: unknown = await o.register(id, command).then(() => null, (e: unknown) => e);
+      expect(e).toMatchObject({ body: { code: "USER_NOT_FOUND" } });
+      return [unknownUserOf(e), tomb(id)];
+    };
+    const [a, b, c, d] = ["1", "2", "3", "4"].map((x) => `e001${x.repeat(29)}`) as [string, string, string, string];
+    const home = w.c.shards[H]!.refs;
+    const answer = home.refAdd;
+    home.refAdd = async () => ({ deleted: true });
+    expect(await refused(a, false)).toEqual([undefined, 1]);
+    expect(await refused(b, true)).toEqual([b, 0]);
+    // A home that says so: the same for both.
+    home.refAdd = async () => ({ deleted: true, gone: true });
+    expect(await refused(c, true)).toEqual([undefined, 1]);
+    home.refAdd = answer;
+    expect(await refused(d, false)).toEqual([d, 0]);
+  });
 
   it("a delete through another path (raw SQL: no adapter) is stamped by the next prune, so it is kept 30 days from then", async () => {
     const w = await world();
