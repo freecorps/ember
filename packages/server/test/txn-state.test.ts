@@ -364,50 +364,56 @@ describe("transaction state and what is rolled back", () => {
 });
 
 describe("trigger(fn, { nested: false })", () => {
-  const cascade = (options?: { nested?: boolean }) => {
-    const seen: string[] = [];
+  const seen = (options?: { nested?: boolean }) => {
+    const ran: string[] = [];
     const s = setup({
       triggers: defineTriggers({
+        // What it writes itself, and what a mutation it runs writes.
         loans: trigger((ctx: Ctx, c: Change<any>) => {
+          ran.push(`loans ${c.operation}`);
           if (c.operation !== "insert") return;
           ctx.db.insert("log", { what: "a loan" });
           ctx.db.patch(c.id, { who: "seen" });
           ctx.runMutation("lib:book", { a: "nested" });
         }, options),
-        log: () => void seen.push("log"),
-        books: () => void seen.push("books"),
+        log: [trigger((_ctx: Ctx, c: Change<any>) => void ran.push(`log ${c.newDoc!.what}`), options), (_ctx: Ctx, c: Change<any>) => void ran.push(`audit ${c.newDoc!.what}`)],
+        books: trigger((_ctx: Ctx, c: Change<any>) => void ran.push(`books ${c.newDoc!.title}`), options),
       }) as never,
       functions: { book: mutation((ctx, { a }) => ctx.db.insert("books", { title: a })) },
     });
     s.e.runMutation("lib:loan", { a: "b" });
+    s.run((ctx) => ctx.db.insert("log", { what: "by hand" }));
     expect(s.rows("loans")).toMatchObject([{ who: "seen" }]);
-    expect(s.log()).toEqual(["a loan"]);
-    return seen;
+    expect(s.log()).toEqual(["a loan", "by hand"]);
+    return ran;
   };
-  test("its own writes fire no triggers; a mutation it runs fires as always", () => {
-    expect(cascade({ nested: false })).toEqual(["books"]);
-    expect(cascade({ nested: true })).toEqual(["log", "books"]);
-    expect(cascade()).toEqual(["log", "books"]);
+  test("it does not run for what triggers write, itself included; the table's others do, and it runs for a mutation's", () => {
+    expect(seen({ nested: false })).toEqual(["loans insert", "audit a loan", "books nested", "log by hand", "audit by hand"]);
+    const all = ["loans insert", "log a loan", "audit a loan", "loans update", "books nested", "log by hand", "audit by hand"];
+    expect(seen({ nested: true })).toEqual(all);
+    expect(seen()).toEqual(all);
   });
 
-  test("the other triggers of the same write are not affected, and it shares their state", () => {
-    const slot = touched();
+  test("a flush is no trigger: what it writes runs it, and what the trigger writes then does not", () => {
+    const ran: string[] = [];
+    const touchedLoans = defineTxnState("loans", { create: () => new Set<string>(), flush: (ctx: Ctx, ids) => { for (const id of ids) ctx.db.insert("log", { what: id }); } });
     const s = setup({
       triggers: {
-        loans: [trigger((ctx: Ctx) => { ctx.txn.get(slot).add("quiet"); say(ctx, "1"); }, { nested: false }), (ctx: Ctx) => { ctx.txn.get(slot).add("loud"); say(ctx, "2"); }],
-        log: (ctx: Ctx, c: Change<any>) => void ctx.txn.get(slot).add(`log ${c.newDoc.what}`),
+        loans: (ctx: Ctx, c: Change<any>) => void ctx.txn.get(touchedLoans).add(c.newDoc!.who),
+        log: trigger((ctx: Ctx, c: Change<any>) => { ran.push(c.newDoc!.what); ctx.db.insert("log", { what: "again" }); }, { nested: false }),
       },
     });
     s.e.runMutation("lib:loan", { a: "b" });
-    expect(s.rows("search").map((d) => d.bookId)).toEqual(["quiet", "loud", "log 2"]);
+    expect(ran).toEqual(["ana"]);
+    expect(s.log()).toEqual(["ana", "again"]);
   });
 
   test("a trigger bound to its table keeps the option", async () => {
-    const { isQuietTrigger, resolveTriggers, TRIGGER_BIND } = await import("../src/triggers.ts");
+    const { resolveTriggers, skipsNested, TRIGGER_BIND } = await import("../src/triggers.ts");
     const bound = () => undefined;
     const base = Object.assign(() => undefined, { [TRIGGER_BIND]: () => bound });
     const r = resolveTriggers(schema.manifest, { loans: [trigger(base, { nested: false }), base] }).get("loans")!;
-    expect(r.map(isQuietTrigger)).toEqual([true, false]);
+    expect(r.map(skipsNested)).toEqual([true, false]);
     expect(r[1]).toBe(bound);
     expect(() => trigger(1 as never, { nested: false })).toThrow(code("InvalidTrigger"));
   });

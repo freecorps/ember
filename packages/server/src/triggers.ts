@@ -34,30 +34,29 @@ export type TriggersInput<DM extends GenericDataModel> = {
 };
 
 const TRIGGERS = Symbol.for("ember.triggers");
-const QUIET = Symbol.for("ember.trigger.quiet");
+const NOT_NESTED = Symbol.for("ember.trigger.notNested");
 
 export interface TriggerOptions {
   /**
-   * `false`: what this trigger writes with its own `ctx.db` fires no triggers at all, on any table. Not only the app's
-   * own: also those of `auditTriggers` and of an `.e2ee()` table's epoch guard. A `ctx.runMutation` it makes fires as
-   * always. Default true.
+   * `false`: this trigger does not run for what triggers write with their own `ctx.db` (itself included). The other
+   * triggers of the table do: no write hides from `auditTriggers`. It runs as always for the writes of a mutation, also
+   * one that a trigger runs (`ctx.runMutation`), and for those of a `defineTxnState` flush. Default true.
    */
   nested?: boolean;
 }
 
 /**
- * A trigger with options, for `defineTriggers`: `books: trigger((ctx, change) => ..., { nested: false })`. To have some of
- * a trigger's writes fire triggers and others not, write it as two.
+ * A trigger with options, for `defineTriggers`: `books: trigger((ctx, change) => ..., { nested: false })`.
  */
 export function trigger<Ctx, C>(fn: (ctx: Ctx, change: C) => void, options: TriggerOptions = {}): (ctx: Ctx, change: C) => void {
   if (typeof fn !== "function") throw new EmberError("InvalidTrigger", "trigger(fn, options): fn must be a function (ctx, change) => void");
   if (options.nested !== false) return fn;
   const bind = (fn as Bindable)[TRIGGER_BIND];
-  return Object.assign((ctx: Ctx, change: C) => fn(ctx, change), { [QUIET]: true, ...(bind ? { [TRIGGER_BIND]: bind } : {}) });
+  return Object.assign((ctx: Ctx, change: C) => fn(ctx, change), { [NOT_NESTED]: true, ...(bind ? { [TRIGGER_BIND]: bind } : {}) });
 }
 
 /** Whether a resolved trigger is a `trigger(fn, { nested: false })`. */
-export const isQuietTrigger = (fn: unknown): boolean => (fn as Record<symbol, unknown>)[QUIET] === true;
+export const skipsNested = (fn: unknown): boolean => (fn as Record<symbol, unknown>)[NOT_NESTED] === true;
 
 /** What `defineTriggers` returns (the default export of `ember/triggers.ts`). */
 export interface TriggersDefinition {
@@ -128,7 +127,7 @@ export function resolveTriggers(manifest: Pick<SchemaManifest, "tables">, input:
           const bound = typeof bind === "function" ? bind(manifest.tables[table]!) : fn;
           if (typeof bound !== "function") throw new EmberError("InvalidTrigger", `Trigger of ${table}: its bind must return a function (ctx, change) => void`);
           // What `bind` returned is a function of its own: the option is the trigger's.
-          return (isQuietTrigger(fn) && bound !== fn ? trigger(bound as never, { nested: false }) : bound) as (ctx: unknown, change: Change) => unknown;
+          return (skipsNested(fn) && bound !== fn ? trigger(bound as never, { nested: false }) : bound) as (ctx: unknown, change: Change) => unknown;
         }),
       );
   }

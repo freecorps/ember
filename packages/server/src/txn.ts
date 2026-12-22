@@ -81,9 +81,9 @@ export class TxnFrame {
   private slots: Map<AnySlot, Entry> | undefined;
   /** Counts `get`s: orders them against savepoints. */
   gets = 0;
-  /** The ctx of the triggers and flushes that run in this call, built on first use (`quiet`: of `nested: false` triggers). */
-  ctx: Record<string, unknown> | undefined;
-  quiet: Record<string, unknown> | undefined;
+  /** The ctx of the triggers that run in this call, and that of its flushes, each built on first use. */
+  trigger: Record<string, unknown> | undefined;
+  flushCtx: Record<string, unknown> | undefined;
   /** The slot being flushed: slots of an earlier order are done. */
   private flushing: AnySlot | null = null;
   /** False once the call is over: a value made now would never be written. */

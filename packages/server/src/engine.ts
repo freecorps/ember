@@ -54,7 +54,7 @@ import { pushFilter, type PushedFilter } from "./pushdown.ts";
 import type { AuthCtx, Doc, FilterExpr, Job, ReadSet, RowChange } from "./types.ts";
 import { checkAccess, resolveReference, scopesOf, type ComponentScopes, type Scope } from "./components.ts";
 import { deterministicSection } from "./env.ts";
-import { isQuietTrigger, resolveTriggers, type Change, type TriggersDefinition } from "./triggers.ts";
+import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
 import { NO_TXN, TxnFrame, type TxnState, type TxnStateSlot } from "./txn.ts";
 import {
   JOBS_TABLE,
@@ -2110,7 +2110,7 @@ class EngineImpl implements Engine {
   /** Flushes the call's transaction states (txn.ts), each with the ctx a trigger gets, counted as a trigger run. */
   private flushTxn(st: MutationState): void {
     st.txn.flush(
-      () => this.triggerCtx(st),
+      () => this.triggerCtx(st, "flushCtx"),
       (slot) => {
         if (++st.runs.n > st.tx.limits.triggerRuns) {
           throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${st.tx.limits.triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
@@ -2120,8 +2120,8 @@ class EngineImpl implements Engine {
   }
 
   /** App scope, the mutation's transaction, identity, clock and random; one level deeper for nested calls. */
-  private triggerCtx(st: MutationState, quiet = false): Record<string, unknown> {
-    return (st.txn[quiet ? "quiet" : "ctx"] ??= this.mutationCtx(this.scopes.root, { ...st, depth: st.depth + 1 }, false, quiet));
+  private triggerCtx(st: MutationState, of: "flushCtx" | "trigger"): Record<string, unknown> {
+    return (st.txn[of] ??= this.mutationCtx(this.scopes.root, { ...st, depth: st.depth + 1 }, false, of === "trigger"));
   }
 
   /**
@@ -2156,14 +2156,17 @@ class EngineImpl implements Engine {
     }
   }
 
-  /** The trigger side of an app-scope writer: enqueue each row write, drain before the outermost write returns. */
-  private triggerHooks(st: MutationState): TriggerHooks | undefined {
+  /**
+   * The trigger side of an app-scope writer: enqueue each row write, drain before the outermost write returns.
+   * `inTrigger`: the writer of a trigger's own ctx, whose writes do not run the `nested: false` ones.
+   */
+  private triggerHooks(st: MutationState, inTrigger: boolean): TriggerHooks | undefined {
     const trig = st.trig;
     if (!trig) return undefined;
     return {
       has: (table) => this.triggers.has(table),
       enqueue: (table, change) => {
-        for (const fn of this.triggers.get(table)!) trig.queue.push({ fn, change });
+        for (const fn of this.triggers.get(table)!) if (!inTrigger || !skipsNested(fn)) trig.queue.push({ fn, change });
       },
       // Every write with triggers gets its savepoint, also inside a trigger (a trigger catching its own write's error
       // gets that write and what it enqueued undone). Inside a trigger the loop already running drains what this
@@ -2192,7 +2195,7 @@ class EngineImpl implements Engine {
           throw new EmberError("TriggerLoop", `Too many trigger runs in one mutation (limit ${st.tx.limits.triggerRuns}): a trigger's writes keep firing triggers`);
         }
         const { fn, change } = trig.queue[i]!;
-        const r = fn(this.triggerCtx(st, isQuietTrigger(fn)), change);
+        const r = fn(this.triggerCtx(st, "trigger"), change);
         if (isThenable(r)) {
           Promise.resolve(r).catch(() => {});
           throw new EmberError("AsyncHandler", `A trigger of ${this.tableOfId(String(change.id)) ?? "a table"} returned a Promise: triggers must be synchronous`);
@@ -2210,14 +2213,14 @@ class EngineImpl implements Engine {
    * members cost), each built without intermediate objects; what is behind them (`FileStore`, the `ctx.sql` refusal
    * cache) is created on first use.
    */
-  private mutationCtx(scope: Scope, st: MutationState, applier = false, quiet = false): Record<string, unknown> {
+  private mutationCtx(scope: Scope, st: MutationState, applier = false, inTrigger = false): Record<string, unknown> {
     // One exec for `_files` statements, shared by `ctx.db` (refcounts) and `ctx.storage`.
     const filesExec: Tx["exec"] = (sql, ...params) => {
       st.files.touched = true;
       return st.tx.exec(sql, ...params);
     };
     const c: Record<string, unknown> = {
-      db: this.mutationDb(scope, st, applier, filesExec, quiet),
+      db: this.mutationDb(scope, st, applier, filesExec, inTrigger),
       auth: this.authOf(st.auth),
       now: st.now,
       random: st.random,
@@ -2251,12 +2254,12 @@ class EngineImpl implements Engine {
   }
 
   /**
-   * `ctx.db` of a mutation. Components never reach the app's tables, and only app tables have triggers. `quiet`: the ctx of
-   * a `trigger(fn, { nested: false })`, whose own writes fire none.
+   * `ctx.db` of a mutation. Components never reach the app's tables, and only app tables have triggers. `inTrigger`:
+   * the ctx of a trigger (not of a flush, nor of a mutation it runs).
    */
-  private mutationDb(scope: Scope, st: MutationState, applier: boolean, filesExec: Tx["exec"], quiet: boolean) {
+  private mutationDb(scope: Scope, st: MutationState, applier: boolean, filesExec: Tx["exec"], inTrigger: boolean) {
     // (Replica tables too: their changes fire the app's triggers when the applier writes them.)
-    return this.writer(st.tx, st.now, st.random, st.changes, scope, filesExec, !quiet && (scope === this.scopes.root || scope === this.scopes.applier) ? this.triggerHooks(st) : undefined, applier, (op) => this.savepoint(st, op));
+    return this.writer(st.tx, st.now, st.random, st.changes, scope, filesExec, scope === this.scopes.root || scope === this.scopes.applier ? this.triggerHooks(st, inTrigger) : undefined, applier, (op) => this.savepoint(st, op));
   }
 
   /**

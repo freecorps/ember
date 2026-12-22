@@ -680,7 +680,7 @@ export declare const httpAction: HttpActionBuilder<DataModel, EnvCtx, Claims>;
  * mutation's transaction after every write of a row of its table (contracts.md "Triggers").
  */
 export declare const defineTriggers: DefineTriggers<DataModel>;
-/** \`trigger(fn, { nested: false })\` in ember/triggers.ts: what this trigger writes fires no triggers. */
+/** \`trigger(fn, { nested: false })\` in ember/triggers.ts: this trigger does not run for what triggers write. */
 export { trigger } from "@freecorps/ember-server";
 /**
  * State of one transaction: \`const touched = defineTxnState("touched", { create: () => new Set<string>(), flush: (ctx, ids) => ... })\`,
