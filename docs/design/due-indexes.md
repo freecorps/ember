@@ -531,7 +531,7 @@ retries cannot produce by themselves:
   handler's own included.
 - **The operator**: `POST due/retry` (all parked rows of a binding, or listed ids) deletes their entries; an admin edit
   of a **parked** row in the Data Browser (`admin-data.ts`, the operator's fix to another field, like a bad address)
-  does too. Both give back parked rows only: a row between two attempts keeps its attempts, and a leased one its lease
+  does too, for the row it names: one that a trigger writes in the same transaction stays parked. Both give back parked rows only: a row between two attempts keeps its attempts, and a leased one its lease
   (seeded bugs `retry-keeps-attempts` and `retry-drops-lease`), so asking twice changes nothing.
 - **A lease's job ending** (§8.2).
 
@@ -643,9 +643,10 @@ no row yet).
   no candidate until the index is ready (§4.1).
 - **`fn`, `batch`, `maxAttempts` or `coalesceMs` changed:** same binding, entries kept. A fixed handler does not
   un-park by itself (the platform cannot tell a fix from a rename): `ember deploy` reports the parked count per binding
-  it can read and points at `ember due retry`. It reads what it talks to anyway: every shard when it walks (`due/arm`
-  answers the counts), else `global:main` and the shards `--wait` polls, with one `due` call each, 5 s at most. A parked
-  row in any other shard is not reported; a fleet-wide count is a follow-up (§10). *Alternative:* ask every shard at
+  it can read and points at `ember due retry`. It reads what it talks to anyway: each shard its walk arms (`due/arm`
+  answers the counts), which is every shard unless the walk goes on from an earlier one, and `global:main` and the
+  shards `--wait` polls when the walk did not, with one `due` call each, 5 s at most. A parked row in any other shard is
+  not reported; a fleet-wide count is a follow-up (§10). *Alternative:* ask every shard at
   every deploy, a request per shard and a wake of every idle one for a message.
 - **The index's `sparse` changed:** the same binding (its hash leaves `sparse` out), entries kept, and the index is
   rebuilt. Until it is ready its keys say nothing about a row, so a lease that ends meanwhile leaves a retry entry with
@@ -973,7 +974,8 @@ crashed batch that a write cut to one row.
 Operations (slice 3, `due-indexes.test.ts` "operations"): the list, `dueNow` bounded and without held rows; parked rows
 by page; a retry by ids and of all, with fresh attempts, that leaves a retrying or leased row alone; a halted binding
 delivers again after one; an admin edit gives a parked row back and leaves the others; the refusals; `ember dev`'s three
-lines, none for a rolled-back transaction. The command line in `due-ops.test.ts` and, against a real shard,
+lines, none for a rolled-back transaction; an index being built, listed as not ready. The 10,000 bound is tested in
+`packages/server/test/due-state.test.ts`. The command line in `due-ops.test.ts` and, against a real shard,
 `dev-due.test.ts`; the deploy's notice in `due-arm.test.ts`; the dashboard in its `security.test.ts` and in Chromium.
 
 Also: leases ("lease": rows leased by `{ leaseJob }` are not delivered while the job runs or after its progress patch;
@@ -1110,4 +1112,7 @@ Revision 7 (slice 3, operations), what it settled:
 - **`dueNow` leaves held rows out, and `ready` is new** (§10): a count of rows that no turn would take, or a null next
   time during an index build, would read as a stuck or an empty binding.
 - **The deploy's parked notice covers the shards the deploy asks anyway** (§6.2).
+- **From the review of #484:** a walk that goes on from an earlier one also counts `global:main` and `--wait`'s shards
+  (§6.2); an admin edit gives back the row it names, not what a trigger wrote with it (§5.4); the CLI prints a due time
+  past what a Date holds (an app's "never") as its number, and quotes a component's index in the commands it suggests.
 - **The data point does not carry the binding** (§10): it has no free column for it.

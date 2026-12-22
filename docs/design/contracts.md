@@ -1185,9 +1185,9 @@ const id = await ctx.storage.store(bytes, { contentType })   // store PDF in sha
 - **`GET due?shard=`** → one entry per due index: `{ table, index, fn, binding, next, dueNow, ready, retrying, leased, parked, halted, deferredUntil, delivered, leftDue, threw, bisected }`. `dueNow` counts what a turn could deliver now, up to 10,000 (rows in backoff, leased or parked are not in it). `ready: false`: the index is being built. The counters are since the object started.
 - **`GET due/parked?shard=&table=&index=&cursor=&limit=`** (1..500, default 100) → `{ rows: [{ id, due, attempts, lastError, parkedAt }], cursor }`, in id order, `cursor` null on the last page.
 - **`POST due/retry { shard, table, index, ids? }`** → `{ retried }`. 1 to 500 ids, or every parked row without `ids`. Only parked rows are given back, with fresh attempts; ids that are not parked are left alone and not counted.
-- **An admin edit** (`data/patch`, `data/replace`) of a parked row gives it back too; any other write that leaves its due and `where` fields does not.
+- **An admin edit** (`data/patch`, `data/replace`) of a parked row gives it back too, that row alone (not one a trigger writes with it); any other write that leaves its due and `where` fields does not.
 - **`ember due ls|parked|retry --shard <s> [--env | --url]`** (`--json` on the first two). A shard outside the catalog is refused, since the call would create it (`--force`).
-- **`ember deploy`** prints the parked rows of each due index: every shard's when it walks, else those of `global:main` and of the shards `--wait` polls. It never fails or delays the deploy by more than 5 s.
+- **`ember deploy`** prints the parked rows of each due index: those of the shards its walk arms (every shard, unless it goes on from an earlier walk), of `global:main` and of the shards `--wait` polls, each counted once. It never fails or delays the deploy by more than 5 s.
 - **`ember dev`** prints a line when a row parks, a binding halts, or a row is delivered more than 10 times in a minute.
 
 ## MCP (`ember mcp`, `@freecorps/ember-cli` `src/mcp/`)
