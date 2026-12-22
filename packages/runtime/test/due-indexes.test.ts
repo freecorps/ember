@@ -1655,7 +1655,8 @@ describe("operations", () => {
       await rows(shard, "plain");
       await dev(shard);
       let n = 0;
-      on.sessions = (ctx, ids) => (++n < 14 ? ids.forEach((id) => ctx.db.patch(id, { expiresAt: Date.now() + 1 })) : take.sessions!(ctx, ids, 0));
+      // Far enough ahead that the post-check never finds it due (it would be charged as left due, and park).
+      on.sessions = (ctx, ids) => (++n < 14 ? ids.forEach((id) => ctx.db.patch(id, { expiresAt: Date.now() + 100 })) : take.sessions!(ctx, ids, 0));
       const [id] = await put(shard, "sessions", [{ expiresAt: 1 }]);
       await until("the last delivery", () => n >= 14, 20_000);
       expect(lines()).toEqual([expect.stringContaining(`t:sessions got row ${id} more than 10 times in a minute`)]);
@@ -1727,6 +1728,25 @@ describe("operations", () => {
         await until("the line held back", () => said().length === 4, 10_000);
         expect(said()[3]).toEqual([shard, "sessions.by_expiresAt", iso(t + HOUR)]);
         expect(Date.now() - t1).toBeGreaterThanOrEqual(DUE_NEXT_LINE_MS - 50);
+      });
+
+      it("not while the binding is halted; printed once the halt ends", async () => {
+        const shard = "due:ops-dev-next-halt";
+        const ids = await put(shard, "sessions", Array.from({ length: DUE_PARKED_MAX }, () => ({ expiresAt: null })));
+        const binding = (await inspectDue(shard, "sessions")).binding;
+        await inside(shard, (_i, s) => {
+          for (const d of DUE_DDL) s.storage.sql.exec(d);
+          for (const id of ids) s.storage.sql.exec("INSERT INTO _ember_due (binding, id, state, attempts, parked_at, updated_at) VALUES (?, ?, 'parked', 3, 0, 0)", binding, id);
+        });
+        await restart(shard);
+        await rows(shard, "plain");
+        await dev(shard);
+        const at = Date.now() + HOUR;
+        await put(shard, "sessions", [{ expiresAt: at }]);
+        expect(await inspectDue(shard, "sessions")).toMatchObject({ halted: true });
+        expect(said()).toEqual([]);
+        await call("mutation", shard, "t:del", { id: ids[0] });
+        expect(said()).toEqual([[shard, "sessions.by_expiresAt", iso(at)]]);
       });
 
       it("a restarted shard prints the time it finds, once; a line reads no minimum", async () => {

@@ -777,8 +777,10 @@ export class DueIndexes {
     if (at === undefined || (at !== null && at <= now)) return;
     let told = this.told.get(st);
     if (!told) this.told.set(st, (told = { at: null, printed: -Infinity }));
-    if (at === null || (told.at !== null && told.at > now && at >= told.at) || st.cache!.parked >= DUE_PARKED_MAX) {
-      told.at = at;
+    // Halted: nothing will be delivered at that time, so once the halt ends it is a new one.
+    const halted = st.cache!.parked >= DUE_PARKED_MAX;
+    if (halted || at === null || (told.at !== null && told.at > now && at >= told.at)) {
+      told.at = halted ? null : at;
       return;
     }
     const wait = told.printed + DUE_NEXT_LINE_MS - now;

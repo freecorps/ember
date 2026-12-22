@@ -95,8 +95,9 @@ Two more observations agree:
 
 - **The next turn.** After the CPU kill, the next turn of this binding took the first two rows (cap 2) and delivered them.
   After the memory kill the same turn died as well. That is what happens if the first two rows had already left the index
-  and the batch was the killer and the fourth row. The rest of the timeline (killer alone at 6.2, 14.3 and 31.4 s, the
-  fourth row delivered at 30.5 s) follows from that by the rules of §4.4.
+  and the batch was the killer and the fourth row. The rest of the timeline follows from that by the rules of
+  §4.4: the killer dies without the fourth row at 6.2 and 14.3 s, the fourth row is delivered at 30.5 s, and the killer dies
+  again at 31.4 s and parks.
 - **The other binding's batch of the killed turn.** §4.4 expects a kill to take back the batches that the turn had committed
   before it. The CPU kill did (delivered again at 4.0 s). The memory kill did not: its delivery at +44 ms stayed.
 
