@@ -58,7 +58,8 @@ export const WORKER_BUILD_OPTIONS = {
   conditions: [...SOURCE_CONDITIONS, "workerd", "worker", "browser", "import", "module"],
   mainFields: ["browser", "module", "main"],
   external: ["cloudflare:*", "node:*"],
-  define: { "process.env.NODE_ENV": "process.env.NODE_ENV" },
+  // `todo()` of @freecorps/ember-auth throws in a Worker: its recording branch (the CLI's evaluation) is compiled out.
+  define: { "process.env.NODE_ENV": "process.env.NODE_ENV", __EMBER_AUTH_TODO__: "undefined" },
   plugins: [nodeBuiltinsPlugin],
   logLevel: "silent",
 } satisfies esbuild.BuildOptions;
