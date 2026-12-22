@@ -176,7 +176,7 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
  * `tenantHooks.on` is the app's `before` hooks (its answer included), `down` an Auth shard no other can read.
  */
 export const tenantCommands: { system?: string[]; userShard?: string; orgMemberUsers?: boolean } = {};
-export const tenantHooks: { on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined } = {};
+export const tenantHooks: { on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
 const tenantHooksOf = (model: string) => Object.fromEntries(["create", "update", "delete"].map((op) => [op, { before: async (row: Record<string, unknown>) => tenantHooks.on?.(model, op, row) }]));
 const tenantOptions = {
   emailAndPassword: { enabled: true },
@@ -201,10 +201,27 @@ const tenantOptions = {
 };
 export const tenantOne = emberAuth(tenantOptions as never, { project: "plug-tenant", binding: "AUTH_TENANT_ONE" });
 export const tenantFour = emberAuth(tenantOptions as never, withTestShards({ project: "plug-tenant", binding: "AUTH_TENANT_FOUR" }, { shards: CMD_SHARDS, placeKey: CMD_PLACE_KEY }));
-export const TenantOneAuth = tenantOne.Auth;
+export class TenantOneAuth extends tenantOne.Auth {
+  override applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
+    const run = () => super.applyCommands(source, batch);
+    return tenantHooks.apply ? tenantHooks.apply({ run, abort: () => this.ctx.abort("test: the Auth DO crashes") }) : run();
+  }
+}
 /** The same with integer ids, which Better Auth converts (`Number`) on their way to SQLite. */
 export const tenantSerial = emberAuth({ ...tenantOptions, advanced: { database: { generateId: "serial" } } } as never, { project: "plug-tenant", binding: "AUTH_TENANT_SERIAL" });
 export const TenantSerialAuth = tenantSerial.Auth;
+/** Columns with names of their own (`fieldName`), hidden fields' among them (`auth-aliases.test.ts`), at one Auth DO and at N = 4. */
+const renamedOptions = {
+  baseURL: ORIGIN,
+  session: { fields: { token: "session_token" } },
+  user: { additionalFields: { vault: { type: "string", required: false, returned: false, fieldName: "vault_col" } } },
+  plugins: [organization({ teams: { enabled: true }, schema: { organization: { fields: { name: "org_name" } }, teamMember: { fields: { membershipKey: "member_key" } } } })],
+  ember: { commands: tenantCommands },
+};
+export const renamedOne = emberAuth(renamedOptions as never, { project: "plug-renamed", binding: "AUTH_RENAMED_ONE" });
+export const renamedFour = emberAuth(renamedOptions as never, withTestShards({ project: "plug-renamed", binding: "AUTH_RENAMED_FOUR" }, { shards: CMD_SHARDS, placeKey: CMD_PLACE_KEY }));
+export const RenamedOneAuth = renamedOne.Auth;
+export const RenamedFourAuth = renamedFour.Auth;
 /** The commands' side of an Auth DO of the version before the tenant checks: it has `applyCommands` only, and refuses for good. */
 export class BeforeTenantsAuth extends DurableObject {
   applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
@@ -212,6 +229,10 @@ export class BeforeTenantsAuth extends DurableObject {
   }
 }
 export class TenantFourAuth extends tenantFour.Auth {
+  override applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
+    const run = () => super.applyCommands(source, batch);
+    return tenantHooks.apply ? tenantHooks.apply({ run, abort: () => this.ctx.abort("test: the Auth shard crashes") }) : run();
+  }
   override async remote(m: Parameters<InstanceType<typeof tenantFour.Auth>["remote"]>[0]) {
     const ns = (env as { AUTH_TENANT_FOUR: DurableObjectNamespace }).AUTH_TENANT_FOUR;
     if (tenantHooks.down !== undefined && ns.idFromName(cmdShardName(tenantHooks.down)).equals(this.ctx.id)) throw new Error("test: this Auth shard is down");

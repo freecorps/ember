@@ -21,6 +21,7 @@ import {
   defineTable,
   EmberError,
   paginationOptsValidator,
+  runActionAs,
   unsafeRef,
   v,
   type ComponentCtx,
@@ -788,7 +789,8 @@ export const functions = {
         if (w.cancel) outcome = { canceled: true };
         else {
           try {
-            outcome = { ok: true, value: (await ctx.runAction(unsafeRef<"action">(w.fn), w.args)) ?? null };
+            // Every attempt is a new job: the item is what `ctx.authAdmin`'s writes keep their ids by.
+            outcome = { ok: true, value: (await runActionAs(ctx, unsafeRef<"action">(w.fn), w.args, id)) ?? null };
           } catch (e) {
             outcome = { ok: false, error: message(e) };
           }

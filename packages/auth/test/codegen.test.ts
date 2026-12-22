@@ -1,4 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
+import { stripe } from "@better-auth/stripe";
 import { admin, jwt, organization, twoFactor, username } from "better-auth/plugins";
 import { describe, expect, it } from "vitest";
 import {
@@ -120,6 +121,20 @@ describe("Auth DO migrations", () => {
       expect(plan().join(" ")).toMatch(/USING (COVERING )?INDEX rateLimit_lastRequest_idx/);
     });
     expect(tableSpecs(opts({ emailAndPassword: { enabled: true } })).find((t) => t.key === "rateLimit")!.indexes.map((i) => i.name)).not.toContain("rateLimit_lastRequest_idx");
+  });
+
+  it("subscription(referenceId) is indexed in the Auth DO (an organization's or a user's subscriptions), also on a database from before it", async () => {
+    await runInDurableObject(box(), (_i, state) => {
+      const sql = state.storage.sql;
+      const o = opts({ plugins: [stripe({ stripeClient: {} as never, stripeWebhookSecret: "synthetic", subscription: { enabled: true, plans: [] } })] });
+      migrate(sql, o);
+      const plan = () => sql.exec(`EXPLAIN QUERY PLAN SELECT COUNT(*) FROM "subscription" WHERE "referenceId" = ?`, "x").toArray().map((r) => String(r.detail)).join(" ");
+      expect(plan()).toMatch(/USING (COVERING )?INDEX subscription_referenceId_idx/);
+      sql.exec(`DROP INDEX "subscription_referenceId_idx"`);
+      expect(plan()).toMatch(/SCAN/);
+      expect(planMigration(sql, o).statements.filter((x) => !/^CREATE (UNIQUE )?INDEX IF NOT EXISTS/.test(x))).toEqual([]);
+      expect(migrate(sql, o)).toContain(`CREATE INDEX IF NOT EXISTS "subscription_referenceId_idx" ON "subscription" ("referenceId")`);
+    });
   });
 
   it("adds tables and columns when plugins are added, idempotently", async () => {

@@ -429,6 +429,30 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     }
   });
 
+  it(`ctx.authAdmin (${ALLOWED.authAdmin.removedBy}): one call per read and per write of an action; 0 for an action that makes none`, async () => {
+    const hook = (globalThis as unknown as Record<symbol, unknown>)[SINGLETON_HOOK] as (kind: string, method: string) => unknown;
+    const use = action({
+      args: { reads: v.number(), writes: v.number() },
+      handler: async (ctx: ActionCtx, a: { reads: number; writes: number }) => {
+        for (let i = 0; i < a.reads; i++) await ctx.authAdmin.user.findOne([{ field: "id", value: `u${i}` }]);
+        for (let i = 0; i < a.writes; i++) await ctx.authAdmin.user.update([{ field: "id", value: `u${i}` }], { name: "x" });
+      },
+    });
+    const commands: NonNullable<NonNullable<EmberConfig["auth"]>["commands"]> = {
+      apply: async (_env, _target, _source, batch) => (hook("auth", "applyCommands"), batch.map((c) => ({ id: c.id, ok: true as const, result: {} }))),
+      read: async () => (hook("auth", "readRows"), { ok: true as const, value: null }),
+    };
+    const cfg: EmberConfig = { ...config, functions: { ...(config.functions as Record<string, unknown>), guard: { use } }, auth: { ...config.auth!, commands } };
+    const run = (args: { reads: number; writes: number }) => async () => {
+      const runner = new ActionRunner(cfg, env as never, (s) => runtimeShardStub(env as never, cfg.schema.manifest, s) as unknown as ShardApi);
+      expect(await runner.run("guard:use", args, "global:main", null, { internal: true })).toMatchObject({ ok: true });
+    };
+    const { counts, calls } = ALLOWED.authAdmin.expect;
+    expect(await singletonCalls(run({ reads: 1, writes: 0 }))).toEqual({ counts, calls });
+    expect(await singletonCalls(run({ reads: 2, writes: 1 }))).toEqual({ counts: { ...counts, auth: 3 }, calls: [...calls, ...calls, "auth.applyCommands"] });
+    expect(await singletonCalls(run({ reads: 0, writes: 0 }))).toEqual(NONE);
+  });
+
   it(`admin endpoints (${ALLOWED.admin.removedBy})`, async () => {
     const res = await singletonCalls(async () => expect((await SELF.fetch("http://ember/api/_ember/crons", { headers: { authorization: "Bearer admin-secret" } })).status).toBe(200));
     expect(res).toEqual(ALLOWED.admin.expect);

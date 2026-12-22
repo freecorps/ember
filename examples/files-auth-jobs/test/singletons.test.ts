@@ -26,6 +26,8 @@ const ALLOWED = {
   authCommands: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.applyCommands"] },
   // The same one call, from any shard but `global:main`.
   tenantCommands: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.applyTenantCommands"] },
+  // One per read, one per write (`auth.applyCommands`, or `auth.applyTenantCommands`).
+  authAdmin: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.readRows"] },
 } satisfies Record<string, Calls>;
 
 const BASE = "http://localhost:8787";
@@ -223,6 +225,21 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
     await until(() => registeredAt(shard), (at) => at !== null);
     expect(await singletonCalls(mutate(shard, "testing:renameUser", { userId: eva.id, name: "Refused" })), "an org shard's").toEqual(ALLOWED.tenantCommands);
     expect(await nameOf()).toBe("Renamed");
+  });
+
+  it("ctx.authAdmin (authAdmin, #235): an action's read is one readRows, its write one command; an action that uses neither none", async () => {
+    const eva = await signUp("Eva");
+    let out: unknown;
+    const counted = (shard: string, op: string) =>
+      singletonCalls(async () => (out = await (await selfFetch(`${BASE}/api/action`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "testing:authAdmin", args: { op, userId: eva.id }, shard }) })).json()));
+    const { counts } = ALLOWED.authAdmin;
+    expect(await counted("global:main", "read"), "read").toEqual(ALLOWED.authAdmin);
+    expect(out).toMatchObject({ ok: true, value: { id: eva.id, name: "Eva" } });
+    expect(await counted("global:main", "write"), "write").toEqual({ counts, calls: ["auth.applyCommands"] });
+    expect(out).toMatchObject({ ok: true, value: { id: eva.id, name: "Renamed" } });
+    expect(await counted("org:admin", "write"), "an org shard's write").toEqual({ counts, calls: ["auth.applyTenantCommands"] });
+    expect(out).toMatchObject({ ok: false, error: { code: "CommandRefused" } });
+    expect(await counted("global:main", "none"), "none").toEqual(NONE);
   });
 
   describe("Worker refresh (ember.refresh mode \"worker\", #217 b5)", () => {

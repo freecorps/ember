@@ -1,6 +1,6 @@
 /**
- * The tenant checks of Auth commands (#235, docs/design/auth-commands.md §7), all on the Auth shard that applies the
- * command, against its source's authority (`command-classes.ts`) and stored rows, never against what the command says:
+ * The tenant checks of Auth commands and of `ctx.authAdmin`'s reads (#235, docs/design/auth-commands.md §7, §11), all on
+ * the Auth shard that applies the command or answers the read, against its source's authority (`command-classes.ts`) and stored rows, never against what the command says:
  * - **`refusal`**, before anything is read: what the source may not do whatever exists (`CommandRefused`): the model and
  *   the operation, the fields, a create into another organization or a reparent;
  * - **`ownRows`** and **`owns`**, in the command's transaction, before its hooks: the command matches the source's rows
@@ -32,7 +32,7 @@ export class Permanent extends Error {
 
 type Tables = ReturnType<typeof getAuthTables>;
 type Row = Record<string, unknown>;
-type Command = { model: string; op: string; where: unknown[]; data: Row };
+type Command = { model: string; op: string; where: unknown[]; data: Row; /** A read's `sortBy` and `select`. */ names?: readonly string[] };
 /** The transaction's adapter, as far as the checks read it. */
 interface Reads {
   findOne<T>(q: { model: string; where: Where[] }): Promise<T | null>;
@@ -54,6 +54,8 @@ const MAY: Readonly<Record<"org" | "user", Readonly<Record<string, readonly stri
   },
   user: { user: ["update"], session: ["update", "delete", "deleteMany"] },
 };
+/** `ctx.authAdmin`'s reads (§11). A class reads the models it writes, but no session: those, like the models no command writes, a system source only. */
+export const READ_OPS: ReadonlySet<string> = new Set(["findOne", "findMany", "count"]);
 /** The field that names an organization-tier row's organization (`teamMember`: its team's). */
 const ORG_FIELD: Readonly<Record<string, string>> = {
   organization: "id",
@@ -96,22 +98,37 @@ export function visible(a: CommandAuthority, model: string): readonly string[] |
 
 /**
  * §7.1, §7.3: what the source may not do whatever exists, so the answer says nothing of any row. `hidden`: the model's
- * fields no result carries. A model whose plugin is not installed has no fields: its command ends as a `ValidationError`.
+ * fields no result carries, which no `where` names either, from any source. A model whose plugin is not installed has no fields: its command ends as a `ValidationError`.
  */
 export function refusal(a: CommandAuthority, source: string, c: Command, tables: Tables, hidden: ReadonlySet<string>): Permanent | null {
   const fields = tables[c.model]?.fields ?? {};
-  if (a.as === "none") return refused(`${JSON.stringify(source)} is neither a system shard, an organization's nor a user's (ember.commands): it sends no Auth commands`);
-  if (a.as === "system") return null;
-  const who = a.as === "org" ? "an organization's shard" : "a user's shard";
-  if (!has(MAY[a.as], c.model) || !MAY[a.as][c.model]!.includes(c.op)) return refused(`${who} does not ${c.op} ${c.model} rows by command`);
-  if (a.as === "org" && !has(tables, "member")) return refused("there are no organizations: the organization plugin is not installed");
-  if (a.as === "org" && c.model === "user" && !a.memberUsers) return refused("an organization's shard writes its members' user rows only with ember.commands.orgMemberUsers");
-  const seen = visible(a, c.model);
-  for (const w of c.where as Array<{ field?: unknown }>) {
-    const f = String(w.field);
-    // A `where` on a field no result shows would tell its value, one command at a time.
-    if (hidden.has(f) || (seen && has(fields, f) && !seen.includes(f))) return refused(`${who} does not look ${c.model} rows up by ${f}`);
+  const reads = READ_OPS.has(c.op);
+  const system = "global:main, or on a shard of a kind listed in ember.commands.system";
+  const elsewhere = `run the action on ${system}`;
+  if (a.as === "none") {
+    const what = `${JSON.stringify(source)} is neither a system shard, an organization's nor a user's (ember.commands)`;
+    return refused(reads ? `${what}: ${elsewhere}` : `${what}: it sends no Auth commands`);
   }
+  const who = a.as === "system" ? "ctx.authAdmin" : a.as === "org" ? "an organization's shard" : "a user's shard";
+  if (a.as !== "system") {
+    const may = has(MAY[a.as], c.model) && (reads ? c.model !== "session" : MAY[a.as][c.model]!.includes(c.op));
+    if (!may) return refused(reads ? `${who} does not read ${c.model} rows: ${elsewhere}` : `${who} does not ${c.op} ${c.model} rows by command`);
+    if (a.as === "org" && !has(tables, "member")) return refused("there are no organizations: the organization plugin is not installed");
+    // The one column of the organization tier that holds ids of two models: as integers, a user's and an organization's are the same.
+    if (a.as === "org" && a.numericIds && c.model === "subscription") {
+      return refused(`${who} ${reads ? "reads" : "writes"} no subscription rows with integer ids: their referenceId is a user's id or an organization's, and ${JSON.stringify(a.org)} may be either's: do it on ${system}`);
+    }
+    if (a.as === "org" && c.model === "user" && !a.memberUsers) return refused(`an organization's shard ${reads ? "reads" : "writes"} its members' user rows only with ember.commands.orgMemberUsers`);
+  }
+  const seen = visible(a, c.model);
+  for (const f of [...(c.where as Array<{ field?: unknown }>).map((w) => String(w.field)), ...(c.names ?? [])]) {
+    // A `where` on a field no result shows would tell its value, one call at a time; so would an order by it.
+    // (An update answers the row or `NotFound`.) So for every source, system included.
+    if (hidden.has(f) || (seen && has(fields, f) && !seen.includes(f))) {
+      return refused(reads ? `${who} never answers ${c.model}.${f}: it is not in where, select or sortBy either` : `${a.as === "system" ? "a command" : who} does not look ${c.model} rows up by ${f}: no result shows it`);
+    }
+  }
+  if (a.as === "system") return null;
   for (const f of Object.keys(c.data)) {
     if (f === "id") continue;
     if (c.model === "session") {

@@ -12,14 +12,10 @@ import { COMMAND_MODELS, type AuthCommandIn, type AuthCommandOut } from "../../s
 import { randomAlnum, shardOf, taggedRandom } from "../../src/routing.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ORIGIN } from "./auth.config.ts";
-import { rnd, sleep } from "./helpers.ts";
+import { rnd } from "./helpers.ts";
+import { by, type Data, MAIN, now, type Row, type Tenant, tenantWorld } from "./tenant-world.ts";
 import { auth, CMD_SHARDS, cmdShardName, commandsTo, tenantCommands, tenantFour, tenantHooks, tenantOne } from "./worker.ts";
 
-type Row = Record<string, SqlStorageValue>;
-type Data = Record<string, unknown>;
-const MAIN = "global:main";
-const by = (field: string, value: unknown) => [{ field, value }];
-const now = () => Date.now();
 /** One field an organization may set, per model of its tier. */
 const SETS: Record<string, Data> = { organization: { name: "Renamed" }, member: { role: "admin" }, invitation: { status: "canceled" }, team: { name: "Renamed" }, teamMember: { createdAt: 1_000 }, organizationRole: { role: "Renamed" }, subscription: { seats: 7 } };
 
@@ -31,62 +27,7 @@ afterEach(() => {
 });
 
 describe.each([1, CMD_SHARDS])("N = %i", (N) => {
-  const stub = (k: number) => (N === 1 ? env.AUTH_TENANT_ONE.get(env.AUTH_TENANT_ONE.idFromName("auth")) : env.AUTH_TENANT_FOUR.get(env.AUTH_TENANT_FOUR.idFromName(cmdShardName(k))));
-  const at = (id: string) => (N === 1 ? 0 : shardOf(id, N));
-  const on = (k: number, q: string, ...args: SqlStorageValue[]) => runInDurableObject(stub(k), (_i, s) => s.storage.sql.exec(q, ...args).toArray() as Row[]);
-  /** A new id on Auth shard `k` (at N = 1, everywhere). */
-  const idOn = (k: number) => (N === 1 ? randomAlnum(32) : taggedRandom(k));
-
-  /** One command from `source`, sent to Auth shard `k` again while it answers `retry`, as the alarm does. */
-  async function to(k: number, source: string, model: string, op: string, where: unknown[], data: Data = {}, o: Partial<AuthCommandIn> = {}): Promise<AuthCommandOut> {
-    const c: AuthCommandIn = { id: crypto.randomUUID().replaceAll("-", ""), model, op, where, data, createdAt: now(), ...o };
-    for (let i = 0; ; i++) {
-      const a = ((await (stub(k) as unknown as AuthRpc).applyCommands(source, [c])) as AuthCommandOut[])[0]!;
-      if (!("retry" in a) || i >= 100) return a;
-      await sleep(20);
-    }
-  }
-  const update = (source: string, model: string, id: string, data: Data) => to(at(id), source, model, "update", by("id", id), data);
-  const remove = (source: string, model: string, id: string) => to(at(id), source, model, "delete", by("id", id));
-  const rowOf = async (model: string, id: string) => (await on(at(id), `SELECT * FROM "${model}" WHERE "id" = ?`, id))[0];
-  /** The answer without the command's id: what the app learns. */
-  const answer = (a: AuthCommandOut) => ("ok" in a ? (a.ok ? { ok: true, ...(a.result === undefined ? {} : { result: a.result }) } : a.error) : a);
-  const code = (a: AuthCommandOut) => ("error" in a ? a.error.code : a);
-  const applied = (a: AuthCommandOut, result?: Data) => expect(a, JSON.stringify(a)).toMatchObject({ ok: true, ...(result ? { result } : {}) });
-  const make = async (model: string, owner: string, data: Data) => {
-    const id = idOn(at(owner));
-    applied(await to(at(owner), MAIN, model, "create", [], { id, ...data }));
-    return id;
-  };
-
-  interface Tenant { id: string; from: string; user: string; member: string; team: string; teamMember: string; invitation: string; organizationRole: string; subscription: string; session: string }
-  const rowsOf = { member: (o: string, u: string) => ({ organizationId: o, userId: u, role: "member", createdAt: now() }), team: (o: string) => ({ organizationId: o, name: "Synthetic team", createdAt: now() }) };
-  const session = async (user: string, org: string | null, team: string | null = null) => {
-    const id = idOn(at(user));
-    await on(at(user), `INSERT INTO "session" ("id", "userId", "token", "expiresAt", "createdAt", "updatedAt", "ipAddress", "activeOrganizationId", "activeTeamId") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      id, user, N === 1 ? randomAlnum(32) : taggedRandom(shardOf(user, N)), new Date(now() + 3_600_000).toISOString(), new Date().toISOString(), new Date().toISOString(), "192.0.2.7", org, team);
-    return id;
-  };
-  const userOn = async (k: number) => {
-    const id = idOn(k);
-    applied(await to(N === 1 ? 0 : k, MAIN, "user", "create", [], { id, name: "Synthetic", email: `tenant-${rnd()}@example.test`, emailVerified: false, createdAt: now(), updatedAt: now() }));
-    return id;
-  };
-  /** An organization on shard `k` with one row of every model, its user homed on shard `u`. */
-  async function tenant(k: number, u: number): Promise<Tenant> {
-    const [id, user] = [idOn(k), await userOn(u)];
-    applied(await to(N === 1 ? 0 : k, MAIN, "organization", "create", [], { id, name: "Synthetic org", slug: `tenant-${rnd()}`, createdAt: now() }));
-    const team = await make("team", id, rowsOf.team(id));
-    return {
-      id, user, team, from: `org:${id}`,
-      member: await make("member", id, rowsOf.member(id, user)),
-      teamMember: await make("teamMember", team, { teamId: team, userId: user, createdAt: now() }),
-      invitation: await make("invitation", id, { organizationId: id, email: `tenant-${rnd()}@example.test`, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: user, createdAt: now() }),
-      organizationRole: await make("organizationRole", id, { organizationId: id, role: "auditor", permission: "{}", createdAt: now() }),
-      subscription: await make("subscription", id, { plan: "pro", referenceId: id, stripeSubscriptionId: `sub_${rnd()}`, status: "active" }),
-      session: await session(user, id, team),
-    };
-  }
+  const { stub, at, on, idOn, to, update, remove, rowOf, answer, code, applied, make, rowsOf, session, userOn, tenant } = tenantWorld(N);
   let X: Tenant;
   let Y: Tenant;
   // X on shard 1 with its user on 2, Y on shard 3 with its user on 0: the member read crosses shards.
@@ -227,6 +168,8 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       tenantCommands.userShard = "user";
       expect(code(await to(at(X.user), `user:${X.user}`, "session", "delete", probe))).toBe("CommandRefused");
       expect(code(await to(at(X.user), `user:${X.user}`, "user", "update", [{ field: "id", value: X.user }, { field: "vault", operator: "starts_with", value: "a" }], { name: "x" }))).toBe("CommandRefused");
+      // Nor a system source (contracts.md): the answer would tell the value of a field it never gets.
+      for (const op of ["update", "delete"]) expect(code(await to(at(X.user), MAIN, "session", op, probe, op === "update" ? { activeTeamId: null } : {}))).toBe("CommandRefused");
       expect(await rowOf("session", X.session)).toBeDefined();
     });
 
@@ -547,6 +490,27 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     });
   }
 
+  it("removing a member: their teamMember rows of the organization's teams, then the member row, and nothing of theirs stays; other organizations' rows do", async () => {
+    // The user is in two teams of X, with another of its members, and in a team of Y.
+    const second = await make("team", X.id, rowsOf.team(X.id));
+    const other = await userOn(0);
+    await make("member", X.id, rowsOf.member(X.id, other));
+    for (const u of [X.user, other]) await make("teamMember", second, { teamId: second, userId: u, createdAt: now() });
+    await make("member", Y.id, rowsOf.member(Y.id, X.user));
+    const inY = await make("teamMember", Y.team, { teamId: Y.team, userId: X.user, createdAt: now() });
+    const rows = (t: Tenant, user: string) => on(at(t.id), `SELECT tm."teamId" FROM "teamMember" tm JOIN "team" t ON t."id" = tm."teamId" WHERE t."organizationId" = ? AND tm."userId" = ? ORDER BY tm."teamId"`, t.id, user);
+    // The member row alone leaves them there: the user would be back in both teams if added again.
+    expect(await rows(X, X.user)).toHaveLength(2);
+    for (const teamId of [X.team, second]) applied(await to(at(teamId), X.from, "teamMember", "deleteMany", [...by("teamId", teamId), ...by("userId", X.user)]), { count: 1 });
+    applied(await to(at(X.id), X.from, "member", "delete", [...by("id", X.member)]));
+    expect([await rows(X, X.user), await rowOf("member", X.member)]).toEqual([[], undefined]);
+    expect(await rows(X, other)).toEqual([{ teamId: second }]);
+    expect([await rows(Y, X.user), await rowOf("teamMember", inY)]).toMatchObject([[{ teamId: Y.team }], { userId: X.user }]);
+    // The teams of another organization are not the source's to empty.
+    expect(answer(await to(at(Y.team), X.from, "teamMember", "deleteMany", [...by("teamId", Y.team), ...by("userId", X.user)]))).toEqual({ ok: true, result: { count: 0 } });
+    expect(await rows(Y, X.user)).toHaveLength(1);
+  });
+
   it("from a mutation on the organization's own shard, end to end", async () => {
     const source = env.SHARD.get(env.SHARD.idFromName(X.from));
     commandsTo.auth = (N === 1 ? tenantOne : tenantFour) as unknown as typeof commandsTo.auth;
@@ -602,6 +566,14 @@ describe("integer ids (generateId \"serial\"): only the canonical text of one na
     expect(await sql(`SELECT "name" FROM "organization" UNION SELECT "name" FROM "user"`)).toEqual([{ name: "Synthetic" }]);
     expect([await send("org:5", "organization", "5", { name: "Mine" }), await send("org:5", "member", "3", { role: "admin" }), await send("user:7", "user", "7", { name: "Mine" })]).toEqual([true, true, true]);
     expect(await send("org:5", "organization", "6", { name: "x" })).toBe("NotFound");
+  });
+
+  it("org:5 does not write user 5's subscription, nor user:5 organization 5's: referenceId says neither whose it is", async () => {
+    tenantCommands.userShard = "user";
+    await sql(`INSERT INTO "subscription" ("id", "plan", "referenceId", "status") VALUES (2, 'pro', '5', 'active')`);
+    for (const source of ["org:5", "user:5"]) expect([source, await send(source, "subscription", "2", { seats: 9 })]).toEqual([source, "CommandRefused"]);
+    expect(await sql(`SELECT "seats" FROM "subscription" WHERE "id" = 2`)).toEqual([{ seats: null }]);
+    expect(await send(MAIN, "subscription", "2", { seats: 9 })).toBe(true);
   });
 
   it("a session's active organization and team are stored only as the ids of the rows they name", async () => {

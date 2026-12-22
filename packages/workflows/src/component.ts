@@ -23,7 +23,7 @@
 // runAction job continuing after step i runs as the drive job of index i + 1 would (`driving` = i + 1), and its
 // retry resumes the same way.
 
-import { componentBuilders, defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type GenericId, type WithoutSystemFields } from "@freecorps/ember-server";
+import { componentBuilders, defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, runActionAs, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type GenericId, type WithoutSystemFields } from "@freecorps/ember-server";
 import type { JournalEntry, Outcome, RetryPolicy, StepRequest } from "./replay.ts";
 
 const status = v.union(v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("canceled"));
@@ -628,7 +628,8 @@ export const functions = {
         if ("resume" in s) return driveLoaded(ctx, id, s.run, s.resume);
         let r: StepResult;
         try {
-          r = { ok: true, value: await ctx.runAction(unsafeRef<"action">(s.step.fn), (s.step.args ?? {}) as Record<string, unknown>) };
+          // Every attempt is a new job: the step is what `ctx.authAdmin`'s writes keep their ids by.
+          r = { ok: true, value: await runActionAs(ctx, unsafeRef<"action">(s.step.fn), s.step.args ?? {}, `${id}#${index}`) };
         } catch (e) {
           r = { ok: false, error: message(e) };
         }

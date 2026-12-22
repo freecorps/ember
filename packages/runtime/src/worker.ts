@@ -256,6 +256,9 @@ interface LeaseRpc {
   settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<void>;
 }
 
+/** A queued action job's run: a system one, as the job (`#<row>` names none: a shard's old row without an id). */
+const jobRun = (job: ActionJobMessage) => ({ internal: true, system: true, ...(typeof job.jobId === "string" && !job.jobId.startsWith("#") ? { job: job.jobId } : {}) });
+
 /**
  * One leased job on a shard of the runtime before the batch RPCs: claim, run, settle, as that runtime's consumer did.
  * A claim that fails retries the delivery; a settle that fails leaves the job to its lease (at least once).
@@ -1114,7 +1117,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         msg.ack(); // malformed: retrying cannot help
         return;
       }
-      const out = await runner.run(job.fn, jobArgs(job), job.shard, null, { internal: true, system: true });
+      const out = await runner.run(job.fn, jobArgs(job), job.shard, null, jobRun(job));
       if (out.ok) msg.ack();
       else {
         console.error(`ember: action job ${job.jobId} (${job.fn}) failed: ${out.error.code}: ${out.error.message}`);
@@ -1128,7 +1131,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       const byShard = new Map<string, Array<{ msg: (typeof msgs)[number]; job: ActionJobMessage }>>();
       const tasks: Array<() => Promise<void>> = [];
       const runJob = async (j: ActionJobMessage): Promise<{ code: string; message: string } | null> => {
-        const out = await runner.run(j.fn, jobArgs(j), j.shard, null, { internal: true, system: true });
+        const out = await runner.run(j.fn, jobArgs(j), j.shard, null, jobRun(j));
         return out.ok ? null : { code: out.error.code, message: out.error.message };
       };
       for (const msg of msgs) {
@@ -1212,7 +1215,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                 }
                 let error: { code: string; message: string } | null;
                 try {
-                  const out = await runner.run(job.fn, jobArgs(job), job.shard, null, { internal: true, system: true });
+                  const out = await runner.run(job.fn, jobArgs(job), job.shard, null, jobRun(job));
                   error = out.ok ? null : { code: out.error.code, message: out.error.message };
                 } catch (e) {
                   error = { code: "internal", message: (e as Error)?.message ?? String(e) };

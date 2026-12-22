@@ -169,7 +169,7 @@ import { deferSends } from "./shards/sends.ts";
 import { writeFirstOf } from "./shards/write-first.ts";
 import { captureDatabaseHooks, type CapturedHooks } from "./plugin-hooks.ts";
 import { sendCommands } from "./command-classes.ts";
-import { createCommandApplier, type CommandApplierDeps, type AuthCommandIn, type AuthCommandOut, type CommandContext } from "./commands.ts";
+import { createCommandApplier, type CommandApplierDeps, type AuthCommandIn, type AuthCommandOut, type AuthReadIn, type AuthReadOut, type CommandContext } from "./commands.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
 import { authBasePath, type Identity } from "./types.ts";
@@ -345,6 +345,8 @@ export interface AuthRpc {
    * it, so the call fails and the rows wait, where `applyCommands` would refuse them for good.
    */
   applyTenantCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]>;
+  /** `ctx.authAdmin`'s reads (#235, §11): rows by the source's authority, public fields only (`commands.ts`). */
+  readRows(source: string, query: AuthReadIn): Promise<AuthReadOut>;
   /** Auth shards (#217 c2, §5.2): D's answer to a reserve. Refused (`AuthNotRoutable`) where there is no directory. */
   reserve(m: ReserveMsg): Promise<ReserveAnswer>;
   /** Auth shards: the holder's answer to D's query about a key it may hold (§5.2 step 7). */
@@ -489,6 +491,8 @@ export interface EmberAuth {
     shards?: number;
     resolve?(env: AuthEnv, kind: string, key: string): Promise<number>;
     apply(env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]>;
+    /** One read of `ctx.authAdmin` (§11). */
+    read(env: AuthEnv, target: number, source: string, query: AuthReadIn): Promise<AuthReadOut>;
   };
   /** Users and sessions for the Ember Dashboard (never credentials or session tokens). */
   admin: {
@@ -2727,11 +2731,18 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           return out.value;
         },
         carrying: placement.carrying,
+        read: async (fn) => {
+          const out = await router.inRequest(fn, { flow: "ctx.authAdmin" });
+          if ("error" in out) throw out.failure ?? out.error;
+          return out.value;
+        },
+        n: layout!.n,
+        namedBy: router.namedBy,
         isDirOf: (kind, key) => this.#dir().isDirOf(kind, key),
       };
     }
-    async applyCommands(source: string, batch: AuthCommandIn[]) {
-      this.#commands ??= createCommandApplier({
+    #applier(): ReturnType<typeof createCommandApplier> {
+      return (this.#commands ??= createCommandApplier({
         sql: this.ctx.storage.sql,
         transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
         context: () => this.auth.$context as unknown as Promise<CommandContext>,
@@ -2739,9 +2750,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         hiddenUserFields: hiddenUserFieldsOf(config),
         ember: (config as EmberAuthConfig).ember,
         ...(layout ? { shards: this.#commandShards() } : {}),
-      });
-      const commands = this.#commands;
+      }));
+    }
+    async applyCommands(source: string, batch: AuthCommandIn[]) {
+      const commands = this.#applier();
       return bounded(() => commands.apply(source, batch));
+    }
+    async readRows(source: string, query: AuthReadIn) {
+      const commands = this.#applier();
+      return bounded(() => commands.read(source, query));
     }
 
     applyTenantCommands(source: string, batch: AuthCommandIn[]) {
@@ -2919,6 +2936,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     commands: {
       ...(layout ? { shards: layout.n, resolve: async (_env: AuthEnv, kind: string, key: string) => (await place(await placeKeyOf(), `${kind}:${key}`)) % layout.n } : {}),
       apply: (env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]) => sendCommands(stubOf(env, target), source, batch),
+      read: (env: AuthEnv, target: number, source: string, query: AuthReadIn) => stubOf(env, target).readRows(source, query),
     },
   };
 }

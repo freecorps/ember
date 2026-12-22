@@ -404,6 +404,9 @@ export function emberAuthLazy(
     applyTenantCommands(...args: Parameters<AuthRpc["applyTenantCommands"]>) {
       return this.applyCommands(...args);
     }
+    readRows(...args: Parameters<AuthRpc["readRows"]>) {
+      return this.inner.readRows(...args);
+    }
     async reserve(...args: Parameters<AuthRpc["reserve"]>) {
       return this.inner.reserve(...args);
     }
@@ -556,6 +559,7 @@ export function emberAuthLazy(
     commands: {
       ...(routeHost ? { shards: routeHost.n, resolve: async (_env: AuthEnv, kind: string, key: string) => (await place(await routeHost.placeKey(), `${kind}:${key}`)) % routeHost.n } : {}),
       apply: (env, target, source, batch) => sendCommands(stubOf(env, target), source, batch),
+      read: (env, target, source, query) => stubOf(env, target).readRows(source, query),
     },
     workerStats: (): RefreshWorkerStats & { shardPadFailures?: number } => {
       const full = loaded?.workerStats();

@@ -160,10 +160,12 @@ export function columnDDL(c: ColumnSpec, { withReferences = true }: DDLOptions =
  * - `user(createdAt)`, the order of the dashboard's user list (`listUsers`: newest first, a page without sorting the
  *   table);
  * - `rateLimit(lastRequest)`, Better Auth's prune of expired buckets (`DELETE ... WHERE lastRequest < ?`, run whenever
- *   a bucket's window restarts), which would otherwise scan every bucket (#285).
+ *   a bucket's window restarts), which would otherwise scan every bucket (#285);
+ * - `subscription(referenceId)` (the stripe plugin's), whose subscriptions an organization's or a user's are: the plugin's
+ *   own lists and `ctx.authAdmin`'s reads (#235), which would otherwise scan the table.
  * `CREATE INDEX IF NOT EXISTS`: an existing database gets it on the next boot (the schema fingerprint changes).
  */
-const EXTRA_INDEXES: Readonly<Record<string, string>> = { user: "createdAt", rateLimit: "lastRequest" };
+const EXTRA_INDEXES: Readonly<Record<string, string>> = { user: "createdAt", rateLimit: "lastRequest", subscription: "referenceId" };
 
 const extraIndexes = (t: TableSpec): TableSpec["indexes"] => {
   const field = Object.hasOwn(EXTRA_INDEXES, t.key) ? EXTRA_INDEXES[t.key] : undefined;
