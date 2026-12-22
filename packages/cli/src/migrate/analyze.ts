@@ -116,6 +116,12 @@ export const norm = (n: ts.Node, max = 80): string => {
 /** The annotation of the error a `.catch` rewrite catches: Convex typed the rejection reason as any. */
 const CAUGHT_TYPE = ": any";
 const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
+/** Array methods that add nothing to the array and hand it to nobody (but its callback's last parameter), with how many parameters leave it out. */
+const ARRAY_READS = new Map(Object.entries({ map: 2, flatMap: 2, forEach: 2, filter: 2, some: 2, every: 2, find: 2, findIndex: 2, findLast: 2, findLastIndex: 2, reduce: 3, reduceRight: 3, slice: 0, concat: 0, at: 0, includes: 0, indexOf: 0, lastIndexOf: 0, join: 0, entries: 0, keys: 0, values: 0, pop: 0, shift: 0 }));
+const LOGICAL_ASSIGN = new Set([ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
+const COMPARISONS = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
+/** A value that gets into an array after its initializer (`spread`: the elements of `e`), or a use of it that is not followed (`why`). */
+type ArrayEntry = { e: ts.Expression; spread: boolean; how: string } | { why: string };
 const isSettle = (n: ts.Node): boolean => {
   if (!ts.isCallExpression(n)) return false;
   const c = skipOuter(n.expression);
@@ -165,8 +171,8 @@ function queryBase(e: ts.Expression): { base: ts.Expression; segs: string[] } {
   }
 }
 
-/** How a reference writes its variable: the value of `x = value`, "other" for any other write, undefined for a read. */
-function writeOf(ref: ts.Identifier): ts.Expression | "other" | undefined {
+/** How a reference (`x`, `x[i]`) is written: the value of `x = value`, "other" for any other write, undefined for a read. */
+function writeOf(ref: ts.Expression): ts.Expression | "other" | undefined {
   let n: ts.Node = ref;
   while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
   const p = n.parent;
@@ -1347,9 +1353,121 @@ export class Analysis {
     }
     if (ts.isIdentifier(e)) {
       const init = this.constInit(e);
-      if (init) return this.allBlocks(init, depth + 1);
+      if (init) {
+        // Not only what the const starts as: every value added to it later is an element too.
+        const d = this.declOf(e) as ts.VariableDeclaration;
+        if (this.following.has(d)) return []; // `ps.push(...ps)`: its elements are being checked already
+        this.following.add(d);
+        try {
+          const out = this.allBlocks(init, depth + 1);
+          for (const x of this.arrayEntries(d)) {
+            if ("why" in x) out.push(...opaque(x.why));
+            else if (x.spread) out.push(...this.allBlocks(x.e, depth + 1));
+            else {
+              const k = this.classify(x.e, depth + 1);
+              if (k.k !== "value" && k.k !== "sync") out.push({ label: `element \`${norm(x.e, 60)}\` (added by \`${x.how}\`)`, klass: k });
+            }
+          }
+          return out;
+        } finally {
+          this.following.delete(d);
+        }
+      }
     }
     return opaque("the analysis follows array literals, `.map(fn)`, `.flatMap(fn)` and consts of those");
+  }
+
+  /** The array consts `allBlocks` is inside of. */
+  private readonly following = new Set<ts.VariableDeclaration>();
+  private readonly entries = new Map<ts.VariableDeclaration, ArrayEntry[]>();
+  /**
+   * What gets into the array a `const` holds after its initializer: `push`, `unshift`, `splice`, `fill`, `ps[i] = x`,
+   * through other names of it too (`const q = ps`). A use that may add to it where the analysis does not look (passed
+   * to a function, returned, held in an object, exported, a method not known to only read) is an entry with its `why`.
+   */
+  private arrayEntries(d: ts.VariableDeclaration): ArrayEntry[] {
+    const hit = this.entries.get(d);
+    if (hit) return hit;
+    const out: ArrayEntry[] = [];
+    this.entries.set(d, out); // first: an alias cycle ends here
+    const sf = d.getSourceFile();
+    const name = d.name.getText(sf);
+    const sym = this.symbolOf(d.name);
+    const stmt = d.parent.parent;
+    if (!sym || (ts.isVariableStatement(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))) {
+      out.push({ why: `\`${name}\` is exported, so another module may add to it` });
+      return out;
+    }
+    let scope: ts.Node = d;
+    while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n !== d.name && n.text === name && !inType(n) && (ts.isExportSpecifier(n.parent) || this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym)) this.arrayUse(n, name, out);
+      ts.forEachChild(n, visit);
+    };
+    visit(scope);
+    return out;
+  }
+  /** One reference to an array const: the values it adds, nothing for a read, else why it is not followed. */
+  private arrayUse(id: ts.Identifier, name: string, out: ArrayEntry[]): void {
+    let n: ts.Expression = id;
+    const up = (x: ts.Expression): ts.Expression => {
+      while (ts.isParenthesizedExpression(x.parent) || ts.isAsExpression(x.parent) || ts.isSatisfiesExpression(x.parent) || ts.isNonNullExpression(x.parent) || ts.isTypeAssertionExpression(x.parent)) x = x.parent;
+      return x;
+    };
+    n = up(n);
+    const p = n.parent;
+    const other = () => {
+      const line = id.getSourceFile().getLineAndCharacterOfPosition(id.getStart()).line + 1;
+      out.push({ why: `\`${norm(p, 50)}\` (line ${line}) may add to \`${name}\` where the analysis does not look: add every element in this function` });
+    };
+    if (ts.isPropertyAccessExpression(p) && p.expression === n) {
+      const m = p.name.text;
+      const call = p.parent;
+      if (m === "length") return;
+      if (!ts.isCallExpression(call) || call.expression !== p) return other();
+      const add = (args: readonly ts.Expression[]) => {
+        for (const a of args) out.push(ts.isSpreadElement(a) ? { e: a.expression, spread: true, how: `${name}.${m}` } : { e: a, spread: false, how: `${name}.${m}` });
+      };
+      const args = call.arguments;
+      if (m === "push" || m === "unshift") return add(args);
+      if (m === "splice" && !args.slice(0, 2).some(ts.isSpreadElement)) return add(args.slice(2));
+      // `fill` and `reverse` return the array itself: read only as statements.
+      if (m === "fill" && args[0] && !ts.isSpreadElement(args[0]) && ts.isExpressionStatement(call.parent)) return add(args.slice(0, 1));
+      if (m === "reverse" && ts.isExpressionStatement(call.parent)) return;
+      const max = ARRAY_READS.get(m);
+      if (max === undefined) return other();
+      if (max === 0) return;
+      const f = args[0] && this.callbackOf(args[0]);
+      if (f && f.parameters.length <= max && !f.parameters.some((q) => q.dotDotDotToken) && (ts.isArrowFunction(f) || !/\barguments\b/.test(f.getText()))) return;
+      return other();
+    }
+    if (ts.isElementAccessExpression(p) && p.expression === n) {
+      const at = up(p);
+      const w = writeOf(at);
+      if (w === undefined) return ts.isCallExpression(at.parent) && at.parent.expression === at ? other() : undefined;
+      const e = w !== "other" ? w : ts.isBinaryExpression(at.parent) && LOGICAL_ASSIGN.has(at.parent.operatorToken.kind) ? at.parent.right : undefined;
+      if (!e) return other();
+      out.push({ e, spread: false, how: `${name}[…] =` });
+      return;
+    }
+    if (ts.isVariableDeclaration(p) && p.initializer === n) {
+      if (ts.isArrayBindingPattern(p.name)) return; // its elements, one by one
+      if (ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const) {
+        out.push(...this.arrayEntries(p));
+        return;
+      }
+      return other();
+    }
+    if (ts.isSpreadElement(p) || ts.isExpressionStatement(p) || ts.isIfStatement(p) || (ts.isConditionalExpression(p) && p.condition === n)) return;
+    if ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.expression === n) return;
+    if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return;
+    if (ts.isBinaryExpression(p) && COMPARISONS.has(p.operatorToken.kind)) return;
+    if (ts.isCallExpression(p) && p.arguments[0] === n) {
+      const ps = promiseStatic(p);
+      if (ps && ps !== "resolve" && ps !== "reject") return;
+      if (ts.isPropertyAccessExpression(p.expression) && p.expression.expression.getText() === "Array" && ["from", "isArray"].includes(p.expression.name.text) && !this.inProjectDecl(p.expression.expression as ts.Identifier)) return;
+    }
+    other();
   }
 
   /** `` `loadUser` (lib/users.ts:4), which stays async because it awaits ... `` down to the first non-cascade reason. */

@@ -430,6 +430,88 @@ export const kick = mutation({
   });
 });
 
+describe("an array of promises: every way a value gets into it is followed", () => {
+  const MAIL = `${HEAD}async function mail(to: string): Promise<string> {
+  const r = await fetch("https://mail.test/" + to);
+  return await r.text();
+}
+function fill(ps: Promise<unknown>[]) {
+  ps.push(mail("a"));
+}
+async function load(ctx: QueryCtx, id: string) {
+  return await ctx.db.get(id as never);
+}
+`;
+  const run = (body: string, kind = "mutation") => {
+    const text = `${MAIL}export const m = ${kind}({
+  args: { ids: v.array(v.string()) },
+  handler: async (ctx, { ids }) => {
+${body}
+  },
+});
+`;
+    const r = snippet({ "a.ts": text });
+    return { r, out: r.outputs["a.ts"] ?? text, why: r.findings.find((f) => f.code === "async-handler")?.message };
+  };
+
+  // Each of these used to convert with no finding: the array was judged by its initializer alone, so the I/O added
+  // later was no longer awaited.
+  it.each([
+    ["push into []", "    const ps: Promise<string>[] = [];\n    for (const id of ids) ps.push(mail(id));", "element `mail(id)` (added by `ps.push`)"],
+    ["push onto a synchronous .map", '    const ps: Promise<unknown>[] = ids.map((id) => ctx.db.get(id as never));\n    ps.push(mail("a"));', 'element `mail("a")` (added by `ps.push`)'],
+    ["an index write", '    const ps: Promise<string>[] = [];\n    ps[0] = mail("a");', 'element `mail("a")` (added by `ps[…] =`)'],
+    ["an index write with ??=", '    const ps: Promise<string>[] = [];\n    ps[0] ??= mail("a");', 'element `mail("a")` (added by `ps[…] =`)'],
+    ["unshift", '    const ps: Promise<string>[] = [];\n    ps.unshift(mail("a"));', "added by `ps.unshift`"],
+    ["splice", '    const ps: Promise<string>[] = [];\n    ps.splice(0, 0, mail("a"));', "added by `ps.splice`"],
+    ["fill", '    const ps: Promise<string>[] = [ctx.db.get(ids[0] as never)];\n    ps.fill(mail("a"));', "added by `ps.fill`"],
+    ["a spread in push", "    const ps: Promise<string>[] = [];\n    ps.push(...ids.map((id) => mail(id)));", "over `ids.map((id) => mail(id))`"],
+    ["another name of it", '    const ps: Promise<string>[] = [];\n    const also = ps;\n    also.push(mail("a"));', "added by `also.push`"],
+    ["a cast", '    const ps = [ctx.db.get(ids[0] as never)];\n    (ps as unknown[]).push(mail("a"));', "added by `ps.push`"],
+    ["passed to a function", "    const ps: Promise<unknown>[] = [];\n    fill(ps);", "`fill(ps)` (line 17) may add to `ps` where the analysis does not look"],
+    ["held in an object", '    const ps: Promise<unknown>[] = [];\n    const o = { ps };\n    o.ps.push(mail("a"));', "may add to `ps`"],
+    ["push borrowed", '    const ps: Promise<unknown>[] = [];\n    ps.push.apply(ps, [mail("a")]);', "may add to `ps`"],
+    ["push by a computed name", '    const ps: Promise<unknown>[] = [];\n    ps["push"](mail("a"));', "may add to `ps`"],
+    ["a let, reassigned", '    let other: Promise<unknown>[] = [];\n    const ps = other;\n    other.push(mail("a"));', "over `other`"],
+    ["the array handed to a callback", '    const ps: Promise<unknown>[] = [ctx.db.get(ids[0] as never)];\n    ps.forEach((_, i, all) => (all[i + 1] = mail("a")));', "may add to `ps`"],
+    ["a destructuring target", '    const ps: Promise<unknown>[] = [];\n    [ps[0]] = [mail("a")];', "may add to `ps`"],
+  ])("negative: %s with I/O: the function stays as it was, with a manual item", (_, body, why) => {
+    const { r, out, why: message } = run(`${body}\n    await Promise.all(ps);`);
+    expect(out).toContain(`async (ctx, { ids }) => {\n${body}\n    await Promise.all(ps);`);
+    expect(manual(r)).toContain("15:async-handler");
+    expect(message).toContain(why);
+  });
+
+  it("negative: an exported array (another module may add to it), in either form", () => {
+    for (const [decl, tail] of [["export const ps", ""], ["const ps", "export { ps };\n"]] as const) {
+      const text = `${HEAD}${decl}: Promise<unknown>[] = [];\n${tail}export const m = mutation(async () => {\n  await Promise.all(ps);\n});\n`;
+      const r = snippet({ "a.ts": text });
+      expect(r.outputs["a.ts"] ?? text).toContain("await Promise.all(ps)");
+      expect(manual(r)).toEqual([`${tail ? 5 : 4}:async-handler`]);
+    }
+  });
+
+  it("every value synchronous: converts, whatever way it gets in, and reads of the array change nothing", () => {
+    const body = `    const ps = [ctx.db.get(ids[0] as never)];
+    for (const id of ids) ps.push(load(ctx, id));
+    ps.push(...ids.map((id) => load(ctx, id)), ...ps);
+    ps.unshift(load(ctx, "a"));
+    ps.splice(0, 1, load(ctx, "b"));
+    ps[0] = load(ctx, "c");
+    const also = ps;
+    also.push(load(ctx, "d"));
+    if (ps.length === 0) return [];
+    ps.length = 3;`;
+    const { r, out } = run(`${body}\n    return await Promise.all(ps);`, "query");
+    expect(manual(r)).toEqual([]);
+    expect(out).toContain(`handler: (ctx, { ids }) => {\n${body}\n    return ps;`);
+  });
+
+  it("one value of many that stays a Promise is the one named", () => {
+    const { why } = run('    const ps: Promise<unknown>[] = [];\n    ps.push(load(ctx, "a"));\n    ps.push(mail("b"));\n    ps.push(load(ctx, "c"));\n    await Promise.all(ps);');
+    expect(why).toContain('`Promise.all`, element `mail("b")` (added by `ps.push`): `mail` (a.ts:3), an async function that is not a database helper');
+  });
+});
+
 describe("item 8: a Promise.all is explained element by element", () => {
   it("every element that stays async is an edge of the root graph (not only the first)", () => {
     const r = snippet({
