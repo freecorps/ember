@@ -318,7 +318,7 @@ describe("the row (§4.1)", () => {
       expect(e2!.message).toContain("its own key");
     }
     expect(rows()).toHaveLength(1);
-    // A create's drawn id is not its content.
+    // A create draws the same id again.
     const made = call({ model: "team", op: "create", data: { organizationId: "o", name: "A" }, opts: { key: "t" } }).value;
     expect(call({ model: "team", op: "create", data: { name: "A", organizationId: "o" }, opts: { key: "t" } }).value).toEqual(made);
   });

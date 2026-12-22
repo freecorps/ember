@@ -106,7 +106,7 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
 
     it("an organization's shard: a teamMember by its id or its team only, and only of its own teams", async () => {
       const a = admin(X.from).teamMember;
-      expect([await a.findOne(by("id", X.teamMember)), ids(await a.findMany(by("teamId", X.team))), await a.count(by("teamId", X.team))]).toMatchObject([{ id: X.teamMember, userId: X.user }, [X.teamMember], 1]);
+      expect([await a.findOne(by("id", X.teamMember)), ids(await a.findMany(by("teamId", X.team), { select: ["id"] })), await a.count(by("teamId", X.team))]).toMatchObject([{ id: X.teamMember, userId: X.user }, [X.teamMember], 1]);
       for (const w of [by("id", Y.teamMember), by("teamId", Y.team), by("teamId", idOn(3)), [...by("id", Y.teamMember), ...by("userId", Y.user)]]) expect([await a.findOne(w), await a.findMany(w), await a.count(w)], JSON.stringify(w)).toEqual([null, [], 0]);
       expect(await thrown(a.findMany(by("userId", X.user)))).toMatchObject({ code: "CommandNotRoutable", message: expect.stringContaining("id or teamId") });
     });
@@ -198,6 +198,8 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
         expect(await got({})).toEqual(page(N === 1 ? made.map((r) => r.id) : sorted("createdAt")));
       }
       expect(await find({ sortBy: { field: "role" }, select: ["status"], limit: 1 })).toEqual([{ status: "pending" }]);
+      const at0 = new Map(made.map((r) => [r.id, r.createdAt]));
+      expect(await find({ sortBy: { field: "role" }, select: ["createdAt"] })).toEqual(sorted("role").map((id) => ({ createdAt: at0.get(id) })));
     });
 
     it("what fails on every try is a ValidationError, not Unavailable: a statement SQLite refuses, an answer past 8 MiB", async () => {

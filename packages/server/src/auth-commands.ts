@@ -108,12 +108,11 @@ const looksLikeDate = (x: unknown): boolean => (typeof x === "number" ? x >= 1e1
 /**
  * What a pending command does, to tell a re-issue under its `opts.key` from another command (§6.3). A re-issue draws its
  * dates again, so they are left out; this shard does not know the fields' types, so by their look (the Auth shard, which
- * does, compares the rest once the command is answered). The row id a create drew is left out too: it comes from the key.
+ * does, compares the rest once the command is answered).
  */
 export function authCommandContent(c: { model: unknown; op: unknown; where: unknown; data: unknown }): string {
   const undated = (json: unknown): JSONValue => JSON.parse(String(json), (_k, x: unknown) => (looksLikeDate(x) ? "(date)" : x)) as JSONValue;
-  const { id: _drawn, ...data } = undated(c.data) as Record<string, JSONValue>;
-  return canonicalJson([String(c.model), String(c.op), undated(c.where), data]);
+  return canonicalJson([String(c.model), String(c.op), undated(c.where), undated(c.data)]);
 }
 
 /**
