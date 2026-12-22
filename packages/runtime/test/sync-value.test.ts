@@ -20,8 +20,8 @@ it("an action and an HTTP action fail; a query with the same helper answers", as
   expect((await api("query", { fn: "hooks:whoQuery", args: {}, shard: "sync:a" })).body.value).toBe("denied");
 });
 
-const act = async (fn: string, args: object = {}) =>
-  (await (await SELF.fetch("http://ember/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn, args, shard: "sync:a" }) })).json()) as { ok: boolean; value?: unknown; error?: { code: string } };
+const act = async (fn: string, args: object = {}, token?: string) =>
+  (await (await SELF.fetch("http://ember/api/action", { method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify({ fn, args, shard: "sync:a" }) })).json()) as { ok: boolean; value?: unknown; error?: { code: string } };
 
 it("a Promise that no ctx made: the action that runs fails, whatever its own code does with the error", async () => {
   for (const how of ["try", "catch", "settled", "timer", "stream"]) {
@@ -30,6 +30,15 @@ it("a Promise that no ctx made: the action that runs fails, whatever its own cod
     expect(http.status, how).toBeGreaterThanOrEqual(500);
     expect(await http.text(), how).not.toContain("secret");
   }
+});
+
+it("a converted helper in a record, given a Promise the app made: the action fails for everyone, and writes nothing", async () => {
+  const asked = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => new Response(null, { status: String(url).endsWith("/open") ? 200 : 403 }));
+  for (const how of ["fetch", "viewer", "catch"])
+    for (const token of [undefined, "good:ana"])
+      for (const id of ["open", "closed"]) expect(await act("hooks:record", { how, id }, token), `${how}, ${token}, ${id}`).toMatchObject({ ok: false, error: { code: "AsyncHandler" } });
+  expect(asked).toHaveBeenCalledTimes(8);
+  expect((await api("query", { fn: "messages:list", args: { channel: "record" }, shard: "sync:a" })).body.value).toEqual([]);
 });
 
 it("of actions that run at once, only the one that was refused fails", async () => {

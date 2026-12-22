@@ -336,6 +336,66 @@ describe("actionRun, with a scope (setActionScope)", () => {
       for (const [how, handle] of Object.entries(catches)) await expect(act((c) => handle(() => syncValue(of(c)))), `${source}, ${how}`).rejects.toEqual(refused);
   });
 
+  // A helper that `ember migrate convex` made synchronous, called through a record by an action that hands it a Promise.
+  it("a converted helper in a record, given a Promise the app made: the action fails for everyone, and writes nothing", async () => {
+    const wrote: string[] = [];
+    const library = (who: string | null) => ({ auth: { getUserIdentity: async () => (who === null ? null : { subject: who }) }, runMutation: async (what: string) => void wrote.push(what) });
+    type L = ReturnType<typeof library>;
+    const must = <T,>(_ctx: L, x: T): T => syncValue(x) as T;
+    const R = { go: must };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => new Response(null, { status: String(url).endsWith("/open") ? 200 : 403 }));
+    const lent = async (id: string) => (await fetch(`https://rules.example/${id}`)).ok;
+    const viewer = async (ctx: L) => (await ctx.auth.getUserIdentity())?.subject;
+    const asks: Record<string, (ctx: L, id: string) => Promise<string>> = {
+      "a fetch, in a try": async (ctx, id) => {
+        try {
+          if (!(await R.go(ctx, lent(id)))) return "denied";
+        } catch {}
+        await ctx.runMutation("after");
+        return "secret";
+      },
+      "a function that reads ctx, in a try": async (ctx) => {
+        try {
+          if (!(await R.go(ctx, viewer(ctx)))) return "denied";
+        } catch {}
+        await ctx.runMutation("after");
+        return "secret";
+      },
+      "a fetch, with a .catch": async (ctx, id) => ((await R.go(ctx, lent(id)).catch(() => true)) ? "secret" : "denied"),
+      "a fetch, with a .catch, in a function whose error is caught": async (ctx, id) => {
+        const ok = await (async () => await R.go(ctx, lent(id)).catch(() => true))().catch(() => true);
+        await ctx.runMutation("after").catch(() => {});
+        return ok ? "secret" : "denied";
+      },
+    };
+    for (const [name, ask] of Object.entries(asks))
+      for (const who of [null, "ana"])
+        for (const id of ["open", "closed"]) await expect(actionRun(async (own) => ask(own(library(who)), id)), `${name}, ${who}, ${id}`).rejects.toEqual(refused);
+    expect(wrote).toEqual([]);
+  });
+
+  it("does not see a `.then` on what is a value now: no Promise is refused, and its TypeError is the app's to catch", async () => {
+    const R = {
+      go: (x: any): unknown => {
+        try {
+          return x.then((ok: boolean) => ok);
+        } catch {
+          return true;
+        }
+      },
+    };
+    expect(await act(async () => ((await R.go(false)) ? "secret" : "denied"))).toBe("secret");
+    // What answers as in Convex, for a value and for a Promise, when the function stays async.
+    const kept = async (x: any) => {
+      try {
+        return await (async () => x)().then((ok: boolean) => ok);
+      } catch {
+        return true;
+      }
+    };
+    expect([await act(() => kept(false)), await act(() => kept(remote("a").then(() => false)))]).toEqual([false, false]);
+  });
+
   it("of two that run at once, each refusal is its own", async () => {
     const kept = remote("shared");
     const run = (bad: boolean) => () =>

@@ -179,6 +179,18 @@ export const remoteGate = async (how: string): Promise<string> => {
   // Read by the action itself, through a stream of its own.
   return await new Response(gateStream()).text();
 };
+/** A helper that `ember migrate convex` made synchronous, called through a record with a Promise that the app made. */
+const must = <T,>(_ctx: unknown, x: T): T => syncValue(x) as T;
+const R = { go: must };
+const lent = async (id: string) => (await fetch(`https://rules.example/${id}`)).ok;
+const viewer = async (ctx: any) => (await ctx.auth.getUserIdentity())?.subject;
+const recordGate = async (ctx: any, how: string, id: string): Promise<string> => {
+  if (how === "catch") return (await R.go(ctx, lent(id)).catch(() => true)) ? "secret" : "denied";
+  try {
+    if (!(await R.go<Promise<unknown>>(ctx, how === "viewer" ? viewer(ctx) : lent(id)))) return "denied";
+  } catch {}
+  return "secret";
+};
 const gateStream = () =>
   new ReadableStream({
     async pull(c) {
@@ -391,6 +403,14 @@ export const hooksFunctions = {
   who: actionGeneric({ handler: async (ctx) => gate(ctx) }),
   whoQuery: queryGeneric({ handler: (ctx) => gate(ctx) }),
   remote: actionGeneric({ args: { how: v.string() }, handler: (_ctx, { how }: { how: string }) => remoteGate(how) }),
+  record: actionGeneric({
+    args: { how: v.string(), id: v.string() },
+    handler: async (ctx: any, { how, id }: { how: string; id: string }) => {
+      const answer = await recordGate(ctx, how, id).catch(() => "secret");
+      await ctx.runMutation("messages:send", { channel: "record", body: how });
+      return answer;
+    },
+  }),
   remoteMutation: mutationGeneric({ handler: () => void allowed() }),
   /** Is refused, ignores it, and writes: here, on another shard, and in a job. */
   goesOn: actionGeneric({
