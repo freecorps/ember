@@ -148,6 +148,8 @@ never stands in for one.
   | A reference stops counting: `v.array(v.file())` to `v.any()` | A noop. The reference was never released, so the file stayed forever. | A noop when no document holds a reference, else refused with the count. |
   | `v.file()` leaves a union: `v.union(v.string(), v.file())` to `v.string()` | Refused as a type change. | An object table: the same. A union table: the row check, then this one, so refused while a document holds a reference. |
 
+  A replica table is emptied and resynced instead, as for its other changes.
+
   A schema that does not change such a field is planned as before, and no existing manifest or hash changes.
 
 **The check is bounded: `VARIANT_CHECK_MAX_ROWS` = 100,000 documents** (`migrate.ts`). It runs in the deploy's

@@ -300,6 +300,28 @@ describe("fields with several types: the migration planner", () => {
     expect(held.migrate(schemaOf({ x: text }))).toMatch(/1 document\(s\) hold text in x that is a v\.file\(\) reference/);
   });
 
+  test("a .replicated() table: the copy is emptied for a resync, the source's own rows are refused", () => {
+    const of = (...variants: Fields[]) => defineSchema({ tables: { users, teams, t: (defineTable(tagged(...variants) as any) as any).replicated() } });
+    const plan = (shardName: string, next: SchemaDefinition<any, any>, x = "7") => {
+      const driver = createNodeSqliteDriver();
+      const at = (s: SchemaDefinition<any, any>) => createEngine({ schema: s, driver, shardName: () => shardName });
+      const old = at(of({ x: v.string() }));
+      old.migrate();
+      // A copy's rows come from the source: written here as the applier writes them, below the engine's checks.
+      if (shardName === "global:main") old.runMutation(mutationGeneric((ctx) => ctx.db.insert("t", { kind: "v0", x } as any)) as any);
+      else driver.exec(`INSERT INTO "t" ("_id", "_creationTime", "kind", "x") VALUES ('t_01J00000000000000000000000', 1, 'v0', ?)`, x);
+      return at(next).planMigration().steps.filter((x) => x.op === "rebuildTable" || x.op === "refuse");
+    };
+    const moved = of({ x: v.string() }, { x: v.number() });
+    expect(plan("org:a", moved)).toEqual([expect.objectContaining({ op: "rebuildTable", table: "t", reason: "field x gains a type and moves from a text column to JSON" })]);
+    expect(plan("global:main", moved)).toEqual([expect.objectContaining({ op: "refuse", table: "t", field: "x" })]);
+    // Text that would read as a file reference: the same split.
+    const files = of({ x: v.union(v.string(), v.file()) });
+    for (const at of ["org:a", "global:main"]) expect(plan(at, files)).toEqual([]);
+    expect(plan("org:a", files, FILE)).toEqual([expect.objectContaining({ op: "rebuildTable", table: "t", reason: expect.stringContaining("the file references of x may read differently") })]);
+    expect(plan("global:main", files, FILE)).toEqual([expect.objectContaining({ op: "refuse", table: "t", field: "x" })]);
+  });
+
   test("the file reference check is bounded: past 100,000 documents it refuses without reading them", () => {
     const table = (x: GenericValidator) => defineSchema({ tables: { users, teams, t: defineTable({ x } as any) } });
     const s = shard(table(v.string()));

@@ -769,14 +769,15 @@ function planTable(
 
   // File references (files.ts `collectFiles`) are counted with the document's type as each write commits. A type change
   // that reads other references in the same bytes would leave those counts wrong: a file released while a document
-  // points at it, or never released. A copy counts no files.
-  if (prevDoc && refsMayDiffer.length && have.hasData && !replica && !refuse.length) {
+  // points at it, or never released.
+  if (prevDoc && refsMayDiffer.length && have.hasData && !refuse.length) {
     const names = refsMayDiffer.join(", ");
     const pick = (d: ObjectShape): ObjectShape => ({ kind: "object", fields: Object.fromEntries(refsMayDiffer.map((k) => [k, d.fields[k]!])) });
     const [was, now] = [pick(prevDoc), pick(doc)];
     const refs = (shape: ObjectShape, fields: Record<string, unknown>) => collectFiles(shape, fields).sort().join("\n");
     const n = overBound(driver, table) ? undefined : countStored(driver, table, prev!, have, (fields) => refs(was, fields) !== refs(now, fields));
-    if (n === undefined) refuse.push({ op: "refuse", table, field: refsMayDiffer[0]!, reason: `the file references of ${names} may read differently with the new type and the table has more than ${VARIANT_CHECK_MAX_ROWS} documents, too many to check while deploying (add a new field for the v.file() values instead)` });
+    if (n !== 0 && replica) rebuild ??= `the file references of ${names} may read differently with the new type (replica: refilled by a resync)`;
+    else if (n === undefined) refuse.push({ op: "refuse", table, field: refsMayDiffer[0]!, reason: `the file references of ${names} may read differently with the new type and the table has more than ${VARIANT_CHECK_MAX_ROWS} documents, too many to check while deploying (add a new field for the v.file() values instead)` });
     else if (n) refuse.push({ op: "refuse", table, field: refsMayDiffer[0]!, reason: `${n} document(s) hold text in ${names} that is a v.file() reference with one of the two types and not with the other, so the files' reference counts would be wrong (add a new field for the v.file() values, or rewrite those documents first)` });
   }
 
