@@ -1,6 +1,6 @@
 // Test-only functions (not part of the app).
 import { v } from "@freecorps/ember-server";
-import { mutation } from "../ember/_generated/server";
+import { mutation, query } from "../ember/_generated/server";
 
 /** An upload as the app would have left it after a lost job: `processing`, and no job scheduled for it. */
 export const insertStuck = mutation({
@@ -25,6 +25,9 @@ export const clearUploads = mutation({
     for (const u of ctx.db.query("uploads").collect()) ctx.db.delete(u._id);
   },
 });
+
+/** What the daily cron wrote. */
+export const totals = query({ args: {}, handler: (ctx) => ctx.db.query("uploadTotals").collect() });
 
 /** Issues one Auth command (#235): the shard's alarm sends it to the Auth DO (singletons.test.ts). */
 export const renameUser = mutation({

@@ -1,12 +1,13 @@
 // The whole pipeline on workerd: Better Auth sign-up (Auth Durable Object) → a JWT → `ctx.auth` in functions →
 // an upload through the files endpoints (R2 binding, proxy mode as in `ember dev`) → a scheduled job that reads the
-// file and writes its metadata → the live query that shows the result. Plus the cron that rescues a stuck upload.
-import { env, evictDurableObject, runDurableObjectAlarm } from "cloudflare:test";
+// file and writes its metadata → the live query that shows the result. Plus the due index that takes up a stuck upload
+// (a job-tied lease, retries, parking, the operator's retry) and the daily cron.
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { EmberError, unsafeRef, type EmberClient } from "@freecorps/ember-client";
 import { selfFetch, testClient, watch } from "@freecorps/ember-example-testing";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../ember/_generated/api";
-import { STUCK_AFTER_MS } from "../ember/files";
+import { STUCK_AFTER_MS } from "../ember/schema";
 import { createAuth } from "../web/src/auth";
 import { clock } from "./worker";
 
@@ -143,30 +144,149 @@ describe("multipart round trips", () => {
   });
 });
 
-describe("the cron", () => {
-  it("schedules the job again for an upload stuck in `processing`", async () => {
-    const ana = await signUp("Ana");
-    // Upload the bytes, but record the upload as the app would after a lost job: `processing`, created long ago,
-    // with no job scheduled (a test-only mutation: `save` always schedules one).
-    const { storageId } = await ana.client.files.upload(new Blob(["rescued by the cron"], { type: "text/plain" }), { mutation: api.files.generateUploadUrl, fetch: selfFetch });
-    // `_creationTime` never goes below the table's newest document, nor backwards inside one engine: empty the table
-    // and restart the shard's engine before moving the clock back.
-    await ana.client.mutation(unsafeRef<"mutation">("testing:clearUploads"), {});
-    await evictDurableObject(shard());
-    clock.skew = -(STUCK_AFTER_MS + 60_000);
-    const stuck = await ana.client.mutation(unsafeRef<"mutation">("testing:insertStuck"), { storageId, name: "stuck.txt" });
+/** Empties the table and restarts the shard: `_creationTime` never goes below a table's newest document, nor backwards in one engine. */
+async function startOver(client: EmberClient) {
+  await client.mutation(unsafeRef<"mutation">("testing:clearUploads"), {});
+  await evictDurableObject(shard());
+}
+
+describe("the due index", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
     clock.skew = 0;
-    expect(await shard().inspect()).toMatchObject({ jobs: [] });
-    expect((await ana.client.query(api.files.list, {}))[0]).toMatchObject({ _id: stuck, status: "processing" });
+  });
+  type Rows = Array<{ _id: string; status: string; meta?: unknown; error?: string }>;
+  const listed = async (client: EmberClient): Promise<Rows> => await client.query(api.files.list, {});
+  const statusOf = async (client: EmberClient, id: string) => (await listed(client)).find((u) => u._id === id)?.status;
+  /** `uploads.by_status` in the shard's own counters. */
+  const due = async () => (await shard().inspect()).due.find((d) => d.table === "uploads")!;
+  /** The processing jobs of an upload, oldest first (finished ones are kept). */
+  const jobsOf = (id: string) =>
+    runInDurableObject(shard(), (_i, state) => state.storage.sql.exec<{ state: string; attempts: number }>("SELECT state, attempts FROM _jobs WHERE fn = 'files:process' AND args LIKE ? ORDER BY id", `%${id}%`).toArray());
+  const admin = async <T,>(path: string, body?: unknown) => {
+    const res = await SELF.fetch(`http://x/api/_ember/${path}`, { method: body ? "POST" : "GET", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { value: T }).value;
+  };
+  /** An upload as a lost job leaves it: the bytes in R2, the row `processing` and created `age` ms ago, no job. */
+  async function stuck(client: EmberClient, text: string, age = STUCK_AFTER_MS + 60_000) {
+    const { storageId } = await client.files.upload(new Blob([text], { type: "text/plain" }), { mutation: api.files.generateUploadUrl, fetch: selfFetch });
+    clock.skew = -age;
+    const id = await client.mutation(unsafeRef<"mutation">("testing:insertStuck"), { storageId, name: "stuck.txt" });
+    clock.skew = 0;
+    return id as string;
+  }
+  /** Every R2 binding of this isolate, the shard's included. */
+  const r2 = Object.getPrototypeOf(env.EMBER_FILES) as R2Bucket;
+  // The shard's alarm is the platform's: these tests wait for what it does and never run it themselves.
+  const poll = { timeout: 15_000, interval: 20 };
 
-    // A tick of the System Durable Object at a "*/5" minute dispatches `retry-stuck-uploads` to the shard.
+  it("takes up an upload stuck in `processing`, once", async () => {
+    const ana = await signUp("Ana");
+    await startOver(ana.client);
+    const id = await stuck(ana.client, "rescued by its due index");
+    await expect.poll(() => statusOf(ana.client, id), poll).toBe("ready");
+    expect((await listed(ana.client))[0]).toMatchObject({ _id: id, meta: { kind: "text", lines: 1, words: 5 } });
+    expect(await jobsOf(id)).toMatchObject([{ state: "success" }]);
+    await expect.poll(due, poll).toMatchObject({ next: null, delivered: 1, leased: 0, retrying: 0, parked: 0 });
+    ana.client.close();
+  });
+
+  it("leaves alone an upload whose own job finished in time", async () => {
+    const ana = await signUp("Ana");
+    await startOver(ana.client);
+    const { storageId } = await ana.client.files.upload(new Blob(["in time"], { type: "text/plain" }), { mutation: api.files.generateUploadUrl, fetch: selfFetch });
+    // Both are due 2 s from now. The first has its job; the second lost it.
+    clock.skew = -(STUCK_AFTER_MS - 2_000);
+    const saved = (await ana.client.mutation(api.files.save, { storageId: storageId as never, name: "saved.txt" })) as string;
+    await expect.poll(() => statusOf(ana.client, saved), poll).toBe("ready");
+    const lost = await stuck(ana.client, "lost", STUCK_AFTER_MS - 2_000);
+    expect(await statusOf(ana.client, lost)).toBe("processing");
+    await expect.poll(() => statusOf(ana.client, lost), poll).toBe("ready");
+    expect([await jobsOf(saved), await jobsOf(lost)]).toMatchObject([[{ state: "success" }], [{ state: "success" }]]);
+    await expect.poll(due, poll).toMatchObject({ next: null, delivered: 1, leased: 0 });
+    ana.client.close();
+  });
+
+  it("does not deliver it again while its job runs", async () => {
+    const ana = await signUp("Ana");
+    await startOver(ana.client);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const get = r2.get;
+    vi.spyOn(r2, "get").mockImplementation(async function (this: R2Bucket, ...a: Parameters<typeof get>) {
+      await held;
+      return get.apply(this, a);
+    } as typeof get);
+    const id = await stuck(ana.client, "slow");
+    await expect.poll(due, poll).toMatchObject({ leased: 1, next: null });
+    await new Promise((r) => setTimeout(r, 500)); // Far past the retry's backoff (20 to 100 ms here).
+    expect(await due()).toMatchObject({ leased: 1, delivered: 1 });
+    release();
+    await expect.poll(() => statusOf(ana.client, id), poll).toBe("ready");
+    expect(await jobsOf(id)).toHaveLength(1);
+    await expect.poll(due, poll).toMatchObject({ leased: 0, delivered: 1 });
+    ana.client.close();
+  });
+
+  it("a shard that dies in the middle of the job runs the same job again, under the same lease", async () => {
+    const ana = await signUp("Ana");
+    await startOver(ana.client);
+    const get = vi.spyOn(r2, "get").mockImplementationOnce((() => new Promise(() => {})) as never); // The first read never answers.
+    const id = await stuck(ana.client, "survives");
+    await expect.poll(() => get.mock.calls.length, poll).toBe(1);
+    expect(await due()).toMatchObject({ leased: 1, delivered: 1 });
+    await runInDurableObject(shard(), (_i, state) => state.abort("killed by the test")).catch(() => {});
+    // The new object (its counters start with it) finds the lease and the job, and delivers nothing.
+    await expect.poll(() => due().catch(() => null), poll).toMatchObject({ leased: 1, delivered: 0, next: null });
+    expect(await jobsOf(id)).toMatchObject([{ state: "running" }]);
+    // A job cut off in the middle is given back after a while (the runtime's `RUNNING_RECOVERY_MS`): that time, now.
+    await runInDurableObject(shard(), async (_i, state) => {
+      state.storage.sql.exec("UPDATE _jobs SET run_at = ? WHERE state = 'running'", Date.now());
+      await state.storage.setAlarm(Date.now());
+    });
+    await expect.poll(() => statusOf(ana.client, id), poll).toBe("ready");
+    await expect.poll(due, poll).toMatchObject({ leased: 0, delivered: 0, next: null });
+    expect(await jobsOf(id)).toMatchObject([{ state: "success" }]);
+    ana.client.close();
+  });
+
+  it("a job that gives up gives the row back; the last attempt parks it, and `due/retry` brings it back", async () => {
+    const ana = await signUp("Ana");
+    await startOver(ana.client);
+    const outage = vi.spyOn(r2, "get").mockRejectedValue(new Error("R2 is down"));
+    const id = await stuck(ana.client, "after the outage");
+    await expect.poll(due, poll).toMatchObject({ parked: 1, leased: 0, retrying: 0, next: null });
+    // Three deliveries (the scheduler's `maxAttempts` in test/worker.ts), each a job that gave up after its own three.
+    expect(await jobsOf(id)).toMatchObject([1, 2, 3].map(() => ({ state: "failed", attempts: 3 })));
+    expect(await statusOf(ana.client, id)).toBe("processing"); // Not `failed`: nothing is wrong with the file.
+    const parked = await admin<{ rows: unknown[] }>(`due/parked?shard=${SHARD}&table=uploads&index=by_status`);
+    expect(parked.rows).toMatchObject([{ id, attempts: 3, lastError: "left due after its lease" }]);
+
+    // R2 comes back. A parked row waits for the operator.
+    outage.mockRestore();
+    await new Promise((r) => setTimeout(r, 500));
+    expect(await jobsOf(id)).toHaveLength(3);
+    expect(await admin("due/retry", { shard: SHARD, table: "uploads", index: "by_status", ids: [id] })).toEqual({ retried: 1 });
+    await expect.poll(() => statusOf(ana.client, id), poll).toBe("ready");
+    await expect.poll(due, poll).toMatchObject({ parked: 0, leased: 0, next: null });
+    ana.client.close();
+  });
+});
+
+describe("the cron", () => {
+  it("counts the uploads of the whole app once a day", async () => {
+    const ana = await signUp("Ana");
+    await startOver(ana.client);
+    await upload(ana.client, "counted", "counted.txt", "text/plain");
+    await until(() => ana.client.query(api.files.list, {}), (rows) => rows[0]?.status === "ready");
+    // A tick of the System Durable Object at midnight UTC dispatches `count-uploads` to the shard.
     const system = env.SYSTEM.get(env.SYSTEM.idFromName("system"));
-    const tickAt = Math.floor(Date.now() / 300_000) * 300_000;
-    const tick = await system.tick(tickAt);
-    expect(tick.dispatched.map((d: { name: string }) => d.name)).toContain("retry-stuck-uploads");
-
-    const rescued = await until(() => ana.client.query(api.files.list, {}), (rows) => rows[0]?.status === "ready");
-    expect(rescued[0]).toMatchObject({ _id: stuck, meta: { kind: "text", lines: 1, words: 4 } });
+    const tick = await system.tick(Math.floor(Date.now() / 86_400_000) * 86_400_000);
+    expect(tick.dispatched.map((d: { name: string }) => d.name)).toContain("count-uploads");
+    const totals = () => runInDurableObject(shard(), (_i, state) => state.storage.sql.exec("SELECT * FROM _jobs WHERE fn = 'files:countUploads' AND state = 'success'").toArray().length);
+    await until(totals, (n) => n === 1);
+    expect(await ana.client.query(unsafeRef<"query">("testing:totals"), {})).toMatchObject([{ day: new Date().toISOString().slice(0, 10), processing: 0, ready: 1, failed: 0 }]);
     ana.client.close();
   });
 });
