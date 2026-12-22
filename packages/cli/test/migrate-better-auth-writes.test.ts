@@ -1,7 +1,7 @@
 // `ember migrate convex` and the writes of `@convex-dev/better-auth`'s adapter (#238, docs/design/auth-commands.md §13):
 // where Convex's component and a command differ, the converted app does the same, throws, or the call is left to a person.
 // The plain conversions are in migrate-better-auth.test.ts.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -65,13 +65,14 @@ describe("updateOne on a missing row threw, up to 0.12.7 of the component", () =
   it("the version: what is installed and what the lockfile has, else the range; anything unknown is an older one", () => {
     const dir = mkdtempSync(join(tmpdir(), "ember-version-"));
     let n = 0;
-    const threw = (files: Record<string, string>) => {
+    const threw = (files: Record<string, string>, more?: (at: string) => void) => {
       const at = join(dir, String(n++));
       for (const [f, text] of Object.entries({ ".git": "", ...files })) {
         mkdirSync(join(at, f, ".."), { recursive: true });
         writeFileSync(join(at, f), text);
       }
       mkdirSync(join(at, "app", "convex"), { recursive: true });
+      more?.(at);
       return updateOneThrew(join(at, "app", "convex"));
     };
     const range = (x: string) => ({ "app/package.json": JSON.stringify({ dependencies: { "@convex-dev/better-auth": x } }) });
@@ -95,6 +96,15 @@ describe("updateOne on a missing row threw, up to 0.12.7 of the component", () =
         expect(threw({ ...installed("0.13.1"), ...lock }), Object.keys(lock)[0]).toBe(true);
       }
       expect(threw({ ...range("^0.13.0"), "bun.lockb": "x" })).toBe(true);
+      // A lockfile that is there and cannot be read does not say, whatever the range, what is installed or another lockfile has.
+      const newer = { ...range("^0.13.0"), ...installed("0.13.1"), ...locks("0.13.1")[0] };
+      expect(threw(newer)).toBe(false);
+      for (const f of ["package-lock.json", "yarn.lock"]) {
+        expect(threw(newer, (at) => mkdirSync(join(at, f))), `${f}, a directory`).toBe(true);
+        expect(threw(newer, (at) => symlinkSync(join(at, "nowhere"), join(at, f))), `${f}, a broken link`).toBe(true);
+      }
+      // Root reads a file whatever its mode.
+      if (process.getuid?.() !== 0) expect(threw(newer, (at) => chmodSync(join(at, "bun.lock"), 0))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

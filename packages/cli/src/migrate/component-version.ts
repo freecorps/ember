@@ -2,7 +2,7 @@
 // (which undid the mutation); from 0.13.0 it answers null (`create-api.ts` of each release). `deleteOne` did nothing then in
 // every release.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const PKG = "@convex-dev/better-auth";
@@ -20,6 +20,18 @@ const answersNull = (version: string): boolean => {
   const m = /^(?:\^|~|>=|=|v)?\s*(\d+)\.(\d+)(?:\.(?:\d+|x|\*))?$/.exec(version.trim());
   return !!m && (Number(m[1]) > 0 || Number(m[2]) >= 13);
 };
+
+/** The versions a lockfile has, `unknown` when it does not say or cannot be read; undefined when there is no such file. */
+function lockedIn(file: string, re: RegExp): string[] | undefined {
+  try {
+    // Not `existsSync`, which answers false for a link to nothing: there is a lockfile, and nobody can say what it has.
+    if (!lstatSync(file, { throwIfNoEntry: false })) return undefined;
+    const found = [...readFileSync(file, "utf8").matchAll(re)].map((m) => m[1]!);
+    return found.length ? found : ["unknown"];
+  } catch {
+    return ["unknown"];
+  }
+}
 
 /**
  * Whether `updateOne` on a missing row threw in the version this app has: true unless every sign of the version (what is
@@ -39,11 +51,9 @@ export function updateOneThrew(src: string): boolean {
   for (let dir = resolve(src), up = ""; dir !== up; up = dir, dir = dirname(dir)) {
     const module = join(dir, "node_modules", PKG, "package.json");
     if (installed === undefined && existsSync(module)) installed = String(json(module).version);
-    const locks = LOCKS.filter(([f]) => existsSync(join(dir, f)));
-    if (!locked && locks.length) {
-      const found = locks.map(([f, re]) => [...readFileSync(join(dir, f), "utf8").matchAll(re)].map((m) => m[1]!));
-      // A lockfile without it is not this app's, or cannot be read.
-      locked = found.flatMap((v) => (v.length ? v : ["unknown"]));
+    if (!locked) {
+      const found = LOCKS.flatMap(([f, re]) => lockedIn(join(dir, f), re) ?? []);
+      if (found.length) locked = found;
     }
     if (range === undefined && existsSync(join(dir, "package.json"))) {
       const pkg = json(join(dir, "package.json"));
