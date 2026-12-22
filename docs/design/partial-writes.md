@@ -238,10 +238,26 @@ tables, by the same rules: opened before the first write, closed as the last sta
 one write lost its transaction instead. It creates its tables when the opening finds them missing and does not remember it, because Better
 Auth's own transaction can roll them back; the Auth object also creates them when it starts, so a hook runs no DDL.
 
-**These objects do not stop when they find a stored guard; they log it and go on.** §5 stops a shard because its operator has two ways
-out. Here there is none: `ember restore` reaches app shards only, and a stopped Auth object, catalog or System locks out everybody.
-What they hold is mostly rebuilt or asked for again by their own repair paths (above). The log line is the only trace, since the next
-guarded transaction closes the stored guard.
+**The Auth object, the catalog and System do not stop when they find a stored guard.** §5 stops a shard because its operator has two
+ways out. Here there is none: `ember restore` reaches app shards only, and a stopped Auth object, catalog or System locks out everybody.
+What they hold is mostly rebuilt or asked for again by their own repair paths (above).
+
+**What they found stays recorded.** The next guarded transaction would close the stored guard, so the start turns it into a row of
+`_ember_guard` whose `one` is the time it was found (one statement: a kill cannot split it). No transaction touches that row. Every start
+logs it again, and no command removes it: it goes when the object's storage does. A start that cannot record it logs that and goes on.
+It is reported as `savedHalfway: { first, last, times }` where a status was already asked:
+
+| Object | Where |
+|---|---|
+| Auth object, each Auth shard | `GET auth/status`; `ember keys status`, `ember auth shards status` |
+| Catalog root | `GET shards/migration`; `ember shards directory status` |
+| Catalog bucket | `GET shards/buckets` (no command prints it) |
+| System | the log only: its one read is the list of crons, with no place for a field about the object |
+
+**The Key Transparency witness fails closed.** It exists to vouch for what it saw, and half a commit (the log's size without its
+entities) could make it cosign what it should refuse. It locks nobody out of the app; it only withholds a signature. So
+`sqlWitnessStorage` throws `KtWitnessStorageRefused { half-saved }` at every start, and records nothing, so the evidence stays. The way
+out needs no command: the operator restores that storage or starts another witness (`packages/e2ee/README.md`, "A witness saved halfway").
 
 **What can switch it off.** `PRAGMA foreign_keys = OFF`, and `PRAGMA defer_foreign_keys = OFF`, which clears an open violation: a
 cut transaction then commits (checked on Miniflare). No package uses either today. The boot refuses to serve if `foreign_keys`

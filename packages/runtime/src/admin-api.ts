@@ -1007,6 +1007,7 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
     moved: gm.moved,
     losses: root?.root === "decided" ? (root.losses ?? null) : null,
     ...(root?.root === "decided" ? { restoresLost: root.restoresLost === true } : {}),
+    ...(root?.savedHalfway ? { savedHalfway: root.savedHalfway } : {}),
     ...(mismatch ? { mismatch } : {}),
     ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
     ...(root && dirLayoutOf(deps.env)?.born && !gm.moved && gm.maxRowid > 0 ? { note: "the layout secret says born bucketed, but global:main holds a legacy catalog: run `ember shards directory migrate`" } : {}),
@@ -1745,9 +1746,10 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     try {
       // Called on the hook (never detached): an implementation may read `this`.
       const s = await auth.status(deps.env);
-      // Worker refresh's fields (#217 b5), what `ember deploy` checks a claimsVersion bump against; nothing else.
+      // Worker refresh's fields (#217 b5), what `ember deploy` checks a claimsVersion bump against, and a transaction saved halfway (#493); nothing else.
       const refresh = {
         ...(typeof s.claimsVersion === "object" && s.claimsVersion !== null ? { claimsVersion: s.claimsVersion } : {}),
+        ...(typeof s.savedHalfway === "object" && s.savedHalfway !== null ? { savedHalfway: s.savedHalfway } : {}),
         ...(typeof s.sessions === "number" ? { sessions: s.sessions } : {}),
         ...(typeof s.reconfirmRate === "number" ? { reconfirmRate: s.reconfirmRate } : {}),
         ...(typeof s.beyondSupportedScale === "boolean" ? { beyondSupportedScale: s.beyondSupportedScale } : {}),

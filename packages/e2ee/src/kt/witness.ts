@@ -89,11 +89,11 @@
  * with another's) is `KtSplitViewDetected` at once; honest witnesses one or two epochs apart are reconciled by
  * consistency proofs from the log (`getConsistency`).
  */
-import { guarded } from "@freecorps/ember-server/turn-guard";
+import { guarded, isSavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { idFits } from "../codec.ts";
 import { constantTimeEqual, hex, utf8, type Bytes } from "../crypto/bytes.ts";
-import { fail, invalidInput, isOwnErrorCode, ktSplitView, ktSuperseded, ktUnauthenticated, ktWitness, type KtUnauthenticatedReason } from "../errors.ts";
+import { fail, invalidInput, isOwnErrorCode, ktSplitView, ktSuperseded, ktUnauthenticated, ktWitness, ktWitnessStorage, type KtUnauthenticatedReason } from "../errors.ts";
 import { parseSigchainLink, signingKeyId, type SigchainCheckpoint, type SigchainName, type UserEvent } from "../sigchain.ts";
 import { isKtLogIdShape, KT_LIMITS, KT_WITNESS_MAX_BODY_BYTES, ktCheckStep, ktLinkCost, ktPolicyMismatch, ktWitnessPolicy, logNamespace, type KtStepPolicy, type KtSubmission, type KtSubmittedUpdate, type KtWitnessPolicy } from "./core.ts";
 import { emptyFrontier, frontierAppend, frontierRoot, isFrontier, merkleEmptyRoot, verifyMerkleConsistency, type MerkleFrontier } from "./merkle.ts";
@@ -285,9 +285,12 @@ export interface WitnessSql {
 /**
  * Storage over a Durable Object's SQLite: `sqlWitnessStorage(ctx.storage.sql, (fn) => ctx.storage.transactionSync(fn))`.
  * Six tables (`kt_w_*`, `kt_w_meta` holding the policy's revision), created on first use; the commit runs in one synchronous transaction (a Durable Object runs
- * one at a time, so the reads it compares against are the current rows).
+ * one at a time, so the reads it compares against are the current rows). Throws `KtWitnessStorageRefused { half-saved }`,
+ * and at every later call, when a commit of this database was saved halfway (the object was stopped while it ran): half
+ * a commit could make it cosign what it should refuse. What to do then: the README, "A witness saved halfway".
  */
 export function sqlWitnessStorage(storage: WitnessSql, tx: <T>(fn: () => T) => T): WitnessStorage {
+  if (isSavedHalfway(storage)) throw ktWitnessStorage("half-saved");
   const { sql, transaction } = guarded({ sql: storage, transactionSync: tx }, "the Key Transparency witness");
   sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_logs (log_id TEXT PRIMARY KEY, tree_size INTEGER NOT NULL, json TEXT NOT NULL)`);
   sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_entities (k TEXT PRIMARY KEY, json TEXT NOT NULL)`);

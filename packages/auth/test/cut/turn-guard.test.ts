@@ -2,7 +2,8 @@
 // boot, its keys, the directory of an Auth shard, and the commands, each stopped at every one of its
 // writes as a kill by the memory limit would. The same sweep without the guard must fail. (Better Auth's own writes run in
 // `storage.transaction`, which needs no guard; the objects of the runtime: packages/runtime/test/turn-guard-objects.test.ts.)
-import { env } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { GUARD_OPEN } from "@freecorps/ember-server/turn-guard";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { freshOf, sweepObject, type OwnTurn } from "../../../runtime/test/cut-objects.ts";
 import type { DeferredAuthClass } from "../../src/worker.ts";
@@ -46,6 +47,32 @@ const turns: Record<string, OwnTurn> = {
     run: async (_i, s) => expect(await (await booted(authOn(auth, s))).applyCommands("org:a", [{ id: "c1", model: "nope", op: "create", where: [], data: {}, createdAt: Date.now() }])).toMatchObject([{ ok: false }]),
   },
 };
+
+it("a transaction of the Auth object saved halfway: it goes on, and its status says so from then on (#493)", async () => {
+  const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const stub = box();
+  const run = <T>(fn: (s: DurableObjectState) => T | Promise<T>) => runInDurableObject(stub(), (_i, s) => fn(s));
+  const from = Date.now();
+  await run(async (s) => {
+    expect(await (await booted(authOn(auth, s))).authStatus()).not.toHaveProperty("savedHalfway");
+    s.storage.sql.exec(GUARD_OPEN);
+    s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF"); // forgets the violation, as nothing should
+  });
+  let first: unknown;
+  for (let i = 0; i < 2; i++) {
+    await evictDurableObject(stub());
+    await run(async (s) => {
+      const a = await booted(authOn(auth, s));
+      const { savedHalfway } = await a.authStatus();
+      expect(savedHalfway).toMatchObject({ times: 1 });
+      expect(savedHalfway!.first).toBeGreaterThanOrEqual(from);
+      expect(savedHalfway).toEqual((first ??= savedHalfway));
+      await a.rotateJwks(); // a guarded transaction, which clears the mark
+    });
+  }
+  expect(quiet.mock.calls.filter((c) => /a transaction of the Auth object was saved halfway/.test(String(c[0])))).toHaveLength(2);
+  quiet.mockRestore();
+});
 
 describe("a turn of the Auth object, stopped at every one of its writes", () => {
   const quiet = [vi.spyOn(console, "error"), vi.spyOn(console, "warn")].map((m) => m.mockImplementation(() => undefined));

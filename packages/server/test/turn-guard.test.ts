@@ -3,7 +3,7 @@
 // to, halfway. Stopped turns of the real objects: packages/runtime/test/turn-guard-objects.test.ts.
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { guarded, GUARD_CLOSE, GUARD_DDL, GUARD_OPEN } from "../src/turn-guard.ts";
+import { guarded, GUARD_CLOSE, GUARD_DDL, GUARD_OPEN, isSavedHalfway, type SavedHalfway } from "../src/turn-guard.ts";
 
 /** A Durable Object's storage: `transactionSync` nests as savepoints. */
 function storage(db = new DatabaseSync(":memory:")) {
@@ -37,7 +37,7 @@ function storage(db = new DatabaseSync(":memory:")) {
     },
   };
 }
-const of = (s: ReturnType<typeof storage>) => guarded(s as never, "the test") as unknown as { sql: { exec(q: string, ...p: unknown[]): { toArray(): Record<string, unknown>[] } }; transaction<T>(fn: () => T): T };
+const of = (s: ReturnType<typeof storage>) => guarded(s as never, "the test") as unknown as { sql: { exec(q: string, ...p: unknown[]): { toArray(): Record<string, unknown>[] } }; transaction<T>(fn: () => T): T; savedHalfway: SavedHalfway | null };
 const A = "INSERT INTO t VALUES ('a')";
 const B = "INSERT INTO t VALUES ('b')";
 const made = () => {
@@ -58,7 +58,10 @@ const commits = (s: ReturnType<typeof storage>) => {
   return true;
 };
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe("guarded", () => {
   it("SQLite refuses the transaction from before its first write to after its last", () => {
@@ -143,19 +146,55 @@ describe("guarded", () => {
     expect(rows(s)).toEqual(["b"]);
   });
 
-  it("a transaction saved halfway is logged at the next start, once, and the object goes on", () => {
-    const s = made();
+  /** A mark that a killed transaction left committed. */
+  const saveHalfway = (s: ReturnType<typeof storage>) => {
     s.db.exec("PRAGMA foreign_keys = OFF");
     s.db.exec(GUARD_DDL);
     s.db.exec("INSERT INTO _ember_guard VALUES (1, 1)");
     s.db.exec("PRAGMA foreign_keys = ON");
+  };
+
+  it("a transaction saved halfway stays recorded and is logged at every start, whatever is written later; the object goes on", () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 0, 1) });
+    const [first, last] = [Date.UTC(2026, 0, 1), Date.UTC(2026, 0, 3)];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const { sql, transaction } = of(s);
-    expect(error).toHaveBeenCalledOnce();
-    expect(String(error.mock.calls[0]![0])).toMatch(/a transaction of the test was saved halfway/);
-    transaction(() => sql.exec(A));
+    const s = made();
+    expect(of(s).savedHalfway).toBe(null);
+    expect(isSavedHalfway(s.sql)).toBe(false);
+    expect(error).not.toHaveBeenCalled();
+    saveHalfway(s);
+    expect(isSavedHalfway(s.sql)).toBe(true);
+    /** The object starts again: another storage over the same database. */
+    const start = () => {
+      error.mockClear();
+      const again = storage(s.db);
+      const g = of(again);
+      g.transaction(() => g.sql.exec(A));
+      return { found: g.savedHalfway, logged: error.mock.calls.map((c) => String(c[0])), still: isSavedHalfway(again.sql) };
+    };
+    const once = { found: { first, last: first, times: 1 }, logged: [expect.stringMatching(/a transaction of the test was saved halfway \(found 2026-01-01T00:00:00.000Z\): /)], still: true };
+    expect(start()).toEqual(once);
+    vi.setSystemTime(Date.UTC(2026, 0, 2));
+    expect(start()).toEqual(once);
+    vi.setSystemTime(last);
+    s.db.exec("PRAGMA foreign_keys = OFF; UPDATE _ember_guard SET open = 1 WHERE one = 1; PRAGMA foreign_keys = ON");
+    expect(start()).toEqual({ found: { first, last, times: 2 }, logged: [expect.stringMatching(/\(found 2026-01-03T00:00:00.000Z, 2 times since 2026-01-01T00:00:00.000Z\)/)], still: true });
+    expect(rows(s)).toEqual(["a", "a", "a"]);
+  });
+
+  it("an object that cannot record what it found says so and goes on", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const s = made();
+    saveHalfway(s);
+    const { exec } = s.sql;
+    s.sql.exec = (q, ...p) => {
+      if (q.startsWith("UPDATE OR REPLACE")) throw new Error("disk I/O error");
+      return exec(q, ...p);
+    };
+    const g = of(s);
+    expect(g.savedHalfway).toMatchObject({ times: 1 });
+    expect(error.mock.calls.map((c) => String(c[0]))).toEqual([expect.stringMatching(/the test could not read or record/), expect.stringMatching(/was saved halfway \(found /)]);
+    g.transaction(() => g.sql.exec(A));
     expect(rows(s)).toEqual(["a"]);
-    of(storage(s.db));
-    expect(error).toHaveBeenCalledOnce();
   });
 });

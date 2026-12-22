@@ -10,7 +10,7 @@
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
 import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirGen, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirGen, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
-import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
+import { guarded, type GuardedStorage, type SavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { isValidShardName } from "./config.ts";
 import { Admission, shedRecord, watchFire, watchStart, watchTouch, WATCH_PERIOD_MS, type AdmitClass, type ShedRow } from "./directory-recovery.ts";
 
@@ -505,6 +505,8 @@ export interface DirBucketStatus {
   /** The bucket's database size (bytes): its share of the 70% alert is `bytes / (0.7 × 10 GB)`. */
   bytes: number;
   shed: ShedRow[];
+  /** Transactions of the bucket found saved halfway (docs/design/partial-writes.md §4). Absent: none. */
+  savedHalfway?: SavedHalfway;
 }
 
 export class DirBucket extends DirectoryObject {
@@ -621,6 +623,7 @@ export class DirBucket extends DirectoryObject {
         legacy: count("SELECT COALESCE(SUM(n), 0) AS n FROM _ember_dir_origin_counts WHERE origin = 'legacy'"),
         bytes: this.db.sql.databaseSize,
         shed: this.shedRows(),
+        ...(this.db.savedHalfway ? { savedHalfway: this.db.savedHalfway } : {}),
       },
       alarmAt: this.watchAlarmAt(now),
     };
@@ -1248,12 +1251,14 @@ export interface DirOccupyArgs {
  * The root's admin read (§4.5, Y1), which never decides and never writes: "no root" for empty storage, "pending" while
  * its boot check has not decided, with `mismatch` (§4.5) when the records a reset could re-adopt disagree (every call is
  * refused, and the next deciding call decides again). `state` is the record's (§9.1); `losses` the loss counters, rows
- * and pending references, null when the root never held one; `restoresLost` (§4.5, m3) a reset lost its restore records.
+ * and pending references, null when the root never held one; `restoresLost` (§4.5, m3) a reset lost its restore records;
+ * `savedHalfway`, transactions of the root found saved halfway (docs/design/partial-writes.md §4).
  */
-export type DirRootStatus =
+export type DirRootStatus = { savedHalfway?: SavedHalfway } & (
   | { root: "none" }
   | { root: "pending"; dirDoId: string; mismatch?: string }
-  | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number; state?: DirState | null; losses?: DirLossFacts | null; restoresLost?: boolean };
+  | { root: "decided"; dirDoId: string; record: DirLayoutRecord | null; occupied: number; state?: DirState | null; losses?: DirLossFacts | null; restoresLost?: boolean }
+);
 
 /** A deciding caller of the root (§4.5, Y1) and the evidence it carries: the identity it remembers, its layout. */
 export type RootCaller =
@@ -1883,6 +1888,10 @@ export class DirRoot extends DirectoryObject {
 
   /** An admin read (Y1): never creates the root and never decides; a pending root answers "pending". */
   status(): DirRootStatus {
+    return { ...this.rootStatus(), ...(this.db.savedHalfway ? { savedHalfway: this.db.savedHalfway } : {}) };
+  }
+
+  private rootStatus(): DirRootStatus {
     if (!this.persisted) return { root: "none" };
     if (this.meta("boot_check") === "pending") {
       const m = this.mismatchFacts();

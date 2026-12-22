@@ -226,6 +226,9 @@ export type KtUnauthenticatedReason = (typeof KT_UNAUTHENTICATED_REASONS)[number
  */
 export const KT_WITNESS_REASONS = ["none", "stale", "unavailable", "confirm"] as const;
 export type KtWitnessReason = (typeof KT_WITNESS_REASONS)[number];
+/** Why a witness refuses its own storage: `half-saved`, a commit of it was saved halfway (the object was stopped while it ran). */
+export const KT_WITNESS_STORAGE_REASONS = ["half-saved"] as const;
+export type KtWitnessStorageReason = (typeof KT_WITNESS_STORAGE_REASONS)[number];
 /**
  * Why the client plugin (PR 5) refused: `locked`, no keys (the client is locked, signed out, or never unlocked);
  * `cancelled`, a `lock()` (or sign-out) came while the operation was in flight, and its result was discarded;
@@ -393,6 +396,11 @@ export const e2eeErrors = defineErrors({
     data: v.object({ reason: label }),
     message: "e2ee: key transparency witness required",
   },
+  /** Key Transparency: the witness's own storage cannot be trusted (`KT_WITNESS_STORAGE_REASONS`), so it vouches for nothing. */
+  KtWitnessStorageRefused: {
+    data: v.object({ reason: label }),
+    message: "e2ee: the witness's storage holds a commit saved halfway, so this witness vouches for nothing: restore the storage to before it, or start another witness",
+  },
 });
 
 /** Codes of every error of this package. */
@@ -462,6 +470,7 @@ const RULES: { readonly [K in E2eeErrorCode]: Readonly<Record<string, FieldRule>
   KtSupersededKeyError: { reason: KT_SUPERSEDED_REASONS },
   KtUnauthenticatedHeadError: { reason: KT_UNAUTHENTICATED_REASONS },
   KtWitnessRequired: { reason: KT_WITNESS_REASONS },
+  KtWitnessStorageRefused: { reason: KT_WITNESS_STORAGE_REASONS },
 };
 /** The fields `data` must have (the non-optional fields of each error's validator). */
 const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
@@ -486,6 +495,7 @@ const REQUIRED: { readonly [K in E2eeErrorCode]: readonly string[] } = {
   KtSupersededKeyError: ["reason"],
   KtUnauthenticatedHeadError: ["reason"],
   KtWitnessRequired: ["reason"],
+  KtWitnessStorageRefused: ["reason"],
 };
 const isSize = (n: unknown): boolean => n === undefined || (typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
 
@@ -567,6 +577,7 @@ export const ktSplitView = (reason: KtSplitViewReason): AppError => fail("KtSpli
 export const ktSuperseded = (reason: KtSupersededReason): AppError => fail("KtSupersededKeyError", { reason });
 export const ktUnauthenticated = (reason: KtUnauthenticatedReason): AppError => fail("KtUnauthenticatedHeadError", { reason });
 export const ktWitness = (reason: KtWitnessReason): AppError => fail("KtWitnessRequired", { reason });
+export const ktWitnessStorage = (reason: KtWitnessStorageReason): AppError => fail("KtWitnessStorageRefused", { reason });
 export const pairingFailed = (reason: E2eePairingReason): AppError => fail("E2eePairingFailed", { reason });
 export const backupInvalid = (reason: E2eeBackupReason): AppError => fail("E2eeBackupInvalid", { reason });
 export const locked = (reason: E2eeLockedReason): AppError => fail("E2eeLocked", { reason });

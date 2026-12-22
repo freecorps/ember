@@ -1585,7 +1585,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         const r = this.#bootRecord;
         return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}) } as AuthKeyStatus;
       }
-      const status = await this.#keyStatus();
+      const { savedHalfway } = this.#db;
+      const status = { ...(await this.#keyStatus()), ...(savedHalfway ? { savedHalfway } : {}) };
       if (typeof this.#shard !== "number") return status;
       const sql = this.#db.sql;
       const now = Date.now();

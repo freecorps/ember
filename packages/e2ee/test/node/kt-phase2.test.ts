@@ -13,7 +13,8 @@ import { linkRef, signingKeyId } from "../../src/sigchain.ts";
 import { KT_COSIG_MAX_AGE_MS, signWitnessCosig, verifyWitnessCosig } from "../../src/kt/sth.ts";
 import { verifyMerkleConsistency } from "../../src/kt/merkle.ts";
 import { verifyUserWithKt } from "../../src/kt/verify.ts";
-import { createReferenceWitness, memoryWitnessStorage, sqlWitnessStorage, witnessHttpHandler, type KeyTransparencyWitness, type WitnessSql } from "../../src/kt/witness.ts";
+import { guarded } from "@freecorps/ember-server/turn-guard";
+import { createReferenceWitness, httpWitness, memoryWitnessStorage, sqlWitnessStorage, witnessHttpHandler, type KeyTransparencyWitness, type WitnessSql } from "../../src/kt/witness.ts";
 
 const KT_WITNESS_MAX_BODY = 32 * 1024 * 1024;
 import { append, makeOrg, pub, signer } from "../chains.ts";
@@ -22,6 +23,7 @@ import { as, GLOBAL, ORG, relay, SECRET, world, type W } from "./kt-app.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 type Relay = { status: string; reason?: string; witnessSize?: number; retryAt?: number; policyRevision?: number; policyReadAt?: number } | null;
@@ -110,8 +112,8 @@ describe("the witness's own storage (SQLite): policy revision and cosignatures s
       const storage = sqlWitnessStorage(cutting, tx);
       const w = createReferenceWitness({ storage, now: () => T0, idpKeys, witnessId: "w1", witnessKey: signer(wk) });
       await w.policy!();
-      // The first three are the guard's.
-      left = at + 3;
+      // The first one opens the guard.
+      left = at + 1;
       const done = await w.submitCosigned!(log.submission(0)!).then(
         () => true,
         (e: Error) => (expect(e.message).toBe("killed"), false),
@@ -122,6 +124,36 @@ describe("the witness's own storage (SQLite): policy revision and cosignatures s
       cuts++;
     }
     expect(cuts).toBeGreaterThan(3);
+  });
+
+  it("a commit saved halfway: the witness refuses its storage at every start, its answers stop, and a new one admits the log from the start (#493)", async () => {
+    const ana = ktUser("ana");
+    const bea = ktUser("bea");
+    const log = newLog("users").setLinks("user", "ana", 1, ana.chain).setLinks("user", "bea", 1, bea.chain);
+    log.publish([{ chain: "user", entity: "ana" }], T0);
+    const old = sqlite();
+    const mk = ({ sql, tx }: ReturnType<typeof sqlite>) => createReferenceWitness({ storage: sqlWitnessStorage(sql, tx), now: () => T0 + 1000, idpKeys });
+    await mk(old).submit(log.submission(0)!);
+    // Half a commit: the log's new head without its entities, and the guard's mark.
+    old.sql.exec("PRAGMA foreign_keys = OFF");
+    old.sql.exec("UPDATE kt_w_logs SET tree_size = 2");
+    old.sql.exec("UPDATE _ember_guard SET open = 1 WHERE one = 1");
+    old.sql.exec("PRAGMA foreign_keys = ON");
+    const refused = expect.objectContaining({ code: "KtWitnessStorageRefused", data: { reason: "half-saved" }, message: expect.stringContaining("start another witness") });
+    for (let i = 0; i < 2; i++) expect(() => mk(old)).toThrow(refused);
+    // Also when the rest of its Durable Object uses the guard, which turns the mark into its record.
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    guarded({ sql: old.sql, transactionSync: old.tx }, "the test");
+    expect(() => mk(old)).toThrow(refused);
+    // Its clients see a witness that does not answer.
+    const down = httpWitness("https://w.test", { fetch: async (u, init) => witnessHttpHandler(mk(old), { allowAnySubmitter: true })(new Request(u, init)) });
+    await expect(down.highest("users")).rejects.toMatchObject({ code: "KtWitnessRequired", data: { reason: "unavailable" } });
+
+    log.publish([{ chain: "user", entity: "bea" }], T0 + 500);
+    const fresh = mk(sqlite());
+    expect(await fresh.highest("users")).toBe(null);
+    const whole = log.submission(0)!;
+    expect(await fresh.submit(whole)).toEqual(whole.sth);
   });
 });
 

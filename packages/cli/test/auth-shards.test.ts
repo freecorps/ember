@@ -93,5 +93,8 @@ describe("ember auth shards status", () => {
     const idle: AuthShardsStatus = { ...base, authInbox: { ...base.authInbox!, notSyncing: ["org:z"] } };
     expect(formatAuthShards(idle).split("\n").at(-1)).toBe("NOT SYNCING app shard org:z: it answered without profile sync's inbox (its stuck users are not counted)");
     expect([base, budget, idle].map(authShardsExitCode)).toEqual([0, 1, 1]);
+    // A transaction of a shard saved halfway (#493).
+    const half: AuthShardsStatus = { ...base, shards: [{ ...base.shards[0]!, savedHalfway: { first: Date.UTC(2026, 0, 1), last: Date.UTC(2026, 0, 1), times: 1 } }] };
+    expect(formatAuthShards(half)).toContain(`\nHALF SAVED  a transaction of Auth shard ${half.shards[0]!.shard} was saved halfway (found 2026-01-01T00:00:00.000Z): its data may be inconsistent`);
   });
 });
