@@ -508,23 +508,30 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 - **#332.** Nothing depends on N > 1 for existing environments, or on an Auth restore path. N = 1 runs the same protocol. #332's planned pause, which moves an environment from N = 1 to N > 1, must drain every app shard's `_ember_auth_commands` first, or re-target its rows in place. A row's target is fixed at insert (rules 1 and 2) or at its first resolution (rule 3), and at N = 1 it is shard 0, which after the switch may no longer hold the row. #332's checklist gains that step.
 - **#408.** No command reaches the SSO delete or the identity update at N > 1 (§7.3).
 
-## 13. The codemod (`ember migrate convex`; code in slice 7)
+## 13. The codemod (`ember migrate convex`; slice 7, shipped with #238: `packages/cli/src/migrate/better-auth.ts`)
 
 | Input | Output |
 |---|---|
-| `await ctx.runMutation(components.betterAuth.adapter.create, { input: { model, data } })` | `ctx.authCommands.<model>.create(data)` |
-| `… adapter.updateOne, { input: { model, where, update } }` | `ctx.authCommands.<model>.update(where, update)` |
-| `… adapter.deleteOne, { input: { model, where } }` | `ctx.authCommands.<model>.delete(where)` |
-| `… adapter.deleteMany, { input: { model, where }, paginationOpts }` | `ctx.authCommands.<model>.deleteMany(where)` |
+| `await ctx.runMutation(components.betterAuth.adapter.create, { input: { model, data } })` | `authCommands(ctx, "<model>").create(data)` |
+| `… adapter.updateOne, { input: { model, where, update } }` | `authCommands(ctx, "<model>").update(where, update)` |
+| `… adapter.deleteOne, { input: { model, where } }` | `authCommands(ctx, "<model>").delete(where)` |
+| `… adapter.deleteMany, { input: { model, where }, paginationOpts }` | `authCommands(ctx, "<model>").deleteMany(where)` |
 
+- **`authCommands(ctx, model)`** is `ctx.authCommands[model]` behind a check, generated in the app's `authCompat.ts`. The Auth DO refuses a command its shard may not send (§7) only after the mutation committed, so the app would keep its half of the change. Convex's call had every organization's rows, so the helper throws `WrongShard` first, and nothing commits: outside `global:main` (`ctx.shard`), unless the write names the shard's own organization or a row its copy has, and always for `user`, `session`, `subscription`, an organization's `slug` and its `stripeCustomerId`. In an action, `ctx.authAdmin` has the same check where it would answer `NotFound`, or count 0, for another organization's row.
 - **What is reported** (findings of kind `manual`):
   - a call whose result is used: Convex returns the row, while a command returns `{ id }` and the row arrives in `onComplete`;
   - a `where` the codemod cannot prove routable (§4.2);
   - `updateMany` (no counterpart);
-  - any call in an action: it should use `ctx.authAdmin`;
+  - a call in an action that `ctx.authAdmin` does not answer alike: a delete whose result is used. The others become `ctx.authAdmin` (§11, which this table was written before), through helpers that give the component's answers, null for an update that matched no row included;
   - a custom component mutation (pattern 17);
-  - a `model` that is a variable.
-- A rewritten call loses `await`, since `ctx.authCommands` is synchronous, and gains a `// TODO(ember): onComplete` note when the old result was awaited but unused.
+  - a `model` that is a variable, or one no command writes (§7.3), a session's create included;
+  - data whose field names are not all known, or that names the row's id or, in an update, its placement field (a row never moves);
+  - a `where` with more than equalities joined by AND, or on a secret field;
+  - a `where` on `_creationTime`, which Better Auth's rows do not have;
+  - a call in a `try` that would catch its failure, which now comes after the commit;
+  - a call with a read of the same model after it in the transaction (later in the function, in a loop around it, in a function it calls or that calls it; after a delete, a read of any model, since deletes cascade): the read would see the row as it was, so a membership just deleted would still pass a check.
+- The component and its operations are followed through other names (`const ba = components.betterAuth`, `const { updateOne } = …adapter`), as for the reads.
+- A rewritten call loses `await`, since `ctx.authCommands` is synchronous, and gains a `// TODO(ember): onComplete` note when the old result was awaited but unused. It is also listed under "To review" (`auth-write`): when it is applied, with what authority, that a missing row is a failure where Convex did nothing, and that `deleteMany` deletes every match where Convex deleted a page.
 
 ## 14. The model (`packages/auth/test/commands-model/`)
 

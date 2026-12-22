@@ -46,7 +46,7 @@ export const createAuth = (ctx: GenericCtx<DataModel>) =>
     plugins: [${o.plugins ?? "organization(), "}convex()],
   });
 ${o.more ?? ""}`;
-export const HEAD = 'import { action, mutation, query, type ActionCtx, type QueryCtx } from "./_generated/server";\nimport { components } from "./_generated/api";\nimport { v } from "convex/values";\nimport { authComponent, createAuth } from "./auth";\n';
+export const HEAD = 'import { action, mutation, query, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";\nimport { components } from "./_generated/api";\nimport { v } from "convex/values";\nimport { authComponent, createAuth } from "./auth";\n';
 export const app = (code: string, o?: Parameters<typeof setup>[0]) => snippet({ "convex.config.ts": CONFIG, "auth.ts": setup(o), "a.ts": HEAD + code });
 /** The findings of `a.ts` (or `file`) but info: `severity code`. */
 export const found = (r: MigrateResult, file = "a.ts") => r.findings.filter((f) => f.file === file && f.severity !== "info").map((f) => `${f.severity} ${f.code}`);

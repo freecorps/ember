@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { authReplicaTables, defineAuth, type EmberAuthConfig } from "@freecorps/ember-auth";
-import { anyApi, type GenericShards, type GenericTables, type SchemaDefinition } from "@freecorps/ember-server";
+import { anyApi, EmberError, type GenericShards, type GenericTables, type SchemaDefinition } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import * as emberPlugins from "@freecorps/ember-auth/plugins";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -108,6 +108,51 @@ describe("the fixture app: a local install with organizations", () => {
     const page = (await ana!.query(projects.members, { organizationId: "acme", paginationOpts: { numItems: 1, cursor: null } })) as { page: unknown[]; isDone: boolean };
     expect(page).toMatchObject({ page: [{ _id: "m1", userId: "u1" }], isDone: false });
     expect(page.page[0]).not.toHaveProperty("_creationTime");
+    // Its commands are written with the mutation; the Auth DO applies them.
+    await ana!.mutation(projects.renameOrganization, { organizationId: "acme", name: "Acme" });
+    await expect(bia!.mutation(projects.renameOrganization, { organizationId: "acme", name: "No" })).rejects.toThrow(/Only owners/);
+  });
+
+  it("its action helpers answer as the component did when no row matches", async () => {
+    const { authUpdateOne } = (await import(pathToFileURL(join(out, "authCompat.ts")).href)) as { authUpdateOne: (...a: unknown[]) => Promise<unknown> };
+    const ctx = (update: () => Promise<unknown>, shard = "global:main") => ({ shard, authAdmin: { member: { update } } });
+    expect(await authUpdateOne(ctx(async () => ({ id: "m1", role: "admin" })), "member", [], {})).toEqual({ id: "m1", _id: "m1", role: "admin" });
+    expect(await authUpdateOne(ctx(() => Promise.reject(new EmberError("NotFound", "no row"))), "member", [], {})).toBeNull();
+    await expect(authUpdateOne(ctx(() => Promise.reject(new EmberError("CommandRefused" as never, "refused"))), "member", [], {})).rejects.toThrow("refused");
+    // In an organization's shard that is also what another organization's row looks like.
+    const none = () => Promise.reject(new EmberError("NotFound", "no row"));
+    await expect(authUpdateOne(ctx(none, "org:acme"), "member", [{ field: "id", value: "m9" }], {})).rejects.toMatchObject({ code: "WrongShard" });
+    expect(await authUpdateOne(ctx(none, "org:acme"), "member", [{ field: "id", value: "m9" }, { field: "organizationId", value: "acme" }], {})).toBeNull();
+  });
+
+  it("a write its shard may not make undoes the whole mutation, instead of being refused after its commit", async () => {
+    const load = async (p: string) => (await import(pathToFileURL(join(out, p)).href)) as Record<string, unknown>;
+    if (!existsSync(join(out, "_generated"))) await verify(out);
+    const schema = (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>;
+    const { mutation, query } = (await load("_generated/server.js")) as Record<"mutation" | "query", (d: unknown) => unknown>;
+    const { authCommands } = (await load("authCompat.ts")) as { authCommands: (ctx: unknown, model: string) => Record<string, (...a: unknown[]) => unknown> };
+    const send = (model: string, op: string, ...a: unknown[]) => async (shard: string) => {
+      const f = emberTest({
+        schema,
+        modules: { w: { send: mutation({ args: {}, handler: (ctx: any) => { ctx.db.insert("projects", { organizationId: "acme", name: "x", createdBy: "u1" }); authCommands(ctx, model)[op]!(...a); } }), all: query({ args: {}, handler: (ctx: any) => ctx.db.query("projects").collect() }) } },
+        replicas: authReplicaTables((await load("auth.config.ts")).default as EmberAuthConfig),
+        defaultShard: shard,
+      });
+      await f.seedReplica("auth:organization", [{ id: "acme", name: "Acme", slug: "acme", createdAt: 1 }]);
+      await f.seedReplica("auth:member", [{ id: "m1", organizationId: "acme", userId: "u1", role: "owner", createdAt: 1 }]);
+      const code = await f.mutation((anyApi as any).w.send, {}).then(() => "sent", (e: { code?: string }) => e.code);
+      return [code, (await f.query((anyApi as any).w.all, {}) as unknown[]).length];
+    };
+    const [sent, refused] = [["sent", 1], ["WrongShard", 0]];
+    const id = (value: string, field = "id") => [{ field, value }];
+    expect(await send("member", "delete", id("m1"))("org:acme")).toEqual(sent);
+    expect(await send("member", "delete", id("m9"))("org:acme")).toEqual(refused);
+    expect(await send("member", "delete", id("m9"))("global:main")).toEqual(sent);
+    expect(await send("member", "deleteMany", id("other", "organizationId"))("org:acme")).toEqual(refused);
+    expect(await send("team", "create", { name: "t", organizationId: "other", createdAt: 1 })("org:acme")).toEqual(refused);
+    expect(await send("organization", "update", id("acme"), { slug: "new" })("org:acme")).toEqual(refused);
+    expect(await send("user", "update", id("u1"), { banned: true })("org:acme")).toEqual(refused);
+    expect(await send("session", "deleteMany", id("u1", "userId"))("org:acme")).toEqual(refused);
   });
 
   it("its action helpers never take another organization's row for no row", async () => {
@@ -305,8 +350,6 @@ describe("adapter reads", () => {
     expect(message(mixed, "auth-adapter")).toMatch(/helper of queries, mutations and actions/);
     const handed = app("export const reader = components.betterAuth.adapter.findOne;\nexport const reads = [reader];\n");
     expect(message(handed, "auth-adapter")).toMatch(/hands the Better Auth component to other code/);
-    const write = app('export const f = mutation({ args: {}, handler: async (ctx) => { await ctx.runMutation(components.betterAuth.adapter.updateOne, { input: { model: "organization", where: [], update: {} } }); } });\n');
-    expect(message(write, "auth-write")).toContain("ctx.authCommands.organization.update(…)");
   });
 
   it("says when a findOne may answer another of several rows, and names the index when there is no config", () => {
@@ -333,6 +376,126 @@ describe("adapter reads", () => {
     const code = app('export const f = mutation({ args: {}, handler: async (ctx) => { await ctx.runMutation(components.betterAuth.adapter.create, { input: { model: "verification", data: {} } }); } });\n');
     expect(found(code)).toEqual(["manual auth-verification-codes"]);
     expect(message(code, "auth-verification-codes")).toContain("defineTable");
+  });
+});
+
+describe("adapter writes", () => {
+  const write = (op: string, input: string, more = "") => `ctx.runMutation(components.betterAuth.adapter.${op}, { input: ${input}${more} })`;
+  const inMutation = (body: string) => `export const f = mutation({ args: { a: v.string(), b: v.string() }, handler: async (ctx, args) => {\n  ${body}\n} });\n`;
+  const TODO = "// TODO(ember): onComplete, if the app must know how it ended: this runs after the mutation commits.\n  ";
+  const BY_ID = 'where: [{ field: "_id", value: args.a }]';
+
+  it.each([
+    ["create", '{ model: "member", data: { organizationId: args.a, userId: args.b, role: "member", createdAt: 1 } }', "", 'authCommands(ctx, "member").create({ organizationId: args.a, userId: args.b, role: "member", createdAt: 1 })'],
+    ["updateOne", `{ model: "organization", ${BY_ID}, update: { name: args.b } }`, "", 'authCommands(ctx, "organization").update([{ field: "id", value: args.a }], { name: args.b })'],
+    ["updateOne", '{ model: "user", where: [{ field: "email", value: args.a }], update: { name: args.b } }', "", 'authCommands(ctx, "user").update([{ field: "email", value: args.a }], { name: args.b })'],
+    ["deleteOne", `{ model: "invitation", ${BY_ID} }`, "", 'authCommands(ctx, "invitation").delete([{ field: "id", value: args.a }])'],
+    ["deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', ", paginationOpts: { cursor: null, numItems: 100 }", 'authCommands(ctx, "session").deleteMany([{ field: "userId", value: args.a }])'],
+  ])("in a mutation: %s %s", (op, input, more, out) => {
+    const r = app(inMutation(`await ${write(op, input, more)};`));
+    expect(r.outputs["a.ts"]).toContain(`handler: (ctx, args) => {\n  ${TODO}${out};\n}`);
+    expect(found(r)).toEqual(["review auth-write"]);
+    const m = r.findings.find((f) => f.code === "auth-write")!.message;
+    expect(m).toContain("after this mutation commits");
+    if (op === "deleteMany") expect(m).toContain("deletes every row that matches");
+  });
+
+  it("a call nobody awaited has no TODO, and a handler that stays async loses the await too", () => {
+    const input = `{ model: "invitation", ${BY_ID} }`;
+    expect(app(inMutation(`${write("deleteOne", input)};`)).outputs["a.ts"]).toContain('{\n  authCommands(ctx, "invitation").delete(');
+    const r = app(inMutation(`await fetch("https://example.test");\n  await ${write("deleteOne", input)};`));
+    expect(r.outputs["a.ts"]).toContain(`${TODO}authCommands(ctx, "invitation").delete(`);
+    expect(found(r)).toContain("review auth-write");
+  });
+
+  it("in an action: ctx.authAdmin, with the result the component gave", () => {
+    const r = app(`export const f = action({ args: { a: v.string() }, handler: async (ctx, args) => {
+  const team = await ${write("create", '{ model: "team", data: { name: "x", organizationId: args.a, createdAt: 1 } }')};
+  await ${write("updateOne", '{ model: "team", where: [{ field: "_id", value: team._id }], update: { name: "y" } }')};
+  await ${write("deleteOne", `{ model: "invitation", ${BY_ID} }`)};
+  await ${write("deleteMany", '{ model: "member", where: [{ field: "organizationId", value: args.a }] }', ", paginationOpts: { cursor: null, numItems: 100 }")};
+} });
+`);
+    const text = r.outputs["a.ts"]!;
+    expect(text).toContain('const team = await authCreate(ctx, "team", { name: "x", organizationId: args.a, createdAt: 1 });');
+    expect(text).toContain('await authUpdateOne(ctx, "team", [{ field: "id", value: team._id }], { name: "y" });');
+    expect(text).toContain('await authDeleteOne(ctx, "invitation", [{ field: "id", value: args.a }]);');
+    expect(text).toContain('await authDeleteMany(ctx, "member", [{ field: "organizationId", value: args.a }]);');
+    expect(new Set(found(r))).toEqual(new Set(["review auth-write"]));
+  });
+
+  const DATA = 'data: { organizationId: args.a, userId: args.b, role: "x", createdAt: 1 }';
+  it.each([
+    ["the result is used", `const row = await ${write("create", `{ model: "member", ${DATA} }`)};\n  return row;`, /its result is used.*`rowId`/],
+    ["the result is returned", `return await ${write("deleteOne", `{ model: "member", ${BY_ID} }`)};`, /its result is used/],
+    ["a where that names no single row", `await ${write("deleteOne", '{ model: "member", where: [{ field: "organizationId", value: args.a }, { field: "userId", value: args.b }] }')};`, /cannot be routed.*name it by id/],
+    ["a where that may name two owners", `await ${write("deleteOne", '{ model: "member", where: [{ field: "_id", value: args.a }, { field: "organizationId", value: args.b }] }')};`, /names two owners/],
+    ["a where with another operator", `await ${write("deleteMany", '{ model: "member", where: [{ field: "organizationId", value: args.a }, { field: "role", operator: "ne", value: "owner" }] }', ", paginationOpts: { cursor: null, numItems: 9 }")};`, /more than equalities/],
+    ["deleteMany over every tenant", `await ${write("deleteMany", '{ model: "member", where: [{ field: "role", value: "x" }] }', ", paginationOpts: { cursor: null, numItems: 9 }")};`, /names one owner only by organizationId/],
+    ["a where with null", `await ${write("deleteMany", '{ model: "member", where: [{ field: "organizationId", value: null }] }', ", paginationOpts: { cursor: null, numItems: 9 }")};`, /more than equalities/],
+    ["a where by a secret", `await ${write("deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }, { field: "token", value: args.b }] }', ", paginationOpts: { cursor: null, numItems: 9 }")};`, /secret field/],
+    ["a where by Convex's own field", `await ${write("deleteOne", '{ model: "member", where: [{ field: "_id", value: args.a }, { field: "_creationTime", value: 1 }] }')};`, /`_creationTime`/],
+    ["no where", `await ${write("deleteOne", '{ model: "member" }')};`, /no `where`/],
+    ["updateMany", `await ${write("updateMany", `{ model: "member", ${BY_ID}, update: { role: "x" } }`, ", paginationOpts: { cursor: null, numItems: 9 }")};`, /no `updateMany`/],
+    ["a model that is a variable", `await ${write("deleteOne", `{ model: args.b, ${BY_ID} }`)};`, /not a literal name/],
+    ["a model that carries credentials", `await ${write("deleteOne", `{ model: "passkey", ${BY_ID} }`)};`, /no command writes `passkey`.*authClient/],
+    ["a new session", `await ${write("create", '{ model: "session", data: { userId: args.a } }')};`, /no command creates a session/],
+    ["data whose fields are unknown", `const x: any = args;\n  await ${write("create", '{ model: "member", data: x }')};`, /fields of its `data` are not all known/],
+    ["a create without its owner", `await ${write("create", '{ model: "member", data: { role: "x" } }')};`, /no placement field \(organizationId\)/],
+    ["a row that changes owner", `await ${write("updateOne", `{ model: "member", ${BY_ID}, update: { organizationId: args.b } }`)};`, /a row never moves/],
+    ["a trigger handle", `await ${write("deleteOne", `{ model: "member", ${BY_ID} }`, ', onDeleteHandle: "h"')};`, /onDeleteHandle/],
+    ["a failure the code catches", `try { await ${write("deleteOne", `{ model: "member", ${BY_ID} }`)}; } catch { return 1; }`, /in a `try`/],
+  ])("negative: %s", (_what, body, why) => {
+    const r = app(inMutation(body));
+    expect(r.outputs["a.ts"]).toContain("components.betterAuth.adapter.");
+    expect(r.outputs["a.ts"]).not.toMatch(/authCommands|TODO/);
+    expect(found(r)).toEqual(["manual auth-write"]);
+    expect(message(r, "auth-write")).toMatch(why);
+  });
+
+  const DROP = `ctx.runMutation(components.betterAuth.adapter.deleteOne, { input: { model: "member", ${BY_ID} } })`;
+  const READ = 'ctx.runQuery(components.betterAuth.adapter.findOne, { model: "member", where: [{ field: "organizationId", value: args.b }, { field: "userId", value: args.a }] })';
+  it.each([
+    ["in the same function", inMutation(`await ${DROP};\n  if (!(await ${READ})) throw new Error("no");`)],
+    ["through a helper", `async function check(ctx: MutationCtx, args: { a: string; b: string }) { if (!(await ${READ})) throw new Error("no"); }\n${inMutation(`await ${DROP};\n  await check(ctx, args);`)}`],
+    ["in the caller of a helper that writes", `async function drop(ctx: MutationCtx, args: { a: string }) { await ${DROP}; }\n${inMutation(`await drop(ctx, args);\n  if (!(await ${READ})) throw new Error("no");`)}`],
+    ["in the next turn of a loop", inMutation(`for (const _ of [1, 2]) {\n    if (!(await ${READ})) throw new Error("no");\n    await ${DROP};\n  }`)],
+    ["the signed-in user, after a delete", inMutation(`await ${DROP};\n  await authComponent.getAuthUser(ctx);`)],
+  ])("negative: Better Auth's rows are read after the write, %s", (_what, code) => {
+    const r = app(code);
+    expect(r.outputs["a.ts"]).toContain("components.betterAuth.adapter.deleteOne");
+    expect(message(r, "auth-write")).toMatch(/reads Better Auth's rows after it \(a\.ts:\d+\)/);
+  });
+
+  it("a read before the write, or of other rows, does not keep it", () => {
+    expect(found(app(inMutation(`if (!(await ${READ})) throw new Error("no");\n  await ${DROP};`)))).toEqual(["review auth-read", "review auth-write"]);
+    const rename = write("updateOne", `{ model: "organization", ${BY_ID}, update: { name: args.b } }`);
+    expect(found(app(inMutation(`await ${rename};\n  if (!(await ${READ})) throw new Error("no");`)))).toEqual(["review auth-write", "review auth-read"]);
+  });
+
+  it("follows other names of the component and of its operations", () => {
+    const input = `{ input: { model: "member", ${BY_ID} } }`;
+    for (const [head, op] of [
+      ["const ba = components.betterAuth;\n", "ba.adapter.deleteOne"],
+      ["const { deleteOne } = components.betterAuth.adapter;\n", "deleteOne"],
+      ["const { adapter: { deleteOne: drop } } = components.betterAuth;\n", "drop"],
+      ["", 'components["betterAuth"].adapter["deleteOne"]'],
+    ] as const) {
+      const r = app(`${head}${inMutation(`await ctx.runMutation(${op}, ${input});`)}`);
+      expect(r.outputs["a.ts"], op).toContain('authCommands(ctx, "member").delete([{ field: "id", value: args.a }]);');
+      expect(found(r), op).toEqual(["review auth-write"]);
+      const left = app(`${head}${inMutation(`return await ctx.runMutation(${op}, ${input});`)}`);
+      expect(found(left).filter((f) => f.startsWith("manual")), op).toContain("manual auth-write");
+    }
+    const handed = app(`export const ops = [components.betterAuth.adapter.updateOne];\n`);
+    expect(found(handed)).toEqual(["manual auth-adapter"]);
+  });
+
+  it("negative: in an action, a delete's result, and a helper of every kind of function", () => {
+    const r = app(inAction(write("deleteOne", `{ model: "member", ${BY_ID} }`)));
+    expect(message(r, "auth-write")).toMatch(/its result is used.*ctx\.authAdmin\.member\.delete/);
+    const mixed = app(`export async function drop(ctx: MutationCtx | ActionCtx, id: string) {\n  await ${write("deleteOne", '{ model: "member", where: [{ field: "_id", value: id }] }')};\n}\nexport const f = mutation({ args: {}, handler: async (ctx) => { await drop(ctx, "x"); } });\n`);
+    expect(message(mixed, "auth-write")).toMatch(/helper of queries, mutations and actions/);
   });
 });
 
@@ -491,7 +654,7 @@ export const f = mutation({ args: {}, handler: async (ctx) => {
 
   it("an app with leftovers still reaches codegen, and only the reported lines fail tsc", async () => {
     const dir = project("leftovers");
-    const files = { ...LOCAL, "schema.ts": 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n', "a.ts": HEAD.replace('import { v } from "convex/values";\n', "").replace(", type ActionCtx, type QueryCtx", "").replace("mutation, query", "mutation")+ `import { TTL } from "./ba/codes";
+    const files = { ...LOCAL, "schema.ts": 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n', "a.ts": HEAD.replace('import { v } from "convex/values";\n', "").replace(", type ActionCtx, type MutationCtx, type QueryCtx", "").replace("mutation, query", "mutation")+ `import { TTL } from "./ba/codes";
 export const f = action({ args: {}, handler: async (ctx) => { const { auth } = await authComponent.getAuth(createAuth, ctx); return [auth, TTL]; } });
 export const g = mutation({ args: {}, handler: async (ctx) => { await ctx.runMutation(components.betterAuth.codes.put, {}); } });
 ` };

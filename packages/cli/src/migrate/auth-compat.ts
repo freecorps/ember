@@ -4,8 +4,8 @@
 // `undefined`, or an "Unauthenticated" error, when nobody is signed in). `notConverted.ts` holds the place of a value
 // that has no target, so that the module using it still loads.
 
-export type CompatPart = "getAuthUser" | "safeGetAuthUser" | "getAnyUserById" | "authCopyFindOne" | "authCopyFindPage" | "authFindOne" | "authFindPage" | "authTrigger" | "AuthTriggers" | "AuthDoc" | "AuthUser";
-type Part = CompatPart | "AuthRow" | "AuthWhere" | "authRow" | "authCopy" | "assertAdminAnswers";
+export type CompatPart = "getAuthUser" | "safeGetAuthUser" | "getAnyUserById" | "authCopyFindOne" | "authCopyFindPage" | "authFindOne" | "authFindPage" | "authCommands" | "authCreate" | "authUpdateOne" | "authDeleteOne" | "authDeleteMany" | "authTrigger" | "AuthTriggers" | "AuthDoc" | "AuthUser";
+type Part = CompatPart | "AuthRow" | "AuthWhere" | "authRow" | "authCopy" | "assertAdminAnswers" | "AuthWritable" | "orNoRow";
 
 interface Block {
   needs?: Part[];
@@ -30,7 +30,7 @@ export function ${name}(${SYNC} | ActionCtx${extra}): ${result} | Promise<${resu
 ${sync}
 }`;
 
-const PARTS: Record<Exclude<Part, "AuthUser" | "safeGetAuthUser" | "getAnyUserById">, Block> = {
+const PARTS: Record<Exclude<Part, CopyPart>, Block> = {
   AuthRow: {
     text: `/** A Better Auth row as the Convex component returned it: \`_id\` is its Better Auth id. */
 export type AuthRow<D extends { id: string | number }> = Omit<D, "_id" | "_creationTime"> & { _id: D["id"] };`,
@@ -176,6 +176,59 @@ export async function authFindPage<M extends "user" | "session" | "organization"
   return { page: rows.slice(0, numItems).map((row) => ({ ...row, _id: row.id }) as unknown as AuthDoc<M>), isDone: rows.length <= numItems };
 }`,
   },
+  AuthWritable: {
+    S: ["ActionCtx"],
+    text: `/** The models an action writes (\`ctx.authAdmin\`). */
+type AuthWritable = { [M in keyof ActionCtx["authAdmin"]]: ActionCtx["authAdmin"][M] extends { create: unknown } ? M : never }[keyof ActionCtx["authAdmin"]];
+type AuthData = Parameters<ActionCtx["authAdmin"]["user"]["create"]>[0];`,
+  },
+  authCreate: {
+    needs: ["AuthDoc", "AuthWritable"],
+    S: ["ActionCtx"],
+    text: `/** Creates a Better Auth row from an action, and answers it. */
+export async function authCreate<M extends AuthWritable>(ctx: ActionCtx, model: M, data: AuthData): Promise<AuthDoc<M>> {
+  const row = await ctx.authAdmin[model].create(data);
+  return { ...row, _id: row.id } as unknown as AuthDoc<M>;
+}`,
+  },
+  orNoRow: {
+    needs: ["AuthWhere", "assertAdminAnswers"],
+    S: ["ActionCtx"],
+    ember: true,
+    text: `/** Null when no row matched, where \`ctx.authAdmin\` throws \`NotFound\` and the Convex component did nothing; still an error when the row may be another organization's. */
+function orNoRow(ctx: ActionCtx, model: string, where: AuthWhere, e: unknown): null {
+  if (!(e instanceof EmberError && e.code === "NotFound")) throw e;
+  assertAdminAnswers(ctx, model, where);
+  return null;
+}`,
+  },
+  authUpdateOne: {
+    needs: ["AuthDoc", "AuthWhere", "AuthWritable", "assertAdminAnswers", "orNoRow"],
+    S: ["ActionCtx"],
+    text: `/** Updates one Better Auth row from an action: the row as it is then, or null when none matched. */
+export async function authUpdateOne<M extends AuthWritable>(ctx: ActionCtx, model: M, where: AuthWhere, data: AuthData): Promise<AuthDoc<M> | null> {
+  if (model === "user") assertAdminAnswers(ctx, model, where);
+  const row = await ctx.authAdmin[model].update(where, data).catch((e: unknown) => orNoRow(ctx, model, where, e));
+  return row && ({ ...row, _id: row.id } as unknown as AuthDoc<M>);
+}`,
+  },
+  authDeleteOne: {
+    needs: ["AuthWhere", "AuthWritable", "orNoRow"],
+    S: ["ActionCtx"],
+    text: `/** Deletes one Better Auth row from an action, if one matches. */
+export async function authDeleteOne(ctx: ActionCtx, model: AuthWritable, where: AuthWhere): Promise<void> {
+  await ctx.authAdmin[model].delete(where).catch((e: unknown) => orNoRow(ctx, model, where, e));
+}`,
+  },
+  authDeleteMany: {
+    needs: ["AuthWhere", "AuthWritable", "assertAdminAnswers"],
+    S: ["ActionCtx"],
+    text: `/** Deletes every Better Auth row that matches, from an action. */
+export async function authDeleteMany(ctx: ActionCtx, model: AuthWritable, where: AuthWhere): Promise<void> {
+  assertAdminAnswers(ctx, model, where);
+  await ctx.authAdmin[model].deleteMany(where);
+}`,
+  },
   getAuthUser: {
     needs: ["safeGetAuthUser"],
     S: ["ActionCtx", "MutationCtx", "QueryCtx"],
@@ -221,8 +274,9 @@ export function authTrigger<T extends keyof DataModel & keyof AuthDocuments>(han
   },
 };
 
-/** What depends on whether the shards have a copy of Better Auth's users (an app with organizations). */
-function userParts(copies: boolean): Record<"AuthUser" | "safeGetAuthUser" | "getAnyUserById", Block> {
+type CopyPart = "AuthUser" | "safeGetAuthUser" | "getAnyUserById" | "authCommands";
+/** What depends on whether the shards have a copy of Better Auth's tables (an app with organizations). */
+function copyParts(copies: boolean): Record<CopyPart, Block> {
   const S = ["ActionCtx", "MutationCtx", "QueryCtx"];
   const inAction = `(async () => {
     const identity = await ctx.auth.getUserIdentity();
@@ -230,6 +284,54 @@ function userParts(copies: boolean): Record<"AuthUser" | "safeGetAuthUser" | "ge
     return user ? (user as unknown as AuthUser) : undefined;
   })()`;
   return {
+    authCommands: {
+      S: ["MutationCtx"],
+      ember: true,
+      text: `/**
+ * \`ctx.authCommands.<model>\` for a converted write. Better Auth applies a command after the mutation commits, with the
+ * authority of its shard: any row from \`global:main\`, its own organization's rows from an organization's shard. One it
+ * would refuse there throws here instead, so that nothing of the mutation commits without it.
+ */
+export function authCommands<M extends keyof MutationCtx["authCommands"]>(ctx: MutationCtx, model: M): MutationCtx["authCommands"][M] {
+  const commands = ctx.authCommands[model];
+  const named = (where: { field: string; value: unknown }[]) => Object.fromEntries(where.map((w) => [w.field, w.value]));
+  const allowed: MutationCtx["authCommands"][M] = {
+    create: (data, options) => (assertMayWrite(ctx, model, data, data), commands.create(data, options)),
+    update: (where, data, options) => (assertMayWrite(ctx, model, named(where), data), commands.update(where, data, options)),
+    delete: (where, options) => (assertMayWrite(ctx, model, named(where)), commands.delete(where, options)),
+    deleteMany: (where, options) => (assertMayWrite(ctx, model, named(where)), commands.deleteMany(where, options)),
+  };
+  return allowed;
+}
+function assertMayWrite(ctx: MutationCtx, model: string, names: Record<string, unknown>, data: object = {}): void {
+  // (No shard: a local run of the mutation, which sends nothing.)
+  if (ctx.shard === undefined || ctx.shard === "global:main") return;
+  const own = (organization: unknown) => ctx.shard === \`org:\${String(organization)}\`;
+${
+  copies
+    ? `  const copied = (table: string, id: unknown) =>
+    id !== undefined && (ctx.db as unknown as CopiedTables).query(table).withIndex("by_source_id", (q) => q.eq("id", id)).first() !== null;
+  const rowHere = () => (model === "teamMember" && names.teamId !== undefined ? copied("auth:team", names.teamId) : COPIED.has(model) && copied(\`auth:\${model}\`, names.id));`
+    : "  const rowHere = () => false; // (this app copies no Better Auth table into its shards)"
+}
+  const may =
+    model === "organization"
+      ? own(names.id) && !("slug" in data) && !("stripeCustomerId" in data)
+      : names.organizationId !== undefined
+        ? own(names.organizationId)
+        : rowHere();
+  if (!may) throw new EmberError("WrongShard", \`authCommands.\${model}: \${ctx.shard} may not write this row, or cannot tell that it is its organization's: run the function on global:main\`);
+}${
+        copies
+          ? `
+const COPIED = new Set(["member", "invitation", "team", "teamMember"]);
+/** \`ctx.db\`, for a copied table named at run time. */
+interface CopiedTables {
+  query(table: string): { withIndex(index: string, range: (q: { eq(field: string, value: unknown): unknown }) => unknown): { first(): unknown } };
+}`
+          : ""
+      }`,
+    },
     AuthUser: copies
       ? { needs: ["AuthDoc"], text: `/** The signed-in user, as Better Auth has it. */\nexport type AuthUser = AuthDoc<"user">;` }
       : {
@@ -281,11 +383,11 @@ export function getAnyUserById(ctx: QueryCtx | MutationCtx | ActionCtx, id: stri
   };
 }
 
-const ORDER: Part[] = ["AuthRow", "AuthDoc", "AuthUser", "AuthWhere", "authRow", "authCopy", "authCopyFindOne", "authCopyFindPage", "safeGetAuthUser", "getAuthUser", "assertAdminAnswers", "authFindOne", "authFindPage", "getAnyUserById", "AuthTriggers", "authTrigger"];
+const ORDER: Part[] = ["AuthRow", "AuthDoc", "AuthUser", "AuthWhere", "AuthWritable", "authRow", "authCopy", "authCopyFindOne", "authCopyFindPage", "safeGetAuthUser", "getAuthUser", "assertAdminAnswers", "authFindOne", "authFindPage", "authCommands", "orNoRow", "authCreate", "authUpdateOne", "authDeleteOne", "authDeleteMany", "getAnyUserById", "AuthTriggers", "authTrigger"];
 
 /** `authCompat.ts` with `parts` and what they need. `copies`: the organization shards have `auth:*` tables. */
 export function compatFile(parts: Iterable<CompatPart>, copies: boolean, errorsModule: string): string {
-  const all: Record<Part, Block> = { ...PARTS, ...userParts(copies) };
+  const all: Record<Part, Block> = { ...PARTS, ...copyParts(copies) };
   const use = new Set<Part>();
   const take = (p: Part): void => {
     if (use.has(p)) return;

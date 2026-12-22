@@ -16,6 +16,10 @@ export type AuthUser = AuthDoc<"user">;
 
 type AuthWhere = Parameters<ActionCtx["authAdmin"]["user"]["findOne"]>[0];
 
+/** The models an action writes (`ctx.authAdmin`). */
+type AuthWritable = { [M in keyof ActionCtx["authAdmin"]]: ActionCtx["authAdmin"][M] extends { create: unknown } ? M : never }[keyof ActionCtx["authAdmin"]];
+type AuthData = Parameters<ActionCtx["authAdmin"]["user"]["create"]>[0];
+
 /** Gives a row its Better Auth id as `_id` (a copied row's own `_id` is local to the shard). */
 function authRow<D extends { id: string | number }>(row: D): AuthRow<D>;
 function authRow<D extends { id: string | number }>(row: D | null): AuthRow<D> | null;
@@ -143,5 +147,56 @@ export async function authFindOne<M extends keyof ActionCtx["authAdmin"]>(ctx: A
   if (model === "user") assertAdminAnswers(ctx, model, where);
   const row = await ctx.authAdmin[model].findOne(where);
   if (!row) assertAdminAnswers(ctx, model, where);
+  return row && ({ ...row, _id: row.id } as unknown as AuthDoc<M>);
+}
+
+/**
+ * `ctx.authCommands.<model>` for a converted write. Better Auth applies a command after the mutation commits, with the
+ * authority of its shard: any row from `global:main`, its own organization's rows from an organization's shard. One it
+ * would refuse there throws here instead, so that nothing of the mutation commits without it.
+ */
+export function authCommands<M extends keyof MutationCtx["authCommands"]>(ctx: MutationCtx, model: M): MutationCtx["authCommands"][M] {
+  const commands = ctx.authCommands[model];
+  const named = (where: { field: string; value: unknown }[]) => Object.fromEntries(where.map((w) => [w.field, w.value]));
+  const allowed: MutationCtx["authCommands"][M] = {
+    create: (data, options) => (assertMayWrite(ctx, model, data, data), commands.create(data, options)),
+    update: (where, data, options) => (assertMayWrite(ctx, model, named(where), data), commands.update(where, data, options)),
+    delete: (where, options) => (assertMayWrite(ctx, model, named(where)), commands.delete(where, options)),
+    deleteMany: (where, options) => (assertMayWrite(ctx, model, named(where)), commands.deleteMany(where, options)),
+  };
+  return allowed;
+}
+function assertMayWrite(ctx: MutationCtx, model: string, names: Record<string, unknown>, data: object = {}): void {
+  // (No shard: a local run of the mutation, which sends nothing.)
+  if (ctx.shard === undefined || ctx.shard === "global:main") return;
+  const own = (organization: unknown) => ctx.shard === `org:${String(organization)}`;
+  const copied = (table: string, id: unknown) =>
+    id !== undefined && (ctx.db as unknown as CopiedTables).query(table).withIndex("by_source_id", (q) => q.eq("id", id)).first() !== null;
+  const rowHere = () => (model === "teamMember" && names.teamId !== undefined ? copied("auth:team", names.teamId) : COPIED.has(model) && copied(`auth:${model}`, names.id));
+  const may =
+    model === "organization"
+      ? own(names.id) && !("slug" in data) && !("stripeCustomerId" in data)
+      : names.organizationId !== undefined
+        ? own(names.organizationId)
+        : rowHere();
+  if (!may) throw new EmberError("WrongShard", `authCommands.${model}: ${ctx.shard} may not write this row, or cannot tell that it is its organization's: run the function on global:main`);
+}
+const COPIED = new Set(["member", "invitation", "team", "teamMember"]);
+/** `ctx.db`, for a copied table named at run time. */
+interface CopiedTables {
+  query(table: string): { withIndex(index: string, range: (q: { eq(field: string, value: unknown): unknown }) => unknown): { first(): unknown } };
+}
+
+/** Null when no row matched, where `ctx.authAdmin` throws `NotFound` and the Convex component did nothing; still an error when the row may be another organization's. */
+function orNoRow(ctx: ActionCtx, model: string, where: AuthWhere, e: unknown): null {
+  if (!(e instanceof EmberError && e.code === "NotFound")) throw e;
+  assertAdminAnswers(ctx, model, where);
+  return null;
+}
+
+/** Updates one Better Auth row from an action: the row as it is then, or null when none matched. */
+export async function authUpdateOne<M extends AuthWritable>(ctx: ActionCtx, model: M, where: AuthWhere, data: AuthData): Promise<AuthDoc<M> | null> {
+  if (model === "user") assertAdminAnswers(ctx, model, where);
+  const row = await ctx.authAdmin[model].update(where, data).catch((e: unknown) => orNoRow(ctx, model, where, e));
   return row && ({ ...row, _id: row.id } as unknown as AuthDoc<M>);
 }

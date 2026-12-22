@@ -22,7 +22,7 @@
 // Convex's call did not.
 
 import { posix } from "node:path";
-import type { AuthAdminReadModelName, AuthCommandModelName } from "@freecorps/ember-server";
+import { authCommandRoute, placedBy, type AuthAdminReadModelName, type AuthCommandModelName, type AuthCommandOp, type AuthCommandWhere } from "@freecorps/ember-server";
 import ts from "typescript";
 import { isFnNode, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
@@ -90,6 +90,10 @@ export const SECRET: Readonly<Record<string, readonly string[]>> = {
   oauthRefreshToken: ["token", "rotationReplayResponse"],
   deviceCode: ["deviceCode", "userCode"],
 };
+/** The models Auth commands write (docs/design/auth-commands.md §7.3): the others carry credentials. */
+const AUTH_WRITE_MODELS: Record<AuthCommandModelName, true> = { user: true, session: true, organization: true, member: true, invitation: true, team: true, teamMember: true, organizationRole: true, subscription: true };
+/** The adapter's writes, by the operation of `ctx.authCommands` and `ctx.authAdmin` that replaces each. */
+const WRITES: Readonly<Record<string, AuthCommandOp>> = { create: "create", updateOne: "update", deleteOne: "delete", deleteMany: "deleteMany" };
 const TOKEN_FIELDS = /\b(accessToken|refreshToken|idToken)\b/;
 const CLIENT_READS = new Set(["getAuthUser", "safeGetAuthUser", "getAnyUserById"]);
 
@@ -137,6 +141,9 @@ export function promotedFiles(components: readonly LocalComponent[], read: (f: s
   return new Set(components.filter((c) => isBetterAuth(c, read)).flatMap((c) => c.files.filter((f) => /\.(ts|js)$/.test(f) && setup(read(f)))));
 }
 
+const skipParens = (e: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(e) ? skipParens(e.expression) : e);
+const HOOKS = "The `databaseHooks` of ember/auth.config.ts run on it";
+const ALL_ROWS = "It deletes every row that matches, where one call of Convex's deleted a page of them (`numItems`)";
 const propOf = (o: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined => {
   for (const p of o.properties) {
     if (ts.isPropertyAssignment(p) && nameOf(p) === name) return p.initializer;
@@ -1273,7 +1280,8 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       return;
     }
     if (c.op !== "findOne" && c.op !== "findMany") {
-      no("auth-write", this.writeTarget(c, kind));
+      const why = this.write(c, kind);
+      if (why) no("auth-write", `${why}. ${this.writeTarget(c, kind)}`);
       return;
     }
     if (!c.args || c.model === undefined) {
@@ -1295,9 +1303,177 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   }
   private writeTarget(c: AdapterCall, kind: string): string {
     const m = c.model ?? "<model>";
-    const op = ({ create: "create", updateOne: "update", deleteOne: "delete", deleteMany: "deleteMany" } as Record<string, string>)[c.op];
-    if (!op) return `Ember has no \`${c.op}\` for Better Auth's rows: write them one by one (\`ctx.authCommands.${m}\` in a mutation, \`ctx.authAdmin.${m}\` in an action)`;
-    return kind === "action" ? `the target is \`ctx.authAdmin.${m}.${op}(…)\`` : `the target is \`ctx.authCommands.${m}.${op}(…)\`, applied after the mutation commits (docs/design/auth-commands.md)`;
+    if (c.model !== undefined && !Object.hasOwn(AUTH_WRITE_MODELS, c.model)) return "Better Auth's own endpoints write it, called from the client (`authClient`)";
+    const op = Object.hasOwn(WRITES, c.op) ? WRITES[c.op] : undefined;
+    if (!op) return `Write the rows one by one (\`ctx.authCommands.${m}\` in a mutation, \`ctx.authAdmin.${m}\` in an action)`;
+    return kind === "action" ? `The target is \`ctx.authAdmin.${m}.${op}(…)\`` : `The target is \`ctx.authCommands.${m}.${op}(…)\`, applied after the mutation commits (docs/design/auth-commands.md)`;
+  }
+
+  /**
+   * A write → `ctx.authCommands` in a mutation, `ctx.authAdmin` in an action (docs/design/auth-commands.md §13); the
+   * reason when it cannot be shown to be the same.
+   */
+  private write(c: AdapterCall, kind: string): string | undefined {
+    if (!Object.hasOwn(WRITES, c.op)) return `Ember has no \`${c.op}\` for Better Auth's rows`;
+    const op = WRITES[c.op]!;
+    if (!c.args) return "its `input` is not an inline object";
+    if (c.model === undefined) return "its `model` is not a literal name, so what it writes is unknown";
+    const model = c.model;
+    if (!Object.hasOwn(AUTH_WRITE_MODELS, model)) return `no command writes \`${model}\` rows (they carry credentials, or are not a model of Better Auth's own)`;
+    if (model === "session" && op === "create") return "no command creates a session: signing in does";
+    if (kind === "mixed") return "it is in a helper of queries, mutations and actions, which write Better Auth's rows in different ways: split it";
+    if (kind === "unknown") return "the function it is in is not a mutation, an action or a helper the codemod knows";
+    const outer = skipOuter(c.call.arguments[1]!) as ts.ObjectLiteralExpression;
+    const extra = outer.properties.find((p) => !["input", "paginationOpts"].includes(p.name?.getText() ?? "..."));
+    if (extra) return `it passes \`${norm(extra, 40)}\`, which Ember's write does not have`;
+
+    // The data: every field must be known, since a row's id and its owner decide where a command goes.
+    const dataExpr = op === "create" ? propOf(c.args, "data") : op === "update" ? propOf(c.args, "update") : undefined;
+    let fields: ReadonlySet<string> = new Set();
+    if (op === "create" || op === "update") {
+      const known = dataExpr && this.fieldsOf(dataExpr);
+      if (!known) return `the fields of its \`${op === "create" ? "data" : "update"}\` are not all known`;
+      fields = known;
+      if (fields.has("id") || fields.has("_id")) return op === "create" ? "it gives the row its id, which Ember draws (`rowId`)" : "it changes the row's id";
+      const owner = op === "update" ? placedBy(model).find((f) => fields.has(f)) : undefined;
+      if (owner) return `it changes \`${owner}\`, which places the row: a row never moves, so create the new one and delete this`;
+    }
+    const where = op === "create" ? [] : this.clauses(c.args);
+    if (typeof where === "string") return `${where}, so the row it writes is unknown`;
+    if (op !== "create") {
+      if (!where.length) return "it has no `where`";
+      if (where.some((w) => !w.eq || skipOuter(w.value).kind === ts.SyntaxKind.NullKeyword)) return "its `where` has more than equalities, so the row it writes cannot be shown to be the same";
+      if (where.some((w) => w.name === "_creationTime")) return "its `where` names `_creationTime`, which Better Auth's rows do not have (`createdAt`)";
+      if (where.some((w) => SECRET[model]?.includes(w.name))) return "its `where` names a secret field, which no command looks a row up by";
+    }
+    // §4.2's own rules decide what is routable. Each clause gets a value of its own: two that name an owner may name two.
+    const clauses: AuthCommandWhere[] = where.map((w, i) => ({ field: w.name, value: this.notText(w.value) ? i : `e00${i.toString(36)}${"0".repeat(29)}` }));
+    const route = authCommandRoute(model, op, clauses, op === "create" ? Object.fromEntries([...fields].map((f) => [f, "x"])) : null);
+    if (route.rule === "none") return `it cannot be routed when Better Auth has several shards: ${route.why}${op === "create" ? "" : ". Read the row first and name it by its id"}`;
+
+    const statement = this.discarded(c.call);
+    if (kind === "action") {
+      if (!statement && (op === "delete" || op === "deleteMany")) return "its result is used, and `ctx.authAdmin` answers another (nothing for `delete`, `{ count }` for `deleteMany`)";
+      this.editWrite(c, op, where, dataExpr, undefined);
+      this.find(c.call, "review", "auth-write", `\`${this.label(c)}\` became \`ctx.authAdmin.${model}.${op}\` (through authCompat.ts): it writes with the authority of the shard the action runs in. \`global:main\`, where a converted function runs by default, writes any row; an organization's shard only its own organization's, and the rest throws there. ${HOOKS}${op === "deleteMany" ? `. ${ALL_ROWS}` : ""}`);
+      return undefined;
+    }
+    if (!statement) return `its result is used, and a command answers only its \`id\`${op === "create" ? " and the new row's `rowId`" : ""}: the row arrives in \`onComplete\``;
+    if (this.caught(c.call)) return "it is in a `try` that would catch its failure, and a command fails after the mutation committed: handle it in `onComplete`";
+    const later = this.readAfter(c.call, op === "delete" || op === "deleteMany" ? undefined : model);
+    if (later) return `the same mutation reads Better Auth's rows after it (${this.a.where(later)}), and would still see them as they were: the command is applied after the mutation commits`;
+    this.editWrite(c, op, where, dataExpr, statement);
+    this.find(c.call, "review", "auth-write", `\`${this.label(c)}\` became \`ctx.authCommands.${model}.${op}\`: Better Auth's shard applies it once, after this mutation commits (one that throws sends nothing). A failure there no longer throws here: it is logged (\`AuthCommandFailed\`), or goes to the internal mutation you pass as \`onComplete\`. ${op === "create" ? "" : "No matching row counts as a failure (`NotFound`), where Convex did nothing. "}It writes with this shard's authority: \`global:main\`, where a converted function runs by default, any row; an organization's shard only its own organization's, and a write that shard may not make throws here (\`WrongShard\`). ${HOOKS}${op === "deleteMany" ? `. ${ALL_ROWS}` : ""}`);
+    return undefined;
+  }
+  /** The field names of an object expression, or undefined when they are not all known. */
+  private fieldsOf(e: ts.Expression): Set<string> | undefined {
+    const x = skipOuter(e);
+    const out = new Set<string>();
+    if (ts.isObjectLiteralExpression(x)) {
+      for (const p of x.properties) {
+        if (ts.isSpreadAssignment(p)) {
+          const inner = this.fieldsOf(p.expression);
+          if (!inner) return undefined;
+          for (const f of inner) out.add(f);
+        } else if (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name))) out.add(p.name.text);
+        else return undefined;
+      }
+      return out;
+    }
+    const t = this.a.checker.getTypeAtLocation(x);
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || !(t.flags & ts.TypeFlags.Object) || t.getStringIndexType()) return undefined;
+    for (const p of t.getProperties()) out.add(p.name);
+    return out;
+  }
+  /** A value that is plainly not text: a number or a boolean. */
+  private notText(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    return ts.isNumericLiteral(x) || x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword;
+  }
+  /** The statement that runs `call` and drops its result (`await call;`, `call;`), if one does. */
+  private discarded(call: ts.CallExpression): ts.ExpressionStatement | undefined {
+    let p: ts.Node = call.parent;
+    while (ts.isParenthesizedExpression(p) || ts.isAwaitExpression(p) || ts.isVoidExpression(p)) p = p.parent;
+    return ts.isExpressionStatement(p) ? p : undefined;
+  }
+  /** Inside the `try` block, with a `catch`, of the function that runs `n`. */
+  private caught(n: ts.Node): boolean {
+    for (let p = n; p.parent && !isFnNode(p); p = p.parent) if (ts.isTryStatement(p.parent) && p.parent.tryBlock === p && p.parent.catchClause) return true;
+    return false;
+  }
+  /**
+   * A read of Better Auth's rows that can run after `write` in the same transaction: later in its function, in a loop
+   * around it, or in what calls that function. `model`: only of these rows (undefined: any, since a delete cascades).
+   */
+  private readAfter(write: ts.Node, model: string | undefined, seen = new Set<ts.Node>()): ts.Node | undefined {
+    const fn = this.topFunction(write);
+    if (!fn || seen.has(fn)) return undefined;
+    seen.add(fn);
+    let again: ts.Node | undefined;
+    for (let p = write.parent; p !== fn; p = p.parent) if (isFnNode(p) || ts.isIterationStatement(p, false)) again = p;
+    const visit = (n: ts.Node): ts.Node | undefined => {
+      if (n.end <= write.end && !(again && n.pos >= again.pos)) return undefined;
+      if (n !== write && ts.isCallExpression(n) && (n.pos >= write.end || (again && n.pos >= again.pos)) && this.readsAuth(n, model, new Set())) return n;
+      return ts.forEachChild(n, visit);
+    };
+    const here = visit(fn);
+    if (here) return here;
+    for (const c of this.callsOf(fn)) {
+      const later = this.readAfter(c, model, seen);
+      if (later) return later;
+    }
+    return undefined;
+  }
+  /** Whether `call` reads Better Auth's rows, itself or in the app's functions it runs. */
+  private readsAuth(call: ts.CallExpression, model: string | undefined, seen: Set<ts.Node>): boolean {
+    const adapter = this.adapterCall(call);
+    if (adapter) return /^find/.test(adapter.op) && (model === undefined || adapter.model === undefined || adapter.model === model);
+    const method = this.clientMethod(call);
+    if (method !== undefined) return model === undefined || model === "user";
+    const fn = this.a.functionOf(call.expression) ?? this.calledBy(call);
+    if (!fn || seen.has(fn)) return false;
+    seen.add(fn);
+    const visit = (n: ts.Node): boolean => (ts.isCallExpression(n) && this.readsAuth(n, model, seen)) || !!ts.forEachChild(n, visit);
+    return visit(fn);
+  }
+  /** The calls of `fn` in the app, `ctx.runMutation(internal…)` included. */
+  private callsOf(fn: FnNode): readonly ts.CallExpression[] {
+    if (!this.callers) {
+      this.callers = new Map();
+      const visit = (n: ts.Node): void => {
+        if (ts.isCallExpression(n)) {
+          const to = this.a.functionOf(n.expression) ?? this.calledBy(n);
+          if (to) this.callers!.set(to, [...(this.callers!.get(to) ?? []), n]);
+        }
+        ts.forEachChild(n, visit);
+      };
+      for (const sf of this.sources) visit(sf);
+    }
+    return this.callers.get(fn) ?? [];
+  }
+  private callers: Map<ts.Node, ts.CallExpression[]> | undefined;
+  /** `statement`: in a mutation, the statement the command replaces. */
+  private editWrite(c: AdapterCall, op: AuthCommandOp, where: readonly Clause[], data: ts.Expression | undefined, statement: ts.ExpressionStatement | undefined): void {
+    const w = propOf(c.args!, "where");
+    this.converted.add(c.call);
+    this.edit(c.call, (rw) => {
+      const range = (n: ts.Node) => [n.getStart(rw.sf), n.end] as const;
+      for (const x of where) if (x.field.text === "_id") rw.e.replace(x.field.getStart(rw.sf), x.field.end, '"id"');
+      const args: Parts = [];
+      for (const n of [op === "create" ? undefined : w, data]) if (n) args.push(...(args.length ? [", "] : []), range(n));
+      if (statement) {
+        const start = statement.getStart(rw.sf);
+        const indent = /[ \t]*$/.exec(rw.sf.text.slice(0, start))![0];
+        const note = ts.isAwaitExpression(skipParens(statement.expression)) ? `// TODO(ember): onComplete, if the app must know how it ended: this runs after the mutation commits.\n${indent}` : "";
+        rw.e.rearrange(start, c.call.end, [note, `${this.compat(rw, "authCommands")}(`, range(c.ctx), `, "${c.model}").${op}(`, ...args, ")"]);
+        if (statement.expression.end > c.call.end) rw.e.delete(c.call.end, statement.expression.end);
+      } else {
+        const helper = ({ create: "authCreate", update: "authUpdateOne", delete: "authDeleteOne", deleteMany: "authDeleteMany" } as const)[op];
+        rw.e.rearrange(c.call.getStart(rw.sf), c.call.end, [`${this.compat(rw, helper)}(`, range(c.ctx), `, "${c.model}", `, ...args, ")"]);
+      }
+      rw.count(statement ? "adapter writes → ctx.authCommands" : "adapter writes in an action → ctx.authAdmin");
+    });
   }
   private readsToken(n: ts.Node): boolean {
     const fn = this.topFunction(n);

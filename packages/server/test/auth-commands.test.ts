@@ -45,6 +45,7 @@ const fns = {
     },
   }),
   renamed: internalMutationGeneric({ args: authCommandResult, handler: () => null }),
+  shardOf: internalMutationGeneric({ args: {}, handler: (ctx: MutationCtx) => ctx.shard ?? null }),
   publicDone: mutationGeneric({ args: authCommandResult, handler: () => null }),
   aQuery: internalQueryGeneric({ args: {}, handler: () => null }),
 };
@@ -364,6 +365,14 @@ describe("the row (§4.1)", () => {
     expect(rows()).toEqual([]);
     e.runMutation("c:rename", { orgId: "o1", name: "x" });
     expect(rows()).toHaveLength(1);
+  });
+
+  test("a mutation knows its shard (`ctx.shard`), and a local run has none", () => {
+    const reader = overlayReader({ scan: () => [], get: () => null }, schema);
+    const shardOf = mutationGeneric({ args: {}, handler: (ctx: MutationCtx) => ctx.shard ?? null });
+    expect(engine().e.runMutation("c:shardOf", {}).value).toBe(SHARD);
+    expect(engine(() => null).e.runMutation("c:shardOf", {}).value).toBe("");
+    expect(runLocalMutation(shardOf as never, {}, { schema, reader }).value).toBeNull();
   });
 
   test("a local run (offline, optimistic) records nothing and returns placeholder ids (§2)", () => {
