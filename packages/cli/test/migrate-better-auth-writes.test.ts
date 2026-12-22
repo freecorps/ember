@@ -16,6 +16,7 @@ afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 const write = (op: string, input: string, more = "") => `ctx.runMutation(components.betterAuth.adapter.${op}, { input: ${input}${more} })`;
 const PAGE = ", paginationOpts: { cursor: null, numItems: 100 }";
+const MEMBER = '{ model: "member", where: [{ field: "organizationId", value: args.a }, { field: "userId", value: args.b }] }';
 const BY_ID = 'where: [{ field: "_id", value: args.a }]';
 const ARGS = "{ a: v.string(), b: v.string() }";
 const inMutation = (body: string, name = "f") => `export const ${name} = mutation({ args: ${ARGS}, handler: async (ctx, args) => {\n  ${body}\n} });\n`;
@@ -279,18 +280,32 @@ describe("what runs with a write", () => {
     left(inMutation(`await ${RENAME};`), /`databaseHooks`/, { options: "...shared,", more: "const shared = { databaseHooks: {} };\n" });
     left(inMutation(`await ${write("create", '{ model: "member", data: { organizationId: args.a, userId: args.b, role: "x", createdAt: 1 } }')};`), /`generateId` is set/, { options: 'advanced: { database: { generateId: "uuid" } },' });
   });
-  it("deleteMany: a whole page converts and says that no match is a success; a small one is a choice of rows", () => {
-    const many = (page: string) => inMutation(`await ${write("deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', page)};`);
-    const m = converted(many(PAGE), 'authCommands(ctx, "session").deleteMany(');
-    expect(m).toContain("none is a success");
+  it("deleteMany: converts only where Convex's one page held every row that matches", () => {
+    const many = (page: string, input = MEMBER, wrap = inMutation) => wrap(`await ${write("deleteMany", input, page)};`);
+    const m = converted(many(PAGE), 'authCommands(ctx, "member").deleteMany(');
+    expect(m).toContain("None is a success");
     expect(m).not.toContain("NotFound");
-    left(many(", paginationOpts: { cursor: null, numItems: 5 }"), /one page of the rows that match \(`numItems` is `5`\).*read the rows, then delete each by its id/);
-    left(many(", paginationOpts: { cursor: null, numItems: Number(args.b) }"), /one page of the rows/);
-    left(many(", paginationOpts: { cursor: args.b, numItems: 100 }"), /one page of the rows that match, from a cursor/);
-    // Another limit, or a spread that may give a smaller `numItems`: not known to be every row.
-    left(many(", paginationOpts: { cursor: null, numItems: 100, maximumRowsRead: 5 }"), /the page has `maximumRowsRead`, which may make it smaller/);
-    left(many(", paginationOpts: { cursor: null, numItems: 100, ...{ numItems: 5 } }"), /the page has `\.\.\.\{ numItems: 5 \}`, which may make it smaller/);
+    converted(many(PAGE, MEMBER, inAction), 'authDeleteMany(ctx, "member", ');
+    converted(many(PAGE, MEMBER.replace("member", "teamMember").replace("organizationId", "teamId")), 'authCommands(ctx, "teamMember").deleteMany(', { plugins: TEAMS });
+    for (const wrap of [inMutation, inAction]) {
+      // More rows than the page may match, whatever its size: of an organization with 150 members, 50 stayed.
+      const owned = [["session", "userId"], ["member", "organizationId"], ["invitation", "organizationId"]] as const;
+      for (const [model, owner] of owned) for (const n of ["100", "1000"]) {
+        left(many(`, paginationOpts: { cursor: null, numItems: ${n} }`, `{ model: "${model}", where: [{ field: "${owner}", value: args.a }] }`, wrap), new RegExp(`one page of the rows that match \\(\`numItems\` is \`${n}\`\\), and Ember's \`deleteMany\` all of them.*the one call replaces the loop.*read the rows, then delete each by its id.*The target is \`ctx\\.auth(Commands|Admin)\\.${model}\\.deleteMany`));
+      }
+      left(many(", paginationOpts: { cursor: null, numItems: 5 }", MEMBER, wrap), /one page of the rows that match \(`numItems` is `5`\)/);
+      left(many(", paginationOpts: { cursor: null, numItems: Number(args.b) }", MEMBER, wrap), /`numItems` is `Number\(args\.b\)`/);
+      left(many(", paginationOpts: { cursor: args.b, numItems: 100 }", MEMBER, wrap), /one page of the rows that match, from a cursor/);
+      // Another limit, or a spread that may give a smaller `numItems` or a cursor, before or after.
+      left(many(", paginationOpts: { cursor: null, numItems: 100, maximumRowsRead: 5 }", MEMBER, wrap), /the page has `maximumRowsRead`, which may make it smaller/);
+      for (const page of ["cursor: null, numItems: 100, ...{ numItems: 5 }", "...{ numItems: 5 }, cursor: null, numItems: 100"]) left(many(`, paginationOpts: { ${page} }`, MEMBER, wrap), /the page has `\.\.\.\{ numItems: 5 \}`/);
+      left(`const PAGE = { cursor: null, numItems: 100 };\n${many(", paginationOpts: PAGE", MEMBER, wrap)}`, /`numItems` is not in sight/);
+    }
     expect(converted(inMutation(`await ${DROP};`), "authCommands(")).toContain("`NotFound`");
+  });
+  it("deleteMany in a loop until `isDone` stays, with the one call that replaces it", () => {
+    const loop = (cursor: string) => `let cursor: string | null = null;\n  for (;;) {\n    const r = await ${write("deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', `, paginationOpts: { cursor${cursor}, numItems: 100 }`)};\n    if (r.isDone) break;\n    cursor = r.continueCursor;\n  }`;
+    for (const cursor of ["", ": null"]) for (const wrap of [inMutation, inAction]) left(wrap(loop(cursor)), /If the app means them all \(a loop that ends with `isDone`\), the one call replaces the loop/);
   });
   it("a delete says what Better Auth deletes with the row", () => {
     expect(converted(inMutation(`await ${write("deleteOne", `{ model: "organization", ${BY_ID} }`)};`), "authCommands(")).toContain("Better Auth deletes the row's members, invitations, teams and roles with it");
@@ -309,7 +324,7 @@ describe("what runs with a write", () => {
       expect(action.includes(COPIES), model).toBe(model !== "session" && model !== "organizationRole");
     }
     expect(converted(inAction(op("deleteOne", "user")), "authDeleteOne(", { plugins: "" })).not.toContain(COPIES); // no organizations, no copies
-    expect(text(`await ${write("deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', PAGE)};`)).toContain(HOLDS);
+    expect(text(`await ${write("deleteMany", MEMBER, PAGE)};`)).toContain(HOLDS);
     for (const [model, field, value] of [["member", "role", '"member"'], ["invitation", "status", '"canceled"'], ["invitation", "expiresAt", "1"]] as const) {
       expect(text(op("updateOne", model, `, update: { ${field}: ${value} }`)), field).toContain(HOLDS);
       expect(text(op("updateOne", model, `, update: { ${field}: ${value} }`), inAction), field).toContain(COPIES);
@@ -330,23 +345,38 @@ describe("what runs with a write", () => {
   });
 });
 
+it("deleteMany, in an action and in a mutation, typechecks", async () => {
+  const dir = project("delete-many");
+  const files = {
+    "convex.config.ts": CONFIG,
+    "schema.ts": 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n',
+    "auth.ts": setup(),
+    "a.ts": `import { action, mutation } from "./_generated/server";\nimport { components } from "./_generated/api";\nimport { v } from "convex/values";\n${inMutation(`await ${write("deleteMany", MEMBER, PAGE)};`)}${inAction(`await ${write("deleteMany", MEMBER, PAGE)};`, "g")}`,
+  };
+  mkdirSync(join(dir, "convex"), { recursive: true });
+  for (const [f, text] of Object.entries(files)) writeFileSync(join(dir, "convex", f), text);
+  const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
+  expect(r.outputs["a.ts"]).toContain('authCommands(ctx, "member").deleteMany(');
+  expect(r.outputs["a.ts"]).toContain('authDeleteMany(ctx, "member", ');
+  expect((await verify(join(dir, "ember"), false)).diagnostics).toEqual([]);
+}, 60_000);
+
 it("an app without organizations: its helpers typecheck", async () => {
   const dir = project("no-orgs");
   const files = {
     "convex.config.ts": CONFIG,
     "schema.ts": 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n',
     "auth.ts": setup({ plugins: "" }).replace(", organization }", " }").replace("magicLink", "magicLink as _unused"),
-    "a.ts": `import { action, mutation } from "./_generated/server";\nimport { components } from "./_generated/api";\nimport { v } from "convex/values";\n${inMutation(`await ${write("deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', PAGE)};`)}${inAction(`const user = await ${write("create", '{ model: "user", data: { name: args.a, email: args.b, emailVerified: false, createdAt: 1, updatedAt: 1 } }')};
+    "a.ts": `import { action, mutation } from "./_generated/server";\nimport { components } from "./_generated/api";\nimport { v } from "convex/values";\n${inMutation(`await ${write("deleteOne", `{ model: "session", ${BY_ID} }`)};`)}${inAction(`const user = await ${write("create", '{ model: "user", data: { name: args.a, email: args.b, emailVerified: false, createdAt: 1, updatedAt: 1 } }')};
   await ${write("updateOne", '{ model: "user", where: [{ field: "_id", value: user._id }], update: { name: args.b } }')};
-  await ${write("deleteOne", `{ model: "session", ${BY_ID} }`)};
-  await ${write("deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', PAGE)};`, "g")}`,
+  await ${write("deleteOne", `{ model: "session", ${BY_ID} }`)};`, "g")}`,
   };
   for (const [f, text] of Object.entries(files)) {
     mkdirSync(join(dir, "convex", f, ".."), { recursive: true });
     writeFileSync(join(dir, "convex", f), text);
   }
   const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
-  for (const helper of ["authCreate", "authUpdateOne", "authDeleteOne", "authDeleteMany", "authCommands"]) expect(r.outputs["a.ts"]).toContain(`${helper}(ctx, `);
+  for (const helper of ["authCreate", "authUpdateOne", "authDeleteOne", "authCommands"]) expect(r.outputs["a.ts"]).toContain(`${helper}(ctx, `);
   expect(r.outputs["authCompat.ts"]).not.toMatch(/ctx\.db|"organization\w*": \{/);
   expect((await verify(join(dir, "ember"), false)).diagnostics).toEqual([]);
 }, 60_000);
