@@ -190,7 +190,13 @@ async function handleAccept(request: Request, stub: (shard: string) => RestoreRp
   const shard = typeof body?.shard === "string" ? body.shard : "";
   if (!validShard(shard)) return fail(400, "bad_shard", `invalid shard ${JSON.stringify(body?.shard)}`);
   if (!isAcceptedBy(body?.by)) return fail(400, "bad_request", "by must say who accepts the data: 1 to 200 characters on one line");
-  const r = await stub(shard).acceptPartialWrite(shard, body.by.trim());
+  let r: AcceptAnswer;
+  try {
+    r = await stub(shard).acceptPartialWrite(shard, body.by.trim());
+  } catch (e) {
+    // The object was reset or killed (its memory or CPU limit), possibly after the transaction was durable.
+    return fail(500, "accept_unconfirmed", `${shard} was stopped while it accepted the data (${(e as Error)?.message ?? String(e)}): GET /api/_ember/status says whether it is accepted or still stopped, with its data either way`);
+  }
   if (!r.ok) return fail(409, r.code, r.message);
   // Accepted and durable. The object restarts to run again (the call fails by design); its first calls may still meet the
   // instance that is going away.

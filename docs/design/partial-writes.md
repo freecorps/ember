@@ -258,18 +258,57 @@ shards cannot register.
 
 - **Restore** to a bookmark, through the route that already restores a shard without writing to it (`restorePrepareAhead`).
   Bookmarks are hourly, so later acknowledged writes are lost.
-- **Accept the data** (`ember shards accept`, `packages/runtime/src/accept.ts`). One transaction, then a restart. Documents, jobs and
-  files stay as they are. The transaction:
+- **Accept the data** (`ember shards accept`, `packages/runtime/src/accept.ts`). One transaction, a restart, then a trial start.
+  Documents, jobs and files stay as they are. The transaction:
+  - finishes what the cut left between two names: a table (or `_jobs`) that was being replaced takes its copy when only the copy is
+    there, and a copy whose table still exists is dropped;
+  - makes every group of runtime tables whole. Such a group is created together when first used, and the code looks for one of them
+    and takes the rest for granted (Auth inbox, Auth commands, due rows, broadcast log, published snapshots, outcomes);
   - stages every aggregate, search and external index of the schema the shard stores (not the deployed one, which it may not have
     migrated to), and has the next boot check each table's indexes against the schema: a migration may be what was cut;
+  - stages a plain (`db`) index too when documents may be missing from it. A migration adds the index's key column empty and
+    records the backfill later, so a cut between the two leaves an index that looks right and finds nothing. A key is NULL only until
+    it is filled, so one NULL is enough to stage it, and the index itself finds the first one with a single seek. In a sparse index
+    NULL also means "not in the index", and only a scan of the table would find it: a sparse index is always staged;
   - counts the file references again. They are statements of their own, and one too low has the GC delete a file a document names;
-  - sets a new epoch, so that no client resumes; in `global:main` it also has every shard load the replicated tables again;
+  - forgets how far the shard's copies of other shards' tables had got, and asks each source for a fresh one. A source that had given
+    up on the stopped shard sends nothing until it is asked. In `global:main` it has every shard load the replicated tables again;
+  - sets a new epoch, so that no client resumes;
   - records who accepted and when, with the bookmark of the stopped shard, and closes the guard last.
 
-  It is refused when a table was being replaced and is gone: only a restore brings those documents back. The stored mark already
-  violates the key, so the guard cannot protect this transaction as it does others: a kill inside it may keep a part. That part is only
-  ever derived data, the mark is still there, and accepting again ends the same (swept at every write). A client that was never told
-  its mutation had run sends it again, over what was half saved.
+  The stored mark already violates the key, so the guard cannot protect this transaction as it does others: a kill inside it may keep
+  a part. That part is only ever derived data, the mark is still there, and accepting again ends the same (swept at every write).
+
+**The first start after an acceptance is a trial.** The checks above cover what is known. The review of the first version found
+half-made tables they missed: the marks were closed, every boot threw, and the restore was lost with them. So the acceptance leaves
+`accept_trial` in the shard, and the boot changes it to `running`, durably, before it migrates. It is removed only when the boot has
+finished and has read what every alarm and status call reads. A boot that throws, whose migration fails (`MigrationFailed`), or that
+is killed leaves the key, and the next one stops the shard as before, with the reason: `status`, `bookmarks`, a restore and another
+acceptance all answer. `MigrationRefused` is no failure of the data: it leaves the shard as it does any other, for a deploy to fix.
+That start has proved nothing, so the key goes back to `due`, and the start of the deploy that fixes it is the trial. The mark of a
+failed trial survives a rollback to a runtime that does not know it, and stops the shard again at the next roll-forward; accepting
+again fixes that and loses nothing.
+
+**What an acceptance promises:**
+
+- the shard starts and takes work, or it is stopped again with both ways out;
+- every document in it is found by its id, in lists, indexes and searches, and is counted once in each aggregate;
+- no file that a document names is deleted, also when the document is in a table the schema no longer has. Those tables have no
+  field types to go by, so any string in them equal to a file's id counts: a file may be kept that nothing uses;
+- a copy of another shard's table is not reported complete until its source has filled it again;
+- pending jobs are kept.
+
+**What it does not:**
+
+- the writes the cut lost are lost, and nobody can say which mutation they were of. A rule of the app that spans several documents
+  (a total and its lines) may be broken;
+- a client that was never told its mutation had run sends it again, over what was half saved. A job whose end was not saved runs
+  again;
+- it is refused, with nothing changed, when a table was dropped and no copy has its rows (a table of copies is made again instead).
+  A migration drops one so only when it is empty (an incompatible type change), but nothing left in the shard proves that, so the
+  refusal stands and says that the table may have been empty. It is also refused when file references have to be counted over more
+  than 1,000,000 documents and files, more than one transaction can take. Very large documents can still reach the CPU limit below
+  that. The shard then stays stopped and unchanged, and only a restore is left.
 
 Automatic repair was rejected. Restoring to a bookmark taken before each turn works (45 of 45 exact, 0.7 s), but needs an `await`
 before every write turn and 2 rows to keep the bookmark. An undo record repeats what the transaction already is. Bumping the version
@@ -313,6 +352,27 @@ yielded to the platform before the cut, or the turn's end. That point is any `aw
 platform commits there (checked: a write before `scheduler.wait(1)` stays, one before `await Promise.resolve()` does not). **The same
 test must fail with the guard off,** and with each pair of §2 split again.
 
+**What an acceptance promises (§5) is swept the same way,** with the mark stored: the hook switches the foreign key's check off at the
+cut, so the shard really boots stopped. Two sweeps, and a turn, a kind of migration or a group of tables added later belongs in them:
+
+- **On a real shard** (`packages/runtime/test/accept-sweep.ts`), every turn above, cut at every *k*, is accepted. Then the documents are
+  the ones the cut left, §5's list holds, the shard takes new work, and the stopped turn runs again. The turns include a backfill step,
+  the first and a later delivery of copies, a pull of the replicated tables and its switch to another snapshot, a restore's end and a
+  registration in `global:main`. The boots are a new shard's first, a new version's bookmark, an upgrade of the runtime's tables, and
+  six deploys. Those six are swept twice more: rolled back before the acceptance and then deployed again, and with the start after the
+  acceptance stopped as well, at each of its writes, from every state an acceptance leaves.
+- **On the storage alone** (`packages/server/test/rebuild.test.ts`), twelve migrations: indexes, a column and a table added; a search
+  index and an aggregate changed; indexes that keep their name and get other fields, one of them sparse; unused fields removed with
+  their indexes; an empty table made again for another type; a shard's first migration; both storage conversions, alone and with a new
+  schema; the first format 3 table; a table leaving the schema; copies made again; an import that takes a table back to classic storage.
+  Each is cut at every *k*, and the migration that repairs is cut at every *k* again, going forward or back; each state that leaves
+  must work under both versions. The two that leave a classic table's creation order to fill are also swept with a deploy that takes
+  the table away before it is full, and one that brings it back.
+
+Not swept: a change of a union table's variants and the `.e2ee()` toggle, which add no kind of statement; the publisher's side of the
+pull layout in `global:main`, whose half-made tables have a test of their own (`replicated-publish-shard.test.ts`); and the fetch from
+R2 before a pull, which writes nothing.
+
 Also: a stored open guard stops the shard at boot, cached or not, and is still there after requests, an alarm and a socket; both ways
 out; the counters of §1; no reopened guard on the commit path.
 
@@ -328,8 +388,8 @@ out; the counters of §1; no reopened guard on the commit path.
    **Run as R24 and R25.** R24 did not pass its own rules in four cases, by faults of its driver, and left three things open: an import with documents, a job that
    is always killed, and the admin routes' 500, fixed since. R25 measured all three, and passed. R25 also found the cached boot of §2,
    fixed since. **Open:** the one CPU state of R24 that nobody could explain, and the public text, which waits for #505.
-4. **Accept the data** (§5), with the CLI for both ways out: `ember restore`, which already reached a stopped shard, and
-   `ember shards accept`.
+4. **Accept the data** (§5), with the trial start and the sweep of §8, and the CLI for both ways out: `ember restore`, which already
+   reached a stopped shard, and `ember shards accept`.
 5. **The objects with their own `transactionSync`;** the lint's list becomes empty.
 6. **The group limit** and the yield.
 

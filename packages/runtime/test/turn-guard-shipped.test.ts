@@ -516,8 +516,10 @@ describe("the data of a stopped shard is accepted", () => {
       await evictDurableObject(shardStub(shard));
       expect((await send(shard)).body.error.code).toBe("PartialWrite");
 
+      // Not `optPlain`'s and the other plain indexes, which are full; a sparse one cannot tell.
+      const staged = [{ table: "messages", index: "search_body", kind: "search" }, { table: "optSparse", index: "by_k", kind: "db" }];
       const r = await accept(shard, "  ada  ");
-      expect(r).toMatchObject({ status: 200, body: { ok: true, shard, accepted: { by: "ada", undo: expect.stringMatching(/^[0-9a-f]{8}-/) as string, at: expect.any(Number) as number }, staged: [{ table: "messages", index: "search_body", kind: "search" }], refused: null } });
+      expect(r).toMatchObject({ status: 200, body: { ok: true, shard, accepted: { by: "ada", undo: expect.stringMatching(/^[0-9a-f]{8}-/) as string, at: expect.any(Number) as number }, staged, refused: null } });
       expect(await rowsOf(shard, "SELECT * FROM messages")).toEqual(documents);
       expect(await rowsOf(shard, "SELECT open FROM _ember_guard WHERE open IS NOT NULL UNION ALL SELECT open FROM _ember_changes WHERE open IS NOT NULL")).toEqual([]);
       expect((await shardStub(shard).inspect()).epoch).not.toBe(epoch);
@@ -600,10 +602,10 @@ describe("the data of a stopped shard is accepted", () => {
   });
 
   for (const [name, sql, message] of [
-    ["a table of the schema", "ALTER TABLE messages RENAME TO messages__compacting", /was replacing "messages", which is gone/],
-    ["the jobs", "ALTER TABLE _jobs RENAME TO _jobs_v3", /its jobs are gone/],
+    ["a table of the schema", "DROP TABLE messages", /was replacing "messages", which is gone/],
+    ["the jobs", "DROP TABLE _jobs", /The jobs of this shard are gone/],
   ] as const) {
-    it(`refused, and nothing written, when the transaction was replacing ${name}`, async () => {
+    it(`refused, and nothing written, when the transaction dropped ${name} and nothing has its rows`, async () => {
       const shard = `guard:accept-gone-${name.length}`;
       expect((await send(shard)).body.ok).toBe(true);
       await inside(shard, (_i, s) => void s.storage.sql.exec(sql));
@@ -618,6 +620,21 @@ describe("the data of a stopped shard is accepted", () => {
       expect((await send(shard)).body.error.code).toBe("PartialWrite");
     });
   }
+
+  it("a table whose rows are all in the copy that was replacing it is finished, and so are the jobs", async () => {
+    const shard = "guard:accept-copies";
+    expect((await send(shard)).body.ok).toBe(true);
+    await inside(shard, async (i, s) => {
+      await (i as unknown as Shard).enqueueJob(shard, { fn: "messages:send", args: {}, runAt: Date.now() + 3_600_000, jobId: "kept" } as never);
+      s.storage.sql.exec("ALTER TABLE messages RENAME TO messages__compacting");
+      s.storage.sql.exec("ALTER TABLE _jobs RENAME TO _jobs_v3");
+    });
+    await storeOpenGuard(shard, "its own row");
+    await evictDurableObject(shardStub(shard));
+    expect((await accept(shard)).body).toMatchObject({ ok: true, refused: null });
+    expect(await list(shard)).toEqual(["x"]);
+    expect(await rowsOf(shard, "SELECT job_id FROM _jobs WHERE job_id = 'kept'")).toHaveLength(1);
+  });
 
   it("a shard stopped for another reason, or tables of a newer runtime, are not this operator's to accept", async () => {
     const shard = "guard:accept-other";
