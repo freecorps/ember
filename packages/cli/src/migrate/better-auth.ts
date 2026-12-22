@@ -172,6 +172,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   private readonly gaps: Gap[] = [];
   /** Constants that hold the component or a part of it (`const ba = components.betterAuth`), and the client's aliases. */
   private readonly aliases = new Set<ts.VariableDeclaration>();
+  private readonly usedAliases = new Set<ts.Node>();
   /** Component calls that were converted. */
   private readonly converted = new Set<ts.Node>();
   /** References to the component this class reports or removes itself (components.ts skips them). */
@@ -626,6 +627,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const st = d.parent.parent as ts.Statement;
       if (!left.has(d)) {
         this.removed.add(d);
+        if (!this.usedAliases.has(d) && (this.exported(st) || this.exportsOf(d).length)) {
+          this.find(d, "manual", "auth-adapter", `\`${norm(d, 60)}\` is exported and nothing here uses it, so it was removed: a file outside this folder that imports it must use \`ctx.db.query("auth:<model>")\`, \`ctx.authCommands\` or \`ctx.authAdmin\` instead`);
+        }
         this.edit(st, (rw) => {
           rw.deleteLine(st);
           rw.count("constants of the Better Auth component removed");
@@ -655,6 +659,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const alias = direct ? undefined : this.aliasOf(id);
     if (!direct && !(alias && this.aliases.has(alias as ts.VariableDeclaration))) return;
     if (!this.reaches(this.componentPath(id)) || this.gone(id)) return;
+    if (alias) this.usedAliases.add(alias);
     // The whole chain: `components.betterAuth.adapter.findOne`.
     let top: ts.Expression = id;
     const outer = (n: ts.Node) => ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n) || ts.isAsExpression(n) || ts.isSatisfiesExpression(n);

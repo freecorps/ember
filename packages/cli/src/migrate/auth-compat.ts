@@ -148,7 +148,9 @@ export function authCopyFindPage<M extends keyof AuthCopies & string>(
 function assertAdminAnswers(ctx: ActionCtx, model: string, where: AuthWhere): void {
   if (ctx.shard === "global:main") return;
   const [kind, field] = model === "user" ? ["user", "id"] : ["org", model === "organization" ? "id" : "organizationId"];
-  if (where.some((w) => w.field === field && ctx.shard === \`\${kind}:\${String(w.value)}\`)) return;
+  // Named by a plain equality that every row must meet: no other operator, and no OR in the list.
+  const equal = (w: AuthWhere[number]) => w.field === field && (w.operator ?? "eq") === "eq" && ctx.shard === \`\${kind}:\${String(w.value)}\`;
+  if (where.some(equal) && where.every((w) => w.connector !== "OR")) return;
   throw new EmberError("WrongShard", \`auth:\${model}: an action in \${ctx.shard} sees only that shard's own Better Auth rows, and what was asked for is not known to be one of them: run the action on global:main\`);
 }`,
   },

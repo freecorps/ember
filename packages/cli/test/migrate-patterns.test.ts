@@ -53,7 +53,7 @@ export async function viaAlias(db: ViaCount) {
     });
     const text = r.outputs["a.ts"]!;
     expect(text).toContain("export function count(db: Db) {\n  return db.query(\"t\").collect().length;");
-    expect(text).toContain("export function who(auth: Auth) {\n  return (auth.getUserIdentity())?.subject;");
+    expect(text).toContain("export function who(auth: Auth) {\n  return auth.getUserIdentity()?.subject;");
     expect(text).toContain("export function viaHandler(ctx: Parameters<typeof handler>[0]) {\n  return ctx.db.query");
     expect(text).toContain("export function viaAlias(db: ViaCount) {\n  return db.get(");
     expect(manual(r)).toEqual([]);

@@ -10,7 +10,7 @@ import { HIDDEN_FIELDS } from "../../auth/src/hidden.ts";
 import { SECRET } from "../src/migrate/better-auth.ts";
 import { NOT_CONVERTED_FILE } from "../src/migrate/auth-compat.ts";
 import type { MigrateResult } from "../src/migrate/index.ts";
-import { app, CONFIG, found, HEAD, inAction, inQuery, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
+import { app, CONFIG, found, HEAD, inAction, inQuery, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -214,6 +214,20 @@ describe("other names for the component and its client", () => {
     const ns = snippet({ ...files, "auth.ts": setup(), "a.ts": 'import { query } from "./_generated/server";\nimport * as auth from "./auth";\nexport const f = query({ args: {}, handler: async (ctx) => await auth.authComponent.safeGetAuthUser(ctx) });\n' });
     expect(ns.outputs["a.ts"]).toContain("(ctx) => safeGetAuthUser(ctx)");
     expect(ns.outputs["a.ts"]).not.toContain("./auth\"");
+  });
+
+  it("an exported alias: gone with no item when what uses it converted, a manual item when nothing here does", () => {
+    const files = { "convex.config.ts": CONFIG, "auth.ts": setup() };
+    const use = `${HEAD}import { ba } from "./ba";\n${inQuery('ctx.runQuery(ba.adapter.findOne, { model: "member", where: [{ field: "organizationId", value: args.a }] })')}`;
+    for (const ba of ['export const ba = components.betterAuth;\n', 'const ba = components.betterAuth;\nexport { ba };\n']) {
+      const text = `import { components } from "./_generated/api";\n${ba}`;
+      const used = snippet({ ...files, "ba.ts": text, "a.ts": use });
+      expect(used.outputs["a.ts"]).toContain('authCopyFindOne(ctx, "member"');
+      expect(found(used, "ba.ts"), ba).toEqual([]);
+      const unused = snippet({ ...files, "ba.ts": text });
+      expect(found(unused, "ba.ts"), ba).toEqual(["manual auth-adapter"]);
+      expect(message(unused, "auth-adapter")).toMatch(/exported and nothing here uses it.*a file outside this folder/);
+    }
   });
 
   it("negative: a reference nothing converted is a manual item, and what is left throws", () => {

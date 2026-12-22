@@ -120,6 +120,12 @@ describe("the fixture app: a local install with organizations", () => {
     await expect(m.authFindOne!(ctx("org:acme"), "organization", id("other"))).rejects.toMatchObject({ code: "WrongShard" });
     expect(await m.authFindOne!(ctx("org:acme"), "member", [...id("m9"), ...id("acme", "organizationId")])).toBeNull();
     expect(await m.authFindOne!(ctx("org:acme", { id: "m1" }), "member", id("m1"))).toEqual({ id: "m1", _id: "m1" });
+    // Only a plain equality that every row must meet names the organization.
+    const own = { field: "organizationId", value: "acme" };
+    for (const where of [[{ ...own, operator: "ne" }], [{ ...own, connector: "OR" }, { field: "id", value: "m9", connector: "OR" }], [own, { field: "id", value: "m9", connector: "OR" }]]) {
+      await expect(m.authFindOne!(ctx("org:acme"), "member", where)).rejects.toMatchObject({ code: "WrongShard" });
+    }
+    expect(await m.authFindOne!(ctx("org:acme"), "member", [{ ...own, operator: "eq", connector: "AND" }])).toBeNull();
     // An organization's shard gets part of a user's row: a field like `banned` would be missing, not false.
     await expect(m.authFindOne!(ctx("org:acme", { id: "u1" }), "user", id("u1"))).rejects.toMatchObject({ code: "WrongShard" });
     await expect(m.getAuthUser!(ctx("org:acme", { id: "u1" }))).rejects.toMatchObject({ code: "WrongShard" });
@@ -241,55 +247,56 @@ describe("adapter reads", () => {
     expect(page.outputs["a.ts"]).toContain('authFindPage(ctx, "member", [{ field: "organizationId", value: args.a }], 50)');
   });
 
-  it("negative: anything not shown to be the same is left as it was, and reported with its target", () => {
-    const m = '"member"';
-    const cases: Array<[string, RegExp]> = [
-      // Rows of every organization: no shard holds them.
-      [`{ model: ${m}, where: [{ field: "userId", value: args.a }] }`, /every organization/],
-      [`{ model: ${m} }`, /every organization/],
-      [`{ model: "session", where: [{ field: "token", value: args.a }] }`, /only in the Auth Durable Object/],
-      [`{ model: args.a, where: [] }`, /not a literal name/],
-      [`{ model: ${m}, where: args.a }`, /not an inline list/],
-      [`{ model: ${m}, where: [{ field: args.b, value: args.a }] }`, /no literal field/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", operator: "in", value: ["x"] }] }`, /other than equality/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "userId", value: args.b, connector: "OR" }] }`, /an OR/],
-      // Another organization may have it: this shard cannot say that nobody does.
-      [`{ model: "organization", where: [{ field: "slug", value: args.a }] }`, /cannot say that no such row exists/],
-      [`{ model: "user", where: [{ field: "email", value: args.a }] }`, /cannot say that no such row exists/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", operator: args.b }] }`, /not a literal/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", mode: "insensitive" }] }`, /not a literal/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a, ...args }] }`, /not an inline object/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "organizationId", value: args.b }] }`, /names a field twice/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], sortBy: { field: "createdAt", direction: "desc" } }`, /`sortBy`/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], offset: 1 }`, /`offset`/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], join: { user: true } }`, /`join`/],
-      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], select: ["role"] }`, /`select`/],
-      [`{ ...args, model: ${m} }`, /spread/],
-      [`{ model: "team", where: [{ field: "organizationId", value: args.a }] }`, /teams are not on/],
-    ];
-    for (const [args, why] of cases) {
-      const r = app(inQuery(read("findOne", args)));
-      expect(r.outputs["a.ts"], args).toContain(read("findOne", args));
-      expect(found(r), args).toEqual(["manual auth-adapter"]);
-      expect(message(r, "auth-adapter"), args).toMatch(why);
-      expect(message(r, "auth-adapter"), args).toContain("ctx.authAdmin");
-    }
-    for (const [args, why] of [
-      ['{ model: "member", where: [{ field: "role", operator: "in", value: ["x"] }] }', /more than equalities/],
-      ['{ model: "member", where: [{ field: "role", value: null }] }', /more than equalities/],
-      ['{ model: "rateLimit", where: [{ field: "key", value: args.a }] }', /no model `rateLimit`/],
-      ['{ model: "member" }', /no `where`/],
-      ['{ model: "member", where: [{ field: "userId", value: args.a }, { field: "userId", value: args.b }] }', /names a field twice/],
-      ['{ model: "session", where: [{ field: "token", value: args.a }] }', /names `token`, a secret/],
-      ['{ model: "member", where: [{ field: "userId", value: args.a }], select: ["role"] }', /`select`/],
-      ['{ model: "member", where: [{ field: "userId", value: args.a }], sortBy: { field: "createdAt", direction: "desc" } }', /`sortBy`/],
-      ['{ model: "member", where: [{ field: "userId", value: args.a }], offset: 1 }', /`offset`/],
-      ['{ model: "member", where: [{ field: "userId", value: args.a }], join: { user: true } }', /`join`/],
-    ] as const) {
-      const r = app(inAction(read("findOne", args)));
-      expect(r.outputs["a.ts"], args).toContain(read("findOne", args));
-      expect(message(r, "auth-adapter"), args).toMatch(why);
-    }
+  const m = '"member"';
+  it.each<[string, RegExp]>([
+    // Rows of every organization: no shard holds them.
+    [`{ model: ${m}, where: [{ field: "userId", value: args.a }] }`, /every organization/],
+    [`{ model: ${m} }`, /every organization/],
+    [`{ model: "session", where: [{ field: "token", value: args.a }] }`, /only in the Auth Durable Object/],
+    [`{ model: args.a, where: [] }`, /not a literal name/],
+    [`{ model: ${m}, where: args.a }`, /not an inline list/],
+    [`{ model: ${m}, where: [{ field: args.b, value: args.a }] }`, /no literal field/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", operator: "in", value: ["x"] }] }`, /other than equality/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "userId", value: args.b, connector: "OR" }] }`, /an OR/],
+    // Another organization may have it: this shard cannot say that nobody does.
+    [`{ model: "organization", where: [{ field: "slug", value: args.a }] }`, /cannot say that no such row exists/],
+    [`{ model: "user", where: [{ field: "email", value: args.a }] }`, /cannot say that no such row exists/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", operator: args.b }] }`, /not a literal/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", mode: "insensitive" }] }`, /not a literal/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a, ...args }] }`, /not an inline object/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "organizationId", value: args.b }] }`, /names a field twice/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], sortBy: { field: "createdAt", direction: "desc" } }`, /`sortBy`/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], offset: 1 }`, /`offset`/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], join: { user: true } }`, /`join`/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], select: ["role"] }`, /`select`/],
+    [`{ ...args, model: ${m} }`, /spread/],
+    [`{ model: "team", where: [{ field: "organizationId", value: args.a }] }`, /teams are not on/],
+  ])("negative: not shown to be the same in a query, so left as it was, and reported with its target: %s", (args, why) => {
+    const r = app(inQuery(read("findOne", args)));
+    expect(r.outputs["a.ts"]).toContain(read("findOne", args));
+    expect(found(r)).toEqual(["manual auth-adapter"]);
+    expect(message(r, "auth-adapter")).toMatch(why);
+    expect(message(r, "auth-adapter")).toContain("ctx.authAdmin");
+  });
+
+  it.each<[string, RegExp]>([
+    ['{ model: "member", where: [{ field: "role", operator: "in", value: ["x"] }] }', /more than equalities/],
+    ['{ model: "member", where: [{ field: "role", value: null }] }', /more than equalities/],
+    ['{ model: "rateLimit", where: [{ field: "key", value: args.a }] }', /no model `rateLimit`/],
+    ['{ model: "member" }', /no `where`/],
+    ['{ model: "member", where: [{ field: "userId", value: args.a }, { field: "userId", value: args.b }] }', /names a field twice/],
+    ['{ model: "session", where: [{ field: "token", value: args.a }] }', /names `token`, a secret/],
+    ['{ model: "member", where: [{ field: "userId", value: args.a }], select: ["role"] }', /`select`/],
+    ['{ model: "member", where: [{ field: "userId", value: args.a }], sortBy: { field: "createdAt", direction: "desc" } }', /`sortBy`/],
+    ['{ model: "member", where: [{ field: "userId", value: args.a }], offset: 1 }', /`offset`/],
+    ['{ model: "member", where: [{ field: "userId", value: args.a }], join: { user: true } }', /`join`/],
+  ])("negative: the same in an action: %s", (args, why) => {
+    const r = app(inAction(read("findOne", args)));
+    expect(r.outputs["a.ts"]).toContain(read("findOne", args));
+    expect(message(r, "auth-adapter")).toMatch(why);
+  });
+
+  it("negative: a cursor, too many rows, a helper of every kind of function, a part handed on, a write", () => {
     const cursor = app(inAction(read("findMany", '{ model: "member", where: [], paginationOpts: { cursor: args.a, numItems: 5 } }')));
     expect(message(cursor, "auth-adapter")).toMatch(/pages with a cursor/);
     const many = app(inAction(read("findMany", '{ model: "member", where: [], paginationOpts: { cursor: null, numItems: 1000 } }')));
