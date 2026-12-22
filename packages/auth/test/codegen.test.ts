@@ -1,7 +1,9 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { stripe } from "@better-auth/stripe";
 import { admin, jwt, organization, twoFactor, username } from "better-auth/plugins";
+import { createTableDdl, defineSchema, defineTable, v, withReplicas } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
+import { MAX_REPLICA_INDEXES, replicaColumns } from "../src/codegen.ts";
 import {
   assertNoReservedTables,
   authReplicaSpec,
@@ -243,6 +245,9 @@ describe("organization replication (PLAN §22 L3)", () => {
     expect(spec.shardKind).toBe("org");
     // The Auth DO resyncs every organization when the version changes: indexes alone never do that.
     expect(spec.version).toBe(plain.version);
+    // Pinned: a change of the fingerprint resyncs every organization of every environment. When this fails, either the
+    // tables above changed on purpose, or the change must keep the old value.
+    expect(plain.version).toBe("c8ffa7f29562502e");
     expect(authReplicaTables(withOrgs({ organization: true, member: { indexes: { by_a: ["userId", "role"] } } })).find((t) => t.name === "auth:member")!.indexes).toContainEqual({ name: "by_a", fields: ["userId", "role"] });
     // The function form too.
     expect(of(authReplicaSpec(defineAuth(() => ({ plugins: [organization()], ember: { replicate: { organization: true, member: { indexes: { by_a: ["userId", "role"] } } } } })))!, "member").indexes).toContainEqual({ name: "by_a", fields: ["userId", "role"] });
@@ -265,6 +270,41 @@ describe("organization replication (PLAN §22 L3)", () => {
   ])("ember.replicate refuses %s", (_what, replicate, message) => {
     expect(() => authReplicaSpec(withOrgs(replicate))).toThrow(message);
     expect(() => authReplicaTables(withOrgs(replicate))).toThrow(message);
+  });
+
+  it("ember.replicate refuses more indexes than the replica table can hold, and SQLite takes the most it accepts", async () => {
+    const many = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`by_x${i}`, ["userId", "role"]]));
+    const member = (n: number) => withOrgs({ organization: true, member: { indexes: many(n) } });
+    expect(() => authReplicaSpec(member(MAX_REPLICA_INDEXES + 1))).toThrow("auth: ember.replicate.member.indexes: 33 indexes; a model takes at most 32");
+    // A user with many fields: the columns run out before the indexes do.
+    const user = (n: number, extra: number) =>
+      defineAuth({
+        plugins: [organization()],
+        user: { additionalFields: Object.fromEntries(Array.from({ length: extra }, (_, i) => [`f${i}`, { type: "string" as const, required: false }])) },
+        ember: { replicate: { organization: true, user: { indexes: Object.fromEntries(Array.from({ length: n }, (_, i) => [`by_x${i}`, ["name"]])) } } },
+      });
+    expect(() => authReplicaSpec(user(29, 80))).toThrow(/user\.indexes: auth:user would need up to 101 columns \(\d+ fields, 1 automatic indexes, 29 of the app's\), and a Durable Object's table holds 100: declare 1 fewer/);
+    expect(() => authReplicaSpec(user(28, 80))).not.toThrow();
+    expect(() => authReplicaSpec(user(29, 20))).not.toThrow();
+
+    // `replicaColumns` against the tables the shards create, in both storage formats (a converted one has `_legacy` too).
+    const app = defineSchema({ notes: defineTable({ body: v.string() }) });
+    for (const config of [member(MAX_REPLICA_INDEXES), user(28, 80), user(29, 20), withOrgs()]) {
+      const tables = authReplicaTables(config);
+      const { manifest } = withReplicas(app, tables);
+      await runInDurableObject(env.SQLBOX.get(env.SQLBOX.idFromName(`replica-columns-${crypto.randomUUID()}`)), (_i, state) => {
+        for (const t of tables) {
+          const bound = replicaColumns(t.fields.length, t.indexes.length);
+          for (const compact of [false, 3] as const) {
+            for (const sql of createTableDdl(t.name, manifest.tables[t.name]!, new Map(), compact)) state.storage.sql.exec(sql);
+            const { n } = state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM pragma_table_info(?)", t.name).one();
+            expect(n + 1, `${t.name} (${compact || "classic"})`).toBeLessThanOrEqual(bound);
+            if (!compact) expect(n + 1, t.name).toBe(bound);
+            state.storage.sql.exec(`DROP TABLE "${t.name}"`);
+          }
+        }
+      });
+    }
   });
 
   it("ember.replicate refuses indexes of a model this config does not have", () => {

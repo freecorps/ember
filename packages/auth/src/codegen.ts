@@ -281,6 +281,18 @@ const INDEX_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 /** Names every replica table already uses. */
 const RESERVED_INDEXES = new Set(["by_id", "by_creation_time", "by_source_id"]);
 
+/** App indexes per model: each one is a column of the replica table, in every shard. */
+export const MAX_REPLICA_INDEXES = 32;
+/** A Durable Object's SQLite refuses a table with more columns. */
+const MAX_TABLE_COLUMNS = 100;
+/**
+ * The most columns a replica table with `fields` replicated fields and `indexes` indexes can take, whatever its storage
+ * format (`createTableSql` of `@freecorps/ember-server` ddl.ts; a test holds this to it): `_rowid`, `_id`,
+ * `_creationTime` and `_json`, `id` and the fields (64 columns at most: the rest are in `_json`), the key of each index,
+ * of `by_source_id` and of the creation order, and `_legacy`.
+ */
+export const replicaColumns = (fields: number, indexes: number): number => 4 + Math.min(64, fields + 1) + indexes + 3;
+
 /**
  * The app's own indexes per replicated model (`ember.replicate.<model>.indexes`), as written. Throws on a key that is
  * not a replicated model, on an option it does not have, and on any index while the replication is off.
@@ -313,6 +325,13 @@ function appIndexes(model: string, declared: Record<string, unknown>, table: Pic
   // SQLite compares index names without case.
   const taken = new Map(table.indexes.map((i) => [i.name.toLowerCase(), i]));
   const out: AuthReplicaTable["indexes"] = [];
+  // Every shard has the replica tables, so one table SQLite refuses stops the whole app: refused here instead.
+  const count = Object.keys(declared).length;
+  if (count > MAX_REPLICA_INDEXES) throw new Error(`auth: ember.replicate.${model}.indexes: ${count} indexes; a model takes at most ${MAX_REPLICA_INDEXES}`);
+  const columns = replicaColumns(table.fields.length, table.indexes.length + count);
+  if (columns > MAX_TABLE_COLUMNS) {
+    throw new Error(`auth: ember.replicate.${model}.indexes: ${table.name} would need up to ${columns} columns (${table.fields.length} fields, ${table.indexes.length} automatic indexes, ${count} of the app's), and a Durable Object's table holds ${MAX_TABLE_COLUMNS}: declare ${columns - MAX_TABLE_COLUMNS} fewer`);
+  }
   for (const [name, fields] of Object.entries(declared)) {
     const at = `auth: ember.replicate.${model}.indexes.${name}`;
     if (!INDEX_NAME.test(name) || name.includes("__")) throw new Error(`${at}: invalid index name (letters, digits and "_", starting with a letter, no "__", at most 64)`);
