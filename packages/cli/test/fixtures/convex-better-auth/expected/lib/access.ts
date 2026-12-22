@@ -1,4 +1,4 @@
-import { authRow, getAuthUser } from "../authCompat";
+import { authCopyFindOne, getAuthUser } from "../authCompat";
 import { errors } from "../errors";
 import type { MutationCtx, QueryCtx, ActionCtx } from "../_generated/server";
 
@@ -14,7 +14,7 @@ export function currentUserSync(ctx: Exclude<QueryCtx | MutationCtx | ActionCtx,
 
 export function requireMember(ctx: QueryCtx | MutationCtx, organizationId: string) {
   const user = currentUserSync(ctx);
-  const member = authRow(ctx.db.query("auth:member").withIndex("by_userId", (q) => q.eq("userId", user._id)).filter((q) => q.eq(q.field("organizationId"), organizationId)).first());
+  const member = authCopyFindOne(ctx, "member", { userId: user._id }, { organizationId: organizationId });
   if (!member) throw errors.NotAMember("NOT_A_MEMBER");
   return { user, member };
 }

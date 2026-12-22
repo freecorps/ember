@@ -661,13 +661,16 @@ export class FileRewriter {
       }
     }
     // The same for names only Better Auth's own code used (createClient, the options): it went to auth.config.ts.
-    if (this.st.auth?.edited(sf)) {
+    const auth = this.st.auth;
+    if (auth) {
+      const gone = (name: ts.Identifier) => (auth.edited(sf) && this.emptied(name)) || auth.gonePart(name);
       for (const d of decls) {
         const c = d.importClause;
         if (!c || replaced.includes(d)) continue;
         const named = c.namedBindings && ts.isNamedImports(c.namedBindings) ? c.namedBindings.elements : [];
-        for (const s of named) if (this.emptied(s.name)) emptied.add(s);
-        if (c.name && !c.namedBindings && this.emptied(c.name)) replaced.push(d);
+        for (const s of named) if (gone(s.name)) emptied.add(s);
+        const alone = c.namedBindings ? (ts.isNamespaceImport(c.namedBindings) && !c.name ? c.namedBindings.name : undefined) : c.name;
+        if (alone && gone(alone)) replaced.push(d);
       }
     }
     for (const spec of emptied) {

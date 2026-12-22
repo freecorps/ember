@@ -4,8 +4,8 @@
 // `undefined`, or an "Unauthenticated" error, when nobody is signed in). `notConverted.ts` holds the place of a value
 // that has no target, so that the module using it still loads.
 
-export type CompatPart = "getAuthUser" | "safeGetAuthUser" | "getAnyUserById" | "authRow" | "authPage" | "authFindOne" | "authFindPage" | "authTrigger" | "AuthTriggers" | "AuthDoc" | "AuthUser";
-type Part = CompatPart | "AuthRow" | "AuthWhere";
+export type CompatPart = "getAuthUser" | "safeGetAuthUser" | "getAnyUserById" | "authCopyFindOne" | "authCopyFindPage" | "authFindOne" | "authFindPage" | "authTrigger" | "AuthTriggers" | "AuthDoc" | "AuthUser";
+type Part = CompatPart | "AuthRow" | "AuthWhere" | "authRow" | "authCopy";
 
 interface Block {
   needs?: Part[];
@@ -13,6 +13,8 @@ interface Block {
   S?: string[];
   D?: string[];
   errors?: true;
+  /** Imports `EmberError`. */
+  ember?: true;
   text: string;
 }
 
@@ -46,19 +48,92 @@ export type AuthDoc<M extends string> = AuthRow<AuthDocuments[Extract<AuthTableN
   authRow: {
     needs: ["AuthRow"],
     text: `/** Gives a row its Better Auth id as \`_id\` (a copied row's own \`_id\` is local to the shard). */
-export function authRow<D extends { id: string | number }>(row: D): AuthRow<D>;
-export function authRow<D extends { id: string | number }>(row: D | null): AuthRow<D> | null;
-export function authRow<D extends { id: string | number }>(row: D | null): AuthRow<D> | null {
+function authRow<D extends { id: string | number }>(row: D): AuthRow<D>;
+function authRow<D extends { id: string | number }>(row: D | null): AuthRow<D> | null;
+function authRow<D extends { id: string | number }>(row: D | null): AuthRow<D> | null {
   if (!row) return null;
   const { _creationTime: _, ...rest } = row as D & { _creationTime?: number };
   return { ...rest, _id: row.id } as unknown as AuthRow<D>;
 }`,
   },
-  authPage: {
-    needs: ["authRow"],
-    text: `/** \`authRow\` over a page of rows. */
-export function authPage<D extends { id: string | number }, P>(result: P & { page: D[] }): Omit<P, "page"> & { page: AuthRow<D>[] } {
-  return { ...result, page: result.page.map((row) => authRow(row)) };
+  authCopy: {
+    S: ["DataModel", "MutationCtx", "QueryCtx"],
+    D: ["AuthDocuments"],
+    ember: true,
+    text: `type AuthValue = string | number | boolean | null | undefined;
+/** The models an organization's shard has a copy of, with the fields to read each by. */
+type AuthCopies = { [T in keyof DataModel & keyof AuthDocuments as T extends \`auth:\${infer M}\` ? M : never]: { [F in keyof AuthDocuments[T] | "id"]?: AuthValue } };
+type Copied = { id: string | number };
+interface CopyRange {
+  eq(field: string, value: unknown): CopyRange;
+}
+/** \`ctx.db\`, for a table named at run time. */
+interface CopyQuery {
+  withIndex(index: string, range: (q: CopyRange) => CopyRange): CopyQuery;
+  filter(test: (q: { eq(a: unknown, b: unknown): unknown; field(name: string): unknown }) => unknown): CopyQuery;
+  first(): Copied | null;
+  paginate(options: { numItems: number; cursor: string | null }): { page: Copied[]; isDone: boolean; continueCursor: string };
+}
+interface CopyReader {
+  query(table: string): CopyQuery;
+  replicaStatus(table: string): { state: string };
+}
+
+/** The rows of this shard's copy that match: \`by\` is the fields of an index, \`rest\` is compared row by row. */
+function authCopy(ctx: QueryCtx | MutationCtx, model: string, by: Record<string, AuthValue>, rest: Record<string, AuthValue>): CopyQuery {
+  for (const [field, value] of Object.entries({ ...by, ...rest })) if (value === undefined) throw new TypeError(\`auth:\${model}: the value of "\${field}" is undefined\`);
+  const db = ctx.db as unknown as CopyReader;
+  const fields = Object.keys(by);
+  // The component's \`null\` matched a missing field too, which is how the copy has an empty one.
+  let rows = db.query(\`auth:\${model}\`).withIndex("id" in by ? "by_source_id" : \`by_\${fields.join("_")}\`, (q) => fields.reduce((range, field) => range.eq(field, by[field] ?? undefined), q));
+  for (const [field, value] of Object.entries(rest)) rows = rows.filter((q) => q.eq(q.field(field), value ?? undefined));
+  return rows;
+}
+
+/**
+ * Convex's component answered for every organization; this copy, for the one of its shard. So "no such row" is an answer
+ * only when this shard would have it: with a copy that is not complete (\`global:main\` has none), for another
+ * organization, or for an id that is not here, this throws instead. A check like "not banned" must not pass by default.
+ */
+function assertCopyAnswers(ctx: QueryCtx | MutationCtx, model: string, where: Record<string, AuthValue>): void {
+  const db = ctx.db as unknown as CopyReader;
+  if (db.replicaStatus(\`auth:\${model}\`).state !== "ready") {
+    ctx.auth.user(); // for a signed-in caller, its error names the shard
+    throw new EmberError("Unavailable", \`auth:\${model}: this shard has no complete copy of Better Auth's tables (only an organization's shard gets one): run the function there\`);
+  }
+  const has = (table: string, id: AuthValue) => db.query(table).withIndex("by_source_id", (q) => q.eq("id", id ?? undefined)).first() !== null;
+  const organization = model === "organization" ? where.id : where.organizationId;
+  const here =
+    organization !== undefined
+      ? db.query("auth:organization").first()?.id === organization
+      : model === "teamMember" && where.teamId !== undefined
+        ? has("auth:team", where.teamId)
+        : has(\`auth:\${model}\`, where.id);
+  if (!here) throw new EmberError("WrongShard", \`auth:\${model}: this shard has only the rows of its own organization, and what was asked for is not one of them: run the function in that organization's shard, or read it in an action (ctx.authAdmin)\`);
+}`,
+  },
+  authCopyFindOne: {
+    needs: ["AuthDoc", "authCopy", "authRow"],
+    text: `/** One row of the shard's copy of a Better Auth table; null only when this shard would have it. */
+export function authCopyFindOne<M extends keyof AuthCopies & string>(ctx: QueryCtx | MutationCtx, model: M, by: AuthCopies[M], rest: AuthCopies[M] = {}): AuthDoc<M> | null {
+  const row = authCopy(ctx, model, by, rest).first();
+  if (!row) assertCopyAnswers(ctx, model, { ...by, ...rest });
+  return authRow(row) as unknown as AuthDoc<M> | null;
+}`,
+  },
+  authCopyFindPage: {
+    needs: ["AuthDoc", "authCopy", "authRow"],
+    text: `/** A page of the shard's copy of a Better Auth table. */
+export function authCopyFindPage<M extends keyof AuthCopies & string>(
+  ctx: QueryCtx | MutationCtx,
+  model: M,
+  by: AuthCopies[M],
+  rest: AuthCopies[M],
+  options: { numItems: number; cursor: string | null },
+): { page: AuthDoc<M>[]; isDone: boolean; continueCursor: string } {
+  assertCopyAnswers(ctx, model, { ...by, ...rest });
+  const result = authCopy(ctx, model, by, rest).paginate(options);
+  return { ...result, page: result.page.map((row) => authRow(row)) as unknown as AuthDoc<M>[] };
 }`,
   },
   authFindOne: {
@@ -74,7 +149,8 @@ export async function authFindOne<M extends keyof ActionCtx["authAdmin"]>(ctx: A
     needs: ["AuthDoc", "AuthWhere"],
     S: ["ActionCtx"],
     text: `/** The first \`numItems\` (at most 999) Better Auth rows that match, read by an action, oldest first. */
-export async function authFindPage<M extends keyof ActionCtx["authAdmin"]>(ctx: ActionCtx, model: M, where: AuthWhere, numItems: number): Promise<{ page: AuthDoc<M>[]; isDone: boolean }> {
+export async function authFindPage<M extends "user" | "session" | "organization" | "member" | "invitation" | "team">(ctx: ActionCtx, model: M, where: AuthWhere, numItems: number): Promise<{ page: AuthDoc<M>[]; isDone: boolean }> {
+  if (!Number.isInteger(numItems) || numItems < 1 || numItems > 999) throw new RangeError(\`authFindPage: numItems is \${numItems}, and ctx.authAdmin reads 1 to 999 rows here: page with its own \\\`offset\\\`\`);
   const rows = await ctx.authAdmin[model].findMany(where, { limit: numItems + 1, sortBy: { field: "createdAt" } });
   return { page: rows.slice(0, numItems).map((row) => ({ ...row, _id: row.id }) as unknown as AuthDoc<M>), isDone: rows.length <= numItems };
 }`,
@@ -140,36 +216,51 @@ function userParts(copies: boolean): Record<"AuthUser" | "safeGetAuthUser" | "ge
  * The signed-in user, from the claims of the caller's token (this app copies no Better Auth table into its shards). For
  * another field: return it from \`ember.claims\` in ember/auth.config.ts, then add it here and in \`safeGetAuthUser\`.
  */
-export type AuthUser = { _id: string; id: string; email: string; name: string; emailVerified: boolean };`,
+export type AuthUser = { _id: string; id: string; email: string; name: string; emailVerified: boolean };
+/** A field the claims do not have throws when it is read: \`if (user.banned)\` must not pass because nothing says it. */
+const claimsOnly = (user: AuthUser): AuthUser =>
+  new Proxy(user, {
+    get: (target, key) => {
+      if (typeof key === "string" && !(key in target) && key !== "then" && key !== "toJSON") throw new Error(\`the signed-in user has no "\${key}" in the token's claims: return it from ember.claims in ember/auth.config.ts, then add it to authCompat.ts\`);
+      return Reflect.get(target, key) as unknown;
+    },
+  });`,
         },
     safeGetAuthUser: {
       needs: ["AuthUser"],
       S,
       text: copies
         ? either("The signed-in user, or undefined. In queries and mutations: the shard's copy (`ctx.auth.user()`), so in an organization's shard only.", "safeGetAuthUser", "", "AuthUser | undefined", `  const user = ctx.auth.user();\n  return user ? { ...user, _id: user.id } : undefined;`, inAction)
-        : either("The signed-in user, or undefined.", "safeGetAuthUser", "", "AuthUser | undefined", `  const identity = ctx.auth.getUserIdentity();\n  if (!identity) return undefined;\n  const { email, name, emailVerified } = identity.claims ?? {};\n  return { _id: identity.subject, id: identity.subject, email, name, emailVerified } as AuthUser;`, inAction),
+        : either("The signed-in user, or undefined.", "safeGetAuthUser", "", "AuthUser | undefined", `  const identity = ctx.auth.getUserIdentity();\n  if (!identity) return undefined;\n  const { email, name, emailVerified } = identity.claims ?? {};\n  return claimsOnly({ _id: identity.subject, id: identity.subject, email, name, emailVerified } as AuthUser);`, inAction),
     },
     getAnyUserById: copies
       ? {
-          needs: ["AuthDoc", "authFindOne"],
+          needs: ["AuthDoc", "authCopyFindOne", "authFindOne"],
           S,
           text: either(
-            "A user by Better Auth id. In queries and mutations: of the shard's organization only.",
+            "A user by Better Auth id. In queries and mutations: of the shard's organization only (another id is an error, not null).",
             "getAnyUserById",
             ", id: string",
             'AuthDoc<"user"> | null',
-            `  const user = ctx.db.query("auth:user").withIndex("by_source_id", (q) => q.eq("id", id)).first();\n  return user && { ...user, _id: user.id };`,
+            '  return authCopyFindOne(ctx, "user", { id });',
             'authFindOne(ctx, "user", [{ field: "id", value: id }])',
           ),
         }
       : {
-          needs: ["authFindOne"],
-          text: `/** A user by Better Auth id, in an action (this app copies no Better Auth table into its shards). */\nexport const getAnyUserById = (ctx: ActionCtx, id: string) => authFindOne(ctx, "user", [{ field: "id", value: id }]);`,
+          needs: ["AuthDoc", "authFindOne"],
+          S,
+          text: `/** A user by Better Auth id, in an action (this app copies no Better Auth table into its shards: a query or a mutation throws). */
+export function getAnyUserById(ctx: QueryCtx | MutationCtx, id: string): never;
+export function getAnyUserById(ctx: ActionCtx, id: string): Promise<AuthDoc<"user"> | null>;
+export function getAnyUserById(ctx: QueryCtx | MutationCtx | ActionCtx, id: string): Promise<AuthDoc<"user"> | null> {
+  if (!("runAction" in ctx)) throw new Error("getAnyUserById: a query or a mutation has no copy of Better Auth's users to read in this app (see the migration report)");
+  return authFindOne(ctx, "user", [{ field: "id", value: id }]);
+}`,
         },
   };
 }
 
-const ORDER: Part[] = ["AuthRow", "AuthDoc", "AuthUser", "AuthWhere", "authRow", "authPage", "safeGetAuthUser", "getAuthUser", "authFindOne", "authFindPage", "getAnyUserById", "AuthTriggers", "authTrigger"];
+const ORDER: Part[] = ["AuthRow", "AuthDoc", "AuthUser", "AuthWhere", "authRow", "authCopy", "authCopyFindOne", "authCopyFindPage", "safeGetAuthUser", "getAuthUser", "authFindOne", "authFindPage", "getAnyUserById", "AuthTriggers", "authTrigger"];
 
 /** `authCompat.ts` with `parts` and what they need. `copies`: the organization shards have `auth:*` tables. */
 export function compatFile(parts: Iterable<CompatPart>, copies: boolean, errorsModule: string): string {
@@ -188,6 +279,7 @@ export function compatFile(parts: Iterable<CompatPart>, copies: boolean, errorsM
     "// What the @convex-dev/better-auth component answered, over Ember's Better Auth. Generated by `ember migrate convex`",
     '// (docs/migrate-from-convex.md "Better Auth"); yours to edit from here on.',
   ];
+  if (blocks.some((b) => b.ember)) head.push('import { EmberError } from "@freecorps/ember-server";');
   if (names("D").length) head.push(`import type { ${names("D").join(", ")} } from "./_generated/dataModel";`);
   if (names("S").length) head.push(`import type { ${names("S").join(", ")} } from "./_generated/server";`);
   if (blocks.some((b) => b.errors)) head.push(`import { errors } from "./${errorsModule}";`);
@@ -197,13 +289,16 @@ export function compatFile(parts: Iterable<CompatPart>, copies: boolean, errorsM
 export const NOT_CONVERTED_FILE = `// Placeholders of \`ember migrate convex\` for values that have no automatic target in Ember: the module that uses one
 // still loads, and using it throws. The migration report says what replaces each. Delete this file with the last of them.
 
-/** Stands for \`name\`: \`never\`, so tsc points at every use; a call or a property read throws. */
+/** Where a function used \`name\`: throws, so nothing after it runs on a value that is not there. */
+export function throwNotConverted(name: string): never {
+  throw new Error(\`\${name} was not converted by \\\`ember migrate convex\\\`: see the migration report\`);
+}
+
+/** Stands for \`name\` in a module: \`never\`, so tsc points at every use; a call or a read of a property throws. */
 export function notConverted(name: string): never {
-  const fail = (): never => {
-    throw new Error(\`\${name} was not converted by \\\`ember migrate convex\\\`: see the migration report\`);
-  };
+  const fail = (): never => throwNotConverted(name);
   // What a module loader looks at in an export (symbols, \`then\`) reads as undefined.
   const get = (_: unknown, key: string | symbol) => (typeof key === "symbol" || key === "then" ? undefined : fail());
-  return new Proxy(() => {}, { get, apply: fail, construct: fail }) as never;
+  return new Proxy(function () {}, { get, apply: fail, construct: fail, has: fail, ownKeys: fail, set: fail, deleteProperty: fail, defineProperty: fail, getOwnPropertyDescriptor: fail }) as never;
 }
 `;

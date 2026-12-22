@@ -52,7 +52,7 @@ export async function viaAlias(db: ViaCount) {
 `,
     });
     const text = r.outputs["a.ts"]!;
-    expect(text).toContain("export function count(db: Db) {\n  return (db.query(\"t\").collect()).length;");
+    expect(text).toContain("export function count(db: Db) {\n  return db.query(\"t\").collect().length;");
     expect(text).toContain("export function who(auth: Auth) {\n  return (auth.getUserIdentity())?.subject;");
     expect(text).toContain("export function viaHandler(ctx: Parameters<typeof handler>[0]) {\n  return ctx.db.query");
     expect(text).toContain("export function viaAlias(db: ViaCount) {\n  return db.get(");
@@ -489,7 +489,7 @@ export const act = action(async (ctx) => await mustBe(ctx));
     });
     const lib = r.outputs["lib/auth.ts"]!;
     expect(lib).toContain("export async function who(ctx: AnyCtx): Promise<string | null> {\n  return (await ctx.auth"); // the original stays
-    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return (ctx.auth.getUserIdentity())?.subject ?? null;\n}");
+    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return ctx.auth.getUserIdentity()?.subject ?? null;\n}");
     expect(lib).toContain("export const need = async (ctx: QueryCtx | ActionCtx) => {\n  const id = await who(ctx);");
     expect(lib).toContain("export const needSync = (ctx: QueryCtx) => {\n  const id = whoSync(ctx);");
     const a = r.outputs["a.ts"]!;
@@ -742,7 +742,7 @@ export const client = { component: components.hits };
 export const q = query(async (ctx) => await ctx.runQuery(components.rateLimiter.lib.check, {}));
 `,
     });
-    expect(r.outputs["counter/lib.ts"]).toContain('export const get = query({ args: {}, handler: (ctx) => (ctx.db.query("hits").first())?.n ?? 0 });');
+    expect(r.outputs["counter/lib.ts"]).toContain('export const get = query({ args: {}, handler: (ctx) => ctx.db.query("hits").first()?.n ?? 0 });');
     expect(r.findings.filter((f) => f.code === "local-component" || f.code === "component-call")).toEqual([]);
   });
 });

@@ -2,15 +2,21 @@
 // `@convex-dev/better-auth`, the packaged component or a "local install" (its own component folder), becomes Ember's.
 //
 // - The options (`createAuthOptions(ctx)`) become `ember/auth.config.ts` (auth-config.ts), with the organization tables
-//   copied into the organization shards and the indexes the converted reads need.
+//   copied into the organization shards and the indexes the converted reads need. Whatever the app adds to them on the
+//   way to `betterAuth()` and the codemod cannot carry over makes that file throw as it loads (`close`).
 // - `authComponent.getAuthUser(ctx)`, `safeGetAuthUser` and `getAnyUserById` keep their names, over `ctx.auth.user()`
 //   (or the token's claims in an app without organizations): functions of the generated `authCompat.ts`
 //   (auth-compat.ts), synchronous in queries and mutations, so what awaited them can be synchronous too.
-// - `ctx.runQuery(components.betterAuth.adapter.findOne | findMany, ...)` becomes a query on the copied table when its
-//   `where` is a literal list of equalities that one organization's shard answers exactly as Convex did; in an action,
-//   `ctx.authAdmin`. Everything else stays as it is and is reported with the call that replaces it.
+// - `ctx.runQuery(components.betterAuth.adapter.findOne | findMany, ...)` becomes `authCopyFindOne`/`authCopyFindPage`, a
+//   read of the copied table, when its `where` is a literal list of equalities that names one organization's rows (it
+//   throws in any shard that cannot answer); in an action, `ctx.authAdmin`. Everything else stays as it is and is
+//   reported with the call that replaces it.
 // - `createClient`, `createAuth`, `registerRoutes`, `clientApi` and `triggersApi` go. A use of them with no target
 //   keeps the name, bound to `notConverted("...")`: the module still loads, the use throws, and the report has it.
+//   Where a function only tests, compares or passes such a name, `throwNotConverted("...")` takes its place.
+//
+// The component and its client are followed through constants, destructuring and exports; `planComponent` and
+// `planClient` go over every reference, so one that nothing converted is a manual item.
 //
 // The rules of the analysis hold: nothing that does I/O becomes synchronous, and a rewritten read never sees a row
 // Convex's call did not.
@@ -20,7 +26,7 @@ import type { AuthAdminReadModelName, AuthCommandModelName } from "@freecorps/em
 import ts from "typescript";
 import { isFnNode, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
-import { AuthConfigWriter, BETTER_AUTH_PKG, plainModule, resolveModule, type AuthConfigResult } from "./auth-config.ts";
+import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, plainModule, resolveModule, type AuthConfigResult } from "./auth-config.ts";
 import { PROVIDER_TOKEN_TARGET, VERIFICATION_TARGET, type AuthComponent, type LocalComponent } from "./components.ts";
 import type { FileRewriter } from "./rewrite.ts";
 
@@ -42,16 +48,17 @@ export const AUTO_INDEXES: Readonly<Record<string, readonly string[]>> = {
 const LARGE = new Set(["member", "invitation"]);
 /**
  * The fields that name rows of one organization (or one user): with an equality on one of them, a shard exists whose
- * copy answers exactly what Convex's table did. Without one the call reads rows of every organization, which no shard
- * holds.
+ * copy answers exactly what Convex's table did (`authCopy` of auth-compat.ts checks that it is the one it runs in).
+ * Without one the call reads rows of every organization, which no shard holds; nor can a shard tell whether a `slug` or
+ * an `email` it does not have is another organization's.
  */
 const PLACED: Readonly<Record<string, readonly string[]>> = {
-  organization: ["id", "slug"],
+  organization: ["id"],
   member: ["id", "organizationId"],
   invitation: ["id", "organizationId"],
   team: ["id", "organizationId"],
   teamMember: ["id", "teamId"],
-  user: ["id", "email"],
+  user: ["id"],
 };
 /** Models `ctx.authAdmin` pages by `createdAt`. */
 const DATED = new Set(["user", "session", "organization", "member", "invitation", "team"]);
@@ -61,13 +68,27 @@ const UNIQUE: Readonly<Record<string, readonly string[]>> = {
   member: ["organizationId", "userId"],
   teamMember: ["teamId", "userId"],
   user: ["email"],
-  session: ["token"],
 };
 /** The models `ctx.authAdmin` reads (the type holds the list complete). */
 const AUTH_READ_MODELS: Record<AuthCommandModelName | AuthAdminReadModelName, true> = {
   user: true, session: true, organization: true, member: true, invitation: true, team: true, teamMember: true, organizationRole: true, subscription: true,
   account: true, verification: true, twoFactor: true, jwks: true, passkey: true, apikey: true, walletAddress: true, ssoProvider: true, deviceCode: true,
   oauthClient: true, oauthAccessToken: true, oauthRefreshToken: true, oauthConsent: true,
+};
+/** The fields Ember keeps in the Auth Durable Object (`HIDDEN_FIELDS` of ember-auth's hidden.ts; a test holds them equal). */
+export const SECRET: Readonly<Record<string, readonly string[]>> = {
+  account: ["password", "accessToken", "refreshToken", "idToken"],
+  verification: ["value", "identifier"],
+  twoFactor: ["secret", "backupCodes"],
+  jwks: ["privateKey"],
+  apikey: ["key"],
+  passkey: ["publicKey"],
+  session: ["token"],
+  ssoProvider: ["oidcConfig", "samlConfig"],
+  oauthClient: ["clientSecret"],
+  oauthAccessToken: ["token"],
+  oauthRefreshToken: ["token", "rotationReplayResponse"],
+  deviceCode: ["deviceCode", "userCode"],
 };
 const TOKEN_FIELDS = /\b(accessToken|refreshToken|idToken)\b/;
 const CLIENT_READS = new Set(["getAuthUser", "safeGetAuthUser", "getAnyUserById"]);
@@ -93,6 +114,16 @@ interface Clause {
   /** Only an equality joined with AND. */
   eq: boolean;
 }
+/** Something given to Better Auth beside the options in ember/auth.config.ts. */
+interface Gap {
+  node: ts.Node;
+  what: string;
+  /** Left out without closing the app (`HARMLESS`). */
+  harmless?: true;
+}
+/** Methods that change the array, the set or the map they are called on. */
+const CHANGES = /^(push|pop|shift|unshift|splice|sort|reverse|fill|copyWithin|set|add|delete|clear)$/;
+const ASSIGNS = (k: ts.SyntaxKind) => k >= ts.SyntaxKind.FirstAssignment && k <= ts.SyntaxKind.LastAssignment;
 type Parts = Array<string | readonly [number, number]>;
 
 /** A local component that is a Better Auth "local install" (its adapter is `createApi` of the package). */
@@ -135,8 +166,22 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   readonly carried = new Set<string>();
   /** notConverted.ts is imported by some file. */
   placeholders = false;
-  /** Each `betterAuth(...)` call's options. */
-  private readonly created: ts.ObjectLiteralExpression[] = [];
+  /** Each `betterAuth(...)` call. */
+  private readonly created: ts.CallExpression[] = [];
+  /** What the app adds to the options on the way to `betterAuth()`. */
+  private readonly gaps: Gap[] = [];
+  /** Constants that hold the component or a part of it (`const ba = components.betterAuth`), and the client's aliases. */
+  private readonly aliases = new Set<ts.VariableDeclaration>();
+  /** Component calls that were converted. */
+  private readonly converted = new Set<ts.Node>();
+  /** References to the component this class reports or removes itself (components.ts skips them). */
+  private readonly followed = new Set<ts.Node>();
+  /** Declarations the output does not have. */
+  private readonly removed = new Set<ts.Node>();
+  /** Declarations bound to `notConverted(name)` in the output. */
+  private readonly stubbed = new Map<ts.Node, string>();
+  /** Imported names with a use replaced by `throwNotConverted`. */
+  private readonly thrown = new Set<ts.Symbol>();
   /** Option objects after the first one with `database: authComponent.adapter(ctx)`. */
   private readonly otherOptions: ts.ObjectLiteralExpression[] = [];
   private options: { node: ts.ObjectLiteralExpression; fn: FnNode | undefined } | undefined;
@@ -167,7 +212,12 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   }
   /** `auth:*` tables exist in the output: the generated config copies the organization tables. */
   get copies(): boolean {
-    return !!this.config?.organization;
+    return this.organizations;
+  }
+  private organizations = false;
+  /** Whether some file of the app imports the `organization()` plugin. */
+  private usesOrganizations(): boolean {
+    return [...this.all].some((f) => /\.(ts|js)$/.test(f) && /import\s*\{[^}]*\borganization\b[^}]*\}\s*from\s*["']better-auth\/plugins/.test(this.read(f)));
   }
 
   // --------------------------------------------------------------------------------------------- detection
@@ -180,14 +230,13 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         if (imp?.name === "createClient" && BETTER_AUTH_PKG.test(imp.module) && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && ts.isVariableStatement(d.parent.parent)) {
           const opts = n.arguments[1] && skipOuter(n.arguments[1]);
           this.clients.push({ decl: d as AuthClient["decl"], stmt: d.parent.parent, call: n, ...(opts && ts.isObjectLiteralExpression(opts) ? { options: opts } : {}) });
-          const c = n.arguments[0] && skipOuter(n.arguments[0]);
-          if (c && ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression)) this.names.add(c.name.text);
+          const c = n.arguments[0] && this.componentPath(n.arguments[0]);
+          if (c?.[0]) this.names.add(c[0]);
         }
         if (imp?.name === "betterAuth" && /^better-auth(\/|$)/.test(imp.module)) {
           const fn = this.topFunction(n);
           if (fn) this.own.add(fn);
-          const o = n.arguments[0] && skipOuter(n.arguments[0]);
-          if (o && ts.isObjectLiteralExpression(o)) this.created.push(o);
+          this.created.push(n);
         }
       }
       ts.forEachChild(n, visit);
@@ -217,11 +266,20 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     for (let p: ts.Node | undefined = n; p; p = p.parent) if (isFnNode(p)) out = p;
     return out;
   }
-  private clientOf(e: ts.Expression): AuthClient | undefined {
-    const x = skipOuter(e);
+  /** The client an expression names, through constants and `ns.authComponent`. */
+  private clientOf(e: ts.Expression, depth = 0): AuthClient | undefined {
+    const o = skipOuter(e);
+    const x = ts.isPropertyAccessExpression(o) && ts.isIdentifier(o.expression) && this.isNamespace(o.expression) ? o.name : o;
     if (!ts.isIdentifier(x) || !this.clients.length) return undefined;
     const d = this.a.declOf(x);
-    return this.clients.find((c) => c.decl === d);
+    const own = this.clients.find((c) => c.decl === d);
+    if (own || depth > 8) return own;
+    const init = this.a.constInit(x);
+    return init && this.clientOf(init, depth + 1);
+  }
+  private isNamespace(id: ts.Identifier): boolean {
+    const d = this.a.symbolOf(id)?.declarations?.[0];
+    return !!d && ts.isNamespaceImport(d);
   }
   /** `authComponent.<method>(...)`: the method. */
   private clientMethod(e: ts.Expression): string | undefined {
@@ -236,6 +294,14 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   /** Before the analysis: the options, and the trigger handlers (synchronous in Ember, like any trigger). */
   prepare(): void {
     this.findOptions();
+    if (this.options) {
+      for (const call of this.created) {
+        const arg = call.arguments[0];
+        if (arg && !this.isOptions(arg)) this.gaps.push({ node: arg, what: `what \`${norm(call, 60)}\` is given` });
+      }
+      if (!this.created.length) this.gaps.push({ node: this.options.node, what: "what is done with these options: no `betterAuth(…)` call that takes them was found, so they may be changed before Better Auth gets them" });
+    }
+    this.findAliases();
     for (const c of this.clients) {
       const triggers = c.options && propOf(c.options, "triggers");
       const t = triggers && skipOuter(triggers);
@@ -251,6 +317,156 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           if (ctx) this.a.bind(ctx.name, ["ctx"]);
         }
       }
+    }
+  }
+  /**
+   * Whether `e` is the options ember/auth.config.ts has: the object itself, through constants and the functions that
+   * return it, or a literal that spreads it, whose other properties are gaps. Anything else may change them.
+   */
+  private isOptions(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (x === this.options!.node || (ts.isObjectLiteralExpression(x) && this.otherOptions.includes(x))) return true;
+    if (depth > 8) return false;
+    if (ts.isIdentifier(x)) {
+      const init = this.a.constInit(x);
+      return !!init && this.isOptions(init, depth + 1);
+    }
+    if (ts.isCallExpression(x)) {
+      const fn = this.a.functionOf(x.expression);
+      const results = fn && this.results(fn);
+      if (!fn || !results?.length || !results.every((r) => this.isOptions(r, depth + 1))) return false;
+      this.own.add(fn);
+      return true;
+    }
+    if (!ts.isObjectLiteralExpression(x)) return false;
+    const base = x.properties.filter((p) => ts.isSpreadAssignment(p) && this.isOptions(p.expression, depth + 1));
+    if (base.length !== 1) return false;
+    for (const p of x.properties) {
+      const name = nameOf(p);
+      if (p === base[0] || this.gaps.some((g) => g.node === p)) continue;
+      this.gaps.push({ node: p, what: `\`${name ?? norm(p, 40)}\`, given beside the other options in \`${norm(x, 60)}\``, ...(name !== undefined && HARMLESS.has(name) ? { harmless: true as const } : {}) });
+    }
+    return true;
+  }
+  /** What a function returns: each `return`'s expression. */
+  private results(fn: FnNode): ts.Expression[] {
+    if (!fn.body) return [];
+    if (!ts.isBlock(fn.body)) return [fn.body];
+    const out: ts.Expression[] = [];
+    const visit = (n: ts.Node): void => {
+      if (isFnNode(n)) return;
+      if (ts.isReturnStatement(n) && n.expression) out.push(n.expression);
+      ts.forEachChild(n, visit);
+    };
+    visit(fn.body);
+    return out;
+  }
+  /** Whether `e` is what `betterAuth(...)` returned. */
+  private isInstance(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (depth > 8) return false;
+    if (ts.isIdentifier(x)) {
+      const init = this.a.constInit(x);
+      return !!init && this.isInstance(init, depth + 1);
+    }
+    if (!ts.isCallExpression(x)) return false;
+    if (this.created.includes(x)) return true;
+    const fn = this.a.functionOf(x.expression);
+    const results = fn && this.own.has(fn) ? this.results(fn) : [];
+    return results.length > 0 && results.every((r) => this.isInstance(r, depth + 1));
+  }
+  /** The statements of the options' functions that go with nothing of theirs in ember/auth.config.ts. */
+  private lostStatements(fn: FnNode): Gap[] {
+    if (!fn.body || !ts.isBlock(fn.body)) return [];
+    const out: Gap[] = [];
+    for (const st of fn.body.statements) {
+      if (ts.isFunctionDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st) || this.config!.carried(st)) continue;
+      if (ts.isReturnStatement(st) && (!st.expression || this.isOptions(st.expression) || this.isInstance(st.expression))) continue;
+      if (ts.isExpressionStatement(st) && ts.isCallExpression(st.expression) && /^console\./.test(st.expression.expression.getText())) continue;
+      if (ts.isVariableStatement(st) && st.declarationList.declarations.every((d) => this.spent(d))) continue;
+      out.push({ node: st, what: `\`${norm(st, 60)}\`, which runs before Better Auth gets its options` });
+    }
+    return out;
+  }
+  /** A local of the options' functions with nothing left to carry: the options, or used only by what was replaced. */
+  private spent(d: ts.VariableDeclaration): boolean {
+    if (!d.initializer) return false;
+    if (ts.isIdentifier(d.name) && (this.isOptions(d.initializer) || this.isInstance(d.initializer))) return true;
+    const names = ts.isIdentifier(d.name) ? [d.name] : d.name.elements.flatMap((x) => (ts.isBindingElement(x) && ts.isIdentifier(x.name) ? [x.name] : []));
+    const uses = names.flatMap((n) => this.refs(n.parent as ts.VariableDeclaration, n.text));
+    if (uses.length) return uses.every((u) => this.config!.replaced(u) || this.gaps.some((g) => u.pos >= g.node.pos && u.end <= g.node.end));
+    let acts = false;
+    const visit = (n: ts.Node): void => {
+      if (isFnNode(n)) return;
+      if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isAwaitExpression(n)) acts = true;
+      ts.forEachChild(n, visit);
+    };
+    visit(d.initializer);
+    return !acts;
+  }
+  /** What changes the value of a constant after it is made: an assignment through it, `push`, `Object.assign`… */
+  private changeOf(d: ts.VariableDeclaration): ts.Node | undefined {
+    if (!ts.isIdentifier(d.name)) return undefined;
+    for (const id of this.refs(d, d.name.text)) {
+      let n: ts.Node = id;
+      while (((ts.isPropertyAccessExpression(n.parent) || ts.isElementAccessExpression(n.parent)) && n.parent.expression === n) || ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent) || ts.isAsExpression(n.parent)) n = n.parent;
+      const p = n.parent;
+      if (ts.isBinaryExpression(p) && p.left === n && ASSIGNS(p.operatorToken.kind)) return p;
+      if (ts.isDeleteExpression(p) || ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken))) return p;
+      if (!ts.isCallExpression(p)) continue;
+      if (p.expression === n && n !== id && ts.isPropertyAccessExpression(n) && CHANGES.test(n.name.text)) return p;
+      // Handed to a call made for its effect.
+      if (p.expression !== n && (ts.isExpressionStatement(p.parent) || /^(Object|Reflect)\.(assign|define\w+|set\w*)$/.test(p.expression.getText()))) return p;
+    }
+    return undefined;
+  }
+
+  // ---------------------------------------------------------------------------------- the component's path
+
+  /**
+   * What `e` is of `components` (`["betterAuth", "adapter", "findOne"]`; `[]`: the object itself), through constants
+   * and destructuring; undefined when it is not known to be a part of it.
+   */
+  private componentPath(e: ts.Expression, depth = 0): string[] | undefined {
+    const x = skipOuter(e);
+    if (depth > 12) return undefined;
+    const imp = this.a.importOf(x);
+    if (imp?.name === "components" && /(^|\/)_generated\/(api|server)(\.js)?$/.test(imp.module)) return [];
+    if (ts.isPropertyAccessExpression(x)) {
+      const base = this.componentPath(x.expression, depth + 1);
+      return base && [...base, x.name.text];
+    }
+    if (ts.isElementAccessExpression(x)) {
+      const base = ts.isStringLiteralLike(x.argumentExpression) ? this.componentPath(x.expression, depth + 1) : undefined;
+      return base && [...base, (x.argumentExpression as ts.StringLiteralLike).text];
+    }
+    if (!ts.isIdentifier(x) || (imp && !imp.module.startsWith("."))) return undefined;
+    const keys: string[] = [];
+    let d: ts.Node | undefined = this.a.declOf(x);
+    while (d && ts.isBindingElement(d)) {
+      const key = d.propertyName ?? d.name;
+      if (d.dotDotDotToken || d.initializer || !ts.isObjectBindingPattern(d.parent) || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return undefined;
+      keys.unshift(key.text);
+      d = d.parent.parent;
+    }
+    if (!d || !ts.isVariableDeclaration(d) || !d.initializer || !this.a.inProject(d) || !ts.isVariableDeclarationList(d.parent) || !(d.parent.flags & ts.NodeFlags.Const)) return undefined;
+    const base = this.componentPath(d.initializer, depth + 1);
+    return base && [...base, ...keys];
+  }
+  /** Whether a path is Better Auth's component, or an object that holds it. */
+  private reaches(path: readonly string[] | undefined): boolean {
+    return !!path && (path.length === 0 || this.names.has(path[0]!));
+  }
+  private findAliases(): void {
+    for (const sf of this.sources) {
+      const visit = (n: ts.Node): void => {
+        if (ts.isVariableDeclaration(n) && n.initializer) {
+          const x = skipOuter(n.initializer);
+          if ((ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && this.reaches(this.componentPath(x))) this.aliases.add(n);
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
     }
   }
   /** Inside a function that goes with the component (its callbacks are ported to auth.config.ts, never analysed). */
@@ -314,10 +530,10 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     this.parts.add(part);
     return rw.importHere(this.compatModule, part, type);
   }
-  /** `notConverted("name")`, imported. */
-  private stub(rw: FileRewriter, name: string): string {
+  /** `notConverted("name")` (or, in a function, `throwNotConverted("name")`), imported. */
+  private stub(rw: FileRewriter, name: string, how: "notConverted" | "throwNotConverted" = "notConverted"): string {
     this.placeholders = true;
-    return `${rw.importHere(this.placeholderModule, "notConverted", false)}(${JSON.stringify(name)})`;
+    return `${rw.importHere(this.placeholderModule, how, false)}(${JSON.stringify(name)})`;
   }
   /** Modules of the generated files, relative to the root, without extension. */
   compatModule = "authCompat";
@@ -328,15 +544,24 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     if (!this.importsGone) return;
     if (this.options) {
       const sf = this.options.node.getSourceFile();
-      this.config = new AuthConfigWriter(this.a, this.options.fn, sf, this.all, this.read).write(this.options.node);
-      for (const x of this.config.manual) this.find(x.node, "manual", "auth-config", x.message);
-      for (const x of this.config.dropped) this.find(x.node, "info", "auth-config", x.message);
-      for (const f of this.config.modules) this.carry(f);
-      for (const o of this.otherOptions) this.find(o, "manual", "auth-config", `a second set of Better Auth options: ember/auth.config.ts has those of ${this.a.where(this.options.node)}. Ember has one Better Auth: add what differs here to it by hand`);
-      for (const o of this.created) {
-        if (o === this.options.node || this.otherOptions.includes(o)) continue;
-        const more = o.properties.filter((x) => !ts.isSpreadAssignment(x));
-        if (more.length) this.find(more[0]!, "manual", "auth-config", `${more.map((x) => `\`${x.name?.getText()}\``).join(", ")} ${more.length === 1 ? "is an option" : "are options"} given beside the others, in \`betterAuth({ ...options, … })\`: not in ember/auth.config.ts; add ${more.length === 1 ? "it" : "them"} there by hand`);
+      const config = new AuthConfigWriter(this.a, this.options.fn, sf, this.all, this.read, (d) => this.changeOf(d)).write(this.options.node);
+      this.config = config;
+      const guessed = !config.organization && config.unknownPlugins.length > 0;
+      this.organizations = config.organization || (guessed && this.usesOrganizations());
+      if (guessed) {
+        this.find(config.unknownPlugins[0]!, "manual", "auth-config", `\`${norm(config.unknownPlugins[0]!, 60)}\`: whether \`organization()\` is among these plugins is not known here. ${this.organizations ? "The app imports it, so ember/auth.config.ts copies its tables into the organization shards (`ember.replicate.organization`): remove that if the plugin is not on" : "Nothing in the app imports it, so ember/auth.config.ts copies no tables: with the plugin on, set `ember: { replicate: { organization: true } }` there and run the codemod again"}`);
+      }
+      for (const x of config.manual) this.find(x.node, "manual", "auth-config", x.message);
+      for (const x of config.dropped) this.find(x.node, "info", "auth-config", x.message);
+      for (const f of config.modules) this.carry(f);
+      for (const o of this.otherOptions) {
+        this.find(o, "manual", "auth-config", `a second set of Better Auth options: ember/auth.config.ts has those of ${this.a.where(this.options.node)}. Ember has one Better Auth: add what differs here to it by hand. The file throws as it loads until you do`);
+        config.close(`the second set of options of ${this.a.where(o)}`);
+      }
+      const gaps = [...this.gaps, ...[...this.own].flatMap((fn) => this.lostStatements(fn))];
+      for (const g of gaps) {
+        this.find(g.node, "manual", "auth-config", `${g.what}: not in ember/auth.config.ts, which has the options object of ${this.a.where(this.options.node)}. Add what it does there by hand${g.harmless ? "" : ": the file throws as it loads until you do, since it may be what restricts who signs in"}`);
+        if (!g.harmless) config.close(`${g.what.replaceAll("`", "")} (${this.a.where(g.node)})`);
       }
     } else if (this.clients.length) {
       this.find(this.clients[0]!.call, "manual", "auth-config", "Better Auth's options were not found (an object with `database: authComponent.adapter(ctx)`), so ember/auth.config.ts was not generated: write it by hand, `export default defineAuth({ … })` (@freecorps/ember-auth), with `ember: { replicate: { organization: true } }` when the organization plugin is on");
@@ -349,8 +574,6 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           const call = this.adapterCall(n);
           if (call) this.planAdapter(call);
           if (n.expression.kind === ts.SyntaxKind.ImportKeyword) this.planDynamicImport(n);
-        } else if (ts.isPropertyAccessExpression(n) && this.adapterRef(n) && !(ts.isCallExpression(n.parent) && this.adapterCall(n.parent)?.call.arguments[0] === n)) {
-          this.find(n, "manual", "auth-adapter", `\`${norm(n)}\` is handed to other code, so what it reads or writes is unknown. The targets are \`ctx.db.query("auth:<model>")\` in a query or a mutation, \`ctx.authCommands.<model>\` for a mutation's writes and \`ctx.authAdmin.<model>\` in an action`);
         } else if (ts.isTypeReferenceNode(n)) {
           this.planComponentType(n);
           const name = ts.isIdentifier(n.typeName) ? n.typeName : undefined;
@@ -367,20 +590,123 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       };
       visit(sf);
     }
+    this.planComponent();
     for (const c of this.clients) this.planClient(c);
     this.planOwn();
     this.planCopied();
+    this.planExports();
+    this.planPlaceholders();
   }
 
+  /**
+   * Every reference to the component the calls above did not settle: a part of it handed to other code, tested, or
+   * read by a computed name. Its constants go once nothing uses them.
+   */
+  private planComponent(): void {
+    const left = new Set<ts.VariableDeclaration>();
+    for (const sf of this.sources) {
+      const visit = (n: ts.Node): void => {
+        if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || (isFnNode(n) && this.own.has(n))) return;
+        if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isBindingElement(n.parent) || (ts.isVariableDeclaration(n.parent) && n.parent.name === n) || (ts.isPropertyAssignment(n.parent) && n.parent.name === n))) this.planComponentRef(n, left);
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+    }
+    // An alias of an alias that stays, stays.
+    for (let more = true; more; ) {
+      more = false;
+      for (const d of this.aliases) {
+        if (left.has(d)) continue;
+        const list = d.parent as ts.VariableDeclarationList;
+        const used = [...this.aliases].some((x) => left.has(x) && this.aliasOf(x.initializer!) === d);
+        if (used || list.declarations.length > 1 || !ts.isVariableStatement(list.parent)) more = !!left.add(d);
+      }
+    }
+    for (const d of this.aliases) {
+      const st = d.parent.parent as ts.Statement;
+      if (!left.has(d)) {
+        this.removed.add(d);
+        this.edit(st, (rw) => {
+          rw.deleteLine(st);
+          rw.count("constants of the Better Auth component removed");
+        });
+        continue;
+      }
+      // What it holds does not exist in Ember: reading a part of it would give `undefined`, or fail as the module loads.
+      const what = norm(d.initializer!);
+      if (!this.reaches(this.componentPath(d.initializer!)) || this.componentPath(d.initializer!)!.length === 0) continue;
+      if (this.moduleStatement(d)) {
+        if (d.parent.parent && ts.isVariableStatement(d.parent.parent)) this.stubStatement(d.parent.parent, what);
+      } else this.edit(d, (rw) => rw.e.replace(d.initializer!.getStart(rw.sf), d.initializer!.end, this.stub(rw, what, "throwNotConverted")));
+    }
+  }
+  /** The alias (or undefined) an alias' initializer starts from. */
+  private aliasOf(e: ts.Expression): ts.Node | undefined {
+    let x = skipOuter(e);
+    while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
+    if (!ts.isIdentifier(x)) return undefined;
+    let d: ts.Node | undefined = this.a.declOf(x);
+    while (d && ts.isBindingElement(d)) d = d.parent.parent;
+    return d;
+  }
+  private planComponentRef(id: ts.Identifier, left: Set<ts.VariableDeclaration>): void {
+    if (!this.names.size) return;
+    const direct = this.a.importOf(id)?.name === "components";
+    const alias = direct ? undefined : this.aliasOf(id);
+    if (!direct && !(alias && this.aliases.has(alias as ts.VariableDeclaration))) return;
+    if (!this.reaches(this.componentPath(id)) || this.gone(id)) return;
+    // The whole chain: `components.betterAuth.adapter.findOne`.
+    let top: ts.Expression = id;
+    const outer = (n: ts.Node) => ts.isParenthesizedExpression(n) || ts.isNonNullExpression(n) || ts.isAsExpression(n) || ts.isSatisfiesExpression(n);
+    while (((ts.isPropertyAccessExpression(top.parent) || ts.isElementAccessExpression(top.parent)) && top.parent.expression === top && this.componentPath(top.parent)) || outer(top.parent)) top = top.parent as ts.Expression;
+    const path = this.componentPath(top)!;
+    if (!this.reaches(path)) return; // another component
+    const p = top.parent;
+    if (ts.isVariableDeclaration(p) && p.initializer === top && this.aliases.has(p)) {
+      this.followed.add(skipOuter(top));
+      return;
+    }
+    for (let n: ts.Node | undefined = id; n; n = n.parent) if (this.converted.has(n)) return;
+    if (alias) left.add(alias as ts.VariableDeclaration);
+    if (ts.isCallExpression(p) && this.adapterCall(p)?.call.arguments[0] === top) return; // planAdapter reported it
+    // A function of the app's own in its local install: components.ts has what it does.
+    if (direct && this.local && path[0] === this.local.name && path.length > 2 && path[1] !== "adapter") return;
+    this.followed.add(skipOuter(top));
+    const message = path.length === 0 || path.length === 1 ? "so which of Better Auth's rows it reads or writes is unknown" : "so what it reads or writes is unknown";
+    this.find(top, "manual", "auth-adapter", `\`${norm(path.length ? top : top.parent)}\` hands the Better Auth component to other code, ${message}. The targets are \`ctx.db.query("auth:<model>")\` in a query or a mutation, \`ctx.authCommands.<model>\` for a mutation's writes and \`ctx.authAdmin.<model>\` in an action`);
+  }
+
+  /** `[from, to]` of every import and export specifier, `"default"` standing for a default export. */
+  private get renames(): ReadonlyArray<readonly [string, string]> {
+    return (this.renamesCache ??= this.sources.flatMap((sf) =>
+      sf.statements.flatMap((st): Array<readonly [string, string]> => {
+        if (ts.isImportDeclaration(st)) {
+          const c = st.importClause;
+          const named = c?.namedBindings && ts.isNamedImports(c.namedBindings) ? c.namedBindings.elements : [];
+          return [...(c?.name ? [["default", c.name.text] as const] : []), ...named.map((s) => [(s.propertyName ?? s.name).text, s.name.text] as const)];
+        }
+        if (ts.isExportDeclaration(st)) return st.exportClause && ts.isNamedExports(st.exportClause) ? st.exportClause.elements.map((s) => [(s.propertyName ?? s.name).text, s.name.text] as const) : [];
+        if (ts.isExportAssignment(st) && ts.isIdentifier(st.expression)) return [[st.expression.text, "default"]];
+        return ts.isFunctionDeclaration(st) && st.name && ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ? [[st.name.text, "default"]] : [];
+      }),
+    ));
+  }
+  private renamesCache: ReadonlyArray<readonly [string, string]> | undefined;
+  /** The names these may have in some file, through imports and exports. */
+  private namesOf(start: Iterable<string>): Set<string> {
+    const names = new Set(start);
+    for (let size = 0; size !== names.size; ) {
+      size = names.size;
+      for (const [from, to] of this.renames) if (from !== to && names.has(from)) names.add(to);
+    }
+    return names;
+  }
   /** The references to a declaration across the project (its name, and import and export specifiers, left out). */
   private refs(d: ts.Declaration, name: string): ts.Identifier[] {
     const out: ts.Identifier[] = [];
+    const names = this.namesOf([name]);
     for (const sf of this.sources) {
-      const names = new Set([name]);
-      for (const st of sf.statements) {
-        const nb = ts.isImportDeclaration(st) ? st.importClause?.namedBindings : undefined;
-        if (nb && ts.isNamedImports(nb)) for (const s of nb.elements) if (s.propertyName?.text === name) names.add(s.name.text);
-      }
+      if (![...names].some((n) => sf.text.includes(n))) continue;
       const visit = (n: ts.Node): void => {
         if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return;
         if (ts.isIdentifier(n) && names.has(n.text) && n !== (d as ts.NamedDeclaration).name && this.a.declOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === d) out.push(n);
@@ -389,6 +715,10 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       visit(sf);
     }
     return out;
+  }
+  /** The expression a reference is: `x`, or `ns.x`. */
+  private whole(id: ts.Identifier): ts.Identifier | ts.PropertyAccessExpression {
+    return ts.isPropertyAccessExpression(id.parent) && id.parent.name === id ? id.parent : id;
   }
   /** Code that goes with the component: the option builders' own statements. */
   private gone(n: ts.Node): boolean {
@@ -400,10 +730,25 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   private planClient(c: AuthClient): void {
     const users: ts.Node[] = [];
     let left = 0;
-    for (const id of this.refs(c.decl, c.decl.name.text)) {
+    // Constants and default exports that only name it.
+    const plumbing: ts.Statement[] = [];
+    const ids = this.refs(c.decl, c.decl.name.text);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
       if (this.gone(id)) continue;
-      const access = id.parent;
-      const call = ts.isPropertyAccessExpression(access) && access.expression === id && ts.isCallExpression(access.parent) && access.parent.expression === access ? access.parent : undefined;
+      const self = this.whole(id);
+      const holder = this.up(self);
+      if (ts.isVariableDeclaration(holder) && ts.isIdentifier(holder.name) && ts.isVariableDeclarationList(holder.parent) && holder.parent.declarations.length === 1 && holder.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(holder.parent.parent)) {
+        plumbing.push(holder.parent.parent);
+        ids.push(...this.refs(holder, holder.name.text));
+        continue;
+      }
+      if (ts.isExportAssignment(holder)) {
+        plumbing.push(holder);
+        continue;
+      }
+      const access = self.parent;
+      const call = ts.isPropertyAccessExpression(access) && access.expression === self && ts.isCallExpression(access.parent) && access.parent.expression === access ? access.parent : undefined;
       const method = call && ts.isPropertyAccessExpression(access) ? access.name.text : undefined;
       if (call && method && CLIENT_READS.has(method)) {
         if (method === "getAuthUser") this.unauthenticated.push(this.a.where(call));
@@ -413,7 +758,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           rw.count(`authComponent.${method} → ${method === "getAnyUserById" ? "auth:user" : this.copies ? "ctx.auth.user()" : "the identity's claims"}`);
         });
         if (method === "getAnyUserById" && (this.copies || this.kindOf(call) === "action")) {
-          this.find(call, "review", "auth-read", `\`${norm(call)}\` reads any user in Convex. ${this.kindOf(call) === "action" ? "In an action it is `ctx.authAdmin.user.findOne`: any user from `global:main`, only the organization's own from its shard (another is an error)" : "It now reads the shard's copy (`auth:user`), which has only the users of that shard's organization: null for anyone else, and for everyone in `global:main`"}`);
+          this.find(call, "review", "auth-read", `\`${norm(call)}\` reads any user in Convex. ${this.kindOf(call) === "action" ? "In an action it is `ctx.authAdmin.user.findOne`: any user from `global:main`, only the organization's own from its shard (another is an error)" : "It now reads the shard's copy (`auth:user`), which has only the users of that shard's organization. For anyone else (a member who left, a deleted user) it throws `WrongShard`, since the shard cannot tell whether that user exists, and in `global:main` it always throws. Where `null` is a fine answer (the author of an old message), read `ctx.db.query(\"auth:user\")` yourself"}`);
         } else if (method === "getAnyUserById") {
           this.find(call, "manual", "auth-adapter", `\`${norm(call)}\`: this app has no organizations, so no shard has a copy of Better Auth's users: keep the profiles you read in a table of your own, filled by \`internal.users.sync\` (contracts.md "Auth"), or read one in an action with \`ctx.authAdmin.user.findOne\``);
         }
@@ -450,6 +795,14 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       left++;
       this.leftover(id, call ?? access, method);
     }
+    if (left) this.stubbed.set(c.decl, c.decl.name.text);
+    else {
+      this.removed.add(c.decl);
+      for (const st of plumbing) {
+        if (ts.isVariableStatement(st)) this.removed.add(st.declarationList.declarations[0]!);
+        this.edit(st, (rw) => rw.deleteLine(st));
+      }
+    }
     this.planTriggers(c, left > 0);
     this.reportUsers(users);
   }
@@ -464,10 +817,11 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const actions = list.filter((n) => this.kindOf(n) === "action").length;
       const mixed = list.some((n) => this.kindOf(n) === "mixed");
       const inAction = "`ctx.authAdmin.user.findOne` with the caller's id: from `global:main` it reads anyone, from an organization's shard only that organization's own members (another caller is an error)";
-      const same = "`_id` is still the Better Auth id. Convex also read the session row on every call: Ember trusts the token until it expires (5 minutes by default) or its session is revoked, which `sensitive: true` checks at each call";
+      const same =
+        "`_id` is still the Better Auth id. Convex also read the session row on every call, so a revoked session was refused at once. Ember trusts the token until it expires (5 minutes by default, `ember.jwtTtl`), a banned or removed user's included: only a mutation or an action with `sensitive: true` checks the session at each call, and a query cannot. In an action, `ctx.authAdmin.session` reads it from `global:main` alone, so no check was added there";
       const what = this.copies
-        ? `through \`ctx.auth.user()\`, which reads the shard's copy of \`auth:user\`: ${lines.length === 1 ? "run it" : "run them"} in the organization's shard (\`shard: { org: fromAuth("org") }\`), since \`global:main\` has no copy and \`ctx.auth.user()\` throws there. A caller who is not a member of that shard's organization reads as signed out, and a profile change arrives moments after Better Auth's own write`
-        : "the token's claims (`email`, `name`, `emailVerified`), since an app without organizations has no copy of Better Auth's users in its shards: a claim is as old as the token, and any other field is a type error until you return it from `ember.claims` in ember/auth.config.ts and add it to `AuthUser` in authCompat.ts";
+        ? `through \`ctx.auth.user()\`, which reads the shard's copy of \`auth:user\`: ${lines.length === 1 ? "run it" : "run them"} in the organization's shard (\`shard: { org: fromAuth("org") }\`), since \`global:main\` has no copy and \`ctx.auth.user()\` throws there. A caller who is not a member of that shard's organization reads as signed out, so do not take "no user" for "anonymous" there, and a profile change arrives moments after Better Auth's own write`
+        : "the token's claims (`email`, `name`, `emailVerified`), since an app without organizations has no copy of Better Auth's users in its shards: a claim is as old as the token, and any other field throws when read, until you return it from `ember.claims` in ember/auth.config.ts and add it to `AuthUser` in authCompat.ts";
       if (this.copies && actions === list.length) this.find(list[0]!, "review", "auth-user", `${at} through ${inAction}. ${same}`);
       else this.find(list[0]!, "review", "auth-user", `${at} ${what}. ${this.copies && (actions || mixed) ? `In an action it is ${inAction}. ` : ""}${same}`);
     }
@@ -503,6 +857,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     });
     if (!triggers) return;
     if (!inline) {
+      this.config?.close(`the triggers of ${name} (${this.a.where(triggers)}): in Convex one that throws undoes Better Auth's write`);
       this.find(triggers, "manual", "auth-trigger", `the triggers of \`${name}\` are not an inline object: they were left out. Better Auth's organization tables have triggers in ember/triggers.ts (\`"auth:member": (ctx, change) => …\`), its users \`internal.users.sync\` (contracts.md "Auth")`);
       return;
     }
@@ -513,11 +868,61 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         continue;
       }
       if (this.copies && COPIED.has(model)) this.parts.add("authTrigger");
-      this.find(p, "manual", "auth-trigger", this.triggerTarget(model));
+      const refuses = this.refusing(p);
+      if (refuses) this.config?.close(`the ${model} trigger that throws (${this.a.where(refuses)}), which undid Better Auth's write in Convex`);
+      this.find(p, "manual", "auth-trigger", `${this.triggerTarget(model)}${refuses ? `. It can throw (${this.a.where(refuses)}), and in Convex that undid Better Auth's write: a sign-up it refused did not happen. Nothing in Ember's trigger can, so put the check in a \`before\` hook (\`databaseHooks.${model}\`, a plugin's own) in ember/auth.config.ts, which throws as it loads until you do` : ""}`);
     }
   }
   private exported(st: ts.Statement): string {
     return ts.canHaveModifiers(st) && ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ? "export " : "";
+  }
+  /** A `throw` a trigger can reach, in its own code or in the app's functions it calls. */
+  private refusing(p: ts.Node): ts.Node | undefined {
+    const seen = new Set<ts.Node>();
+    const find = (n: ts.Node): ts.Node | undefined => {
+      if (ts.isThrowStatement(n)) return n;
+      if (ts.isTryStatement(n) && n.catchClause) {
+        // Its `catch` answers for the block.
+        return find(n.catchClause) ?? (n.finallyBlock && find(n.finallyBlock));
+      }
+      if (ts.isCallExpression(n)) {
+        const callee = this.a.functionOf(n.expression);
+        const through = callee ?? this.calledBy(n);
+        if (through && !seen.has(through)) {
+          seen.add(through);
+          const t = find(through);
+          if (t) return t;
+        }
+      }
+      return ts.forEachChild(n, find);
+    };
+    if (ts.isPropertyAssignment(p) && ts.isObjectLiteralExpression(skipOuter(p.initializer))) {
+      for (const h of (skipOuter(p.initializer) as ts.ObjectLiteralExpression).properties) {
+        const fn = ts.isPropertyAssignment(h) ? this.a.functionOf(h.initializer) : undefined;
+        const t = find(fn ?? h);
+        if (t) return t;
+      }
+      return undefined;
+    }
+    return find(p);
+  }
+  /** The handler `ctx.runMutation(internal.users.check, …)` runs. */
+  private calledBy(n: ts.CallExpression): FnNode | undefined {
+    const callee = skipOuter(n.expression);
+    const ref = n.arguments[0] && skipOuter(n.arguments[0]);
+    if (!ts.isPropertyAccessExpression(callee) || !/^run(Query|Mutation)$/.test(callee.name.text) || !ref || !ts.isPropertyAccessExpression(ref)) return undefined;
+    const path = ref.getText().split(".").slice(1);
+    const sf = this.sources.find((x) => this.a.rel(x.fileName).replace(/\.[a-z]+$/, "") === path.slice(0, -1).join("/"));
+    for (const st of sf?.statements ?? []) {
+      if (!ts.isVariableStatement(st)) continue;
+      const d = st.declarationList.declarations.find((x) => x.name.getText() === path.at(-1));
+      const def = d?.initializer && skipOuter(d.initializer);
+      if (def && ts.isCallExpression(def)) return this.a.handlerOf(def);
+    }
+    return undefined;
+  }
+  private isDefault(st: ts.Statement): boolean {
+    return ts.canHaveModifiers(st) && !!ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
   }
   /** Where the triggers of `model` go. */
   private triggerTarget(model: string): string {
@@ -545,7 +950,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     }
     // At module scope it would run while codegen loads the module.
     const stmt = this.moduleStatement(id);
-    if (stmt) this.edit(stmt, (rw) => this.unload(rw, stmt, id.text));
+    if (stmt) this.stubStatement(stmt, id.text);
     // A query or mutation that waits on it stays async, and its own finding names the call.
     if ((method === "getAuth" || method === "getHeaders" || method === undefined) && this.blockedCandidate(id)) return;
     const target =
@@ -568,13 +973,17 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     }
     return undefined;
   }
-  private unload(rw: FileRewriter, st: ts.Statement, what: string): void {
-    if (rw.e.consumed(st.getStart(rw.sf), st.end)) return;
-    if (ts.isVariableStatement(st)) {
-      const names = st.declarationList.declarations.flatMap((d) => (ts.isIdentifier(d.name) ? [d.name.text] : ts.isObjectBindingPattern(d.name) ? d.name.elements.map((x) => x.name.getText()) : []));
-      rw.e.replace(st.getStart(rw.sf), st.end, names.map((n) => `${this.exported(st)}const ${n} = ${this.stub(rw, n)};`).join("\n"));
-    } else if (ts.isExpressionStatement(st)) rw.deleteLine(st);
-    rw.count(`module-level use of ${what} removed`);
+  /** A top-level statement that cannot run: what it declares becomes placeholders, an expression goes. */
+  private stubStatement(st: ts.Statement, what: string): void {
+    const bound = (n: ts.BindingName): ts.Identifier[] => (ts.isIdentifier(n) ? [n] : n.elements.flatMap((x) => (ts.isBindingElement(x) ? bound(x.name) : [])));
+    const names = ts.isVariableStatement(st) ? st.declarationList.declarations.flatMap((d) => bound(d.name)) : [];
+    for (const n of names) this.stubbed.set(n.parent, n.text);
+    this.edit(st, (rw) => {
+      if (rw.e.consumed(st.getStart(rw.sf), st.end)) return;
+      if (names.length) rw.e.replace(st.getStart(rw.sf), st.end, names.map((n) => `${this.exported(st)}const ${n.text} = ${this.stub(rw, n.text)};`).join("\n"));
+      else if (ts.isExpressionStatement(st)) rw.deleteLine(st);
+      rw.count(`module-level use of ${what} removed`);
+    });
   }
   private blockedCandidate(n: ts.Node): boolean {
     for (let p: ts.Node | undefined = n; p; p = p.parent) {
@@ -590,7 +999,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const inCopy = (n: ts.Node) => copied.some((st) => st.getSourceFile() === n.getSourceFile() && n.pos >= st.pos && n.end <= st.end);
     for (const st of copied) {
       const decls: readonly ts.NamedDeclaration[] = ts.isVariableStatement(st) ? st.declarationList.declarations : [st as ts.FunctionDeclaration];
-      if (this.exported(st) || !decls.every((d) => d.name && ts.isIdentifier(d.name) && this.refs(d, d.name.text).every((r) => this.gone(r) || inCopy(r)))) continue;
+      if (this.exported(st) || decls.some((d) => this.exportsOf(d).length) || !decls.every((d) => d.name && ts.isIdentifier(d.name) && this.refs(d, d.name.text).every((r) => this.gone(r) || inCopy(r)))) continue;
       this.edit(st, (rw) => {
         rw.deleteLine(st);
         rw.count("constants of Better Auth's options → ember/auth.config.ts");
@@ -606,14 +1015,21 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const stmt = decl && (ts.isFunctionDeclaration(decl) ? decl : (decl.parent.parent as ts.Statement));
       if (!decl || !name || !ts.isIdentifier(name) || !stmt || !ts.isSourceFile(stmt.parent)) {
         this.find(fn, "manual", "auth-config", "Better Auth's options are not built by a named top-level function: write ember/auth.config.ts (`defineAuth({ … })`) by hand");
+        this.config?.close(`what ${this.a.where(fn)} does with Better Auth's options`);
         continue;
       }
       let left = 0;
+      const defaults: ts.Statement[] = [];
       for (const id of this.refs(decl, name.text)) {
         if (this.gone(id)) continue;
+        const holder = this.up(this.whole(id));
+        if (ts.isExportAssignment(holder)) {
+          defaults.push(holder);
+          continue;
+        }
         // An argument of `authComponent.registerRoutes(http, createAuth)` or `getAuth(createAuth, ctx)` goes with the call.
         if (ts.isCallExpression(id.parent) && id.parent.arguments.includes(id) && /^registerRoutes(Lazy)?$/.test(this.clientMethod(id.parent) ?? "")) continue;
-        const made = this.staticInstance(id);
+        const made = ts.isIdentifier(this.whole(id)) ? this.staticInstance(id) : undefined;
         if (made) {
           this.edit(made, (rw) => rw.deleteLine(made));
           this.find(made, "info", "auth-config", `\`${norm(made, 60)}\` removed: a static instance for Better Auth's CLI, which generated the component's schema. Ember creates Better Auth's tables from ember/auth.config.ts`);
@@ -623,8 +1039,13 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         if (ts.isCallExpression(id.parent) && id.parent.arguments.includes(id) && this.clientMethod(id.parent) === "getAuth") continue;
         this.leftover(id, this.apiUse(id), undefined);
       }
+      if (left) this.stubbed.set(decl, name.text);
+      else {
+        this.removed.add(decl);
+        for (const st of defaults) this.edit(st, (rw) => rw.deleteLine(st));
+      }
       this.edit(stmt, (rw) => {
-        if (left) rw.e.replace(stmt.getStart(rw.sf), stmt.end, `${this.exported(stmt)}const ${name.text} = ${this.stub(rw, name.text)};`);
+        if (left) rw.e.replace(stmt.getStart(rw.sf), stmt.end, this.isDefault(stmt) ? `const ${name.text} = ${this.stub(rw, name.text)};\nexport default ${name.text};` : `${this.exported(stmt)}const ${name.text} = ${this.stub(rw, name.text)};`);
         else rw.deleteLine(stmt);
         rw.count("Better Auth's options → ember/auth.config.ts");
       });
@@ -637,16 +1058,160 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const st = this.moduleStatement(id);
     if (!st || !ts.isVariableStatement(st) || st.declarationList.declarations.length !== 1) return undefined;
     const d = st.declarationList.declarations[0]!;
-    return ts.isIdentifier(d.name) && !this.refs(d, d.name.text).length ? st : undefined;
+    return ts.isIdentifier(d.name) && !this.refs(d, d.name.text).length && !this.exportsOf(d).length ? st : undefined;
   }
   private up(n: ts.Node): ts.Node {
     let p = n.parent;
     while (ts.isParenthesizedExpression(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p)) p = p.parent;
     return p;
   }
+  /** The export specifiers that name a declaration (`export { authComponent as ac }`, also from another file). */
+  private exportsOf(d: ts.Declaration): ts.ExportSpecifier[] {
+    return this.sources.flatMap((sf) => sf.statements.flatMap((st) => (ts.isExportDeclaration(st) && st.exportClause && ts.isNamedExports(st.exportClause) ? st.exportClause.elements.filter((s) => this.a.declOf(s.name) === d) : [])));
+  }
+  /** Export specifiers of what the output does not have. */
+  private planExports(): void {
+    const gone = new Map<ts.ExportDeclaration, Set<ts.ExportSpecifier>>();
+    for (const d of this.removed) {
+      for (const s of this.exportsOf(d as ts.Declaration)) gone.set(s.parent.parent, (gone.get(s.parent.parent) ?? new Set()).add(s));
+    }
+    for (const [st, specs] of gone) {
+      const rest = (st.exportClause as ts.NamedExports).elements.filter((s) => !specs.has(s));
+      this.edit(st, (rw) => {
+        if (rest.length) rw.e.replace(st.exportClause!.getStart(rw.sf), st.exportClause!.end, `{ ${rest.map((s) => s.getText(rw.sf)).join(", ")} }`);
+        else rw.deleteLine(st);
+        rw.count("exports of Better Auth's Convex setup removed");
+      });
+    }
+  }
+  /** Whether an imported name is something the output does not have. */
+  gonePart(name: ts.Identifier): boolean {
+    const d = this.a.declOf(name);
+    return !!d && this.removed.has(d);
+  }
+
+  // ----------------------------------------------------------------------------------------- placeholders
+
+  /** The placeholder a name stands for in the output, through imports and exports: its name (undefined: it is not one). */
+  private placeholderOf(id: ts.Identifier): string | undefined {
+    let s = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id);
+    const checker = this.a.checker;
+    for (let i = 0; i < 10 && s; i++) {
+      const d: ts.Declaration | undefined = s.declarations?.[0];
+      if (!d) return undefined;
+      const name = this.stubbed.get(d);
+      if (name !== undefined) return name;
+      if (ts.isExportAssignment(d)) {
+        s = this.a.symbolOf(d.expression);
+        continue;
+      }
+      let from: ts.Node | undefined = d;
+      while (from && !ts.isImportDeclaration(from) && !ts.isExportDeclaration(from)) from = ts.isSourceFile(from) || ts.isStatement(from) ? undefined : from.parent;
+      if (!from) return undefined;
+      const spec = (from as ts.ImportDeclaration | ts.ExportDeclaration).moduleSpecifier;
+      if (!spec) {
+        s = ts.isExportSpecifier(d) ? checker.getExportSpecifierLocalTargetSymbol(d) : undefined;
+        continue;
+      }
+      if (this.goneModule(this.a.rel(d.getSourceFile().fileName), (spec as ts.StringLiteral).text)) return ts.isImportSpecifier(d) || ts.isExportSpecifier(d) ? d.name.text : id.text;
+      const module = checker.getSymbolAtLocation(spec);
+      const imported = ts.isImportSpecifier(d) || ts.isExportSpecifier(d) ? (d.propertyName ?? d.name).text : ts.isImportClause(d) ? "default" : undefined;
+      s = module && imported !== undefined ? checker.tryGetMemberInModuleExports(imported, module) : undefined;
+    }
+    return undefined;
+  }
+  /**
+   * A placeholder throws when it is called or read into. Tested, compared, passed or spread it would only be a value
+   * (`if (!SKIP_CHECKS)` passes), so in a function such a use becomes a call that throws, and a module's constant made
+   * from one becomes a placeholder too.
+   */
+  private planPlaceholders(): void {
+    const done = new Set<ts.Node>();
+    for (let more = true; more; ) {
+      more = false;
+      const names = this.namesOf([...this.stubbed.values(), ...this.goneNames()]);
+      if (!names.size) return;
+      for (const sf of this.sources) {
+        const visit = (n: ts.Node): void => {
+          if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isExportAssignment(n) || ts.isTypeNode(n) || (isFnNode(n) && this.own.has(n))) return;
+          if (ts.isIdentifier(n) && names.has(n.text) && !done.has(n) && this.isUse(n)) {
+            const name = this.placeholderOf(n);
+            if (name !== undefined && !this.gone(n)) {
+              done.add(n);
+              if (this.planPlaceholderUse(n, name)) more = true;
+            }
+          }
+          ts.forEachChild(n, visit);
+        };
+        visit(sf);
+      }
+    }
+  }
+  /** The local names of imports whose module the output does not have. */
+  private goneNames(): string[] {
+    return this.sources.flatMap((sf) =>
+      sf.statements.flatMap((st) => {
+        if (!(ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) || !st.moduleSpecifier || !this.goneModule(this.a.rel(sf.fileName), (st.moduleSpecifier as ts.StringLiteral).text)) return [];
+        if (ts.isExportDeclaration(st)) return st.exportClause && ts.isNamedExports(st.exportClause) ? st.exportClause.elements.map((s) => s.name.text) : [];
+        const b = st.importClause?.namedBindings;
+        return [...(st.importClause?.name ? [st.importClause.name.text] : []), ...(b ? (ts.isNamespaceImport(b) ? [b.name.text] : b.elements.map((s) => s.name.text)) : [])];
+      }),
+    );
+  }
+  /** Not the name of a declaration or of a property. */
+  private isUse(id: ts.Identifier): boolean {
+    const p = id.parent;
+    if (ts.isPropertyAccessExpression(p)) return p.expression === id || (ts.isIdentifier(p.expression) && this.isNamespace(p.expression));
+    if (ts.isShorthandPropertyAssignment(p)) return true;
+    return !(ts.isBindingElement(p) && p.initializer !== id) && (p as { name?: ts.Node }).name !== id;
+  }
+  /** Settles one use of a placeholder; true when it made another one. */
+  private planPlaceholderUse(id: ts.Identifier, name: string): boolean {
+    const self = this.whole(id);
+    let n: ts.Node = self;
+    while (ts.isParenthesizedExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isSatisfiesExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
+    const p = n.parent;
+    // Called or read into: it throws by itself.
+    if (((ts.isCallExpression(p) || ts.isNewExpression(p) || ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === n) || (ts.isTaggedTemplateExpression(p) && p.tag === n)) return false;
+    if (ts.isExpressionStatement(p) || ts.isExpressionWithTypeArguments(p)) return false;
+    let fn: ts.Node | undefined = p;
+    while (fn && !ts.isFunctionLike(fn) && !ts.isPropertyDeclaration(fn)) fn = fn.parent;
+    const tested =
+      ts.isBinaryExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isTypeOfExpression(p) || ts.isTemplateSpan(p) || ((ts.isIfStatement(p) || ts.isSwitchStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p)) && p.expression === n) || (ts.isConditionalExpression(p) && p.condition === n);
+    const st = fn ? undefined : this.moduleStatement(id);
+    if (st && ts.isVariableStatement(st) && !st.declarationList.declarations.every((d) => d.initializer && this.registers(d.initializer))) {
+      if (st.declarationList.declarations.every((d) => (ts.isIdentifier(d.name) ? this.stubbed.has(d) : false))) return false;
+      this.find(st, "manual", "auth-import", `\`${norm(st, 60)}\` is made from \`${name}\`, which was not converted: what it declares throws when used (notConverted.ts) until you port \`${name}\``);
+      this.stubStatement(st, name);
+      return true;
+    }
+    if (st && !tested) return false; // handed to a definition: the placeholder itself, which throws when it is read
+    // An argument of a call that throws before it is made.
+    if (ts.isCallExpression(p)) {
+      let root: ts.Expression = skipOuter(p.expression);
+      while (ts.isPropertyAccessExpression(root) || ts.isCallExpression(root)) root = skipOuter(root.expression);
+      if (ts.isIdentifier(root) && this.placeholderOf(root) !== undefined) return false;
+    }
+    this.edit(id, (rw) => {
+      if (rw.e.consumed(self.getStart(rw.sf), self.end)) return;
+      const throws = this.stub(rw, name, "throwNotConverted");
+      rw.e.replace(self.getStart(rw.sf), self.end, ts.isShorthandPropertyAssignment(id.parent) ? `${id.text}: ${throws}` : throws);
+      rw.count("uses of placeholders that now throw");
+    });
+    const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : ts.isPropertyAccessExpression(self) ? self.expression : id);
+    if (s) this.thrown.add(s);
+    return false;
+  }
+  /** `query({ ... })`, `defineTable(...)`: a definition the loader reads, so a placeholder in it stops the load. */
+  private registers(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    if (!ts.isCallExpression(x)) return false;
+    return this.a.builderKind(x.expression) !== undefined || /^define[A-Z]/.test(x.expression.getText());
+  }
+
   /** `createAuth(ctx).api.signUpEmail` around a reference to `createAuth`. */
   private apiUse(id: ts.Identifier): ts.Node {
-    let n: ts.Node = id;
+    let n: ts.Node = this.whole(id);
     while ((ts.isCallExpression(n.parent) && n.parent.expression === n) || (ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n)) n = n.parent;
     return n;
   }
@@ -670,12 +1235,11 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const model = m && skipOuter(m);
     return { call: n, ctx: callee.expression, op, args, model: model && ts.isStringLiteralLike(model) ? model.text : undefined };
   }
-  /** `components.<betterAuth>.adapter.<op>`: the op. */
+  /** `components.<betterAuth>.adapter.<op>`, however it is written: the op. */
   adapterRef(e: ts.Expression): string | undefined {
-    const x = skipOuter(e);
-    if (!ts.isPropertyAccessExpression(x) || !ts.isPropertyAccessExpression(x.expression) || x.expression.name.text !== "adapter" || !ts.isPropertyAccessExpression(x.expression.expression)) return undefined;
-    const c = x.expression.expression;
-    return this.names.has(c.name.text) && this.a.importOf(c.expression)?.name === "components" ? x.name.text : undefined;
+    if (!this.names.size) return undefined;
+    const path = this.componentPath(e);
+    return path?.length === 3 && this.names.has(path[0]!) && path[1] === "adapter" ? path[2] : undefined;
   }
 
   /** What code runs a call: a query or a mutation, an action, a helper of both, or unknown. */
@@ -770,10 +1334,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const where = this.clauses(args);
     if (typeof where === "string") return `${where}, so the index it needs is unknown`;
     if (where.some((w) => !w.eq)) return "its `where` has an operator other than equality, or an OR";
-    if (where.some((w) => skipOuter(w.value).kind === ts.SyntaxKind.NullKeyword)) return "its `where` compares with null (which also matches a missing field)";
     if (new Set(where.map((w) => w.name)).size !== where.length) return "its `where` names a field twice";
     if (!where.some((w) => PLACED[model]!.includes(w.name))) {
-      return `it reads \`${model}\` rows of every organization (its \`where\` has no ${PLACED[model]!.map((f) => `\`${f === "id" ? "_id" : f}\``).join(" or ")}), and a shard holds only its own organization's`;
+      return `it reads \`${model}\` rows of every organization, or by a value another organization's row may have (its \`where\` has no ${PLACED[model]!.map((f) => `\`${f === "id" ? "_id" : f}\``).join(" or ")}), and a shard holds only its own organization's: it cannot say that no such row exists`;
     }
     const page = c.op === "findMany" ? propOf(args, "paginationOpts") : undefined;
     if (c.op === "findMany" && !page) return "it has no `paginationOpts`";
@@ -788,23 +1351,21 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     if (where.some((w) => this.awaits(w.value)) || (page && this.awaits(page))) return "a value in its arguments is awaited in place (put it in a `const` first)";
     if (!this.config) return `ember/auth.config.ts was not generated, so the app's shards have no copy of Better Auth's tables yet. Copy them there (\`ember: { replicate: { organization: true${automatic ? "" : `, ${model}: { indexes: { ${index}: [${eq.map((w) => `"${w.name}"`).join(", ")}] } }`} } }\`) and read this with \`.withIndex("${index}", …)\``;
     if (!automatic) this.indexes.set(model, (this.indexes.get(model) ?? new Map()).set(index, eq.map((w) => w.name)));
+    this.converted.add(c.call);
     this.edit(c.call, (rw) => {
       const range = (n: ts.Node) => [n.getStart(rw.sf), n.end] as const;
-      const used = c.call.getText(rw.sf);
-      const q = ["q", "row", "idx"].find((x) => !new RegExp(`(^|[^\\w$])${x}($|[^\\w$])`).test(used)) ?? "q_";
-      const parts: Parts = [`${this.compat(rw, c.op === "findOne" ? "authRow" : "authPage")}(`, range(c.ctx), `.db.query("auth:${model}").withIndex("${index}", (${q}) => ${q}`];
-      for (const w of eq) parts.push(`.eq("${w.name}", `, range(w.value), ")");
-      parts.push(")");
-      for (const w of rest) parts.push(`.filter((${q}) => ${q}.eq(${q}.field("${w.name}"), `, range(w.value), "))");
-      if (page) parts.push(".paginate(", range(page), "))");
-      else parts.push(".first())");
-      rw.e.rearrange(c.call.getStart(rw.sf), c.call.end, parts);
-      rw.count(`adapter.${c.op} → ctx.db.query("auth:<model>")`);
+      const fields = (list: readonly Clause[]): Parts => (list.length ? ["{ ", ...list.flatMap((w, i): Parts => [`${i ? ", " : ""}${w.name}: `, range(w.value)]), " }"] : ["{}"]);
+      const parts: Parts = [`${this.compat(rw, c.op === "findOne" ? "authCopyFindOne" : "authCopyFindPage")}(`, range(c.ctx), `, "${model}", `, ...fields(eq)];
+      if (rest.length || page) parts.push(", ", ...fields(rest));
+      if (page) parts.push(", ", range(page));
+      rw.e.rearrange(c.call.getStart(rw.sf), c.call.end, [...parts, ")"]);
+      rw.count(`adapter.${c.op} → the shard's copy (authCompat.ts)`);
     });
     const declared = automatic ? "" : `. It needs the index \`${index}\`, declared in ember/auth.config.ts (\`ember.replicate.${model}.indexes\`): it is there from the start in a new environment, but in a shard that already had rows the read throws \`IndexNotReady\` while the index is being built`;
     const role = where.some((w) => w.name === "role") ? ". As in Convex, `role` equals the whole text: a member with several roles has them comma-separated (`admin,owner`) and does not match one of them" : "";
     const shard = model === "user" ? "an organization the user is in" : "that organization";
-    this.find(c.call, "review", "auth-read", `\`${this.label(c)}\` became a read of the shard's copy (\`auth:${model}\`, index \`${index}\`): it answers in the shard of ${shard} and finds nothing in any other, \`global:main\` included. The copy follows Better Auth's write by moments, leaves out secret and empty fields (\`null\` in Convex reads as \`undefined\`)${c.op === "findMany" ? ", and lists rows in the order they reached the shard" : ""}; \`_id\` is still the Better Auth id${c.op === "findOne" ? this.several(model, where) : ""}${declared}${role}`);
+    const unknown = byId && !where.some((w) => w.name === "organizationId") && model !== "organization" ? ", and for an id it does not have (a deleted one included: it cannot tell)" : "";
+    this.find(c.call, "review", "auth-read", `\`${this.label(c)}\` became a read of the shard's copy (\`auth:${model}\`, index \`${index}\`): run it in the shard of ${shard}. In any other, \`global:main\` included, it throws (\`WrongShard\`, or \`Unavailable\` until the first copy arrives)${unknown}, instead of answering that there is no such row. The copy follows Better Auth's write by moments, leaves out secret and empty fields (\`null\` in Convex reads as \`undefined\`)${c.op === "findMany" ? ", and lists rows in the order they reached the shard" : ""}; \`_id\` is still the Better Auth id${c.op === "findOne" ? this.several(model, where) : ""}${declared}${role}`);
     return undefined;
   }
   /** `n` has an `await` that stays: its function did not become synchronous. */
@@ -833,6 +1394,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const where = this.clauses(args);
     if (typeof where === "string") return where;
     if (where.some((x) => !x.eq || skipOuter(x.value).kind === ts.SyntaxKind.NullKeyword)) return "its `where` has more than equalities, which the component's own adapter and Ember's SQL one may answer differently";
+    if (new Set(where.map((x) => x.name)).size !== where.length) return "its `where` names a field twice";
+    const secret = where.find((x) => SECRET[model]?.includes(x.name));
+    if (secret) return `its \`where\` names \`${secret.name}\`, a secret no read of \`ctx.authAdmin\` takes or answers`;
     if (!where.length && c.op === "findOne") return "it has no `where`";
     let items: ts.Expression | undefined;
     if (c.op === "findMany") {
@@ -842,8 +1406,11 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const cursor = o && ts.isObjectLiteralExpression(o) ? propOf(o, "cursor") : undefined;
       items = o && ts.isObjectLiteralExpression(o) && o.properties.length === 2 ? propOf(o, "numItems") : undefined;
       if (!cursor || skipOuter(cursor).kind !== ts.SyntaxKind.NullKeyword || !items) return "it pages with a cursor, and `ctx.authAdmin` pages with `offset` and `sortBy`";
+      const count = skipOuter(items);
+      if (ts.isNumericLiteral(count) && Number(count.text) > 999) return `it reads ${count.text} rows at once, and \`ctx.authAdmin\` answers at most 1000: page through them`;
     }
     const w = propOf(args, "where");
+    this.converted.add(c.call);
     this.edit(c.call, (rw) => {
       const range = (n: ts.Node) => [n.getStart(rw.sf), n.end] as const;
       for (const x of where) if (x.field.text === "_id") rw.e.replace(x.field.getStart(rw.sf), x.field.end, '"id"');
@@ -852,7 +1419,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       rw.e.rearrange(c.call.getStart(rw.sf), c.call.end, [...parts, ")"]);
       rw.count(`adapter.${c.op} in an action → ctx.authAdmin`);
     });
-    this.find(c.call, "review", "auth-read", `\`${this.label(c)}\` became \`ctx.authAdmin.${model}.${c.op}\`: it reads with the authority of the shard the action runs in (\`global:main\` reads any row; an organization's shard its own organization's, and refuses the rest with an error), and never answers a secret field${c.op === "findOne" ? this.several(model, where) : ""}`);
+    this.find(c.call, "review", "auth-read", `\`${this.label(c)}\` became \`ctx.authAdmin.${model}.${c.op}\`: it reads with the authority of the shard the action runs in (\`global:main\` reads any row; an organization's shard its own organization's, and refuses the rest with an error), and never answers a secret field${items && !ts.isNumericLiteral(skipOuter(items)) ? ". It takes at most 999 rows a call and throws for more" : ""}${c.op === "findOne" ? this.several(model, where) : ""}`);
     return undefined;
   }
 
@@ -885,7 +1452,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   }
   /** References to the component this class converts or reports: the adapter's functions, `createClient`'s argument. */
   handled(n: ts.Node): boolean {
-    return (ts.isPropertyAccessExpression(n) && this.adapterRef(n) !== undefined) || this.clients.some((c) => c.call.arguments[0] === n);
+    return this.followed.has(n) || (ts.isPropertyAccessExpression(n) && this.adapterRef(n) !== undefined) || this.clients.some((c) => c.call.arguments[0] === n);
   }
   /** Any import or re-export of a component that goes: an app without Better Auth uses this for its local components. */
   get importsGone(): boolean {
@@ -907,15 +1474,19 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       if (ts.isNamespaceImport(c.namedBindings)) names.push({ id: c.namedBindings.name, type: c.isTypeOnly });
       else for (const s of c.namedBindings.elements) names.push({ id: s.name, type: c.isTypeOnly || s.isTypeOnly });
     }
-    const used = names.filter(({ id }) => {
+    const left = (id: ts.Identifier) => {
       const s = this.a.symbolOf(id);
       return !!s && rw.refsOutside(s);
+    };
+    const used = names.filter(({ id }) => {
+      const s = this.a.symbolOf(id);
+      return left(id) || (!!s && this.thrown.has(s));
     });
     rw.count("imports of Convex components removed");
     if (!used.length) return [];
     const type = (n: { id: ts.Identifier; type: boolean }) => this.onlyType(n.id);
     this.find(d, "manual", gone === "package" || gone === "auth-config" || gone === this.local ? "auth-import" : "component-import", `${used.map((n) => `\`${n.id.text}\``).join(", ")} (${spec}): ${this.importTarget(gone, used.map((n) => n.id.text))}. ${used.some((n) => !type(n)) ? "Until then the name stands for a value that throws when used (notConverted.ts)" : "Until then the type is `unknown`"}`);
-    return used.map((n) => (type(n) ? `type ${n.id.text} = unknown;` : `const ${n.id.text} = ${this.stub(rw, n.id.text)};`));
+    return used.filter((n) => left(n.id)).map((n) => (type(n) ? `type ${n.id.text} = unknown;` : `const ${n.id.text} = ${this.stub(rw, n.id.text)};`));
   }
   private importTarget(gone: "package" | "auth-config" | LocalComponent, names: readonly string[]): string {
     if (gone === "auth-config") return "Convex's auth providers have no counterpart: ember/auth.config.ts is Better Auth's own configuration, and Ember verifies its tokens itself";

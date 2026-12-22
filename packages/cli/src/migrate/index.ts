@@ -219,7 +219,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     const others = from !== undefined && !onlyBetterAuth(read(from));
     if (from) skipped.delete(from);
     if (from && others) a.findings.push({ file: from, line: 1, severity: "manual", code: "auth-config", message: "Convex's auth providers besides Better Auth's have no counterpart in the generated ember/auth.config.ts (Better Auth's options): a caller signs in through Better Auth, so move what another provider did there (a social provider, `genericOAuth`, the `sso` plugin)" });
-    generated("auth.config.ts", auth.config.text(auth.indexes), { "auth options": 1, ...(auth.indexes.size ? { indexes: [...auth.indexes.values()].reduce((n, x) => n + x.size, 0) } : {}) });
+    generated("auth.config.ts", auth.config.text(auth.copies, auth.indexes), { "auth options": 1, ...(auth.indexes.size ? { indexes: [...auth.indexes.values()].reduce((n, x) => n + x.size, 0) } : {}) });
   }
   if (auth.parts.size) generated(`${auth.compatModule}.ts`, compatFile(auth.parts, auth.copies, errorsModule), { functions: auth.parts.size });
   if (auth.placeholders) generated(`${auth.placeholderModule}.ts`, NOT_CONVERTED_FILE);

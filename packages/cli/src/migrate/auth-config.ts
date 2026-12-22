@@ -2,8 +2,11 @@
 // Auth"). The options object is the one holding `database: authComponent.adapter(ctx)`, usually returned by
 // `createAuthOptions(ctx)`. Its text is kept, with the constants and imports it needs; what only Convex had goes
 // (`database`, `baseURL`, `secret`, the `convex()` and `crossDomain()` plugins), and `process.env.X` becomes the `env` of
-// `defineAuth((env) => ...)`. A callback that needs the Convex ctx or the app's functions becomes one that throws, and is
-// reported: Better Auth runs in the Auth Durable Object, where there is no ctx.
+// `defineAuth((env) => ...)`. Better Auth runs in the Auth Durable Object, where there is no Convex ctx.
+//
+// What cannot be carried over never just goes: an option may be the one that keeps strangers out (`disableSignUp`, a hook
+// that refuses). A callback becomes one that throws; any other option becomes `notPorted("...")`, which throws as soon as
+// the file loads, so neither `ember codegen` nor a deploy gets past it. Each is a manual item of the report.
 
 import { posix } from "node:path";
 import ts from "typescript";
@@ -18,19 +21,34 @@ export interface AuthConfigNote {
   message: string;
 }
 export interface AuthConfigResult {
-  text: (indexes: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>) => string;
+  text: (organization: boolean, indexes: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>) => string;
   /** The `organization()` plugin is there: its tables are copied into the organization shards. */
   organization: boolean;
   teams: boolean;
+  /** Plugins whose code is not in sight: one may be `organization()`. */
+  unknownPlugins: ts.Node[];
   /** Files of the app it imports. */
   modules: string[];
   /** The constants and functions of the options' module it has a copy of. */
   copied: ts.Statement[];
-  /** What was left out or stubbed, for a person. */
+  /** What was stubbed or refused, for a person. */
   manual: AuthConfigNote[];
   /** What Ember does itself. */
   dropped: AuthConfigNote[];
+  /** Whether `n` is inside code the output replaced or left out (an option Ember sets, a callback that throws). */
+  replaced: (n: ts.Node) => boolean;
+  /** Statements of the options' own functions the output has. */
+  carried: (st: ts.Statement) => boolean;
+  /** Makes the file throw when it loads, until `what` is ported. */
+  close: (what: string) => void;
 }
+
+/** Options no one's access depends on: one that cannot move is left out (and reported) instead of closing the app. */
+export const HARMLESS = new Set(["appName", "logger", "telemetry"]);
+/** Better Auth's hooks: functions that may refuse the request, so one that cannot move refuses every one. */
+const HOOK = /^(databaseHooks\.\w+\.\w+|hooks)\.(before|after)$/;
+/** Options of the top level read by name (below), which a spread of an unknown object could hide. */
+const READ = new Set(["plugins", "session"]);
 
 /** Options Ember sets itself, with what does it. */
 const OWNED: Record<string, string> = {
@@ -47,13 +65,20 @@ const OWNED: Record<string, string> = {
  */
 export const EMBER_PLUGINS = /^(better-auth\/plugins(\/[a-z-]+)?|@better-auth\/api-key)$/;
 
-const nameOf = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) ? p.name.text : undefined);
+export const nameOf = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) ? p.name.text : undefined);
 
 /** Where an app module's file is: `./lib/x` from `auth.ts` → the file of `files` it names. */
 export function resolveModule(files: ReadonlySet<string>, from: string, spec: string): string | undefined {
   const base = posix.normalize(posix.join(posix.dirname(from), spec)).replace(/\.(js|mjs)$/, "");
   for (const c of [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, `${base}/index.ts`, `${base}/index.js`]) if (files.has(c)) return c;
   return undefined;
+}
+
+/** `process`, `globalThis` or `import.meta`, however it is read. */
+function readsPlatform(n: ts.Node): boolean {
+  if (ts.isMetaProperty(n)) return true;
+  if (ts.isIdentifier(n) && (n.text === "process" || n.text === "globalThis") && (n.parent as { name?: ts.Node }).name !== n) return true;
+  return ts.forEachChild(n, readsPlatform) ?? false;
 }
 
 /**
@@ -65,8 +90,8 @@ export function plainModule(files: ReadonlySet<string>, file: string, read: (f: 
   seen.add(file);
   if (!/\.(ts|tsx|js|mjs)$/.test(file)) return false;
   const text = read(file);
-  if (config && /\bprocess\s*\.\s*env\b|\bimport\.meta\b/.test(text)) return false;
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  if (config && readsPlatform(sf)) return false;
   for (const st of sf.statements) {
     if (!(ts.isImportDeclaration(st) || ts.isExportDeclaration(st)) || !st.moduleSpecifier) continue;
     const m = (st.moduleSpecifier as ts.StringLiteral).text;
@@ -85,6 +110,34 @@ interface Need {
   decls: Set<ts.Statement>;
 }
 
+/** The `organization()` plugin, as the options show it (`unknown`: a plugin whose code is not in sight may be it). */
+interface Plugins {
+  organization: boolean;
+  unknown: ts.Node[];
+  teams: boolean;
+}
+
+/** Object or array literals an expression may be (`x ? { a } : {}`, a `const` that holds one), or null when not known. */
+export function literalsOf<T extends ts.ObjectLiteralExpression | ts.ArrayLiteralExpression>(a: Analysis, e: ts.Expression, is: (n: ts.Node) => n is T, depth = 0): T[] | null {
+  const x = skipOuter(e);
+  if (is(x)) return [x];
+  if (depth > 8) return null;
+  const all = (...list: ts.Expression[]): T[] | null => {
+    const out: T[] = [];
+    for (const i of list) {
+      const l = literalsOf(a, i, is, depth + 1);
+      if (!l) return null;
+      out.push(...l);
+    }
+    return out;
+  };
+  if (ts.isConditionalExpression(x)) return all(x.whenTrue, x.whenFalse);
+  if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return all(x.right);
+  if (ts.isBinaryExpression(x) && (x.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || x.operatorToken.kind === ts.SyntaxKind.BarBarToken)) return all(x.left, x.right);
+  const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
+  return init ? all(init) : null;
+}
+
 export class AuthConfigWriter {
   private readonly a: Analysis;
   private readonly sf: ts.SourceFile;
@@ -95,11 +148,24 @@ export class AuthConfigWriter {
   private readonly e: Edits;
   private readonly need: Need = { imports: new Map(), decls: new Set() };
   private readonly manual: AuthConfigNote[] = [];
+  private readonly dropped: AuthConfigNote[] = [];
+  /** Nodes the output replaced or left out: nothing inside them needs to move. */
+  private readonly out = new Set<ts.Node>();
+  /** What the file throws for when it loads. */
+  private readonly closed: string[] = [];
+  /** `ember` settings that replace options of Convex's own plugin. */
+  private readonly ember: string[] = [];
+  private readonly plugins: Plugins = { organization: false, unknown: [], teams: false };
   private usesEnv = false;
+  private readonly envSeen = new Set<ts.Node>();
+  private usesNotPorted = false;
+  /** The statement that changes a constant after it is made, if any (better-auth.ts looks in every file). */
+  private readonly changed: (d: ts.VariableDeclaration) => ts.Node | undefined;
   private readonly modules = new Set<string>();
 
-  constructor(a: Analysis, fn: FnNode | undefined, sf: ts.SourceFile, files: ReadonlySet<string>, read: (f: string) => string) {
+  constructor(a: Analysis, fn: FnNode | undefined, sf: ts.SourceFile, files: ReadonlySet<string>, read: (f: string) => string, changed: (d: ts.VariableDeclaration) => ts.Node | undefined) {
     this.a = a;
+    this.changed = changed;
     this.fn = fn;
     this.sf = sf;
     this.rel = a.rel(sf.fileName);
@@ -109,59 +175,163 @@ export class AuthConfigWriter {
   }
 
   write(options: ts.ObjectLiteralExpression): AuthConfigResult {
-    const dropped: AuthConfigNote[] = [];
-    let organization = false;
-    let teams = false;
-    for (const p of options.properties) {
-      const name = nameOf(p);
-      if (name && Object.hasOwn(OWNED, name)) {
-        this.drop(p);
-        if (name !== "database") dropped.push({ node: p, message: `\`${name}\` left out of ember/auth.config.ts: Ember sets it (${OWNED[name]})` });
-        continue;
-      }
-      if (name === "plugins" && ts.isPropertyAssignment(p) && ts.isArrayLiteralExpression(skipOuter(p.initializer))) {
-        for (const el of (skipOuter(p.initializer) as ts.ArrayLiteralExpression).elements) {
-          const call = skipOuter(el);
-          const imp = ts.isCallExpression(call) ? this.a.importOf(call.expression) : undefined;
-          if (imp && BETTER_AUTH_PKG.test(imp.module)) {
-            this.drop(el);
-            const extra = this.convexPluginExtra(call as ts.CallExpression);
-            if (extra) this.manual.push({ node: el, message: `the \`${imp.name}()\` plugin is left out (Ember signs the JWT of \`ctx.auth\` itself), and its \`${extra}\` with it: extra claims go in \`ember.claims\` of ember/auth.config.ts, the token's lifetime in \`ember.jwtTtl\`` });
-            else dropped.push({ node: el, message: `the \`${imp.name}()\` plugin left out of ember/auth.config.ts: ${imp.name === "crossDomain" ? "Ember's client sends a bearer token, so another origin needs only `trustedOrigins`" : "Ember signs the JWT of `ctx.auth` itself"}` });
-            continue;
-          }
-          if (imp?.name === "organization" && /better-auth|ember-auth/.test(imp.module)) {
-            organization = true;
-            teams = this.teamsOn(call as ts.CallExpression);
-          }
-          if (!this.fix(el, "plugins")) this.leaveOut(el, "a plugin");
-        }
-        continue;
-      }
-      if (!this.fixProperty(p, "")) this.leaveOut(p, `\`${name ?? this.short(p)}\``);
-    }
+    this.topLevel(options);
     return {
-      organization,
-      teams,
+      organization: this.plugins.organization,
+      teams: this.plugins.teams,
+      unknownPlugins: this.plugins.unknown,
       modules: [...this.modules],
       copied: [...this.need.decls].filter((d) => ts.isSourceFile(d.parent)),
-      dropped,
+      dropped: this.dropped,
       manual: this.manual,
-      text: (indexes) => this.render(options, organization, indexes),
+      replaced: (n) => this.within(n),
+      carried: (st) => this.need.decls.has(st),
+      close: (what) => void this.closed.push(what),
+      text: (organization, indexes) => this.render(options, organization, indexes),
     };
   }
 
-  /** An option of `convex({ authConfig, ... })` Ember has elsewhere. */
-  private convexPluginExtra(call: ts.CallExpression): string | undefined {
+  /** The options themselves, or an object spread into them. */
+  private topLevel(o: ts.ObjectLiteralExpression): void {
+    for (const p of o.properties) {
+      const name = nameOf(p);
+      if (ts.isSpreadAssignment(p)) this.spread(p);
+      else if (name && Object.hasOwn(OWNED, name)) {
+        this.drop(p);
+        if (name !== "database") this.dropped.push({ node: p, message: `\`${name}\` left out of ember/auth.config.ts: Ember sets it (${OWNED[name]})` });
+      } else if (name === "plugins" && !ts.isMethodDeclaration(p)) this.pluginList(p);
+      else if (name === "session" && !ts.isMethodDeclaration(p)) this.session(p);
+      else if (!name || !this.fixProperty(p, "")) this.leaveOut(p, `\`${name ?? this.short(p)}\``);
+    }
+  }
+  /** `...base` in the options: the objects it may be are options like the others. */
+  private spread(p: ts.SpreadAssignment): void {
+    const list = literalsOf(this.a, p.expression, ts.isObjectLiteralExpression);
+    const here = list?.every((o) => o.getSourceFile() === this.sf);
+    // Of another module: carried whole, so it must hold nothing that is read or changed here.
+    const plain = list?.every((o) => o.properties.every((x) => { const n = nameOf(x); return n !== undefined && !READ.has(n) && !Object.hasOwn(OWNED, n); }));
+    if (list && here) for (const o of list) this.topLevel(o);
+    if (!list || !(here || plain) || !this.keep(p)) this.leaveOut(p, `\`${this.short(p)}\``);
+  }
+  /** Better Auth's session options, without the cookie cache: Convex's plugin turned it off. */
+  private session(p: ts.ObjectLiteralElementLike): void {
+    const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
+    if (!value) return this.leaveOut(p, "`session`");
+    const list = literalsOf(this.a, value, ts.isObjectLiteralExpression);
+    const seen = !!list && list.every((o) => o.getSourceFile() === this.sf && o.properties.every((x) => nameOf(x) !== undefined));
+    const note = (node: ts.Node) =>
+      this.dropped.push({ node, message: "`session.cookieCache` left out of ember/auth.config.ts: Convex's plugin turned it off, so no app has run with it. Ember's own keeps a session it read for at most 5 minutes (`ember.cookieCacheMaxAge`), which is how long a revoked one may still answer; `session: { cookieCache: { enabled: false } }` reads the row every time, as Convex did" });
+    if (seen) for (const o of list) for (const x of o.properties) if (nameOf(x) === "cookieCache") {
+      this.drop(x);
+      note(x);
+    }
+    if (!this.fixProperty(p, "")) return this.leaveOut(p, "`session`");
+    if (seen) return;
+    this.e.insert(value.getStart(this.sf), `${ts.isShorthandPropertyAssignment(p) ? "session: " : ""}{ ...(`);
+    this.e.insert(value.end, "), cookieCache: undefined }");
+    note(p);
+  }
+
+  // ------------------------------------------------------------------------------------------------ plugins
+
+  /** The `plugins` option: each plugin of the list, through the constants and spreads it is made of. */
+  private pluginList(p: ts.ObjectLiteralElementLike): void {
+    const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
+    const known = !!value && this.pluginsIn(value);
+    const kept = known && this.keep(p);
+    // Known, but changed after it is made (`plugins.push(organization())`): what it holds is not.
+    if (!kept) {
+      this.plugins.unknown.push(p);
+      this.leaveOut(p, "`plugins`");
+    }
+  }
+  private pluginsIn(e: ts.Expression): boolean {
+    const lists = literalsOf(this.a, e, ts.isArrayLiteralExpression);
+    if (!lists) return false;
+    for (const list of lists) {
+      for (const el of list.elements) {
+        if (ts.isSpreadElement(el)) {
+          if (this.pluginsIn(el.expression)) continue;
+          this.plugins.unknown.push(el);
+          if (list.getSourceFile() !== this.sf) return false;
+          this.leaveOut(el, `\`${this.short(el)}\` of \`plugins\``);
+        } else this.plugin(el, list.getSourceFile() === this.sf);
+      }
+    }
+    return true;
+  }
+  /** One plugin; `here`: its text is this file's (else the module that has it is carried whole, or refused by `keep`). */
+  private plugin(el: ts.Expression, here: boolean): void {
+    const call = this.made(el);
+    const imp = call && this.a.importOf(call.expression);
+    if (imp && BETTER_AUTH_PKG.test(imp.module)) {
+      if (!here) return;
+      if (imp.name === "convex") this.convexPlugin(el, call!);
+      else this.dropped.push({ node: el, message: `the \`${imp.name}()\` plugin left out of ember/auth.config.ts: ${imp.name === "crossDomain" ? "Ember's client sends a bearer token, so another origin needs only `trustedOrigins`" : "Ember signs the JWT of `ctx.auth` itself"}` });
+      this.drop(el);
+      return;
+    }
+    if (imp?.name === "organization" && /better-auth|ember-auth/.test(imp.module)) {
+      this.plugins.organization = true;
+      if (this.teamsOn(call!)) this.plugins.teams = true;
+    } else if (!imp || imp.module.startsWith(".")) this.plugins.unknown.push(el); // the app's own code: it may return any plugin
+    if (here && !this.fix(el, "plugins")) this.leaveOut(el, `the plugin \`${this.short(el)}\``);
+  }
+  /** The call that makes a plugin: itself, through a constant, or what a function of the app only returns. */
+  private made(e: ts.Expression, depth = 0): ts.CallExpression | undefined {
+    const x = skipOuter(e);
+    if (depth > 8) return undefined;
+    if (ts.isIdentifier(x)) {
+      const init = this.a.constInit(x);
+      return init && this.made(init, depth + 1);
+    }
+    if (!ts.isCallExpression(x)) return undefined;
+    const fn = this.a.functionOf(x.expression);
+    if (!fn?.body) return x;
+    const only = ts.isBlock(fn.body) ? fn.body.statements[0] : undefined;
+    const result = !ts.isBlock(fn.body) ? fn.body : fn.body.statements.length === 1 && only && ts.isReturnStatement(only) ? only.expression : undefined;
+    return (result && this.made(result, depth + 1)) ?? x;
+  }
+  /** `convex({ authConfig, jwt, ... })`: what Ember has elsewhere of it. */
+  private convexPlugin(el: ts.Expression, call: ts.CallExpression): void {
+    const left = "the `convex()` plugin is left out of ember/auth.config.ts (Ember signs the JWT of `ctx.auth` itself)";
     const arg = call.arguments[0] && skipOuter(call.arguments[0]);
-    if (!arg || !ts.isObjectLiteralExpression(arg)) return undefined;
-    return arg.properties.map(nameOf).find((n) => n === "jwt" || n === "jwks" || n === "options");
+    const refuse = (n: ts.Node, what: string) => {
+      if (!this.ember.some((x) => x.startsWith("claims:"))) this.ember.push(`claims: () => {\n      throw new Error(${JSON.stringify(`TODO(ember): port ${what} (${this.rel}:${this.a.line(n)})`)});\n    }`);
+      this.manual.push({ node: n, message: `${left}, and ${what} with it: return the claims the app reads from \`ember.claims\` of ember/auth.config.ts. Until then it throws there, so nobody gets a token: a check of a claim that is missing could pass` });
+    };
+    if (!arg) return void this.dropped.push({ node: el, message: left });
+    if (!ts.isObjectLiteralExpression(arg) || arg.properties.some((p) => nameOf(p) === undefined)) return refuse(el, "options that are not an inline object");
+    let ttl: ts.Expression | undefined;
+    const lifetime = (p: ts.ObjectLiteralElementLike): void => {
+      ttl = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
+    };
+    for (const p of arg.properties) {
+      const name = nameOf(p)!;
+      if (name === "jwtExpirationSeconds" && !ttl) lifetime(p);
+      if (name !== "jwt") continue;
+      const jwt = ts.isPropertyAssignment(p) ? skipOuter(p.initializer) : undefined;
+      if (!jwt || !ts.isObjectLiteralExpression(jwt)) refuse(p, "its `jwt`");
+      else for (const x of jwt.properties) if (nameOf(x) === "expirationSeconds") lifetime(x);
+      else refuse(x, `its \`jwt.${nameOf(x) ?? this.short(x)}\``);
+    }
+    if (!ttl) return void this.dropped.push({ node: el, message: `${left}. Its tokens lived 15 minutes; Ember's live 5 (\`ember.jwtTtl\`)` });
+    const value = skipOuter(ttl);
+    if (!ts.isNumericLiteral(value) && !this.keep(value)) {
+      this.closed.push(`the lifetime of its tokens (${this.rel}:${this.a.line(ttl)})`);
+      this.manual.push({ node: ttl, message: `${left}. The lifetime of its tokens, \`${this.short(ttl)}\`, uses what ember/auth.config.ts does not have: set \`ember.jwtTtl\` ("15m") there, which throws until you do` });
+      return;
+    }
+    this.ember.push(ts.isNumericLiteral(value) ? `jwtTtl: "${value.text}s"` : `jwtTtl: \`\${${this.e.renderWith(value.getStart(this.sf), value.end, [])}}s\``);
+    this.dropped.push({ node: el, message: `${left}. The lifetime of its tokens is \`ember.jwtTtl\`` });
   }
   private teamsOn(call: ts.CallExpression): boolean {
-    const arg = call.arguments[0] && skipOuter(call.arguments[0]);
-    const t = arg && ts.isObjectLiteralExpression(arg) ? arg.properties.find((p) => nameOf(p) === "teams") : undefined;
-    const v = t && ts.isPropertyAssignment(t) ? skipOuter(t.initializer) : undefined;
-    return !!v && ts.isObjectLiteralExpression(v) && v.properties.some((p) => nameOf(p) === "enabled" && ts.isPropertyAssignment(p) && p.initializer.kind === ts.SyntaxKind.TrueKeyword);
+    const args = call.arguments[0] && literalsOf(this.a, call.arguments[0], ts.isObjectLiteralExpression);
+    return !!args?.length && args.every((arg) => {
+      const t = arg.properties.find((p) => nameOf(p) === "teams");
+      const v = t && ts.isPropertyAssignment(t) ? skipOuter(t.initializer) : undefined;
+      return !!v && ts.isObjectLiteralExpression(v) && v.properties.some((p) => nameOf(p) === "enabled" && ts.isPropertyAssignment(p) && p.initializer.kind === ts.SyntaxKind.TrueKeyword);
+    });
   }
   private short(n: ts.Node): string {
     const t = n.getText(this.sf).replace(/\s+/g, " ");
@@ -174,7 +344,8 @@ export class AuthConfigWriter {
   private blocked(n: ts.Node, need: Need, seen: Set<ts.Node>): string | null {
     let why: string | null = null;
     const visit = (x: ts.Node): void => {
-      if (why) return;
+      if (why || this.out.has(x)) return;
+      if (ts.isMetaProperty(x)) why = `\`${x.getText(this.sf)}\``;
       if (ts.isTypeNode(x)) return; // types are checked by tsc, and dropped with what holds them
       if (ts.isIdentifier(x) && this.isReference(x)) why = this.refBlocked(x, n, need, seen);
       ts.forEachChild(x, visit);
@@ -191,8 +362,11 @@ export class AuthConfigWriter {
   }
   private refBlocked(id: ts.Identifier, within: ts.Node, need: Need, seen: Set<ts.Node>): string | null {
     const d = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id)?.declarations?.[0];
-    if (!d) return null; // a global
-    if (d.getSourceFile() !== this.sf) return null; // a lib global
+    if (!d || d.getSourceFile() !== this.sf) {
+      // A global. Of `process`, only its variables have a counterpart.
+      const env = ts.isPropertyAccessExpression(id.parent) && id.parent.expression === id && id.parent.name.text === "env";
+      return id.text === "globalThis" || (id.text === "process" && !env) ? `\`${this.short(id.parent)}\`` : null;
+    }
     if (d.getStart(this.sf) >= within.getStart(this.sf) && d.end <= within.end) return null; // its own
     if (ts.isImportSpecifier(d) || ts.isImportClause(d) || ts.isNamespaceImport(d)) {
       let decl: ts.Node = d;
@@ -202,6 +376,9 @@ export class AuthConfigWriter {
       if (m.startsWith(".")) {
         const to = resolveModule(this.files, this.rel, m);
         if (!to || !plainModule(this.files, to, this.read, true)) return `\`${id.text}\` (${m})`;
+        const value = this.a.declOf(id);
+        const change = value && ts.isVariableDeclaration(value) ? this.changed(value) : undefined;
+        if (change && change.getSourceFile() !== value!.getSourceFile()) return `\`${id.text}\` (${m}), which ${this.a.where(change)} changes`;
       }
       const spec = ts.isImportSpecifier(d) ? (d.propertyName ? `${d.propertyName.text} as ${d.name.text}` : d.name.text) : ts.isNamespaceImport(d) ? `* as ${d.name.text}` : `default as ${id.text}`;
       const from = m.startsWith(".") ? this.fromRoot(m) : ts.isImportSpecifier(d) && EMBER_PLUGINS.test(m) ? "@freecorps/ember-auth/plugins" : m;
@@ -215,6 +392,10 @@ export class AuthConfigWriter {
     if (!st.parent || !(ts.isVariableStatement(st) || ts.isFunctionDeclaration(st))) return `\`${id.text}\``;
     if (seen.has(st)) return null;
     seen.add(st);
+    for (const v of ts.isVariableStatement(st) ? st.declarationList.declarations : []) {
+      const change = this.changed(v);
+      if (change) return `\`${id.text}\`, which changes after it is made (line ${this.a.line(change)})`;
+    }
     const inner = this.blocked(st, need, seen);
     if (inner) return `\`${id.text}\`, which uses ${inner}`;
     need.decls.add(st as ts.Statement);
@@ -232,27 +413,79 @@ export class AuthConfigWriter {
 
   // -------------------------------------------------------------------------------------------------- edits
 
+  private within(n: ts.Node): boolean {
+    for (let p: ts.Node | undefined = n; p; p = p.parent) if (this.out.has(p)) return true;
+    return false;
+  }
+  /** `n` is not in the output: edits made inside it (a sibling argument that could be fixed) go with it. */
+  private forget(n: ts.Node, start: number, end: number): void {
+    this.out.add(n);
+    for (const x of this.e.list.filter((x) => x.start >= start && x.end <= end)) this.e.list.splice(this.e.list.indexOf(x), 1);
+  }
   /** Takes `n` (a property or an element) out with its comma. */
   private drop(n: ts.Node): void {
+    if (this.out.has(n)) return;
     const text = this.sf.text;
+    const list = this.list(n);
     let start = n.pos;
     let end = n.end;
     const m = /^(\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*,/.exec(text.slice(end));
     if (m) end += m[0].length;
-    else if (text[start - 1] === "," && this.list(n)?.at(-1) === n) start--; // the last one: the comma before it
-    // Edits made inside it (a sibling argument that could be fixed) go with it.
-    const inside = this.e.list.filter((x) => x.start >= start && x.end <= end);
-    for (const x of inside) this.e.list.splice(this.e.list.indexOf(x), 1);
+    this.forget(n, start, end);
     this.e.delete(start, end);
+    if (m || !list || list.at(-1) !== n) return;
+    // The last one: the comma after the last that stays goes too.
+    let first = list.length - 1;
+    while (first > 0 && this.out.has(list[first - 1]!) && this.e.list.some((x) => x.text === "" && x.start === list[first - 1]!.pos)) first--;
+    start = list[first]!.pos;
+    if (first > 0 && text[start - 1] === ",") this.e.delete(start - 1, start);
   }
   private list(n: ts.Node): ts.NodeArray<ts.Node> | undefined {
     const p = n.parent;
     return ts.isArrayLiteralExpression(p) ? p.elements : ts.isObjectLiteralExpression(p) ? p.properties : undefined;
   }
+  /** An option (or a plugin) that cannot move: a hook throws when it runs, anything else as the file loads. */
   private leaveOut(n: ts.Node, what: string): void {
     const why = this.blocked(n, { imports: new Map(), decls: new Set() }, new Set());
-    this.drop(n);
-    this.manual.push({ node: n, message: `${what} was left out of ember/auth.config.ts: it needs ${why ?? "code that cannot move there"}. Better Auth runs in the Auth Durable Object, without a Convex ctx: write it there from what \`defineAuth((env) => …)\` has (bindings, variables, fetch)` });
+    const name = ts.isObjectLiteralElementLike(n) ? nameOf(n) : undefined;
+    const where = `${this.rel}:${this.a.line(n)}`;
+    const target = "Better Auth runs in the Auth Durable Object, without a Convex ctx: write it there from what `defineAuth((env) => …)` has (bindings, variables, fetch)";
+    const needs = why ? `it needs ${why}` : "what it holds is not known here";
+    if (name !== undefined && HARMLESS.has(name) && n.parent && !this.path(n).includes(".")) {
+      this.drop(n);
+      this.manual.push({ node: n, message: `${what} was left out of ember/auth.config.ts: ${needs}. ${target}` });
+      return;
+    }
+    const label = `${what.replaceAll("`", "")} (${where})`;
+    const start = n.getStart(this.sf);
+    if (ts.isSpreadAssignment(n)) {
+      this.drop(n);
+      this.closed.push(label);
+    } else {
+      this.forget(n, start, n.end);
+      const key = ts.isObjectLiteralElementLike(n) && n.name ? `${n.name.getText(this.sf)}: ` : "";
+      if (HOOK.test(this.path(n))) this.e.replace(start, n.end, `${key}async ${this.thrower(n, label)}`);
+      else this.e.replace(start, n.end, `${key}${this.notPorted(label)}`);
+    }
+    this.manual.push({ node: n, message: `${what} did not move to ember/auth.config.ts: ${needs}. ${HOOK.test(this.path(n)) ? "It throws there, so what it guards is refused," : "The file throws as it loads (`notPorted`), so nothing deploys without it,"} until you port it. ${target}` });
+  }
+  /** `() => { throw … }` in place of `n`. */
+  private thrower(n: ts.Node, what: string): string {
+    const at = n.getStart(this.sf);
+    const pad = this.sf.text.slice(this.sf.text.lastIndexOf("\n", at - 1) + 1).slice(0, this.indentOf(at));
+    return `() => {\n${pad}  throw new Error(${JSON.stringify(`TODO(ember): port ${what}`)});\n${pad}}`;
+  }
+  private notPorted(what: string): string {
+    this.usesNotPorted = true;
+    return `notPorted(${JSON.stringify(what)})`;
+  }
+  /** The option a property is (`databaseHooks.user.create.before`), from the object literals around it. */
+  private path(n: ts.Node): string {
+    const names: string[] = [];
+    for (let p: ts.Node | undefined = n; p && (ts.isObjectLiteralExpression(p) || ts.isObjectLiteralElementLike(p) || ts.isAsExpression(p) || ts.isSatisfiesExpression(p) || ts.isParenthesizedExpression(p)); p = p.parent) {
+      if (ts.isObjectLiteralElementLike(p)) names.unshift(nameOf(p) ?? "?");
+    }
+    return names.join(".");
   }
   private fixProperty(p: ts.ObjectLiteralElementLike, path: string): boolean {
     const name = nameOf(p);
@@ -297,28 +530,40 @@ export class AuthConfigWriter {
       for (const el of x.elements) if (!this.fix(el, path)) this.leaveOut(el, `\`${this.short(el)}\` of \`${path}\``);
       return true;
     }
-    if (ts.isCallExpression(x) && this.keep(x.expression)) {
+    if (ts.isCallExpression(x) && !this.blocked(x.expression, { imports: new Map(), decls: new Set() }, new Set())) {
       const callee = this.short(x.expression);
-      return x.arguments.every((arg) => this.fix(arg, callee));
+      return x.arguments.every((arg) => this.fix(arg, callee)) && this.keep(x.expression);
     }
     return false;
   }
   private stub(fn: FnNode, path: string, prefix: string): void {
     const why = this.blocked(fn, { imports: new Map(), decls: new Set() }, new Set());
     const from = `${this.rel}:${this.a.line(fn)}`;
-    this.e.replace(fn.getStart(this.sf), fn.end, `${prefix}${isAsync(fn) ? "async " : ""}() => {\n    throw new Error(${JSON.stringify(`TODO(ember): port ${path} (${from})`)});\n  }`);
+    this.forget(fn, fn.getStart(this.sf), fn.end);
+    this.e.replace(fn.getStart(this.sf), fn.end, `${prefix}${isAsync(fn) ? "async " : ""}${this.thrower(fn, `${path} (${from})`)}`);
     this.manual.push({ node: fn, message: `the callback \`${path}\` uses ${why ?? "the Convex ctx"}, which ember/auth.config.ts does not have (Better Auth runs in the Auth Durable Object): it throws there until you port it. Use what \`defineAuth((env) => …)\` has: a provider's HTTP API through fetch, or a binding of \`env\`` });
   }
   /** The object the variables are read from. */
   private get vars(): string {
     return ["vars", "envVars", "emberVars"].find((x) => !new RegExp(`\\b${x}\\b`).test(this.sf.text)) ?? "vars_";
   }
-  /** `process.env.X` → `vars.X`, one typed object, so a test of it narrows it as it did (`vars.X ? { id: vars.X } : {}`). */
+  /** `process.env` → `vars`, one typed object, so a test of it narrows it as it did (`vars.X ? { id: vars.X } : {}`). */
   private envReads(n: ts.Node): void {
     const visit = (x: ts.Node): void => {
-      if (ts.isPropertyAccessExpression(x) && ts.isPropertyAccessExpression(x.expression) && x.expression.name.text === "env" && ts.isIdentifier(x.expression.expression) && x.expression.expression.text === "process") {
+      if (this.out.has(x) || this.envSeen.has(x)) return;
+      if (ts.isPropertyAccessExpression(x) && x.name.text === "env" && ts.isIdentifier(x.expression) && x.expression.text === "process") {
+        const p = x.parent;
+        const name = ts.isPropertyAccessExpression(p) && p.expression === x ? p.name.text : ts.isElementAccessExpression(p) && ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : undefined;
+        this.envSeen.add(x);
+        if (name === "NODE_ENV" || (name && /^CONVEX_/.test(name))) {
+          this.forget(p, p.getStart(this.sf), p.end);
+          this.e.replace(p.getStart(this.sf), p.end, this.notPorted(`process.env.${name} (${this.rel}:${this.a.line(p)})`));
+          this.manual.push({ node: p, message: `\`process.env.${name}\` is set by Convex on every deployment, and Ember has no such variable, so an option that depends on it would change silently: write its value in ember/auth.config.ts, or read a variable of your own (\`ember env set\`). It throws there until you do` });
+          return;
+        }
         this.usesEnv = true;
-        this.e.replace(x.getStart(this.sf), x.end, `${this.vars}.${x.name.text}`);
+        this.e.replace(x.getStart(this.sf), x.end, this.vars);
+        if (name === undefined) this.dropped.push({ node: x, message: `\`${this.short(p)}\`: the variables are read from the \`env\` of \`defineAuth((env) => …)\` now; set each one it reads (\`ember env set\`), since their names are not all in sight` });
         return;
       }
       ts.forEachChild(x, visit);
@@ -341,16 +586,29 @@ export class AuthConfigWriter {
       if (named.length) out.push(`import { ${named.join(", ")} } from ${JSON.stringify(m)};`);
     }
     out.push("");
+    if (this.usesNotPorted || this.closed.length) {
+      out.push(
+        "/** What `ember migrate convex` could not carry over: the file does not load, so nothing deploys without it. Port it, then remove the call. */",
+        "const notPorted = (what: string): never => {",
+        "  throw new Error(`TODO(ember): ember/auth.config.ts is missing ${what}: port it (see the migration report)`);",
+        "};",
+        "",
+      );
+    }
     const decls = [...this.need.decls].sort((x, y) => x.pos - y.pos).map((d) => this.dedent(this.e.renderWith(d.getStart(this.sf), d.end, []).replace(/^export /, ""), this.indentOf(d.getStart(this.sf))));
-    const factory = this.usesEnv || decls.length > 0;
+    const closed = this.closed.map((what) => `notPorted(${JSON.stringify(what)});`);
+    const factory = this.usesEnv || decls.length > 0 || closed.length > 0;
     let body = this.dedent(this.e.renderWith(options.getStart(this.sf), options.end, []), this.indentOf(options.end - 1));
-    const extra = organization ? `  // Better Auth's organization tables, copied read-only into each organization's shard (\`auth:member\`, …).\n  ember: { replicate: { ${this.replicate(indexes)} } },\n` : "";
+    const settings = [...(organization ? [`replicate: { ${this.replicate(indexes)} }`] : []), ...this.ember];
+    const note = organization ? "  // Better Auth's organization tables, copied read-only into each organization's shard (`auth:member`, …).\n" : "";
+    const extra = settings.length ? `${note}  ember: { ${settings.join(", ")} },\n` : "";
     const inner = body.slice(1, -1).trimEnd();
     body = `{${inner}${inner.trim() && !/,$|\*\/$/.test(inner) ? "," : ""}\n${extra}}`;
     if (!factory) out.push(`export default defineAuth(${body});`);
     else {
+      const env = [...decls, body].some((t) => /(^|[^.\w$])env(?![\w$:])/.test(t)) ? "authEnv" : "env";
       const pad = (s: string) => s.replace(/\n(?=[^\n])/g, "\n  ");
-      out.push(`export default defineAuth((${this.usesEnv ? "env" : ""}) => {`, ...(this.usesEnv ? [`  const ${this.vars} = env as Record<string, string | undefined>;`] : []), ...decls.map((d) => `  ${pad(d)}`), `  return ${pad(body)};`, "});");
+      out.push(`export default defineAuth((${this.usesEnv ? env : ""}) => {`, ...(this.usesEnv ? [`  const ${this.vars} = ${env} as Record<string, string | undefined>;`] : []), ...decls.map((d) => `  ${pad(d)}`), ...closed.map((c) => `  ${c}`), `  return ${pad(body)};`, "});");
     }
     return `${out.join("\n")}\n`;
   }

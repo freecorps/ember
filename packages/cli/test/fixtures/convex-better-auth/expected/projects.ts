@@ -1,4 +1,4 @@
-import { authPage, authFindOne } from "./authCompat";
+import { authCopyFindPage, authFindOne } from "./authCompat";
 import { paginationOptsValidator, v } from "@freecorps/ember-server";
 import { action, mutation, query } from "./_generated/server";
 import { currentUser, requireMember } from "./lib/access";
@@ -27,7 +27,7 @@ export const members = query({
   args: { organizationId: v.string(), paginationOpts: paginationOptsValidator },
   handler: (ctx, args) => {
     requireMember(ctx, args.organizationId);
-    return authPage(ctx.db.query("auth:member").withIndex("by_organizationId", (q) => q.eq("organizationId", args.organizationId)).paginate(args.paginationOpts));
+    return authCopyFindPage(ctx, "member", { organizationId: args.organizationId }, {}, args.paginationOpts);
   },
 });
 

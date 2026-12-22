@@ -304,7 +304,8 @@ export class Analysis {
   }
   /** The declaration a name refers to, through imports (undefined when it does not resolve). */
   declOf(n: ts.Node): ts.Declaration | undefined {
-    let s = this.symbolOf(n);
+    // `{ x }`: the value, not the property.
+    let s = this.symbolOf(ts.isIdentifier(n) && ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n);
     if (s && s.flags & ts.SymbolFlags.Alias) {
       try {
         s = this.checker.getAliasedSymbol(s);
@@ -622,6 +623,12 @@ export class Analysis {
   /** An async function outside actions that is not a candidate yet: may it become a pure one? */
   private mayBePure(fn: FnNode): boolean {
     return isAsync(fn) && !this.candidates.has(fn) && !this.actionHandlers.has(fn) && !this.insideAction(fn) && !this.takesAction(fn);
+  }
+  /** A call or a name that stays one when it is rewritten (no `?.`, whose short circuit parentheses end). */
+  private plainCall(x: ts.Expression): boolean {
+    if (ts.isIdentifier(x)) return true;
+    if (!(ts.isCallExpression(x) || ts.isPropertyAccessExpression(x)) || ts.isOptionalChain(x)) return false;
+    return !ts.isCallExpression(x) || !(promiseStatic(x) || isSettle(x) || this.subtleMethod(x));
   }
   /** Whether `fn` awaits a WebCrypto call that has a synchronous form. */
   private awaitsCrypto(fn: FnNode): boolean {
@@ -1477,6 +1484,12 @@ export class Analysis {
           const x = n.expression;
           if (!(ts.isCallExpression(x) && promiseStatic(x) === "reject" && this.rejectAnchor(x))) e.delete(n.getStart(sf), x.getStart(sf));
           count("await removed");
+          // `(await f(x)).name` → `f(x).name`: the parentheses were the await's.
+          const paren = n.parent;
+          if (ts.isParenthesizedExpression(paren) && this.plainCall(x) && !ts.isNewExpression(paren.parent) && !/[\w$]/.test(text[paren.getStart(sf) - 1] ?? "")) {
+            e.delete(paren.getStart(sf), n.getStart(sf));
+            e.delete(x.end, paren.end);
+          }
         } else if (ts.isReturnStatement(n) && n.expression && returnedInTry(n.expression) && this.classify(n.expression).k === "sync") {
           this.find(n, "review", "return-in-try", `${c.name}: \`return ${norm(n.expression, 60)}\` inside a \`try\` with a \`catch\`: in Convex the returned Promise's rejection skipped that catch; synchronous, its error now reaches it. Check the catch should handle it`);
         } else if (ts.isForOfStatement(n) && n.awaitModifier) {

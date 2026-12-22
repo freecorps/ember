@@ -3,7 +3,7 @@
 // golden tree with nothing left for a person, passes `ember codegen` and tsc, and its functions behave in `emberTest`
 // over the copied tables. The snippets hold each pattern with its negative case: what cannot be shown to be the same
 // stays as it was, and is reported with the call that replaces it.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { authReplicaTables, defineAuth, type EmberAuthConfig } from "@freecorps/ember-auth";
@@ -13,13 +13,11 @@ import * as emberPlugins from "@freecorps/ember-auth/plugins";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EMBER_PLUGINS } from "../src/migrate/auth-config.ts";
 import { AUTO_INDEXES } from "../src/migrate/better-auth.ts";
-import { migrateConvex, rootsJson, verifyMigration, type MigrateResult } from "../src/migrate/index.ts";
-import { TMP } from "./helpers.ts";
+import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
+import { app, AUTH, CONFIG, found, HEAD, inAction, inQuery, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/convex-better-auth/convex", import.meta.url));
 const EXPECTED = fileURLToPath(new URL("./fixtures/convex-better-auth/expected", import.meta.url));
-const AUTH = fileURLToPath(new URL("../../auth", import.meta.url));
-const ROOT = join(TMP, `migrate-better-auth-${process.pid}`);
 
 function tree(dir: string, root = dir, out: Record<string, string> = {}): Record<string, string> {
   for (const name of readdirSync(dir).sort()) {
@@ -30,15 +28,6 @@ function tree(dir: string, root = dir, out: Record<string, string> = {}): Record
   }
   return out;
 }
-/** A project folder whose `better-auth` is the repository's. */
-function project(name: string): string {
-  const dir = join(ROOT, name);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(join(dir, "node_modules"), { recursive: true });
-  symlinkSync(join(AUTH, "node_modules", "better-auth"), join(dir, "node_modules", "better-auth"));
-  return dir;
-}
-const verify = (out: string, noUnusedLocals = true) => verifyMigration(out, { compilerOptions: { customConditions: ["@freecorps/ember-source"], types: ["node"], noUnusedLocals } });
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
 describe("the fixture app: a local install with organizations", () => {
@@ -93,7 +82,8 @@ describe("the fixture app: a local install with organizations", () => {
       defaultShard: "org:acme",
     });
     const user = (id: string, name: string) => ({ id, name, email: `${id}@example.test`, emailVerified: true, createdAt: 1, updatedAt: 1 });
-    await t.seedReplica("auth:user", [user("u1", "Ana"), user("u2", "Bia")]);
+    await t.seedReplica("auth:user", [user("u1", "Ana"), user("u2", "Bia"), user("u4", "Davi")]);
+    await t.seedReplica("auth:organization", [{ id: "acme", name: "Acme", slug: "acme", createdAt: 1 }]);
     await t.seedReplica("auth:member", [
       { id: "m1", organizationId: "acme", userId: "u1", role: "owner", createdAt: 1 },
       { id: "m2", organizationId: "acme", userId: "u2", role: "member", createdAt: 2 },
@@ -108,7 +98,13 @@ describe("the fixture app: a local install with organizations", () => {
     expect(await bia!.query(projects.list, { organizationId: "acme" })).toMatchObject([{ name: "Site", createdBy: "u1" }]);
     await expect(bia!.mutation(projects.create, { organizationId: "acme", name: "No" })).rejects.toThrow(/Only owners/);
     await expect(eve!.query(projects.list, { organizationId: "acme" })).rejects.toMatchObject({ code: "Unauthenticated" });
-    await expect(ana!.query(projects.list, { organizationId: "other" })).rejects.toMatchObject({ code: "NotAMember" });
+    // Not "not a member": this shard cannot tell.
+    await expect(ana!.query(projects.list, { organizationId: "other" })).rejects.toMatchObject({ code: "WrongShard" });
+    // In the organization's shard "no such member" is an answer; where there is no copy, it is an error.
+    const davi = t.withIdentity({ subject: "u4" });
+    await expect(davi.query(projects.list, { organizationId: "acme" })).rejects.toMatchObject({ code: "NotAMember" });
+    await expect(ana!.query(projects.list, { organizationId: "acme" }, { shard: "global:main" })).rejects.toMatchObject({ code: "WrongShard" });
+    await expect(ana!.query(projects.members, { organizationId: "acme", paginationOpts: { numItems: 1, cursor: null } }, { shard: "org:new" })).rejects.toMatchObject({ code: "Unavailable" });
     const page = (await ana!.query(projects.members, { organizationId: "acme", paginationOpts: { numItems: 1, cursor: null } })) as { page: unknown[]; isDone: boolean };
     expect(page).toMatchObject({ page: [{ _id: "m1", userId: "u1" }], isDone: false });
     expect(page.page[0]).not.toHaveProperty("_creationTime");
@@ -139,44 +135,6 @@ it("knows the indexes every copied table has", () => {
   expect(Object.fromEntries(Object.entries(byModel).map(([m, x]) => [m, sorted(x)]))).toEqual(Object.fromEntries(Object.entries(AUTO_INDEXES).map(([m, f]) => [m, sorted(f.map((x) => [x]))])));
 });
 
-// ------------------------------------------------------------------------------------------------ snippets
-
-let seq = 0;
-function snippet(files: Record<string, string>): MigrateResult {
-  const dir = join(ROOT, `s${seq++}`, "convex");
-  for (const [f, text] of Object.entries(files)) {
-    mkdirSync(join(dir, f, ".."), { recursive: true });
-    writeFileSync(join(dir, f), text);
-  }
-  return migrateConvex({ src: dir, dryRun: true });
-}
-const CONFIG = 'import { defineApp } from "convex/server";\nimport betterAuth from "@convex-dev/better-auth/convex.config";\nconst app = defineApp();\napp.use(betterAuth);\nexport default app;\n';
-/** convex/auth.ts of a packaged install. */
-const setup = (o: { plugins?: string; client?: string; options?: string; more?: string } = {}) => `import { createClient, type AuthFunctions, type GenericCtx } from "@convex-dev/better-auth";
-import { convex } from "@convex-dev/better-auth/plugins";
-import { requireActionCtx } from "@convex-dev/better-auth/utils";
-import { betterAuth } from "better-auth";
-import { magicLink, organization } from "better-auth/plugins";
-import { components, internal } from "./_generated/api";
-import type { DataModel } from "./_generated/dataModel";
-
-${o.client?.includes("authFunctions") ? "const authFunctions: AuthFunctions = internal.auth;\n" : ""}export const authComponent = createClient<DataModel>(components.betterAuth${o.client ? `, ${o.client}` : ""});
-export const createAuth = (ctx: GenericCtx<DataModel>) =>
-  betterAuth({
-    database: authComponent.adapter(ctx),
-    ${o.options ?? "emailAndPassword: { enabled: true },"}
-    plugins: [${o.plugins ?? "organization(), "}convex()],
-  });
-${o.more ?? ""}`;
-const HEAD = 'import { action, mutation, query, type ActionCtx, type QueryCtx } from "./_generated/server";\nimport { components } from "./_generated/api";\nimport { v } from "convex/values";\nimport { authComponent, createAuth } from "./auth";\n';
-const app = (code: string, o?: Parameters<typeof setup>[0]) => snippet({ "convex.config.ts": CONFIG, "auth.ts": setup(o), "a.ts": HEAD + code });
-/** The findings of `a.ts` (or `file`) but info: `severity code`. */
-const found = (r: MigrateResult, file = "a.ts") => r.findings.filter((f) => f.file === file && f.severity !== "info").map((f) => `${f.severity} ${f.code}`);
-const message = (r: MigrateResult, code: string) => r.findings.find((f) => f.code === code && f.severity === "manual")!.message;
-const read = (op: string, args: string) => `ctx.runQuery(components.betterAuth.adapter.${op}, ${args})`;
-const inQuery = (e: string) => `export const f = query({ args: { a: v.string(), b: v.string() }, handler: async (ctx, args) => await ${e} });\n`;
-const inAction = (e: string) => `export const f = action({ args: { a: v.string(), b: v.string() }, handler: async (ctx, args) => await ${e} });\n`;
-
 describe("the signed-in user", () => {
   it("a helper that only forwards to the component becomes synchronous, and what awaited it too", () => {
     const r = app(`async function me(ctx: QueryCtx) {
@@ -192,7 +150,7 @@ export const f = query({ args: {}, handler: async (ctx) => (await mustBeMe(ctx))
     const text = r.outputs["a.ts"]!;
     expect(text).toContain("function me(ctx: QueryCtx) {\n  return safeGetAuthUser(ctx);");
     expect(text).toContain("  const user = me(ctx);");
-    expect(text).toContain("handler: (ctx) => (mustBeMe(ctx)).name");
+    expect(text).toContain("handler: (ctx) => mustBeMe(ctx).name");
     expect(r.outputs["authCompat.ts"]).toContain("const user = ctx.auth.user();");
     expect(found(r)).toEqual(["review auth-user"]);
   });
@@ -231,20 +189,20 @@ export const g = query({ args: {}, handler: async (ctx) => await createAuth(ctx)
 describe("adapter reads", () => {
   it("in a query: the copied table, by an automatic index, a declared one, or the id", () => {
     const one = app(inQuery(read("findMany", '{ model: "member", where: [{ field: "organizationId", value: args.a }], paginationOpts: { numItems: 5, cursor: null } }')));
-    expect(one.outputs["a.ts"]).toContain('authPage(ctx.db.query("auth:member").withIndex("by_organizationId", (q) => q.eq("organizationId", args.a)).paginate({ numItems: 5, cursor: null }))');
+    expect(one.outputs["a.ts"]).toContain('=> authCopyFindPage(ctx, "member", { organizationId: args.a }, {}, { numItems: 5, cursor: null }) });');
     expect(one.outputs["auth.config.ts"]).toContain("replicate: { organization: true }");
     const two = app(inQuery(read("findOne", '{ model: "member", where: [{ field: "userId", value: args.a }, { field: "organizationId", value: args.b }] }')));
     // A membership check never waits on an index of the app's own (`IndexNotReady`): one user's rows, then a filter.
-    expect(two.outputs["a.ts"]).toContain('authRow(ctx.db.query("auth:member").withIndex("by_userId", (q) => q.eq("userId", args.a)).filter((q) => q.eq(q.field("organizationId"), args.b)).first())');
+    expect(two.outputs["a.ts"]).toContain('=> authCopyFindOne(ctx, "member", { userId: args.a }, { organizationId: args.b }) });');
     expect(two.outputs["auth.config.ts"]).toContain("replicate: { organization: true } }");
     // Every member of an organization, by role: an index, and the report says it was declared.
     const role = app(inQuery(read("findMany", '{ model: "member", where: [{ field: "role", value: args.a }, { field: "organizationId", value: args.b }], paginationOpts: { numItems: 5, cursor: null } }')));
-    expect(role.outputs["a.ts"]).toContain('.withIndex("by_organizationId_role", (q) => q.eq("organizationId", args.b).eq("role", args.a)).paginate(');
+    expect(role.outputs["a.ts"]).toContain('authCopyFindPage(ctx, "member", { organizationId: args.b, role: args.a }, {}, ');
     expect(role.outputs["auth.config.ts"]).toContain('member: { indexes: { by_organizationId_role: ["organizationId", "role"] } }');
     const review = role.findings.find((f) => f.code === "auth-read")!.message;
     expect(review).toMatch(/needs the index `by_organizationId_role`, declared in ember\/auth\.config\.ts.*`IndexNotReady`.*comma-separated/);
     const id = app(inQuery(read("findOne", '{ model: "invitation", where: [{ field: "_id", value: args.a }, { field: "status", value: "pending" }] }')));
-    expect(id.outputs["a.ts"]).toContain('.withIndex("by_source_id", (q) => q.eq("id", args.a)).filter((q) => q.eq(q.field("status"), "pending")).first()');
+    expect(id.outputs["a.ts"]).toContain('authCopyFindOne(ctx, "invitation", { id: args.a }, { status: "pending" })');
     for (const r of [one, two, role, id]) expect(found(r)).toEqual(["review auth-read"]);
   });
 
@@ -252,7 +210,7 @@ describe("adapter reads", () => {
     const call = read("findOne", '{ model: "member", where: [{ field: "userId", value: (await me(ctx))._id }, { field: "organizationId", value: args.a }] }');
     const me = (body: string) => `async function me(ctx: QueryCtx) {\n  ${body}\n  return await authComponent.getAuthUser(ctx);\n}\n${inQuery(call)}`;
     const sync = app(me(""));
-    expect(sync.outputs["a.ts"]).toContain('.eq("userId", (me(ctx))._id)');
+    expect(sync.outputs["a.ts"]).toContain('{ userId: me(ctx)._id }, { organizationId: args.a }');
     expect(found(sync)).toEqual(["review auth-user", "review auth-read"]);
     const async = app(me('await fetch("https://example.test");'));
     expect(async.outputs["a.ts"]).toContain(call);
@@ -279,7 +237,16 @@ describe("adapter reads", () => {
       [`{ model: ${m}, where: [{ field: args.b, value: args.a }] }`, /no literal field/],
       [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", operator: "in", value: ["x"] }] }`, /other than equality/],
       [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "userId", value: args.b, connector: "OR" }] }`, /an OR/],
-      [`{ model: "invitation", where: [{ field: "organizationId", value: args.a }, { field: "teamId", value: null }] }`, /null/],
+      // Another organization may have it: this shard cannot say that nobody does.
+      [`{ model: "organization", where: [{ field: "slug", value: args.a }] }`, /cannot say that no such row exists/],
+      [`{ model: "user", where: [{ field: "email", value: args.a }] }`, /cannot say that no such row exists/],
+      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", operator: args.b }] }`, /not a literal/],
+      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", mode: "insensitive" }] }`, /not a literal/],
+      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a, ...args }] }`, /not an inline object/],
+      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "organizationId", value: args.b }] }`, /names a field twice/],
+      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], sortBy: { field: "createdAt", direction: "desc" } }`, /`sortBy`/],
+      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], offset: 1 }`, /`offset`/],
+      [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], join: { user: true } }`, /`join`/],
       [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], select: ["role"] }`, /`select`/],
       [`{ ...args, model: ${m} }`, /spread/],
       [`{ model: "team", where: [{ field: "organizationId", value: args.a }] }`, /teams are not on/],
@@ -296,6 +263,12 @@ describe("adapter reads", () => {
       ['{ model: "member", where: [{ field: "role", value: null }] }', /more than equalities/],
       ['{ model: "rateLimit", where: [{ field: "key", value: args.a }] }', /no model `rateLimit`/],
       ['{ model: "member" }', /no `where`/],
+      ['{ model: "member", where: [{ field: "userId", value: args.a }, { field: "userId", value: args.b }] }', /names a field twice/],
+      ['{ model: "session", where: [{ field: "token", value: args.a }] }', /names `token`, a secret/],
+      ['{ model: "member", where: [{ field: "userId", value: args.a }], select: ["role"] }', /`select`/],
+      ['{ model: "member", where: [{ field: "userId", value: args.a }], sortBy: { field: "createdAt", direction: "desc" } }', /`sortBy`/],
+      ['{ model: "member", where: [{ field: "userId", value: args.a }], offset: 1 }', /`offset`/],
+      ['{ model: "member", where: [{ field: "userId", value: args.a }], join: { user: true } }', /`join`/],
     ] as const) {
       const r = app(inAction(read("findOne", args)));
       expect(r.outputs["a.ts"], args).toContain(read("findOne", args));
@@ -303,8 +276,12 @@ describe("adapter reads", () => {
     }
     const cursor = app(inAction(read("findMany", '{ model: "member", where: [], paginationOpts: { cursor: args.a, numItems: 5 } }')));
     expect(message(cursor, "auth-adapter")).toMatch(/pages with a cursor/);
-    const handed = app("export const reader = components.betterAuth.adapter.findOne;\n");
-    expect(message(handed, "auth-adapter")).toMatch(/handed to other code/);
+    const many = app(inAction(read("findMany", '{ model: "member", where: [], paginationOpts: { cursor: null, numItems: 1000 } }')));
+    expect(message(many, "auth-adapter")).toMatch(/reads 1000 rows at once/);
+    const mixed = app(`export async function memberOf(ctx: QueryCtx | ActionCtx, id: string) {\n  await fetch("https://example.test");\n  return await ${read("findOne", '{ model: "member", where: [{ field: "_id", value: id }] }')};\n}\nexport const f = query({ args: {}, handler: async (ctx) => await memberOf(ctx, "x") });\nexport const g = action({ args: {}, handler: async (ctx) => await memberOf(ctx, "x") });\n`);
+    expect(message(mixed, "auth-adapter")).toMatch(/helper of queries, mutations and actions/);
+    const handed = app("export const reader = components.betterAuth.adapter.findOne;\nexport const reads = [reader];\n");
+    expect(message(handed, "auth-adapter")).toMatch(/hands the Better Auth component to other code/);
     const write = app('export const f = mutation({ args: {}, handler: async (ctx) => { await ctx.runMutation(components.betterAuth.adapter.updateOne, { input: { model: "organization", where: [], update: {} } }); } });\n');
     expect(message(write, "auth-write")).toContain("ctx.authCommands.organization.update(…)");
   });
@@ -353,7 +330,7 @@ describe("the options, the routes and the triggers", () => {
     const r = snippet({ "convex.config.ts": CONFIG, "auth.ts": text });
     const messages = r.findings.filter((f) => f.code === "auth-config" && f.severity === "manual").map((f) => f.message);
     expect(messages).toHaveLength(2);
-    expect(messages.join("\n")).toMatch(/`appName` is an option given beside the others/);
+    expect(messages.join("\n")).toMatch(/`appName`, given beside the other options/);
     expect(messages.join("\n")).toMatch(/a second set of Better Auth options/);
     expect(r.outputs["auth.ts"]).not.toMatch(/createAuth|createOther|authComponent/);
   });
@@ -448,7 +425,9 @@ export const f = mutation({ args: {}, handler: async (ctx) => {
 } });
 `);
     const text = r.outputs["a.ts"]!;
-    expect(text).toContain('const TTL = notConverted("TTL");');
+    // In a function a value that is only returned would be a value: it throws instead.
+    expect(text).toContain('return throwNotConverted("TTL");');
+    expect(text).not.toContain("const TTL");
     expect(text).toContain('export const LIFETIME = notConverted("LIFETIME");');
     expect(text).not.toContain("./ba/");
     expect(use('import { type TTL } from "./ba/codes";\nexport type T = typeof TTL;\n').outputs["a.ts"]).toContain('const TTL = notConverted("TTL");');

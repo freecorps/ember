@@ -5,5 +5,5 @@ export const getAuthUser = query({ args: {}, handler: (ctx) => emberGetAuthUser(
 
 export const getCurrentUser = query({
   args: {},
-  handler: (ctx) => (safeGetAuthUser(ctx)) ?? null,
+  handler: (ctx) => safeGetAuthUser(ctx) ?? null,
 });
