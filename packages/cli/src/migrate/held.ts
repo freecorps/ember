@@ -164,13 +164,20 @@ export class Held {
   }
   /** Whether the source holds a Promise there (code that is synchronous already, converted before, holds the value). */
   private wasPromise(fn: FnNode, d: ts.VariableDeclaration, refs: readonly ts.Identifier[]): boolean {
-    if (isAsync(fn) || refs.some((r) => ts.isAwaitExpression(outer(r).parent) || this.inAll(r))) return true;
     const x = skipOuter(d.initializer!);
-    return (ts.isConditionalExpression(x) ? [x.whenTrue, x.whenFalse] : [x]).some((e) => {
-      const c = skipOuter(e);
+    const starts = (ts.isConditionalExpression(x) ? [x.whenTrue, x.whenFalse] : [x]).map(skipOuter).filter((e) => !isNull(e) && !isUndefined(e) && !this.plain(e));
+    if (!starts.length) return false;
+    if (isAsync(fn) || refs.some((r) => ts.isAwaitExpression(outer(r).parent) || this.inAll(r))) return true;
+    return starts.some((c) => {
       const f = ts.isCallExpression(c) ? this.a.functionOf(c.expression) : undefined;
       return !!f && (isAsync(f) || promiseReturn(f));
     });
+  }
+  /** A ctx call whose result is a value in Convex too: `ctx.db.normalizeId(...)`, a query not run yet. */
+  private plain(e: ts.Expression): boolean {
+    if (!ts.isCallExpression(e)) return false;
+    const segs = this.a.ctxPath(e.expression);
+    return (segs?.[1] === "db" && segs[segs.length - 1] === "normalizeId") || this.a.isOpenQuery(e);
   }
   private inAll(r: ts.Expression): boolean {
     let p: ts.Node = outer(r).parent;

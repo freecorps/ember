@@ -83,6 +83,16 @@ describe("a. a held promise tested for whether it was started", () => {
     expect(message).toContain(why);
     expect(message).toContain("Test what decides whether to load it instead, or start it as `undefined` and compare with `=== undefined`");
   });
+
+  it("does not take `normalizeId`, or a query not run yet, for a Promise", () => {
+    const body = '    const p = ctx.db.normalizeId("items", id);\n    if (!p) return null;\n    const q = ctx.db.query("items");\n    return AWAIT ctx.db.get(p);';
+    expect(run("query", body.replace("AWAIT", "await")).handler).toContain(converted(body.replace("AWAIT ", "")));
+    // Nor where its type is unknown (no `_generated` to resolve).
+    const any = body.replace("normalizeId(", "normalizeId<any>(");
+    const r = run("query", any.replace("AWAIT", "await"));
+    expect(r.why).toBe("");
+    expect(r.handler).toContain("if (!p) return null;");
+  });
 });
 
 describe("b. a try around the await and not the call, or the other way around", () => {
