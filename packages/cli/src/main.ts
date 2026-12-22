@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { parseArgs } from "node:util";
 import { limitWarnings, queryFunctionStats } from "@freecorps/ember-dashboard/metrics-sql";
+import { refuseAuthTodos } from "./auth-todo.ts";
 import { codegen } from "./codegen/index.ts";
 import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
@@ -529,6 +530,7 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
     return 0;
   }
   if (sub === "reregister") {
+    await deployable(project);
     const client = accountClient(project, undefined, env);
     const reg = await registry(env);
     const worker = workerName(project.config.project, env);
@@ -571,6 +573,7 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
     return 0;
   }
   const want = resolveDirectory(project, env);
+  if (!values["dry-run"] && !values.abort && !values.unlock && !values["drop-legacy"]) await deployable(project);
   const client = accountClient(project, undefined, env);
   const reg = await registry(env);
   const worker = workerName(project.config.project, env);
@@ -612,6 +615,14 @@ async function shardsDirectory(project: Project, args: string[], values: Directo
     },
   );
   return 0;
+}
+
+/**
+ * Before a command that takes the environment's lock and then deploys: what `ember deploy` refuses of the project's own
+ * files (`todo()` in ember/auth.config.ts), while nothing has been locked or written.
+ */
+async function deployable(project: Project): Promise<void> {
+  refuseAuthTodos((await codegen(project, { check: true })).loaded.authTodos);
 }
 
 /** The Worker as the Cloudflare API lists it (the recreation check's inputs, catalog §7.3). */
@@ -791,6 +802,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         const registry = (envName: string) => (reg ??= D1Registry.open(accountClient(project, undefined, envName), registryName(values.registry), { create: false, ddl: false }));
         const gen = await codegen(project);
         for (const w of gen.warnings) console.log(`warning: ${w}`);
+        refuseAuthTodos(gen.loaded.authTodos);
         const report = await preflightDeploy({
           url,
           adminToken,
@@ -1050,6 +1062,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const env = resolveEnv(project, values.env).name;
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
       if (!adminToken) throw new Error("ember replicas migrate uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+      if (!values["dry-run"] && !values.abort && !values.unlock) await deployable(project);
       const client = accountClient(project, undefined, env);
       const reg = await D1Registry.open(client, registryName(values.registry), { create: false });
       const worker = workerName(project.config.project, env);
