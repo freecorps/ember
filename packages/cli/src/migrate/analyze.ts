@@ -17,7 +17,7 @@
 
 import ts from "typescript";
 import { Caches, MODULE_WHY } from "./caches.ts";
-import { fnOf, Held, outer, type BoxPlan } from "./held.ts";
+import { fnOf, Held, outer, type BoxPlan, type RunAll } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -320,6 +320,11 @@ export class Analysis {
   readonly sync = new Set<FnNode>();
   /** convex-helpers trigger registrations: `<triggers>.register("table", fn)`. */
   readonly triggerRegistrations: Array<{ call: ts.CallExpression; table: string; fn: FnNode | null; registry: ts.Symbol }> = [];
+  private readonly triggers: Array<{ table: string; fn: FnNode | undefined }> = [];
+  /** The triggers that a write to `table` may fire (undefined: one that is not a function the analysis can see). */
+  triggersOf(table: string): Array<FnNode | undefined> {
+    return this.triggers.filter((t) => t.table === table || t.table === "*" || table === "*").map((t) => t.fn);
+  }
   readonly findings: Finding[] = [];
   /** The finding `reportBlocked` made for each candidate that stays async (for the root-cause report). */
   readonly findingOf = new Map<Candidate, Finding>();
@@ -1193,6 +1198,7 @@ export class Analysis {
       const [t, f] = n.arguments;
       const fn = f ? this.functionOf(f) : undefined;
       if (t && ts.isStringLiteralLike(t)) this.triggerRegistrations.push({ call: n, table: t.text, fn: fn && isFnNode(skipOuter(f!)) ? fn : null, registry: reg });
+      this.triggers.push({ table: t && ts.isStringLiteralLike(t) ? t.text : "*", fn });
       if (fn) {
         this.add(fn, "mutation", "trigger", `trigger ${t && ts.isStringLiteralLike(t) ? t.text : "?"}`);
         const p = fn.parameters[0];
@@ -2146,17 +2152,29 @@ export class Analysis {
           const callee = skipOuter(n.expression);
           const ps = promiseStatic(n);
           if (ps === "all" && n.arguments[0] && this.arrayOfSync(n.arguments[0])) {
-            // `Promise.all(cache.values())`: the values, in an array.
-            const values = !!this.caches.readBy(n.arguments[0]);
-            e.replace(n.getStart(sf), n.arguments[0].getStart(sf), values ? "[..." : "");
-            e.replace(n.arguments[0].end, n.end, values ? "]" : "");
-            count("Promise.all removed");
+            const plan = this.held.runAllOf(n);
+            if (plan) {
+              e.replace(n.getStart(sf), n.arguments[0].getStart(sf), `${imp("@freecorps/ember-server", "runAll")}(`);
+              this.runAllEdits(plan, e);
+              count("Promise.all with a caught failure → runAll");
+            } else {
+              // `Promise.all(cache.values())`: the values, in an array.
+              const values = !!this.caches.readBy(n.arguments[0]);
+              e.replace(n.getStart(sf), n.arguments[0].getStart(sf), values ? "[..." : "");
+              e.replace(n.arguments[0].end, n.end, values ? "]" : "");
+              count("Promise.all removed");
+            }
             this.sharedRow(n, this.eachOf(n.arguments[0]), c);
           }
           const am = this.asyncMapOf(n);
           if (am && this.classify(n).k === "sync") {
             const id = skipOuter(n.expression) as ts.Identifier;
-            e.replace(id.getStart(sf), id.end, "Array.from");
+            const plan = this.held.runAllOf(n);
+            e.replace(id.getStart(sf), id.end, plan ? `${imp("@freecorps/ember-server", "runAll")}(Array.from` : "Array.from");
+            if (plan) {
+              this.runAllEdits(plan, e);
+              e.insert(n.end, ")");
+            }
             this.replaced.add(id);
             count("asyncMap → Array.from");
             this.sharedRow(n, this.callbackOf(am.fn), c);
@@ -2185,6 +2203,19 @@ export class Analysis {
     }
   }
 
+  /** `runAll([() => a(ctx), ...xs.map((x) => () => b(ctx, x))])`: each element waits for its turn. */
+  private runAllEdits(plan: RunAll, e: Edits): void {
+    for (const x of plan.elements) e.insert(x.getStart(), ts.isObjectLiteralExpression(x) ? "() => (" : "() => ");
+    for (const x of plan.elements) if (ts.isObjectLiteralExpression(x)) e.insert(x.end, ")");
+    for (const { fn, params } of plan.callbacks) {
+      if (ts.isArrowFunction(fn)) e.insert(fn.body.getStart(), "() => ");
+      else {
+        const text = fn.getText();
+        const names = ["x", "i"].slice(0, params).map((n) => fresh(n, [text]));
+        e.replace(fn.getStart(), fn.end, `(${names.join(", ")}) => () => ${text}(${names.join(", ")})`);
+      }
+    }
+  }
   /** The callback an array of Promises is made with (`xs.map(fn)`, through consts), when it is one. */
   private eachOf(arr: ts.Expression, depth = 0): FnNode | undefined {
     const e = skipOuter(arr);

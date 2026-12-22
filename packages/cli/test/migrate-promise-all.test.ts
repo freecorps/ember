@@ -114,8 +114,16 @@ describe("asyncMap of convex-helpers", () => {
     expect(s.out("a.ts")).toContain("  Array.from(rows, (r) => ctx.db.get(r.ownerId));\n  return Array.from(new Set(ids), (id) => item(ctx, id));");
   });
 
+  it("→ runAll over Array.from, where a failure of its writes is caught", () => {
+    const s = snippet({ "a.ts": `import { asyncMap } from "convex-helpers";\n${HEAD}${handler("mutation", "  try {\n    await asyncMap(ids, (id) => ctx.db.delete(id));\n  } catch {}")}` });
+    expect(s.manual).toEqual([]);
+    expect(s.out("a.ts")).toContain("    runAll(Array.from(ids, (id) => () => ctx.db.delete(id)));");
+    expect(s.out("a.ts")).toContain('import { runAll } from "@freecorps/ember-server";');
+    expect(s.out("a.ts")).not.toContain("convex-helpers");
+  });
+
   it("negative: real I/O, a caught failure of writes: it stays, and so do the import and its item", () => {
-    for (const body of ["  return await asyncMap(ids, (id) => mail(id));", "  try {\n    await asyncMap(ids, (id) => ctx.db.delete(id));\n  } catch {}"]) {
+    for (const body of ["  return await asyncMap(ids, (id) => mail(id));", '  try {\n    await asyncMap(ids, async (id) => {\n      await ctx.db.delete(id);\n      await ctx.db.insert("logs", { id });\n    });\n  } catch {}\n  return await ctx.db.query("logs").collect();']) {
       const s = snippet({ "a.ts": `import { asyncMap } from "convex-helpers";\n${HEAD}${handler("mutation", body)}` });
       expect(s.manual.sort()).toEqual(["a.ts:async-handler", "a.ts:convex-helpers"]);
       expect(s.out("a.ts")).toContain(body);

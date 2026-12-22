@@ -6,6 +6,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { runAll } from "@freecorps/ember-server";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
 import { load, runConvex, runEmber } from "./convex-sim.ts";
 import { TMP } from "./helpers.ts";
@@ -208,34 +209,73 @@ describe("d. a Promise.all of writes whose failure is caught", () => {
     expect(handler).not.toMatch(/async|await|Promise/);
   });
 
-  it.each([
-    ["a catch that goes on", "    try {\n      await Promise.all(ids.map((x) => ctx.db.delete(x)));\n    } catch {\n      return 0;\n    }", ""],
-    ["a catch that rethrows only sometimes", "    try {\n      await Promise.all(ids.map((x) => ctx.db.delete(x)));\n    } catch (e) {\n      if (ids.length) throw e;\n    }", ""],
-    ["rethrown into another catch", "    try {\n      try {\n        await Promise.all(ids.map((x) => ctx.db.delete(x)));\n      } catch (e) {\n        throw e;\n      }\n    } catch {}", ""],
-    ["a .catch", "    await Promise.all(ids.map((x) => ctx.db.delete(x))).catch(() => null);", ""],
-    ["a list of two writes", '    try {\n      await Promise.all([ctx.db.delete(id), ctx.db.insert("logs", {})]);\n    } catch {}', ""],
-    ["an array filled before, under another name", "    const ps: Promise<void>[] = [];\n    for (const x of ids) ps.push(ctx.db.delete(x));\n    const all = ps;\n    try {\n      await Promise.all(all);\n    } catch {}", ""],
-    ["a finally that returns over it", "    try {\n      await Promise.all(ids.map((x) => ctx.db.delete(x)));\n    } finally {\n      return 1;\n    }", ""],
-  ])("negative: %s: manual", (_, body, before) => {
-    const { why, handler } = run("mutation", body, before);
+  /** The converted handler against the original, on rows some of which are missing (their delete or patch fails). */
+  const same = async (body: string, before: string, out: string) => {
+    const was = load(`${HEAD}${before}export const f = mutation({\n${kept(body)}\n});`, "f");
+    const is = load(out, "f", { "@freecorps/ember-server": { runAll } });
+    const rows = { items: ["a", "b", "c", "d"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name, ownerId: "owners:1" })), owners: [{ _id: "owners:1", _creationTime: 0, name: "o" }], logs: [] };
+    for (const ids of [["items:a", "items:b", "items:c"], ["items:x", "items:b", "items:c"], ["items:a", "items:x", "items:c", "items:y"], ["items:b", "items:x"], []])
+      expect(runEmber(is, { ids, id: "items:x" }, rows)).toEqual(await runConvex(was, { ids, id: "items:x" }, rows));
+  };
+  const IDS = "ids.map((x) => ctx.db.delete(x))";
+  it.each<[string, string, string, string?]>([
+    ["a catch that goes on", `    try {\n      await Promise.all(${IDS});\n    } catch {\n      return 0;\n    }`, "    try {\n      runAll(ids.map((x) => () => ctx.db.delete(x)));\n    } catch {\n      return 0;\n    }"],
+    ["a catch that logs the error", `    try {\n      await Promise.all(${IDS});\n    } catch (e) {\n      console.log("wipe", String(e).length);\n    }\n    return (await ctx.db.query("items").collect()).length;`, '    try {\n      runAll(ids.map((x) => () => ctx.db.delete(x)));\n    } catch (e) {\n      console.log("wipe", String(e).length);\n    }\n    return ctx.db.query("items").collect().length;'],
+    ["a catch that keeps the error, of elements that only write", `    try {\n      await Promise.all(${IDS});\n    } catch (e) {\n      return (e as Error).message;\n    }`, "    try {\n      runAll(ids.map((x) => () => ctx.db.delete(x)));\n    } catch (e) {\n      return (e as Error).message;\n    }"],
+    ["a catch that rethrows only sometimes", `    try {\n      await Promise.all(${IDS});\n    } catch (e) {\n      if (ids.length > 3) throw e;\n    }`, "    try {\n      runAll(ids.map((x) => () => ctx.db.delete(x)));\n    } catch (e) {\n      if (ids.length > 3) throw e;\n    }"],
+    ["rethrown into another catch", `    try {\n      try {\n        await Promise.all(${IDS});\n      } catch (e) {\n        throw e;\n      }\n    } catch {}`, "    try {\n      try {\n        runAll(ids.map((x) => () => ctx.db.delete(x)));\n      } catch (e) {\n        throw e;\n      }\n    } catch {}"],
+    ["a .catch", `    return await Promise.all(${IDS}).catch(() => null);`, "    return (() => { try { return runAll(ids.map((x) => () => ctx.db.delete(x))); } catch { return (() => null)(); } })();"],
+    ["a list, one of them a spread", '    try {\n      return (await Promise.all([ctx.db.delete(id), ...ids.map((x) => ctx.db.delete(x)), ctx.db.insert("logs", { n: 1 })])).length;\n    } catch {}', '    try {\n      return (runAll([() => ctx.db.delete(id), ...ids.map((x) => () => ctx.db.delete(x)), () => ctx.db.insert("logs", { n: 1 })])).length;\n    } catch {}'],
+    ["a finally that returns over it", `    try {\n      await Promise.all(${IDS});\n    } finally {\n      return 1;\n    }`, "    try {\n      runAll(ids.map((x) => () => ctx.db.delete(x)));\n    } finally {\n      return 1;\n    }"],
+    ["a block callback that goes on to another table", '    try {\n      await Promise.all(ids.map(async (x) => {\n        const d = await ctx.db.get(x);\n        if (!d) throw new Error("gone");\n        await ctx.db.insert("logs", { x });\n        await ctx.db.delete(x);\n      }));\n    } catch {\n      await ctx.db.patch("owners:1" as Id<"owners">, { failed: true });\n    }', '    try {\n      runAll(ids.map((x) => () => {\n        const d = ctx.db.get(x);\n        if (!d) throw new Error("gone");\n        ctx.db.insert("logs", { x });\n        ctx.db.delete(x);\n      }));\n    } catch {\n      ctx.db.patch("owners:1" as Id<"owners">, { failed: true });\n    }'],
+    ["a callback by name", "    const drop = async (x: Id<\"items\">) => await ctx.db.delete(x);\n    try {\n      await Promise.all(ids.map(drop));\n    } catch {}", "    const drop = (x: Id<\"items\">) => ctx.db.delete(x);\n    try {\n      runAll(ids.map((x) => () => drop(x)));\n    } catch {}"],
+    ["a function that runs what it is given in its try", "    await quiet(() => wipe(ctx, ids));", "    quiet(() => wipe(ctx, ids));", `${WIPE}async function quiet(run: () => Promise<void>) {\n  try {\n    await run();\n  } catch {}\n}\n`],
+    ["caught in a caller", "    try {\n      await wipe(ctx, ids);\n    } catch {\n      return 0;\n    }", "    try {\n      wipe(ctx, ids);\n    } catch {\n      return 0;\n    }", WIPE],
+  ])("%s: runAll runs every element, as Convex does", async (_, body, want, before = "") => {
+    const { manual, handler, r } = run("mutation", body, before);
+    expect(manual).toEqual([]);
+    expect(handler).toContain(converted(want));
+    const out = r.outputs["a.ts"]!;
+    expect(out).toContain('import { runAll } from "@freecorps/ember-server";');
+    if (before) expect(out).toContain("  runAll(ids.map((x) => () => ctx.db.delete(x)));");
+    await same(body, before, out);
+  });
+
+  it("an element that waits for something first: manual", () => {
+    const { manual } = run("mutation", "    try {\n      await Promise.all([ctx.db.delete(id), ctx.db.delete((await ctx.db.get(id))!._id)]);\n    } catch {}");
+    expect(manual.map((x) => x.message).join()).toMatch(/awaits something before it starts/);
+  });
+
+  it.each<[string, string, RegExp, string?]>([
+    ["an element that goes on in a table the catch uses", '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        await ctx.db.insert("logs", { x });\n      }));\n    } catch {\n      await ctx.db.insert("logs", { failed: true });\n    }', /an element goes on after its first step, and what follows the `catch` \(a\.ts:\d+\) uses `logs` too: in Convex the two are mixed/],
+    ["the same, further on", '    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        await ctx.db.insert("logs", { x });\n      }));\n    } catch {}\n    return (await ctx.db.query("logs").collect()).length;', /uses `logs` too/],
+    ["the same, in a loop around it", '    for (const id of ids)\n      try {\n        await Promise.all(ids.map(async (x) => {\n          await ctx.db.get(id);\n          await ctx.db.insert("logs", { x });\n        }));\n      } catch {}', /uses `logs` too/],
+    ["the same, in the caller", "    try {\n      await wipe(ctx, ids);\n    } catch {}\n    return (await ctx.db.query(\"logs\").collect()).length;", /uses `logs` too/, 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  await Promise.all(ids.map(async (x) => {\n    await ctx.db.delete(x);\n    await ctx.db.insert("logs", { x });\n  }));\n}\n'],
+    ["a catch that keeps an error that may not be the first in time", '    try {\n      await Promise.all(ids.map(async (x) => {\n        if (x === id) throw new Error("mine");\n        await ctx.db.delete(x);\n      }));\n    } catch (e) {\n      return String(e);\n    }', /looks at the error, which in Convex is the first in time and not the first in the list/],
+    ["elements that count what they did", "    let n = 0;\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        n++;\n      }));\n    } catch {}\n    return n;", /an element changes `n\+\+` \(line \d+\)/],
+    ["elements that list what they did", '    const done: string[] = [];\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        done.push(x);\n      }));\n    } catch {}\n    return done;', /an element changes `done\.push`/],
+    ["elements that count what they did in a function", "    let n = 0;\n    const bump = () => {\n      n++;\n    };\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        bump();\n      }));\n    } catch {}\n    return n;", /an element changes `n\+\+`/],
+    ["an element that throws before it is a Promise", '    try {\n      await Promise.all(ids.map((x) => {\n        if (x === id) throw new Error("mine");\n        return ctx.db.delete(x);\n      }));\n    } catch {}', /an element may throw before it is a Promise \(a\.ts:\d+\)/],
+    ["a callback that takes the list", "    const drop = (x: Id<\"items\">, i: number, all: Id<\"items\">[]) => ctx.db.delete(all[all.length - 1 - i]!);\n    try {\n      await Promise.all(ids.map(drop));\n    } catch {}", /its callback `drop` takes the list/],
+    ["an array filled before, under another name", "    const ps: Promise<void>[] = [];\n    for (const x of ids) ps.push(ctx.db.delete(x));\n    const all = ps;\n    try {\n      await Promise.all(all);\n    } catch {}", /`all` is not made there\. Make the list inside the `Promise\.all`/],
+    ["one that started before", '    try {\n      const p = ctx.db.delete(id);\n      await Promise.all([p, ctx.db.insert("logs", {})]);\n    } catch {}', /`p` started before it/],
+    ["the Promise handed to a function that may catch it", "    await quiet(wipe(ctx, ids));", /is handed it, and may catch the failure where the analysis does not look/, `${WIPE}async function quiet(p: Promise<void>) {\n  try {\n    await p;\n  } catch {}\n}\n`],
+  ])("negative: %s: manual", (_, body, reason, before = "") => {
+    const { manual, handler } = run("mutation", body, before);
     expect(handler).toContain(kept(body));
-    expect(why).toContain("is caught at a.ts:");
+    const why = manual.map((x) => x.message).join("\n");
+    expect(why).toMatch(/(is|may be) caught at a\.ts:/);
+    expect(why).toMatch(reason);
     expect(why).toContain("Catch per element, inside the callback, or rethrow");
   });
 
   it("negative: caught in a caller: the helper stays, and is the root its callers name", () => {
-    const { r, head, manual } = run("mutation", "    try {\n      await wipe(ctx, ids);\n    } catch {\n      return 0;\n    }", WIPE);
+    const { r, head, manual } = run("mutation", "    try {\n      await wipe(ctx, ids);\n    } catch {\n      return 0;\n    }", WIPE.replace("  await Promise.all(ids.map((x) => ctx.db.delete(x)));", "  const ps = ids.map((x) => ctx.db.delete(x));\n  await Promise.all(ps);"));
     expect(head).toContain("async function wipe");
     expect(manual.map((x) => x.code)).toEqual(["async-helper", "async-handler"]);
     const root = (JSON.parse(rootsJson(r)) as { roots: Array<{ kind: string; items: unknown[]; unblocks: number }> }).roots.find((x) => x.kind === "held-promise")!;
     expect(root.items).toHaveLength(1);
     expect(root.unblocks).toBe(2);
-  });
-
-  it("negative: handed to a function that may catch it", () => {
-    const { head, manual } = run("mutation", "    await quiet(() => wipe(ctx, ids));", `${WIPE}async function quiet(run: () => Promise<void>) {\n  try {\n    await run();\n  } catch {}\n}\n`);
-    expect(head).toContain("async function wipe");
-    expect(manual[0]!.message).toContain("may be caught at a.ts:");
   });
 });
 
