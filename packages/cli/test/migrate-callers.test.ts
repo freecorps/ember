@@ -9,6 +9,7 @@ import { actionGeneric, defineSchema, queryGeneric, seededRandom, unsafeRef } fr
 import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, it, vi } from "vitest";
 import { Analysis } from "../src/migrate/analyze.ts";
+import { WORK } from "../src/migrate/records.ts";
 import { answered, app, HEAD, holes, REFUSED, root, type Call } from "./migrate-app.ts";
 
 const CHECK = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject };`;
@@ -285,17 +286,32 @@ describe("ember migrate convex: who may call a function", () => {
       db: ["await ctx.db.query(\"docs\").first()"],
     };
     const text = Object.entries(ASKS).map(([n, [ask, before = ""]]) => `export async function ${n}(ctx: QueryCtx & MutationCtx, args: any) { try { ${before} if (!(${ask})) return "denied"; } catch { return "failed"; } return "secret"; }\nexport const ${n}_q = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => { return await ${n}(ctx, {}); } });\n`).join("");
-    const a = await app("callers-refuse", `${HEAD}import type { Id } from "./_generated/dataModel";\nasync function askedAuth(auth: QueryCtx["auth"]) { return await auth.getUserIdentity(); }\n${text}export const own = query({ args: { id: v.id("docs") }, handler: async (ctx) => { const { auth } = ctx; const who = (await ctx.auth.getUserIdentity()) ?? (await auth.getUserIdentity()); if (!who) throw new Error("denied"); return "secret"; } });\n`);
+    // The default of a parameter is asked before the body runs. (Its type says it is no Promise: the `await` of it goes.)
+    const DEFAULTS: Record<string, string> = {
+      defaulted: `ctx: QueryCtx, _args?: any, who: Who = ctx.auth.getUserIdentity() as any`,
+      defaultedMember: `ctx: QueryCtx, { who = ctx.auth.getUserIdentity() as any }: { who?: Who } = {}`,
+      defaultedDeep: `ctx: QueryCtx, _args?: any, { on: [who = ctx.auth.getUserIdentity() as any] }: { on: [Who?] } = { on: [] }`,
+      defaultedTaken: `{ auth, who = auth.getUserIdentity() as any }: QueryCtx & { who?: Who }`,
+      defaultedAsks: `ctx: QueryCtx, _args?: any, ask: () => Who = () => ctx.auth.getUserIdentity() as any`,
+      defaultedAsksTaken: `ctx: QueryCtx, _args?: any, ask: () => Who = () => { const { auth } = ctx; return auth.getUserIdentity() as any; }`,
+      defaultedThen: `ctx: QueryCtx, _args?: any, who: Who = ctx.auth.getUserIdentity().then((x) => x) as any`,
+    };
+    const defaults = Object.entries(DEFAULTS).map(([n, params]) => `export async function ${n}(${params}) { if (!(await ${params.includes("ask:") ? "ask()" : "who"})) return "denied"; return "secret"; }\nexport const ${n}_q = query({ args: { id: v.id("docs") }, handler: async (ctx) => { return await ${n}(ctx); } });\n`).join("");
+    const a = await app("callers-refuse", `${HEAD}type Who = { subject: string } | null;\n${defaults}import type { Id } from "./_generated/dataModel";\nasync function askedAuth(auth: QueryCtx["auth"]) { return await auth.getUserIdentity(); }\n${text}export const own = query({ args: { id: v.id("docs") }, handler: async (ctx) => { const { auth } = ctx; const who = (await ctx.auth.getUserIdentity()) ?? (await auth.getUserIdentity()); if (!who) throw new Error("denied"); return "secret"; } });\n`);
     const made = (await import(pathToFileURL(join(a.dir, "ember", "b.ts")).href)) as Record<string, (ctx: unknown, args: unknown) => unknown>;
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const got: Record<string, string> = {};
-    for (const name of Object.keys(ASKS)) {
+    for (const name of [...Object.keys(ASKS), ...Object.keys(DEFAULTS)]) {
       const act = actionGeneric({ args: {}, handler: async (ctx) => made[name]!(ctx, { file: "x", fn: unsafeRef("m:none") }) as string });
       const t = emberTest({ schema: defineSchema({ tables: {} }), modules: { m: { act, none: queryGeneric({ args: {}, handler: () => null }) } } });
       got[name] = await t.action(unsafeRef("m:act"), {}).then(String, (e: { code: string }) => e.code);
     }
     log.mockRestore();
-    expect(got).toEqual({ ...Object.fromEntries(Object.keys(ASKS).map((n) => [n, "AsyncHandler"])), db: "failed" });
+    expect(got).toEqual({ ...Object.fromEntries([...Object.keys(ASKS), ...Object.keys(DEFAULTS)].map((n) => [n, "AsyncHandler"])), db: "failed" });
+    // And in a query each answers as it did.
+    const asked = await answered(a, Object.keys(DEFAULTS).map((n): Call => ({ fn: `${n}_q`, kind: "query" })));
+    for (const [n, x] of Object.entries(asked)) expect(x.converted, n).toEqual([{ value: "denied" }, { value: "secret" }]);
+    expect(holes(asked)).toEqual({});
     // A handler written where it is registered has a ctx that nothing else gives.
     const own = a.text.slice(a.text.indexOf("export const own"));
     expect(own).not.toContain("syncValue");
@@ -552,10 +568,27 @@ ${fnOf("query", "q", "await audit(ctx); await check(ctx);")}`, {}, true);
       const program = ts.createProgram([file], { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, strict: true, noEmit: true, types: [] });
       const a = new Analysis(program, new Set([file]), () => "a.ts");
       a.run();
-      return a.callers.records.followed;
+      return a.followed;
     };
     expect(work(80)).toBeLessThan(2.2 * work(40));
   });
+
+  it("helpers that take helpers, each calling the next three times, end the reading of the whole app and not only of one function", () => {
+    const dir = join(root, "layers");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "a.ts");
+    const [layers, guards] = [12, 20];
+    const layer = (i: number) => `const layer${i} = async (ctx: any, f: (c: any) => Promise<void>) => { ${i === layers ? "await f(ctx);" : `await layer${i + 1}(ctx, f); `.repeat(3)} };\n`;
+    writeFileSync(file, `declare const ctx: any;\n${Array.from({ length: layers + 1 }, (_, i) => layer(i)).join("")}${Array.from({ length: guards }, (_, i) => `const guard${i} = async (c: any) => { await c.auth.getUserIdentity(); };\nexport const go${i} = async () => { await layer0(ctx, guard${i}); };\n`).join("")}`);
+    const program = ts.createProgram([file], { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, strict: true, noEmit: true, types: [] });
+    const a = new Analysis(program, new Set([file]), () => "a.ts");
+    a.run();
+    const of = program.getSourceFile(file)!.statements.flatMap((s) => (ts.isVariableStatement(s) && s.declarationList.declarations[0]!.name.getText().startsWith("guard") ? [s.declarationList.declarations[0]!.initializer as ts.ArrowFunction] : []));
+    expect(of).toHaveLength(guards);
+    // What was not read is not known.
+    for (const fn of of) expect(a.callers.unseen(fn)).toBeDefined();
+    expect(a.followed).toBeLessThanOrEqual(WORK);
+  }, 60_000);
 
   it("every function a callee may be, or none", () => {
     const dir = join(root, "called-at");

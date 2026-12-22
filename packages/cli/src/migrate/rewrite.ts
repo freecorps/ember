@@ -481,21 +481,59 @@ export class FileRewriter {
     const names = [...new Set(made.map((x) => `${this.a.nameOf(x)} (${this.a.where(x)})`))];
     this.a.find(fn, "manual", "custom-builder", `${name} gives back the function builder it is given, with every handler wrapped. It was not converted, so what is built with it refuses every call: ${some(names)}. Port what it does before a handler to a \`.use()\` middleware (docs/design/dx.md §3.8), and what it does to the answer to a function the handlers call.${behind.length ? ` The ${builtWith(behind)}.` : ""}`);
   }
-  /** `role("admin")(query)`: a function of the app gets a builder, and what it does with it is not told. One item for each. */
+  /**
+   * `role("admin")(query)`, `role({ base: query })`, or `role()` with `base = query`: a function of the app gets a builder, and
+   * what it does with it is not told. One item for each.
+   */
   private unprovenWrapper(n: ts.CallExpression): void {
-    const base = n.arguments.find((x) => ["query", "mutation"].includes(this.a.builderKind(x) ?? ""));
-    if (!base) return;
     let by = skipOuter(n.expression);
     while (ts.isCallExpression(by) || ts.isElementAccessExpression(by)) by = skipOuter(by.expression);
     const d = ts.isIdentifier(by) || ts.isPropertyAccessExpression(by) ? this.a.declOf(ts.isPropertyAccessExpression(by) ? by.name : by) : undefined;
     if (!d || !this.a.inProject(d) || this.st.wrappers.has(d)) return;
+    const base = n.arguments.map((x) => this.builderIn(x)).find((x) => x) ?? this.defaultBuilder(n);
+    if (!base) return;
     this.st.wrappers.add(d);
-    this.find(n, "manual", "custom-builder", `\`${this.text(n).replace(/\s+/g, " ").slice(0, 60)}\`: \`${this.text(by)}\` (${this.a.where(d)}) is given the builder \`${this.text(base)}\`, and what it does with it cannot be followed, so what is built with the result was not converted: an asynchronous handler fails with "returned a Promise". Port it to a \`.use()\` middleware (docs/design/dx.md §3.8)`);
+    this.find(n, "manual", "custom-builder", `\`${this.text(n).replace(/\s+/g, " ").slice(0, 60)}\`: \`${this.text(by)}\` (${this.a.where(d)}) is given the builder \`${base.getText()}\`, and what it does with it cannot be followed, so what is built with the result was not converted: an asynchronous handler fails with "returned a Promise". Port it to a \`.use()\` middleware (docs/design/dx.md §3.8)`);
+  }
+  /** A builder of queries or mutations in what a function is given: itself, or in an object or a list written there or in a constant. */
+  private builderIn(e: ts.Expression, depth = 0): ts.Expression | undefined {
+    const x = skipOuter(e);
+    if (depth > 4 || isFnNode(x) || ts.isLiteralExpression(x)) return undefined;
+    if (["query", "mutation"].includes(this.a.builderKind(x) ?? "")) return x;
+    const of = ts.isIdentifier(x) ? this.a.constInit(x) : x;
+    const held = of && skipOuter(of);
+    if (!held) return undefined;
+    const parts = ts.isObjectLiteralExpression(held)
+      ? held.properties.flatMap((p) => (ts.isPropertyAssignment(p) ? [p.initializer] : ts.isShorthandPropertyAssignment(p) ? [p.name] : ts.isSpreadAssignment(p) ? [p.expression] : []))
+      : ts.isArrayLiteralExpression(held)
+        ? held.elements.map((y) => (ts.isSpreadElement(y) ? y.expression : y))
+        : ts.isConditionalExpression(held)
+          ? [held.whenTrue, held.whenFalse]
+          : [];
+    for (const p of parts) {
+      const hit = this.builderIn(p, depth + 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  /** The builder that a function takes when a call gives it none: `(base = query) => …`, `({ base = query } = {}) => …`. */
+  private defaultBuilder(n: ts.CallExpression): ts.Expression | undefined {
+    const inName = (name: ts.BindingName): ts.Expression | undefined => {
+      for (const x of ts.isIdentifier(name) ? [] : name.elements) {
+        const hit = ts.isBindingElement(x) && ((x.initializer && this.builderIn(x.initializer)) || inName(x.name));
+        if (hit) return hit;
+      }
+      return undefined;
+    };
+    for (const p of this.a.functionOf(n.expression)?.parameters ?? []) {
+      const hit = (p.initializer && this.builderIn(p.initializer)) ?? inName(p.name);
+      if (hit) return hit;
+    }
+    return undefined;
   }
   /** The functions a builder stands behind: `file:name`. */
   private behind(n: ts.CallExpression): string[] {
-    this.functionsBehind ??= functionsBehind(this.a);
-    return [...new Set(this.functionsBehind.get(n) ?? [])];
+    return [...new Set(functionsBehind(this.a).get(n) ?? [])];
   }
 
   /**
@@ -553,7 +591,6 @@ export class FileRewriter {
   }
   /** The customizations of refused builders, now in a comment: nothing in them is rewritten but the arguments kept. */
   readonly dropped = new Map<ts.Node, ts.Node | undefined>();
-  private functionsBehind: Map<ts.CallExpression, string[]> | undefined;
 
   /** The local name of an added `@freecorps/ember-server` import. */
   private serverName(imported: string): string {

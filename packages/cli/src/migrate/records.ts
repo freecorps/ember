@@ -40,14 +40,17 @@ const TELLS = new Set(["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"
 const DEPTH = 10;
 /** How far one function is followed: no app of the corpus comes near. */
 const STEPS = 50_000;
+/**
+ * How far all of an app's are, together: helpers that take helpers, each calling the next more than once, double the work
+ * at every layer. A generated app of 600 modules takes a tenth of this; past it, what is asked is lost.
+ */
+export const WORK = 500_000;
 
 export class Records {
   private readonly a: Analysis;
   /** Whether an argument is a function that a query or a mutation runs: `query({ handler })`, `migrations.define({ migrateOne })`. */
   private readonly runs: (call: ts.CallExpression, index: number, path: readonly unknown[]) => boolean;
   readonly references: References;
-  /** How many values were followed one use further, in all: what the work grows with. */
-  followed = 0;
   private readonly ended = new Map<FnNode, End[]>();
   private readonly intactly = new Map<ts.Declaration, boolean>();
   private readonly ids = new Map<ts.Node, number>();
@@ -137,7 +140,8 @@ export class Records {
     return out?.length ? [...new Set(out)] : undefined;
   }
   private values(e: ts.Expression, path: Path, depth: number): FnNode[] | undefined {
-    if (depth > 4 * DEPTH || path.length > DEPTH) return undefined;
+    if (depth > 4 * DEPTH || path.length > DEPTH || this.a.followed >= WORK) return undefined;
+    this.a.followed++;
     const x = skipOuter(e);
     const to = (y: ts.Expression, p: Path) => this.values(y, p, depth + 1);
     const all = (xs: ReadonlyArray<FnNode[] | undefined>) => (xs.every((y) => y) ? xs.flatMap((y) => y!) : undefined);
@@ -335,10 +339,10 @@ class Walk {
     const key = `${this.frame?.id ?? ""}|${path.map(keyText).join("")}`;
     const before = this.seen.get(x);
     if (before?.has(key)) return;
-    if (path.length > DEPTH || ++this.steps > STEPS) return this.lost(x);
+    if (path.length > DEPTH || ++this.steps > STEPS || this.a.followed >= WORK) return this.lost(x);
     if (before) before.add(key);
     else this.seen.set(x, new Set([key]));
-    this.r.followed++;
+    this.a.followed++;
     const p = x.parent;
     const deep = path[0] === DEEP;
     const on = (n: ts.Node, to: Path) => this.follow(n, to);

@@ -90,13 +90,17 @@ is defined (a decorator, `this` or its own name in a `static` block or initializ
 and mutations when it is a named top-level function with a `QueryCtx` or `MutationCtx`; else it is a manual item that names the caller. Tests are not
 callers: they are not deployed. The function of an action's builder is not one either, since that builder refuses when something it reaches became
 synchronous. Not covered: an action that calls a registered function's own handler (`list._handler(ctx, args)`), and one that gets an instance of a class that a query
-made and kept in module state.
+made and kept in module state. Missed by the walk, and stopped by the check below: a function that reads `this` and is put in an object after it is written
+(`R.run = function (this: …) { … }`) or is typed `any` or `Function`, and a function that gets the ctx inside an object, from a rest parameter or from module
+state. The reading of one function ends after 50,000 steps and that of the app after 500,000 (`records.ts`; a generated app of 600 modules takes a tenth): what is
+left is unknown, so the time has a ceiling.
 
 **And the converted code checks itself.** The walk is not a proof: JavaScript has more ways to reach a function than it follows, and one missed way would
 let an anonymous caller in (`if (!who) throw` only asks whether a Promise is truthy). So a form without a rule is "unknown", and each helper made
 synchronous, in place or as a copy, wraps its calls that are a Promise in an action (`ctx.auth`, `ctx.storage`, `ctx.scheduler`, `ctx.run*`) in `syncValue`
-(contracts.md): there it throws, and the action fails even when its code catches the error. `ctx.db` and `ctx.meta` need none: an action has neither. A
-handler written where it is registered has none either, since nothing else gives it a ctx.
+(contracts.md), in the default of a parameter too: there it throws, and the action fails even when its code catches the error. `ctx.db` and `ctx.meta` need none: an action has neither. A
+handler written where it is registered has none either, since nothing else gives it a ctx. Until #534, a helper that is **handed** a Promise (as an
+argument, by a callback or in a member) is not checked: its `await` goes with nothing in its place.
 
 An option, not built: with that check, a helper with a caller that is not seen could convert in place, without a copy. An action that does call it would
 then fail when it runs, where a copy keeps it working. Such helpers are few, so a copy is the better trade today.

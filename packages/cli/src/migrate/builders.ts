@@ -660,9 +660,13 @@ export function freshName(a: Analysis, name: string, moved: readonly ts.Node[], 
 
 // ------------------------------------------------------------------------------------------------ the report
 
+const behind = new WeakMap<Analysis, ReadonlyMap<ts.CallExpression, string[]>>();
 /** The functions of the app each custom builder call stands behind, through builders made from it: `file:name`. */
-export function functionsBehind(a: Analysis): Map<ts.CallExpression, string[]> {
+export function functionsBehind(a: Analysis): ReadonlyMap<ts.CallExpression, string[]> {
+  const known = behind.get(a);
+  if (known) return known;
   const out = new Map<ts.CallExpression, string[]>();
+  behind.set(a, out);
   const customs = (e: ts.Expression, depth = 0): ts.CallExpression[] => {
     if (depth > 8) return [];
     const x = skipOuter(e);
@@ -686,7 +690,11 @@ export function functionsBehind(a: Analysis): Map<ts.CallExpression, string[]> {
       if (ts.isCallExpression(n) && n.arguments.length === 1) {
         const def = skipOuter(n.arguments[0]!);
         const makes = ts.isObjectLiteralExpression(def) ? def.properties.some((p) => p.name?.getText() === "handler") : isFnNode(def);
-        if (makes) for (const c of customs(n.expression)) out.set(c, [...(out.get(c) ?? []), `${a.rel(sf.fileName)}:${a.nameOf(n)}`]);
+        if (makes) for (const c of customs(n.expression)) {
+          const names = out.get(c) ?? [];
+          names.push(`${a.rel(sf.fileName)}:${a.nameOf(n)}`);
+          out.set(c, names);
+        }
       }
       ts.forEachChild(n, visit);
     };

@@ -135,7 +135,7 @@ const promiseStatic = (e: ts.Expression): string | undefined => {
 };
 export const promiseReturn = (fn: FnNode) => !!fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText()) && fn.type.typeArguments?.length === 1;
 
-/** Visits the nodes of a function's own body: nested functions are not entered. */
+/** Visits the nodes of a function's own code, its body and the defaults of its parameters: nested functions are not entered. */
 export function forEachDirect(fn: FnNode, cb: (n: ts.Node) => void): void {
   const body = fn.body;
   if (!body) return;
@@ -144,6 +144,10 @@ export function forEachDirect(fn: FnNode, cb: (n: ts.Node) => void): void {
     if (isFnNode(n) || ts.isClassLike(n)) return;
     ts.forEachChild(n, visit);
   };
+  for (const p of fn.parameters) {
+    if (!ts.isIdentifier(p.name)) visit(p.name);
+    if (p.initializer) visit(p.initializer);
+  }
   if (ts.isBlock(body)) ts.forEachChild(body, visit);
   else visit(body);
 }
@@ -402,6 +406,8 @@ export class Analysis {
 
   // --------------------------------------------------------------------------------------------- builders
 
+  /** How many values were followed one use further, in the whole app, by all that reads it (records.ts). */
+  followed = 0;
   /** The uses of what the app declares. */
   get references(): References {
     return (this.indexed ??= new References(this));
@@ -975,6 +981,7 @@ export class Analysis {
       }
       ts.forEachChild(n, visit);
     };
+    for (const p of c.node.parameters) visit(p);
     if (c.node.body) ts.forEachChild(c.node.body, visit);
   }
 
@@ -987,6 +994,7 @@ export class Analysis {
       }
       ts.forEachChild(n, visit);
     };
+    for (const p of fn.parameters) visit(p);
     if (fn.body) visit(fn.body);
   }
 
