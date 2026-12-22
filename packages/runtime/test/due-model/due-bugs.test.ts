@@ -89,6 +89,12 @@ describe("due indexes: seeded bugs", () => {
     ["rollback-kept", "lease+good, deploy rollback", I9],
     // Dropping them all delivers a row again while its lease's job still runs.
     ["rollback-drops-lease", "lease+good, deploy rollback", I7],
+    // Slice 3: a retry that leaves the cached minimum as it was: the rows are deliverable and nothing wakes the shard.
+    ["retry-no-arm", "leave+good, deploy none, operator", I1],
+    // A retried row that keeps the attempts it parked with parks again at its first failure.
+    ["retry-keeps-attempts", "leave+good, deploy none, operator", I5],
+    // A retry that drops every entry delivers a leased row while its job still runs.
+    ["retry-drops-lease", "lease+leave, deploy none, operator", I7],
   ];
   test.each(BUGS)("%s, in %s", (bug, job, property) => {
     const found = violation([bug], job, true);
@@ -113,6 +119,7 @@ describe("due indexes: seeded bugs", () => {
     [["outside-ids-kept", "min-no-join"], "mover+good, deploy none", LOOP],
     // Revision 5: an ambiguous crash that charges nothing and never runs its batches alone kills the turn forever.
     [["no-solo-after-ambiguous"], "kill+good, deploy none, multi", LOOP],
+    [["retry-no-arm"], "leave+good, deploy none, operator", QUIESCENT],
   ];
   test.each(LIVENESS_ONLY)("%s, found by liveness alone", (bugs, job, property) => {
     const found = violation(bugs, job, false);

@@ -243,8 +243,15 @@ describe("dashboard → runtime (workerd)", () => {
     expect((await write("/api/jobs/cancel", { ...target, id: jobId })).status).toBe(200);
     expect((await write("/api/jobs/run", { ...target, fn: "files:list", args: {} })).status).toBe(404);
 
-    const log = await read<{ entries: Array<{ action: string; outcome: string }> }>("/api/audit?project=files-auth-jobs&env=test&limit=6");
+    // Due indexes (#247): this app declares none, so the real runtime lists none and knows no index to page or retry.
+    const due = await read<{ value: unknown[] }>(`/api/due?${q}&shard=global:main`);
+    expect([due.status, due.body.value]).toEqual([200, []]);
+    expect((await read(`/api/due/parked?${q}&shard=global:main&table=files&index=by_x`)).status).toBe(404);
+    expect((await write("/api/due/retry", { ...target, table: "files", index: "by_x" })).status).toBe(404);
+
+    const log = await read<{ entries: Array<{ action: string; outcome: string }> }>("/api/audit?project=files-auth-jobs&env=test&limit=7");
     expect(log.body.entries.map((e) => [e.action, e.outcome])).toEqual([
+      ["due.retry", "error"],
       ["job.run", "error"],
       ["job.cancel", "ok"],
       ["job.run", "ok"],

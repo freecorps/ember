@@ -9,6 +9,7 @@ import { compareCodePoints, DIR_PROTOCOL, EmberError, sha256Hex, E2EE_PLANNER_VE
 import { resolvedCrons, type EmberConfig, type EmberEnv } from "./config.ts";
 import { ORPHAN_DELETE_MAX, ORPHAN_GRACE_MS, ORPHAN_PAGE_MAX, type OrphanDeleteResult, type OrphanSweepOptions, type OrphanSweepPage, type FileResult, type StuckCollectResult } from "./files.ts";
 import { ADMIN_MODULE, schemaSummary } from "./admin-data.ts";
+import { DUE_PARKED_PAGE, type DueListed, type DueParkedPage } from "./due.ts";
 import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
@@ -24,7 +25,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 39;
+export const ADMIN_API_LEVEL = 40;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -212,6 +213,13 @@ export const ADMIN_FEATURES = [
   // level 39 (#247 slice 2): `POST due/arm { shard }` boots a shard and arms its alarm for its due rows (due-indexes.md
   // §6.1): what `ember deploy`'s arm walk calls on every shard
   "due/arm",
+  // level 40 (#247 slice 3): `GET due?shard=` lists a shard's due indexes (next time, rows due now, retrying, leased,
+  // parked, halted, deferred), `GET due/parked?shard=&table=&index=` the parked rows of one with their errors, and
+  // `POST due/retry { shard, table, index, ids? }` delivers them again; `due/arm` also answers `parked`, the parked rows
+  // per binding (due-indexes.md §10)
+  "due",
+  "due/parked",
+  "due/retry",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -323,6 +331,9 @@ export interface AdminShardRpc {
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
   dueArm(shard: string): Promise<DueArmAnswer>;
+  dueList(shard: string): Promise<FileResult<DueListed[]>>;
+  dueParked(shard: string, o: { table: string; index: string; cursor: string | null; limit: number }): Promise<FileResult<DueParkedPage>>;
+  dueRetry(shard: string, o: { table: string; index: string; ids: string[] | null }): Promise<FileResult<{ retried: number }>>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
 }
 
@@ -330,9 +341,9 @@ export interface AdminShardRpc {
  * `POST /api/_ember/due/arm`: one shard's answer (due-indexes.md §6.1). `bindings`: the due bindings the version that
  * answered has (`DueSpec.binding`), so the walk asks again a shard still on the version before the deploy; `armed`: the
  * shard's next due time, now when a row is already due (null: none will be); `refused`: it serves nothing, and armed
- * nothing.
+ * nothing; `parked` (level 40): the parked rows of each binding that has some.
  */
-export type DueArmAnswer = { bindings: string[]; armed: number | null; refused: { code: string; message: string } | null };
+export type DueArmAnswer = { bindings: string[]; armed: number | null; refused: { code: string; message: string } | null; parked: Record<string, number> };
 
 /** `POST /api/_ember/preflight`: one shard's answer (the plan runs in the shard, against its data, and is rolled back). */
 export type ShardPreflight = {
@@ -1426,6 +1437,34 @@ function revokeCatalog(deps: AdminDeps): RevokeCatalog {
   };
 }
 
+/** The operator's view of a shard's due indexes (due-indexes.md §10): list them, page through the parked rows, retry those. */
+async function dueEndpoint(request: Request, url: URL, deps: AdminDeps): Promise<Response> {
+  const op = url.pathname.slice("/api/_ember/due".length);
+  const post = op === "/retry";
+  if (request.method !== (post ? "POST" : "GET")) return deps.error(405, "method_not_allowed", `use ${post ? "POST" : "GET"}`);
+  const b = post ? await jsonBody(request) : null;
+  const q = url.searchParams;
+  const field = (k: string): string => (post ? (typeof b?.[k] === "string" ? (b[k] as string) : "") : (q.get(k) ?? ""));
+  const shard = field("shard");
+  if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
+  const reply = <T>(r: FileResult<T>) => (r.ok ? deps.json({ ok: true, value: r.value }) : deps.json({ ok: false, error: { code: r.code, message: r.message } }, statusOf(r.code)));
+  if (op === "") return reply(await deps.stub(shard).dueList(shard));
+  const table = field("table");
+  const index = field("index");
+  if (!table || !index) return deps.error(400, "bad_request", "table and index: the due index, as GET due lists it");
+  if (!post) {
+    const limit = q.get("limit") === null ? 100 : Number(q.get("limit"));
+    if (!Number.isInteger(limit) || limit < 1 || limit > DUE_PARKED_PAGE) return deps.error(400, "bad_request", `limit must be an integer in 1..${DUE_PARKED_PAGE}`);
+    return reply(await deps.stub(shard).dueParked(shard, { table, index, cursor: q.get("cursor") || null, limit }));
+  }
+  // `ids` left out means every parked row, so a malformed one is refused, never read as absent.
+  const ids = b?.ids;
+  if (ids !== undefined && !(Array.isArray(ids) && ids.length > 0 && ids.length <= DUE_PARKED_PAGE && ids.every((id) => typeof id === "string" && id.length > 0 && id.length <= 200))) {
+    return deps.error(400, "bad_request", `ids: 1 to ${DUE_PARKED_PAGE} row ids (leave it out for every parked row)`);
+  }
+  return reply(await deps.stub(shard).dueRetry(shard, { table, index, ids: (ids as string[] | undefined) ?? null }));
+}
+
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   try {
     const b = parse(await request.text());
@@ -1461,6 +1500,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
     return Response.json({ ok: true, shard, ...(await deps.stub(shard).dueArm(shard)) });
   }
+  if (p === "/api/_ember/due" || p === "/api/_ember/due/parked" || p === "/api/_ember/due/retry") return dueEndpoint(request, url, deps);
   if (p === "/api/_ember/crons/run") {
     if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
     const b = await jsonBody(request);

@@ -44,7 +44,7 @@ function fakeProject(o: { features?: string[] | null; fail?: boolean; specsDown?
       if (path === "/api/_ember/capabilities") {
         if (o.capsDown) return Response.json({ ok: false, error: { code: "internal", message: "boom" } }, { status: 500 });
         if (o.features === null) return Response.json({ ok: false, error: { code: "not_found", message: "not found" } }, { status: 404 });
-        return Response.json({ ok: true, level: 3, features: o.features ?? ["capabilities", "status", "bookmark", "bookmarks", "restore", "inspect", "data", "crons", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete"], auth: false, files: false, system: true });
+        return Response.json({ ok: true, level: 3, features: o.features ?? ["capabilities", "status", "bookmark", "bookmarks", "restore", "inspect", "data", "crons", "schema", "data/list", "data/insert", "data/patch", "data/replace", "data/delete", "functions", "run", "reactivity", "reactivity/profile", "jobs/run", "jobs/cancel", "crons/run", "files/content", "files/upload", "files/delete", "env/reveal", "keys/rotate", "env", "auth/users", "auth/sessions", "auth/revoke", "dashboards", "dashboards/query", "dashboards/run", "sql", "replicas", "replicas/resync", "replicas/lag", "files/orphans", "files/orphans/delete", "files/stuck", "files/stuck/delete", "due", "due/parked", "due/retry"], auth: false, files: false, system: true });
       }
       // The specs are read before a dashboard write is audited: they answer even when the project's writes fail.
       if (path === "/api/_ember/dashboards") {
@@ -64,6 +64,9 @@ function fakeProject(o: { features?: string[] | null; fail?: boolean; specsDown?
       if (path === "/api/_ember/files/orphans/delete") return Response.json({ ok: true, value: { deleted: [], refused: [], skipped: [], graceMs: 0 } });
       if (path === "/api/_ember/files/stuck") return Response.json({ ok: true, value: { rows: [], cursor: null, done: true, totals: { count: 0, bytes: 0, referenced: 0 }, graceMs: 0 } });
       if (path === "/api/_ember/files/stuck/delete") return Response.json({ ok: true, value: { queued: [], refused: [], graceMs: 0 } });
+      if (path === "/api/_ember/due") return Response.json({ ok: true, value: [] });
+      if (path === "/api/_ember/due/parked") return Response.json({ ok: true, value: { rows: [], cursor: null } });
+      if (path === "/api/_ember/due/retry") return Response.json({ ok: true, value: { retried: 1 } });
       if (path === "/api/_ember/sql") return Response.json({ ok: true, value: { columns: ["n"], rows: [[1]], rowsRead: 1, rowsWritten: 0, truncated: false, ms: 1, explain: false } });
       if (path === "/api/_ember/data/list") return Response.json({ ok: true, value: { page: [], isDone: true, continueCursor: "" } });
       if (path === "/api/_ember/dashboards/run") return Response.json({ ok: true, value: 1, ms: 1, type: "mutation", shard: (body as { shard: string }).shard });
@@ -132,6 +135,7 @@ const bodies: Record<string, Record<string, unknown>> = {
   "/api/jobs/cancel": { project: "chat", env: "dev", shard: "org:acme", id: "job_1" },
   "/api/jobs/run": { project: "chat", env: "dev", shard: "org:acme", fn: "jobs:record", args: { label: "secret plans" } },
   "/api/crons/run": { project: "chat", env: "dev", name: "cleanup" },
+  "/api/due/retry": { project: "chat", env: "dev", shard: "org:acme", table: "sessions", index: "by_expiresAt", ids: ["sessions_1"] },
   "/api/env/reveal": { project: "chat", env: "dev", name: "SMTP_PASSWORD" },
   "/api/keys/rotate": { project: "chat", env: "dev" },
   "/api/users/revoke": { project: "chat", env: "dev", userId: "user_1", sessionId: "sess_1" },
@@ -817,6 +821,45 @@ describe("replication and storage cleanup (admin API level 18)", () => {
     expect(t.project.calls.at(-1)!.body).toEqual({ shard: "org:acme", source: "global:main" });
     expect(t.audit()).toMatchObject([{ action: "replica.resync", target: "org:acme", shard: "org:acme", outcome: "ok" }]);
     expect(JSON.parse(String(t.audit()[0]!.args))).toEqual({ source: "global:main" });
+  });
+
+  it("due indexes: the scope, table and index are forwarded; a retry is audited as due.retry, by ids or for every parked row", async () => {
+    const t = setup();
+    expect((await t.call("GET", "/api/due?project=chat&env=prod&shard=org:acme&table=x", h)).status).toBe(200);
+    expect(new URL(t.project.calls.at(-1)!.url).search).toBe("?shard=org%3Aacme");
+    expect((await t.call("GET", "/api/due/parked?project=chat&env=prod&shard=org:acme&table=rl$buckets&index=by_at&cursor=a_1&limit=50", h)).status).toBe(200);
+    expect(Object.fromEntries(new URL(t.project.calls.at(-1)!.url).searchParams)).toEqual({ shard: "org:acme", table: "rl$buckets", index: "by_at", cursor: "a_1", limit: "50" });
+
+    const at = { project: "chat", env: "prod", shard: "org:acme", table: "sessions", index: "by_expiresAt" };
+    expect((await t.post("/api/due/retry", { ...at, ids: ["sessions_1", "sessions_1"] })).status).toBe(200);
+    expect(t.project.calls.at(-1)).toMatchObject({ method: "POST", body: { shard: "org:acme", table: "sessions", index: "by_expiresAt", ids: ["sessions_1"] } });
+    expect((await t.post("/api/due/retry", at)).status).toBe(200);
+    expect(t.project.calls.at(-1)!.body).toEqual({ shard: "org:acme", table: "sessions", index: "by_expiresAt" });
+    expect(t.audit().map((a) => [a.action, a.target, a.shard, a.outcome, JSON.parse(String(a.args))])).toEqual([
+      ["due.retry", "sessions.by_expiresAt sessions_1", "org:acme", "ok", { table: "sessions", index: "by_expiresAt", count: 1, ids: ["sessions_1"] }],
+      ["due.retry", "sessions.by_expiresAt", "org:acme", "ok", { table: "sessions", index: "by_expiresAt", all: true }],
+    ]);
+    // A component's rows have its table's name in their ids; any id the runtime takes goes through.
+    for (const id of ["box$items_01MADH0000000000000000000", "a b", "x".repeat(200)]) {
+      expect([id, (await t.post("/api/due/retry", { ...at, table: "box$items", index: "by_at", ids: [id] })).status]).toEqual([id, 200]);
+      expect(t.project.calls.at(-1)!.body).toEqual({ shard: "org:acme", table: "box$items", index: "by_at", ids: [id] });
+    }
+    // Malformed ids never reach the project, where leaving them out means every parked row.
+    const sent = t.project.calls.length;
+    for (const ids of [[], null, "sessions_1", [""], ["x".repeat(201)], [1], Array.from({ length: 501 }, (_, i) => `s_${i}`)]) expect([ids, (await t.post("/api/due/retry", { ...at, ids })).status]).toEqual([ids, 400]);
+    for (const bad of [{ table: "" }, { index: "a b" }, { table: "x;y" }]) expect((await t.post("/api/due/retry", { ...at, ...bad })).status).toBe(400);
+    expect(t.project.calls).toHaveLength(sent);
+  });
+
+  it("a runtime before level 40: runtime_outdated for the due indexes, nothing audited", async () => {
+    const t = setup({ features: level17 });
+    for (const q of ["/api/due?project=chat&env=prod&shard=org:acme", "/api/due/parked?project=chat&env=prod&shard=org:acme&table=a&index=b"]) {
+      const res = await t.call("GET", q, h);
+      expect(res.status).toBe(501);
+      expect((await res.json()) as unknown).toMatchObject({ error: { code: "runtime_outdated" } });
+    }
+    expect((await t.post("/api/due/retry", { project: "chat", env: "dev", shard: "org:acme", table: "a", index: "b" })).status).toBe(501);
+    expect(t.audit()).toEqual([]);
   });
 
   it("a runtime before level 18: runtime_outdated for the orphan delete and stuck rows, the rest still answers", async () => {

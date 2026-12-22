@@ -72,6 +72,9 @@ const EXPECTED: Array<[string, number, number]> = [
   ["good+leave, deploy none, maxAttempts 1", 32336, 108592],
   ["good+leave, deploy rollback", 137338, 498837],
   ["lease+good, deploy rollback", 283338, 1201077],
+  ["leave+good, deploy none, operator", 63955, 208837],
+  ["flaky+flaky, deploy none, operator", 229368, 764919],
+  ["lease+leave, deploy none, operator", 211362, 777809],
 ];
 
 describe("due indexes: the model at its bounds", () => {

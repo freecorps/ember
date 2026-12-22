@@ -4,7 +4,9 @@ export const fmtBytes = (n: unknown) => {
   return v < 1024 ? `${v} B` : v < 1048576 ? `${(v / 1024).toFixed(1)} KiB` : v < 1073741824 ? `${(v / 1048576).toFixed(1)} MiB` : `${(v / 1073741824).toFixed(2)} GiB`;
 };
 
-export const fmtTime = (ms: unknown) => (typeof ms === "number" && ms > 0 ? new Date(ms).toLocaleString() : "—");
+/** The last time a Date holds: an app's "never" (`Number.MAX_SAFE_INTEGER`) is past it. */
+const DATE_MAX = 8.64e15;
+export const fmtTime = (ms: unknown) => (typeof ms !== "number" || !(ms > 0) ? "—" : ms > DATE_MAX ? "past any date" : new Date(ms).toLocaleString());
 
 export const ago = (ms: unknown) => {
   if (typeof ms !== "number" || !ms) return "—";

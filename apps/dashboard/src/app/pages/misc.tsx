@@ -5,6 +5,7 @@ import { api, ApiError, path } from "../api.ts";
 import { ago, fmtNum, fmtTime, short } from "../format.ts";
 import { href, useApi, useSession } from "../hooks.ts";
 import { Badge, ConfirmDialog, Empty, Loading, Mono, Problem, Section, Table } from "../ui.tsx";
+import { DueIndexes } from "./due.tsx";
 import type { Project } from "./types.ts";
 
 export function Deployments({ project, env }: { project: string; env: string }) {
@@ -203,6 +204,8 @@ export function Crons({ project, env, shard }: { project: string; env: string; s
           />
         )}
       </Section>
+      {/* Its paging and confirmation belong to one shard: another one starts it over. */}
+      <DueIndexes key={`${project}/${env}/${target}`} project={project} env={env} shard={target} />
       <Section title="History (24 h)" id="history" actions={<span className="muted small">job runs recorded in Analytics Engine, all shards</span>}>
         {!s.me.metrics ? (
           <Empty>Needs Analytics Engine.</Empty>

@@ -3,10 +3,10 @@
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
 > revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16), revision 6 the reviews of slice 2
-> (rollbacks, imports, the boot's arm, the arm walk's record, §16). Slices 1 (schema and codegen, §13) and 2 (delivery,
-> the runtime marker, the deploy's arm walk, the testing harness) are implemented; slice 3 (operations: `ember due
-> ls|parked|retry`, the dashboard) is not. The approval points for the owner are in §15; every decision below names its
-> alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
+> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled (§16). Slices 1
+> (schema and codegen, §13), 2 (delivery, the runtime marker, the deploy's arm walk, the testing harness) and 3
+> (operations: `ember due ls|parked|retry`, the dashboard) are implemented; slices 4 (codemod) and 5 (docs and example)
+> are not. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
 **Goal.** A table's own rows wake their shard when they fall due. A sweep that Convex apps run as a global cron over a
 due, TTL or lease index (one `System` wake fanned out to every tenant, ~4.1M wakes/day at 1,000 orgs in the reference
@@ -287,11 +287,12 @@ again. A shard's clock is frozen inside a synchronous section (on Cloudflare, §
 `max(at + coalesceMs, deferredUntil)` where `deferredUntil` is the binding's durable deferral (§4.1, §4.2) if any. The
 candidate is `now` only through `at`: a binding never asks for `now` merely because a turn ran.
 
-**At boot** the arm only moves the stored alarm earlier: it reads `getAlarm()` and writes only for a candidate that comes
-sooner. Other subsystems' next times are not all known yet (a target's puller is made by the shard's first request, and
+**At boot** the arm only moves the stored alarm earlier: the boot reads `getAlarm()` once, and it writes only for a
+candidate that comes sooner. Other subsystems' next times are not all known yet (a target's puller is made by the shard's first request, and
 the publisher of `global:main` boots in its first turn), so a boot that wrote its own minimum would erase the alarm one of
 them set: a shard with a live subscription to a `.replicated()` table, woken by an admin read, stopped pulling until the
-hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables.
+hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables. **The arms after the boot**
+follow the same rule for as long as a live subscription's pull time is unknown (`replicated-snapshots.md` §6.1, #482).
 
 ## 4. The turn
 
@@ -530,7 +531,8 @@ retries cannot produce by themselves:
   handler's own included.
 - **The operator**: `POST due/retry` (all parked rows of a binding, or listed ids) deletes their entries; an admin edit
   of a **parked** row in the Data Browser (`admin-data.ts`, the operator's fix to another field, like a bad address)
-  does too.
+  does too, for the row it names: one that a trigger writes in the same transaction stays parked. Both give back parked rows only: a row between two attempts keeps its attempts, and a leased one its lease
+  (seeded bugs `retry-keeps-attempts` and `retry-drops-lease`), so asking twice changes nothing.
 - **A lease's job ending** (§8.2).
 
 **Every other write keeps the entry**, its attempts and its parked state: a client mutation or a scheduled job that
@@ -574,7 +576,7 @@ row per environment. `state` holds the bindings every shard is armed for and, wh
 went: its bindings, the last shard before which every one was asked, and those of them still to ask (at most 500 names:
 with more, the walk goes on from the last that fits). A deploy walks only for the schema's bindings that are not armed,
 and only over what the recorded walk left, so one shard that never arms costs each later deploy one call, and `ember due
-arm --resume` or the next deploy goes on from any machine. A deploy with nothing new asks no shard. A binding the schema
+arm --resume` or the next deploy goes on from any machine. A deploy with nothing new walks no shard. A binding the schema
 loses is dropped from the row, so it is armed again if it comes back. A first deploy has no shard, so it records its
 bindings without a walk.
 
@@ -588,6 +590,16 @@ is the environment's, so a walk that another deploy overtook records nothing. Wh
 outside the CLI *and undone there*, with no deploy in between: **run `ember due arm --env <e>` after any rollback made
 outside the CLI**, which walks every shard whatever the row says. The same goes for a shard created by the version before
 the deploy in the seconds its route takes to change, if the walk that would have found it is interrupted.
+
+**A secret written outside a deploy costs one full walk.** Cloudflare makes a new version of a Worker for every change of
+its secrets, not only of its code, and deploys it at once ([Versions and
+deployments](https://developers.cloudflare.com/workers/versions-and-deployments/),
+[Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)). So after `ember env set` or `ember env rm`
+of a secret, `ember keys rotate`, `ember auth shards restore-place-key`, `wrangler secret put`, or a deploy that itself wrote `EMBER_AUTH_JWKS` after its upload
+(the first with embedded auth), the running version is not the one the row names, and the next deploy of a schema with
+`.due()` arms every shard again. The version alone does not say whether only a secret changed, so the walk is the safe
+answer; it is slow on a large environment (100,000 shards: about 33 minutes at 50/s). Several secrets changed between two
+deploys cost one walk. Plain vars (`ember env set --var`) go up with the deploy and cost none.
 
 **A catalog that may miss shards.** Before the walk and at its end, the CLI checks the shard catalog's completeness by
 the conditions of the `.e2ee()` deploy guard (catalog.md §6.3: a loss not acknowledged, a root not decided, the
@@ -631,7 +643,11 @@ no row yet).
   no candidate until the index is ready (§4.1).
 - **`fn`, `batch`, `maxAttempts` or `coalesceMs` changed:** same binding, entries kept. A fixed handler does not
   un-park by itself (the platform cannot tell a fix from a rename): `ember deploy` reports the parked count per binding
-  it can read and points at `ember due retry`.
+  it can read and points at `ember due retry`. It reads what it talks to anyway: each shard its walk arms (`due/arm`
+  answers the counts), which is every shard unless the walk goes on from an earlier one, and `global:main` and the
+  shards `--wait` polls when the walk did not, with one `due` call each, 5 s at most. A parked row in any other shard is
+  not reported; a fleet-wide count is a follow-up (§10). *Alternative:* ask every shard at
+  every deploy, a request per shard and a wake of every idle one for a message.
 - **The index's `sparse` changed:** the same binding (its hash leaves `sparse` out), entries kept, and the index is
   rebuilt. Until it is ready its keys say nothing about a row, so a lease that ends meanwhile leaves a retry entry with
   its attempts, due at once, instead of being decided (§8.2).
@@ -771,7 +787,7 @@ rows forever, so it would need its own bound).
 
 [`packages/runtime/test/due-model/model.ts`](../../packages/runtime/test/due-model/model.ts) is an explicit-state model of
 one binding on one shard (and, in the `multi` jobs, two bindings of one row each sharing a turn); `due.test.ts` and
-`due-bugs.test.ts` run it in the `runtime` Vitest project (pure TypeScript, no workerd API): 100 tests, about 40 s on
+`due-bugs.test.ts` run it in the `runtime` Vitest project (pure TypeScript, no workerd API): 107 tests, about 40 s on
 the dev laptop, so no CI row of its own yet (approval point 15).
 
 - **State:** 2 rows (due value null or 0..3, their `_ember_due` entry with attempts, `next_at`, cap and the lease's
@@ -790,11 +806,12 @@ the dev laptop, so no CI row of its own yet (approval point 15).
   the row due and schedules a job that patches another field: the handler-caused write of B2), `lease` (returns
   `{ leaseJob }`; the job patches the row, then makes it not due or fails), `mover` (clears its row and moves the
   other row, outside `ids`, to later or deletes it), `kill` (kills the isolate in its batch; `multi` jobs only).
-- **Jobs (65, 5,794,621 states, 20,320,959 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
+- **Jobs (68, 6,299,306 states, 22,072,524 transitions):** every pair of `good`/`leave`/`throw`/`flaky` × deploy (none,
   remove, add): 30; `datenow`, `mover`, `patch` and `lease` against the others: 13; the catalog gate on 3 pairs; `coalesceMs` of
   one tick on the 10 pairs; `multi` (two bindings in one turn): `kill` against `good`, `leave`, `flaky` and `kill`, and
   `good+throw`, `flaky+flaky`: 6; `maxAttempts` 1 on `good+leave`; a rollback to a runtime without due rows and forward
-  again, on `good+leave` and `lease+good`: 2. `due.test.ts` asserts each job's exact state and transition counts (the exploration is
+  again, on `good+leave` and `lease+good`: 2; the operator's one `due/retry` of the binding, at any point outside a
+  transaction, on `leave+good`, `flaky+flaky` and `lease+leave`: 3. `due.test.ts` asserts each job's exact state and transition counts (the exploration is
   deterministic).
 - **Steps:** app write, in the idle and selected phases (un-park only on a due change, marker update, incremental
   cache, arm), tick, alarm fires (fallback alarm and marker first; marker → recorded as thrown; gated → deferred; else
@@ -811,7 +828,7 @@ the dev laptop, so no CI row of its own yet (approval point 15).
   twice; I8 a row is never charged for a crash in another binding's batch (`multi`), nor for one of a batch of several
   rows. **Liveness:** no cycle in the reachable graph (all budgets are finite, so a cycle is a busy loop), and once
   the clock is spent no quiescent state with a row due and undelivered.
-- **Seeded bugs (26, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
+- **Seeded bugs (29, all caught; `due-bugs.test.ts` names the job that finds each):** revision 1's `stale-cache` (I1),
   `head-kept` (I2), `parked-in-min` (I2), `no-park` (I3), `handler-unparks` (I3), `batch-charges-all` (I4), `no-solo`
   (I3), `no-unpark` (I4), `no-inflight` (I6), `inflight-survives-write` (I6); revision 2's `outside-ids-kept` (I4),
   `write-resets-budget` (I3), `write-drops-lease` (I7), `no-fallback` (I1), `no-recheck` (I6), `no-arm-walk` (I1),
@@ -820,7 +837,8 @@ the dev laptop, so no CI row of its own yet (approval point 15).
   a marker with several batches charges them all), `ambiguity-by-length` (I8: the marker's current length decides) and
   `no-solo-after-ambiguous` (a busy loop, liveness alone); revision 6's `crash-parks-first` (I4, at `maxAttempts` 1),
   `rows-by-length` (I8: the rows left in the marker decide), `rollback-kept` (I5 for a parked row that moved, I9 for a
-  lease whose job ended) and `rollback-drops-lease` (I7). Liveness alone
+  lease whose job ended) and `rollback-drops-lease` (I7); slice 3's `retry-no-arm` (I1: nothing armed for the rows given
+  back), `retry-keeps-attempts` (I5) and `retry-drops-lease` (I7). Liveness alone
   (invariants off) finds `stale-cache`, `no-fallback` and `no-arm-walk` (a quiescent due row), `parked-in-min`,
   `no-park`, `no-solo`, `write-resets-budget` and `gated-rearm-now` (busy loops), and B1's pair `outside-ids-kept` +
   `min-no-join` (a busy loop on an entry whose row is gone). `min-no-join` alone has no counterexample: with the write
@@ -852,25 +870,31 @@ next to the code and adds a seeded bug for any guard it adds.
 - **`inspect`** (per shard): `due: [{ table, index, fn, binding, next, retrying, leased, parked, halted, deferredUntil,
   delivered, leftDue, threw, bisected }]`, the counters since boot; `alarmStats` counts the reads §3.2 makes
   (`alarmDueReads`).
-- **Admin endpoints** (feature `due/arm` at `ADMIN_API_LEVEL` 39, slice 2; `due`, `due/parked` and `due/retry` at the
-  next level, slice 3):
-  - `GET due?shard=` → the `inspect` entries plus `dueNow` (a bounded count, at most 10,000).
-  - `GET due/parked?shard=&table=&index=&cursor=&limit=` (limit ≤ 500) → `{ rows: [{ id, due, attempts, lastError,
-    parkedAt }], cursor }`.
-  - `POST due/retry { shard, table, index, ids? }` → `{ retried }` (an admin mutation in `admin-data.ts`, like
-    `jobs/cancel`; re-arms).
+- **Admin endpoints** (feature `due/arm` at `ADMIN_API_LEVEL` 39, slice 2; `due`, `due/parked` and `due/retry` at 40,
+  slice 3):
+  - `GET due?shard=` → the `inspect` entries plus `dueNow` (a bounded count, at most 10,000, of the rows a turn could
+    deliver now: not those in backoff, leased or parked) and `ready` (false while the index is being built, when
+    nothing is delivered and `next` is null).
+  - `GET due/parked?shard=&table=&index=&cursor=&limit=` (limit 1..500, default 100) → `{ rows: [{ id, due, attempts,
+    lastError, parkedAt }], cursor }`, in id order; `cursor` null on the last page. `due` is null while the index is being
+    built.
+  - `POST due/retry { shard, table, index, ids? }` → `{ retried }`: 1 to 500 ids, or every parked row without `ids` (a
+    malformed `ids` is refused, never read as absent). It deletes the entries of **parked** rows in one transaction and
+    arms. A Shard RPC and not an engine mutation in `admin-data.ts`: it writes no document, so it has no version, change
+    or trigger.
   - `POST due/arm { shard }` → `{ bindings, armed, refused }` (boots the shard; the arm walk's call): the due bindings of
     the version that answered, the shard's next due time (now when a row is already due, null when none will be), and
     the error of a shard that serves nothing.
-- **Dashboard:** the Schedules page gets a "Due indexes" section per shard (next time, retrying, leased, parked,
-  halted, deferred), the parked rows with their errors, and Retry (admin role, audited like `jobs/run`). A runtime
-  without the feature `due` shows the section as unavailable (`runtime_outdated`).
+- **Dashboard:** the Schedules page has a "Due indexes" section for its shard (next time, due now, retrying, leased,
+  parked, halted, held), the parked rows by page with their errors, and Retry, of a row or of all (admin role, audited as
+  `due.retry`, like `jobs/run`). A runtime without the feature `due` shows the section as unavailable
+  (`runtime_outdated`).
 - **`ember dev`:** the dev dashboard shows the same; the terminal prints one line when a row parks, a binding halts, or
   a binding delivers the same row more than 10 times in a minute (a handler that re-queues it on purpose, §5.4).
 - **CLI:** `ember due ls|parked|retry|arm --shard <s>` over the same endpoints; `ember due arm --env <e>` without `--shard` is
-  the walk (slice 2: `arm`).
-- **Telemetry:** each batch emits the execution data point of a mutation run of `fn` (rows read/written, CPU), with the
-  binding as its origin; parked and halted counts join `inspect`. A fleet-wide parked count (through the catalog's
+  the walk (slice 2: `arm`). They refuse a shard the catalog does not have, which the call would create (`--force`).
+- **Telemetry:** each batch emits the execution data point of a mutation run of `fn` (rows read/written, CPU), of kind
+  `job`; the binding is not in it (`fn` names it unless two bindings share a handler); parked and halted counts join `inspect`. A fleet-wide parked count (through the catalog's
   bucket reports) is a follow-up.
 
 ## 11. Codemod (`ember migrate convex`) (approval point 12)
@@ -926,7 +950,7 @@ signature.
 | 0. Spike | A `setAlarm` made during an alarm invocation that then fails (thrown, and killed by the CPU limit): kept or not, and its interplay with the platform's retries (R5's extension, §4.4); `storage.sync()` per turn with a small meta write, against X2. **Done (R20):** an alarm present in storage after the failure fires at its time and the platform does not retry; ~190 ms per turn plus handlers (§4.3, §4.4); its review added the ambiguous-crash rule and the backed-off fallback (revision 5) | `docs/spikes/remote/` (a test next to R5's), results in `docs/spikes/remote/RESULTS.md` |
 | 1. Schema and codegen | `.due` on `.index()`'s return type, the pinned `DueResult` return type, `dueArgs` in `_generated/server` typed by `DataModel`, `DueSpec` in the manifest (outside `IndexSpec`), `defineSchema` checks and the per-table handler type, `composeApp` rewrite for components, codegen's exact args check and handler-exists check, planner ignores `due` | `packages/server/src/due.ts` (new: the types, `resolveDue`, `rewriteComponentDue`), `schema.ts` (`.index()`'s return type, `TableManifest.due`), `canonical-json.ts` (shared with the schema hash), `functions.ts` (the `dueArgs` builder), `components.ts`, `migrate.ts` (test only: no DDL), `packages/cli/src/codegen/index.ts` (`server.d.ts`/`server.js`, the handler checks), `build.ts` (the runtime marker, §6.1), `dev.ts` and `deploy/index.ts` (its refusal); tests `packages/server/test/due-schema.test.ts`, `packages/server/test/due.typecheck.ts`, `packages/cli/test/codegen-due.test.ts`, `packages/cli/test/due-runtime.test.ts` |
 | 2. Runtime | the runtime marker `ember.dueIndexes` in `packages/runtime/package.json` and the arm walk over every binding on the deploy that ships it (§6.1), lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/server/src/due-state.ts` (the key range helper and every statement on `_ember_due`, pure SQL over `SqlDriver`, so the testing harness runs the same code), `packages/server/src/engine.ts` (`indexReady`), new `packages/runtime/src/due.ts` (cache, candidates, marker, suspects, deferrals), `shard.ts` hooks (the alarm turn, `gateSettled`, the job terminal paths, commit, import, restore), `sql-driver.ts` (`onRollback`: a rolled-back transaction drops what `due.ts` holds in memory), `admin-api.ts` (`due/arm`), `packages/testing/src/due.ts` (the harness's due turns), `packages/cli/src/due.ts` (the arm walk, `ember due arm`), `deploy/index.ts` and `registry.ts` (`due_armed`); tests `packages/testing/test/due.test.ts`, `packages/cli/test/due-arm.test.ts`, `packages/server/test/due-state.test.ts`, `packages/runtime/test/due-indexes.test.ts` (workerd, the `due` Vitest project, whose build flag `__EMBER_DUE_TEST__` turns the crash seams on), `test/due-model/*`. Two PRs: delivery first, then the marker, `due/arm`, the arm walk and the harness |
-| 3. Operations | the next admin level (`due`, `due/parked`, `due/retry`), `admin-data.ts` mutations, dashboard section and routes, `ember due ls|parked|retry`, `ember dev` lines, `ember deploy` notices, singleton guard scenario | `packages/runtime/src/admin-api.ts`, `admin-data.ts`, `apps/dashboard/src/worker.ts` (`ROUTES`), its Schedules page, `packages/cli/src/due.ts`, `packages/cli/src/deploy/*`, `packages/runtime/test/singleton-guard.test.ts`, `examples/files-auth-jobs/test/dashboard.test.ts` |
+| 3. Operations | admin level 40 (`due`, `due/parked`, `due/retry`: Shard RPCs, §10; an edit of a parked row in `admin-data.ts`), dashboard section and routes, `ember due ls|parked|retry`, `ember dev` lines, `ember deploy` notices, singleton guard scenario | `packages/runtime/src/admin-api.ts`, `admin-data.ts`, `apps/dashboard/src/worker.ts` (`ROUTES`), its Schedules page, `packages/cli/src/due.ts`, `packages/cli/src/deploy/*`, `packages/runtime/test/singleton-guard.test.ts`, `examples/files-auth-jobs/test/dashboard.test.ts`; tests `due-indexes.test.ts` ("operations"), `packages/cli/test/due-ops.test.ts`, `dev-due.test.ts` (the CLI against a real shard), the model's `operator` jobs |
 | 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/analyze.ts`, `report.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
 | 5. Docs and example | PLAN §8 (a "Due indexes" bullet, D10 extended), contracts.md "Due indexes" (manifest, engine, admin rows in "Dashboard"), dx.md example (with the `now` vs `Date.now()` note), AGENTS.md layout line, `examples/files-auth-jobs`: its `retry-stuck-uploads` cron (`files.ts` `sweep`: uploads still `processing` 10 minutes after creation, each re-processed by an action) becomes `.index("by_status", ["status"]).due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS })` with a job-tied lease (§8.2): the example covers the lease path end to end | as named |
 
@@ -946,6 +970,13 @@ From the review of #478: a boot keeps the alarm of a live pull subscription (`re
 and forward again (parked row, ended lease, live lease); an import delivers nothing before its end, across a restart, and
 an abandoned one delivers at the deferral's end; a refused migration keeps an alarm; a crash charge at `maxAttempts` 1; a
 crashed batch that a write cut to one row.
+
+Operations (slice 3, `due-indexes.test.ts` "operations"): the list, `dueNow` bounded and without held rows; parked rows
+by page; a retry by ids and of all, with fresh attempts, that leaves a retrying or leased row alone; a halted binding
+delivers again after one; an admin edit gives a parked row back and leaves the others; the refusals; `ember dev`'s three
+lines, none for a rolled-back transaction; an index being built, listed as not ready. The 10,000 bound is tested in
+`packages/server/test/due-state.test.ts`. The command line in `due-ops.test.ts` and, against a real shard,
+`dev-due.test.ts`; the deploy's notice in `due-arm.test.ts`; the dashboard in its `security.test.ts` and in Chromium.
 
 Also: leases ("lease": rows leased by `{ leaseJob }` are not delivered while the job runs or after its progress patch;
 released and charged when it fails, dropped when it succeeds; a `leaseJob` from another transaction fails the batch);
@@ -988,7 +1019,7 @@ acceptance, component binding, singleton guard 0.
 11. **`.replicated()` and replica tables refused** in v1. *Alternative:* allowed on `.replicated()` at the source only.
 12. **Codemod suggests, never rewrites.** *Alternative:* rewrite the schema line and the handler signature.
 13. **Admin level 39** (`due`, `due/parked`, `due/retry`, `due/arm`), dashboard section, `ember due`. (Slice 2 took level
-    39 for `due/arm`; the others take the next.) *Alternative:* fold into `inspect` only (no retry from the dashboard).
+    39 for `due/arm`, slice 3 level 40 for the others.) *Alternative:* fold into `inspect` only (no retry from the dashboard).
 14. **`_ember_due` created lazily, no `RUNTIME_SCHEMA` bump** (new): a rollback keeps serving shards. *Alternative:*
     bump it (a rollback refuses them).
 15. **The model runs in the `runtime` project** (about 40 s since revision 5). *Alternative:* the Node model config and a CI row, like
@@ -1073,3 +1104,15 @@ Revision 6, the arm walk (the independent review of #480), by finding (§6.1):
 - **A lease ended unseen by a rollback (M5):** `due/arm` releases it before it answers.
 - **Minors:** a lossy or incomplete catalog arms the known shards and records nothing; the pool; the progress lines; the
   dashboard's link before the walk; `ember dev`; `finishScheduled` in time order (§7.4).
+
+Revision 7 (slice 3, operations), what it settled:
+- **`due/retry` is a Shard RPC** (§10), not a mutation in `admin-data.ts`: it writes `_ember_due` alone. The Data
+  Browser's edit of a parked row stays an engine mutation, and its commit gives the row back.
+- **A retry gives back parked rows only** (§5.4): the model gains the operator (3 jobs) and three seeds.
+- **`dueNow` leaves held rows out, and `ready` is new** (§10): a count of rows that no turn would take, or a null next
+  time during an index build, would read as a stuck or an empty binding.
+- **The deploy's parked notice covers the shards the deploy asks anyway** (§6.2).
+- **From the review of #484:** a walk that goes on from an earlier one also counts `global:main` and `--wait`'s shards
+  (§6.2); an admin edit gives back the row it names, not what a trigger wrote with it (§5.4); the CLI prints a due time
+  past what a Date holds (an app's "never") as its number, and quotes a component's index in the commands it suggests.
+- **The data point does not carry the binding** (§10): it has no free column for it.

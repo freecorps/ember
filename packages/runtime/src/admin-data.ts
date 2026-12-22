@@ -14,6 +14,9 @@ import { encodeJsonStable, encodeKey } from "@freecorps/ember-values";
 /** Module name of the admin functions (`_ember:dataList`, ...). Reserved: an app module cannot be called `_ember`. */
 export const ADMIN_MODULE = "_ember";
 
+/** The Data Browser's edits: one that writes a parked due row gives it back to its handler (due-indexes.md §5.4). */
+export const ADMIN_EDITS: ReadonlySet<string> = new Set([`${ADMIN_MODULE}:dataPatch`, `${ADMIN_MODULE}:dataReplace`]);
+
 export const DATA_LIST_MAX = 200;
 
 function userTable(manifest: () => SchemaManifest, table: string): void {

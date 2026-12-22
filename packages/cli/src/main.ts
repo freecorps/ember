@@ -9,7 +9,7 @@ import { codegen } from "./codegen/index.ts";
 import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
-import { dueArmCommand, dueArmOne } from "./due.ts";
+import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne } from "./due.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
 import { ackLossCommand, activeVersionIds, cloudflareHistory, scrubFacts } from "./directory-losses.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
@@ -208,6 +208,14 @@ Commands:
                                           the walk a deploy or an earlier run left, from any machine (the registry
                                           has its progress). Run it after a rollback made outside this CLI. --shard
                                           refuses a shard the catalog does not have (--force arms, and creates, it)
+  due ls --shard kind:key [--json]        The shard's .due() indexes: next time, rows due now, retrying, leased, parked,
+                                          halted (--env name | --url URL, --force as above; also for the next two)
+  due parked --shard kind:key [--index table.index] [--limit 100] [--json]
+                                          The rows no longer delivered (their handler left them due, or threw, on
+                                          every attempt), with the last error
+  due retry --shard kind:key --index table.index (--all | --id ID [--id ID ...])
+                                          Deliver parked rows again, with a new set of attempts: after a deploy that
+                                          fixes the handler, which does not give them back by itself
   domains add <host> [--env name] [--dry-run]
                                           Attach a Custom Domain after checking the zone's routes, custom domains and
                                           the registry for conflicts
@@ -1072,21 +1080,45 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const { values, positionals } = parseArgs({
         args: rest,
         allowPositionals: true,
-        options: { env: { type: "string" }, resume: { type: "boolean" }, rate: { type: "string" }, shard: { type: "string" }, force: { type: "boolean" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" } },
+        options: { env: { type: "string" }, resume: { type: "boolean" }, rate: { type: "string" }, shard: { type: "string" }, force: { type: "boolean" }, index: { type: "string" }, id: { type: "string", multiple: true }, all: { type: "boolean" }, limit: { type: "string" }, json: { type: "boolean" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" } },
       });
-      const usage = "usage: ember due arm --env name [--resume] [--rate N] | ember due arm --shard kind:key [--env name | --url URL] [--force]";
-      if (positionals.length !== 1 || positionals[0] !== "arm") throw new Error(usage);
-      if (values.shard !== undefined ? values.resume || values.rate !== undefined : values.force) throw new Error(usage);
+      const usage = "usage: ember due arm --env name [--resume] [--rate N] | ember due arm --shard kind:key [--env name | --url URL] [--force]\n       ember due ls --shard kind:key [--json] | ember due parked --shard kind:key [--index table.index] [--limit N] [--json]\n       ember due retry --shard kind:key --index table.index (--all | --id ID [--id ID ...])";
+      const op = positionals[0];
+      if (positionals.length !== 1 || (op !== "arm" && op !== "ls" && op !== "parked" && op !== "retry")) throw new Error(usage);
+      const only = { arm: ["resume", "rate"], ls: ["json"], parked: ["index", "limit", "json"], retry: ["index", "id", "all"] }[op];
+      for (const k of ["resume", "rate", "index", "id", "all", "limit", "json"] as const) if (values[k] !== undefined && !only.includes(k)) throw new Error(`ember due ${op} has no --${k}\n${usage}`);
+      if (op === "arm" ? (values.shard !== undefined ? values.resume || values.rate !== undefined : values.force) : values.shard === undefined) throw new Error(usage);
+      if (op === "retry" && (values.index === undefined || !values.all === !values.id)) throw new Error(`ember due retry takes --index and either --all or --id\n${usage}`);
+      const limit = values.limit === undefined ? undefined : Number(values.limit);
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("--limit: a positive integer");
       const rate = shardsPerSecond(values.rate, "--rate");
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
-      if (!adminToken) throw new Error("ember due arm uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+      if (!adminToken) throw new Error("ember due uses the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
       const project = loadProject();
       const env = values.env ? resolveEnv(project, values.env).name : null;
       const target = () => ({ url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) }), adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) });
       if (values.shard !== undefined) {
         const t = target();
-        const a = await dueArmOne({ target: t, shard: values.shard, known: () => runtimeCatalog(t), ...(values.force ? { force: true } : {}) });
-        console.log(`${values.shard}: ${!a.bindings.length ? "the deployed schema has no .due() index" : a.armed === null ? "no row is or will be due" : `next due ${new Date(a.armed).toISOString()}`}`);
+        const one: DueOne = { target: t, shard: values.shard, known: () => runtimeCatalog(t), ...(values.force ? { force: true } : {}) };
+        const print = (json: unknown, lines: string[]) => console.log(values.json ? JSON.stringify(json, null, 2) : lines.join("\n"));
+        if (op === "ls") {
+          const due = await dueLs(one);
+          print(due, dueLsLines(values.shard, due));
+          return 0;
+        }
+        if (op === "parked") {
+          const lists = await dueParked({ ...one, ...(values.index !== undefined ? { index: values.index } : {}), ...(limit !== undefined ? { limit } : {}) });
+          print(lists, dueParkedLines(values.shard, lists));
+          return 0;
+        }
+        if (op === "retry") {
+          const ids = values.id ? [...new Set(values.id)] : null;
+          const k = await dueRetry({ ...one, index: values.index!, ids });
+          console.log(`${values.shard}: ${k} parked row${k === 1 ? "" : "s"} of ${values.index} to deliver again${ids && k < ids.length ? ` (${ids.length - k} of the ids given ${ids.length - k === 1 ? "is" : "are"} not parked)` : ""}`);
+          return 0;
+        }
+        const a = await dueArmOne(one);
+        console.log(`${values.shard}: ${!a.bindings.length ? "the deployed schema has no .due() index" : a.armed === null ? "no row is or will be due" : `next due ${dueTime(a.armed)}`}`);
         return 0;
       }
       if (!env) throw new Error(`ember due arm walks an environment's shards: pass --env\n${usage}`);

@@ -1,4 +1,5 @@
-// The arm walk of due indexes (#247, docs/design/due-indexes.md §6.1). A shard arms its alarm for a new `.due()` binding
+// The arm walk of due indexes (#247, docs/design/due-indexes.md §6.1), and the operator's commands over one shard's due
+// rows (§10: `ember due ls | parked | retry`). A shard arms its alarm for a new `.due()` binding
 // when it boots the version that has it, so one that is idle with rows already due sleeps on after a deploy. The walk
 // sends every shard of the environment `POST /api/_ember/due/arm`, which boots it. `ember deploy` runs it for the
 // bindings no complete walk has covered yet; `ember due arm` runs it by hand, and `--resume` continues one that stopped.
@@ -29,7 +30,7 @@ const LIVE_MS = 60_000;
 type Exec = (sql: string, ...params: unknown[]) => Promise<Array<Record<string, unknown>>>;
 
 /** `POST /api/_ember/due/arm`'s answer (runtime `DueArmAnswer`, redeclared). */
-export type DueArmAnswer = { shard: string; bindings: string[]; armed: number | null; refused: { code: string; message: string } | null };
+export type DueArmAnswer = { shard: string; bindings: string[]; armed: number | null; refused: { code: string; message: string } | null; /** From level 40. */ parked?: Record<string, number> };
 
 /** The due bindings a schema manifest declares (`DueSpec.binding`), sorted. */
 export function dueBindingKeys(schema: { tables?: Record<string, unknown> } | undefined): string[] {
@@ -153,6 +154,8 @@ export interface DueArmWalk {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;
+  /** Shards whose parked rows the report counts too when this walk does not arm them (it goes on from an earlier one). */
+  countParked?: readonly string[];
 }
 
 export type DueArmReport = {
@@ -166,12 +169,17 @@ export type DueArmReport = {
   stopped?: string;
   /** Why the shard catalog may miss shards. */
   incomplete?: string[];
+  /** Bindings with parked rows in the shards that armed and those of `countParked`. */
+  parked?: DueParkedCount[];
 };
+
+/** A binding's parked rows over the shards asked; `first`: some of the shards that have them. */
+export type DueParkedCount = { binding: string; rows: number; shards: number; first: string[] };
 
 export const dueArmShard = (t: AdminTarget, shard: string) => adminRequest<DueArmAnswer>(t, "POST", "/api/_ember/due/arm", { shard });
 
 /** `old`: the version that answered is not the deployed one. `refused`: the shard serves nothing until its data or schema is fixed. */
-type Outcome = { armed: number | null } | { error: string; old?: true; refused?: true };
+type Outcome = { armed: number | null; parked?: Record<string, number> | undefined } | { error: string; old?: true; refused?: true };
 
 /** One shard armed for `bindings`, or why not. */
 async function armOne(t: AdminTarget, shard: string, bindings: readonly string[]): Promise<Outcome> {
@@ -180,7 +188,7 @@ async function armOne(t: AdminTarget, shard: string, bindings: readonly string[]
     const missing = bindings.filter((b) => !a.bindings.includes(b));
     if (missing.length) return { error: `still on a version without ${missing.join(", ")}`, old: true };
     if (a.refused) return { error: `${a.refused.code}: ${a.refused.message.split("\n")[0]}`, refused: true };
-    return { armed: a.armed };
+    return { armed: a.armed, parked: a.parked };
   } catch (e) {
     // The token is wrong or the endpoint is off: no shard would answer. Never one shard's failure.
     if (e instanceof AdminApiError && (e.status === 401 || e.status === 403)) throw e;
@@ -253,7 +261,14 @@ export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
   const now = o.now ?? Date.now;
   const rate = Math.max(1, Math.floor(o.rate ?? DUE_ARM_RATE));
   const main = await untilLive(o, sleep);
-  if ("error" in main && main.refused) return { shards: 0, armed: 0, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" };
+  const parked = new Map<string, DueParkedCount>();
+  const counted = new Set<string>();
+  /** The rest of `countParked`, each shard once, then the total. */
+  const withParked = async (r: DueArmReport): Promise<DueArmReport> => {
+    await countParked(parked, o.target, (o.countParked ?? []).filter((s) => !counted.has(s)));
+    return parked.size ? { ...r, parked: sortedParked(parked) } : r;
+  };
+  if ("error" in main && main.refused) return withParked({ shards: 0, armed: 0, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" });
 
   const problems = o.problems ?? (async () => []);
   const [listed, incomplete] = await Promise.all([o.catalog(), problems()]);
@@ -266,6 +281,8 @@ export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
     failed.delete(shard);
     out.shards++;
     if (r.armed !== null) out.armed++;
+    counted.add(shard);
+    addParked(parked, shard, r.parked);
   };
   settle("global:main", main);
 
@@ -329,12 +346,12 @@ export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
   }
   if (incomplete.length) out.incomplete = incomplete;
   out.failed = [...failed].map(([shard, f]) => ({ shard, error: f.error })).sort((a, b) => compareCodePoints(a.shard, b.shard));
-  return out;
+  return withParked(out);
 }
 
 // ------------------------------------------------------------------ deploy and `ember due arm`
 
-export interface DueArmRun extends Pick<DueArmWalk, "target" | "rate" | "sleep" | "now"> {
+export interface DueArmRun extends Pick<DueArmWalk, "target" | "rate" | "sleep" | "now" | "countParked"> {
   exec: Exec;
   project: string;
   env: string;
@@ -373,6 +390,46 @@ async function runDueArm(o: DueArmRun, bindings: readonly string[], had: Pick<Du
 }
 
 const SHOWN = 5;
+
+function addParked(into: Map<string, DueParkedCount>, shard: string, counts: Record<string, number> | undefined): void {
+  for (const [binding, rows] of Object.entries(counts ?? {})) {
+    if (!rows) continue;
+    const c = into.get(binding) ?? { binding, rows: 0, shards: 0, first: [] };
+    into.set(binding, { binding, rows: c.rows + rows, shards: c.shards + 1, first: [...c.first, shard].sort(compareCodePoints).slice(0, SHOWN) });
+  }
+}
+const sortedParked = (m: ReadonlyMap<string, DueParkedCount>): DueParkedCount[] => [...m.values()].sort((a, b) => compareCodePoints(a.binding, b.binding));
+
+/** `s` as one word of a printed command, for a POSIX shell: a component's index has a `$` (`box$items.by_at`). */
+export const shellWord = (s: string): string => (/^[\w@%+:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+
+/** What a deploy says of parked rows (§6.2): a fixed handler does not give them back by itself. */
+export function parkedLines(counts: readonly DueParkedCount[], env: string): string[] {
+  return counts.map((c) => {
+    const index = c.binding.split("#")[0]!;
+    return `  due indexes: ${c.rows} parked row${c.rows === 1 ? "" : "s"} of ${index} in ${c.first.join(", ")}${c.shards > c.first.length ? ` and ${c.shards - c.first.length} more shard${c.shards - c.first.length === 1 ? "" : "s"}` : ""}: ${c.rows === 1 ? "it stays" : "they stay"} undelivered, also after this deploy. If it fixes the handler: ember due retry --env ${shellWord(env)} --shard ${shellWord(c.first[0]!)} --index ${shellWord(index)} --all`;
+  });
+}
+
+/**
+ * A deploy that walks no shard: the parked rows of the few shards it talks to anyway. The rest of the environment is not
+ * woken to be asked. A shard that does not answer, or whose runtime has no `GET due`, is left out: this is a notice.
+ */
+export async function parkedIn(target: AdminTarget, shards: readonly string[]): Promise<DueParkedCount[]> {
+  const parked = new Map<string, DueParkedCount>();
+  await countParked(parked, target, shards);
+  return sortedParked(parked);
+}
+async function countParked(into: Map<string, DueParkedCount>, target: AdminTarget, shards: readonly string[]): Promise<void> {
+  await Promise.all(
+    [...new Set(shards)].map(async (shard) => {
+      const due = await dueList({ timeoutMs: PARKED_TIMEOUT_MS, ...target }, shard).catch(() => []);
+      addParked(into, shard, Object.fromEntries(due.map((d) => [d.binding, d.parked])));
+    }),
+  );
+}
+const PARKED_TIMEOUT_MS = 5_000;
+
 export function dueArmLines(r: DueArmReport, env: string): string[] {
   const n = (k: number) => `${k} shard${k === 1 ? "" : "s"}`;
   const out = [`  due indexes: ${n(r.shards)} armed for the schema's bindings (${r.armed} with rows that are or will be due)`];
@@ -414,7 +471,7 @@ export async function armDeployed(
     await o.before?.();
     const from = o.had.walk && bindings.every((b) => o.had.walk!.bindings.includes(b)) ? o.had.walk : null;
     const report = await runDueArm({ ...o, exec: o.exec, target: o.target }, bindings, o.had, from);
-    for (const l of dueArmLines(report, o.env)) o.log(l);
+    for (const l of [...dueArmLines(report, o.env), ...parkedLines(report.parked ?? [], o.env)]) o.log(l);
     return { bindings, report };
   } catch (e) {
     o.log(`  warning: due indexes: the arm walk stopped (${(e as Error).message}); rows already due in idle shards wait for the shard's next wake. Continue it: ember due arm --env ${o.env} --resume`);
@@ -455,21 +512,131 @@ export async function dueArmCommand(o: DueArmCommand): Promise<DueArmReport | nu
   }
   const from = had.walk && bindings.every((b) => had.walk!.bindings.includes(b)) ? had.walk : null;
   const report = await runDueArm({ ...o, versionId }, bindings, had, from);
-  for (const l of dueArmLines(report, o.env)) o.log(l);
+  for (const l of [...dueArmLines(report, o.env), ...parkedLines(report.parked ?? [], o.env)]) o.log(l);
   return report;
 }
 
-/** `ember due arm --shard`: a name nobody registered would create the shard, so it is refused unless `force`. */
-export async function dueArmOne(o: { target: AdminTarget; shard: string; force?: boolean; known: () => Promise<string[]> }): Promise<DueArmAnswer> {
-  if (!o.force && o.shard !== "global:main") {
-    const known = await o.known().catch((e: unknown) => {
-      throw new Error(`the shard catalog could not be read (${(e as Error).message}), so ${o.shard} may not exist; --force arms it anyway`);
-    });
-    if (!known.includes(o.shard)) throw new Error(`${o.shard} is not in the shard catalog: asking for it would create it (--force does it anyway)`);
-  }
+/** One shard an `ember due` command names; `known`: the shard catalog. */
+export type DueOne = { target: AdminTarget; shard: string; force?: boolean; known: () => Promise<string[]> };
+
+/** A name nobody registered would create the shard, so it is refused unless `force`. */
+async function existing(o: DueOne): Promise<void> {
+  if (o.force || o.shard === "global:main") return;
+  const known = await o.known().catch((e: unknown) => {
+    throw new Error(`the shard catalog could not be read (${(e as Error).message}), so ${o.shard} may not exist; --force asks it anyway`);
+  });
+  if (!known.includes(o.shard)) throw new Error(`${o.shard} is not in the shard catalog: asking for it would create it (--force does it anyway)`);
+}
+
+/** `ember due arm --shard`. */
+export async function dueArmOne(o: DueOne): Promise<DueArmAnswer> {
+  await existing(o);
   const a = await dueArmShard(o.target, o.shard);
   if (a.refused) throw new Error(`${o.shard}: ${a.refused.code}: ${a.refused.message}`);
   return a;
+}
+
+// ------------------------------------------------------------------ one shard's due rows (`ember due ls | parked | retry`)
+
+/** A binding as `GET /api/_ember/due` lists it (runtime `DueListed`, redeclared). */
+export type DueListed = {
+  table: string; index: string; fn: string; binding: string;
+  next: number | null; dueNow: number; ready: boolean;
+  retrying: number; leased: number; parked: number; halted: boolean; deferredUntil: number | null;
+  delivered: number; leftDue: number; threw: number; bisected: number;
+};
+/** `GET due/parked`'s row (server `DueParkedRow`, redeclared). */
+export type DueParkedRow = { id: string; due: number | null; attempts: number; lastError: string | null; parkedAt: number | null };
+
+/** The runtime's largest page and longest `ids` (`DUE_PARKED_PAGE`). */
+const PAGE = 500;
+
+/** One call, with what to do when the deployed runtime is older than it. */
+async function dueCall<T>(t: AdminTarget, method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  try {
+    return (await adminRequest<{ value: T }>(t, method, `/api/_ember/${path}`, body)).value;
+  } catch (e) {
+    // The runtime's own 404 (an index the schema does not have) is `NotFound`; an endpoint it does not have, `not_found`.
+    if (e instanceof AdminApiError && e.code === "not_found") throw new Error("the deployed runtime cannot list or retry due rows (admin level 40): update @freecorps/ember-runtime and deploy");
+    throw e;
+  }
+}
+const dueList = (t: AdminTarget, shard: string) => dueCall<DueListed[]>(t, "GET", `due?${new URLSearchParams({ shard })}`);
+
+/** `--index table.index`; a component's table has its install's name before it (`box$items.by_at`). */
+export function dueIndexArg(v: string): { table: string; index: string } {
+  const at = v.lastIndexOf(".");
+  if (at < 1 || at === v.length - 1) throw new Error(`--index ${v}: use table.index, as ember due ls prints it`);
+  return { table: v.slice(0, at), index: v.slice(at + 1) };
+}
+
+/** `ember due ls --shard`. */
+export async function dueLs(o: DueOne): Promise<DueListed[]> {
+  await existing(o);
+  return dueList(o.target, o.shard);
+}
+
+/** A due time as printed: an app's "never" (`Number.MAX_SAFE_INTEGER`) is past what a Date holds. */
+export const dueTime = (t: number): string => (Math.abs(t) <= 8.64e15 ? new Date(t).toISOString() : `${t} (past any date)`);
+export function dueLsLines(shard: string, due: readonly DueListed[]): string[] {
+  if (!due.length) return [`${shard}: the deployed schema has no .due() index`];
+  return due.map((d) => {
+    const count = `${d.dueNow >= 10_000 ? "10000 or more" : d.dueNow} due now, ${d.retrying} retrying, ${d.leased} leased, ${d.parked} parked`;
+    const notes = [
+      d.halted ? `HALTED: nothing is delivered until parked rows are retried (ember due parked --shard ${shellWord(shard)} --index ${shellWord(`${d.table}.${d.index}`)})` : null,
+      d.ready ? null : "its index is being built: nothing is delivered yet",
+      d.deferredUntil !== null && d.deferredUntil > Date.now() ? `held until ${dueTime(d.deferredUntil)}` : null,
+    ].filter((x) => x !== null);
+    return `${d.table}.${d.index} -> ${d.fn}: next ${d.next === null ? "never" : dueTime(d.next)}; ${count}${notes.map((x) => `; ${x}`).join("")}`;
+  });
+}
+
+export type DueParkedList = { table: string; index: string; parked: number; rows: DueParkedRow[] };
+
+/** `ember due parked --shard`: up to `limit` parked rows of one due index, or of each that has some. */
+export async function dueParked(o: DueOne & { index?: string; limit?: number }): Promise<DueParkedList[]> {
+  await existing(o);
+  const want = o.index === undefined ? null : dueIndexArg(o.index);
+  const all = await dueList(o.target, o.shard);
+  if (want && !all.some((d) => d.table === want.table && d.index === want.index)) throw new Error(`${o.index} is not a .due() index of the deployed schema${all.length ? ` (${all.map((d) => `${d.table}.${d.index}`).join(", ")})` : ""}`);
+  const limit = o.limit ?? 100;
+  const out: DueParkedList[] = [];
+  for (const d of all) {
+    if (want ? d.table !== want.table || d.index !== want.index : !d.parked) continue;
+    const rows: DueParkedRow[] = [];
+    let cursor: string | null = null;
+    do {
+      const q: Record<string, string> = { shard: o.shard, table: d.table, index: d.index, limit: String(Math.min(PAGE, limit - rows.length)), ...(cursor === null ? {} : { cursor }) };
+      const page: { rows: DueParkedRow[]; cursor: string | null } = await dueCall(o.target, "GET", `due/parked?${new URLSearchParams(q)}`);
+      rows.push(...page.rows);
+      cursor = page.cursor;
+    } while (cursor !== null && rows.length < limit);
+    out.push({ table: d.table, index: d.index, parked: d.parked, rows });
+  }
+  return out;
+}
+
+export function dueParkedLines(shard: string, lists: readonly DueParkedList[]): string[] {
+  const some = lists.filter((l) => l.rows.length);
+  if (!some.length) return [`${shard}: no parked row`];
+  return some.flatMap((l) => [
+    `${l.table}.${l.index}: ${l.parked} parked`,
+    ...l.rows.map((r) => `  ${r.id}  due ${r.due === null ? "?" : dueTime(r.due)}  ${r.attempts} attempt${r.attempts === 1 ? "" : "s"}  parked ${r.parkedAt === null ? "?" : dueTime(r.parkedAt)}  ${(r.lastError ?? "").split("\n")[0]}`),
+    ...(l.parked > l.rows.length ? [`  ... and ${l.parked - l.rows.length} more (--limit)`] : []),
+  ]);
+}
+
+/** `ember due retry --shard --index`: the parked rows of `ids`, or all of them. Returns how many are delivered again. */
+export async function dueRetry(o: DueOne & { index: string; ids: readonly string[] | null }): Promise<number> {
+  const at = dueIndexArg(o.index);
+  await existing(o);
+  const body = { shard: o.shard, ...at };
+  const post = async (ids?: string[]) => (await dueCall<{ retried: number }>(o.target, "POST", "due/retry", { ...body, ...(ids ? { ids } : {}) })).retried;
+  if (o.ids === null) return post();
+  const ids = [...new Set(o.ids)];
+  let n = 0;
+  for (let i = 0; i < ids.length; i += PAGE) n += await post(ids.slice(i, i + PAGE));
+  return n;
 }
 
 /** `ember dev`: after a build that adds a binding, every shard of the local state, as a deploy's walk. Never throws. */

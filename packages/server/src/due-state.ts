@@ -19,6 +19,9 @@ export const DUE_TABLE = "_ember_due";
 /** Parked rows in one binding at which it halts (§5.4). */
 export const DUE_PARKED_MAX = 1000;
 
+/** The most a "due now" count reads (`DueStore.countDue`): a backlog past it is shown as this many. */
+export const DUE_COUNT_MAX = 10_000;
+
 /** Created lazily, by the first charge, lease or bisection (§5.1: no `RUNTIME_SCHEMA` bump). */
 export const DUE_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS ${DUE_TABLE} (
@@ -169,6 +172,9 @@ export type DuePolicy = { backoff(attempts: number): number; maxAttempts: number
 
 /** A binding's next due time and the row giving it (§3.1), with its parked count (§5.4). */
 export type DueNext = { at: number | null; head: string | null; parked: number };
+
+/** A parked row as an operator lists it (§5.4, §10). `due`: when it fell due (null: its index is not readable). */
+export type DueParkedRow = { id: string; due: number | null; attempts: number; lastError: string | null; parkedAt: number | null };
 
 /** A post-check's outcome per row (§4.2 step 3). */
 export type DuePostCheck = { done: string[]; charged: string[]; parked: string[]; leased: string[] };
@@ -446,24 +452,26 @@ export class DueStore {
    * due, or rewritten during the lease: the entry goes (a rewritten row starts a new episode). Still due and not
    * rewritten: charged one attempt from `now`. While the binding's index is being rebuilt (`ready` false: a deploy
    * changed its `sparse`, which the binding's hash leaves out) its keys say nothing, so the entry stays, as a retry due
-   * at once with its attempts: the next delivery or an empty turn's cleanup decides. Returns the bindings it touched.
+   * at once with its attempts: the next delivery or an empty turn's cleanup decides. Returns the bindings it touched, each with the rows it parked.
    */
-  release(jobId: string, bindings: ReadonlyMap<string, DueBinding>, now: number, policy: DuePolicy, ready: (b: DueBinding) => boolean = () => true): Set<string> {
-    const touched = new Set<string>();
+  release(jobId: string, bindings: ReadonlyMap<string, DueBinding>, now: number, policy: DuePolicy, ready: (b: DueBinding) => boolean = () => true): Map<string, string[]> {
+    const touched = new Map<string, string[]>();
     if (!this.hasTable()) return touched;
     const leased = this.exec(`SELECT binding, id, rewritten FROM ${DUE_TABLE} WHERE job_id = ? AND state = 'leased'`, jobId);
     for (const r of leased) {
       const key = r.binding as string;
       const id = r.id as string;
-      touched.add(key);
+      const parked = touched.get(key) ?? [];
+      touched.set(key, parked);
       const b = bindings.get(key);
       if (b && Number(r.rewritten) !== 1 && !ready(b)) {
         this.exec(`UPDATE ${DUE_TABLE} SET state = 'retry', next_at = ?, job_id = NULL, updated_at = ? WHERE binding = ? AND id = ?`, now, now, key, id);
         continue;
       }
       const k = b ? dueKeys(b, now) : null;
-      if (b && k && Number(r.rewritten) !== 1 && inRange(this.keysOf(b, [id]).get(id) ?? null, k.lo, k.hiNow)) this.charge(b, id, now, "left due after its lease", policy);
-      else this.exec(`DELETE FROM ${DUE_TABLE} WHERE binding = ? AND id = ?`, key, id);
+      if (b && k && Number(r.rewritten) !== 1 && inRange(this.keysOf(b, [id]).get(id) ?? null, k.lo, k.hiNow)) {
+        if (this.charge(b, id, now, "left due after its lease", policy) === "parked") parked.push(id);
+      } else this.exec(`DELETE FROM ${DUE_TABLE} WHERE binding = ? AND id = ?`, key, id);
     }
     return touched;
   }
@@ -493,6 +501,48 @@ export class DueStore {
     if (!this.hasTable()) return 0;
     this.exec(`UPDATE ${DUE_TABLE} SET rewritten = 1, attempts = 0, crashes = 0, updated_at = ? WHERE state = 'leased'`, now);
     return this.exec(`DELETE FROM ${DUE_TABLE} WHERE state != 'leased' RETURNING id`).length;
+  }
+
+  /** Rows a turn at `t` could deliver (due, not parked, leased nor backed off), counted up to `max`. */
+  countDue(b: DueBinding, t: number, max = DUE_COUNT_MAX): number {
+    const { lo, hiNow } = dueKeys(b, t);
+    const held = this.hasTable();
+    const [r] = this.exec(
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${q(b.table)} t WHERE t.${b.column} >= ? AND t.${b.column} < ?${held ? ` AND NOT EXISTS (SELECT 1 FROM ${DUE_TABLE} d WHERE d.binding = ? AND d.id = t."_id" AND (d.state != 'retry' OR d.next_at > ?))` : ""} LIMIT ?)`,
+      lo, hiNow, ...(held ? [b.key, t] : []), max,
+    );
+    return Number(r?.n ?? 0);
+  }
+
+  /** The binding's parked rows after the id `after`, in id order (§10). `ready` false: its index says nothing about them. */
+  parked(b: DueBinding, after: string | null, limit: number, ready: boolean): DueParkedRow[] {
+    if (!this.hasTable()) return [];
+    const rows = this.exec(
+      `SELECT id, attempts, last_error, parked_at FROM ${DUE_TABLE} WHERE binding = ? AND state = 'parked' AND id > ? ORDER BY id LIMIT ?`,
+      b.key, after ?? "", limit,
+    );
+    const keys = ready ? this.keysOf(b, rows.map((r) => r.id as string)) : new Map<string, Uint8Array | null>();
+    return rows.map((r) => {
+      const id = r.id as string;
+      const k = keys.get(id);
+      return { id, due: k ? dueTimeOfKey(b, k) : null, attempts: Number(r.attempts), lastError: (r.last_error as string | null) ?? null, parkedAt: r.parked_at === null ? null : Number(r.parked_at) };
+    });
+  }
+
+  /**
+   * The operator's retry (§5.4): the parked entries of `ids` (null: every one of the binding) go, so each row starts a
+   * new episode. A retry or leased entry stays: the row is delivered again by itself, or its job still runs.
+   * Returns the ids it un-parked.
+   */
+  unpark(b: DueBinding, ids: readonly string[] | null): string[] {
+    if (!this.hasTable()) return [];
+    if (ids === null) return this.exec(`DELETE FROM ${DUE_TABLE} WHERE binding = ? AND state = 'parked' RETURNING id`, b.key).map((r) => r.id as string);
+    const out: string[] = [];
+    for (let i = 0; i < ids.length; i += 90) {
+      const part = ids.slice(i, i + 90);
+      for (const r of this.exec(`DELETE FROM ${DUE_TABLE} WHERE binding = ? AND state = 'parked' AND id IN (${part.map(() => "?").join(", ")}) RETURNING id`, b.key, ...part)) out.push(r.id as string);
+    }
+    return out;
   }
 
   /** Entries per state (`inspect`). */

@@ -325,6 +325,20 @@ describe("global:main publishes under the test flag", () => {
     }
   });
 
+  // #482: a new instance's publisher has not read R2, but its boot turn is scheduled for now as soon as the object has its
+  // name, so no first call can arm later than that turn.
+  it("the first call of a new instance leaves the publisher's boot turn armed", async () => {
+    expect(await gm().mutation("global:main", "t:putRate", { base: "first" }, null)).toMatchObject({ ok: true });
+    await evictDurableObject(gm());
+    const r = await runInDurableObject(gm(), async (i: Shard, s) => {
+      await i.enqueueJob("global:main", { fn: "t:note", args: { body: "later" }, runAt: Date.now() + 86_400_000 });
+      const p = (i as unknown as { publisher: { isBooted: boolean; running: unknown } }).publisher;
+      return { booted: p.isBooted, running: p.running !== null, alarm: await s.storage.getAlarm(), now: Date.now() };
+    });
+    // Its alarm is due, or it fired already: the turn runs (its end arms) or is done.
+    expect(r.booted || r.running || (r.alarm !== null && r.alarm <= r.now), JSON.stringify(r)).toBe(true);
+  });
+
   // M1 on PR #477: the first command of a shard creates its tables in the job's transaction. Rolled back, they are gone,
   // and the shard must not go on as if it had them (every later alarm and commit then failed until an eviction).
   it("jobs whose transaction rolls back after writing the shard's first Auth command leave it serving (#235)", async () => {
@@ -365,7 +379,7 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(39); // level 39: `due/arm` (#247)
+    expect(caps.level).toBe(40); // level 40: `due`, `due/parked`, `due/retry` (#247)
     expect(caps.features).toContain("replicas/publish");
   });
 });

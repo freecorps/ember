@@ -5,7 +5,7 @@
 // the server's (`DueStore`, packages/server/src/due-state.ts); running a batch's transaction is the shard's
 // (`runDueBatch` in shard.ts), since it commits like a mutation job. No singleton is called from here (§7.5).
 
-import { DUE_PARKED_MAX, DueStore, dueBindingsOf, type DueBinding, type DuePolicy, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
+import { DUE_PARKED_MAX, DueStore, dueBindingsOf, type DueBinding, type DueParkedRow, type DuePolicy, type RowChange, type SchemaManifest, type SqlDriver } from "@freecorps/ember-server";
 
 declare const __EMBER_DUE_TEST__: boolean | undefined;
 
@@ -76,6 +76,8 @@ export interface DueHost {
   jobLive(jobId: string): boolean;
   /** Whether a transaction is open: what is read now may still be rolled back. */
   inTransaction(): boolean;
+  /** `ember dev`'s terminal (§10); null outside it: nothing is counted or kept for it. */
+  dev(): ((line: string) => void) | null;
 }
 
 /** Counters since the object started (`inspect().due`). */
@@ -109,6 +111,25 @@ export type DueInspection = {
   deferredUntil: number | null;
 } & DueCounters;
 
+/** One binding as `GET due` lists it (§10): `inspect`'s line and what a listing alone reads. */
+export type DueListed = DueInspection & {
+  /** Rows a turn could deliver now, counted up to `DUE_COUNT_MAX`. */
+  dueNow: number;
+  /** False while its index is being built: nothing is delivered, and `next` and `dueNow` say nothing yet. */
+  ready: boolean;
+};
+
+/** A page of a binding's parked rows (`GET due/parked`); `cursor` null: the last one. */
+export type DueParkedPage = { rows: DueParkedRow[]; cursor: string | null };
+
+/** `GET due/parked`'s largest page, and the most ids one `POST due/retry` takes. */
+export const DUE_PARKED_PAGE = 500;
+/** `ember dev` says so when a binding delivers one row more often than this in a minute (§5.4: a handler that re-queues it). */
+export const DUE_REPEATS = 10;
+const REPEATS_MS = 60_000;
+/** The rows whose deliveries `ember dev` counts at once. */
+const REPEATS_ROWS = 10_000;
+
 /** `last_error` of a crash charge: the marker cannot tell a handler's kill from a death before it ran (§4.4). */
 const CRASH_ERROR = "crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)";
 
@@ -139,6 +160,10 @@ export class DueIndexes {
   running: { key: string; ids: ReadonlySet<string> } | null = null;
   /** A commit moved something the alarm reads (a cache dropped or lowered, an entry written); taken by the arm. */
   private dirty = false;
+  /** `ember dev`: what to print once the open transaction commits; dropped by a rollback. */
+  private news: string[] = [];
+  /** `ember dev`: deliveries per binding and row in the minute that began at `since`. */
+  private readonly repeats = new Map<string, { since: number; n: number }>();
   /** `inspect().stats.alarmDueReads`: the §3.1 reads the alarm made. */
   reads = 0;
 
@@ -215,6 +240,7 @@ export class DueIndexes {
   rolledBack(): void {
     this.forget(this.unsettled);
     this.store.reset();
+    this.news = [];
   }
 
   /** Whether something the alarm reads moved since the last arm (a commit's, a settled job's, an import's decision). */
@@ -311,6 +337,7 @@ export class DueIndexes {
       out.push(Math.max(c.at + st.b.coalesceMs, this.gateDeferral() ?? -Infinity, this.importDeferral() ?? -Infinity, this.pauseDeferral(st) ?? -Infinity));
     }
     if (!this.host.inTransaction()) this.unsettled.clear();
+    this.tellDev();
     return out;
   }
 
@@ -388,10 +415,12 @@ export class DueIndexes {
    */
   jobEnded(jobId: string | null | undefined, now: number): void {
     if (!jobId || !this.states.length || !this.store.hasTable()) return;
-    for (const key of this.store.release(jobId, this.bindingsByKey, now, this.host.policy, (b) => this.host.indexReady(b.table, b.index))) {
+    for (const [key, parked] of this.store.release(jobId, this.bindingsByKey, now, this.host.policy, (b) => this.host.indexReady(b.table, b.index))) {
       const st = this.byKey.get(key);
-      if (st) this.touched(st);
-      else this.dirty = true;
+      if (st) {
+        this.touched(st);
+        this.parkedNews(st, parked, "left due after its lease");
+      } else this.dirty = true;
     }
   }
 
@@ -414,7 +443,7 @@ export class DueIndexes {
       }
       if (m.batches > 1) solo.add(st.b.key);
       else {
-        if (item.size === 1) this.store.charge(st.b, item.ids[0]!, now, CRASH_ERROR, this.host.policy, true);
+        if (item.size === 1 && this.store.charge(st.b, item.ids[0]!, now, CRASH_ERROR, this.host.policy, true) === "parked") this.parkedNews(st, [item.ids[0]!], CRASH_ERROR);
         st.counters.threw++;
         solo.delete(st.b.key);
       }
@@ -548,14 +577,16 @@ export class DueIndexes {
     const st = this.byKey.get(item.b.key)!;
     const r = this.store.postCheck(item.b, ids, now, clock, leaseJob, this.host.policy);
     this.touched(st);
+    this.parkedNews(st, r.parked, "left due");
     return r.charged.length + r.parked.length;
   }
 
   /** A batch's transaction committed: its counters. */
-  committed(item: DueItem, delivered: number, leftDue: number): void {
+  committed(item: DueItem, delivered: readonly string[], leftDue: number): void {
     const st = this.byKey.get(item.b.key);
     if (!st) return;
-    st.counters.delivered += delivered;
+    st.counters.delivered += delivered.length;
+    this.countRepeats(st, delivered, Date.now());
     st.counters.leftDue += leftDue;
     st.cache = undefined;
     this.dirty = true;
@@ -566,6 +597,7 @@ export class DueIndexes {
     const st = this.byKey.get(item.b.key);
     if (!st || !ids.length) return;
     const r = this.store.recordThrown(item.b, ids, now, error, this.host.policy);
+    if (r === "parked") this.parkedNews(st, ids, error);
     st.counters.threw++;
     if (r === "bisected") st.counters.bisected++;
     this.touched(st);
@@ -642,6 +674,92 @@ export class DueIndexes {
     if (keep.size) return;
     this.clearGate();
     if (this.host.getMeta(IMPORT) !== null) this.host.deleteMeta(IMPORT);
+  }
+
+  // ------------------------------------------------------------------ the operator (§5.4, §10)
+
+  /** The binding of an index, by the names `GET due` lists. */
+  private at(table: string, index: string): BindingState | undefined {
+    return this.byTable.get(table)?.find((st) => st.b.index === index);
+  }
+
+  /** `GET due`. */
+  list(now: number): DueListed[] {
+    return this.inspect().map((d, i) => {
+      const { b } = this.states[i]!;
+      return this.host.indexReady(b.table, b.index) ? { ...d, dueNow: this.store.countDue(b, now), ready: true } : { ...d, next: null, dueNow: 0, ready: false };
+    });
+  }
+
+  /** `GET due/parked`: up to `limit` parked rows after the id `cursor`, or null: no such binding. */
+  parked(table: string, index: string, cursor: string | null, limit: number): DueParkedPage | null {
+    const st = this.at(table, index);
+    if (!st) return null;
+    const rows = this.store.parked(st.b, cursor, limit + 1, this.host.indexReady(table, index));
+    const more = rows.length > limit;
+    if (more) rows.pop();
+    return { rows, cursor: more ? rows.at(-1)!.id : null };
+  }
+
+  /** `POST due/retry` (in a transaction): how many parked rows it gave back, or null: no such binding. The caller arms. */
+  retry(table: string, index: string, ids: readonly string[] | null): number | null {
+    const st = this.at(table, index);
+    if (!st) return null;
+    const n = this.store.unpark(st.b, ids).length;
+    if (n) this.touched(st);
+    return n;
+  }
+
+  /**
+   * An admin edit of the row `edited` from the Data Browser committed `changes` (in its transaction, §5.4): that row, if
+   * **parked** and written, starts a new episode whatever field changed, because the operator fixed what its handler
+   * choked on. A row a trigger wrote with it stays parked, and a retry or a lease stays, as for any other write
+   * (`onChanges` has already applied the write rules).
+   */
+  operatorWrote(edited: { table: string; id: string }, changes: readonly RowChange[]): void {
+    const { table, id } = edited;
+    if (!changes.some((c) => c.table === table && c.id === id)) return;
+    for (const st of this.byTable.get(table) ?? []) if (this.mayHaveEntries(st) && this.store.unpark(st.b, [id]).length) this.touched(st);
+  }
+
+  /** Parked rows per binding that has any (`due/arm`'s answer): the counts the arm has just read. */
+  parkedCounts(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const st of this.states) {
+      const n = this.host.indexReady(st.b.table, st.b.index) ? this.next(st).parked : 0;
+      if (n) out[st.b.key] = n;
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ `ember dev` (§10)
+
+  private parkedNews(st: BindingState, ids: readonly string[], error: string): void {
+    if (!ids.length || !this.host.dev()) return;
+    const { table, index, fn } = st.b;
+    const which = ids.length === 1 ? `row ${ids[0]} parked` : `${ids.length} rows parked (${ids.slice(0, 3).join(", ")}${ids.length > 3 ? ", ..." : ""})`;
+    this.news.push(`due index ${table}.${index}: ${which} after its last attempt of ${fn}: ${error.split("\n")[0]}. Not delivered again until its due field changes or it is retried (dashboard, or ember due retry)`);
+  }
+
+  /** A batch delivered `ids` at `now`: counted in `ember dev` only. */
+  private countRepeats(st: BindingState, ids: readonly string[], now: number): void {
+    if (!this.host.dev()) return;
+    if (this.repeats.size > REPEATS_ROWS) this.repeats.clear();
+    for (const id of ids) {
+      const k = `${st.b.key} ${id}`;
+      const r = this.repeats.get(k);
+      if (!r || now - r.since >= REPEATS_MS) this.repeats.set(k, { since: now, n: 1 });
+      else if (++r.n === DUE_REPEATS + 1) {
+        this.news.push(`due index ${st.b.table}.${st.b.index}: ${st.b.fn} got row ${id} more than ${DUE_REPEATS} times in a minute: it keeps moving the row to a time already due`);
+      }
+    }
+  }
+
+  /** Prints what committed transactions left to say. */
+  tellDev(): void {
+    if (!this.news.length || this.host.inTransaction()) return;
+    const print = this.host.dev();
+    for (const line of this.news.splice(0)) print?.(line);
   }
 
   // ------------------------------------------------------------------ inspect (§10)
