@@ -158,7 +158,7 @@ async function setup(o: { hash?: string | null } = {}) {
   const versions = { deployed: "v1" as string | null, latest: "v1" as string | null };
   const deploys: Array<{ holder?: string; bundleHash?: string; version?: string }> = [];
   const r2 = { result: "exists" as "exists" | "created" | { unavailable: string } };
-  const flags = { bundle: true };
+  const flags = { bundle: true, deployable: true };
   const sleeps: number[] = [];
   const deps: ReplicasMigrateDeps = {
     exec: reg.exec,
@@ -167,6 +167,9 @@ async function setup(o: { hash?: string | null } = {}) {
     admin: { url: "https://ember-chat-prod.acme.workers.dev", adminToken: "t", fetch: rt.fetchImpl },
     versions: async () => ({ ...versions }),
     bundleSupports: () => flags.bundle,
+    deployable: async () => {
+      if (!flags.deployable) throw new Error("nothing was deployed: ember/auth.config.ts is missing an option");
+    },
     bucket: async () => r2.result,
     deploy: async ({ holder, bundleHash }) => {
       expect((await readDirectoryEnv(reg.exec, P, E))?.op).toBe(holder); // the deploy runs under the migration's lock
@@ -224,6 +227,32 @@ describe("ember replicas migrate, start to finish (§11.3)", () => {
     expect((await x.env()).dir_op).toMatch(/^replicas-migrate:/);
   });
 
+
+  it("a project whose deploy would refuse is refused before the lock while the deploy is ahead, and never past it: writes are paused", async () => {
+    const w = await setup();
+    w.flags.deployable = false;
+    await expect(w.run()).rejects.toThrow(/is missing an option/);
+    expect(w.rt.s.calls).toEqual([]);
+    expect(await w.record()).toBeNull();
+    expect((await w.env()).dir_op).toBeNull();
+    // Paused, with the deploy still to do.
+    w.flags.deployable = true;
+    w.rt.s.failOn = "deploy";
+    await expect(w.run()).rejects.toThrow(/crash at deploy/);
+    w.flags.deployable = false;
+    await expect(w.run({ resume: true })).rejects.toThrow(/is missing an option/);
+    expect(await w.record()).toMatchObject({ step: "paused" });
+    // Deployed, then verified: what is left lifts the pause.
+    for (const [failOn, step] of [["verify", "deployed"], ["resume", "verified"]] as const) {
+      const x = await setup();
+      x.rt.s.failOn = failOn;
+      await expect(x.run()).rejects.toThrow(`crash at ${failOn}`);
+      expect(await x.record()).toMatchObject({ step });
+      x.flags.deployable = false;
+      await x.run({ resume: true });
+      await expectDone(x);
+    }
+  });
 
   it("refuses without --yes and prints the consequences; nothing changes", async () => {
     const w = await setup();

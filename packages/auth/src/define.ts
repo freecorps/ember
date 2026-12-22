@@ -17,6 +17,7 @@ import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
 import { claimsVersionOf, refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
 import { isAuthShardCount } from "./routing.ts";
+import { isMissingPlugin } from "./todo.ts";
 
 // Before auth.config.ts builds its clients (it imports defineAuth first): one that captures `globalThis.fetch` when
 // built, like the Stripe SDK's `createFetchHttpClient()`, then gets the bounded fetch (`ember.fetchTimeoutMs`).
@@ -154,9 +155,9 @@ type HasPlugin<O, Id extends string> = O extends { plugins?: infer P }
       : true
     : false
   : false;
-/** `T` without the JWT registered names (`iss`, `exp`, ...) and `sid`, which `definePayload` drops (`refresh/claims.ts`). */
-type WithoutRegistered<T> = { [K in keyof T as K extends ReservedClaim ? never : K]: T[K] };
-type CustomClaims<O> = O extends { ember?: { claims?: infer F } } ? (F extends (...args: never) => infer R ? WithoutRegistered<Awaited<R>> : {}) : {};
+/** `T` (nothing for a `never`: a `claims` that is, or only throws, a `todo()`) without the JWT registered names (`iss`, `exp`, ...) and `sid`, which `definePayload` drops (`refresh/claims.ts`). */
+type WithoutRegistered<T> = [T] extends [never] ? {} : { [K in keyof T as K extends ReservedClaim ? never : K]: T[K] };
+type CustomClaims<O> = O extends { ember?: { claims?: infer F } } ? ([F] extends [never] ? {} : F extends (...args: never) => infer R ? WithoutRegistered<Awaited<R>> : {}) : {};
 /** The declared names of `T` (not those of an index signature). */
 type KnownKeys<T> = keyof { [K in keyof T as string extends K ? never : number extends K ? never : symbol extends K ? never : K]: 0 };
 /**
@@ -254,7 +255,7 @@ function assertShardable(options: DefineAuthInput): void {
   const refuse = (what: string, why: string) => new Error(`defineAuth: ${what} is not supported with ember.shards > 1 (${why}); see docs/design/auth-sharding.md §8`);
   for (const p of options.plugins ?? []) {
     if (UNSHARDABLE[p.id] !== undefined) throw refuse(`plugin "${p.id}"`, UNSHARDABLE[p.id]!);
-    if (!SHARDABLE.has(p.id)) throw refuse(`plugin "${p.id}"`, "not audited for Auth shards");
+    if (!SHARDABLE.has(p.id) && !isMissingPlugin(p.id)) throw refuse(`plugin "${p.id}"`, "not audited for Auth shards");
     if (p.id === "anonymous" && typeof (p as { options?: { generateRandomEmail?: unknown } }).options?.generateRandomEmail === "function") throw refuse('plugin "anonymous" with a custom generateRandomEmail', "a custom email generator is not audited across Auth shards");
   }
   if ((options as { advanced?: { database?: { generateId?: unknown } } }).advanced?.database?.generateId !== undefined) throw refuse("advanced.database.generateId", "ids carry their Auth shard's tag");
