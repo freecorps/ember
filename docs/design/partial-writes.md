@@ -1,6 +1,6 @@
 # Half-written turns after a memory kill (#493)
 
-Status: **accepted, not implemented.** Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
+Status: **accepted; slice 1 implemented** (`packages/runtime/src/turn-guard.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
 ([`partial-writes-r23.md`](../spikes/remote/partial-writes-r23.md)), both on Cloudflare without Ember, and trials in Ember with
 patches that are not in the repository.
 
@@ -30,7 +30,8 @@ the guard is why is read from the constraint error they ended with.
 | Schedule a job and run it (inserts a row) | 8.13 | 12.13 | **11.13** |
 | Write to a replicated table, in `global:main` | 12 | 20 | to measure |
 
-Statements per small mutation: 2.17 now, 4.17 in slice 1, about 3.2 in slice 2. One row is $1 per million.
+Statements per small mutation: 2.17 now, 4.17 in slice 1, about 3.2 in slice 2. One row is $1 per million. Slice 1 also reads
+4 rows more per transaction that writes. Every boot runs 2 more statements and reads 3 more rows.
 
 No change to the wire protocol, nor to what an acknowledged mutation means.
 
