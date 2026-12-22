@@ -1,13 +1,24 @@
-import { SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { decodeServerMessage, encodeClientMessage, type ClientMessage, type ServerMessage } from "@freecorps/ember-runtime";
 import { expect } from "vitest";
 import { Client, rnd } from "../helpers.ts";
 import { authTablesManifest } from "../../src/codegen.ts";
 import config, { ORIGIN } from "./auth.config.ts";
+import { commandsTo, type CommandsHost } from "./worker.ts";
 
 export { Client, ORIGIN, rnd };
 export const password = "correct horse battery staple";
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** App shard `name`'s Auth commands go to `to`'s Auth shards (without one, to the Worker's own Auth DO): a new instance of it alone. */
+export async function sendCommandsTo(name: string, to?: object) {
+  const id = env.SHARD.idFromName(name);
+  if (to) commandsTo.set(id.toString(), to as CommandsHost);
+  else commandsTo.delete(id.toString());
+  // Only an object that runs can be evicted.
+  await runInDurableObject(env.SHARD.get(id), () => {});
+  await evictDurableObject(env.SHARD.get(id));
+}
 
 /** A browser that signed up with email + password (hashed in the Worker: the test Worker runs `strictHashing`). */
 export async function signedUp(prefix: string, name = "User") {
