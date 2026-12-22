@@ -1049,7 +1049,7 @@ An action reads Better Auth's tables, and writes them with the result in hand. E
   | `team` | `memberCount` |
   | `teamMember` | `membershipKey` |
 
-  `verification.identifier` is there because Better Auth writes tokens into it (`reset-password:<token>`, a magic link's). `twoFactor.userId` is Better Auth's own mark: whether a user has two factors is `user.twoFactorEnabled`.
+  `verification.identifier` is there because Better Auth writes tokens into it (`reset-password:<token>`, a magic link's). **An app's own verification codes go in a table of the app: `verification` belongs to Better Auth.** `twoFactor.userId` is Better Auth's own mark: whether a user has two factors is `user.twoFactorEnabled`.
 - **At `ember.shards` > 1 a read names its shard:** by the row's `id` (one, or a list with `in`), its owner's (`userId`, `organizationId`, `teamId`, `referenceId`), a membership's `userId`, an invitation's `email`, or a unique key (a user's `email`, an organization's `slug`, …). An organization's or a user's shard names its own by itself. Anything else, `findMany([])` from a system shard included, is `CommandNotRoutable`, whose message lists the fields that would route it. `verification` and `jwks` rows are read by `id` only there. An organization's shard names a user by `id` or `email` and a team member by `id` or `teamId`, at one Auth DO too.
 - **A write is applied once per id:**
   - with `opts.key`: as for commands, and in one space with them (the same key on the same shard is the same command, for 31 days);
