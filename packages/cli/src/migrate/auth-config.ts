@@ -5,9 +5,9 @@
 // `defineAuth((env) => ...)`. Better Auth runs in the Auth Durable Object, where there is no Convex ctx.
 //
 // What cannot be carried over never just goes: an option may be the one that keeps strangers out (`disableSignUp`, a hook
-// that refuses). A callback becomes one that throws; any other option becomes `todo("...")` of
-// @freecorps/ember-auth, which throws as soon as a Worker loads the file: `ember codegen` warns and goes on, `ember
-// deploy` refuses. Each is a manual item of the report.
+// that refuses). It becomes `todo("...")` of @freecorps/ember-auth: inside the function for a callback, which throws when
+// Better Auth calls it; in its place for any other option, which throws as soon as a Worker loads the file. `ember
+// codegen` warns about the second kind and goes on, `ember deploy` refuses both. Each is a manual item of the report.
 
 import { posix } from "node:path";
 import ts from "typescript";
@@ -525,8 +525,8 @@ export class AuthConfigWriter {
     const left = "the `convex()` plugin is left out of ember/auth.config.ts (Ember signs the JWT of `ctx.auth` itself)";
     const arg = call.arguments[0] && skipOuter(call.arguments[0]);
     const refuse = (n: ts.Node, what: string) => {
-      if (!this.ember.some((x) => x.startsWith("claims:"))) this.ember.push(`claims: () => {\n      throw new Error(${JSON.stringify(`TODO(ember): port ${what} (${this.name}:${this.a.line(n)})`)});\n    }`);
-      this.manual.push({ node: n, message: `${left}, and ${what} with it: return the claims the app reads from \`ember.claims\` of ember/auth.config.ts. Until then it throws there, so nobody gets a token: a check of a claim that is missing could pass` });
+      if (!this.ember.some((x) => x.startsWith("claims:"))) this.ember.push(`claims: () => {\n      ${this.todo(`${what} (${this.name}:${this.a.line(n)})`, undefined)};\n    }`);
+      this.manual.push({ node: n, message: `${left}, and ${what} with it: return the claims the app reads from \`ember.claims\` of ember/auth.config.ts. Until then a \`todo(…)\` is there: nobody gets a token (a check of a claim that is missing could pass), and \`ember deploy\` refuses` });
     };
     if (!arg) return void this.dropped.push({ node: el, message: left });
     if (!ts.isObjectLiteralExpression(arg) || arg.properties.some((p) => nameOf(p) === undefined)) return refuse(el, "options that are not an inline object");
@@ -683,7 +683,7 @@ export class AuthConfigWriter {
     const p = n.parent;
     return ts.isArrayLiteralExpression(p) ? p.elements : ts.isObjectLiteralExpression(p) ? p.properties : undefined;
   }
-  /** An option (or a plugin) that cannot move: a hook throws when it runs, anything else as the file loads. */
+  /** An option (or a plugin) that cannot move: a `todo()` in the function of a hook, or in the place of anything else. */
   private leaveOut(n: ts.Node, what: string, because?: string): void {
     const why = because ? null : this.blocked(n, { imports: new Map(), decls: new Set() }, new Set());
     const name = ts.isObjectLiteralElementLike(n) ? nameOf(n) : undefined;
@@ -708,13 +708,16 @@ export class AuthConfigWriter {
       if (HOOK.test(this.path(n))) this.e.replace(start, n.end, `${key}async ${this.thrower(n, label)}`);
       else this.e.replace(start, n.end, `${key}${this.todo(label, isPlugin ? "plugin" : this.addsTables(n) ? "tables" : undefined)}`);
     }
-    this.manual.push({ node: n, message: `${what} did not move to ember/auth.config.ts: ${needs}. ${HOOK.test(this.path(n)) ? "It throws there, so what it guards is refused," : "`todo(…)` is in its place, so auth does not load and `ember deploy` refuses,"} until you port it. ${target}` });
+    this.manual.push({ node: n, message: `${what} did not move to ember/auth.config.ts: ${needs}. ${HOOK.test(this.path(n)) ? "A `todo(…)` throws there, which does not refuse all that it guards (an `after` hook runs once the row is written), so `ember deploy` refuses" : "`todo(…)` is in its place, so auth does not load and `ember deploy` refuses,"} until you port it. ${target}` });
   }
-  /** `() => { throw … }` in place of `n`. */
+  /**
+   * `() => { todo(…); }` in place of `n`. Not a plain throw: some callbacks' errors are only logged, or come after what
+   * they guard, so the deploy has to refuse it (`authTodosLeft`).
+   */
   private thrower(n: ts.Node, what: string): string {
     const at = n.getStart(this.sf);
     const pad = this.sf.text.slice(this.sf.text.lastIndexOf("\n", at - 1) + 1).slice(0, this.indentOf(at));
-    return `() => {\n${pad}  throw new Error(${JSON.stringify(`TODO(ember): port ${what}`)});\n${pad}}`;
+    return `() => {\n${pad}  ${this.todo(what, undefined)};\n${pad}}`;
   }
   /** Whether what is missing may add tables or fields: in a plugin, or in an option of `TABLES`. */
   private addsTables(n: ts.Node): boolean {
@@ -803,7 +806,7 @@ export class AuthConfigWriter {
     const from = `${this.name}:${this.a.line(fn)}`;
     this.forget(fn, fn.getStart(this.sf), fn.end);
     this.e.replace(fn.getStart(this.sf), fn.end, `${prefix}${isAsync(fn) ? "async " : ""}${this.thrower(fn, `${path} (${from})`)}`);
-    this.manual.push({ node: fn, message: `the callback \`${path}\` uses ${why ?? "the Convex ctx"}, which ember/auth.config.ts does not have (Better Auth runs in the Auth Durable Object): it throws there until you port it. Use what \`defineAuth((env) => …)\` has: a provider's HTTP API through fetch, or a binding of \`env\`` });
+    this.manual.push({ node: fn, message: `the callback \`${path}\` uses ${why ?? "the Convex ctx"}, which ember/auth.config.ts does not have (Better Auth runs in the Auth Durable Object): a \`todo(…)\` is there, which throws when Better Auth calls it, and \`ember deploy\` refuses until you port it. Use what \`defineAuth((env) => …)\` has: a provider's HTTP API through fetch, or a binding of \`env\`` });
   }
   /** The object the variables are read from. */
   private get vars(): string {
@@ -820,7 +823,7 @@ export class AuthConfigWriter {
         if (name === "NODE_ENV" || (name && /^CONVEX_/.test(name))) {
           this.forget(p, p.getStart(this.sf), p.end);
           this.e.replace(p.getStart(this.sf), p.end, this.todo(`process.env.${name} (${this.name}:${this.a.line(p)})`, this.addsTables(p) ? "tables" : undefined));
-          this.manual.push({ node: p, message: `\`process.env.${name}\` is set by Convex on every deployment, and Ember has no such variable, so an option that depends on it would change silently: write its value in ember/auth.config.ts, or read a variable of your own (\`ember env set\`). It throws there until you do` });
+          this.manual.push({ node: p, message: `\`process.env.${name}\` is set by Convex on every deployment, and Ember has no such variable, so an option that depends on it would change silently: write its value in ember/auth.config.ts, or read a variable of your own (\`ember env set\`). A \`todo(…)\` is in its place, and \`ember deploy\` refuses until you do` });
           return;
         }
         this.usesEnv = true;

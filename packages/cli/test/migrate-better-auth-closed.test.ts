@@ -10,6 +10,9 @@ import { SECRET } from "../src/migrate/better-auth.ts";
 import { NOT_CONVERTED_FILE } from "../src/migrate/auth-compat.ts";
 import type { MigrateResult } from "../src/migrate/index.ts";
 import { app, CONFIG, found, HEAD, inAction, inQuery, load, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
+import { refuseAuthTodos } from "../src/auth-todo.ts";
+import { buildWorker } from "../src/build.ts";
+import { projectFrom, type EmberConfigFile } from "../src/config.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -94,6 +97,35 @@ describe("options on the way to betterAuth()", () => {
     expect(manual(r, "auth-config")).toHaveLength(3);
   }, 60_000);
 
+  it("what a callback did is refused by the deploy: a throw there comes too late, or is only logged", async () => {
+    const dir = project("codegen-callbacks");
+    mkdirSync(join(dir, "convex"));
+    writeFileSync(join(dir, "convex", "schema.ts"), 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n');
+    writeFileSync(join(dir, "convex", "convex.config.ts"), CONFIG);
+    const uses = "await ctx.runQuery(null as never);";
+    const callbacks = `emailAndPassword: { enabled: true, onPasswordReset: async () => { ${uses} } },
+    emailVerification: { sendOnSignUp: true, sendVerificationEmail: async () => { ${uses} } },
+    databaseHooks: { user: { create: { after: async () => { ${uses} }, before: async () => { if (process.env.NODE_ENV === "test") throw new Error("no"); } } } },`;
+    writeFileSync(join(dir, "convex", "auth.ts"), setup().replace("emailAndPassword: { enabled: true },", callbacks));
+    const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
+    expect(manual(r, "auth-config")).toHaveLength(4);
+    for (const m of manual(r, "auth-config")) expect(m).toMatch(/`todo\(…\)`.*`ember deploy` refuses/);
+    // Codegen runs none of them, and says nothing of them.
+    const v = await verify(join(dir, "ember"), false);
+    expect(v.codegenError).toBeUndefined();
+    expect(v.codegenWarnings.filter((w) => w.includes("is missing"))).toEqual([]);
+    const app = projectFrom(dir, { project: "migrated", compatibilityDate: "2026-01-01", functionsDir: "ember", environments: {} } as unknown as EmberConfigFile);
+    const left = (await buildWorker(app)).authTodosLeft;
+    const lines = config(r).split("\n");
+    expect(left?.map((p) => lines[Number(p.split(":")[1]) - 1]!.trim())).toEqual([
+      expect.stringMatching(/^todo\("emailAndPassword\.onPasswordReset/),
+      expect.stringMatching(/^todo\("emailVerification\.sendVerificationEmail/),
+      expect.stringMatching(/todo\("databaseHooks\.user\.create\.after|todo\("process\.env\.NODE_ENV/),
+      expect.stringMatching(/todo\("databaseHooks\.user\.create\.after|todo\("process\.env\.NODE_ENV/),
+    ]);
+    expect(() => refuseAuthTodos(undefined, left)).toThrow(/^nothing was deployed/);
+  }, 60_000);
+
   it("a constant that changes after it is made is not copied as it was", async () => {
     const r = factory(LITERAL.replace("plugins:", "trustedOrigins: origins, plugins:"), undefined, 'const origins = ["https://a.test"];\norigins.pop();\n');
     expect(manual(r, "auth-config")).toEqual([expect.stringMatching(/`trustedOrigins` did not move.*`origins`, which changes after it is made/)]);
@@ -116,9 +148,9 @@ describe("options on the way to betterAuth()", () => {
   it("a hook that cannot move refuses; an option that cannot move stops the load; appName is left out", async () => {
     const more = "const inviteOnly = (ctx: GenericCtx<DataModel>) => async () => { await ctx.runQuery(null as never); };\n";
     const hook = factory(LITERAL.replace("plugins:", "databaseHooks: { user: { create: { before: inviteOnly(ctx) } } }, plugins:"), undefined, more);
-    expect(manual(hook, "auth-config")).toEqual([expect.stringMatching(/`databaseHooks\.user\.create\.before` did not move.*It throws there/)]);
+    expect(manual(hook, "auth-config")).toEqual([expect.stringMatching(/`databaseHooks\.user\.create\.before` did not move.*`todo\(…\)` throws there.*`ember deploy` refuses/)]);
     const options = await load(config(hook));
-    await expect((options.databaseHooks!.user!.create!.before as () => Promise<unknown>)()).rejects.toThrow(/port databaseHooks\.user\.create\.before/);
+    await expect((options.databaseHooks!.user!.create!.before as () => Promise<unknown>)()).rejects.toThrow(/is missing databaseHooks\.user\.create\.before/);
 
     const option = factory(LITERAL.replace("emailAndPassword: { enabled: true }", "emailAndPassword: { enabled: true, disableSignUp: closed(ctx) }"), undefined, "const closed = (ctx: GenericCtx<DataModel>) => !ctx;\n");
     expect(manual(option, "auth-config")).toEqual([expect.stringMatching(/`emailAndPassword\.disableSignUp` did not move.*`ember deploy` refuses/)]);
