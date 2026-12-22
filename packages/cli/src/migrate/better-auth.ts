@@ -237,6 +237,10 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     for (const sf of this.sources) if (sf.text.includes("better-auth")) this.detect(sf);
   }
 
+  /** Better Auth's options object, when it was found. */
+  get optionsNode(): ts.ObjectLiteralExpression | undefined {
+    return this.options?.node;
+  }
   /** The app uses the component. */
   get active(): boolean {
     return this.clients.length > 0 || this.names.size > 0;

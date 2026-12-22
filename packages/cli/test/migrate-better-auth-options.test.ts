@@ -1,7 +1,7 @@
 // `ember migrate convex` on Better Auth (#238): which code makes the options and which only runs an instance made of
 // them, the environment read by the modules the options use, and what those options may hold that Ember refuses.
 import { rmSync } from "node:fs";
-import { codegenOptions, INJECTED_OPTIONS } from "@freecorps/ember-auth";
+import { codegenOptions, INJECTED_OPTIONS, RESERVED_AUTH_TABLES } from "@freecorps/ember-auth";
 import { afterAll, describe, expect, it } from "vitest";
 import type { MigrateResult } from "../src/migrate/index.ts";
 import { CONFIG, load, ROOT, snippet } from "./better-auth-app.ts";
@@ -289,5 +289,30 @@ describe("what is missing is a `todo()` of @freecorps/ember-auth that says wheth
     expect(config(own)).toContain('import { defineAuth, todo as emberTodo } from "@freecorps/ember-auth";');
     await expect(load(config(own))).rejects.toThrow(/is missing process\.env\.NODE_ENV/);
     expect(config(files(OPTIONS + CREATE))).toContain('import { defineAuth } from "@freecorps/ember-auth";');
+  });
+});
+
+describe("a table of the app named like one of Better Auth's", () => {
+  const schema = (tables: string, before = "") => ({ "schema.ts": `import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\n${before}export default defineSchema({\n${tables}\n});\n` });
+  const table = "defineTable({ name: v.string() })";
+  const reserved = (r: MigrateResult) => r.findings.filter((f) => f.code === "reserved-table").map((f) => `${f.severity} ${f.file}:${f.line} ${/`(\w+)`/.exec(f.message)![1]}`);
+
+  it("is a manual item that names the way out, by the list codegen checks", () => {
+    const r = files(OPTIONS + CREATE, schema(`  member: ${table},\n  notes: ${table},\n  ...billing,`, `const subscription = ${table};\nconst billing = { subscription, invoices: ${table} };\n`));
+    expect(reserved(r)).toEqual(["manual schema.ts:4 subscription", "manual schema.ts:6 member"]);
+    expect(manual(r, "reserved-table")[0]).toMatch(/Rename the table and its uses .*rows need the new name too: `ember import convex`/);
+    // Not renamed.
+    expect(r.outputs["schema.ts"] ?? "").not.toMatch(/members?_|appMember/);
+    for (const name of RESERVED_AUTH_TABLES) expect(reserved(files(OPTIONS + CREATE, schema(`  ${name}: ${table},`))), name).toHaveLength(1);
+  });
+
+  it("a name the options give one of its tables", () => {
+    const r = files(OPTIONS.replace("emailAndPassword", 'user: { modelName: "people" }, emailAndPassword') + CREATE, schema(`  people: ${table},\n  persons: ${table},`));
+    expect(reserved(r)).toEqual(["manual schema.ts:4 people"]);
+  });
+
+  it("negative: other names, a model's name inside a table, and an app without Better Auth", () => {
+    expect(reserved(files(OPTIONS + CREATE, schema(`  members: ${table},\n  notes: defineTable({ member: v.object({ user: v.string() }) }).index("session", ["member"]),`)))).toEqual([]);
+    expect(reserved(snippet(schema(`  member: ${table},\n  user: ${table},`)))).toEqual([]);
   });
 });

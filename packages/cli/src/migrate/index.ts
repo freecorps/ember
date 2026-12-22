@@ -18,6 +18,7 @@ import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvex
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { outsideModules, rebased } from "./outside.ts";
 import { renderReport } from "./report.ts";
+import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState } from "./rewrite.ts";
@@ -216,6 +217,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const routes = new Routes(a, (fn) => auth.isHandler(fn));
   auth.leftOut = (n) => routes.has(n);
   auth.plan();
+  if (auth.active) reportReservedTables(a, auth.optionsNode);
 
   const errorsModule = free("errors");
   const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], auth, routes };
