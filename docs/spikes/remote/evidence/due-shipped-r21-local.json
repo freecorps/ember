@@ -1,0 +1,395 @@
+{
+ "mode": "local",
+ "startedAt": "2026-12-22T03:17:46.265Z",
+ "worker": "ember-bench-due-7c7f7f-run",
+ "checks": [
+  {
+   "q": "3 (throw)",
+   "rule": "the killer parks after 2 charged attempts, with the crash as its error",
+   "ok": true,
+   "got": [
+    {
+     "id": "killers_01MADW2KVP04BT8PP5XGQW3XFV",
+     "due": 1797909468469,
+     "attempts": 2,
+     "lastError": "Error: the local stand-in for a kill",
+     "parkedAt": 1797909469487
+    }
+   ]
+  },
+  {
+   "q": "3 (throw)",
+   "rule": "the three other rows of its batch are delivered once",
+   "ok": true,
+   "got": [
+    1,
+    1,
+    1
+   ]
+  },
+  {
+   "q": "3 (throw)",
+   "rule": "the other binding: its healthy row is delivered once and does not park",
+   "ok": true,
+   "got": {
+    "delivered": 1
+   }
+  },
+  {
+   "q": "3 (throw)",
+   "rule": "the other binding: no crash is charged (a row always left due parks after exactly 2 committed deliveries)",
+   "ok": true,
+   "got": {
+    "delivered": 2,
+    "parkedBy": [
+     {
+      "id": "bystander_01MADW2KVP01W5WQT3A7F8F9ZS",
+      "due": 1797909468469,
+      "attempts": 2,
+      "lastError": "left due",
+      "parkedAt": 1797909469476
+     }
+    ]
+   }
+  },
+  {
+   "q": "1",
+   "rule": "every one of 10000 rows delivered exactly once, none left due",
+   "ok": true,
+   "got": {
+    "rows": 10000,
+    "once": 10000
+   }
+  },
+  {
+   "q": "1",
+   "rule": "100 batches of 100",
+   "ok": true,
+   "got": {
+    "batches": 100
+   }
+  },
+  {
+   "q": "1",
+   "rule": "one batch per turn, the alarm re-armed between: every batch has its own clock, and the driver sent nothing",
+   "ok": true,
+   "got": {
+    "distinct": 100,
+    "requests": 0
+   }
+  },
+  {
+   "q": "1",
+   "rule": "nothing is left retrying, parked or due",
+   "ok": true,
+   "got": {
+    "retrying": 0,
+    "parked": 0,
+    "dueNow": 0,
+    "next": null
+   }
+  },
+  {
+   "q": "4",
+   "rule": "the row is delivered once",
+   "ok": true,
+   "got": {
+    "deliveries": 1,
+    "otherTurns": 1,
+    "leaseMs": 5010
+   }
+  },
+  {
+   "q": "4",
+   "rule": "it is leased meanwhile, and has no entry after",
+   "ok": true,
+   "got": {
+    "mid": 1,
+    "after": 0
+   }
+  },
+  {
+   "q": "2",
+   "rule": "the row is delivered 5 times (the default maxAttempts), then parks",
+   "ok": true,
+   "got": {
+    "deliveries": 5,
+    "attempts": 5
+   }
+  },
+  {
+   "q": "2",
+   "rule": "nothing fires in the 5 s after: no due time, the stored alarm unchanged and another subsystem's, no function run by any alarm",
+   "ok": true,
+   "got": {
+    "next": null,
+    "alarm": {
+     "alarm": 1797913066997,
+     "others": {
+      "hourly": 1797913066997
+     }
+    },
+    "alarmsOfAnyShard": 0
+   }
+  },
+  {
+   "q": "5",
+   "rule": "the idle shard's 5 rows, due before the binding existed, are delivered before any request of the driver",
+   "ok": true,
+   "got": {
+    "delivered": 5,
+    "requests": 0
+   }
+  },
+  {
+   "q": "5",
+   "rule": "the shard with nothing due has no due time, and its stored alarm, if any, is another subsystem's",
+   "ok": true,
+   "got": {
+    "alarm": 1797910642256,
+    "others": {
+     "hourly": 1797913066968,
+     "report": 1797910642256
+    },
+    "next": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ]
+   }
+  }
+ ],
+ "invalid": [],
+ "q3_throw": {
+  "extraMinutes": 0,
+  "calls": [
+   {
+    "fn": "stand",
+    "n": 2,
+    "afterDueMs": 3
+   },
+   {
+    "fn": "kill",
+    "n": 2,
+    "afterDueMs": 8
+   },
+   {
+    "fn": "kill",
+    "n": 1,
+    "afterDueMs": 18
+   },
+   {
+    "fn": "stand",
+    "n": 1,
+    "afterDueMs": 1007
+   }
+  ],
+  "parkedKillers": [
+   {
+    "id": "killers_01MADW2KVP04BT8PP5XGQW3XFV",
+    "due": 1797909468469,
+    "attempts": 2,
+    "lastError": "Error: the local stand-in for a kill",
+    "parkedAt": 1797909469487
+   }
+  ],
+  "parkedBy": [
+   {
+    "id": "bystander_01MADW2KVP01W5WQT3A7F8F9ZS",
+    "due": 1797909468469,
+    "attempts": 2,
+    "lastError": "left due",
+    "parkedAt": 1797909469476
+   }
+  ],
+  "deaths": [],
+  "due": [
+   {
+    "table": "bystander",
+    "index": "by_at",
+    "fn": "bench:stand",
+    "binding": "bystander.by_at#e22748a8",
+    "next": null,
+    "retrying": 0,
+    "leased": 0,
+    "parked": 1,
+    "halted": false,
+    "deferredUntil": null,
+    "delivered": 3,
+    "leftDue": 2,
+    "threw": 0,
+    "bisected": 0,
+    "dueNow": 0,
+    "ready": true
+   },
+   {
+    "table": "killers",
+    "index": "by_at",
+    "fn": "bench:kill",
+    "binding": "killers.by_at#e22748a8",
+    "next": null,
+    "retrying": 0,
+    "leased": 0,
+    "parked": 1,
+    "halted": false,
+    "deferredUntil": null,
+    "delivered": 3,
+    "leftDue": 0,
+    "threw": 4,
+    "bisected": 2,
+    "dueNow": 0,
+    "ready": true
+   }
+  ]
+ },
+ "q1": {
+  "rows": 10000,
+  "firstBatchAfterDueMs": 7,
+  "wallMs": 516,
+  "gapMs": {
+   "p50": 5,
+   "p95": 7,
+   "max": 13
+  },
+  "tailShardAlarms": null,
+  "due": {
+   "table": "drain",
+   "index": "by_at",
+   "fn": "bench:drain",
+   "binding": "drain.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 0,
+   "parked": 0,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 10000,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  }
+ },
+ "q4": {
+  "leaseMs": 5010,
+  "deliveries": 1,
+  "otherTurnsMeanwhile": 1,
+  "mid": {
+   "table": "leased",
+   "index": "by_at",
+   "fn": "bench:lease",
+   "binding": "leased.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 1,
+   "parked": 0,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 1,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  },
+  "after": {
+   "table": "leased",
+   "index": "by_at",
+   "fn": "bench:lease",
+   "binding": "leased.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 0,
+   "parked": 0,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 1,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  }
+ },
+ "q2": {
+  "deliveriesAfterDueMs": [
+   3,
+   1006,
+   3008,
+   7011,
+   15017
+  ],
+  "parked": [
+   {
+    "id": "stubborn_01MADW2KVN00YQ96ETDDE7TZAA",
+    "due": 1797909468969,
+    "attempts": 5,
+    "lastError": "left due",
+    "parkedAt": 1797909483986
+   }
+  ],
+  "before": {
+   "alarm": 1797913066997,
+   "others": {
+    "hourly": 1797913066997
+   }
+  },
+  "after": {
+   "alarm": 1797913066997,
+   "others": {
+    "hourly": 1797913066997
+   }
+  },
+  "quietMs": 5001,
+  "requestsInQuiet": 0,
+  "alarmsOfAnyShardInQuiet": null,
+  "tailEventsAfterQuiet": null,
+  "due": {
+   "table": "stubborn",
+   "index": "by_at",
+   "fn": "bench:leave",
+   "binding": "stubborn.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 0,
+   "parked": 1,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 0,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  }
+ },
+ "q5": {
+  "deployMs": 264,
+  "report": null,
+  "lateDoneAfterDeployStartMs": [
+   260,
+   260,
+   260,
+   260,
+   260
+  ],
+  "empty": {
+   "alarm": 1797910642256,
+   "others": {
+    "hourly": 1797913066968,
+    "report": 1797910642256
+   }
+  }
+ },
+ "rowsWritten": {
+  "org:throw": 162,
+  "org:drain": 40600,
+  "org:lease": 387,
+  "org:park": 0
+ }
+}
