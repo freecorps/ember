@@ -396,7 +396,7 @@ describe("routes on a path Ember serves itself", () => {
   });
 
   it.each([
-    ["inline", 'http.route({ pathPrefix: "/api/auth/", method: "POST", handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n'],
+    ["inline", ["GET", "POST"].map((m) => `http.route({ pathPrefix: "/api/auth/", method: "${m}", handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n`).join("")],
     ["held by a constant, for two methods", 'const handler = httpAction(async (ctx, request) => {\n  const auth = createAuth(ctx);\n  const response = await auth.handler(request);\n  return response;\n});\nhttp.route({ pathPrefix: "/api/auth/", method: "GET", handler });\nhttp.route({ pathPrefix: "/api/auth/", method: "POST", handler: handler });\n'],
     ["in a loop", 'for (const method of ["GET", "POST"] as const) http.route({ pathPrefix: "/api/auth/", method, handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n'],
   ])("Better Auth's own handler goes, as registerRoutes does: %s", (_, body) => {

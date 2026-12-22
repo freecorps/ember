@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EMBER_PLUGINS } from "../src/migrate/auth-config.ts";
 import { AUTO_INDEXES } from "../src/migrate/better-auth.ts";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
-import { app, AUTH, CONFIG, found, HEAD, inAction, inQuery, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
+import { app, AUTH, CONFIG, found, HEAD, HTTP, inAction, inQuery, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/convex-better-auth/convex", import.meta.url));
 const EXPECTED = fileURLToPath(new URL("./fixtures/convex-better-auth/expected", import.meta.url));
@@ -674,6 +674,7 @@ it("the kept trigger handlers fit ember/triggers.ts exactly as the report says",
   const dir = project("triggers");
   const files = {
     "convex.config.ts": CONFIG,
+    "http.ts": HTTP,
     "schema.ts": 'import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ profiles: defineTable({ userId: v.string() }), left: defineTable({ userId: v.string() }) });\n',
     "auth.ts": setup({
       client: `{ authFunctions, triggers: {

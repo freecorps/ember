@@ -9,7 +9,7 @@ import { HIDDEN_FIELDS } from "../../auth/src/hidden.ts";
 import { SECRET } from "../src/migrate/better-auth.ts";
 import { NOT_CONVERTED_FILE } from "../src/migrate/auth-compat.ts";
 import type { MigrateResult } from "../src/migrate/index.ts";
-import { app, CONFIG, found, HEAD, inAction, inQuery, load, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
+import { app, CONFIG, found, HEAD, HTTP, inAction, inQuery, load, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
 import { refuseAuthTodos } from "../src/auth-todo.ts";
 import { buildWorker } from "../src/build.ts";
 import { projectFrom, type EmberConfigFile } from "../src/config.ts";
@@ -99,6 +99,7 @@ describe("options on the way to betterAuth()", () => {
     mkdirSync(join(dir, "convex"));
     writeFileSync(join(dir, "convex", "schema.ts"), 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n');
     writeFileSync(join(dir, "convex", "convex.config.ts"), CONFIG);
+    writeFileSync(join(dir, "convex", "http.ts"), HTTP);
     writeFileSync(join(dir, "convex", "auth.ts"), setup().replace("betterAuth({", "betterAuth({ ...hardening,").replace("export const createAuth", "const hardening = Object.assign({}, { emailAndPassword: { enabled: false } });\nexport const createAuth"));
     const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
     expect(manual(r, "auth-config")).toEqual([expect.stringMatching(/`\.\.\.hardening` did not move/)]);
@@ -113,6 +114,7 @@ describe("options on the way to betterAuth()", () => {
     mkdirSync(join(dir, "convex"));
     writeFileSync(join(dir, "convex", "schema.ts"), 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n');
     writeFileSync(join(dir, "convex", "convex.config.ts"), CONFIG);
+    writeFileSync(join(dir, "convex", "http.ts"), HTTP);
     writeFileSync(join(dir, "convex", "auth.ts"), setup().replace("betterAuth({", 'betterAuth({ emailVerification: { sendOnSignUp: process.env.NODE_ENV === "test" },').replace("plugins: [", "plugins: [made(1), made(2), ").replace("export const createAuth", "declare function made(n: number): never;\nexport const createAuth"));
     const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
     const v = await verify(join(dir, "ember"), false);
@@ -131,6 +133,7 @@ describe("options on the way to betterAuth()", () => {
     const callbacks = `emailAndPassword: { enabled: true, onPasswordReset: async () => { ${uses} } },
     emailVerification: { sendOnSignUp: true, sendVerificationEmail: async () => { ${uses} } },
     databaseHooks: { user: { create: { after: async () => { ${uses} }, before: async () => { if (process.env.NODE_ENV === "test") throw new Error("no"); } } } },`;
+    writeFileSync(join(dir, "convex", "http.ts"), HTTP);
     writeFileSync(join(dir, "convex", "auth.ts"), setup().replace("emailAndPassword: { enabled: true },", callbacks));
     const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
     expect(manual(r, "auth-config")).toHaveLength(4);
@@ -385,6 +388,7 @@ describe("the generated helpers", () => {
     const dir = project("claims");
     const files = {
       "convex.config.ts": CONFIG,
+      "http.ts": HTTP,
       "schema.ts": 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n',
       "auth.ts": setup({ plugins: "" }).replace("magicLink, organization", "magicLink").replace("import { magicLink } from \"better-auth/plugins\";\n", ""),
       "a.ts": `${HEAD.replace("action, mutation, query, type ActionCtx, type MutationCtx, type QueryCtx", "action, query").replace(", createAuth", "").replace('import { components } from "./_generated/api";\nimport { v } from "convex/values";\n', "")}export const f = query({ args: {}, handler: async (ctx) => { const t = await authComponent.getAnyUserById(ctx, "x"); if (!t) throw new Error("no"); return "passed"; } });

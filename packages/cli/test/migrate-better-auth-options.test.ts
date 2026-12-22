@@ -113,7 +113,7 @@ export const createAuth = (ctx: GenericCtx<DataModel>) => {
 ${CREATE}`);
     const items = manual(r, "auth-config");
     expect(items).toHaveLength(1);
-    expect(items[0]).toMatch(/^\d statements of `createAuthOptions` that run before Better Auth gets its options \(line \d+: .*allowed\.add\("b\.test"\);`; line \d+: `if \(allowed\.size > 1\)/);
+    expect(items[0]).toMatch(/^\d statements of `createAuthOptions` that run before Better Auth gets its options \(line \d+: .*allowed\.add\("…"\);`; line \d+: `if \(allowed\.size > 1\)/);
     expect(config(r).match(/\n {2}void todo\(/g)).toHaveLength(1);
   });
 });

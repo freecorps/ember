@@ -10,7 +10,7 @@ import { loadProject, type Project } from "../src/config.ts";
 import { init } from "../src/init.ts";
 import { startLocal } from "../src/local.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
-import { CONFIG } from "./better-auth-app.ts";
+import { CONFIG, HTTP } from "./better-auth-app.ts";
 import { cleanup, TMP } from "./helpers.ts";
 
 const SETTINGS = `import { env } from "../_generated/server";
@@ -41,7 +41,7 @@ beforeAll(async () => {
   project = loadProject(dir);
   const src = join(dir, "convex");
   mkdirSync(join(src, "lib"), { recursive: true });
-  for (const [f, text] of Object.entries({ "convex.config.ts": CONFIG, "auth.ts": AUTH, "lib/settings.ts": SETTINGS })) writeFileSync(join(src, f), text);
+  for (const [f, text] of Object.entries({ "convex.config.ts": CONFIG, "auth.ts": AUTH, "http.ts": HTTP, "lib/settings.ts": SETTINGS })) writeFileSync(join(src, f), text);
   const r = migrateConvex({ src, out: join(dir, "converted") });
   expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
   mkdirSync(join(project.dir, "lib"), { recursive: true });
