@@ -47,6 +47,7 @@ import {
   setEnvSource,
   type EnvSource,
   replicatedTablesOf,
+  syncRun,
   REPLICATED_SOURCE,
   shardKindOf,
   withReplicas,
@@ -882,7 +883,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         visibility: "internal",
         args: { kind: "object", fields: {} },
         handler: (ctx: MutationCtx) => {
-          const out = fn(ctx);
+          // A run of its own: when `syncValue` refused a Promise in it, it throws here, and there is nothing pending.
+          const out = syncRun("mutation", "t.run", () => fn(ctx));
           if (out && typeof (out as { then?: unknown }).then === "function") {
             pending = out as unknown as PromiseLike<unknown>;
             return undefined;

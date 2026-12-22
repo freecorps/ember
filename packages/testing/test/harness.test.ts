@@ -585,4 +585,25 @@ describe("syncValue in actions", () => {
     expect(log).toHaveBeenCalledTimes(2);
     log.mockRestore();
   });
+
+  it("t.run: a refusal that an async callback ignores fails it, and nothing it wrote before is kept", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }) } });
+    using t = emberTest({ schema, modules: {} });
+    const unhandled: unknown[] = [];
+    const seen = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", seen);
+    const refusedRun = t.run(async (ctx) => {
+      ctx.db.insert("books", { title: "early" });
+      try {
+        syncValue(Promise.resolve(1));
+      } catch {}
+      await Promise.resolve();
+      throw new Error("late");
+    });
+    await expect(refusedRun).rejects.toMatchObject({ code: "AsyncHandler", message: expect.stringContaining("in mutation t.run") });
+    await new Promise((r) => setTimeout(r, 0));
+    process.off("unhandledRejection", seen);
+    expect(unhandled).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("books").collect())).toEqual([]);
+  });
 });

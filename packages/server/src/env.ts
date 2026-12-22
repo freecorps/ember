@@ -37,7 +37,7 @@ interface EnvState {
   /** Codegen evaluating the app's code (`setEnvSource(..., { placeholders: true })`): unset vars read as placeholders. */
   placeholders: boolean;
   /** The kind of the query or mutation running now (synchronously), or null; `fn` its name. */
-  section: "query" | "mutation" | null;
+  section: "query" | "authorize" | "mutation" | null;
   fn: string;
 }
 
@@ -72,7 +72,7 @@ export function setEnvSource(source: (() => Record<string, unknown>) | null, opt
  * `publicEnv` var, and a Promise that `syncValue` refused inside it fails it (sync-value.ts). Nested sections
  * (`ctx.runQuery`, `ctx.runMutation`) restore the outer one.
  */
-export function deterministicSection<R>(kind: "query" | "mutation", fn: string, run: () => R): R {
+export function deterministicSection<R>(kind: "query" | "authorize" | "mutation", fn: string, run: () => R): R {
   const outerKind = state.section;
   const outerFn = state.fn;
   state.section = kind;
