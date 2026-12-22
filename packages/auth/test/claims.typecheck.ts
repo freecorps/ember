@@ -2,7 +2,7 @@
 // `tsc -b`, never run.
 import type { BetterAuthPlugin } from "better-auth";
 import { organization } from "better-auth/plugins";
-import { defineAuth, type ClaimsOf, type SessionClaims } from "../src/index.ts";
+import { defineAuth, todo, type ClaimsOf, type SessionClaims } from "../src/index.ts";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 const assert = <T extends true>() => {};
@@ -28,6 +28,18 @@ assert<Equal<Full["email"], string>>();
 const factory = defineAuth(() => ({ ember: { claims: async () => ({ tenant: "t" as string }) } }));
 assert<Equal<keyof ClaimsOf<typeof factory>, "sid" | "email" | "name" | "emailVerified" | "tenant">>();
 assert<Equal<ClaimsOf<typeof factory>["tenant"], string | undefined>>();
+
+// Options still missing (`todo()`, a `never`): the claims are those of what is there.
+const missing = defineAuth({ ember: { claims: todo("ember.claims") } });
+assert<Equal<ClaimsOf<typeof missing>, Session>>();
+const missingInside = defineAuth({ ember: { claims: () => { todo("ember.claims"); } } });
+assert<Equal<ClaimsOf<typeof missingInside>, Session>>();
+const missingAsync = defineAuth({ ember: { claims: async () => { todo("ember.claims"); } } });
+assert<Equal<ClaimsOf<typeof missingAsync>, Session>>();
+const missingFactory = defineAuth(() => ({ plugins: [organization(), todo("a plugin", "plugin")], ember: { claims: todo("ember.claims") } }));
+assert<Equal<keyof ClaimsOf<typeof missingFactory>, keyof Session | "org">>();
+const missingBlock = defineAuth({ emailAndPassword: todo("emailAndPassword"), ember: todo("ember") });
+assert<Equal<ClaimsOf<typeof missingBlock>, Session>>();
 
 // Something that is not a defineAuth value: the session claims.
 assert<Equal<ClaimsOf<{ emailAndPassword: { enabled: true } }>, SessionClaims>>();
