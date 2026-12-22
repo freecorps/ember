@@ -4,13 +4,12 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { isEmberAuthConfig, resolveAuthConfig, type EmberAuthConfig } from "@freecorps/ember-auth";
 import { afterAll, describe, expect, it } from "vitest";
 import { HIDDEN_FIELDS } from "../../auth/src/hidden.ts";
 import { SECRET } from "../src/migrate/better-auth.ts";
 import { NOT_CONVERTED_FILE } from "../src/migrate/auth-compat.ts";
 import type { MigrateResult } from "../src/migrate/index.ts";
-import { app, CONFIG, found, HEAD, inAction, inQuery, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
+import { app, CONFIG, found, HEAD, inAction, inQuery, load, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -33,20 +32,6 @@ export const createAuth = (ctx: GenericCtx<DataModel>) => ${create};
 `,
   });
 const LITERAL = "({ database: authComponent.adapter(ctx), emailAndPassword: { enabled: true }, plugins: [organization(), convex()] })";
-/** Runs a generated auth.config.ts that imports only ember-auth. */
-let n = 0;
-async function load(text: string, env: Record<string, string> = {}, more: Record<string, string> = {}): Promise<EmberAuthConfig> {
-  const dir = project(`load${n++}`);
-  for (const [f, content] of Object.entries(more)) {
-    mkdirSync(join(dir, f, ".."), { recursive: true });
-    writeFileSync(join(dir, f), content);
-  }
-  writeFileSync(join(dir, "auth.config.ts"), text);
-  const mod = (await import(pathToFileURL(join(dir, "auth.config.ts")).href)) as { default: EmberAuthConfig };
-  expect(isEmberAuthConfig(mod.default)).toBe(true);
-  return resolveAuthConfig(mod.default, env) as EmberAuthConfig;
-}
-
 describe("options on the way to betterAuth()", () => {
   it("carried whole: constants, a wrapper that only returns them, the function form", async () => {
     for (const r of [

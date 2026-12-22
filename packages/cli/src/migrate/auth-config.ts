@@ -39,6 +39,8 @@ export interface AuthConfigResult {
   manual: AuthConfigNote[];
   /** What Ember does itself. */
   dropped: AuthConfigNote[];
+  /** Left out, with something of its own in its place that is not quite the same. */
+  review: AuthConfigNote[];
   /** Whether `n` is inside code the output replaced or left out (an option Ember sets, a callback that throws). */
   replaced: (n: ts.Node) => boolean;
   /** Statements of the options' own functions the output has. */
@@ -186,6 +188,15 @@ interface Plugins {
   calls: Map<string, ts.CallExpression>;
 }
 
+/** What a plugin of the list is, once followed to what makes it. */
+interface MadePlugin {
+  /** The call of a package that makes it (`organization({ … })`); undefined for the app's own, or one of several. */
+  call?: ts.CallExpression;
+  /** What changes it after it is made, or adds to it. */
+  changes: ts.Node[];
+}
+const PLUGIN_PACKAGE = /better-auth|ember-auth/;
+
 /** Object or array literals an expression may be (`x ? { a } : {}`, a `const` that holds one), or null when not known. */
 export function literalsOf<T extends ts.ObjectLiteralExpression | ts.ArrayLiteralExpression>(a: Analysis, e: ts.Expression, is: (n: ts.Node) => n is T, depth = 0): T[] | null {
   const x = skipOuter(e);
@@ -207,6 +218,23 @@ export function literalsOf<T extends ts.ObjectLiteralExpression | ts.ArrayLitera
   return init ? all(init) : null;
 }
 
+/** What `ember.jwtTtl` takes of what `expirationTime` does. */
+const DURATION = /^\d+ ?(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)$/i;
+
+/** What a function returns: each `return`'s expression. */
+export function returned(fn: FnNode): ts.Expression[] {
+  if (!fn.body) return [];
+  if (!ts.isBlock(fn.body)) return [fn.body];
+  const out: ts.Expression[] = [];
+  const visit = (n: ts.Node): void => {
+    if (isFnNode(n)) return;
+    if (ts.isReturnStatement(n) && n.expression) out.push(n.expression);
+    ts.forEachChild(n, visit);
+  };
+  visit(fn.body);
+  return out;
+}
+
 export class AuthConfigWriter {
   private readonly a: Analysis;
   private readonly sf: ts.SourceFile;
@@ -224,6 +252,10 @@ export class AuthConfigWriter {
   private readonly out = new Set<ts.Node>();
   /** What the file throws for when it loads. */
   private readonly closed: string[] = [];
+  /** What was left out and changes what others see (a review finding). */
+  private readonly review: AuthConfigNote[] = [];
+  /** The lifetime `jwt()` gives its tokens. */
+  private jwtTtl: { node: ts.Node; text: string } | undefined;
   /** `ember` settings that replace options of Convex's own plugin. */
   private readonly ember: string[] = [];
   private readonly plugins: Plugins = { organization: false, unknown: [], teams: false, roles: false, calls: new Map() };
@@ -250,6 +282,14 @@ export class AuthConfigWriter {
 
   write(options: ts.ObjectLiteralExpression): AuthConfigResult {
     this.topLevel(options);
+    if (this.jwtTtl) {
+      const other = this.ember.find((x) => x.startsWith("jwtTtl:"));
+      if (!other) this.ember.push(`jwtTtl: ${JSON.stringify(this.jwtTtl.text)}`);
+      else if (other !== `jwtTtl: ${JSON.stringify(this.jwtTtl.text)}`) {
+        this.closed.push(`one lifetime for the tokens (${this.name}:${this.a.line(this.jwtTtl.node)})`);
+        this.manual.push({ node: this.jwtTtl.node, message: `the \`jwt()\` and \`convex()\` plugins give their tokens different lifetimes, and Ember signs both with one, \`ember.jwtTtl\`: choose it in ember/auth.config.ts, which throws until you do` });
+      }
+    }
     return {
       organization: this.plugins.organization,
       teams: this.plugins.teams,
@@ -259,6 +299,7 @@ export class AuthConfigWriter {
       modules: [...this.modules],
       copied: [...this.need.decls].filter((d) => ts.isSourceFile(d.parent)),
       dropped: this.dropped,
+      review: this.review,
       manual: this.manual,
       replaced: (n) => this.within(n),
       carried: (st) => this.need.decls.has(st),
@@ -331,44 +372,134 @@ export class AuthConfigWriter {
           this.plugins.unknown.push(el);
           if (list.getSourceFile() !== this.sf) return false;
           this.leaveOut(el, `\`${this.short(el)}\` of \`plugins\``);
-        } else this.plugin(el, list.getSourceFile() === this.sf);
+        } else if (!this.plugin(el, list.getSourceFile() === this.sf, list)) return false;
       }
     }
     return true;
   }
-  /** One plugin; `here`: its text is this file's (else the module that has it is carried whole, or refused by `keep`). */
-  private plugin(el: ts.Expression, here: boolean): void {
-    const call = this.made(el);
+  /** One plugin; `here`: its text is this file's (else the module that has it is carried whole, unless this answers false). */
+  private plugin(el: ts.Expression, here: boolean, list: ts.ArrayLiteralExpression): boolean {
+    const made = this.made(el);
+    const call = made?.call;
     const imp = call && this.a.importOf(call.expression);
     if (imp && BETTER_AUTH_PKG.test(imp.module)) {
-      if (!here) return;
+      if (!here) return true;
       if (imp.name === "convex") this.convexPlugin(el, call!);
       else this.dropped.push({ node: el, message: `the \`${imp.name}()\` plugin left out of ember/auth.config.ts: ${imp.name === "crossDomain" ? "Ember's client sends a bearer token, so another origin needs only `trustedOrigins`" : "Ember signs the JWT of `ctx.auth` itself"}` });
       this.drop(el);
-      return;
+      return true;
     }
-    if (imp && /better-auth|ember-auth/.test(imp.module)) this.plugins.calls.set(imp.name, call!);
-    if (imp?.name === "organization" && /better-auth|ember-auth/.test(imp.module)) {
+    if (imp?.name === "jwt" && PLUGIN_PACKAGE.test(imp.module)) {
+      if (!here) return false;
+      this.jwtPlugin(el, call!, made!.changes);
+      this.drop(el);
+      return true;
+    }
+    if (!made) {
+      this.plugins.unknown.push(el);
+      if (here) this.leaveOut(el, `the plugin \`${this.short(el)}\``, "what it makes is not known here (it may be a plugin Ember has already, as `jwt()`)");
+      return here;
+    }
+    // `defineAuth` refuses a plugin that is there twice.
+    if (imp && PLUGIN_PACKAGE.test(imp.module) && list.elements.some((x) => x.pos < el.pos && !ts.isSpreadElement(x) && this.sameCall(x, imp))) {
+      if (here) this.leaveOut(el, `a second \`${imp.name}()\` plugin`, "Better Auth takes each plugin once, and the options of the two may differ: keep one");
+      return here;
+    }
+    if (imp && PLUGIN_PACKAGE.test(imp.module)) this.plugins.calls.set(imp.name, call!);
+    if (imp?.name === "organization" && PLUGIN_PACKAGE.test(imp.module)) {
       this.plugins.organization = true;
       if (this.on(call!, "teams")) this.plugins.teams = true;
       if (this.on(call!, "dynamicAccessControl")) this.plugins.roles = true;
     } else if (!imp || imp.module.startsWith(".")) this.plugins.unknown.push(el); // the app's own code: it may return any plugin
     if (here && !this.fix(el, "plugins")) this.leaveOut(el, `the plugin \`${this.short(el)}\``);
+    return true;
   }
-  /** The call that makes a plugin: itself, through a constant, or what a function of the app only returns. */
-  private made(e: ts.Expression, depth = 0): ts.CallExpression | undefined {
+  private sameCall(e: ts.Expression, imp: { name: string; module: string }): boolean {
+    const call = this.made(e)?.call;
+    const other = call && this.a.importOf(call.expression);
+    return other?.name === imp.name && PLUGIN_PACKAGE.test(other.module);
+  }
+  /**
+   * What makes a plugin: the call itself, through constants, conditions, spreads and what the functions of the app
+   * return (`(() => { const p = jwt(); p.x = …; return p; })()` is `jwt()`, changed); null when that is not known.
+   */
+  private made(e: ts.Expression, depth = 0): MadePlugin | null {
     const x = skipOuter(e);
-    if (depth > 8) return undefined;
+    if (depth > 8) return null;
     if (ts.isIdentifier(x)) {
+      const imp = this.a.importOf(x);
       const init = this.a.constInit(x);
-      return init && this.made(init, depth + 1);
+      if (!init) return imp ? { changes: [] } : null; // an import that is no call: a plugin another module made
+      const m = this.made(init, depth + 1);
+      const change = this.changed(init.parent as ts.VariableDeclaration);
+      return m && change ? { ...m, changes: [...m.changes, change] } : m;
     }
-    if (!ts.isCallExpression(x)) return undefined;
+    if (ts.isConditionalExpression(x)) return this.oneOf([x.whenTrue, x.whenFalse], depth);
+    if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return this.oneOf([x.right], depth);
+    if (ts.isObjectLiteralExpression(x)) {
+      // `{ ...organization(), … }` is that plugin, changed; `{ id: "x", … }` is the app's own.
+      const id = x.properties.findLast((p) => nameOf(p) === "id");
+      const spread = x.properties.findLast(ts.isSpreadAssignment);
+      if (id && (!spread || spread.pos < id.pos)) return ts.isPropertyAssignment(id) && ts.isStringLiteralLike(skipOuter(id.initializer)) && (skipOuter(id.initializer) as ts.StringLiteralLike).text !== "jwt" ? { changes: [] } : null;
+      const base = spread && this.made(spread.expression, depth + 1);
+      return base ? { ...base, changes: [...base.changes, ...x.properties.filter((p) => p !== spread)] } : null;
+    }
+    if (!ts.isCallExpression(x)) return null;
     const fn = this.a.functionOf(x.expression);
-    if (!fn?.body) return x;
-    const only = ts.isBlock(fn.body) ? fn.body.statements[0] : undefined;
-    const result = !ts.isBlock(fn.body) ? fn.body : fn.body.statements.length === 1 && only && ts.isReturnStatement(only) ? only.expression : undefined;
-    return (result && this.made(result, depth + 1)) ?? x;
+    if (fn?.body) {
+      const m = this.oneOf(returned(fn), depth);
+      // What else the function does may change it, through another name too.
+      const acts = ts.isBlock(fn.body) ? fn.body.statements.filter((st) => !ts.isVariableStatement(st) && !ts.isReturnStatement(st) && !ts.isFunctionDeclaration(st)) : [];
+      return m && { ...m, changes: [...m.changes.filter((c) => !acts.some((st) => c.getSourceFile() === st.getSourceFile() && c.pos >= st.pos && c.end <= st.end)), ...acts] };
+    }
+    const imp = this.a.importOf(x.expression);
+    return imp ? { ...(imp.module.startsWith(".") ? {} : { call: x }), changes: [] } : null;
+  }
+  /** One of these: the plugin when there is one, else some plugin that is none of Ember's own; null when it may be one. */
+  private oneOf(list: readonly ts.Expression[], depth: number): MadePlugin | null {
+    if (!list.length) return null;
+    const all: MadePlugin[] = [];
+    for (const e of list) {
+      const m = this.made(e, depth + 1);
+      if (!m) return null;
+      all.push(m);
+    }
+    if (all.length === 1) return all[0]!;
+    const own = all.some((m) => {
+      const imp = m.call && this.a.importOf(m.call.expression);
+      return !!imp && (BETTER_AUTH_PKG.test(imp.module) || (imp.name === "jwt" && PLUGIN_PACKAGE.test(imp.module)));
+    });
+    return own ? null : { changes: all.flatMap((m) => m.changes) };
+  }
+  /**
+   * Better Auth's own `jwt()`: Ember adds it, with settings of its own, and refuses a second one. What the app set in it
+   * that Ember does not have is one manual item, and closes the file.
+   */
+  private jwtPlugin(el: ts.Expression, call: ts.CallExpression, changes: readonly ts.Node[]): void {
+    const left = "the `jwt()` plugin is left out of ember/auth.config.ts, since Ember adds it itself (`/token` and `/jwks`; the payload is `sid`, `email`, `name`, `emailVerified` and `org`, where Better Auth's is the whole user row, and `ember.claims` adds to it; the issuer and the audience are the app's URL)";
+    const lost: string[] = [];
+    const arg = call.arguments[0] && skipOuter(call.arguments[0]);
+    const line = (n: ts.Node) => `line ${this.a.line(n)}`;
+    if (arg && !ts.isObjectLiteralExpression(arg)) lost.push(`its options (${line(arg)})`);
+    for (const p of arg && ts.isObjectLiteralExpression(arg) ? arg.properties : []) {
+      const name = nameOf(p);
+      const inner = (name === "jwt" || name === "jwks") && ts.isPropertyAssignment(p) ? skipOuter(p.initializer) : undefined;
+      if (!inner || !ts.isObjectLiteralExpression(inner)) {
+        lost.push(`\`${name ?? this.short(p)}\` (${line(p)})`);
+        continue;
+      }
+      for (const x of inner.properties) {
+        const key = nameOf(x);
+        const value = ts.isPropertyAssignment(x) ? skipOuter(x.initializer) : undefined;
+        if (name === "jwt" && key === "expirationTime" && value && ts.isStringLiteralLike(value) && DURATION.test(value.text) && !this.jwtTtl) this.jwtTtl = { node: value, text: value.text };
+        else lost.push(`\`${name}.${key ?? this.short(x)}\` (${line(x)})`);
+      }
+    }
+    for (const c of changes) lost.push(`\`${this.short(c)}\`, which changes it (${line(c)})`);
+    if (!lost.length) return void this.review.push({ node: el, message: `${left}. Whatever verifies its tokens outside the app must read only those claims, and Ember's issuer` });
+    const what = lost.join(", ");
+    this.closed.push(`${what.replaceAll("`", "")} of the jwt() plugin (${this.name}:${this.a.line(el)})`);
+    this.manual.push({ node: el, message: `${left}, and what the app set in it goes with it: ${what}. The payload is \`ember.claims\`, the lifetime \`ember.jwtTtl\`, the keys rotate with \`ember keys rotate\`; an issuer, an audience, a subject or a signer of the app's own has no option in Ember. The file throws as it loads until you decide each` });
   }
   /** `convex({ authConfig, jwt, ... })`: what Ember has elsewhere of it. */
   private convexPlugin(el: ts.Expression, call: ts.CallExpression): void {
@@ -534,12 +665,12 @@ export class AuthConfigWriter {
     return ts.isArrayLiteralExpression(p) ? p.elements : ts.isObjectLiteralExpression(p) ? p.properties : undefined;
   }
   /** An option (or a plugin) that cannot move: a hook throws when it runs, anything else as the file loads. */
-  private leaveOut(n: ts.Node, what: string): void {
-    const why = this.blocked(n, { imports: new Map(), decls: new Set() }, new Set());
+  private leaveOut(n: ts.Node, what: string, because?: string): void {
+    const why = because ? null : this.blocked(n, { imports: new Map(), decls: new Set() }, new Set());
     const name = ts.isObjectLiteralElementLike(n) ? nameOf(n) : undefined;
     const where = `${this.name}:${this.a.line(n)}`;
     const target = "Better Auth runs in the Auth Durable Object, without a Convex ctx: write it there from what `defineAuth((env) => …)` has (bindings, variables, fetch)";
-    const needs = why ? `it needs ${why}` : "what it holds is not known here";
+    const needs = because ?? (why ? `it needs ${why}` : "what it holds is not known here");
     if (name !== undefined && HARMLESS.has(name) && n.parent && !this.path(n).includes(".")) {
       this.drop(n);
       this.manual.push({ node: n, message: `${what} was left out of ember/auth.config.ts: ${needs}. ${target}` });

@@ -1,7 +1,9 @@
 // Small Convex apps that use `@convex-dev/better-auth`, for the tests of `ember migrate convex`'s Better Auth rules.
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { isEmberAuthConfig, resolveAuthConfig, type EmberAuthConfig } from "@freecorps/ember-auth";
+import { expect } from "vitest";
 import { migrateConvex, verifyMigration, type MigrateResult } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
 
@@ -54,3 +56,16 @@ export const message = (r: MigrateResult, code: string) => r.findings.find((f) =
 export const read = (op: string, args: string) => `ctx.runQuery(components.betterAuth.adapter.${op}, ${args})`;
 export const inQuery = (e: string) => `export const f = query({ args: { a: v.string(), b: v.string() }, handler: async (ctx, args) => await ${e} });\n`;
 export const inAction = (e: string) => `export const f = action({ args: { a: v.string(), b: v.string() }, handler: async (ctx, args) => await ${e} });\n`;
+/** Runs a generated auth.config.ts that imports only ember-auth. */
+let loads = 0;
+export async function load(text: string, env: Record<string, string> = {}, more: Record<string, string> = {}): Promise<EmberAuthConfig> {
+  const dir = project(`load${loads++}`);
+  for (const [f, content] of Object.entries(more)) {
+    mkdirSync(join(dir, f, ".."), { recursive: true });
+    writeFileSync(join(dir, f), content);
+  }
+  writeFileSync(join(dir, "auth.config.ts"), text);
+  const mod = (await import(pathToFileURL(join(dir, "auth.config.ts")).href)) as { default: EmberAuthConfig };
+  expect(isEmberAuthConfig(mod.default)).toBe(true);
+  return resolveAuthConfig(mod.default, env) as EmberAuthConfig;
+}

@@ -1,9 +1,10 @@
 // `ember migrate convex` on Better Auth (#238): which code makes the options and which only runs an instance made of
 // them, the environment read by the modules the options use, and what those options may hold that Ember refuses.
 import { rmSync } from "node:fs";
+import { codegenOptions, INJECTED_OPTIONS } from "@freecorps/ember-auth";
 import { afterAll, describe, expect, it } from "vitest";
 import type { MigrateResult } from "../src/migrate/index.ts";
-import { CONFIG, ROOT, snippet } from "./better-auth-app.ts";
+import { CONFIG, load, ROOT, snippet } from "./better-auth-app.ts";
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
@@ -175,5 +176,92 @@ describe("a module of the options that reads the environment", () => {
       expect(manual(r, "auth-config"), use).toHaveLength(1);
       expect(config(r)).toMatch(/disableSignUp: notPorted\(/);
     }
+  });
+});
+
+/** The options with these plugins beside `convex()`. */
+const withPlugins = (plugins: string, before = "", convex = "convex()") =>
+  files(`import { jwt, magicLink } from "better-auth/plugins";\nimport type { BetterAuthPlugin } from "better-auth";\n${before}${OPTIONS.replace("[organization(), convex()]", `[${plugins}, ${convex}]`)}${CREATE}`);
+const review = (r: MigrateResult) => r.findings.filter((f) => f.severity === "review" && f.code === "auth-config").map((f) => f.message);
+
+describe("what Ember's resolveAuthOptions refuses never reaches ember/auth.config.ts", () => {
+  it("the options Ember injects are the codemod's own list too", async () => {
+    for (const o of INJECTED_OPTIONS) {
+      const r = files(`${OPTIONS.replace("emailAndPassword", `${o === "database" ? "appName" : o}: process.env.X as never, emailAndPassword`)}${CREATE}`);
+      expect(config(r), o).not.toMatch(new RegExp(`\\b${o}:`));
+    }
+  });
+
+  it.each([
+    ["jwt()", ""],
+    ["(() => { const plugin = jwt(); return plugin; })()", ""],
+    ["(() => jwt({}))()", ""],
+    ["made()", "function made() { return jwt(); }\n"],
+    ["mine", "const mine = jwt();\n"],
+  ])("Better Auth's own %s is left out, with what differs as a review", async (plugin, before) => {
+    const r = withPlugins(plugin, before);
+    expect(manual(r)).toEqual([]);
+    expect(review(r)).toEqual([expect.stringMatching(/`jwt\(\)` plugin is left out.*ember\.claims/)]);
+    expect(config(r)).not.toContain("jwt");
+    expect(config(r)).toContain("defineAuth({");
+    // What codegen makes of it: Ember's own jwt(), once.
+    expect(codegenOptions(await load(config(r))).plugins!.filter((p) => p.id === "jwt")).toHaveLength(1);
+  });
+
+  it("a lifetime moves to ember.jwtTtl; two that differ are for a person", () => {
+    const r = withPlugins('jwt({ jwt: { expirationTime: "10m" } })');
+    expect(manual(r)).toEqual([]);
+    expect(config(r)).toContain('jwtTtl: "10m"');
+    const two = withPlugins('jwt({ jwt: { expirationTime: "10m" } })', "", "convex({ jwtExpirationSeconds: 60 } as never)".replace(" as never", ""));
+    expect(manual(two)).toEqual([expect.stringMatching(/different lifetimes/)]);
+    expect(config(two)).toContain("notPorted(");
+  });
+
+  it.each([
+    ["a payload, an issuer and keys of its own", 'jwt({ jwt: { definePayload: ({ user }) => ({ role: user.role }), issuer: "https://x.test", audience: "x" }, jwks: { rotationInterval: 3600 } })', /`jwt\.definePayload` \(line \d+\), `jwt\.issuer` \(line \d+\), `jwt\.audience` \(line \d+\), `jwks\.rotationInterval`/],
+    ["options that are not in sight", "jwt(settings)", /its options \(line/],
+    ["a schema", "jwt({ schema: {} })", /`schema` \(line/],
+    ["a lifetime that is no duration", "jwt({ jwt: { expirationTime: new Date(0) } })", /`jwt\.expirationTime`/],
+    ["made in a block and changed there", "(() => { const plugin = jwt({ jwks: { gracePeriod: 60 } }); delete (plugin.endpoints as Record<string, unknown>).getToken; return plugin; })()", /`jwks\.gracePeriod`.*`delete \(plugin\.endpoints as .*, which changes it/],
+    ["changed through another name", "(() => { const plugin = jwt(); const e = plugin.endpoints; Object.assign(e, {}); return plugin; })()", /`Object\.assign\(e, \{\}\);`, which changes it/],
+    ["spread into another object", "{ ...jwt(), hooks: {} }", /`hooks: \{\}`, which changes it/],
+  ])("jwt() with %s: one manual item, and the file is closed", (_, plugin, what) => {
+    const r = withPlugins(plugin, "const settings = JSON.parse('{}');\n");
+    expect(manual(r)).toEqual([expect.stringMatching(what)]);
+    expect(config(r)).toMatch(/\n {2}notPorted\(".* of the jwt\(\) plugin \(auth\.ts:\d+\)"\);/);
+    expect(config(r)).not.toMatch(/jwt\(\{|jwt\(settings|\bjwt\b.*from/);
+  });
+
+  it.each([
+    ["(() => { let p: BetterAuthPlugin = magicLink({ sendMagicLink: async () => {} }); p = jwt(); return p; })()", ""],
+    ["wrap(jwt())", "const wrap = <T,>(p: T): T => p;\n"],
+    ["Object.assign(jwt(), {})", ""],
+    ["(process.env.J ? jwt() : organization())", ""],
+    ["{ ...organization(), id: \"jwt\" }", ""],
+  ])("a plugin that cannot be told is not carried: %s", (plugin, before) => {
+    const r = withPlugins(plugin, before);
+    expect(manual(r, "auth-config").filter((m) => /did not move/.test(m))).toEqual([expect.stringMatching(/what it makes is not known here/)]);
+    expect(config(r)).toMatch(/plugins: \[notPorted\(/);
+  });
+
+  it("the app's own plugin, or a package's made in a block, is carried as it is", () => {
+    const own = withPlugins("vault()", 'const vault = () => ({ id: "vault" }) satisfies BetterAuthPlugin;\n');
+    expect(config(own)).toContain("vault()");
+    expect(config(own)).not.toContain("notPorted");
+    const block = withPlugins("(() => { const p = organization({ teams: { enabled: true } }); return p; })()");
+    expect(manual(block)).toEqual([]);
+    expect(config(block)).toContain("replicate: { organization: true }");
+  });
+
+  it("a plugin twice: the second is for a person", () => {
+    const r = withPlugins("organization(), organization({ teams: { enabled: true } })");
+    expect(manual(r, "auth-config")).toEqual([expect.stringMatching(/a second `organization\(\)` plugin did not move/)]);
+    expect(config(r)).toContain("notPorted(");
+  });
+
+  it("jwt() in a list of another module closes the whole list", () => {
+    const r = files(`import { base } from "./lib/plugins";\n${OPTIONS.replace("[organization(), convex()]", "base")}${CREATE}`, { "lib/plugins.ts": 'import { jwt } from "better-auth/plugins";\nexport const base = [jwt()];\n' });
+    expect(manual(r, "auth-config").some((m) => /`plugins` did not move/.test(m))).toBe(true);
+    expect(config(r)).toMatch(/plugins: notPorted\(/);
   });
 });

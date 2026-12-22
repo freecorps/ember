@@ -28,7 +28,7 @@ import { authCommandRoute, placedBy, type AuthAdminReadModelName, type AuthComma
 import ts from "typescript";
 import { isFnNode, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
-import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, plainModule, resolveModule, type AuthConfigResult } from "./auth-config.ts";
+import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, plainModule, resolveModule, returned, type AuthConfigResult } from "./auth-config.ts";
 import { authFields, declaredFields, TENANT_MODELS, type AuthFields } from "./auth-fields.ts";
 import { PROVIDER_TOKEN_TARGET, VERIFICATION_TARGET, type AuthComponent, type LocalComponent } from "./components.ts";
 import { onlyReturns } from "./routes.ts";
@@ -400,7 +400,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     }
     if (ts.isCallExpression(x)) {
       const fn = this.a.functionOf(x.expression);
-      const results = fn && this.results(fn);
+      const results = fn && returned(fn);
       if (!fn || !results?.length || !results.every((r) => this.isOptions(r, depth + 1))) return false;
       this.own.add(fn);
       return true;
@@ -415,19 +415,6 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     }
     return true;
   }
-  /** What a function returns: each `return`'s expression. */
-  private results(fn: FnNode): ts.Expression[] {
-    if (!fn.body) return [];
-    if (!ts.isBlock(fn.body)) return [fn.body];
-    const out: ts.Expression[] = [];
-    const visit = (n: ts.Node): void => {
-      if (isFnNode(n)) return;
-      if (ts.isReturnStatement(n) && n.expression) out.push(n.expression);
-      ts.forEachChild(n, visit);
-    };
-    visit(fn.body);
-    return out;
-  }
   /** Whether `e` is what `betterAuth(...)` returned. */
   private isInstance(e: ts.Expression, depth = 0): boolean {
     const x = skipOuter(e);
@@ -439,7 +426,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     if (!ts.isCallExpression(x)) return false;
     if (this.created.includes(x)) return true;
     const fn = this.a.functionOf(x.expression);
-    const results = fn && this.own.has(fn) ? this.results(fn) : [];
+    const results = fn && this.own.has(fn) ? returned(fn) : [];
     return results.length > 0 && results.every((r) => this.isInstance(r, depth + 1));
   }
   /** The statements of a function that makes the options which have nothing in ember/auth.config.ts: one thing to port. */
@@ -630,6 +617,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         this.find(config.unknownPlugins[0]!, "manual", "auth-config", `\`${norm(config.unknownPlugins[0]!, 60)}\`: whether \`organization()\` is among these plugins is not known here. ${this.organizations ? "The app imports it, so ember/auth.config.ts copies its tables into the organization shards (`ember.replicate.organization`): remove that if the plugin is not on" : "Nothing in the app imports it, so ember/auth.config.ts copies no tables: with the plugin on, set `ember: { replicate: { organization: true } }` there and run the codemod again"}`);
       }
       for (const x of config.manual) this.find(x.node, "manual", "auth-config", x.message);
+      for (const x of config.review) this.find(x.node, "review", "auth-config", x.message);
       for (const x of config.dropped) this.find(x.node, "info", "auth-config", x.message);
       for (const f of config.modules) this.carry(f);
       for (const o of this.otherOptions) {
