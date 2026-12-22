@@ -18,6 +18,7 @@
 import ts from "typescript";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
+import { Reach } from "./reach.ts";
 
 export type FnNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
 export type Severity = "manual" | "review" | "info";
@@ -166,7 +167,7 @@ function queryBase(e: ts.Expression): { base: ts.Expression; segs: string[] } {
 }
 
 /** How a reference writes its variable: the value of `x = value`, "other" for any other write, undefined for a read. */
-function writeOf(ref: ts.Identifier): ts.Expression | "other" | undefined {
+export function writeOf(ref: ts.Expression): ts.Expression | "other" | undefined {
   let n: ts.Node = ref;
   while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
   const p = n.parent;
@@ -323,12 +324,31 @@ export class Analysis {
     e = skipOuter(e);
     if (isFnNode(e)) return e;
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return undefined;
-    return this.fnOfDecl(this.declOf(ts.isPropertyAccessExpression(e) ? e.name : e));
+    const f = this.fnOfDecl(this.declOf(ts.isPropertyAccessExpression(e) ? e.name : e));
+    return f && (this.typeless || !this.reach.others(e, f)) ? f : undefined;
+  }
+  /** Which functions a name may stand for (reach.ts). */
+  readonly reach = new Reach(this);
+  /** Why a call is not followed, when it may run more than one function; undefined when it is not for that. */
+  private several(callee: ts.Expression): string | undefined {
+    const x = skipOuter(callee);
+    const f = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.fnOfDecl(this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x)) : undefined;
+    const all = f && !this.typeless ? this.reach.others(x, f) : undefined;
+    if (!all) return undefined;
+    const at = [...new Set(all.map((n) => this.where(n)))];
+    return `which may run more than one function (${at.slice(0, 3).join(", ")}${at.length > 3 ? ", …" : ""})`;
+  }
+  /** The other declarations of a function or a method in the same place: its overloads. */
+  private overloads(fn: FnNode): FnNode[] {
+    const name = ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn) ? fn.name : undefined;
+    const all = name ? this.checker.getSymbolAtLocation(name)?.declarations : undefined;
+    return (all ?? []).filter((x): x is FnNode => x !== fn && x.parent === fn.parent && isFnNode(x));
   }
   /** The function a declaration declares (`function f`, `const f = () => ...`, a method), in the project. */
   fnOfDecl(d: ts.Declaration | undefined): FnNode | undefined {
     if (!d || !this.inProject(d)) return undefined;
-    if (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) return d;
+    // An overload: the declaration with the body. Without one (`declare`, `abstract`), what runs is not seen.
+    if (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) return d.body ? d : this.overloads(d).find((x) => x.body);
     if ((ts.isVariableDeclaration(d) || ts.isPropertyAssignment(d)) && d.initializer) {
       const i = skipOuter(d.initializer);
       if (isFnNode(i)) return i;
@@ -357,7 +377,7 @@ export class Analysis {
     }
     if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
       const d = this.declOf(ts.isPropertyAccessExpression(e) ? e.name : e);
-      if (d && ts.isVariableDeclaration(d) && d.initializer && this.inProject(d)) return this.builderKind(d.initializer, depth + 1);
+      if (d && ts.isVariableDeclaration(d) && d.initializer && this.inProject(d) && !this.reach.reassigned(d)) return this.builderKind(d.initializer, depth + 1);
     }
     return undefined;
   }
@@ -374,9 +394,7 @@ export class Analysis {
       if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
       if (ts.isShorthandPropertyAssignment(p)) {
         const d = this.symbolOf(p)?.valueDeclaration;
-        if (d && (ts.isFunctionDeclaration(d) || (ts.isVariableDeclaration(d) && d.initializer && isFnNode(skipOuter(d.initializer))))) {
-          return ts.isFunctionDeclaration(d) ? d : (skipOuter((d as ts.VariableDeclaration).initializer!) as FnNode);
-        }
+        if (d && (ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d)) && !this.reach.reassigned(d)) return this.fnOfDecl(d);
       }
     }
     return undefined;
@@ -427,9 +445,16 @@ export class Analysis {
     if (d && this.inProject(d)) {
       if (ts.isTypeAliasDeclaration(d)) return this.ctxType(d.type, depth + 1);
       if (ts.isInterfaceDeclaration(d)) {
+        // All it extends, in each of its declarations: with an ActionCtx among them, it is an action's.
         let out: { kinds: Set<BuilderKind>; path: string[] } | undefined;
-        for (const h of d.heritageClauses ?? []) for (const x of h.types) out ??= this.ctxType(x, depth + 1);
-        return out;
+        for (const i of this.checker.getSymbolAtLocation(d.name)?.declarations ?? [d])
+          for (const h of (ts.isInterfaceDeclaration(i) && i.heritageClauses) || [])
+            for (const x of h.types) {
+              const r = this.ctxType(x, depth + 1);
+              if (!out) out = r && { kinds: new Set(r.kinds), path: r.path };
+              else for (const k of r?.kinds ?? []) out.kinds.add(k);
+            }
+        return out?.kinds.has("action") ? { ...out, kinds: new Set(["action"]) } : out;
       }
       return undefined;
     }
@@ -451,7 +476,7 @@ export class Analysis {
       if (ref.text !== "Parameters" || !q || !ts.isTypeQueryNode(q)) return undefined;
       const fn = this.fnOfDecl(this.declOf(ts.isQualifiedName(q.exprName) ? q.exprName.right : q.exprName));
       const p = fn?.parameters[Number(idx.literal.text)];
-      if (!fn || !p) return undefined;
+      if (!fn || !p || this.overloads(fn).length) return undefined; // (`Parameters` reads the last overload)
       if (p.type) return this.ctxType(p.type, depth + 1);
       const c = this.candidates.get(fn);
       return c && (c.role === "handler" || c.role === "middleware") && p === fn.parameters[0] ? { kinds: new Set([c.kind]), path: ["ctx"] } : undefined;
@@ -675,7 +700,7 @@ export class Analysis {
         }
         const visit = (n: ts.Node): void => {
           if (!out) return;
-          if (ts.isIdentifier(n) && n !== decl && names.has(n.text)) {
+          if (ts.isIdentifier(n) && n !== decl && names.has(n.text) && !(ts.isFunctionDeclaration(n.parent) && n.parent.name === n)) {
             const p = n.parent;
             if (ts.isImportSpecifier(p)) {
               /* the binding: its references are visited */
@@ -699,6 +724,7 @@ export class Analysis {
    */
   private twinShape(fn: FnNode, p: ts.ParameterDeclaration): NonNullable<Candidate["mixed"]> | string {
     if (this.candidates.has(fn)) return "it is also a query/mutation helper";
+    if (this.overloads(fn).length) return "it has overloads";
     const name = this.declName(fn);
     let stmt: ts.Statement | undefined;
     if (name && ts.isFunctionDeclaration(fn) && ts.isSourceFile(fn.parent)) stmt = fn;
@@ -793,6 +819,7 @@ export class Analysis {
   }
 
   private visitParams(fn: FnNode): void {
+    if (!fn.body) return; // (an overload, `declare`, `abstract`: what runs is another declaration)
     for (const p of fn.parameters) {
       const t = this.ctxType(p.type);
       if (!t) continue;
@@ -815,7 +842,7 @@ export class Analysis {
 
   private addNested(c: Candidate): void {
     const visit = (n: ts.Node) => {
-      if (n !== c.node && isFnNode(n)) {
+      if (n !== c.node && isFnNode(n) && n.body) {
         this.addNested(this.add(n, c.kind, "nested", `${c.name} (nested function)`, c));
         return;
       }
@@ -942,7 +969,9 @@ export class Analysis {
         if (isAsync(f) || promiseReturn(f)) return { k: "promise", why: this.asyncFnWhat(f), root: { kind: "async-function", at: e, decl: f } };
         return this.byType(e);
       }
-      return this.byType(e);
+      const k = this.byType(e);
+      const many = k.k === "promise" ? this.several(callee) : undefined;
+      return many ? { ...k, why: `\`${norm(e, 60)}\`, ${many}` } : k;
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "`new Promise` (only an action can wait on it)", io: true, root: { kind: "new-promise", at: e } };
     if (ts.isIdentifier(e)) {
@@ -1449,10 +1478,11 @@ export class Analysis {
         e.delete(asyncMod.getStart(sf), skipSpace(text, asyncMod.end));
         count("async removed");
       }
-      if (fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText(sf)) && fn.type.typeArguments?.length === 1) {
-        const arg = fn.type.typeArguments[0]!;
-        e.delete(fn.type.getStart(sf), arg.getStart(sf));
-        e.delete(arg.end, fn.type.end);
+      for (const { type } of [fn, ...this.overloads(fn)]) {
+        if (!type || !ts.isTypeReferenceNode(type) || !PROMISE_TYPES.has(type.typeName.getText(sf)) || type.typeArguments?.length !== 1) continue;
+        const arg = type.typeArguments[0]!;
+        e.delete(type.getStart(sf), arg.getStart(sf));
+        e.delete(arg.end, type.end);
         count("Promise<T> → T");
       }
       forEachDirect(fn, (n) => {

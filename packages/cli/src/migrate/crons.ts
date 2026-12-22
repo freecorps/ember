@@ -756,6 +756,7 @@ class HandlerReader {
       return s && (each ? { ...s, each: true } : s);
     };
     if (ts.isVariableDeclaration(d)) {
+      if (this.a.reach.reassigned(d)) return undefined;
       if (d.initializer) return from(d.initializer, false);
       const loop = d.parent.parent;
       return ts.isForOfStatement(loop) ? from(loop.expression, true) : undefined;

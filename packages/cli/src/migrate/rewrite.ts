@@ -265,6 +265,7 @@ export class FileRewriter {
       if (d && ts.isBindingElement(d)) texts.push(this.argValidatorText(d) ?? "");
     }
     const all = texts.join(" ");
+    if (/_scheduled_functions/.test(all) && /_storage/.test(all)) return undefined; // (an id of either)
     if (/_scheduled_functions/.test(all)) return "_scheduled_functions";
     if (/_storage|\bv\.file\(\)|FileId/.test(all)) return "_storage";
     return undefined;
