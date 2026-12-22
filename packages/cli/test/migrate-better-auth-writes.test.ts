@@ -167,7 +167,7 @@ describe("a failure the app catches", () => {
   it("a try that does not hold it, and a map that hides nothing, keep it", () => {
     converted(inMutation(`try { console.log("x"); } catch { return; }\n  await ${DROP};`), 'authCommands(ctx, "member").delete(');
     converted(inMutation(`try { throw new Error("x"); } catch { await ${DROP}; }`), 'authCommands(ctx, "member").delete(');
-    converted(inMutation(`await Promise.all(["x"].map(async () => { await ${DROP}; }));`), 'authCommands(ctx, "member").delete(');
+    for (const method of ["map", "forEach", "findIndex", "findLast", "findLastIndex", "reduceRight", "sort"]) converted(inMutation(`await Promise.all([["x"].${method}(async () => { await ${DROP}; })]);`), 'authCommands(ctx, "member").delete(');
   });
 });
 

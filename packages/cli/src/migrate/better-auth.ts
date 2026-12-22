@@ -154,7 +154,7 @@ const takesAccess = (model: string, op: AuthCommandOp, fields: ReadonlySet<strin
 /** The rows of a page of `deleteMany` from which its size bounds a transaction, and is not how many rows to delete. */
 const WHOLE_PAGE = 100;
 /** Array methods and Promise combinators that call what they are given and hide none of its errors. */
-const PASSES_ERRORS = /^(map|forEach|flatMap|filter|reduce|find|some|every|all|race|then|finally)$/;
+const PASSES_ERRORS = /^(map|forEach|flatMap|filter|reduce|reduceRight|find|findIndex|findLast|findLastIndex|sort|some|every|all|race|then|finally)$/;
 const propOf = (o: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined => {
   for (const p of o.properties) {
     if (ts.isPropertyAssignment(p) && nameOf(p) === name) return p.initializer;

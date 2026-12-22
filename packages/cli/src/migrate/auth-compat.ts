@@ -355,11 +355,18 @@ function assertMayWrite(ctx: MutationCtx, model: string, op: "create" | "update"
   }
   if (op === "create") for (const [name, type] of Object.entries(fields)) if (type.endsWith("!") && !type.startsWith("-") && !set.has(name)) no("ValidationError", \`a new row needs "\${name}"\`);
   if (op === "update" && !set.size) no("ValidationError", "nothing to set");
-  // What every row it writes must hold: plain equalities only, and none of them where the list has an OR.
+  // \`names\`: what every row it writes must hold, so plain equalities only, and none of them where the list has an OR.
   const names = new Map<string, unknown>(op === "create" ? set : []);
-  for (const w of where.some((x) => x.connector === "OR") ? [] : where.filter((x) => (x.operator ?? "eq") === "eq")) {
-    const type = w.field === "id" ? "string!" : fields[w.field];
-    if (type === undefined || !holds(type.replace(/^[-^]/, "").slice(0, -1), w.value)) no("ValidationError", \`its where: "\${w.field}" does not hold this value\`);
+  const either = where.some((w) => w.connector === "OR");
+  for (const w of where) {
+    const type = w.field === "id" ? "string!" : (fields[w.field] ?? no("ValidationError", \`its where: \${model} has no field "\${w.field}"\`));
+    const kind = type.replace(/^[-^]/, "").slice(0, -1);
+    const operator = w.operator ?? "eq";
+    if (operator === "eq" && !holds(kind, w.value)) no("ValidationError", \`its where: "\${w.field}" does not hold this value\`);
+    if (operator === "in" || operator === "not_in") {
+      if (!Array.isArray(w.value) || !w.value.every((x) => holds(kind, x))) no("ValidationError", \`its where: "\${w.field}" does not hold every value of this list\`);
+    }
+    if (operator !== "eq" || either) continue;
     if (names.has(w.field) && names.get(w.field) !== w.value) no("ValidationError", \`its where names two values of "\${w.field}"\`);
     names.set(w.field, w.value);
   }

@@ -153,6 +153,18 @@ describe("the fixture app: a local install with organizations", () => {
     // Whose organization it is, said beside: not a way past the model (M2), and only as the string itself (minor 2).
     for (const model of ["user", "session"]) expect(await send(model, "delete", [...id("u1"), ...id("acme", "organizationId")])("org:acme"), model).toEqual(invalid);
     for (const own of [["acme"], { toString: () => "acme" }, 5, null, true]) expect(await send("member", "deleteMany", id(own, "organizationId"))("org:acme")).toEqual(invalid);
+    // An OR names no row, and its values are checked all the same; so are the fields under another operator.
+    const either = (value: unknown, field = "organizationId") => [{ field, value, connector: "OR" }, { field: "role", value: "x", connector: "OR" }];
+    expect(await send("member", "deleteMany", either(123))("global:main")).toEqual(invalid);
+    expect(await send("member", "deleteMany", either("acme", "nope"))("global:main")).toEqual(invalid);
+    expect(await send("member", "deleteMany", [{ field: "nope", operator: "ne", value: "x" }])("global:main")).toEqual(invalid);
+    for (const operator of ["in", "not_in"]) {
+      for (const value of ["owner", ["owner", 1]]) expect(await send("member", "deleteMany", [{ field: "role", operator, value }])("global:main"), operator).toEqual(invalid);
+      expect(await send("member", "deleteMany", [{ field: "role", operator, value: ["owner"] }])("global:main"), operator).toEqual(sent);
+      expect(await send("member", "deleteMany", [{ field: "organizationId", operator, value: ["acme"] }])("org:acme"), operator).toEqual(refused);
+    }
+    expect(await send("member", "deleteMany", either("acme"))("org:acme")).toEqual(refused);
+    expect(await send("member", "deleteMany", either("acme"))("global:main")).toEqual(sent);
     // What the Auth DO would refuse, or find out, only after the commit.
     expect(await send("organization", "update", id("acme"), { slug: "new" })("org:acme")).toEqual(invalid);
     expect(await send("member", "update", id("m1"), { userId: "u2" })("org:acme")).toEqual(invalid);
