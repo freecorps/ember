@@ -538,7 +538,7 @@ describe("the name Better Auth's component is installed as", () => {
     ["options read through an alias", "betterAuth, same", 'const options = { name: "betterAuth" };\nconst same = options;\n'],
     ["exported options", "betterAuth, options", 'export const options = { name: "betterAuth" };\n'],
     ["options exported by a list", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport { options };\n'],
-    ["options held by another object's property of the same name", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport const all = { options };\n'],
+    ["options held by another object through a shorthand, which is a use", "betterAuth, options", 'const options = { name: "betterAuth" };\nconst all = { options };\n'],
     ["options changed through a property of the same name", "betterAuth, options", 'const options = { name: "betterAuth" };\nconst all = { options: options };\nall.options.name = "login";\n'],
     ["options held by another object", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport const all = [options];\n'],
     ["a call", 'betterAuth, { name: ["lo", "gin"].join("") }', ""],
