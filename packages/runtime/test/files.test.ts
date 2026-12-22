@@ -320,8 +320,9 @@ describe("files: refcount + GC", () => {
     const early = await query(shard, "files:meta", { id: b.ticket.storageId });
     if (Date.now() - unreferencedBy < 1000) expect(early).toMatchObject({ state: "ready" });
     await sleep(1050);
-    const alarm = await runInDurableObject(stub, (_i: Shard, state) => state.storage.getAlarm());
-    expect(alarm).not.toBeNull();
+    // An alarm is armed (the orphan's, at the latest). The grace's own alarm may be running right now, and a running one
+    // reads as null until its turn arms the next: wait for that turn. An alarm that is lost still fails here.
+    await expect.poll(() => runInDurableObject(stub, (_i: Shard, state) => state.storage.getAlarm()), { timeout: 5000, interval: 20 }).not.toBeNull();
     await runDurableObjectAlarm(stub);
     expect(await query(shard, "files:meta", { id: b.ticket.storageId })).toBeNull();
     expect(await query(shard, "files:meta", { id: orphan.storageId })).toMatchObject({ state: "pending" });
