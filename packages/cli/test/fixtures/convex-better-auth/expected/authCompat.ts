@@ -233,8 +233,23 @@ function assertMayWrite(ctx: MutationCtx, model: string, op: "create" | "update"
   if (op === "update") {
     if (ctx.shard === "global:main") no("WrongShard", "global:main has no copy of the row, so it cannot tell that there is one: run the function in the organization's shard, or write it in an action (ctx.authAdmin)");
     if (db.replicaStatus(`auth:${model}`).state !== "ready") no("Unavailable", "this shard's copy of Better Auth's rows is not complete yet");
+    // Better Auth looks for the row by the whole `where`, so this does too, and refuses what it cannot answer as SQL does.
+    if (!names.has("id")) no("ValidationError", "an update names its row by its id (a plain equality, with no OR in the list), so that this shard's copy can tell that there is one");
+    for (const { field, value, operator = "eq" } of where) {
+      if (!["eq", "in", "not_in"].includes(operator)) no("ValidationError", `an update's where takes no "${operator}" here ("${field}"), only eq, in and not_in: read the row and check it first`);
+      if (/\[\].$/.test(fields[field] ?? "")) no("ValidationError", `an update's where takes no "${field}" here, which holds a list: read the row and check it first`);
+      // (A date is kept in whole milliseconds, so a row's may be the one a fraction is cut to.)
+      if (operator === "not_in" && (value as unknown[]).some((x) => typeof x === "number" && !Number.isInteger(x))) no("ValidationError", `an update's where: "${field}" not_in takes whole numbers here`);
+    }
     const row = copied(`auth:${model}`, names.get("id"));
-    if (!row || ![...names].every(([name, value]) => row[name] === value)) no("NotFound", "no such row");
+    // A null field is not in the copy. It meets no clause but `not_in` with an empty list, as in SQL.
+    const meets = ({ field, value, operator = "eq" }: (typeof where)[number]): boolean => {
+      const list = operator === "eq" ? [value] : (value as unknown[]);
+      if (!list.length) return operator === "not_in";
+      const at = row?.[field] ?? null;
+      return at !== null && list.includes(at) === (operator !== "not_in");
+    };
+    if (!row || !where.every(meets)) no("NotFound", "no such row");
   }
 }
 /** `ctx.db`, for a copied table named at run time. */
