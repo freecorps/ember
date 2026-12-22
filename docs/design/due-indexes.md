@@ -786,7 +786,7 @@ rows forever, so it would need its own bound).
 
 [`packages/runtime/test/due-model/model.ts`](../../packages/runtime/test/due-model/model.ts) is an explicit-state model of
 one binding on one shard (and, in the `multi` jobs, two bindings of one row each sharing a turn); `due.test.ts` and
-`due-bugs.test.ts` run it in the `runtime` Vitest project (pure TypeScript, no workerd API): 106 tests, about 40 s on
+`due-bugs.test.ts` run it in the `runtime` Vitest project (pure TypeScript, no workerd API): 107 tests, about 40 s on
 the dev laptop, so no CI row of its own yet (approval point 15).
 
 - **State:** 2 rows (due value null or 0..3, their `_ember_due` entry with attempts, `next_at`, cap and the lease's
