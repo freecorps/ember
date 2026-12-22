@@ -16,6 +16,7 @@
 // project, and the type checker is consulted only for awaits no rule covers.
 
 import ts from "typescript";
+import { Held } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -81,7 +82,7 @@ interface Blocker {
  * Where a Promise comes from, for the root-cause report only (roots.ts): the conversion reads `k`, `why` and `io`.
  * `async-function`: an async function that is not a candidate (`decl`); the others are reason classes keyed on `at`.
  */
-export type RootKind = "async-function" | "fetch" | "run-action" | "timer" | "new-promise" | "promise-method" | "promise-all" | "unknown-type" | "promise-type";
+export type RootKind = "async-function" | "fetch" | "run-action" | "timer" | "new-promise" | "promise-method" | "promise-all" | "held-promise" | "unknown-type" | "promise-type";
 export type Klass = {
   k: "value" | "sync" | "promise" | "unknown";
   why?: string;
@@ -115,20 +116,20 @@ export const norm = (n: ts.Node, max = 80): string => {
 };
 /** The annotation of the error a `.catch` rewrite catches: Convex typed the rejection reason as any. */
 const CAUGHT_TYPE = ": any";
-const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
+export const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
 /** Array methods that add nothing to the array and hand it to nobody (but its callback's last parameter), with how many parameters leave it out. */
 const ARRAY_READS = new Map(Object.entries({ map: 2, flatMap: 2, forEach: 2, filter: 2, some: 2, every: 2, find: 2, findIndex: 2, findLast: 2, findLastIndex: 2, reduce: 3, reduceRight: 3, slice: 0, concat: 0, at: 0, includes: 0, indexOf: 0, lastIndexOf: 0, join: 0, entries: 0, keys: 0, values: 0, pop: 0, shift: 0 }));
 const LOGICAL_ASSIGN = new Set([ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
 const COMPARISONS = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
 /** A value that gets into an array after its initializer (`spread`: the elements of `e`), or a use of it that is not followed (`why`). */
 type ArrayEntry = { e: ts.Expression; spread: boolean; how: string } | { why: string };
-const isSettle = (n: ts.Node): boolean => {
+export const isSettle = (n: ts.Node): boolean => {
   if (!ts.isCallExpression(n)) return false;
   const c = skipOuter(n.expression);
   return ts.isPropertyAccessExpression(c) && ["then", "catch", "finally"].includes(c.name.text);
 };
 /** `Promise.<name>(...)` (the global, not a local binding). */
-const promiseStatic = (e: ts.Expression): string | undefined => {
+export const promiseStatic = (e: ts.Expression): string | undefined => {
   e = skipOuter(e);
   if (!ts.isCallExpression(e)) return undefined;
   const c = skipOuter(e.expression);
@@ -299,6 +300,8 @@ export class Analysis {
   readonly twins = new Map<FnNode, Twin>();
   /** Set before `run` in an app that uses `@convex-dev/better-auth`. */
   auth: AuthHooks | undefined;
+  /** Promises held before they are awaited. */
+  readonly held = new Held(this);
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
@@ -372,6 +375,33 @@ export class Analysis {
     const d = this.declOf(id);
     if (d && ts.isVariableDeclaration(d) && d.initializer && this.inProject(d) && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isIdentifier(d.name)) return d.initializer;
     return undefined;
+  }
+
+  /** The declaration of the `const` with an initializer a name refers to (in the project). */
+  constDecl(id: ts.Identifier): ts.VariableDeclaration | undefined {
+    return this.constInit(id) ? (this.declOf(id) as ts.VariableDeclaration) : undefined;
+  }
+  private readonly refs = new Map<ts.VariableDeclaration, ts.Identifier[]>();
+  /** Every reference to a local variable in its scope, in source order. */
+  refsOf(d: ts.VariableDeclaration): ts.Identifier[] {
+    const hit = this.refs.get(d);
+    if (hit) return hit;
+    const out: ts.Identifier[] = [];
+    const sym = this.symbolOf(d.name);
+    const name = d.name.getText();
+    let scope: ts.Node = d;
+    while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n !== d.name && n.text === name && !inType(n) && (ts.isExportSpecifier(n.parent) || this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym)) out.push(n);
+      ts.forEachChild(n, visit);
+    };
+    if (sym) visit(scope);
+    this.refs.set(d, out);
+    return out;
+  }
+  /** The values added to an array const after its initializer, the ones the analysis follows. */
+  valuesAdded(d: ts.VariableDeclaration): ts.Expression[] {
+    return this.arrayEntries(d).flatMap((x) => ("e" in x ? [x.e] : []));
   }
 
   // --------------------------------------------------------------------------------------------- builders
@@ -1433,13 +1463,7 @@ export class Analysis {
       out.push({ why: `\`${name}\` is exported, so another module may add to it` });
       return out;
     }
-    let scope: ts.Node = d;
-    while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
-    const visit = (n: ts.Node): void => {
-      if (ts.isIdentifier(n) && n !== d.name && n.text === name && !inType(n) && (ts.isExportSpecifier(n.parent) || this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym)) this.arrayUse(n, name, out);
-      ts.forEachChild(n, visit);
-    };
-    visit(scope);
+    for (const n of this.refsOf(d)) this.arrayUse(n, name, out);
     return out;
   }
   /** One reference to an array const: the values it adds, nothing for a read, else why it is not followed. */
@@ -1550,6 +1574,7 @@ export class Analysis {
       } else if (ts.isReturnStatement(n) && n.expression) check(n, n.expression, true);
     });
     if (fn.body && !ts.isBlock(fn.body)) check(fn.body, fn.body, true);
+    for (const h of this.held.hazards(fn)) if (h.fired) out.push({ node: h.node, klass: { k: "promise", why: h.why, root: { kind: "held-promise", at: h.node } }, returned: false });
     return out;
   }
 
@@ -1567,6 +1592,8 @@ export class Analysis {
           changed = true;
         }
       }
+      // Held promises only once the rest is settled: a load that stays a Promise is its own reason, and no hazard.
+      if (!changed) for (const c of this.candidates.values()) if (this.sync.has(c.node)) for (const h of this.held.hazards(c.node)) if (!h.fired && h.when()) h.fired = changed = true;
     }
   }
 
@@ -1622,6 +1649,8 @@ export class Analysis {
           }
         } else if (ts.isReturnStatement(n) && n.expression && returnedInTry(n.expression) && this.classify(n.expression).k === "sync") {
           this.find(n, "review", "return-in-try", `${c.name}: \`return ${norm(n.expression, 60)}\` inside a \`try\` with a \`catch\`: in Convex the returned Promise's rejection skipped that catch; synchronous, its error now reaches it. Check the catch should handle it`);
+        } else if (ts.isVariableDeclaration(n)) {
+          this.heldEdits(n, e, count);
         } else if (ts.isForOfStatement(n) && n.awaitModifier) {
           e.delete(n.awaitModifier.getStart(sf), skipSpace(text, n.awaitModifier.end));
           if (this.isQueryValue(n.expression)) {
@@ -1657,6 +1686,43 @@ export class Analysis {
           }
         }
       });
+    }
+  }
+
+  /** A const that held Promises and holds values: its declared type, and its tests for whether it was started (`Held.slot`). */
+  private heldEdits(d: ts.VariableDeclaration, e: Edits, count: (what: string) => void): void {
+    if (!d.initializer || !ts.isIdentifier(d.name) || !this.constDecl(d.name)) return;
+    const init = skipOuter(d.initializer);
+    const array = ts.isArrayLiteralExpression(init) || this.classify(init).k === "value";
+    if (array ? !d.type || !this.arrayOfSync(d.name) : this.classify(init).k !== "sync") return;
+    const plan = array ? null : this.held.slot(d);
+    if (d.type) this.unpromise(d.type, e, !!plan && typeof plan !== "string" && plan.nulls.length > 0);
+    if (!plan || typeof plan === "string") return;
+    const at = (n: ts.Node) => n.getStart();
+    for (const n of plan.nulls) e.replace(at(n), n.end, "undefined");
+    for (const { node, to } of plan.tests) {
+      const p = node.parent;
+      const bare = ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p) || ts.isForStatement(p) || ts.isParenthesizedExpression(p) || ts.isConditionalExpression(p) || (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind));
+      e.replace(at(node), node.end, bare ? `${d.name.text} ${to}` : `(${d.name.text} ${to})`);
+    }
+    for (const r of plan.reads) e.replace(at(r), r.end, ts.isShorthandPropertyAssignment(r.parent) ? `${d.name.text}: ${d.name.text} ?? null` : `(${d.name.text} ?? null)`);
+    count("presence test of a held Promise → === undefined");
+  }
+  /** `Promise<T>` → `T` in the type of what held Promises (an array's elements, a union's members); `empty`: its `null` → `undefined`. */
+  private unpromise(t: ts.TypeNode, e: Edits, empty = false): void {
+    if (ts.isUnionTypeNode(t)) for (const x of t.types) this.unpromise(x, e, empty);
+    else if (ts.isParenthesizedTypeNode(t)) this.unpromise(t.type, e, empty);
+    else if (ts.isArrayTypeNode(t)) this.unpromise(t.elementType, e);
+    else if (ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword && empty) e.replace(t.getStart(), t.end, "undefined");
+    else if (ts.isTypeReferenceNode(t) && t.typeArguments?.length === 1) {
+      const arg = t.typeArguments[0]!;
+      const name = t.typeName.getText();
+      if (name === "Array" || name === "ReadonlyArray") this.unpromise(arg, e);
+      if (!PROMISE_TYPES.has(name)) return;
+      // `Promise<A | B>[]` → `(A | B)[]`.
+      const wrap = ts.isArrayTypeNode(t.parent) && !(ts.isTypeReferenceNode(arg) || ts.isArrayTypeNode(arg) || ts.isTypeLiteralNode(arg) || ts.isParenthesizedTypeNode(arg) || ts.isToken(arg));
+      e.replace(t.getStart(), arg.getStart(), wrap ? "(" : "");
+      e.replace(arg.end, t.end, wrap ? ")" : "");
     }
   }
 

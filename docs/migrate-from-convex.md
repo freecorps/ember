@@ -44,6 +44,17 @@ A callback passed by name (`ids.map(load)`) counts as synchronous only when its 
 
 An array held in a `const` is judged by everything that gets into it, not by how it starts: its initializer, `push`, `unshift`, `splice`, `fill`, `ps[i] = x`, and the same through another name (`const q = ps`). One value that stays a Promise (`ps.push(sendMail(to))`), or one use the analysis does not follow (the array passed to a function, returned, held in an object, exported), keeps the `Promise.all`, and its function, async, and the manual item names it: add every element in the function that awaits them, or move the I/O to an action.
 
+**A Promise held before it is awaited** (`const p = load(ctx, id); ...; await p`, or an array of them): in Convex the load starts at the call and its result, or its error, arrives at the await; in Ember both happen at the call. The function converts when nothing can tell the two apart. Otherwise it stays async, with a manual item that says what to change:
+
+| In the source | What happens |
+| --- | --- |
+| The variable is tested for whether it was started (`const p = id ? load(ctx, id) : null; return p ? await p : 0`) | A Promise is always truthy, a document that is `null` is not: the empty value becomes `undefined` and the tests `=== undefined`/`!== undefined`. Manual when the result can be `undefined` or has no known type: test what decides whether to load it instead. Nothing changes when the result is always an object. |
+| A `try` around the await and not the call, or a `.catch` on the variable | Manual: the error would be thrown at the call. Put the call where its result is awaited, in the same `try`. |
+| A write between the call and the await | Manual when it writes a table that a later step of the load reads (or the load's later steps write one used in between), or when the analysis cannot tell. A load of one step, or other tables, converts: Convex had issued the first step at the call. |
+| `Promise.all` of writes in a `try`/`catch` (here or in a caller) that lets the mutation go on | Manual: in Convex the other elements' writes had started and stay; one after another, those past the failure would not run. Catch per element, inside the callback. A `catch` that always rethrows converts, since everything is undone either way. |
+
+The declared type of such a variable loses its `Promise` (`const ps: Promise<Doc>[] = []` → `Doc[]`).
+
 **Never touches** `action`, `internalAction`, or `httpAction` (nor anything inside them): I/O is allowed there and `ctx.runQuery`/`runMutation` remain async.
 
 ### Helpers shared with actions

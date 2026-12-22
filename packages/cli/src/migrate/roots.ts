@@ -111,7 +111,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     if (kind === "async-function" && hint.decl) return fnRoot(kind, hint.decl);
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;
-    if (kind === "promise-all") return located(kind, norm(e), e);
+    if (kind === "promise-all" || kind === "held-promise") return located(kind, norm(ts.isVariableDeclaration(e) ? e.name : e), e);
     if (kind === "fetch") label = "fetch";
     else if (kind === "new-promise") label = "new Promise";
     else if (kind === "run-action" && ts.isCallExpression(e)) label = `ctx.runAction(${e.arguments[0] ? norm(e.arguments[0]) : ""})`;
