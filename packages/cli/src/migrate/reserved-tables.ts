@@ -2,20 +2,11 @@
 // the ones the app's own options give Better Auth's tables (`modelName`). A manual item each: the table is not renamed
 // here, since its rows, what other systems call it and every id's type go with the name.
 
-import { assertNoReservedTables } from "@freecorps/ember-auth";
+// Not the root entry: it loads Better Auth, and in the published CLI (one file) with every command.
+import { isReservedAuthTable } from "@freecorps/ember-auth/reserved-tables";
 import ts from "typescript";
 import { keyOf, skipOuter, type Analysis } from "./analyze.ts";
 import { literalsOf } from "./auth-config.ts";
-
-/** What codegen says of the name: the one list is its own. */
-function isReserved(name: string): boolean {
-  try {
-    assertNoReservedTables([name]);
-    return false;
-  } catch {
-    return true;
-  }
-}
 
 /** The tables of `defineSchema(...)` in the app's schema.ts, by the node that names each. */
 function tablesOf(a: Analysis): Map<string, ts.Node> {
@@ -59,7 +50,7 @@ function modelNames(a: Analysis, options: ts.Node | undefined): Set<string> {
 export function reportReservedTables(a: Analysis, options: ts.Node | undefined): void {
   const custom = modelNames(a, options);
   for (const [name, node] of tablesOf(a)) {
-    if (!custom.has(name) && !isReserved(name)) continue;
+    if (!custom.has(name) && !isReservedAuthTable(name)) continue;
     a.find(
       node,
       "manual",

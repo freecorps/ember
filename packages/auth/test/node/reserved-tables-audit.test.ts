@@ -16,7 +16,8 @@ import type { BetterAuthPlugin } from "better-auth";
 import * as P from "better-auth/plugins";
 import Stripe from "stripe";
 import { describe, expect, it } from "vitest";
-import { authTablesManifest, RESERVED_AUTH_TABLES } from "../../src/codegen.ts";
+import { authTablesManifest } from "../../src/codegen.ts";
+import { RESERVED_AUTH_TABLES } from "../../src/reserved-tables.ts";
 import { defineAuth } from "../../src/define.ts";
 
 const noop = async () => {};
