@@ -113,16 +113,13 @@ describe("the fixture app: a local install with organizations", () => {
     await expect(bia!.mutation(projects.renameOrganization, { organizationId: "acme", name: "No" })).rejects.toThrow(/Only owners/);
   });
 
-  it("its action helpers answer as the component did when no row matches", async () => {
+  it("its action helpers answer as the component did when no row matches: updateOne threw, deleteOne did nothing", async () => {
     const { authUpdateOne } = (await import(pathToFileURL(join(out, "authCompat.ts")).href)) as { authUpdateOne: (...a: unknown[]) => Promise<unknown> };
     const ctx = (update: () => Promise<unknown>, shard = "global:main") => ({ shard, authAdmin: { member: { update } } });
     expect(await authUpdateOne(ctx(async () => ({ id: "m1", role: "admin" })), "member", [], {})).toEqual({ id: "m1", _id: "m1", role: "admin" });
-    expect(await authUpdateOne(ctx(() => Promise.reject(new EmberError("NotFound", "no row"))), "member", [], {})).toBeNull();
-    await expect(authUpdateOne(ctx(() => Promise.reject(new EmberError("CommandRefused" as never, "refused"))), "member", [], {})).rejects.toThrow("refused");
-    // In an organization's shard that is also what another organization's row looks like.
     const none = () => Promise.reject(new EmberError("NotFound", "no row"));
-    await expect(authUpdateOne(ctx(none, "org:acme"), "member", [{ field: "id", value: "m9" }], {})).rejects.toMatchObject({ code: "WrongShard" });
-    expect(await authUpdateOne(ctx(none, "org:acme"), "member", [{ field: "id", value: "m9" }, { field: "organizationId", value: "acme" }], {})).toBeNull();
+    for (const shard of ["global:main", "org:acme"]) await expect(authUpdateOne(ctx(none, shard), "member", [{ field: "id", value: "m9" }], {})).rejects.toMatchObject({ code: "NotFound" });
+    await expect(authUpdateOne(ctx(() => Promise.reject(new EmberError("CommandRefused" as never, "refused"))), "member", [], {})).rejects.toThrow("refused");
   });
 
   it("a write its shard may not make undoes the whole mutation, instead of being refused after its commit", async () => {
@@ -138,23 +135,46 @@ describe("the fixture app: a local install with organizations", () => {
         replicas: authReplicaTables((await load("auth.config.ts")).default as EmberAuthConfig),
         defaultShard: shard,
       });
-      await f.seedReplica("auth:organization", [{ id: "acme", name: "Acme", slug: "acme", createdAt: 1 }]);
-      await f.seedReplica("auth:member", [{ id: "m1", organizationId: "acme", userId: "u1", role: "owner", createdAt: 1 }]);
+      if (shard !== "org:new") await f.seedReplica("auth:organization", [{ id: "acme", name: "Acme", slug: "acme", createdAt: 1 }]);
+      if (shard !== "org:new") await f.seedReplica("auth:member", [{ id: "m1", organizationId: "acme", userId: "u1", role: "owner", createdAt: 1 }]);
       const code = await f.mutation((anyApi as any).w.send, {}).then(() => "sent", (e: { code?: string }) => e.code);
       return [code, (await f.query((anyApi as any).w.all, {}) as unknown[]).length];
     };
-    const [sent, refused] = [["sent", 1], ["WrongShard", 0]];
-    const id = (value: string, field = "id") => [{ field, value }];
+    const [sent, refused, invalid, missing] = [["sent", 1], ["WrongShard", 0], ["ValidationError", 0], ["NotFound", 0]];
+    const id = (value: unknown, field = "id") => [{ field, value }];
     expect(await send("member", "delete", id("m1"))("org:acme")).toEqual(sent);
     expect(await send("member", "delete", id("m9"))("org:acme")).toEqual(refused);
     expect(await send("member", "delete", id("m9"))("global:main")).toEqual(sent);
     expect(await send("member", "deleteMany", id("other", "organizationId"))("org:acme")).toEqual(refused);
     expect(await send("team", "create", { name: "t", organizationId: "other", createdAt: 1 })("org:acme")).toEqual(refused);
-    expect(await send("organization", "update", id("acme"), { slug: "new" })("org:acme")).toEqual(refused);
-    expect(await send("user", "update", id("u1"), { banned: true })("org:acme")).toEqual(refused);
+    expect(await send("user", "update", id("u1"), { image: "x" })("org:acme")).toEqual(refused);
     expect(await send("session", "deleteMany", id("u1", "userId"))("org:acme")).toEqual(refused);
     expect(await send("member", "update", id("m1"), { role: "admin" })("org:acme")).toEqual(sent);
-    expect(await send("member", "update", id("m1"), { userId: "u2" })("org:acme")).toEqual(refused);
+    // Whose organization it is, said beside: not a way past the model (M2), and only as the string itself (minor 2).
+    for (const model of ["user", "session"]) expect(await send(model, "delete", [...id("u1"), ...id("acme", "organizationId")])("org:acme"), model).toEqual(invalid);
+    for (const own of [["acme"], { toString: () => "acme" }, 5, null, true]) expect(await send("member", "deleteMany", id(own, "organizationId"))("org:acme")).toEqual(invalid);
+    // What the Auth DO would refuse, or find out, only after the commit.
+    expect(await send("organization", "update", id("acme"), { slug: "new" })("org:acme")).toEqual(invalid);
+    expect(await send("member", "update", id("m1"), { userId: "u2" })("org:acme")).toEqual(invalid);
+    expect(await send("member", "update", id("m1"), { organizationId: "acme" })("org:acme")).toEqual(invalid);
+    expect(await send("member", "update", id("m1"), { id: "m2" })("org:acme")).toEqual(invalid);
+    expect(await send("member", "update", id("m1"), {})("org:acme")).toEqual(invalid);
+    expect(await send("member", "update", id("m1"), { role: null })("org:acme")).toEqual(invalid);
+    expect(await send("member", "update", id("m1"), { role: 1 })("org:acme")).toEqual(invalid);
+    expect(await send("member", "update", id("m1"), { nickname: "x" })("org:acme")).toEqual(invalid);
+    expect(await send("member", "create", { organizationId: "acme", userId: "u2", role: "member" })("org:acme")).toEqual(invalid);
+    expect(await send("member", "create", { organizationId: "acme", userId: "u2", role: "member", createdAt: NaN })("org:acme")).toEqual(invalid);
+    expect(await send("team", "create", { name: "t", organizationId: "acme", createdAt: 1, memberCount: 3 })("global:main")).toEqual(invalid);
+    expect(await send("user", "create", { name: "x", email: "x@example.test" })("global:main")).toEqual(invalid);
+    expect(await send("session", "update", id("s1"), { activeOrganizationId: "acme" })("global:main")).toEqual(invalid);
+    expect(await send("organization", "deleteMany", id("acme"))("org:acme")).toEqual(invalid);
+    expect(await send("passkey", "delete", id("p1"))("global:main")).toEqual(invalid);
+    // The component's `updateOne` threw when no row matched: every equality, in a shard whose copy says so (B1).
+    expect(await send("member", "update", [...id("m9"), ...id("acme", "organizationId")], { role: "admin" })("org:acme")).toEqual(missing);
+    expect(await send("member", "update", [...id("m1"), ...id("admin", "role")], { role: "owner" })("org:acme")).toEqual(missing);
+    expect(await send("member", "update", [...id("m1"), ...id("owner", "role")], { role: "admin" })("org:acme")).toEqual(sent);
+    expect(await send("organization", "update", id("acme"), { name: "x" })("global:main")).toEqual(refused);
+    expect(await send("organization", "update", id("new"), { name: "x" })("org:new")).toEqual(["Unavailable", 0]);
   });
 
   it("null finds the row whose field is missing, as the component did, and no other", async () => {
@@ -423,7 +443,7 @@ describe("adapter writes", () => {
   it.each([
     ["create", '{ model: "member", data: { organizationId: args.a, userId: args.b, role: "member", createdAt: 1 } }', "", 'authCommands(ctx, "member").create({ organizationId: args.a, userId: args.b, role: "member", createdAt: 1 })'],
     ["updateOne", `{ model: "organization", ${BY_ID}, update: { name: args.b } }`, "", 'authCommands(ctx, "organization").update([{ field: "id", value: args.a }], { name: args.b })'],
-    ["updateOne", '{ model: "user", where: [{ field: "email", value: args.a }], update: { name: args.b } }', "", 'authCommands(ctx, "user").update([{ field: "email", value: args.a }], { name: args.b })'],
+    ["updateOne", `{ model: "member", ${BY_ID}, update: { role: args.b } }`, "", 'authCommands(ctx, "member").update([{ field: "id", value: args.a }], { role: args.b })'],
     ["deleteOne", `{ model: "invitation", ${BY_ID} }`, "", 'authCommands(ctx, "invitation").delete([{ field: "id", value: args.a }])'],
     ["deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', ", paginationOpts: { cursor: null, numItems: 100 }", 'authCommands(ctx, "session").deleteMany([{ field: "userId", value: args.a }])'],
   ])("in a mutation: %s %s", (op, input, more, out) => {
@@ -435,9 +455,12 @@ describe("adapter writes", () => {
     if (op === "deleteMany") expect(m).toContain("deletes every row that matches");
   });
 
-  it("a call nobody awaited has no TODO, and a handler that stays async loses the await too", () => {
+  it("a call nobody awaited says it too, and a handler that stays async loses the await", () => {
     const input = `{ model: "invitation", ${BY_ID} }`;
-    expect(app(inMutation(`${write("deleteOne", input)};`)).outputs["a.ts"]).toContain('{\n  authCommands(ctx, "invitation").delete(');
+    for (const how of ["", "void ", "void await "]) expect(app(inMutation(`${how}${write("deleteOne", input)};`)).outputs["a.ts"], how).toContain(`{\n  ${TODO}authCommands(ctx, "invitation").delete([{ field: "id", value: args.a }]);`);
+    // Beside other code on its line, the note takes none of it.
+    const line = app(inMutation(`if (args.b) { await ${write("deleteOne", input)}; }`)).outputs["a.ts"]!;
+    expect(line).toContain(`if (args.b) { /* ${TODO.slice(3).trim()} */ authCommands(ctx, "invitation").delete([{ field: "id", value: args.a }]); }`);
     const r = app(inMutation(`await fetch("https://example.test");\n  await ${write("deleteOne", input)};`));
     expect(r.outputs["a.ts"]).toContain(`${TODO}authCommands(ctx, "invitation").delete(`);
     expect(found(r)).toContain("review auth-write");
@@ -450,7 +473,7 @@ describe("adapter writes", () => {
   await ${write("deleteOne", `{ model: "invitation", ${BY_ID} }`)};
   await ${write("deleteMany", '{ model: "member", where: [{ field: "organizationId", value: args.a }] }', ", paginationOpts: { cursor: null, numItems: 100 }")};
 } });
-`);
+`, { plugins: "organization({ teams: { enabled: true } }), " });
     const text = r.outputs["a.ts"]!;
     expect(text).toContain('const team = await authCreate(ctx, "team", { name: "x", organizationId: args.a, createdAt: 1 });');
     expect(text).toContain('await authUpdateOne(ctx, "team", [{ field: "id", value: team._id }], { name: "y" });');
@@ -479,7 +502,7 @@ describe("adapter writes", () => {
     ["a create without its owner", `await ${write("create", '{ model: "member", data: { role: "x" } }')};`, /no placement field \(organizationId\)/],
     ["a row that changes owner", `await ${write("updateOne", `{ model: "member", ${BY_ID}, update: { organizationId: args.b } }`)};`, /a row never moves/],
     ["a trigger handle", `await ${write("deleteOne", `{ model: "member", ${BY_ID} }`, ', onDeleteHandle: "h"')};`, /onDeleteHandle/],
-    ["a failure the code catches", `try { await ${write("deleteOne", `{ model: "member", ${BY_ID} }`)}; } catch { return 1; }`, /in a `try`/],
+    ["a failure the code catches", `try { await ${write("deleteOne", `{ model: "member", ${BY_ID} }`)}; } catch { return 1; }`, /its failure would be caught \(a `try`/],
   ])("negative: %s", (_what, body, why) => {
     const r = app(inMutation(body));
     expect(r.outputs["a.ts"]).toContain("components.betterAuth.adapter.");
@@ -499,7 +522,7 @@ describe("adapter writes", () => {
   ])("negative: Better Auth's rows are read after the write, %s", (_what, code) => {
     const r = app(code);
     expect(r.outputs["a.ts"]).toContain("components.betterAuth.adapter.deleteOne");
-    expect(message(r, "auth-write")).toMatch(/reads Better Auth's rows after it \(a\.ts:\d+\)/);
+    expect(message(r, "auth-write")).toMatch(/reads Better Auth's rows after it \(a\.ts:\d+: /);
   });
 
   it("a read before the write, or of other rows, does not keep it", () => {
@@ -701,7 +724,9 @@ export const g = mutation({ args: {}, handler: async (ctx) => { await ctx.runMut
     const v = await verify(join(dir, "ember"), false);
     expect(v.codegenError).toBeUndefined();
     const lines = r.outputs["a.ts"]!.split("\n");
-    for (const d of v.diagnostics) expect(lines[Number(/^a\.ts:(\d+)/.exec(d)?.[1]) - 1] ?? d, d).toMatch(/getAuth|codes\.put/);
+    // tsc points at the two uses that nothing converted, and at nothing else.
+    const at = v.diagnostics.map((d) => lines[Number(/^a\.ts:(\d+)/.exec(d)?.[1]) - 1] ?? d);
+    expect(at).toEqual([expect.stringMatching(/authComponent\.getAuth\(/), expect.stringMatching(/codes\.put/)]);
   }, 60_000);
 });
 

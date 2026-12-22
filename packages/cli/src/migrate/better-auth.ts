@@ -11,6 +11,8 @@
 //   read of the copied table, when its `where` is a literal list of equalities that names one organization's rows (it
 //   throws in any shard that cannot answer); in an action, `ctx.authAdmin`. Everything else stays as it is and is
 //   reported with the call that replaces it.
+// - Its writes become `ctx.authCommands` in a mutation and `ctx.authAdmin` in an action, through helpers that throw where
+//   Convex's component did or where Better Auth would refuse the write after the mutation committed (auth-fields.ts, component-version.ts).
 // - `createClient`, `createAuth`, `registerRoutes`, `clientApi` and `triggersApi` go. A use of them with no target
 //   keeps the name, bound to `notConverted("...")`: the module still loads, the use throws, and the report has it.
 //   Where a function only tests, compares or passes such a name, `throwNotConverted("...")` takes its place.
@@ -27,6 +29,7 @@ import ts from "typescript";
 import { isFnNode, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
 import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, plainModule, resolveModule, type AuthConfigResult } from "./auth-config.ts";
+import { authFields, declaredFields, TENANT_MODELS, type AuthFields } from "./auth-fields.ts";
 import { PROVIDER_TOKEN_TARGET, VERIFICATION_TARGET, type AuthComponent, type LocalComponent } from "./components.ts";
 import type { FileRewriter } from "./rewrite.ts";
 
@@ -141,9 +144,14 @@ export function promotedFiles(components: readonly LocalComponent[], read: (f: s
   return new Set(components.filter((c) => isBetterAuth(c, read)).flatMap((c) => c.files.filter((f) => /\.(ts|js)$/.test(f) && setup(read(f)))));
 }
 
-const skipParens = (e: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(e) ? skipParens(e.expression) : e);
-const HOOKS = "The `databaseHooks` of ember/auth.config.ts run on it";
-const ALL_ROWS = "It deletes every row that matches, where one call of Convex's deleted a page of them (`numItems`)";
+const HOOKS = "The `databaseHooks` of ember/auth.config.ts run on it, and the triggers of its model once you wire them, where Convex's component ran neither";
+/** The models whose rows other rows belong to (`onDelete: cascade` in Better Auth's tables): Convex's component left those. */
+const CASCADES: Readonly<Record<string, string>> = { user: "sessions, accounts, memberships and invitations", organization: "members, invitations, teams and roles", team: "members" };
+const ALL_ROWS = "It deletes every row that matches, where one call of Convex's deleted a page of them (`numItems`); none is a success";
+/** The rows of a page of `deleteMany` from which its size bounds a transaction, and is not how many rows to delete. */
+const WHOLE_PAGE = 100;
+/** Array methods and Promise combinators that call what they are given and hide none of its errors. */
+const PASSES_ERRORS = /^(map|forEach|flatMap|filter|reduce|find|some|every|all|race|then|finally)$/;
 const propOf = (o: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined => {
   for (const p of o.properties) {
     if (ts.isPropertyAssignment(p) && nameOf(p) === name) return p.initializer;
@@ -180,6 +188,14 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   /** Constants that hold the component or a part of it (`const ba = components.betterAuth`), and the client's aliases. */
   private readonly aliases = new Set<ts.VariableDeclaration>();
   private readonly usedAliases = new Set<ts.Node>();
+  /** Whether `updateOne` on a missing row threw in the component's version (component-version.ts). */
+  updateThrew = true;
+  /** What the generated `authCommands` checks: the fields of each model a command writes that Better Auth has here. */
+  writable(): Map<string, AuthFields> {
+    return new Map(Object.keys(AUTH_WRITE_MODELS).flatMap((m) => ((fields) => (fields ? [[m, fields] as const] : []))(this.fieldsIn(m))));
+  }
+  /** The handlers of the component's `triggers`. */
+  private readonly triggers = new Set<ts.Node>();
   /** Component calls that were converted. */
   private readonly converted = new Set<ts.Node>();
   /** References to the component this class reports or removes itself (components.ts skips them). */
@@ -321,6 +337,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         for (const p of h.properties) {
           const fn = ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.a.functionOf(p.initializer) : undefined;
           if (!fn) continue;
+          this.triggers.add(fn);
           this.a.add(fn, "mutation", "trigger", `Better Auth trigger ${m.name!.getText()}.${p.name!.getText()}`);
           const ctx = fn.parameters[0];
           if (ctx) this.a.bind(ctx.name, ["ctx"]);
@@ -436,17 +453,24 @@ export class BetterAuth implements AuthHooks, AuthComponent {
    * What `e` is of `components` (`["betterAuth", "adapter", "findOne"]`; `[]`: the object itself), through constants
    * and destructuring; undefined when it is not known to be a part of it.
    */
-  private componentPath(e: ts.Expression, depth = 0): string[] | undefined {
+  private componentPath(e: ts.Expression): string[] | undefined {
+    return this.pathFrom(/^components$/, e);
+  }
+  /** The same for a function of the app: `internal.users.check` is `["users", "check"]`. */
+  private functionPath(e: ts.Expression): string[] | undefined {
+    return this.pathFrom(/^(internal|api)$/, e);
+  }
+  private pathFrom(root: RegExp, e: ts.Expression, depth = 0): string[] | undefined {
     const x = skipOuter(e);
     if (depth > 12) return undefined;
     const imp = this.a.importOf(x);
-    if (imp?.name === "components" && /(^|\/)_generated\/(api|server)(\.js)?$/.test(imp.module)) return [];
+    if (imp && root.test(imp.name) && /(^|\/)_generated\/(api|server)(\.js)?$/.test(imp.module)) return [];
     if (ts.isPropertyAccessExpression(x)) {
-      const base = this.componentPath(x.expression, depth + 1);
+      const base = this.pathFrom(root, x.expression, depth + 1);
       return base && [...base, x.name.text];
     }
     if (ts.isElementAccessExpression(x)) {
-      const base = ts.isStringLiteralLike(x.argumentExpression) ? this.componentPath(x.expression, depth + 1) : undefined;
+      const base = ts.isStringLiteralLike(x.argumentExpression) ? this.pathFrom(root, x.expression, depth + 1) : undefined;
       return base && [...base, (x.argumentExpression as ts.StringLiteralLike).text];
     }
     if (!ts.isIdentifier(x) || (imp && !imp.module.startsWith("."))) return undefined;
@@ -459,7 +483,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       d = d.parent.parent;
     }
     if (!d || !ts.isVariableDeclaration(d) || !d.initializer || !this.a.inProject(d) || !ts.isVariableDeclarationList(d.parent) || !(d.parent.flags & ts.NodeFlags.Const)) return undefined;
-    const base = this.componentPath(d.initializer, depth + 1);
+    const base = this.pathFrom(root, d.initializer, depth + 1);
     return base && [...base, ...keys];
   }
   /** Whether a path is Better Auth's component, or an object that holds it. */
@@ -921,16 +945,28 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   }
   /** The handler `ctx.runMutation(internal.users.check, …)` runs. */
   private calledBy(n: ts.CallExpression): FnNode | undefined {
+    const run = this.runs(n);
+    return run && !run.later ? this.registered(run.ref) : undefined;
+  }
+  /** The function reference a call gives `ctx.run*` (`later`: `ctx.scheduler.runAfter` and `runAt`, after the commit). */
+  private runs(n: ts.CallExpression): { ref: ts.Expression; later: boolean } | undefined {
     const callee = skipOuter(n.expression);
-    const ref = n.arguments[0] && skipOuter(n.arguments[0]);
-    if (!ts.isPropertyAccessExpression(callee) || !/^run(Query|Mutation)$/.test(callee.name.text) || !ref || !ts.isPropertyAccessExpression(ref)) return undefined;
-    const path = ref.getText().split(".").slice(1);
-    const sf = this.sources.find((x) => this.a.rel(x.fileName).replace(/\.[a-z]+$/, "") === path.slice(0, -1).join("/"));
+    const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+    const later = name === "runAfter" || name === "runAt";
+    const ref = later ? n.arguments[1] : name !== undefined && /^run(Query|Mutation|Action)$/.test(name) ? n.arguments[0] : undefined;
+    return ref && { ref, later };
+  }
+  /** The handler of the app's function a reference names, through constants and destructuring. */
+  private registered(ref: ts.Expression): FnNode | undefined {
+    const path = this.functionPath(ref);
+    const name = path?.at(-1);
+    const sf = path && this.sources.find((x) => this.a.rel(x.fileName).replace(/\.[a-z]+$/, "") === path.slice(0, -1).join("/"));
     for (const st of sf?.statements ?? []) {
-      if (!ts.isVariableStatement(st)) continue;
-      const d = st.declarationList.declarations.find((x) => x.name.getText() === path.at(-1));
-      const def = d?.initializer && skipOuter(d.initializer);
-      if (def && ts.isCallExpression(def)) return this.a.handlerOf(def);
+      let def: ts.Expression | undefined;
+      if (ts.isExportAssignment(st) && name === "default") def = skipOuter(st.expression);
+      else if (ts.isVariableStatement(st)) def = st.declarationList.declarations.find((x) => x.name.getText() === name)?.initializer;
+      const call = def && skipOuter(def);
+      if (call && ts.isCallExpression(call)) return this.a.handlerOf(call);
     }
     return undefined;
   }
@@ -1281,7 +1317,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     }
     if (c.op !== "findOne" && c.op !== "findMany") {
       const why = this.write(c, kind);
-      if (why) no("auth-write", `${why}. ${this.writeTarget(c, kind)}`);
+      if (why) no("auth-write", `${why}. ${this.writeTarget(c, /write it in an action/i.test(why) ? "action" : kind)}`);
       return;
     }
     if (!c.args || c.model === undefined) {
@@ -1323,6 +1359,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     if (model === "session" && op === "create") return "no command creates a session: signing in does";
     if (kind === "mixed") return "it is in a helper of queries, mutations and actions, which write Better Auth's rows in different ways: split it";
     if (kind === "unknown") return "the function it is in is not a mutation, an action or a helper the codemod knows";
+    if (this.triggered(c.call)) return "a Better Auth trigger of the app reaches it. Convex's component ran no trigger for a write of the app's own; Ember's run for every change of the table, so once wired it could set itself off again and again";
     const outer = skipOuter(c.call.arguments[1]!) as ts.ObjectLiteralExpression;
     const extra = outer.properties.find((p) => !["input", "paginationOpts"].includes(p.name?.getText() ?? "..."));
     if (extra) return `it passes \`${norm(extra, 40)}\`, which Ember's write does not have`;
@@ -1334,12 +1371,16 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const known = dataExpr && this.fieldsOf(dataExpr);
       if (!known) return `the fields of its \`${op === "create" ? "data" : "update"}\` are not all known`;
       fields = known;
+      if (!fields.size) return `its \`${op === "create" ? "data" : "update"}\` has no field`;
       if (fields.has("id") || fields.has("_id")) return op === "create" ? "it gives the row its id, which Ember draws (`rowId`)" : "it changes the row's id";
       const owner = op === "update" ? placedBy(model).find((f) => fields.has(f)) : undefined;
       if (owner) return `it changes \`${owner}\`, which places the row: a row never moves, so create the new one and delete this`;
     }
+    if (kind === "db" && op === "update" && (model === "member" || model === "teamMember") && fields.has("userId")) return "it gives a membership to another user, which Better Auth refuses: delete it and create the other's";
     const where = op === "create" ? [] : this.clauses(c.args);
     if (typeof where === "string") return `${where}, so the row it writes is unknown`;
+    const wrong = this.wrongFields(model, op, kind, fields, where);
+    if (wrong) return wrong;
     if (op !== "create") {
       if (!where.length) return "it has no `where`";
       if (where.some((w) => !w.eq || skipOuter(w.value).kind === ts.SyntaxKind.NullKeyword)) return "its `where` has more than equalities, so the row it writes cannot be shown to be the same";
@@ -1350,20 +1391,37 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const clauses: AuthCommandWhere[] = where.map((w, i) => ({ field: w.name, value: this.notText(w.value) ? i : `e00${i.toString(36)}${"0".repeat(29)}` }));
     const route = authCommandRoute(model, op, clauses, op === "create" ? Object.fromEntries([...fields].map((f) => [f, "x"])) : null);
     if (route.rule === "none") return `it cannot be routed when Better Auth has several shards: ${route.why}${op === "create" ? "" : ". Read the row first and name it by its id"}`;
+    if (op === "deleteMany") {
+      const page = propOf(outer, "paginationOpts");
+      const literal = page && skipOuter(page);
+      const of = (name: string) => ((x) => x && skipOuter(x))(literal && ts.isObjectLiteralExpression(literal) ? propOf(literal, name) : undefined);
+      const n = of("numItems");
+      if (n && of("cursor")?.kind !== ts.SyntaxKind.NullKeyword) return "it deletes one page of the rows that match, from a cursor, and Ember's `deleteMany` all of them: read the rows, then delete each by its id";
+      if (!n || !ts.isNumericLiteral(n) || Number(n.text) < WHOLE_PAGE) return `it deletes one page of the rows that match (\`numItems\` is ${n ? `\`${norm(n, 30)}\`` : "not in sight"}), and Ember's \`deleteMany\` all of them: read the rows, then delete each by its id`;
+    }
 
     const statement = this.discarded(c.call);
     if (kind === "action") {
       if (!statement && (op === "delete" || op === "deleteMany")) return "its result is used, and `ctx.authAdmin` answers another (nothing for `delete`, `{ count }` for `deleteMany`)";
       this.editWrite(c, op, where, dataExpr, undefined);
-      this.find(c.call, "review", "auth-write", `\`${this.label(c)}\` became \`ctx.authAdmin.${model}.${op}\` (through authCompat.ts): it writes with the authority of the shard the action runs in. \`global:main\`, where a converted function runs by default, writes any row; an organization's shard only its own organization's, and the rest throws there. ${HOOKS}${op === "deleteMany" ? `. ${ALL_ROWS}` : ""}`);
+      this.find(c.call, "review", "auth-write", `\`${this.label(c)}\` became \`ctx.authAdmin.${model}.${op}\` (through authCompat.ts)${op === "update" ? (this.updateThrew ? ", which throws when no row matches, as Convex's did" : ", which answers null when no row matches, as Convex's did") : ""}: it writes with the authority of the shard the action runs in. \`global:main\`, where a converted function runs by default, writes any row; an organization's shard only its own organization's, and the rest throws there. ${HOOKS}${op.startsWith("delete") && CASCADES[model] ? `. Better Auth deletes the row's ${CASCADES[model]} with it, which Convex's component left behind` : ""}${op === "deleteMany" ? `. ${ALL_ROWS}` : ""}`);
       return undefined;
     }
+    if (this.caught(c.call)) return "its failure would be caught (a `try`, a `.catch`, or a call it is handed to), in its function or in one that calls it. A command fails after the mutation committed: handle it in `onComplete`";
     if (!statement) return `its result is used, and a command answers only its \`id\`${op === "create" ? " and the new row's `rowId`" : ""}: the row arrives in \`onComplete\``;
-    if (this.caught(c.call)) return "it is in a `try` that would catch its failure, and a command fails after the mutation committed: handle it in `onComplete`";
     const later = this.readAfter(c.call, op === "delete" || op === "deleteMany" ? undefined : model);
-    if (later) return `the same mutation reads Better Auth's rows after it (${this.a.where(later)}), and would still see them as they were: the command is applied after the mutation commits`;
+    if (later) return `the app reads Better Auth's rows after it (${this.a.where(later)}: in the same mutation, in what called it, in a function it schedules, or in one the codemod cannot tell), and would still see them as they were: the command is applied after the mutation commits, and what the mutation schedules may run first. Read them, or schedule that, in \`onComplete\``;
+    if (model === "session" && [...fields].some((f) => f === "activeOrganizationId" || f === "activeTeamId")) return "Better Auth checks that the session's user is a member of the organization or team it makes active, which Convex's component did not do, and a command finds out after the mutation committed. Write it in an action, which answers in the call";
+    const hook = this.hookOf(model, op);
+    if (hook) return `the app's \`databaseHooks\` (${this.a.where(hook)}) run on it in Ember, which Convex's component did not do, and one that refuses it does so after the mutation committed`;
+    if (op === "create" && this.mentions("generateId")) return "Better Auth's `generateId` is set in the app's options, and a command draws the new row's id itself";
+    if (op === "update" && this.updateThrew) {
+      const missing = "Convex's `updateOne` threw when no row matched, and undid the mutation (up to version 0.12.7 of the component)";
+      if (!COPIED.has(model) || model === "user" || !this.copies || ((model === "team" || model === "teamMember") && this.config && !this.config.teams)) return `${missing}. A mutation has no copy of \`${model}\` rows that it may write, so it cannot tell: write it in an action`;
+      if (!where.some((w) => w.name === "id")) return `${missing}. A mutation can tell only for a row named by its \`_id\``;
+    }
     this.editWrite(c, op, where, dataExpr, statement);
-    this.find(c.call, "review", "auth-write", `\`${this.label(c)}\` became \`ctx.authCommands.${model}.${op}\`: Better Auth's shard applies it once, after this mutation commits (one that throws sends nothing). A failure there no longer throws here: it is logged (\`AuthCommandFailed\`), or goes to the internal mutation you pass as \`onComplete\`. ${op === "create" ? "" : "No matching row counts as a failure (`NotFound`), where Convex did nothing. "}It writes with this shard's authority: \`global:main\`, where a converted function runs by default, any row; an organization's shard only its own organization's, and a write that shard may not make throws here (\`WrongShard\`). ${HOOKS}${op === "deleteMany" ? `. ${ALL_ROWS}` : ""}`);
+    this.find(c.call, "review", "auth-write", `\`${this.label(c)}\` became \`ctx.authCommands.${model}.${op}\`: Better Auth's shard applies it once, after this mutation commits (one that throws sends nothing). A failure there no longer throws here: it is logged (\`AuthCommandFailed\`), or goes to the internal mutation you pass as \`onComplete\`. ${op === "delete" ? "No matching row is logged the same way (`NotFound`), where Convex did nothing. " : op === "update" ? (this.updateThrew ? "No such row in this shard's copy throws here, as in Convex: so it runs only in the organization's shard, and `global:main`, which has no copy, throws. " : "No matching row is logged the same way (`NotFound`), where Convex did nothing. ") : ""}It writes with this shard's authority: \`global:main\`, where a converted function runs by default, any row; an organization's shard only its own organization's, and a write that shard may not make throws here (\`WrongShard\`), as does a value its field does not hold. ${HOOKS}${op.startsWith("delete") && CASCADES[model] ? `. Better Auth deletes the row's ${CASCADES[model]} with it, which Convex's component left behind` : ""}${op === "deleteMany" ? `. ${ALL_ROWS}` : ""}`);
     return undefined;
   }
   /** The field names of an object expression, or undefined when they are not all known. */
@@ -1381,9 +1439,14 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       }
       return out;
     }
-    const t = this.a.checker.getTypeAtLocation(x);
-    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || !(t.flags & ts.TypeFlags.Object) || t.getStringIndexType()) return undefined;
-    for (const p of t.getProperties()) out.add(p.name);
+    // Of a conditional spread, every field it may give. (A static type is not enough: the value may have more fields.)
+    const parts = ts.isConditionalExpression(x) ? [x.whenTrue, x.whenFalse] : ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? [x.right] : undefined;
+    if (!parts) return undefined;
+    for (const part of parts) {
+      const inner = this.fieldsOf(part);
+      if (!inner) return undefined;
+      for (const f of inner) out.add(f);
+    }
     return out;
   }
   /** A value that is plainly not text: a number or a boolean. */
@@ -1397,14 +1460,95 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     while (ts.isParenthesizedExpression(p) || ts.isAwaitExpression(p) || ts.isVoidExpression(p)) p = p.parent;
     return ts.isExpressionStatement(p) ? p : undefined;
   }
-  /** Inside the `try` block, with a `catch`, of the function that runs `n`. */
-  private caught(n: ts.Node): boolean {
-    for (let p = n; p.parent && !isFnNode(p); p = p.parent) if (ts.isTryStatement(p.parent) && p.parent.tryBlock === p && p.parent.catchClause) return true;
-    return false;
+  /** The fields of a model of Better Auth with the app's options; undefined: it has no such model there. */
+  private fieldsIn(model: string): AuthFields | undefined {
+    const plugins = new Set(this.config?.plugins.keys() ?? []);
+    if (this.organizations) plugins.add("organization");
+    if (this.config?.teams) plugins.add("teams");
+    if (this.config?.roles) plugins.add("dynamicAccessControl");
+    const declared = model === "user" || model === "session" ? declaredFields(this.a, this.options?.node, [model]) : declaredFields(this.a, this.config?.plugins.get("organization")?.arguments[0], ["schema", model]);
+    return authFields(model, plugins, declared);
+  }
+  /** Why a write with these fields is not one Better Auth takes, or not before the mutation commits. */
+  private wrongFields(model: string, op: AuthCommandOp, kind: string, set: ReadonlySet<string>, where: readonly Clause[]): string | undefined {
+    const fields = this.fieldsIn(model);
+    if (!fields) return `\`${model}\` is not a model of Better Auth with the options in sight (the plugin that has it is not on)`;
+    const named = [...set, ...where.map((w) => w.name).filter((f) => f !== "id" && f !== "_creationTime")];
+    const unknown = named.find((f) => !fields.has(f));
+    if (unknown !== undefined) return `\`${unknown}\` is not a field Better Auth's \`${model}\` is known to have here (one only the component's table had, one of a plugin that is not on, or an \`additionalFields\` entry that is not all literal)`;
+    const sealed = TENANT_MODELS.has(model) ? [...set].find((f) => !fields.get(f)!.input) : undefined;
+    if (sealed !== undefined) return `it sets \`${sealed}\`, which Better Auth sets itself (\`input: false\`) and refuses from an organization's shard`;
+    const missing = op === "create" ? [...fields].find(([f, x]) => x.need === "!" && !set.has(f)) : undefined;
+    // (A row without its owner has a reason of its own: it cannot be routed.)
+    if (missing && !placedBy(model).includes(missing[0])) return `its \`data\` has no \`${missing[0]}\`, which a new row needs`;
+    const unique = kind === "action" ? undefined : [...set].find((f) => fields.get(f)!.unique);
+    if (unique !== undefined) return `it sets \`${unique}\`, which must be unique. Convex checked that in the mutation, which a value already taken undid; a command finds out after the mutation committed. Write it in an action, which answers in the call`;
+    return undefined;
+  }
+  /** The app's own database hook that would run on a write (Convex's component ran none for it). */
+  private hookOf(model: string, op: AuthCommandOp): ts.Node | undefined {
+    const at = this.options && propOf(this.options.node, "databaseHooks");
+    // Not among the options as written, but somewhere in the app: a spread or a plugin of its own may have them.
+    if (!at) return this.mentions("databaseHooks");
+    let o: ts.Expression = at;
+    for (const key of [model, op === "deleteMany" ? "delete" : op]) {
+      const x = skipOuter(o);
+      if (!ts.isObjectLiteralExpression(x) || x.properties.some((p) => ts.isSpreadAssignment(p) || nameOf(p) === undefined)) return o;
+      const p = x.properties.find((y) => nameOf(y) === key);
+      if (!p) return undefined;
+      if (!ts.isPropertyAssignment(p)) return p;
+      o = p.initializer;
+    }
+    return o;
+  }
+
+  /** The first place the app's code names an option of Better Auth's. */
+  private mentions(option: string): ts.Node | undefined {
+    const find = (n: ts.Node): ts.Node | undefined => ((ts.isIdentifier(n) || ts.isStringLiteralLike(n)) && n.text === option ? n : ts.forEachChild(n, find));
+    for (const sf of this.sources) {
+      const at = sf.text.includes(option) ? find(sf) : undefined;
+      if (at) return at;
+    }
+    return undefined;
+  }
+
+  // ------------------------------------------------------------------------------------ what runs around a write
+
+  /** Whether something that runs `n` hides its failure: in its function, in the functions around it, or in their callers. */
+  private caught(n: ts.Node, seen = new Set<ts.Node>()): boolean {
+    let top: FnNode | undefined;
+    for (let p = n; p.parent; p = p.parent) {
+      const up = p.parent;
+      if (isFnNode(p)) top = p;
+      // (A `finally` can `return` over the failure, and its work would stay when the mutation is no longer undone.)
+      if (ts.isTryStatement(up) && up.tryBlock === p) return true;
+      if (ts.isPropertyAccessExpression(up) && up.expression === p && ts.isCallExpression(up.parent) && up.parent.expression === up) {
+        if (up.name.text === "catch" || (up.name.text === "then" && up.parent.arguments.length > 1)) return true;
+      }
+      // Handed to a function that may catch, or not even wait: only the array's and Promise's own are known not to.
+      if (ts.isCallExpression(up) && up.expression !== p && (isFnNode(p) || p === n || ts.isArrayLiteralExpression(p) || ts.isCallExpression(p))) {
+        const callee = skipOuter(up.expression);
+        const method = ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
+        const passes = this.topFunction(up) ? method !== undefined && PASSES_ERRORS.test(method) && !this.a.functionOf(callee) : this.a.builderKind(callee) !== undefined;
+        if (!passes) return true;
+      }
+    }
+    if (!top || seen.has(top)) return false;
+    seen.add(top);
+    return this.usesOf(top).some((u) => !u.later && this.caught(u.node, seen));
+  }
+  /** Whether a trigger of the component's client can run `n`, directly, through the app's functions or a job. */
+  private triggered(n: ts.Node, seen = new Set<ts.Node>()): boolean {
+    for (let p: ts.Node | undefined = n; p; p = p.parent) if (this.triggers.has(p)) return true;
+    const fn = this.topFunction(n);
+    if (!fn || seen.has(fn)) return false;
+    seen.add(fn);
+    return this.usesOf(fn).some((u) => this.triggered(u.node, seen));
   }
   /**
-   * A read of Better Auth's rows that can run after `write` in the same transaction: later in its function, in a loop
-   * around it, or in what calls that function. `model`: only of these rows (undefined: any, since a delete cascades).
+   * What reads Better Auth's rows after `write`, or may: later in its function, in a loop around it, in what called that
+   * function, or in a function the same mutation schedules (before the write too: it runs after the commit, and may run
+   * before the command is sent). `model`: only of these rows (undefined: any, since a delete cascades).
    */
   private readAfter(write: ts.Node, model: string | undefined, seen = new Set<ts.Node>()): ts.Node | undefined {
     const fn = this.topFunction(write);
@@ -1412,47 +1556,88 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     seen.add(fn);
     let again: ts.Node | undefined;
     for (let p = write.parent; p !== fn; p = p.parent) if (isFnNode(p) || ts.isIterationStatement(p, false)) again = p;
+    const inMutation = this.kindOf(write) !== "action";
     const visit = (n: ts.Node): ts.Node | undefined => {
-      if (n.end <= write.end && !(again && n.pos >= again.pos)) return undefined;
-      if (n !== write && ts.isCallExpression(n) && (n.pos >= write.end || (again && n.pos >= again.pos)) && this.readsAuth(n, model, new Set())) return n;
-      return ts.forEachChild(n, visit);
+      if (n === write || (n.pos <= write.pos && n.end >= write.end)) return ts.forEachChild(n, visit);
+      const after = n.pos >= write.end || (!!again && n.pos >= again.pos && n.end <= again.end);
+      return (after || inMutation) && this.reads(n, model, after ? "now" : "later", new Set()) ? n : ts.forEachChild(n, visit);
     };
     const here = visit(fn);
     if (here) return here;
-    for (const c of this.callsOf(fn)) {
-      const later = this.readAfter(c, model, seen);
+    for (const u of this.usesOf(fn)) {
+      const later = u.later ? undefined : this.readAfter(u.node, model, seen);
       if (later) return later;
     }
     return undefined;
   }
-  /** Whether `call` reads Better Auth's rows, itself or in the app's functions it runs. */
-  private readsAuth(call: ts.CallExpression, model: string | undefined, seen: Set<ts.Node>): boolean {
-    const adapter = this.adapterCall(call);
-    if (adapter) return /^find/.test(adapter.op) && (model === undefined || adapter.model === undefined || adapter.model === model);
-    const method = this.clientMethod(call);
-    if (method !== undefined) return model === undefined || model === "user";
-    const fn = this.a.functionOf(call.expression) ?? this.calledBy(call);
-    if (!fn || seen.has(fn)) return false;
-    seen.add(fn);
-    const visit = (n: ts.Node): boolean => (ts.isCallExpression(n) && this.readsAuth(n, model, seen)) || !!ts.forEachChild(n, visit);
-    return visit(fn);
+  /**
+   * Whether the node itself (not what is inside it) reads Better Auth's rows, in the app's functions it runs too. `when`:
+   * `now`, in this transaction or after it; `later`, only in a function it schedules or hands to something that may.
+   */
+  private reads(n: ts.Node, model: string | undefined, when: "now" | "later", seen: Set<string>): boolean {
+    const inside = (fn: FnNode, w: "now" | "later"): boolean => {
+      const key = `${w}:${fn.getSourceFile().fileName}:${fn.pos}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      const visit = (x: ts.Node): boolean => this.reads(x, model, w, seen) || !!ts.forEachChild(x, visit);
+      return visit(fn);
+    };
+    if (!ts.isCallExpression(n)) {
+      // A reference to a function of the app, handed to something that runs it when it will (a pool, a workflow, a handle).
+      if (!(ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) || (ts.isIdentifier(n) && this.isUse(n))) || (ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n)) return false;
+      const path = this.functionPath(n);
+      if (!path || path.length < 2 || ts.isVariableDeclaration(n.parent)) return false;
+      const call = ts.isCallExpression(n.parent) ? this.runs(n.parent) : undefined;
+      if (call?.ref === n) return false; // that call's own
+      const fn = this.registered(n as ts.Expression);
+      return !fn || inside(fn, "now");
+    }
+    if (when === "now") {
+      const adapter = this.adapterCall(n);
+      // (An `updateOne` that threw on a missing row read it: after a delete, it undid both.)
+      if (adapter) return (/^find/.test(adapter.op) || (model === undefined && adapter.op === "updateOne" && this.updateThrew)) && (model === undefined || adapter.model === undefined || adapter.model === model);
+      const method = this.clientMethod(n);
+      if (method !== undefined) return model === undefined || model === "user" || method === "getAuth" || method === "getHeaders";
+    }
+    const run = this.runs(n);
+    if (run) {
+      const part = this.componentPath(run.ref);
+      if (part) return (run.later || when === "now") && this.reaches(part) && !this.adapterRef(run.ref); // a function the app added to Better Auth's component
+      const fn = this.registered(run.ref);
+      return fn ? inside(fn, run.later ? "now" : when) : run.later || when === "now";
+    }
+    const fn = this.a.functionOf(n.expression);
+    return !!fn && inside(fn, when);
   }
-  /** The calls of `fn` in the app, `ctx.runMutation(internal…)` included. */
-  private callsOf(fn: FnNode): readonly ts.CallExpression[] {
-    if (!this.callers) {
-      this.callers = new Map();
+  /** Where the app runs a function: its calls, its references (`ids.map(drop)`), and those by `internal.x.y` (`later`: scheduled, or handed on). */
+  private usesOf(fn: FnNode): ReadonlyArray<{ node: ts.Node; later: boolean }> {
+    if (!this.uses) {
+      const uses = new Map<ts.Node, Array<{ node: ts.Node; later: boolean }>>();
+      const add = (to: FnNode | undefined, node: ts.Node, later: boolean) => void (to && uses.set(to, [...(uses.get(to) ?? []), { node, later }]));
       const visit = (n: ts.Node): void => {
+        if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isTypeNode(n)) return;
         if (ts.isCallExpression(n)) {
-          const to = this.a.functionOf(n.expression) ?? this.calledBy(n);
-          if (to) this.callers!.set(to, [...(this.callers!.get(to) ?? []), n]);
+          const run = this.runs(n);
+          if (run) add(this.registered(run.ref), n, run.later);
+          else add(this.a.functionOf(n.expression), n, false);
+        } else if ((ts.isIdentifier(n) && this.isUse(n)) || ts.isPropertyAccessExpression(n)) {
+          const p = n.parent;
+          const part = (ts.isPropertyAccessExpression(p) && (p.expression === n || p.name === n)) || (ts.isCallExpression(p) && (p.expression === n || this.runs(p)?.ref === n));
+          // A handler given to its builder is the function itself.
+          if (!part && !(ts.isPropertyAssignment(p) && nameOf(p) === "handler") && !ts.isVariableDeclaration(p)) {
+            const path = this.functionPath(n);
+            if (path && path.length > 1) add(this.registered(n), n, true);
+            else add(this.a.functionOf(n), n, false);
+          }
         }
         ts.forEachChild(n, visit);
       };
       for (const sf of this.sources) visit(sf);
+      this.uses = uses;
     }
-    return this.callers.get(fn) ?? [];
+    return this.uses.get(fn) ?? [];
   }
-  private callers: Map<ts.Node, ts.CallExpression[]> | undefined;
+  private uses: Map<ts.Node, Array<{ node: ts.Node; later: boolean }>> | undefined;
   /** `statement`: in a mutation, the statement the command replaces. */
   private editWrite(c: AdapterCall, op: AuthCommandOp, where: readonly Clause[], data: ts.Expression | undefined, statement: ts.ExpressionStatement | undefined): void {
     const w = propOf(c.args!, "where");
@@ -1464,8 +1649,10 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       for (const n of [op === "create" ? undefined : w, data]) if (n) args.push(...(args.length ? [", "] : []), range(n));
       if (statement) {
         const start = statement.getStart(rw.sf);
-        const indent = /[ \t]*$/.exec(rw.sf.text.slice(0, start))![0];
-        const note = ts.isAwaitExpression(skipParens(statement.expression)) ? `// TODO(ember): onComplete, if the app must know how it ended: this runs after the mutation commits.\n${indent}` : "";
+        const indent = /(?:^|\n)([ \t]*)$/.exec(rw.sf.text.slice(0, start));
+        const todo = "TODO(ember): onComplete, if the app must know how it ended: this runs after the mutation commits.";
+        // With code before it on its line, a line comment would take what follows the statement too.
+        const note = indent ? `// ${todo}\n${indent[1]}` : `/* ${todo} */ `;
         rw.e.rearrange(start, c.call.end, [note, `${this.compat(rw, "authCommands")}(`, range(c.ctx), `, "${c.model}").${op}(`, ...args, ")"]);
         if (statement.expression.end > c.call.end) rw.e.delete(c.call.end, statement.expression.end);
       } else {

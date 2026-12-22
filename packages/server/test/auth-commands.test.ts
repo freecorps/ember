@@ -371,7 +371,7 @@ describe("the row (§4.1)", () => {
     const reader = overlayReader({ scan: () => [], get: () => null }, schema);
     const shardOf = mutationGeneric({ args: {}, handler: (ctx: MutationCtx) => ctx.shard ?? null });
     expect(engine().e.runMutation("c:shardOf", {}).value).toBe(SHARD);
-    expect(engine(() => null).e.runMutation("c:shardOf", {}).value).toBe("");
+    expect(engine(() => null).e.runMutation("c:shardOf", {}).value).toBeNull();
     expect(runLocalMutation(shardOf as never, {}, { schema, reader }).value).toBeNull();
   });
 
