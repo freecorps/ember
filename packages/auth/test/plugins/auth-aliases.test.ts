@@ -28,8 +28,8 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
   // Every id is Auth shard 0's, so its SQL is all there is to watch.
   const ID = N === 1 ? randomAlnum(32) : taggedRandom(0);
   const stub = () => (N === 1 ? env.AUTH_RENAMED_ONE.get(env.AUTH_RENAMED_ONE.idFromName("auth")) : env.AUTH_RENAMED_FOUR.get(env.AUTH_RENAMED_FOUR.idFromName(cmdShardName(0))));
-  const admin = (source: string) =>
-    new ActionRunner({ schema: app.schema, functions: { app }, auth: hook } as never, env as never, () => { throw new Error("no shard call"); }).ctx(source, null).authAdmin as unknown as AuthAdmin & Record<string, AuthAdminModel>;
+  const admin = (source: string, auth: { commands: typeof hook.commands } = hook) =>
+    new ActionRunner({ schema: app.schema, functions: { app }, auth } as never, env as never, () => { throw new Error("no shard call"); }).ctx(source, null).authAdmin as unknown as AuthAdmin & Record<string, AuthAdminModel>;
   const command = async (source: string, model: string, op: string, where: unknown[], data: Record<string, unknown> = {}) => {
     const c: AuthCommandIn = { id: crypto.randomUUID().replaceAll("-", ""), model, op, where, data, createdAt: now() };
     const [a] = (await (stub() as unknown as AuthRpc).applyCommands(source, [c])) as AuthCommandOut[];
@@ -103,6 +103,20 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       );
       expect([name, got, read]).toEqual([name, Array(8).fill("ValidationError"), []]);
     }
+  });
+
+  it.runIf(N > 1).each(named(CASES))("%s, %s: a write whose where is only %s, _id or an unknown name is CommandNotRoutable on the app shard: nothing is sent", async (_s, _m, column, [source, model, , op, data]) => {
+    const sent: string[] = [];
+    const commands: typeof hook.commands = {
+      ...hook.commands,
+      resolve: async (...a) => (sent.push("resolve"), hook.commands.resolve!(...a)),
+      apply: async (...a) => (sent.push("apply"), hook.commands.apply(...a)),
+    };
+    const write = (where: unknown[]) => codeOf(admin(source, { commands })[model]![op as "delete"](...([where, ...(op === "update" ? [data] : [])] as unknown as [never])));
+    for (const name of [column, "_id", "nope"]) expect([name, await write([eq(name, ID)]), sent]).toEqual([name, "CommandNotRoutable", []]);
+    // By what names the row's shard, it is sent.
+    await write([eq(op === "deleteMany" ? "userId" : "id", ID)]);
+    expect(sent).toEqual(["apply"]);
   });
 
   it("a source of no class, and a model its class does not read, are refused for that, whatever the name, with nothing read", async () => {

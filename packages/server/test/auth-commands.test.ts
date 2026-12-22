@@ -223,6 +223,12 @@ describe("N > 1 Auth shards", () => {
       // Two owners in one where.
       { model: "member", op: "delete", where: [{ field: "id", value: a }, { field: "organizationId", value: b }] },
       { model: "session", op: "delete", where: [{ field: "id", value: a }, { field: "id", value: b, connector: "OR" }] },
+      // Not a schema key: a renamed column, `_id`, an unknown name, whatever id they hold.
+      ...["session_token", "_id", "nope"].flatMap((field) => [
+        { model: "session", op: "delete", where: [{ field, value: a }] },
+        { model: "session", op: "deleteMany", where: [{ field, value: a }] },
+        { model: "user", op: "update", where: [{ field, value: a }], data: { name: "x" } },
+      ]),
     ]) {
       expect(() => call(e, c), JSON.stringify(c)).toThrow(expect.objectContaining({ code: "CommandNotRoutable" }));
     }
