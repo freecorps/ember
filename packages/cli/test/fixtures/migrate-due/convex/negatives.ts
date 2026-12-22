@@ -1,6 +1,7 @@
 // What must not be taken for a due index.
 import { internal } from "./_generated/api";
 import { internalMutation } from "./_generated/server";
+import { expireQuotes } from "./quotes";
 
 const HOUR = 3_600_000;
 
@@ -81,3 +82,57 @@ export const scanInCode = internalMutation({
 // Not a function builder the codemod knows.
 const wrap = (fn: unknown) => fn;
 export const builtElsewhere = wrap(async () => {});
+
+// The list of states is data, not a constant.
+export const storedStates = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const states = (await ctx.db.query("counters").collect()).map((counter) => counter.name);
+    for (const state of states) {
+      const uploads = await ctx.db.query("uploads").withIndex("by_state_lease", (q) => q.eq("state", state).lt("leaseUntil", Date.now())).collect();
+      for (const upload of uploads) await ctx.db.delete(upload._id);
+    }
+  },
+});
+
+// Which branch of the helper runs is not known.
+export const someQuotes = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const user = await ctx.db.query("users").first();
+    await expireQuotes(ctx, { orgId: user?.orgId, limit: 100 });
+  },
+});
+
+// One page of a queue, with the tenant of each job at hand.
+export const pageOfJobs = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const { page } = await ctx.db.query("jobs").paginate({ cursor: null, numItems: 20 });
+    for (const job of page) await ctx.scheduler.runAfter(0, internal.negatives.runJob, { id: job._id });
+  },
+});
+
+// Every page of it: still nothing says a job is a tenant.
+export const everyJob = internalMutation({
+  args: {},
+  handler: async (ctx, { cursor }: { cursor?: string }) => {
+    const jobs = await ctx.db.query("jobs").paginate({ cursor: cursor ?? null, numItems: 20 });
+    for (const job of jobs.page) await ctx.scheduler.runAfter(0, internal.negatives.runJob, { id: job._id });
+    if (!jobs.isDone) await ctx.scheduler.runAfter(0, internal.negatives.everyJob, { cursor: jobs.continueCursor });
+  },
+});
+
+// How long the rows are kept is each tenant's own setting.
+export const tenantRetention = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    for (const settings of await ctx.db.query("companySettings").collect()) {
+      await ctx.runMutation(internal.negatives.purgeInvoices, { companyId: settings.companyId, before: Date.now() - settings.retentionDays * 24 * HOUR });
+    }
+  },
+});
+export const purgeInvoices = internalMutation(async (ctx, { companyId, before }: { companyId: string; before: number }) => {
+  const invoices = await ctx.db.query("invoices").withIndex("by_company_at", (q) => q.eq("companyId", companyId).lt("at", before)).collect();
+  for (const invoice of invoices) await ctx.db.delete(invoice._id);
+});

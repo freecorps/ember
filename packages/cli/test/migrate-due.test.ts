@@ -5,6 +5,8 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseCron } from "@freecorps/ember-server";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, verifyMigration, type CronReport, type MigrateResult } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
@@ -46,10 +48,10 @@ const one = (name: string) => {
 describe("ember migrate convex: the crons of the fixture", () => {
   it("puts every cron in its class", () => {
     const by = (c: CronReport["class"]) => r.crons.filter((x) => x.class === c).map((x) => x.name);
-    expect(by("sweep")).toEqual(["expire sessions", "reclaim leases", "expire invites per org", "purge messages", "send reminders", "trash and drafts", "release holds", "fail stuck tasks"]);
+    expect(by("sweep")).toEqual(["expire sessions", "reclaim leases", "expire invites per org", "purge messages", "send reminders", "trash and drafts", "release holds", "fail stuck tasks", "release uploads", "expire links", "purge events", "expire quotes"]);
     expect(by("scan")).toEqual(["close polls"]);
-    expect(by("schedule")).toEqual(["daily digest", "sync-crm", "weekly report"]);
-    expect(by("global")).toEqual(["usage rollup", "ping", "upcoming events", "expiring soon", "filter after index", "sweep with a global counter", "overdue mail", "pending jobs", "scan in code", "built elsewhere"]);
+    expect(by("schedule")).toEqual(["daily digest", "sync-crm", "weekly report", "morning briefing"]);
+    expect(by("global")).toEqual(["usage rollup", "ping", "upcoming events", "expiring soon", "filter after index", "sweep with a global counter", "overdue mail", "pending jobs", "scan in code", "built elsewhere", "stored states", "purge events until", "expire some quotes", "page of jobs", "every job", "tenant retention"]);
   });
 
   it("makes a finding of each cron to change: manual, or review for a scan; none for the ones kept", () => {
@@ -60,7 +62,7 @@ describe("ember migrate convex: the crons of the fixture", () => {
     expect(lines("due-index", "manual")).toEqual(at("sweep"));
     expect(lines("due-index", "review")).toEqual(at("scan"));
     expect(lines("due-schedule", "manual")).toEqual(at("schedule"));
-    expect(found).toHaveLength(12);
+    expect(found).toHaveLength(17);
   });
 
   it("rewrites neither the schema nor a handler for it", () => {
@@ -127,6 +129,44 @@ describe("ember migrate convex: the crons of the fixture", () => {
     ]);
   });
 
+  it("a loop over constants: a binding per value, each with its copy of the index, and one handler", () => {
+    const s = one("release uploads");
+    expect(s.schema).toBe(
+      [
+        '.index("by_state_lease", ["state", "leaseUntil"])',
+        '.due("leaseUntil", internal.uploads.release, { where: { state: "queued" }, batch: 50, coalesceMs: 120_000 })',
+        '.index("by_state_lease_2", ["state", "leaseUntil"])',
+        '.due("leaseUntil", internal.uploads.release, { where: { state: "running" }, batch: 50, coalesceMs: 120_000 })',
+      ].join("\n"),
+    );
+    expect(s.notes.join("\n")).toContain("The cron sweeps 2 values of `state` in a loop");
+    // An imported list, `.map()`, the rows handled after the loop.
+    expect(one("expire links").schema.match(/where: \{ kind: "\w+" \}/g)).toEqual(['where: { kind: "share" }', 'where: { kind: "invite" }']);
+  });
+
+  it("a bound that defaults to the clock when the cron passes none, in pages that hand it on", () => {
+    const s = one("purge events");
+    expect(s.schema).toBe('.index("by_start", ["startsAt"])\n.due("startsAt", internal.retention.purgeEvents, { coalesceMs: 3_600_000 })');
+    expect(s.handler).not.toContain("leaseJob");
+  });
+
+  it("a branch taken only with an argument the cron does not pass is not read", () => {
+    expect(one("expire quotes").schema).toBe('.index("by_status_expiresAt", ["status", "expiresAt"])\n.due("expiresAt", internal.quotes.expire, { where: { status: "sent" }, batch: 200, coalesceMs: 1_800_000 })');
+  });
+
+  it("a fan-out over the tenants' settings: every page, rows skipped in code, the tenant by its key", () => {
+    const { reason } = cron("morning briefing");
+    expect(reason).toContain("runs `briefing:run` for every row of `companySettings`, whose `companyId` is taken for the tenant (the app reads `companySettings` one row at a time by it)");
+    const s = one("morning briefing");
+    // The row is already there: the field goes on it.
+    expect(s.table).toBe("companySettings");
+    expect(s.schema).toBe('// one more field: nextMorningBriefingAt: v.optional(v.number())\n  .index("by_nextMorningBriefingAt", ["nextMorningBriefingAt"])\n  .due("nextMorningBriefingAt", internal.briefing.morningBriefingDue, { batch: 1 })');
+    // The tenant's key goes, the other arguments stay.
+    expect(s.handler).toContain('ctx.scheduler.runAfter(0, internal.briefing.run, { kind: "morning" });');
+    expect(s.notes[0]).toContain("skips a row by its local time (`localHour(settings.timeZone) !== 8`): that becomes the next time in the row's own time zone");
+    expect(s.notes[1]).toContain("skips rows in code (`!settings.briefing`)");
+  });
+
   it("a scan with the comparison in a filter: the index to add", () => {
     const s = one("close polls");
     expect(cron("close polls").reason).toContain("add an index on `closesAt`");
@@ -159,6 +199,12 @@ describe("ember migrate convex: the crons of the fixture", () => {
     expect(why("overdue mail")).toContain("neither changes them nor hands them on");
     expect(why("pending jobs")).toContain("for the rows of `jobs` a query selects");
     expect(why("scan in code")).toContain("it reads `polls` whole");
+    expect(why("stored states")).toContain("the equality on `state` of `uploads.by_state_lease` is not a literal");
+    expect(why("purge events until")).toContain("for the rows of `events` a query selects");
+    expect(why("expire some quotes")).toContain("the equality on `orgId` of `quotes.by_org_status_expiresAt` is not a literal");
+    expect(why("page of jobs")).toContain("for the rows of `jobs` a query selects");
+    expect(why("every job")).toContain("nothing shows that a row is one tenant's");
+    expect(why("tenant retention")).toContain("a value that is not a constant");
     expect(why("built elsewhere")).toBe("its handler was not found statically");
     expect(r.crons.filter((c) => c.class === "global").every((c) => c.suggestions.length === 0)).toBe(true);
   });
@@ -166,10 +212,10 @@ describe("ember migrate convex: the crons of the fixture", () => {
   it("the report's section: a count per class, a snippet per cron, the ones kept with their reason", () => {
     const from = r.report.indexOf("## Crons\n");
     const section = r.report.slice(from, r.report.indexOf("\n## ", from));
-    expect(section).toContain("| Sweeps an index up to now: `.due()` replaces it | 8 |");
+    expect(section).toContain("| Sweeps an index up to now: `.due()` replaces it | 12 |");
     expect(section).toContain("| Scans up to now: `.due()` replaces it once there is an index | 1 |");
-    expect(section).toContain("| Runs a function per tenant: a due row per tenant replaces it | 3 |");
-    expect(section).toContain("| Kept on `global:main` | 10 |");
+    expect(section).toContain("| Runs a function per tenant: a due row per tenant replaces it | 4 |");
+    expect(section).toContain("| Kept on `global:main` | 16 |");
     for (const c of r.crons) for (const s of c.suggestions) for (const text of [s.schema, s.handler, ...s.notes]) expect(section).toContain(text);
     const kept = section.slice(section.indexOf("### Crons kept on global:main"));
     for (const c of r.crons) expect(kept.includes(`- ${c.name} (\`crons.ts:${c.line}\``)).toBe(c.class === "global");
@@ -187,9 +233,14 @@ describe("ember migrate convex: the crons of the fixture", () => {
       drafts: "{ touchedAt: v.number() }",
       holds: "{ until: v.number() }",
       polls: "{ open: v.boolean(), closesAt: v.number() }",
+      uploads: "{ state: v.string(), leaseUntil: v.number() }",
+      links: "{ kind: v.string(), expiresAt: v.number() }",
+      events: "{ startsAt: v.number() }",
+      quotes: "{ status: v.string(), expiresAt: v.number() }",
+      companySettings: "{ nextMorningBriefingAt: v.optional(v.number()), companyId: v.string() }",
     };
     const all = r.crons.flatMap((c) => c.suggestions);
-    const chain = (table: string) => all.filter((s) => s.table === table).map((s) => s.schema).join("\n");
+    const chain = (table: string) => all.filter((s) => s.table === table).map((s) => s.schema.replace(/^\/\/ one more field: .*\n/, "")).join("\n");
     const settings = all.filter((s) => s.table === "tenantSettings").map((s) => s.schema.replace(/,$/, ""));
     const more = settings.flatMap((s) => /^\/\/ one more field: (.*)$/m.exec(s)?.[1] ?? []);
     expect(more).toHaveLength(2);
@@ -201,6 +252,7 @@ describe("ember migrate convex: the crons of the fixture", () => {
     const own: Record<string, string[]> = {
       "reminders.ts": ['export const sendDueWork = internalAction({ args: { ids: v.array(v.id("reminders")) }, handler: async () => {} });'],
       "digest.ts": ["export const send = internalAction({ args: {}, handler: async () => {} });"],
+      "briefing.ts": ["export const run = internalAction({ args: { kind: v.string() }, handler: async () => {} });"],
       "crm.ts": ["export const sync = internalAction({ args: {}, handler: async () => {} });"],
     };
     for (const module of new Set(all.map((s) => s.module))) {
@@ -242,7 +294,149 @@ function handler(body: string, opts: { cron?: string; files?: Record<string, str
 const mutation = (body: string) => `export const run = internalMutation({ args: {}, handler: async (ctx, args) => {\n${body}\n} });\n`;
 const DUE = 'ctx.db.query("items").withIndex("by_at", (q) => q.lte("at", Date.now()))';
 
+/** The suggestion has a schedule to write, which throws until it is. */
+function noSchedule(c: CronReport): void {
+  expect(c.class).toBe("schedule");
+  const text = c.suggestions[0]!.handler;
+  const expr = /parseCron\((".*?")\)/.exec(text)?.[1];
+  expect(expr, text).toBeDefined();
+  expect(() => parseCron(JSON.parse(expr!) as string)).toThrow();
+  expect(text).toContain("the one in crons.ts is not a literal");
+}
+
 describe("ember migrate convex: one cron at a time", () => {
+  const wheres = (c: CronReport) => c.suggestions.flatMap((s) => s.schema.split("\n").filter((l) => l.startsWith(".due(")).map((l) => /where: (\{.*?\})/.exec(l)?.[1]));
+  const byKind = (kind: string, bound = "Date.now()") => `ctx.db.query("items").withIndex("by_kind_at", (q) => q.eq("kind", ${kind}).lt("at", ${bound})).collect()`;
+
+  it("a loop over constants, however it is written", () => {
+    const both = ['{ kind: "a" }', '{ kind: "b" }'];
+    expect(wheres(handler(`const KINDS = ["a", "b"];\n${mutation(`for (const kind of KINDS) for (const i of await ${byKind("kind")}) await ctx.db.delete(i._id);`)}`))).toEqual(both);
+    expect(wheres(handler(mutation(`await Promise.all(["a", "b"].map(async (kind) => { for (const i of await ${byKind("kind")}) await ctx.db.delete(i._id); }));`)))).toEqual(both);
+    // Through a helper called per value, and a callback by name.
+    const purge = `async function purge(ctx, kind) { for (const i of await ${byKind("kind")}) await ctx.db.delete(i._id); }\n`;
+    const helper = handler(mutation('for (const kind of ["a", "b"]) await purge(ctx, kind);') + purge);
+    expect(wheres(helper)).toEqual(both);
+    expect(helper.suggestions).toHaveLength(1);
+    expect(wheres(handler(mutation(`const each = async (kind) => { for (const i of await ${byKind("kind")}) await ctx.db.delete(i._id); };\nawait Promise.all(["a", "b"].map(each));`)))).toEqual(both);
+    // Two calls are two pieces of code, each with its handler.
+    expect(handler(mutation('await purge(ctx, "a");\nawait purge(ctx, "b");') + purge).suggestions).toHaveLength(2);
+    // The values of one element go together.
+    const pairs = handler(mutation(`for (const { kind, ttl } of [{ kind: "a", ttl: 1000 }, { kind: "b", ttl: 2000 }]) for (const i of await ${byKind("kind", "Date.now() - ttl")}) await ctx.db.delete(i._id);`));
+    expect(pairs.suggestions[0]!.schema.match(/where: .*?after: \w+/g)).toEqual(['where: { kind: "a" }, after: 1_000', 'where: { kind: "b" }, after: 2_000']);
+  });
+
+  it("a list that is not constant is not looped over; a write per value is still the app's", () => {
+    expect(handler(mutation(`for (const kind of args.kinds) for (const i of await ${byKind("kind")}) await ctx.db.delete(i._id);`), { cron: 'crons.interval("c", { minutes: 1 }, internal.a.run, { kinds: pick() });' })).toMatchObject({ class: "global", reason: expect.stringContaining("is not a literal") });
+    expect(handler(mutation(`for (const kind of ["a", other()]) for (const i of await ${byKind("kind")}) await ctx.db.delete(i._id);`)).class).toBe("global");
+    expect(handler(mutation(`for (const kind of ["a", "b"]) {\nfor (const i of await ${byKind("kind")}) await ctx.db.delete(i._id);\nawait ctx.db.insert("log", { n: 1 });\n}`))).toMatchObject({ class: "global", reason: expect.stringContaining("also writes `log`") });
+  });
+
+  it("an argument the cron leaves out: the default is read, in every form", () => {
+    const over = (cutoff: string, cron?: string) => handler(mutation(`${cutoff}\nfor (const i of await ctx.db.query("items").withIndex("by_at", (q) => q.lt("at", cutoff)).collect()) await ctx.db.delete(i._id);`), cron ? { cron } : {});
+    const FORMS = [
+      "const cutoff = args.cutoff ?? Date.now();",
+      "const cutoff = args.cutoff || Date.now();",
+      "const cutoff = args.cutoff === undefined ? Date.now() : args.cutoff;",
+      "const cutoff = args.cutoff != null ? args.cutoff : Date.now();",
+      "const cutoff = !args.cutoff ? Date.now() : args.cutoff;",
+      "const { cutoff = Date.now() } = args;",
+    ];
+    for (const form of FORMS) expect(over(form).class, form).toBe("sweep");
+    // The cron passes it: a fixed time, or a value that is not known.
+    for (const form of FORMS) for (const value of ["1_700_000_000_000", "pick()"]) expect(over(form, `crons.interval("c", { minutes: 1 }, internal.a.run, { cutoff: ${value} });`).class, form).toBe("global");
+    expect(over(FORMS[0]!, 'crons.interval("c", { minutes: 1 }, internal.a.run, { ...more() });').class).toBe("global");
+  });
+
+  it("a function builder that adds arguments leaves them unknown; one that only wraps the ctx does not", () => {
+    const body = `const cutoff = args.cutoff ?? Date.now();\nfor (const i of await ctx.db.query("items").withIndex("by_at", (q) => q.lt("at", cutoff)).collect()) await ctx.db.delete(i._id);`;
+    const wrapped = (mod: string) => handler(`import { customCtx, customMutation } from "convex-helpers/server/customFunctions";\nconst built = customMutation(internalMutation, ${mod});\n${mutation(body).replace("internalMutation(", "built(")}`);
+    expect(wrapped("customCtx((ctx) => ctx)").class).toBe("sweep");
+    expect(wrapped("{ args: {}, input: async (ctx) => ({ ctx, args: { cutoff: 5 } }) }").class).toBe("global");
+  });
+
+  it("code that does not run for the cron is not read", () => {
+    const one = `for (const i of await ${byKind('"a"')}) await ctx.db.delete(i._id);`;
+    const all = `for (const i of await ${DUE}.collect()) await ctx.db.delete(i._id);`;
+    const helper = (body: string, call: string) => handler(`${mutation(call)}async function purge(ctx, input) {\n${body}\n}\nasync function some(ctx) { ${one} }\nasync function every(ctx) { ${all} }\n`);
+    for (const body of [`if (input.kind) {\n${one}\nreturn;\n}\n${all}`, `if (!input.kind) {\n${all}\nreturn;\n}\n${one}`, `if (input.kind) {\n${one}\n} else {\n${all}\n}`,
+      `if (input.kind === undefined) {\n${all}\nreturn;\n}\n${one}`,
+      `input.kind ? await some(ctx) : await every(ctx);`]) {
+      expect(wheres(helper(body, "await purge(ctx, { limit: 1 });")), body).toEqual([undefined]);
+      expect(wheres(helper(body, "await purge(ctx, args);")), body).toEqual([undefined]);
+      expect(wheres(helper(body, 'await purge(ctx, { kind: "a" });')), body).toEqual(['{ kind: "a" }']);
+      // Not decided: both are read.
+      expect(wheres(helper(body, "await purge(ctx, { kind: pick() });")).sort(), body).toEqual(['{ kind: "a" }', undefined]);
+    }
+    expect(handler(mutation(`if (!args.force) return;\n${all}`)).class).toBe("global");
+  });
+
+  it("a query kept in a const is followed to where it is used", () => {
+    expect(wheres(handler(mutation(`const q = ctx.db.query("items").withIndex("by_at", (q) => q.lt("at", Date.now()));\nconst rows = await q.take(10);\nfor (const i of rows) await ctx.db.delete(i._id);`)))).toEqual([undefined]);
+    const two = handler(mutation('const items = ctx.db.query("items");\nconst due = pick() ? items.withIndex("by_kind_at", (q) => q.eq("kind", "a").lt("at", Date.now())) : items.withIndex("by_kind_at", (q) => q.eq("kind", other()).lt("at", Date.now()));\nfor (const i of await due.collect()) await ctx.db.delete(i._id);'));
+    expect(wheres(two)).toEqual(['{ kind: "a" }']);
+    // Used in a branch the cron does not take.
+    expect(wheres(handler(mutation('const items = ctx.db.query("items");\nif (args.kind) for (const i of await items.withIndex("by_kind_at", (q) => q.eq("kind", "a").lt("at", Date.now())).collect()) await ctx.db.delete(i._id);\nelse for (const i of await items.withIndex("by_at", (q) => q.lt("at", Date.now())).collect()) await ctx.db.delete(i._id);')))).toEqual([undefined]);
+    const dead = handler(mutation('const items = ctx.db.query("items");\nif (args.kind) for (const i of await items.withIndex("by_at", (q) => q.lt("at", Date.now())).collect()) await ctx.db.delete(i._id);'));
+    expect(dead).toMatchObject({ class: "global", reason: "no index range on Date.now()" });
+  });
+
+  const SETTINGS = 'import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({\n  settings: defineTable({ team: v.string(), on: v.boolean() }).index("by_team", ["team"]),\n  bills: defineTable({ team: v.string() }).index("by_team", ["team"]),\n  log: defineTable({ n: v.number() }),\n});\n';
+  const work = (body: string) => `export const work = internalMutation({ args: {}, handler: async (ctx, args) => {\n${body}\n} });\n`;
+  const BILLS = 'await ctx.db.query("bills").withIndex("by_team", (q) => q.eq("team", args.team)).collect();';
+  const fan = (body: string, rest: string) => handler(mutation(body) + rest, { files: { "schema.ts": SETTINGS } });
+  const EACH = 'for (const s of await ctx.db.query("settings").collect()) await ctx.scheduler.runAfter(0, internal.a.work, { team: s.team });';
+
+  it("a tenant's key is told by what reads it: evidence for, none, and against", () => {
+    const keyed = fan(EACH, work(BILLS));
+    expect(keyed.class).toBe("schedule");
+    expect(keyed.reason).toContain("(`a:work` reads `bills` by it)");
+    // Nothing reads anything by it.
+    expect(fan(EACH, work("")).class).toBe("global");
+    // Several rows of one team are read elsewhere: a row is not a team.
+    const many = 'export const list = internalQuery({ args: {}, handler: async (ctx, args) => await ctx.db.query("settings").withIndex("by_team", (q) => q.eq("team", args.team)).collect() });\n';
+    expect(fan(EACH, work(BILLS) + many)).toMatchObject({ class: "global", reason: expect.stringContaining("nothing shows that a row is one tenant's") });
+    // The row's own id is handed on too: the work is the row's, unless there is one row per team.
+    const both = EACH.replace("{ team: s.team }", "{ team: s.team, id: s._id }");
+    expect(fan(both, work(BILLS)).class).toBe("global");
+    const single = 'export const get = internalQuery({ args: {}, handler: async (ctx, args) => await ctx.db.query("settings").withIndex("by_team", (q) => q.eq("team", args.team)).unique() });\n';
+    expect(fan(both, work(BILLS) + single).class).toBe("schedule");
+    const helpers = 'import { getOneFrom } from "convex-helpers/server/relationships";\nexport const get = internalQuery({ args: {}, handler: async (ctx, args) => await getOneFrom(ctx.db, "settings", "by_team", args.team) });\n';
+    expect(fan(both, work(BILLS) + helpers).class).toBe("schedule");
+  });
+
+  it("a range over a policy keeps the cron global when its rows are handled, not when they are only read", () => {
+    const old = (each: string) => fan(`for (const b of await ctx.db.query("bills").withIndex("by_creation_time", (q) => q.lt("_creationTime", Date.now() - pick())).collect()) ${each};\n${EACH}`, work(BILLS));
+    expect(old("await ctx.db.delete(b._id)").class).toBe("global");
+    expect(old("console.log(b.team)").class).toBe("schedule");
+  });
+
+  it("pages: every one of them, by the function itself or a while; one page is a queue's", () => {
+    const page = (onward: string) => fan(`const r = await ctx.db.query("settings").paginate({ cursor: args.cursor ?? null, numItems: 10 });\nfor (const s of r.page) await ctx.scheduler.runAfter(0, internal.a.work, { team: s.team });\n${onward}`, work(BILLS));
+    expect(page("if (!r.isDone) await ctx.scheduler.runAfter(0, internal.a.run, { cursor: r.continueCursor });").class).toBe("schedule");
+    expect(page("")).toMatchObject({ class: "global", reason: expect.stringContaining("a query selects") });
+    // It runs again from the start: the next rows of a queue.
+    expect(page("await ctx.scheduler.runAfter(0, internal.a.run, {});").class).toBe("global");
+    expect(page("await ctx.scheduler.runAfter(0, internal.a.run, { more: !r.isDone, last: r.isDone });").class).toBe("global");
+    const loop = handler(`export const list = internalQuery({ args: {}, handler: async (ctx, args) => await ctx.db.query("settings").paginate({ cursor: args.cursor, numItems: 10 }) });
+${work(BILLS)}export const run = internalAction({ args: {}, handler: async (ctx) => {
+  let cursor = null;
+  while (true) {
+    const r = await ctx.runQuery(internal.a.list, { cursor });
+    for (const s of r.page) await ctx.runMutation(internal.a.work, { team: s.team });
+    if (r.isDone) break;
+    cursor = r.continueCursor;
+  }
+} });
+`, { files: { "schema.ts": SETTINGS } });
+    expect(loop.class).toBe("schedule");
+  });
+
+  it("the tenant of a sweep is a key, not any value read from another table", () => {
+    const over = (value: string) => fan(`for (const s of await ctx.db.query("settings").collect()) for (const b of await ctx.db.query("bills").withIndex("by_team", (q) => q.eq("team", ${value}).lt("_creationTime", Date.now())).collect()) await ctx.db.delete(b._id);`, "");
+    expect(over("s.team").suggestions[0]!.schema).toContain('.index("by_created", ["_creationTime"])');
+    expect(over("s.label")).toMatchObject({ class: "global", reason: expect.stringContaining("is not a literal") });
+  });
+
   it("one row per run: writes keyed on the swept row are the row's, a write per run is the app's", () => {
     const claim = (rest: string) => handler(mutation(`const item = await ${DUE}.first();\nif (!item) return;\nawait ctx.db.delete(item._id);\n${rest}`));
     expect(claim('await ctx.db.insert("log", { n: item.at });').class).toBe("sweep");
@@ -305,7 +499,7 @@ export const run = internalAction({ args: {}, handler: async (ctx) => {
   it("the range must be the index's: its field right after the equalities, a constant lower bound, not a search index", () => {
     const over = (query: string) => handler(mutation(`for (const i of await ctx.db.query("items")${query}.collect()) await ctx.db.delete(i._id);`));
     expect(over('.withIndex("by_kind_at", (q) => q.lt("at", Date.now()))')).toMatchObject({ class: "global", reason: expect.stringContaining("not the field of `items.by_kind_at` right after its equalities") });
-    expect(over('.withIndex("by_at", (q) => q.gt("at", args.from).lt("at", Date.now()))')).toMatchObject({ class: "global", reason: expect.stringContaining("a lower bound that is not a constant") });
+    expect(over('.withIndex("by_at", (q) => q.gt("at", pick()).lt("at", Date.now()))')).toMatchObject({ class: "global", reason: expect.stringContaining("a lower bound that is not a constant") });
     expect(over('.withSearchIndex("search", (q) => q.search("kind", "a")).filter((q) => q.lt(q.field("at"), Date.now()))').class).toBe("global");
   });
 
@@ -354,7 +548,32 @@ export const run = internalAction({ args: {}, handler: async (ctx) => {
       cron: 'crons.daily("c", { hourUTC: Number(process.env.HOUR), minuteUTC: 0 }, internal.a.run);',
     });
     expect(c.class).toBe("schedule");
-    expect(c.suggestions[0]!.handler).toContain("not a literal: write it here");
+    noSchedule(c);
+  });
+
+  it("what a suggestion needs and the source does not give is a hole that cannot run, never a guess", () => {
+    const FAN = mutation('for (const u of await ctx.db.query("users").collect()) await ctx.runMutation(internal.a.other, { id: u._id });') + "export const other = internalMutation({ args: {}, handler: async () => {} });\n";
+    // Every way a part of the schedule is not read: a name, a spread, a part left out, an object from elsewhere.
+    for (const cron of [
+      'const { hourUTC } = env();\ncrons.daily("c", { hourUTC, minuteUTC: 0 }, internal.a.run);',
+      'crons.daily("c", { ...env(), minuteUTC: 0 }, internal.a.run);',
+      'crons.daily("c", { hourUTC: 3 }, internal.a.run);',
+      'crons.weekly("c", env(), internal.a.run);',
+      'crons.monthly("c", { day: env(), hourUTC: 0, minuteUTC: 0 }, internal.a.run);',
+      'crons.interval("c", { hours: 1, minutes: env() }, internal.a.run);',
+      'crons.cron("c", env(), internal.a.run);',
+    ]) noSchedule(handler(FAN, { cron }));
+    // The parts that are read still are, by name too.
+    expect(handler(FAN, { cron: 'const hourUTC = 5;\ncrons.daily("c", { hourUTC, minuteUTC: 0 }, internal.a.run);' }).suggestions[0]!.handler).toContain('parseCron("0 5 * * *")');
+    // An argument that is not a literal does not compile.
+    const args = handler(FAN.replace("{ id: u._id }", '{ id: u._id, day: today(), kind: "x" }')).suggestions[0]!.handler;
+    expect(args).toContain('internal.a.other, { day: /* write it here, the cron passes today() */, kind: "x" });');
+    expect(ts.transpileModule(args, { reportDiagnostics: true }).diagnostics?.length).toBeGreaterThan(0);
+    // Options `.due()` has a default for are left out, and said so.
+    const sweep = handler(mutation(`for (const i of await ${DUE}.take(size())) await ctx.db.delete(i._id);`), { cron: 'crons.cron("c", env(), internal.a.run);' }).suggestions[0]!;
+    expect(sweep.schema).toBe('.index("by_at", ["at"])\n.due("at", internal.a.run)');
+    expect(sweep.notes.join("\n")).toContain("there is no `coalesceMs`");
+    expect(sweep.notes.join("\n")).toContain("`batch` is left at its default, 100");
   });
 
   it("values that lead back to themselves end", () => {

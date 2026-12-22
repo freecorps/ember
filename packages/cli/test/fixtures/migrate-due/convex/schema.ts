@@ -20,6 +20,14 @@ export default defineSchema({
   polls: defineTable({ open: v.boolean(), closesAt: v.number() }),
   events: defineTable({ startsAt: v.number(), notified: v.boolean() }).index("by_start", ["startsAt"]),
   jobs: defineTable({ status: v.string(), runAt: v.number() }).index("by_status", ["status"]),
+  uploads: defineTable({ state: v.string(), leaseUntil: v.number() }).index("by_state_lease", ["state", "leaseUntil"]),
+  links: defineTable({ kind: v.string(), expiresAt: v.number() }).index("by_kind_expiresAt", ["kind", "expiresAt"]),
+  quotes: defineTable({ orgId: v.id("orgs"), status: v.string(), expiresAt: v.number() })
+    .index("by_org_status_expiresAt", ["orgId", "status", "expiresAt"])
+    .index("by_status_expiresAt", ["status", "expiresAt"]),
+  companySettings: defineTable({ companyId: v.string(), briefing: v.boolean(), timeZone: v.string(), retentionDays: v.number() }).index("by_company", ["companyId"]),
+  invoices: defineTable({ companyId: v.string(), total: v.number(), at: v.number() }).index("by_company_at", ["companyId", "at"]),
+  briefings: defineTable({ companyId: v.string(), total: v.number() }),
   counters: defineTable({ name: v.string(), value: v.number() }),
   usage: defineTable({ orgs: v.number(), users: v.number() }),
 });

@@ -3,13 +3,15 @@
 // tenant's shard; the rest stay on `global:main`. Suggestions only: neither the schema nor a handler is rewritten.
 //
 // A handler is read statically: its body, the project functions it calls and the functions it runs or schedules by
-// reference (`ctx.runQuery(internal.x.y, args)`), with the arguments followed into them. What cannot be followed is
-// never guessed: the cron is reported as kept on `global:main`, with the reason.
+// reference (`ctx.runQuery(internal.x.y, args)`), with the arguments followed into them. An argument the caller leaves
+// out is known to be absent, so a branch taken only with it is not read. A loop over constants is read once per value.
+// What cannot be followed is never guessed: the cron is reported as kept on `global:main`, with the reason, and a value
+// a suggestion needs and the source does not give is left as code that cannot run.
 
 import { CronJobs, DUE_BATCH_DEFAULT, DUE_BATCH_MAX, DUE_COALESCE_MAX_MS, nextCronMatch, parseCron, unsafeRef } from "@freecorps/ember-server";
 import ts from "typescript";
 import { isFnNode, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
-import type { BuilderKind } from "./apis.ts";
+import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 
 /** `sweep`: `.due()` on its index. `scan`: the same after adding an index. `schedule`: a due row per tenant. */
 export type CronClass = "sweep" | "scan" | "schedule" | "global";
@@ -43,18 +45,32 @@ export interface CronReport {
 
 // ------------------------------------------------------------------------------------------------ the static reader
 
-/** One call of a function being read: what its parameters hold, and how it was reached. */
-interface Frame {
-  bind: Map<ts.Node, Value>;
-  /** Called once per row (from inside a loop). */
+/** How a call is reached. */
+interface Reach {
+  /** Once per row (from inside a loop). */
   loop: boolean;
-  /** Reached through the scheduler. */
+  /** Through the scheduler. */
   scheduled: boolean;
+  /** Again and again, from a `while`. */
+  again: boolean;
+}
+/** One call of a function being read (or one value of a loop over constants in it): what its names hold. */
+interface Frame extends Reach {
+  bind: Map<ts.Node, Value>;
+  /** The functions being read, this one last. */
+  stack: readonly FnNode[];
+  /** The calls that led here, the same for every value of a loop over constants. */
+  site: string;
+  /** One value of a loop over constants: the frame of the loop, and the body read for that value. */
+  parent?: Frame;
+  body?: ts.Node;
 }
 /** An expression and the call it is read in. */
 interface Value {
   e: ts.Expression;
   f: Frame;
+  /** An object that may hold more than it names (a function builder of the app adds arguments). */
+  open?: true;
 }
 /** The database query an expression's value comes from. */
 interface Source {
@@ -86,7 +102,13 @@ interface Query {
   unread: boolean;
   /** `.take(n)`: n when it is a constant. */
   take?: number;
+  /** `.take()` of a number that was not read. */
+  unsized?: true;
   limited: boolean;
+  /** `.paginate()`: one page. */
+  paged: boolean;
+  /** Read again and again, from a `while`. */
+  again: boolean;
   loop: boolean;
 }
 interface Write {
@@ -100,7 +122,10 @@ interface Write {
   f: Frame;
 }
 interface Run {
+  node: ts.CallExpression;
   ref: string;
+  /** The function it runs, when it was found. */
+  fn: FnNode | undefined;
   kind: BuilderKind | undefined;
   how: string;
   args: Value | undefined;
@@ -111,8 +136,12 @@ interface Handler {
   name: string;
   kind: BuilderKind;
   fn: FnNode;
+  /** Its builder may add arguments to the caller's (`customMutation(base, { args, input })`). */
+  open: boolean;
 }
 interface TableInfo {
+  /** The tables its documents hold ids of. */
+  refs: Set<string>;
   indexes: Map<string, string[]>;
   /** Fields that may be absent or null. */
   optional: Set<string>;
@@ -123,12 +152,20 @@ const SCHEDULES = new Set(["runAfter", "runAt"]);
 const WRITES = new Set(["insert", "patch", "replace", "delete"]);
 const SAME_ROWS = new Set(["filter", "slice", "sort", "toSorted", "reverse", "toReversed", "flat", "values"]);
 const PER_ELEMENT = new Set(["map", "flatMap", "forEach", "filter", "some", "every", "find"]);
+const QUERY_METHODS = new Set(["withIndex", "withSearchIndex", "order", "collect", "take", "first", "unique", "paginate"]);
 const RANGE_OPS = new Set(["eq", "lt", "lte", "gt", "gte"]);
 /** How deep values and calls are followed, and how many calls are read per cron. */
 const MAX_DEPTH = 40;
 const MAX_CALLS = 2000;
 /** How many steps one value may take to its query: functions that return each other branch at each call. */
 const MAX_STEPS = 5000;
+/** The longest list of constants a loop is read for, value by value. */
+const MAX_VALUES = 20;
+
+/** An argument the caller leaves out, and a caller that passes none. */
+const ABSENT = ts.factory.createIdentifier("undefined");
+const NO_ARGS = ts.factory.createObjectLiteralExpression([]);
+const ROOT: Frame = { bind: new Map(), loop: false, scheduled: false, again: false, stack: [], site: "" };
 
 const methodOf = (n: ts.CallExpression): { name: string; on: ts.Expression } | undefined => {
   const c = skipOuter(n.expression);
@@ -157,6 +194,8 @@ class HandlerReader {
   private calls = 0;
   private steps = 0;
   private nested = 0;
+  /** The frame each call was read in, by the frame of its caller (a loop over constants: its first value's). */
+  private readonly frames = new Map<ts.Node, Map<Frame, Frame>>();
   private readonly a: Analysis;
   private readonly refs: References;
 
@@ -165,39 +204,201 @@ class HandlerReader {
     this.refs = refs;
   }
 
-  /** Reads `fn` as called with `args`, and every function it reaches. */
-  read(fn: FnNode, args: Array<Value | undefined>, how: { loop: boolean; scheduled: boolean }, stack: readonly FnNode[] = []): void {
-    if (!fn.body || stack.includes(fn)) return;
-    if (stack.length > MAX_DEPTH || ++this.calls > MAX_CALLS) {
+  /** Reads `fn` as called with `args` at `at` in `from` (a cron: the root), and every function it reaches. */
+  read(fn: FnNode, args: Array<Value | undefined>, how: Reach, from: Frame = ROOT, at?: ts.Node): void {
+    if (!fn.body || from.stack.includes(fn)) return;
+    if (from.stack.length > MAX_DEPTH || ++this.calls > MAX_CALLS) {
       this.cut = true;
       return;
     }
-    const f = this.frame(fn, args, how);
-    const inside = [...stack, fn];
-    const visit = (n: ts.Node): void => {
-      if (ts.isCallExpression(n)) this.call(n, f, fn, inside);
-      ts.forEachChild(n, visit);
-    };
-    visit(fn.body);
+    const f = this.frame(fn, args, how, from, at);
+    if (at) this.frames.set(at, (this.frames.get(at) ?? new Map<Frame, Frame>()).set(from, f));
+    this.visit(fn.body, f);
   }
 
-  private frame(fn: FnNode, args: Array<Value | undefined>, how: { loop: boolean; scheduled: boolean }): Frame {
-    const f: Frame = { bind: new Map(), ...how };
+  private frame(fn: FnNode, args: Array<Value | undefined>, how: Reach, from: Frame, at?: ts.Node): Frame {
+    const f: Frame = { bind: new Map(), ...how, stack: [...from.stack, fn], site: `${from.site}/${at ? `${at.getSourceFile().fileName}:${at.pos}` : ""}` };
     fn.parameters.forEach((p, i) => {
       const v = args[i];
-      if (v) f.bind.set(p, v);
+      if (v) f.bind.set(p, v.e === ABSENT && p.initializer ? { e: p.initializer, f } : v);
     });
     return f;
   }
+  /** The arguments of a call, the ones it leaves out as absent (not known after a spread). */
+  private argsOf(n: ts.CallExpression, fn: FnNode, f: Frame): Array<Value | undefined> {
+    const spread = n.arguments.findIndex(ts.isSpreadElement);
+    const given: Array<Value | undefined> = n.arguments.slice(0, spread < 0 ? undefined : spread).map((e) => ({ e, f }));
+    if (spread < 0) for (const p of fn.parameters.slice(given.length)) given.push(p.dotDotDotToken ? undefined : { e: ABSENT, f });
+    return given;
+  }
 
-  private call(n: ts.CallExpression, f: Frame, fn: FnNode, stack: readonly FnNode[]): void {
+  private visit(n: ts.Node, f: Frame): void {
+    if (ts.isBlock(n) || ts.isSourceFile(n)) {
+      // What follows a `return` that is taken is not read.
+      for (const s of n.statements) {
+        this.visit(s, f);
+        if (this.leaves(s, f)) return;
+      }
+      return;
+    }
+    if (ts.isForOfStatement(n)) {
+      const values = this.constants({ e: n.expression, f });
+      const d = ts.isVariableDeclarationList(n.initializer) ? n.initializer.declarations[0] : undefined;
+      if (values && d) {
+        this.visit(n.expression, f);
+        for (const g of this.perValue(n, n.statement, d, values, f)) this.visit(n.statement, g);
+        return;
+      }
+    }
+    if (ts.isCallExpression(n)) {
+      this.call(n, f);
+      const { rows, cb } = elementsOf(n);
+      const values = rows && cb && isFnNode(cb) && cb.body && cb.parameters[0] ? this.constants({ e: rows, f }) : undefined;
+      if (values && cb && isFnNode(cb) && cb.body) {
+        this.visit(n.expression, f);
+        for (const g of this.perValue(n, cb, cb.parameters[0]!, values, f)) this.visit(cb.body, g);
+        return;
+      }
+    }
+    const skip = this.untaken(n, f);
+    ts.forEachChild(n, (c) => {
+      if (c !== skip) this.visit(c, f);
+    });
+  }
+
+  /** The elements of a list of constants (an array literal, in place or a `const`), or undefined. */
+  private constants(v: Value): Value[] | undefined {
+    const { e, f } = this.resolve(v);
+    if (!ts.isArrayLiteralExpression(e) || !e.elements.length || e.elements.length > MAX_VALUES) return undefined;
+    const values = e.elements.map((x) => ({ e: x, f }));
+    return values.every((x) => !ts.isSpreadElement(x.e) && (this.literal(x) || ts.isObjectLiteralExpression(this.resolve(x).e))) ? values : undefined;
+  }
+  /** One frame per value of a loop over constants (`at`), `d` holding the value in `body`. */
+  private perValue(at: ts.Node, body: ts.Node, d: ts.Node, values: Value[], f: Frame): Frame[] {
+    const frames = values.map((v): Frame => ({ ...f, bind: new Map(f.bind).set(d, v), parent: f, body }));
+    // Reading a value of the loop from outside it (`(await Promise.all(STATES.map(...))).flat()`) starts at the first.
+    if (frames[0]) this.frames.set(at, (this.frames.get(at) ?? new Map<Frame, Frame>()).set(f, frames[0]));
+    return frames;
+  }
+  /** The frame `at` was read in from `f`, or from a loop over constants around it. */
+  private frameAt(at: ts.Node, f: Frame): Frame | undefined {
+    const from = this.frames.get(at);
+    for (let g: Frame | undefined = f; from && g; g = g.parent) {
+      const found = from.get(g);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  // --------------------------------------------------------------------------------------- branches not taken
+
+  /** The child of `n` that never runs in `f`, when its condition is decided. */
+  private untaken(n: ts.Node, f: Frame): ts.Node | undefined {
+    if (ts.isIfStatement(n)) {
+      const t = this.truth({ e: n.expression, f });
+      return t === undefined ? undefined : t ? n.elseStatement : n.thenStatement;
+    }
+    if (ts.isConditionalExpression(n)) {
+      const t = this.truth({ e: n.condition, f });
+      return t === undefined ? undefined : t ? n.whenFalse : n.whenTrue;
+    }
+    if (ts.isBinaryExpression(n) && isLogical(n)) return this.choose(n, f)?.e === n.left ? n.right : undefined;
+    return undefined;
+  }
+  /** Whether `s` always ends the block it is in (`return`, `throw`, `continue`, an `if` that is taken and does). */
+  private leaves(s: ts.Statement, f: Frame): boolean {
+    if (ts.isReturnStatement(s) || ts.isThrowStatement(s) || ts.isContinueStatement(s) || ts.isBreakStatement(s)) return true;
+    if (ts.isBlock(s)) return s.statements.some((x) => this.leaves(x, f));
+    if (!ts.isIfStatement(s)) return false;
+    const skip = this.untaken(s, f);
+    const [yes, no] = [s.thenStatement, s.elseStatement];
+    if (skip) return skip === yes ? !!no && this.leaves(no, f) : this.leaves(yes, f);
+    // Decided, and the branch not taken is an `else` that is not there.
+    if (!no && this.truth({ e: s.expression, f })) return this.leaves(yes, f);
+    return !!no && this.leaves(yes, f) && this.leaves(no, f);
+  }
+  /** Whether `n` runs, in the function `f` is a call of. */
+  private live(n: ts.Node, f: Frame): boolean {
+    const fn = f.stack[f.stack.length - 1];
+    for (let c = n; c !== fn && c.parent; c = c.parent) {
+      const p = c.parent;
+      if (this.untaken(p, f) === c) return false;
+      if (ts.isBlock(p)) for (const s of p.statements) if (s === c) break; else if (this.leaves(s, f)) return false;
+    }
+    return true;
+  }
+  /** Whether a value is truthy; undefined when it is not known. */
+  private truth(v: Value): boolean | undefined {
+    const w = strip(v.e);
+    if (ts.isPrefixUnaryExpression(w) && w.operator === ts.SyntaxKind.ExclamationToken) {
+      const t = this.truth({ e: w.operand, f: v.f });
+      return t === undefined ? undefined : !t;
+    }
+    if (ts.isBinaryExpression(w)) {
+      const op = w.operatorToken.kind;
+      const [l, r] = [{ e: w.left, f: v.f }, { e: w.right, f: v.f }];
+      if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+        const decides = op === ts.SyntaxKind.BarBarToken;
+        const a = this.truth(l);
+        if (a === decides) return a;
+        const b = this.truth(r);
+        return b === decides || a !== undefined ? b : undefined;
+      }
+      const loose = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+      if (loose || op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+        const equal = this.equal(l, r, loose);
+        return equal === undefined ? undefined : equal === (op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken);
+      }
+    }
+    const r = this.resolve(v);
+    if (isNothing(r.e)) return false;
+    const lit = this.literal(r);
+    return lit ? !!lit.value : this.something(r) || undefined;
+  }
+  private equal(l: Value, r: Value, loose: boolean): boolean | undefined {
+    const [a, b] = [this.resolve(l), this.resolve(r)];
+    const [x, y] = [isNothing(a.e), isNothing(b.e)];
+    if (x && y) return loose || isAbsent(a.e) === isAbsent(b.e);
+    if (x || y) return this.something(x ? b : a) ? false : undefined;
+    const [m, n] = [this.literal(a), this.literal(b)];
+    return m && n ? m.value === n.value : undefined;
+  }
+  /** Certainly neither `undefined` nor `null`: a literal, the clock, the id of a row. */
+  private something(v: Value): boolean {
+    const { e } = v;
+    if (ts.isObjectLiteralExpression(e) || ts.isArrayLiteralExpression(e) || ts.isNewExpression(e) || ts.isTemplateExpression(e) || isFnNode(e)) return true;
+    if (ts.isPropertyAccessExpression(e) && e.name.text === "_id") return true;
+    return (!isNothing(e) && !!this.literal(v)) || !!this.now(v);
+  }
+  /** What `a ? b : c`, `a ?? b`, `a || b` and `a && b` give, when the condition is decided. */
+  private choose(e: ts.Expression, f: Frame): Value | undefined {
+    if (ts.isConditionalExpression(e)) {
+      const t = this.truth({ e: e.condition, f });
+      return t === undefined ? undefined : { e: t ? e.whenTrue : e.whenFalse, f };
+    }
+    if (!ts.isBinaryExpression(e) || !isLogical(e)) return undefined;
+    const [l, r] = [{ e: e.left, f }, { e: e.right, f }];
+    if (e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+      const a = this.resolve(l);
+      return isNothing(a.e) ? r : this.something(a) ? l : undefined;
+    }
+    const t = this.truth(l);
+    if (t === undefined) return undefined;
+    return t === (e.operatorToken.kind === ts.SyntaxKind.BarBarToken) ? l : r;
+  }
+
+  // ------------------------------------------------------------------------------------------------ calls
+
+  private call(n: ts.CallExpression, f: Frame): void {
+    const fn = f.stack[f.stack.length - 1]!;
     const m = methodOf(n);
-    const loop = f.loop || inLoop(n, fn);
+    const loop = f.loop || inLoop(n, fn, f);
+    const again = f.again || inWhile(n, fn);
     if (m && m.name === "now" && ts.isIdentifier(m.on) && m.on.text === "Date") this.clock = true;
     const callee = skipOuter(n.expression);
     if (ts.isIdentifier(callee) && callee.text === "fetch" && !f.scheduled && !this.a.functionOf(callee)) this.io = true;
     if (m && m.name === "query" && (isDb(m.on) || (ts.isPropertyAccessExpression(m.on) && m.on.name.text === "system")) && n.arguments[0] && ts.isStringLiteralLike(n.arguments[0])) {
-      this.queries.push(this.queryOf(n, f, loop));
+      this.queries.push(...this.queriesOf(n, f, loop, again));
       return;
     }
     if (m && WRITES.has(m.name) && isDb(m.on)) {
@@ -213,22 +414,19 @@ class HandlerReader {
       const args = n.arguments[scheduled ? 2 : 1];
       const target = ref && this.refs.handler(ref);
       const v = args ? { e: args, f } : undefined;
-      if (ref) this.runs.push({ ref: target?.name ?? this.refs.nameOf(ref) ?? norm(ref), kind: target?.kind, how: m.name, args: v, loop });
+      if (ref) this.runs.push({ node: n, fn: target?.fn, ref: target?.name ?? this.refs.nameOf(ref) ?? norm(ref), kind: target?.kind, how: m.name, args: v, loop });
       if (m.name === "runAction" && !f.scheduled) this.io = true;
-      if (target) this.read(target.fn, [undefined, v], { loop, scheduled: f.scheduled || scheduled }, stack);
+      if (target) this.read(target.fn, [undefined, { ...(v ?? { e: NO_ARGS, f }), ...(target.open ? { open: true } : {}) }], { loop, scheduled: f.scheduled || scheduled, again }, f, n);
       return;
     }
     // A function of the project: called, or handed the elements of a list (`rows.map(expireOne)`, `asyncMap(rows, f)`).
     const direct = this.projectFn(callee);
-    if (direct && !within(n, direct)) this.read(direct, n.arguments.map((e) => ({ e, f })), { loop, scheduled: f.scheduled }, stack);
-    n.arguments.forEach((x, i) => {
-      const cb = skipOuter(x);
-      if (isFnNode(cb)) return;
-      const named = this.projectFn(cb);
-      if (!named) return;
-      const rows = m && PER_ELEMENT.has(m.name) ? m.on : i > 0 ? n.arguments[0] : undefined;
-      if (rows) this.read(named, [{ e: rows, f }], { loop: true, scheduled: f.scheduled }, stack);
-    });
+    if (direct && !within(n, direct)) this.read(direct, this.argsOf(n, direct, f), { loop, scheduled: f.scheduled, again }, f, n);
+    const { rows, cb } = elementsOf(n);
+    const named = rows && cb && !isFnNode(cb) ? this.projectFn(cb) : undefined;
+    if (!rows || !cb || !named) return;
+    const values = this.constants({ e: rows, f });
+    for (const v of values ?? [{ e: rows, f }]) this.read(named, [v], { loop: !values || loop, scheduled: f.scheduled, again }, f, cb);
   }
 
   /** The project function an expression names: a name, or a member of an imported namespace. */
@@ -236,13 +434,31 @@ class HandlerReader {
     return ts.isIdentifier(e) || (ts.isPropertyAccessExpression(e) && this.a.importOf(e)) ? this.a.functionOf(e) : undefined;
   }
 
-  private queryOf(call: ts.CallExpression, f: Frame, loop: boolean): Query {
-    const q: Query = { call, table: (call.arguments[0] as ts.StringLiteral).text, f, range: [], filters: [], filtered: false, unread: false, limited: false, loop };
-    for (let n: ts.Node = call; ; ) {
-      const p = outer(n).parent;
-      const c = p && ts.isPropertyAccessExpression(p) ? outer(p).parent : undefined;
-      if (!p || !ts.isPropertyAccessExpression(p) || !c || !ts.isCallExpression(c)) return q;
+  private queriesOf(call: ts.CallExpression, f: Frame, loop: boolean, again: boolean): Query[] {
+    return this.chain(call, { call, table: (call.arguments[0] as ts.StringLiteral).text, f, range: [], filters: [], filtered: false, unread: false, limited: false, paged: false, loop, again });
+  }
+  /**
+   * Follows the methods chained on `n`, through a branch (`all ? q.order("asc") : q`) and a `const` (`const q =
+   * ctx.db.query("t")`): one query per use of the `const` that runs.
+   */
+  private chain(n: ts.Node, q: Query, depth = 0): Query[] {
+    const { f } = q;
+    for (;;) {
+      const at = outer(n);
+      const p = at.parent;
+      if (ts.isConditionalExpression(p) && p.condition !== at) {
+        n = p;
+        continue;
+      }
+      if (ts.isVariableDeclaration(p) && p.initializer === at && ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const) {
+        const uses = depth < MAX_DEPTH ? this.uses(p, f) : [];
+        if (uses.length === 1) return this.chain(uses[0]!, q, depth + 1);
+        return uses.length ? uses.flatMap((u) => this.chain(u, { ...q, call: outer(outer(u).parent).parent as ts.CallExpression, filters: [...q.filters] }, depth + 1)) : [q];
+      }
+      const c = ts.isPropertyAccessExpression(p) ? outer(p).parent : undefined;
+      if (!ts.isPropertyAccessExpression(p) || !c || !ts.isCallExpression(c)) return [q];
       const [x, y] = c.arguments;
+      if (p.name.text === "paginate") q.paged = true;
       if (p.name.text === "withIndex" && x) {
         q.index = ts.isStringLiteralLike(x) ? x.text : norm(x);
         q.range = y ? this.rangeOf(y, f) : [];
@@ -258,9 +474,25 @@ class HandlerReader {
         q.limited = true;
         const k = this.number({ e: x, f });
         if (k !== undefined) q.take = k;
+        else q.unsized = true;
       } else if (p.name.text === "first" || p.name.text === "unique") q.limited = true;
       n = c;
     }
+  }
+  /** Where the query a `const` holds is used (`q.withIndex(...)`), the uses that run in `f`. */
+  private uses(d: ts.VariableDeclaration, f: Frame): ts.Identifier[] {
+    const name = (d.name as ts.Identifier).text;
+    const out: ts.Identifier[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n.text === name && n !== d.name) {
+        const p = outer(n).parent;
+        if (ts.isPropertyAccessExpression(p) && p.expression === outer(n) && ts.isCallExpression(outer(p).parent) && this.a.declOf(n) === d && this.live(n, f)) out.push(n);
+      }
+      ts.forEachChild(n, visit);
+    };
+    const body = f.stack[f.stack.length - 1]?.body;
+    if (body) visit(body);
+    return out;
   }
 
   /** `(q) => q.eq("a", x).lt("b", y)`: its operations in order, or null when it is anything else. */
@@ -324,22 +556,31 @@ class HandlerReader {
     if (ts.isBindingElement(d)) {
       const name = d.propertyName ?? d.name;
       const base = this.held(d.parent.parent, f);
-      return base && !d.dotDotDotToken && ts.isIdentifier(name) ? this.member(base, name.text) : undefined;
+      const v = base && !d.dotDotDotToken && ts.isIdentifier(name) ? this.member(base, name.text) : undefined;
+      return v && d.initializer && isAbsent(this.resolve(v).e) ? { e: d.initializer, f } : v;
     }
     return undefined;
   }
-  /** The property `name` of an object literal (what `base` holds). */
-  private member(base: Value, name: string): Value | undefined {
+  /** The property `name` of an object literal (what `base` holds): absent when it certainly does not have it. */
+  member(base: Value, name: string): Value | undefined {
     const v = this.resolve(base);
     if (!ts.isObjectLiteralExpression(v.e)) return undefined;
-    for (const p of v.e.properties) {
-      if (!p.name || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) || p.name.text !== name) continue;
+    let whole = !v.open;
+    // The last one wins, and a spread after it may replace it.
+    for (const p of [...v.e.properties].reverse()) {
+      if (!p.name || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) {
+        whole = false;
+        continue;
+      }
+      if (p.name.text !== name) continue;
       if (ts.isPropertyAssignment(p)) return { e: p.initializer, f: v.f };
       if (ts.isShorthandPropertyAssignment(p)) return { e: p.name, f: v.f };
+      return undefined;
     }
-    return undefined;
+    return whole ? { e: ABSENT, f: v.f } : undefined;
   }
   private declOf(id: ts.Identifier): ts.Node | undefined {
+    if (!id.parent) return undefined; // ABSENT
     if (ts.isShorthandPropertyAssignment(id.parent)) {
       const s = this.a.symbolOf(id.parent);
       const d = s?.valueDeclaration ?? s?.declarations?.[0];
@@ -348,7 +589,7 @@ class HandlerReader {
     }
     return this.a.declOf(id);
   }
-  /** Follows names, arguments and properties of object literals to the expression that gives the value. */
+  /** Follows names, arguments, properties of object literals and decided branches to the expression that gives the value. */
   resolve(v: Value): Value {
     // `const { a } = a` (an error in the app) would come back here for ever.
     if (this.nested > MAX_DEPTH) return v;
@@ -365,8 +606,9 @@ class HandlerReader {
       let next: Value | undefined;
       if (ts.isIdentifier(e)) next = this.held(this.declOf(e), v.f);
       else if (ts.isPropertyAccessExpression(e)) next = this.member({ e: e.expression, f: v.f }, e.name.text);
-      if (!next) return { e, f: v.f };
-      v = next;
+      else next = this.choose(e, v.f);
+      if (!next) return { ...v, e };
+      v = v.open ? { ...next, open: true } : next;
     }
     return v;
   }
@@ -403,8 +645,7 @@ class HandlerReader {
     return n === undefined ? undefined : { value: n };
   }
   isUndefined(v: Value): boolean {
-    const { e } = this.resolve(v);
-    return ts.isIdentifier(e) && e.text === "undefined";
+    return isAbsent(this.resolve(v).e);
   }
   /** The clock plus `offset` (null: an offset that is not a constant), or undefined when it is not the clock. */
   now(v: Value, depth = 0): { offset: number | null } | undefined {
@@ -427,6 +668,20 @@ class HandlerReader {
     return r && at(r, this.number({ e: e.left, f }));
   }
 
+  /** The properties of an object literal; undefined when it is not one, or has a spread. */
+  entries(v: Value): Array<readonly [string, Value]> | undefined {
+    const { e, f } = this.resolve(v);
+    if (!ts.isObjectLiteralExpression(e)) return undefined;
+    const out: Array<readonly [string, Value]> = [];
+    for (const p of e.properties) {
+      if (!p.name || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) return undefined;
+      if (ts.isPropertyAssignment(p)) out.push([p.name.text, { e: p.initializer, f }]);
+      else if (ts.isShorthandPropertyAssignment(p)) out.push([p.name.text, { e: p.name, f }]);
+      else return undefined;
+    }
+    return out;
+  }
+
   /** The query a value (a row, a field of one, a list of rows) comes from. */
   source(v: Value, depth = 0): Source | undefined {
     if (depth === 0) this.steps = 0;
@@ -444,6 +699,8 @@ class HandlerReader {
       return field(to(e.expression), e.name.text);
     }
     if (ts.isElementAccessExpression(e)) return each(to(e.expression));
+    const taken = this.choose(e, v.f);
+    if (taken) return this.source(taken, depth + 1);
     if (ts.isConditionalExpression(e)) return to(e.whenTrue) ?? to(e.whenFalse);
     if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken || e.operatorToken.kind === ts.SyntaxKind.BarBarToken)) return to(e.left) ?? to(e.right);
     if (ts.isArrayLiteralExpression(e)) {
@@ -457,7 +714,7 @@ class HandlerReader {
       const m = methodOf(x);
       if (!m) break;
       const at = x;
-      const q = this.queries.find((o) => o.call === at && o.f === v.f);
+      const q = this.queries.find((o) => o.call === at && inFrame(v.f, o.f));
       if (q) return { query: q, path: [], each: false, mapped: false };
       x = m.on;
     }
@@ -467,11 +724,12 @@ class HandlerReader {
       const s = e.arguments.length && to(e.arguments[e.arguments.length - 1]!);
       return s && s.path.join() === "_id" ? { ...s, path: [] } : undefined;
     }
-    if (m && SAME_ROWS.has(m.name)) return to(m.on);
+    // `q.collect()` of a `const q = ctx.db.query("t")`, and the lists made of the rows.
+    if (m && (SAME_ROWS.has(m.name) || QUERY_METHODS.has(m.name))) return to(m.on);
     if (m && (m.name === "map" || m.name === "flatMap") && e.arguments[0]) {
       const cb = this.a.functionOf(e.arguments[0]);
       const body = cb && returnsOf(cb);
-      const s = body?.length === 1 && isFnNode(skipOuter(e.arguments[0])) ? to(body[0]!) : undefined;
+      const s = body?.length === 1 && isFnNode(skipOuter(e.arguments[0])) ? to(body[0]!, this.frameAt(e, v.f)) : undefined;
       if (s) return s;
       const rows = to(m.on);
       return rows && { ...rows, mapped: true };
@@ -520,7 +778,7 @@ class HandlerReader {
     const fn = ref ? this.refs.handler(ref)?.fn : this.projectFn(skipOuter(r.e.expression));
     if (!fn) return [r];
     // The frame it was read in: the one whose queries `source` looks up.
-    const frame = this.queries.find((q) => within(q.call, fn))?.f ?? this.frame(fn, [], { loop: false, scheduled: false });
+    const frame = this.frameAt(r.e, r.f) ?? this.frame(fn, [], r.f, r.f);
     return returnsOf(fn).map((e) => ({ e, f: frame }));
   }
 }
@@ -529,9 +787,35 @@ const within = (n: ts.Node, fn: ts.Node): boolean => {
   for (let p: ts.Node | undefined = n; p; p = p.parent) if (p === fn) return true;
   return false;
 };
-/** Inside a `for` body, or a callback run per element, of `fn`. */
-function inLoop(n: ts.Node, fn: FnNode): boolean {
+const isAbsent = (e: ts.Expression): boolean => ts.isIdentifier(e) && e.text === "undefined";
+const isNothing = (e: ts.Expression): boolean => isAbsent(e) || e.kind === ts.SyntaxKind.NullKeyword;
+const isLogical = (e: ts.BinaryExpression): boolean => [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(e.operatorToken.kind);
+/** Whether `f` is `g`, or one value of a loop over constants in it. */
+const inFrame = (f: Frame | undefined, g: Frame): boolean => {
+  for (; f; f = f.parent) if (f === g) return true;
+  return false;
+};
+/** The list and the callback of `rows.map(cb)` and `asyncMap(rows, cb)`. */
+function elementsOf(n: ts.CallExpression): { rows?: ts.Expression; cb?: ts.Expression } {
+  const m = methodOf(n);
+  const [x, y] = n.arguments;
+  if (m && PER_ELEMENT.has(m.name)) return x ? { rows: m.on, cb: skipOuter(x) } : {};
+  return x && y ? { rows: x, cb: skipOuter(y) } : {};
+}
+/** Inside a `while`, a `do` or a `for (;;)` of `fn`. */
+function inWhile(n: ts.Node, fn: FnNode): boolean {
   for (let c = n; c !== fn && c.parent; c = c.parent) {
+    const p = c.parent;
+    if ((ts.isWhileStatement(p) || ts.isDoStatement(p) || ts.isForStatement(p)) && p.statement === c) return true;
+  }
+  return false;
+}
+/** Inside a `for` body, or a callback run per element, of `fn` (a loop over constants is not one). */
+function inLoop(n: ts.Node, fn: FnNode, f: Frame): boolean {
+  for (let c = n; c !== fn && c.parent; c = c.parent) {
+    let g: Frame | undefined = f;
+    while (g && g.body !== c) g = g.parent;
+    if (g) continue;
     const p = c.parent;
     if ((ts.isForOfStatement(p) || ts.isForInStatement(p) || ts.isForStatement(p)) && p.statement === c) return true;
     if (c !== fn && isFnNode(c)) {
@@ -617,7 +901,79 @@ class References {
     if (!init || !ts.isCallExpression(init)) return undefined;
     const kind = this.a.builderKind(init.expression);
     const h = kind && this.a.handlerOf(init);
-    return kind && h ? { name, kind, fn: h } : undefined;
+    return kind && h ? { name, kind, fn: h, open: this.addsArgs(init.expression) } : undefined;
+  }
+  /** Whether a function builder may hand its handlers arguments the caller did not pass. */
+  private addsArgs(e: ts.Expression, depth = 0): boolean {
+    e = skipOuter(e);
+    if (depth > MAX_DEPTH) return true;
+    const imp = this.a.importOf(e);
+    if (imp && (/(^|\/)_generated\/server(\.js)?$/.test(imp.module) || imp.module === "convex/server")) return false;
+    if (ts.isCallExpression(e)) {
+      const [base, mod] = e.arguments;
+      const name = this.a.importOf(e.expression)?.name;
+      if (!name || !CUSTOM_BUILDERS.has(name) || !base || !mod) return true;
+      const m = this.valueOf(mod);
+      const ctxOnly = ts.isCallExpression(m) && this.a.importOf(m.expression)?.name === "customCtx";
+      return !ctxOnly || this.addsArgs(base, depth + 1);
+    }
+    const d = ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) ? this.a.declOf(ts.isPropertyAccessExpression(e) ? e.name : e) : undefined;
+    return !d || !ts.isVariableDeclaration(d) || !d.initializer || this.addsArgs(d.initializer, depth + 1);
+  }
+
+  /** Whether another table holds ids of `name`; undefined when the schema was not read. */
+  referenced(name: string): boolean | undefined {
+    if (!this.tables.has(name)) return undefined;
+    return [...this.tables].some(([t, info]) => t !== name && info.refs.has(name));
+  }
+  /** How the app reads `table` by `field`: `one` row at a time (`.unique()`, `.first()`), or `many`. */
+  lookups(table: string, field: string): { one: boolean; many: boolean } {
+    if (!this.reads) {
+      this.reads = [];
+      for (const sf of this.modules.values()) if (sf.text.includes("withIndex") || sf.text.includes("From")) this.readLookups(sf, this.reads);
+    }
+    const of = this.reads.filter((x) => x.table === table && x.fields.includes(field));
+    // By this field and another one: there are several rows of the field alone.
+    return { one: of.some((x) => x.one && x.fields.length === 1), many: of.some((x) => !x.one || x.fields.length > 1) };
+  }
+  private reads: Array<{ table: string; fields: string[]; one: boolean }> | undefined;
+  private readLookups(sf: ts.SourceFile, out: Array<{ table: string; fields: string[]; one: boolean }>): void {
+    const visit = (n: ts.Node): void => {
+      ts.forEachChild(n, visit);
+      if (!ts.isCallExpression(n)) return;
+      // convex-helpers' getOneFrom(db, "table", "index", value) and getManyFrom.
+      const helper = ts.isIdentifier(skipOuter(n.expression)) ? /^get(One|Many)From(OrThrow)?$/.exec((skipOuter(n.expression) as ts.Identifier).text) : null;
+      const [, t, i] = n.arguments;
+      if (helper && t && i && ts.isStringLiteralLike(t) && ts.isStringLiteralLike(i)) {
+        const field = this.tables.get(t.text)?.indexes.get(i.text)?.[0];
+        if (field) out.push({ table: t.text, fields: [field], one: helper[1] === "One" });
+        return;
+      }
+      const m = methodOf(n);
+      const on = m?.name === "withIndex" && ts.isCallExpression(m.on) ? m.on : undefined;
+      const q = on && methodOf(on)?.name === "query" ? on.arguments[0] : undefined;
+      const cb = n.arguments[1] && this.a.functionOf(n.arguments[1]);
+      const range = cb && returnsOf(cb);
+      if (!q || !ts.isStringLiteralLike(q) || range?.length !== 1) return;
+      const fields: string[] = [];
+      for (let e = skipOuter(range[0]!); ts.isCallExpression(e); ) {
+        const op = methodOf(e);
+        const f = e.arguments[0];
+        if (!op) return;
+        if (op.name === "eq" && f && ts.isStringLiteralLike(f)) fields.push(f.text);
+        e = op.on;
+      }
+      let last = "";
+      for (let e: ts.Node = n; ; ) {
+        const p = outer(e).parent;
+        const c = ts.isPropertyAccessExpression(p) ? outer(p).parent : undefined;
+        if (!ts.isPropertyAccessExpression(p) || !c || !ts.isCallExpression(c)) break;
+        last = p.name.text;
+        e = c;
+      }
+      if (last) out.push({ table: q.text, fields, one: last === "unique" || last === "first" });
+    };
+    visit(sf);
   }
 
   private readSchema(sf: ts.SourceFile): void {
@@ -651,11 +1007,12 @@ class References {
     }
   }
   private readTable(name: string, e: ts.Expression): void {
-    const t: TableInfo = { indexes: new Map(), optional: new Set() };
+    const t: TableInfo = { indexes: new Map(), optional: new Set(), refs: new Set() };
     for (let x = this.valueOf(e); ts.isCallExpression(x); ) {
       const m = methodOf(x);
       if (!m) {
         const doc = x.arguments[0] && this.valueOf(x.arguments[0]);
+        for (const [, id] of doc?.getText().matchAll(/\bv\.id\(\s*["'`]([^"'`]+)["'`]/g) ?? []) t.refs.add(id!);
         if (doc && ts.isObjectLiteralExpression(doc)) {
           for (const p of doc.properties) {
             if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) continue;
@@ -697,7 +1054,7 @@ function cronEntries(a: Analysis): CronEntry[] {
   const sf = a.program.getSourceFiles().find((f) => a.files.has(f.fileName) && /^crons\.[^./]+$/.test(a.rel(f.fileName)));
   if (!sf) return out;
   const constant = new HandlerReader(a, new References(a));
-  const f: Frame = { bind: new Map(), loop: false, scheduled: false };
+  const f = ROOT;
   const visit = (n: ts.Node): void => {
     ts.forEachChild(n, visit);
     const m = ts.isCallExpression(n) ? methodOf(n) : undefined;
@@ -707,37 +1064,34 @@ function cronEntries(a: Analysis): CronEntry[] {
     if (!made || !ts.isCallExpression(made) || a.importOf(made.expression)?.name !== "cronJobs") return;
     const [name, when, ref, args] = n.arguments;
     if (!name || !when || !ref) return;
-    const at: Record<string, number> = {};
-    const w = constant.resolve({ e: when, f }).e;
-    if (ts.isObjectLiteralExpression(w)) {
-      for (const p of w.properties) {
-        if (!ts.isPropertyAssignment(p) || !ts.isIdentifier(p.name)) continue;
-        const v = constant.literal({ e: p.initializer, f })?.value;
-        if (typeof v === "number") at[p.name.text] = v;
-        else if (typeof v === "string" && p.name.text === "dayOfWeek") at.dayOfWeek = DAYS.indexOf(v.toLowerCase());
-        else at[p.name.text] = NaN;
-      }
-    }
+    /** A part of the schedule: NaN when it cannot be read, or is not there and has no default. */
+    const part = (k: string, absent = NaN): number => {
+      const v = constant.member({ e: when, f }, k);
+      if (!v) return NaN;
+      if (constant.isUndefined(v)) return absent;
+      const x = constant.literal(v)?.value;
+      return typeof x === "number" ? x : typeof x === "string" && k === "dayOfWeek" ? DAYS.indexOf(x.toLowerCase()) : NaN;
+    };
     const e: CronEntry = { name: ts.isStringLiteralLike(name) ? name.text : norm(name), line: a.line(n), file: a.rel(sf.fileName), ref, args };
     if (m.name === "interval") {
-      const every = (at.seconds ?? 0) * 1000 + (at.minutes ?? 0) * 60_000 + (at.hours ?? 0) * 3_600_000;
+      const every = part("seconds", 0) * 1000 + part("minutes", 0) * 60_000 + part("hours", 0) * 3_600_000;
       if (every > 0) e.every = every;
     } else {
       const text = m.name === "cron" ? constant.literal({ e: when, f })?.value : undefined;
       // Ember's own builder gives the expression of `daily`, `weekly`...
       const jobs = new CronJobs({ shard: "global:main" });
       const fn = unsafeRef<"mutation">("crons:x");
-      const time = { hour: at.hourUTC ?? 0, minute: at.minuteUTC ?? 0 };
+      const time = { hour: part("hourUTC"), minute: part("minuteUTC") };
       try {
         if (m.name === "cron") jobs.cron("x", String(text), fn);
         else if (m.name === "hourly") jobs.hourly("x", { minute: time.minute }, fn);
         else if (m.name === "daily") jobs.daily("x", time, fn);
-        else if (m.name === "weekly") jobs.weekly("x", { ...time, dayOfWeek: at.dayOfWeek ?? NaN }, fn);
-        else jobs.monthly("x", { ...time, day: at.day ?? NaN }, fn);
+        else if (m.name === "weekly") jobs.weekly("x", { ...time, dayOfWeek: part("dayOfWeek") }, fn);
+        else jobs.monthly("x", { ...time, day: part("day") }, fn);
         parseCron(jobs.jobs[0]!.schedule);
         e.schedule = jobs.jobs[0]!.schedule;
       } catch {
-        // Not a literal schedule: the suggestion leaves its place open.
+        // Not a literal schedule: the suggestion leaves its place open, as code that cannot run.
       }
     }
     out.push(e);
@@ -778,8 +1132,10 @@ interface Sweep {
 const row = (s: Source | undefined): boolean => !!s && (s.path.length === 0 || (s.path.length === 1 && s.path[0] === "_id"));
 const rowId = (s: Source | undefined): boolean => !!s && ((s.path.length === 1 && s.path[0] === "_id") || (s.path.length === 0 && s.mapped));
 
+const NOT_CONSTANT = "Date.now() and a value that is not a constant (`after` is one)";
+
 /** Why `ops` over `q` is not a sweep, or the sweep. */
-function sweepOf(r: HandlerReader, q: Query, ops: Op[], fields: string[] | undefined): Sweep | string {
+function sweepOf(r: HandlerReader, refs: References, q: Query, ops: Op[], fields: string[] | undefined): Sweep | string {
   const what = q.index ? `\`${q.table}.${q.index}\`` : `\`${q.table}\``;
   const eqs = ops.filter((o) => o.op === "eq");
   const upper = ops.filter((o) => o.op === "lt" || o.op === "lte");
@@ -789,7 +1145,7 @@ function sweepOf(r: HandlerReader, q: Query, ops: Op[], fields: string[] | undef
   const up = upper.find((o) => r.now(o.value));
   if (!up) return "";
   const { offset } = r.now(up.value)!;
-  if (offset === null) return `\`${up.field}\` of ${what} is compared with Date.now() and a value that is not a constant (\`after\` is one)`;
+  if (offset === null) return `\`${up.field}\` of ${what} is compared with ${NOT_CONSTANT}`;
   if (offset > 0) return `\`${up.field}\` of ${what} is compared with a time ahead of now: rows not due yet`;
   if (lower.some((o) => o.field !== up.field || (r.number(o.value) === undefined && !r.isUndefined(o.value) && !r.literal(o.value)))) return `the range of ${what} has a lower bound that is not a constant`;
   const s: Sweep = { q, field: up.field, after: -offset, where: [], lower: lower.length > 0 };
@@ -801,7 +1157,10 @@ function sweepOf(r: HandlerReader, q: Query, ops: Op[], fields: string[] | undef
     }
     if (r.isUndefined(o.value)) return `the equality on \`${o.field}\` of ${what} is \`undefined\`, which \`where\` cannot hold`;
     const from = r.source(o.value);
-    if (from?.each && from.query.table !== q.table && !s.tenant) s.tenant = o.field;
+    // The tenant: the id of the row iterated, or a key of it (the same name on both sides, or one row per value).
+    const by = from?.path.length === 1 ? from.path[0]! : undefined;
+    const tenant = from?.each && from.query.table !== q.table && (rowId(from) || (by !== undefined && (by === o.field || refs.lookups(from.query.table, by).one)));
+    if (tenant && !s.tenant) s.tenant = o.field;
     else return `the equality on \`${o.field}\` of ${what} is not a literal (\`${norm(o.value.e, 40)}\`): \`where\` holds one value`;
   }
   const all = fields && [...fields, "_creationTime"];
@@ -827,6 +1186,70 @@ function some(v: Value, test: (v: Value) => boolean): boolean {
   return e.properties.some((p) => {
     const x = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : ts.isSpreadAssignment(p) ? p.expression : undefined;
     return !!x && some({ e: x, f: v.f }, test);
+  });
+}
+
+interface FanOut {
+  run: Run;
+  query: Query;
+  /** The field that holds the tenant's key, when it is not the row's own `_id`. */
+  field?: string;
+  /** The argument the tenant's key is passed as. */
+  arg: string | undefined;
+  reason: string;
+}
+/**
+ * A function run for every row of a table that holds one row per tenant: the fan-out, why it is not one, or undefined.
+ * What says a row is a tenant: another table holds its id, the app reads the table one row at a time by the field, or
+ * the function reads another table by the value it is handed. Several rows of one value anywhere say it is not.
+ */
+function fanOut(r: HandlerReader, refs: References): FanOut | string | undefined {
+  let why: string | undefined;
+  for (const run of r.runs) {
+    if (!run.loop || !run.args) continue;
+    const args = r.entries(run.args) ?? [[undefined, run.args] as const];
+    const from = args.flatMap(([arg, v]) => {
+      const s = r.source(v);
+      return s?.each && !s.query.table.startsWith("_") && (rowId(s) || s.path.length === 1) ? [{ arg, s }] : [];
+    });
+    const id = from.find((x) => rowId(x.s));
+    const by = from.filter((x) => !rowId(x.s) && x.s.path[0] !== "_creationTime" && (!id || x.s.query === id.s.query));
+    const { query } = (id ?? by[0])?.s ?? {};
+    if (!query) continue;
+    const { table } = query;
+    if (query.limited || query.filtered || query.range === null || query.range.length || !everyPage(r, query)) {
+      why ??= `it runs \`${run.ref}\` for the rows of \`${table}\` a query selects, not for each one: if they are tenants, a due row per tenant replaces it`;
+      continue;
+    }
+    /** The table the function run reads by the value of the row's `path`. */
+    const keyed = (path: string) =>
+      r.queries.find((q) => q.table !== table && q.range?.some((o) => {
+        const s = o.op === "eq" ? r.source(o.value) : undefined;
+        return !!s?.each && s.query.call === query.call && (path === "_id" ? rowId(s) : s.path.length === 1 && s.path[0] === path);
+      }))?.table;
+    // A row handed on by its own id is the row's work, unless rows are tenants.
+    for (const x of by) {
+      const field = x.s.path[0]!;
+      const read = refs.lookups(table, field);
+      const other = keyed(field);
+      if (read.many || (!read.one && (id || !other))) continue;
+      const evidence = read.one ? `the app reads \`${table}\` one row at a time by it` : `\`${run.ref}\` reads \`${other}\` by it`;
+      return { run, query, field, arg: x.arg, reason: `runs \`${run.ref}\` for every row of \`${table}\`, whose \`${field}\` is taken for the tenant (${evidence}): a due row in each tenant's shard replaces the fan-out` };
+    }
+    if (id && (refs.referenced(table) !== false || keyed("_id"))) return { run, query, arg: id.arg, reason: `runs \`${run.ref}\` for every row of \`${table}\`: a due row in each tenant's shard replaces the fan-out` };
+    why ??= `it runs \`${run.ref}\` for every row of \`${table}\`, and nothing shows that a row is one tenant's (a queue is read the same way): if it is, a due row per tenant replaces it`;
+  }
+  return why;
+}
+/** Whether every page of a paginated query is read: in a `while`, or by the function going on from the page's cursor. */
+function everyPage(r: HandlerReader, q: Query): boolean {
+  if (!q.paged || q.again) return true;
+  return r.runs.some((x) => {
+    const onward = x.fn && q.f.stack.includes(x.fn) && x.args;
+    return !!onward && some(onward, (v) => {
+      const s = r.source(v);
+      return s?.query.call === q.call && s.path[s.path.length - 1] === "continueCursor";
+    });
   });
 }
 
@@ -866,14 +1289,15 @@ export function classifyCrons(a: Analysis): CronReport[] {
     const global = (reason: string): CronReport => ({ ...at, fn, class: "global", reason, suggestions: [] });
     if (!h) return global("its handler was not found statically");
     const r = new HandlerReader(a, refs);
-    const f: Frame = { bind: new Map(), loop: false, scheduled: false };
-    r.read(h.fn, [undefined, c.args ? { e: c.args, f } : undefined], { loop: false, scheduled: false });
+    r.read(h.fn, [undefined, { e: c.args ?? NO_ARGS, f: ROOT, ...(h.open ? { open: true } : {}) }], ROOT);
     if (h.kind === "action") r.io = true;
 
     const why: string[] = [];
     const sweeps: Sweep[] = [];
     const scans: Sweep[] = [];
     const seen = new Set<string>();
+    /** A range whose bound is a policy of the row or the tenant, over rows the handler handles. */
+    let policy: string | undefined;
     for (const q of r.queries) {
       if (q.table.startsWith("_")) continue;
       const fields = q.index === "by_creation_time" ? [] : q.index !== undefined ? refs.table(q.table)?.indexes.get(q.index) : undefined;
@@ -881,15 +1305,16 @@ export function classifyCrons(a: Analysis): CronReport[] {
         why.push(`the range of \`${q.table}.${q.index}\` is not a plain chain of comparisons`);
         continue;
       }
-      let s = sweepOf(r, q, q.range, fields);
+      let s = sweepOf(r, refs, q, q.range, fields);
       let list = sweeps;
       if (s === "" && q.filters.length) {
-        s = sweepOf(r, q, q.filters, undefined);
+        s = sweepOf(r, refs, q, q.filters, undefined);
         list = scans;
         if (typeof s !== "string" && q.index !== undefined) s = `\`${s.field}\` is compared with Date.now() in a .filter() after the index \`${q.table}.${q.index}\`, not in its range`;
       }
       if (typeof s === "string") {
         if (s) why.push(s);
+        if (s.endsWith(NOT_CONSTANT) && handles(r, q)) policy ??= s;
         continue;
       }
       if (!handles(r, q)) {
@@ -908,40 +1333,32 @@ export function classifyCrons(a: Analysis): CronReport[] {
       const other = globalWrite(r, found);
       if (other) return global(`it sweeps ${code(new Set(found.map((s) => s.q.table)))} but also writes \`${other}\` once per run: state of the whole app, not of a row`);
       const scan = !sweeps.length;
-      const suggestions = found.flatMap((s) => {
+      // The values of a loop over constants: the same code, so one handler with a binding per value.
+      const groups = new Map<string, Sweep[]>();
+      for (const s of found) {
         const same = JSON.stringify([fn, s.q.table, s.q.index, s.field, s.after, s.where]);
-        if (first.has(same)) return [];
+        if (first.has(same)) continue;
         first.set(same, c.name);
-        return [suggestSweep(c, h, r, s, refs, used, scan)];
-      });
-      const what = found.map((s) => `\`${s.q.table}.${s.field}\``).join(", ");
+        const loop = `${s.q.f.site}:${s.q.call.pos}`;
+        groups.set(loop, [...(groups.get(loop) ?? []), s]);
+      }
+      const suggestions = [...groups.values()].map((g) => suggestSweep(c, h, r, g, refs, used, scan));
+      const what = [...new Set(found.map((s) => `\`${s.q.table}.${s.field}\``))].join(", ");
       const reason = scan
-        ? `scans for rows whose time in ${what} has passed: add an index on ${code(found.map((s) => s.field))}, then \`.due()\` on it replaces the cron`
+        ? `scans for rows whose time in ${what} has passed: add an index on ${code(new Set(found.map((s) => s.field)))}, then \`.due()\` on it replaces the cron`
         : `sweeps the rows whose time in ${what} has passed: \`.due()\` on that index replaces the cron`;
       a.findings.push({ file: c.file, line: c.line, severity: scan ? "review" : "manual", code: "due-index", message: `cron "${c.name}" (\`${fn}\`) ${reason} (see "Crons")` });
       return { ...at, fn, class: scan ? "scan" : "sweep", reason, suggestions };
     }
 
-    let subset: string | undefined;
-    for (const x of r.runs) {
-      if (!x.loop || !x.args) continue;
-      let src: Source | undefined;
-      some(x.args, (v) => {
-        const s = r.source(v);
-        if (!s?.each || !rowId(s)) return false;
-        src = s;
-        return true;
-      });
-      if (!src || src.query.table.startsWith("_")) continue;
-      const { query } = src;
-      if (query.limited || query.filtered || query.range === null || query.range.length) {
-        subset ??= `it runs \`${x.ref}\` for the rows of \`${query.table}\` a query selects, not for each one: if they are tenants, a due row per tenant replaces it`;
-        continue;
-      }
-      const reason = `runs \`${x.ref}\` for every row of \`${query.table}\`: a due row in each tenant's shard replaces the fan-out`;
-      a.findings.push({ file: c.file, line: c.line, severity: "manual", code: "due-schedule", message: `cron "${c.name}" (\`${fn}\`) ${reason} (see "Crons")` });
-      return { ...at, fn, class: "schedule", reason, suggestions: [suggestSchedule(c, h, x, query.table, refs, used)] };
+    // Before any reason to stay: what the function run per tenant reads is that tenant's own data.
+    const out = fanOut(r, refs);
+    if (typeof out === "object" && !policy) {
+      a.findings.push({ file: c.file, line: c.line, severity: "manual", code: "due-schedule", message: `cron "${c.name}" (\`${fn}\`) ${out.reason} (see "Crons")` });
+      return { ...at, fn, class: "schedule", reason: out.reason, suggestions: [suggestSchedule(c, h, r, out, refs, used)] };
     }
+    if (policy) return global(policy);
+    const subset = typeof out === "string" ? out : undefined;
 
     const reads = new Set(r.queries.map((q) => q.table));
     const written = new Set(r.writes.flatMap((w) => w.table ?? (w.target && r.source(w.target)?.query.table) ?? []));
@@ -974,7 +1391,8 @@ const refOf = (name: string) => {
 };
 const up = (mod: string) => (mod.includes("/") ? "../".repeat(mod.split("/").length - 1) : "./");
 
-function suggestSweep(c: CronEntry, h: Handler, r: HandlerReader, s: Sweep, refs: References, used: Map<string, number>, scan: boolean): CronSuggestion {
+function suggestSweep(c: CronEntry, h: Handler, r: HandlerReader, group: Sweep[], refs: References, used: Map<string, number>, scan: boolean): CronSuggestion {
+  const s = group[0]!;
   const { table } = s.q;
   const info = refs.table(table);
   const notes: string[] = [];
@@ -992,16 +1410,14 @@ function suggestSweep(c: CronEntry, h: Handler, r: HandlerReader, s: Sweep, refs
   }
   // One binding per index: a second sweep over the same index needs its own copy.
   const slot = `${table}.${index}`;
-  const n = (used.get(slot) ?? 0) + 1;
-  used.set(slot, n);
-  if (n > 1) {
-    notes.push(`\`${index}\` already drives another cron's rows and an index has one \`.due()\`, so this one is a copy of it.`);
-    index = `${index}_${n}`;
-  }
+  if (used.has(slot)) notes.push(`\`${index}\` already drives another cron's rows and an index has one \`.due()\`, so this one is a copy of it.`);
+  if (group.length > 1) notes.push(`The cron sweeps ${group.length} values of ${code(new Set(s.where.flatMap(([k, v], i) => (group.some((g) => g.where[i]![1] !== v) ? [k] : []))))} in a loop: \`where\` holds one and an index has one \`.due()\`, so each value has a copy of the index, all with the same handler.`);
 
   const every = period(c);
   const coalesce = every === undefined ? undefined : Math.min(every, DUE_COALESCE_MAX_MS);
+  if (every === undefined) notes.push("The cron's schedule is not a literal, so there is no `coalesceMs`: the rows are delivered as they fall due. Set it to the delay the app accepts.");
   if (every !== undefined && every > DUE_COALESCE_MAX_MS) notes.push("`coalesceMs` is at its maximum, 1 h: the cron ran less often, so the rows are now handled sooner.");
+  if (s.q.unsized) notes.push(`The number in the cron's \`.take()\` is not a constant: \`batch\` is left at its default, ${DUE_BATCH_DEFAULT}.`);
   if (s.q.take !== undefined && s.q.take > DUE_BATCH_MAX) notes.push(`The cron took ${num(s.q.take)} rows per run; a batch holds at most ${num(DUE_BATCH_MAX)}, and the next one follows at once.`);
   if (s.q.filtered && (!scan || s.q.unread)) notes.push("The query's `.filter()` has other conditions: a row they leave out is due all the same. Add their fields to the index and to `where`, or make such a row not due.");
   if (info?.optional.has(s.field) && !s.lower) notes.push(`\`${s.field}\` may be absent or null: Convex's range matched those rows too, and \`.due()\` never delivers them.`);
@@ -1018,16 +1434,20 @@ function suggestSweep(c: CronEntry, h: Handler, r: HandlerReader, s: Sweep, refs
   for (let i = 1; used.has(`${mod}:${due}`) || (due !== fn && refs.has(mod, due)); i++) due = i === 1 ? `${base}${pascal(table)}` : `${base}${pascal(table)}${i}`;
   used.set(`${mod}:${due}`, 1);
   const batch = s.q.take !== undefined && s.q.take >= 1 && Number.isInteger(s.q.take) ? Math.min(s.q.take, DUE_BATCH_MAX) : DUE_BATCH_DEFAULT;
-  const options = [
-    ...(s.where.length ? [`where: { ${s.where.map(([k, v]) => `${key(k)}: ${JSON.stringify(v)}`).join(", ")} }`] : []),
-    ...(s.after ? [`after: ${num(s.after)}`] : []),
+  const options = (g: Sweep) => [
+    ...(g.where.length ? [`where: { ${g.where.map(([k, v]) => `${key(k)}: ${JSON.stringify(v)}`).join(", ")} }`] : []),
+    ...(g.after ? [`after: ${num(g.after)}`] : []),
     ...(batch !== DUE_BATCH_DEFAULT ? [`batch: ${batch}`] : []),
     ...(coalesce ? [`coalesceMs: ${num(coalesce)}`] : []),
   ];
-  const schema = [
-    `.index(${JSON.stringify(index)}, [${columns.map((f) => JSON.stringify(f)).join(", ")}])`,
-    `.due(${JSON.stringify(s.field)}, ${refOf(`${mod}:${due}`)}${options.length ? `, { ${options.join(", ")} }` : ""})`,
-  ].join("\n");
+  const schema = group
+    .flatMap((g) => {
+      const n = (used.get(slot) ?? 0) + 1;
+      used.set(slot, n);
+      const o = options(g);
+      return [`.index(${JSON.stringify(n > 1 ? `${index}_${n}` : index)}, [${columns.map((f) => JSON.stringify(f)).join(", ")}])`, `.due(${JSON.stringify(g.field)}, ${refOf(`${mod}:${due}`)}${o.length ? `, { ${o.join(", ")} }` : ""})`];
+    })
+    .join("\n");
   const head = `import { dueArgs, internalMutation } from "${up(mod)}_generated/server";`;
   const created = s.field === "_creationTime";
   const work = `${due}Work`;
@@ -1061,10 +1481,13 @@ function suggestSweep(c: CronEntry, h: Handler, r: HandlerReader, s: Sweep, refs
   return { table, schema, handler: handler.join("\n"), module: `${mod}.ts`, notes };
 }
 
-function suggestSchedule(c: CronEntry, h: Handler, run: Run, tenants: string, refs: References, used: Map<string, number>): CronSuggestion {
+function suggestSchedule(c: CronEntry, h: Handler, r: HandlerReader, out: FanOut, refs: References, used: Map<string, number>): CronSuggestion {
+  const { run } = out;
+  const tenants = out.query.table;
   const id = pascal(c.name);
   const field = `next${id}At`;
-  const table = "tenantSettings";
+  // A table keyed by tenant is the place itself; the tenants' own table is not in their shards.
+  const table = out.field ? tenants : "tenantSettings";
   const [mod] = h.name.split(":") as [string, string];
   const base = `${camel(/^\d/.test(id) ? `Cron${id}` : id)}Due`;
   let fn = base;
@@ -1075,6 +1498,14 @@ function suggestSchedule(c: CronEntry, h: Handler, run: Run, tenants: string, re
   used.set(table, 1);
   const next = c.every ? `now + ${num(c.every)}` : "nextCronMatch(SCHEDULE, now, \"UTC\")!";
   const known = run.ref.includes(":");
+  // The arguments but the tenant's key: the literal ones, and a hole that does not compile for the others.
+  const comment = (s: string) => `/* ${s.replace(/\*\//g, "")} */`;
+  const rest = r.entries(run.args!)?.flatMap(([k, v]) => {
+    if (k === out.arg) return [];
+    const lit = r.literal(v);
+    return [`${key(k)}: ${lit ? JSON.stringify(lit.value) : comment(`write it here, the cron passes ${norm(v.e, 60)}`)}`];
+  });
+  const args = !rest ? comment(`write them here, the cron passes ${norm(run.args!.e, 60)}`) : rest.length ? `{ ${rest.join(", ")} }` : "{}";
   const schema = [
     exists ? `// one more field: ${field}: v.optional(v.number())` : `${table}: defineTable({ ${field}: v.optional(v.number()) })`,
     `  .index("by_${field}", [${JSON.stringify(field)}])`,
@@ -1085,12 +1516,12 @@ function suggestSchedule(c: CronEntry, h: Handler, run: Run, tenants: string, re
     `import { internal } from "${up(mod)}_generated/api";`,
     `import { dueArgs, internalMutation } from "${up(mod)}_generated/server";`,
     "",
-    ...(c.every ? [] : [`const SCHEDULE = parseCron(${JSON.stringify(c.schedule ?? "0 0 * * *")});${c.schedule ? "" : " // the cron's own schedule is not a literal: write it here"}`, ""]),
+    ...(c.every ? [] : [c.schedule ? `const SCHEDULE = parseCron(${JSON.stringify(c.schedule)});` : 'const SCHEDULE = parseCron("write the schedule here"); // throws until then: the one in crons.ts is not a literal', ""]),
     `export const ${fn} = internalMutation({`,
     `  args: dueArgs(${JSON.stringify(table)}),`,
     "  handler: (ctx, { ids, now }) => {",
     "    for (const id of ids) {",
-    `      ctx.scheduler.runAfter(0, ${known ? refOf(run.ref) : `/* ${run.ref.replace(/\*\//g, "")} */`}, {}); // its arguments, without the tenant's id: the shard is the tenant`,
+    `      ctx.scheduler.runAfter(0, ${known ? refOf(run.ref) : comment(run.ref)}, ${args}); // its arguments, without the tenant's: the shard is the tenant`,
     `      ctx.db.patch(id, { ${field}: ${next} });`,
     "    }",
     "  },",
@@ -1103,8 +1534,29 @@ function suggestSchedule(c: CronEntry, h: Handler, run: Run, tenants: string, re
     handler,
     module: `${mod}.ts`,
     notes: [
-      `One row per tenant shard: insert it with its first \`${field}\` where a tenant is created, and once in each existing one.`,
-      `If the rows of \`${tenants}\` live inside a tenant's shard instead of being the tenants, put \`${field}\` and the index on \`${tenants}\` itself.`,
+      ...skipNotes(run, field),
+      out.field
+        ? `Set the first \`${field}\` where a row of \`${tenants}\` is created, and once in each existing one: a row without it is never delivered.`
+        : `One row per tenant shard: insert it with its first \`${field}\` where a tenant is created, and once in each existing one.`,
+      ...(out.field ? [] : [`If the rows of \`${tenants}\` live inside a tenant's shard instead of being the tenants, put \`${field}\` and the index on \`${tenants}\` itself.`]),
     ],
   };
+}
+
+/** What becomes of the rows the cron's loop skips in code. */
+function skipNotes(run: Run, field: string): string[] {
+  let body: ts.Node | undefined;
+  for (let c: ts.Node = run.node; c.parent && !body; c = c.parent) if (isFnNode(c) || (ts.isForOfStatement(c.parent) && c.parent.statement === c)) body = c;
+  const conditions: ts.Expression[] = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isIfStatement(n)) conditions.push(n.expression);
+    ts.forEachChild(n, visit);
+  };
+  if (body) visit(body);
+  const local = conditions.filter((x) => /hour|zone|tz\b|local/i.test(x.getText()));
+  const other = conditions.filter((x) => !local.includes(x));
+  return [
+    ...(local.length ? [`The cron skips a row by its local time (\`${norm(local[0]!, 60)}\`): that becomes the next time in the row's own time zone, \`nextCronMatch(SCHEDULE, now, <the row's time zone>)\` with the wanted hour in SCHEDULE.`] : []),
+    ...(other.length ? [`The cron skips rows in code (\`${norm(other[0]!, 60)}\`): do the same in the handler, or clear \`${field}\` while it holds.`] : []),
+  ];
 }
