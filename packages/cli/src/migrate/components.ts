@@ -90,12 +90,51 @@ function exportOf(src: string, file: string, fn: string): { kind: string; line: 
 }
 
 const CONTRACT = 'docs/design/contracts.md "Components"';
+const AUTH_INDEX_HINT = "its indexes: `ember.replicate.<model>.indexes` in ember/auth.config.ts";
+/** The two uses of Better Auth's tables with no automatic target (#238). */
+export const VERIFICATION_TARGET = 'that table belongs to Better Auth in Ember, and what it holds is secret, so codes of the app\'s own go in a table of the app: `codes: defineTable({ identifier: v.string(), value: v.string(), expiresAt: v.number() }).index("by_identifier", ["identifier"])` in ember/schema.ts, written and checked in a mutation';
+export const PROVIDER_TOKEN_TARGET = "a provider's tokens never leave the Auth Durable Object, so no read of Ember's answers one, `ctx.authAdmin` included. The client asks Better Auth for it (`authClient.getAccessToken({ providerId })`, which also refreshes it) and passes it to the action that calls the provider";
+
+/** What better-auth.ts says of the local component that is Better Auth's (docs/migrate-from-convex.md "Better Auth"). */
+export interface AuthComponent {
+  local: LocalComponent | undefined;
+  /** A reference better-auth.ts converts or reports itself (`components.betterAuth.adapter.findOne`). */
+  handled(n: ts.Node): boolean;
+  /** Files of the folder the output keeps or that are converted as the app's. */
+  kept(file: string): boolean;
+}
+
+/** Functions of its own in a Better Auth local install: what is not the adapter, the schema or the static `auth`. */
+function ownFunctions(src: string, c: LocalComponent): string[] {
+  const out: string[] = [];
+  for (const f of c.files) {
+    if (!/\.(ts|js)$/.test(f) || f === c.config || /(^|\/)(schema|generatedSchema|adapter)\.(ts|js)$/.test(f)) continue;
+    const sf = parse(src, f);
+    for (const st of sf.statements) {
+      if (!ts.isVariableStatement(st)) continue;
+      for (const d of st.declarationList.declarations) {
+        const call = d.initializer && ts.isCallExpression(d.initializer) ? d.initializer.expression : undefined;
+        if (call && ts.isIdentifier(call) && BUILDERS[call.text] && ts.isIdentifier(d.name)) out.push(`${d.name.text} (${f}:${sf.getLineAndCharacterOfPosition(d.getStart(sf)).line + 1})`);
+      }
+    }
+  }
+  return out;
+}
+
+/** What a function of a Better Auth local install touches that has a finding of its own kind. */
+function authKind(src: string, file: string, line: number): "auth-verification-codes" | "auth-provider-token" | undefined {
+  const sf = parse(src, file);
+  const st = sf.statements.find((s) => sf.getLineAndCharacterOfPosition(s.getStart(sf)).line + 1 <= line && sf.getLineAndCharacterOfPosition(s.end).line + 1 >= line);
+  const text = st?.getText(sf) ?? "";
+  if (/["'`]verification["'`]/.test(text)) return "auth-verification-codes";
+  return /["'`]account["'`]/.test(text) && /\b(accessToken|refreshToken|idToken)\b/.test(text) ? "auth-provider-token" : undefined;
+}
 
 /**
  * The findings for the local components: one manual finding per component (at its config), and one review finding
  * per app reference to it (`components.<name>.<module>.<fn>`), naming the function it reaches and where to take it.
  */
-export function componentFindings(a: Analysis, src: string, all: string[], comps: LocalComponent[]): Finding[] {
+export function componentFindings(a: Analysis, src: string, all: string[], comps: LocalComponent[], auth?: AuthComponent): Finding[] {
   if (!comps.length) return [];
   const byName = new Map(comps.map((c) => [c.name, c]));
   const calls = new Map<LocalComponent, Finding[]>();
@@ -103,6 +142,7 @@ export function componentFindings(a: Analysis, src: string, all: string[], comps
     if (!a.files.has(sf.fileName) || !sf.text.includes("components")) continue;
     const visit = (n: ts.Node): void => {
       // The outermost access of a chain on `components` (imported from _generated/api or _generated/server).
+      if (auth?.handled(n)) return;
       if (ts.isPropertyAccessExpression(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.expression === n)) {
         const segs: string[] = [];
         let e: ts.Expression = n;
@@ -115,7 +155,21 @@ export function componentFindings(a: Analysis, src: string, all: string[], comps
         if (comp) {
           const ref = `\`components.${segs.join(".")}\``;
           let message: string;
-          if (segs.length < 3) message = `${ref} hands the local component \`${comp.name}\` (${comp.dir}/) to other code, which is not converted: port \`${comp.name}\` as an Ember component (defineComponent, ${CONTRACT})`;
+          let kind: Pick<Finding, "severity" | "code"> = { severity: "review", code: "component-call" };
+          if (comp === auth?.local) {
+            const fn = segs[segs.length - 1]!;
+            const file = all.find((f) => f === `${comp.dir}/${segs.slice(1, -1).join("/")}.ts` || f === `${comp.dir}/${segs.slice(1, -1).join("/")}.js`);
+            const target = file && segs.length > 2 ? exportOf(src, file, fn) : undefined;
+            const own = file && target ? authKind(src, file, target.line) : undefined;
+            if (own) kind = { severity: "manual", code: own };
+            const what = target ? `${ref} calls \`${fn}\`, a ${target.kind} the app added to Better Auth's component (${file}:${target.line})` : `${ref} reaches into Better Auth's component`;
+            message =
+              own === "auth-verification-codes"
+                ? `${what}, which keeps codes in Better Auth's \`verification\` table: ${VERIFICATION_TARGET}`
+                : own === "auth-provider-token"
+                  ? `${what}, which reads a provider's token from \`account\`: ${PROVIDER_TOKEN_TARGET}`
+                  : `${what}, which is not converted: its tables are Better Auth's own in Ember. Read them with \`ctx.db.query("auth:<model>")\` in the organization's shard (${AUTH_INDEX_HINT}), write them with \`ctx.authCommands.<model>\`, or do either in an action with \`ctx.authAdmin.<model>\``;
+          } else if (segs.length < 3) message = `${ref} hands the local component \`${comp.name}\` (${comp.dir}/) to other code, which is not converted: port \`${comp.name}\` as an Ember component (defineComponent, ${CONTRACT})`;
           else {
             const fn = segs[segs.length - 1]!;
             const mod = segs.slice(1, -1).join("/");
@@ -125,7 +179,7 @@ export function componentFindings(a: Analysis, src: string, all: string[], comps
             else if (target.kind.endsWith("query")) message = `${ref} reads \`${fn}\`, a ${target.kind} of the local component \`${comp.name}\` (${file}:${target.line}), which is not converted: move it into an app helper (a synchronous function over ctx.db, with its tables in ember/schema.ts) and call that instead, or port \`${comp.name}\` as an Ember component (defineComponent, ${CONTRACT})`;
             else message = `${ref} calls \`${fn}\`, a ${target.kind} of the local component \`${comp.name}\` (${file}:${target.line}), which is not converted: port \`${comp.name}\` as an Ember component (defineComponent, ${CONTRACT}), or move the function and its tables into the app`;
           }
-          const f: Finding = { file: a.rel(sf.fileName), line: a.line(n), severity: "review", code: "component-call", message };
+          const f: Finding = { file: a.rel(sf.fileName), line: a.line(n), ...kind, message };
           calls.set(comp, [...(calls.get(comp) ?? []), f]);
           return;
         }
@@ -137,6 +191,16 @@ export function componentFindings(a: Analysis, src: string, all: string[], comps
   const out: Finding[] = [];
   for (const c of comps) {
     const sites = calls.get(c) ?? [];
+    if (c === auth?.local) {
+      const own = ownFunctions(src, c).filter((f) => !auth.kept(f.slice(f.indexOf("(") + 1, f.lastIndexOf(":"))));
+      out.push(
+        own.length
+          ? { file: c.config, line: 1, severity: "manual", code: "local-component", message: `\`${c.name}\` (${c.dir}/) is Better Auth's local component: Ember has its tables and its adapter, so the folder is left out, with ${own.length === 1 ? "a function" : `${own.length} functions`} of the app's own to port: ${own.slice(0, 8).join(", ")}${own.length > 8 ? ", …" : ""}. A read becomes an app helper over \`ctx.db.query("auth:<model>")\` (${AUTH_INDEX_HINT}), a write \`ctx.authCommands.<model>\`, and either \`ctx.authAdmin.<model>\` in an action` }
+          : { file: c.config, line: 1, severity: "info", code: "local-component", message: `\`${c.name}\` (${c.dir}/) is Better Auth's local component: left out, since Ember has its tables (from ember/auth.config.ts) and its adapter` },
+        ...sites,
+      );
+      continue;
+    }
     out.push({
       file: c.config,
       line: 1,

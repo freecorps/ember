@@ -19,6 +19,8 @@ export interface ConvexAppConfig {
   foreign: string[];
   /** `app.use(...)` calls: Convex components, which still need a person. */
   uses: number;
+  /** Of those, the ones whose argument is imported: the module, and the name they are installed as. */
+  installed: Array<{ module: string; name: string }>;
   /**
    * `defineApp` may declare an `env` this reader cannot carry over (Prunae, #471): `env` given as a variable, a
    * shorthand or a computed value, a spread in its argument, or an argument that is not an object literal. A person
@@ -30,11 +32,20 @@ export interface ConvexAppConfig {
 /** `convex.config.ts`'s `defineApp({ env })` and components, from its text (no type information needed). */
 export function readConvexAppConfig(fileName: string, text: string): ConvexAppConfig {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
-  const out: ConvexAppConfig = { env: null, names: [], line: 1, foreign: [], uses: 0, unreadEnv: false };
+  const out: ConvexAppConfig = { env: null, names: [], line: 1, foreign: [], uses: 0, installed: [], unreadEnv: false };
+  const imports = new Map<string, string>();
+  for (const st of sf.statements) if (ts.isImportDeclaration(st) && st.importClause?.name) imports.set(st.importClause.name.text, (st.moduleSpecifier as ts.StringLiteral).text);
   const visit = (n: ts.Node): void => {
     if (ts.isCallExpression(n)) {
       const callee = n.expression;
-      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") out.uses++;
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") {
+        out.uses++;
+        const local = n.arguments[0] && ts.isIdentifier(n.arguments[0]) ? n.arguments[0].text : undefined;
+        const module = local && imports.get(local);
+        const opts = n.arguments[1];
+        const named = opts && ts.isObjectLiteralExpression(opts) ? opts.properties.find((p) => p.name?.getText(sf) === "name") : undefined;
+        if (module) out.installed.push({ module, name: named && ts.isPropertyAssignment(named) && ts.isStringLiteralLike(named.initializer) ? named.initializer.text : "" });
+      }
       if (ts.isIdentifier(callee) && callee.text === "defineApp" && out.env === null) {
         const arg = n.arguments[0];
         const isEnv = (p: ts.ObjectLiteralElementLike) => !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === "env";

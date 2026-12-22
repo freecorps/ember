@@ -5,6 +5,7 @@
 import ts from "typescript";
 import { EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import type { BetterAuth } from "./better-auth.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
 export interface ErrorSite {
@@ -22,6 +23,8 @@ export interface MigrationState {
   errors: Map<string, ErrorSite>;
   /** `<module>:<export>` of each extracted trigger, by table. */
   triggers: Array<{ module: string; name: string; table: string }>;
+  /** The app's Better Auth component, when it uses one. */
+  auth?: BetterAuth;
 }
 
 interface Spec {
@@ -37,6 +40,8 @@ export class FileRewriter {
   private readonly adds = new Map<string, Spec[]>();
   private readonly errorsLocal: string;
   private readonly prefix: string;
+  /** Names of the file's own imports an added use refers to: they stay. */
+  private readonly pinned = new Set<string>();
   readonly sf: ts.SourceFile;
   /** Path relative to the root, posix (`lib/auth.ts`). */
   readonly rel: string;
@@ -72,6 +77,35 @@ export class FileRewriter {
     if (this.adds.get(module)?.some((s) => s.imported === imported)) return this.adds.get(module)!.find((s) => s.imported === imported)!.local;
     return new RegExp(`(^|[^\\w$])${imported}($|[^\\w$])`).test(this.sf.text) ? `ember${imported[0]!.toUpperCase()}${imported.slice(1)}` : imported;
   }
+  /**
+   * Makes `imported` of the output's module `module` (from the functions directory, `_generated/server`) usable in this
+   * file; its local name: the one an import already gives it, else its own, else `ember<Imported>` when the file binds that.
+   */
+  importHere(module: string, imported: string, type: boolean): string {
+    const from = `${this.prefix}${module}`;
+    const added = this.adds.get(from)?.find((s) => s.imported === imported);
+    if (added) {
+      this.addImport(from, imported, type, added.local);
+      return added.local;
+    }
+    for (const st of this.sf.statements) {
+      const nb = ts.isImportDeclaration(st) && (st.moduleSpecifier as ts.StringLiteral).text.replace(/\.js$/, "") === from ? st.importClause?.namedBindings : undefined;
+      const own = nb && ts.isNamedImports(nb) ? nb.elements.find((s) => (s.propertyName ?? s.name).text === imported) : undefined;
+      if (own && (type || !(own.isTypeOnly || own.parent.parent.isTypeOnly))) {
+        this.pinned.add(own.name.text);
+        return own.name.text;
+      }
+    }
+    let bound = false;
+    const visit = (n: ts.Node): void => {
+      if (bound || (ts.isIdentifier(n) && n.text === imported && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n))) bound = true;
+      else ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    const local = bound ? `ember${imported[0]!.toUpperCase()}${imported.slice(1)}` : imported;
+    this.addImport(from, imported, type, local);
+    return local;
+  }
   /** The synchronous copies of this file's mixed-ctx helpers (#238 item 5), each right after its original. */
   private twins(): void {
     for (const t of this.a.twins.values()) {
@@ -103,7 +137,9 @@ export class FileRewriter {
         return name;
       },
     );
+    this.st.auth?.apply(this);
     const visit = (n: ts.Node) => {
+      if (this.st.auth?.owns(n)) return; // its text went to auth.config.ts
       if (ts.isCallExpression(n)) this.call(n);
       else if (ts.isNewExpression(n)) this.newExpr(n);
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
@@ -467,11 +503,11 @@ export class FileRewriter {
   }
 
   /** Whether some reference to `s` is outside `except` and not inside code an edit replaced. */
-  private refsOutside(s: ts.Symbol, except?: ts.Node): boolean {
+  refsOutside(s: ts.Symbol, except?: ts.Node): boolean {
     let hit = false;
     const visit = (n: ts.Node) => {
       if (hit) return;
-      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && this.a.symbolOf(n) === s) {
+      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) {
         const inside = except && n.getStart(this.sf) >= except.getStart(this.sf) && n.end <= except.end;
         if (!inside && !this.e.consumed(n.getStart(this.sf), n.end)) hit = true;
       }
@@ -481,7 +517,22 @@ export class FileRewriter {
     return hit;
   }
 
-  private deleteLine(n: ts.Node): void {
+  /** Whether an imported name had uses and every one is in code an edit replaced. */
+  private emptied(name: ts.Identifier): boolean {
+    const s = this.a.symbolOf(name);
+    if (!s || this.pinned.has(name.text)) return false;
+    let uses = 0;
+    const visit = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n)) return;
+      if (ts.isIdentifier(n) && n.text === name.text && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) uses++;
+      ts.forEachChild(n, visit);
+    };
+    visit(this.sf);
+    return uses > 0 && !this.refsOutside(s);
+  }
+
+  /** Deletes a statement with its line break. */
+  deleteLine(n: ts.Node): void {
     const text = this.sf.text;
     const start = n.getStart(this.sf);
     let end = skipSpace(text, n.end);
@@ -500,10 +551,19 @@ export class FileRewriter {
     /** Declarations to re-render: decl → kept specs. */
     const keep = new Map<ts.ImportDeclaration, Spec[]>();
     const replaced: ts.ImportDeclaration[] = [];
+    /** Declarations standing for names whose module is gone. */
+    const placeholders: string[] = [];
     const generated = (m: string, mod: string) => new RegExp(`^(\\.{1,2}/)+_generated/${mod}(\\.js)?$`).test(m);
     for (const d of decls) {
       const m = (d.moduleSpecifier as ts.StringLiteral).text;
       const clause = d.importClause;
+      // Modules the output does not have (Better Auth's component, a local component's folder): better-auth.ts.
+      const gone = this.st.auth?.importGone(this, d);
+      if (gone) {
+        placeholders.push(...gone);
+        replaced.push(d);
+        continue;
+      }
       const named = clause?.namedBindings && ts.isNamedImports(clause.namedBindings) ? clause.namedBindings : undefined;
       const specs: Array<Spec & { node: ts.ImportSpecifier }> = (named?.elements ?? []).map((s) => ({
         imported: (s.propertyName ?? s.name).text,
@@ -600,6 +660,16 @@ export class FileRewriter {
         if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
       }
     }
+    // The same for names only Better Auth's own code used (createClient, the options): it went to auth.config.ts.
+    if (this.st.auth?.edited(sf)) {
+      for (const d of decls) {
+        const c = d.importClause;
+        if (!c || replaced.includes(d)) continue;
+        const named = c.namedBindings && ts.isNamedImports(c.namedBindings) ? c.namedBindings.elements : [];
+        for (const s of named) if (this.emptied(s.name)) emptied.add(s);
+        if (c.name && !c.namedBindings && this.emptied(c.name)) replaced.push(d);
+      }
+    }
     for (const spec of emptied) {
       const d = spec.parent.parent.parent;
       if (!ts.isImportDeclaration(d) || d.importClause?.name) continue;
@@ -611,6 +681,10 @@ export class FileRewriter {
         if (!replaced.includes(d)) replaced.push(d);
         if (existing.get(m) === d) existing.delete(m);
       }
+    }
+    if (placeholders.length) {
+      const next = sf.statements[sf.statements.indexOf(decls[decls.length - 1]!) + 1];
+      this.e.insert(next ? next.getStart(sf, true) : sf.end, `${placeholders.join("\n")}\n\n`);
     }
     const fresh: string[] = [];
     for (const [m, adds] of this.adds) {

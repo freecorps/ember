@@ -248,6 +248,16 @@ function cryptoWhy(method: string, call: ts.CallExpression): string {
   const what = `\`crypto.subtle.${method}(${call.arguments[0] ? `${norm(call.arguments[0], 30)}, …` : ""})\``;
   return `${what} (WebCrypto is asynchronous: \`sha256\` and \`hmacSha256\` replace only an awaited SHA-256 digest or HMAC-SHA-256 signature of bytes, whose result is read through \`new Uint8Array(…)\`)`;
 }
+/** What the app's Better Auth component changes in the analysis (better-auth.ts). */
+export interface AuthHooks {
+  /** Code of the functions that build Better Auth's options and instance: it leaves the functions directory. */
+  owns(n: ts.Node): boolean;
+  /** The component's `GenericCtx` type: a ctx of queries, mutations and actions. */
+  isGenericCtx(name: ts.Identifier): boolean;
+  /** What a call of the component's client is once converted (undefined: another call). */
+  classify(e: ts.CallExpression): Klass | undefined;
+}
+
 /** `export default` on a declaration. */
 const isDefaultExport = (n: ts.Node): boolean => !!ts.getModifiers(n as ts.HasModifiers)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
 
@@ -272,6 +282,8 @@ export class Analysis {
   typeless = false;
   /** The synchronous copies to add, by the mixed-ctx helper they copy (`planTwins`). */
   readonly twins = new Map<FnNode, Twin>();
+  /** Set before `run` in an app that uses `@convex-dev/better-auth`. */
+  auth: AuthHooks | undefined;
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
@@ -433,6 +445,7 @@ export class Analysis {
       }
       return undefined;
     }
+    if (this.auth?.isGenericCtx(last)) return { kinds: new Set(["query", "mutation", "action"]), path: ["ctx"] };
     const base = CTX_TYPES[last.text];
     return base ? { kinds: new Set([base.kind]), path: base.path } : undefined;
   }
@@ -557,7 +570,7 @@ export class Analysis {
     // 2. Helpers: a parameter typed with a ctx type.
     for (const sf of sources) {
       const visit = (n: ts.Node) => {
-        if (isFnNode(n) && !this.actionHandlers.has(n)) this.visitParams(n);
+        if (isFnNode(n) && !this.actionHandlers.has(n) && !this.auth?.owns(n)) this.visitParams(n);
         ts.forEachChild(n, visit);
       };
       visit(sf);
@@ -731,6 +744,7 @@ export class Analysis {
   }
 
   private insideAction(n: ts.Node): boolean {
+    if (this.auth?.owns(n)) return true; // it runs in the Auth Durable Object, as an action's code does
     for (let p: ts.Node | undefined = n; p; p = p.parent) if (isFnNode(p) && this.actionHandlers.has(p)) return true;
     return false;
   }
@@ -932,6 +946,8 @@ export class Analysis {
         const r = this.settleKlass(e, depth);
         if (r) return r;
       }
+      const auth = this.auth?.classify(e);
+      if (auth) return auth;
       const segs = this.chain(e);
       if (segs && segs[0] === "ctx" && segs[1] === "runAction") return { k: "promise", why: `\`ctx.runAction(${e.arguments[0] ? norm(e.arguments[0], 60) : ""})\` (an action-only call)`, io: true, root: { kind: "run-action", at: e } };
       if (ts.isIdentifier(callee) && callee.text === "fetch" && !this.inProjectDecl(callee)) return { k: "promise", why: "`fetch` (I/O: an action-only call)", io: true, root: { kind: "fetch", at: e } };

@@ -277,13 +277,15 @@ describe("organization replication (PLAN §22 L3)", () => {
     const member = (n: number) => withOrgs({ organization: true, member: { indexes: many(n) } });
     expect(() => authReplicaSpec(member(MAX_REPLICA_INDEXES + 1))).toThrow("auth: ember.replicate.member.indexes: 33 indexes; a model takes at most 32");
     // A user with many fields: the columns run out before the indexes do.
-    const user = (n: number, extra: number) =>
+    const user = (n: number, extra: number, unique = 0) =>
       defineAuth({
         plugins: [organization()],
-        user: { additionalFields: Object.fromEntries(Array.from({ length: extra }, (_, i) => [`f${i}`, { type: "string" as const, required: false }])) },
+        user: { additionalFields: Object.fromEntries(Array.from({ length: extra }, (_, i) => [`f${i}`, { type: "string" as const, required: false, unique: i < unique }])) },
         ember: { replicate: { organization: true, user: { indexes: Object.fromEntries(Array.from({ length: n }, (_, i) => [`by_x${i}`, ["name"]])) } } },
       });
-    expect(() => authReplicaSpec(user(29, 80))).toThrow(/user\.indexes: auth:user would need up to 101 columns \(\d+ fields, 1 automatic indexes, 29 of the app's\), and a Durable Object's table holds 100: declare 1 fewer/);
+    expect(() => authReplicaSpec(user(29, 80))).toThrow(/user\.indexes: auth:user would need up to 101 columns \(\d+ fields, 1 automatic indexes, 29 of the app's\), and a Durable Object's table holds 100: declare at most 28$/);
+    // 40 unique fields: their automatic indexes alone pass the limit, so there is no number to declare.
+    expect(() => authReplicaSpec(user(2, 80, 40))).toThrow(/auth:user would need up to 114 columns \(\d+ fields, 41 automatic indexes, 2 of the app's\), and a Durable Object's table holds 100: its fields and automatic indexes leave no room/);
     expect(() => authReplicaSpec(user(28, 80))).not.toThrow();
     expect(() => authReplicaSpec(user(29, 20))).not.toThrow();
 

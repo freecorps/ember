@@ -81,7 +81,7 @@ Only when the inputs are typed as bytes (`Uint8Array`, `Buffer`) and the result,
 | `customQuery(query, customCtx(fn))`, `customQuery(query, { args, input })` | `query.use((ctx) => ({ ctx: fn(ctx) }))`, `query.use({ args, handler })` (the returned `ctx` is merged into the incoming ctx, `{ ...ctx, ...returned }` just like `customCtx`, so `ctx.db` and `ctx.auth` remain; from `{ args, input }` only the returned `ctx` is used and the handler receives all arguments) |
 | `import ... from "convex-test"` | `@freecorps/ember-testing/convex-test` (L8) |
 
-`schema.ts`, `crons.ts`, and `http.ts` go through the same rules (imports, validators). `auth.config.ts` (Convex providers) and `convex.config.ts` (components) are **not** copied: in Ember, the former is Better Auth (`defineAuth`) and the latter is `ember.config.ts` (`defineApp().use(...)`). Non-code files are copied as-is.
+`schema.ts`, `crons.ts`, and `http.ts` go through the same rules (imports, validators). `auth.config.ts` (Convex providers) and `convex.config.ts` (components) are **not** copied: in Ember, the former is Better Auth (`defineAuth`; generated from the app's options when it uses `@convex-dev/better-auth`, see "Better Auth" below) and the latter is `ember.config.ts` (`defineApp().use(...)`). Non-code files are copied as-is.
 
 **Env vars (#245).** `convex.config.ts`'s `defineApp({ env: { ... } })` moves into a generated `ember.config.ts` (`defineApp({ env })`, validators as written; a helper the block uses is flagged `app-env-helper`), and `import { env } from "./_generated/server"` keeps working: Ember's `_generated/server` exports a module-level `env` typed like an action's `ctx.env`, checked on read (`EnvMissing`). Ember lets queries and mutations read only the vars listed in `defineApp({ publicEnv })` (any other read there throws `EnvNotPublic`: a query's result reaches clients); Convex allowed every read, so the codemod lists in `publicEnv` the declared vars a query or mutation definition reads, and each read is under "To review" (`env-in-query`): remove a secret from the list and read it in an action. A read of an undeclared var there is flagged too. Convex's platform vars (`CONVEX_SITE_URL`, `CONVEX_CLOUD_URL`: its generated `Env` always has them) have no Ember equivalent: each read is a manual item (`convex-platform-env`), to replace with a var of the app's own. `convex.config.ts` stays a manual item only when it also installs components (`app.use(...)`).
 
@@ -107,6 +107,36 @@ How a handler is read:
 A fan-out that skips rows in code is still a per-tenant schedule; a skip by the tenant's local hour becomes the next time in that row's own time zone, and the suggestion says so. What the codemod could not read (a schedule that is not a literal, an argument that is not one) is left as a hole that does not compile, or that throws when the module loads, never as a default.
 
 An index has one `.due()`, so a second sweep over it gets a copy of the index. Convex's `lt` also matches rows where an optional field is absent, and `.due()` never delivers those: the suggestion says so when it applies. A handler is read statically and nothing is guessed: check the crons listed under "Crons kept on global:main" too, above all in an app that builds its functions or index ranges dynamically.
+
+## Better Auth
+
+An app that uses `@convex-dev/better-auth` (#238), packaged (`app.use(betterAuth)`) or as a "local install" (its own component folder with `convex.config.ts`, `schema.ts`, `adapter.ts`, `auth.ts`), is converted to Ember's own Better Auth. Code: `migrate/better-auth.ts` (the rules), `auth-config.ts` (the options), `auth-compat.ts` (the generated helpers); tests: `packages/cli/test/migrate-better-auth.test.ts` over `test/fixtures/convex-better-auth`.
+
+Generated files, yours to edit:
+
+- **`auth.config.ts`**: `defineAuth({ ... })` with the options object that had `database: authComponent.adapter(ctx)`. Left out, because Ember provides them: `database`, `baseURL`, `secret`, `secondaryStorage`, the `convex()` and `crossDomain()` plugins. `process.env.X` is read from the factory's `env`, and the constants and imports the options need come along; Better Auth's plugins are imported from `@freecorps/ember-auth/plugins`, at the version Ember runs. With the `organization()` plugin it also sets `ember: { replicate: { organization: true } }`, plus a compound index (`ember.replicate.<model>.indexes`, contracts.md) where a converted read would go through every member or every invitation of an organization. A callback that uses `ctx` cannot run in the Auth Durable Object as it is: it throws a `TODO(ember)` there until you port it, and the report has it (`auth-config`, manual).
+- **`authCompat.ts`**: only the helpers the output uses, with the component's names and shapes. A row's `_id` is still its Better Auth id.
+- **`notConverted.ts`**: only when something is left. A name whose module is gone stands for a value that throws when it is **used**, so every module still loads and `ember codegen` runs; each one is also a manual item.
+
+| Convex | Ember |
+|---|---|
+| `await authComponent.getAuthUser(ctx)`, `safeGetAuthUser(ctx)` in a query or a mutation | the same names from `authCompat.ts`, synchronous, over `ctx.auth.user()`: the first throws `errors.Unauthenticated`, the second answers `undefined`. A helper that only forwards to them becomes synchronous, and so does what awaited it. Without organizations the shards have no copy of the users: they answer from the token's claims |
+| the same in an action | `ctx.authAdmin.user.findOne` with the caller's id |
+| `ctx.runQuery(components.betterAuth.adapter.findOne \| findMany, ...)` in a query or a mutation | `ctx.db.query("auth:<model>").withIndex(...)`, `.first()` or `.paginate(...)`, when the rules below hold |
+| the same in an action | `ctx.authAdmin.<model>.findOne` or `findMany` |
+| `createClient`, `createAuthOptions`, `createAuth`, `authComponent.registerRoutes(http, createAuth)`, `triggersApi()` | removed (the Worker serves `/api/auth/*`). `clientApi()`'s `getAuthUser` becomes a query |
+| `createClient({ triggers })` | `export const authTriggers`, synchronous handlers that **nothing calls yet**: each model is a manual item (`auth-trigger`) with the line that wires it. `user`: `internal.users.sync`. `member`, `organization`, `invitation`, `team`, `teamMember`: `defineTriggers({ "auth:member": authTrigger<"auth:member">(authTriggers.member) })`. `session` and `subscription` have no trigger yet (#235, slices 5 and 6) |
+| `GenericCtx<DataModel>`, the local component's `Doc<"member">` and `Id<"member">` | `QueryCtx \| MutationCtx \| ActionCtx`, `AuthDoc<"member">`, `string` |
+| an import from the local component's folder | a module with no Convex code (roles, permissions, constants) stays where it is; any other is a manual item (`auth-import`) |
+
+**Which reads convert.** In a query or a mutation: a literal copied model; a literal `where` of equalities joined by AND, none of them with `null`; and a field that names one organization or one user (`organizationId`, `teamId`, `_id`, `slug`, or a user's `email`), because a shard has only its own organization's rows and a read across organizations would silently find fewer. No `select`, `sortBy`, `offset`, `join`, cursor in an action, or spread. A read goes by an index every copied table has and filters the rest, so a membership check (`organizationId` and `userId`: one user's rows) never waits on an index still being built; only an equality beside `organizationId` alone on `member` or `invitation` (all the owners, the pending invitations) gets a compound index, and its finding says so. Anything else stays as it was and is reported (`auth-adapter`, manual) with the call that replaces it.
+
+**What to review.** The converted reads answer in the **organization's shard**: run those functions there (`shard: { org: fromAuth("org") }`). In `global:main`, where a converted function runs by default, a copied table is empty and `ctx.auth.user()` throws `WrongShard`: a membership check there refuses, it never lets anyone in. The copy follows Better Auth's own write by moments. Convex also read the session row at every call, while Ember trusts the token until it expires, unless the function has `sensitive: true`.
+
+**What is always manual.** Writes through the adapter (`auth-write`, naming `ctx.authCommands.<model>` or `ctx.authAdmin.<model>`); Better Auth's server API (`auth.api.*`, `getAuth`, `getHeaders`: `auth-api`); functions the app added to its local component (`local-component`); and two uses with a kind of their own:
+
+- `auth-provider-token`: a provider's token read from `account`. Ember never answers a secret field; the client asks for it with `authClient.getAccessToken({ providerId })`.
+- `auth-verification-codes`: the app's own codes kept in Better Auth's `verification`. They belong in a table of the app, with an expiry and a due index to delete them.
 
 ## The report
 
