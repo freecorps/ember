@@ -253,6 +253,10 @@ shards cannot register.
     and takes the rest for granted (Auth inbox, Auth commands, due rows, broadcast log, published snapshots, outcomes);
   - stages every aggregate, search and external index of the schema the shard stores (not the deployed one, which it may not have
     migrated to), and has the next boot check each table's indexes against the schema: a migration may be what was cut;
+  - stages a plain (`db`) index too when documents may be missing from it. A migration adds the index's key column empty and
+    records the backfill later, so a cut between the two leaves an index that looks right and finds nothing. A key is NULL only until
+    it is filled, so one NULL is enough to stage it, and the index itself finds the first one with a single seek. In a sparse index
+    NULL also means "not in the index", and only a scan of the table would find it: a sparse index is always staged;
   - counts the file references again. They are statements of their own, and one too low has the GC delete a file a document names;
   - forgets how far the shard's copies of other shards' tables had got, and asks each source for a fresh one. A source that had given
     up on the stopped shard sends nothing until it is asked. In `global:main` it has every shard load the replicated tables again;
@@ -268,6 +272,9 @@ half-made tables they missed: the marks were closed, every boot threw, and the r
 finished and has read what every alarm and status call reads. A boot that throws, whose migration fails (`MigrationFailed`), or that
 is killed leaves the key, and the next one stops the shard as before, with the reason: `status`, `bookmarks`, a restore and another
 acceptance all answer. `MigrationRefused` is no failure of the data: it leaves the shard as it does any other, for a deploy to fix.
+That start has proved nothing, so the key goes back to `due`, and the start of the deploy that fixes it is the trial. The mark of a
+failed trial survives a rollback to a runtime that does not know it, and stops the shard again at the next roll-forward; accepting
+again fixes that and loses nothing.
 
 **What an acceptance promises:**
 
@@ -284,9 +291,11 @@ acceptance all answer. `MigrationRefused` is no failure of the data: it leaves t
   (a total and its lines) may be broken;
 - a client that was never told its mutation had run sends it again, over what was half saved. A job whose end was not saved runs
   again;
-- it is refused, with nothing changed, when a table was dropped and no copy has its rows (a table of copies is made again instead),
-  and when file references have to be counted over more than 1,000,000 documents and files, more than one transaction can take. Very
-  large documents can still reach the CPU limit below that. The shard then stays stopped and unchanged, and only a restore is left.
+- it is refused, with nothing changed, when a table was dropped and no copy has its rows (a table of copies is made again instead).
+  A migration drops one so only when it is empty (an incompatible type change), but nothing left in the shard proves that, so the
+  refusal stands and says that the table may have been empty. It is also refused when file references have to be counted over more
+  than 1,000,000 documents and files, more than one transaction can take. Very large documents can still reach the CPU limit below
+  that. The shard then stays stopped and unchanged, and only a restore is left.
 
 Automatic repair was rejected. Restoring to a bookmark taken before each turn works (45 of 45 exact, 0.7 s), but needs an `await`
 before every write turn and 2 rows to keep the bookmark. An undo record repeats what the transaction already is. Bumping the version
@@ -331,10 +340,24 @@ platform commits there (checked: a write before `scheduler.wait(1)` stays, one b
 test must fail with the guard off,** and with each pair of §2 split again.
 
 **What an acceptance promises (§5) is swept the same way,** with the mark stored: the hook switches the foreign key's check off at the
-cut, so the shard really boots stopped. Every turn above and every kind of migration, cut at every *k*, is accepted; then the documents
-are the ones the cut left, §5's list holds, the shard takes new work, and the stopped turn runs again
-(`packages/runtime/test/accept-sweep.ts`; the storage alone, over the same migrations: `packages/server/test/rebuild.test.ts`). It
-caught what a list of known tables did not. A turn or a group of tables added later belongs in it.
+cut, so the shard really boots stopped. Two sweeps, and a turn, a kind of migration or a group of tables added later belongs in them:
+
+- **On a real shard** (`packages/runtime/test/accept-sweep.ts`), every turn above, cut at every *k*, is accepted. Then the documents are
+  the ones the cut left, §5's list holds, the shard takes new work, and the stopped turn runs again. The turns include a backfill step,
+  the first and a later delivery of copies, a pull of the replicated tables and its switch to another snapshot, a restore's end and a
+  registration in `global:main`. The boots are a new shard's first, a new version's bookmark, an upgrade of the runtime's tables, and
+  six deploys. Those six are swept twice more: rolled back before the acceptance and then deployed again, and with the start after the
+  acceptance stopped as well, at each of its writes, from every state an acceptance leaves.
+- **On the storage alone** (`packages/server/test/rebuild.test.ts`), twelve migrations: indexes, a column and a table added; a search
+  index and an aggregate changed; indexes that keep their name and get other fields, one of them sparse; unused fields removed with
+  their indexes; an empty table made again for another type; a shard's first migration; both storage conversions, alone and with a new
+  schema; the first format 3 table; a table leaving the schema; copies made again; an import that takes a table back to classic storage.
+  Each is cut at every *k*, and the migration that repairs is cut at every *k* again, going forward or back; each state that leaves
+  must work under both versions.
+
+Not swept: a change of a union table's variants and the `.e2ee()` toggle, which add no kind of statement; the publisher's side of the
+pull layout in `global:main`, whose half-made tables have a test of their own (`replicated-publish-shard.test.ts`); and the fetch from
+R2 before a pull, which writes nothing.
 
 Also: a stored open guard stops the shard at boot, cached or not, and is still there after requests, an alarm and a socket; both ways
 out; the counters of §1; no reopened guard on the commit path.

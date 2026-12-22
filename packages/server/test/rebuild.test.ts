@@ -1,8 +1,9 @@
 // `rebuildDerived` and `recountFiles` (src/rebuild.ts, docs/design/partial-writes.md §5, #493): what an operator accepts
 // after a transaction was saved halfway. Every kind of migration is stopped at every one of its writes, keeping the writes
 // before it, as a kill by the memory limit does. Rebuilt and migrated again, the database must be the one the migration
-// would have left had it finished: the same objects, documents, index answers and file counts. The same sweep over a real
-// shard: packages/runtime/test/accept-sweep.test.ts.
+// would have left had it finished: the same objects, documents, index answers and file counts. Also when the deploy was
+// rolled back in between, and when the migration that repairs is itself stopped at any of its writes and accepted. The
+// same sweep over a real shard: packages/runtime/test/accept-sweep.ts.
 import { describe, expect, test } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import { FileStore } from "../src/files.ts";
@@ -59,10 +60,12 @@ const table = (sql: string): string => {
   return /"_id" TEXT NOT NULL UNIQUE/.test(sql) ? sql : head + cols.filter((c) => c !== `"_k_by_creation_time" BLOB`).sort().join(", ");
 };
 /** Everything a later statement finds: the objects of the app's tables, and what the planner keeps about them. */
-const objects = (d: Driver) => ({
+const objects = (d: Driver, schema: { manifest: { tables: object } }) => ({
   objects: d
     .exec(`SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE '\\_ember%' ESCAPE '\\' ORDER BY name`)
-    .rows.map((r) => `${String(r.name)}: ${/^CREATE TABLE/.test(String(r.sql)) ? table(String(r.sql)) : String(r.sql)}`),
+    // A table the schema no longer has keeps its rows; its indexes are made again when it comes back.
+    .rows.filter((r) => /^_/.test(String(r.name)) || Object.hasOwn(schema.manifest.tables, String(r.name).split("__")[0]!))
+    .map((r) => `${String(r.name)}: ${/^CREATE TABLE/.test(String(r.sql)) ? table(String(r.sql)) : String(r.sql)}`),
   meta: d.exec(`SELECT key, value FROM _ember_meta WHERE key IN ('version', 'manifest', 'storage', 'classic_tables') ORDER BY key`).rows,
   staged: d.exec(`SELECT * FROM _ember_indexes`).rows,
 });
@@ -77,6 +80,19 @@ const next = defineSchema({
     added: defineTable({ a: v.string() }).index("by_a", ["a"]),
   },
 });
+/** Indexes that keep their name and get other fields, with and without gaps (`sparse`). */
+const keyed = (n: ["n"] | ["title", "n"], file: ["file"] | ["file", "n"]) => defineSchema({ tables: { docs: defineTable(doc).index("by_n", n as ["n"]).index("by_file", file as ["file"], { sparse: true }), other: defineTable({ at: v.number() }) } });
+const keyed1 = keyed(["n"], ["file"]);
+const keyed2 = keyed(["title", "n"], ["file", "n"]);
+/** Fields no document has, with every use a field can have, and then without them. */
+const unused = defineSchema({
+  tables: {
+    docs: defineTable({ ...doc, tag: v.optional(v.string()), score: v.optional(v.number()), photo: v.optional(v.file()) }).index("by_n", ["n"]).index("by_tag", ["tag"]).index("by_score", ["score"], { sparse: true }).searchIndex("tags", { searchField: "tag", filterFields: ["score"] }).aggregate("per_tag", { by: ["tag"], sum: ["score"] }),
+    other: defineTable({ at: v.number() }),
+  },
+});
+const used = defineSchema({ tables: { docs: defineTable(doc).index("by_n", ["n"]), other: defineTable({ at: v.number() }) } });
+const typed = (at: any) => defineSchema({ tables: { docs: docs(), other: defineTable({ at }).index("by_at", ["at"]) } });
 const without = defineSchema({ tables: { other: defineTable({ at: v.number(), gone: v.optional(v.string()), f: v.optional(v.file()) }) } });
 
 const COPIED: ReplicaTableSpec = { name: "auth:member", source: "auth", idType: "string", fields: [{ name: "role", type: "string", optional: false }] };
@@ -92,7 +108,7 @@ interface Scenario {
   fill?: (e: Engine, d: Driver) => void;
   /** What is stopped (default: the migration). */
   run?: (e: Engine) => void;
-  /** Cut points at which a table is gone and nothing has its rows. */
+  /** Cut points at which a table is gone: refused, though it was empty. */
   refused?: number;
 }
 const N = 6;
@@ -110,6 +126,9 @@ const fillCopies = (e: Engine, _d?: Driver, role: unknown = "owner", rate: unkno
 };
 const scenarios: Record<string, Scenario> = {
   "indexes, a column and a table added, a field removed, a search index and an aggregate changed": { from: base, to: next },
+  "indexes that keep their name and get other fields": { from: keyed1, to: keyed2 },
+  "fields that no document has are removed, with their indexes and a file": { from: unused, to: used },
+  "an empty table's field gets another type, and the table is made again": { from: typed(v.number()), to: typed(v.string()), fill: (e) => void write(e, (ctx) => ctx.db.insert("docs", { title: "text", n: 1 })), refused: 1 },
   "the first migration of a new shard": { from: null, to: base, fill: () => undefined },
   "classic storage to compact": { from: base, to: base, start: { tableStorage: "classic" } },
   "classic storage to compact, with a new schema": { from: base, to: next, start: { tableStorage: "classic" } },
@@ -129,7 +148,11 @@ function answers(e: Engine, d: Driver): unknown {
     out[table] = all;
     const sorted = (xs: Array<Record<string, unknown>>) => xs.map((x) => x._id as string).sort();
     for (const x of all) expect(read(e, (ctx) => ctx.db.get(x._id)), `${table} by id`).toEqual(x);
-    for (const i of t.indexes) if (i.kind === "db") expect(sorted(read(e, (ctx) => ctx.db.query(table).withIndex(i.name).collect())), `${table}.${i.name}`).toEqual(sorted(all));
+    for (const i of t.indexes) {
+      if (i.kind !== "db") continue;
+      const has = i.sparse ? all.filter((x) => i.fields.every((f) => x[f] !== undefined)) : all;
+      expect(sorted(read(e, (ctx) => ctx.db.query(table).withIndex(i.name).collect())), `${table}.${i.name}`).toEqual(sorted(has));
+    }
     if (t.indexes.some((i) => i.name === "search")) expect(sorted(read(e, (ctx) => ctx.db.query(table).withSearchIndex("search", (q: any) => q.search("title", "text")).collect())), "search").toEqual(sorted(all));
     if (t.indexes.some((i) => i.name === "per_n")) for (const n of [0, 1, 2]) expect(read(e, (ctx) => ctx.db.aggregate(table, "per_n").get([n]))?.count ?? 0, "aggregate").toBe(all.filter((x) => x.n === n).length);
   }
@@ -138,7 +161,7 @@ function answers(e: Engine, d: Driver): unknown {
 
 /** The references each document makes, counted by hand. */
 const wantFiles = (d: Driver, table = "docs"): Record<string, number> => {
-  const out: Record<string, number> = Object.fromEntries([0, 1, 2, 3].map((i) => [file(i), 0]));
+  const out: Record<string, number> = Object.fromEntries(Object.keys(refcounts(d)).map((id) => [id, 0]));
   for (const r of d.exec(`SELECT "file", "_json" FROM "${table}"`).rows) {
     const more = (JSON.parse(String(r._json)) as { more?: { files: string[] } }).more;
     for (const f of [...(r.file === null ? [] : [String(r.file)]), ...(more?.files ?? [])]) out[f] = (out[f] ?? 0) + 1;
@@ -146,68 +169,137 @@ const wantFiles = (d: Driver, table = "docs"): Record<string, number> => {
   return out;
 };
 
+const reopen = (bytes: Uint8Array): Driver => {
+  const d = createNodeSqliteDriver();
+  d.db.deserialize(bytes);
+  return d;
+};
+/** Everything a statement can find: two files with the same rows and objects are one state. */
+const content = (d: Driver): string => {
+  const master = d.exec(`SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name`).rows;
+  const rows = master.filter((r) => r.type === "table" && !/VIRTUAL/.test(String(r.sql))).map((r) => d.exec(`SELECT * FROM "${String(r.name)}"`).rows);
+  return JSON.stringify([master, rows], (_k, x: unknown) => (x instanceof Uint8Array ? Buffer.from(x).toString("hex") : x));
+};
+
 describe("a migration saved halfway, accepted", () => {
   for (const [name, s] of Object.entries(scenarios)) {
-    test(name, () => {
-      let clock = 1_700_000_000_000;
-      const now = () => (clock += 7);
-      const opts = { storage: { shard: () => SHARD }, now };
-      const start = () => {
-        const d = createNodeSqliteDriver();
-        if (s.from) {
-          clock = 1_700_000_000_000;
-          const e = createEngine({ schema: s.from, driver: d, random: () => 0.5, ...opts, ...s.start });
-          e.migrate();
-          for (let i = 0; i < 10 && !e.backfillStep(100).done; i++);
-          (s.fill ?? fill)(e, d);
-        }
-        return d;
-      };
-      const engine = (driver: SqlDriver) => createEngine({ schema: s.to, driver, ...opts, ...s.end });
-      const turn = (driver: SqlDriver) => {
-        const e = engine(driver);
+    const copied = s.fill === fillCopies;
+    let clock = 0;
+    const opts = { storage: { shard: () => SHARD }, now: () => (clock += 7) };
+    const before = (): Uint8Array => {
+      const d = createNodeSqliteDriver();
+      if (s.from) {
+        clock = 1_700_000_000_000;
+        const e = createEngine({ schema: s.from, driver: d, random: () => 0.5, ...opts, ...s.start });
         e.migrate();
-        s.run?.(e);
-      };
-      const whole = start();
-      turn(whole);
-      const wantAnswers = answers(engine(whole), whole);
-      const want = objects(whole);
-      let cuts = 0;
-      for (let k = 0; ; k++) {
-        const d = start();
-        if (!cutAt(d, k, turn)) break;
-        cuts++;
-        const at = `stopped at write ${k}`;
+        for (let i = 0; i < 10 && !e.backfillStep(100).done; i++);
+        (s.fill ?? fill)(e, d);
+      }
+      return d.db.serialize();
+    };
+    /** The two versions a deploy goes between, and what each does to a shard when it starts. */
+    const versions = {
+      next: { schema: s.to, start: s.end, run: s.run },
+      previous: { schema: s.from, start: s.start, run: undefined },
+    };
+    type Which = keyof typeof versions;
+    const engine = (driver: SqlDriver, which: Which) => createEngine({ schema: versions[which].schema, driver, ...opts, ...versions[which].start });
+    const turn = (which: Which) => (driver: SqlDriver) => {
+      const e = engine(driver, which);
+      e.migrate();
+      versions[which].run?.(e);
+      return e;
+    };
+    /** Accepted: false when it is refused, which only a table that is gone is a reason for. */
+    const accepted = (d: Driver, at: string): boolean => {
+      try {
         d.transaction(() => {
           rebuildDerived(d, s.to.indexKinds, { shard: SHARD });
           forgetReplicas(d);
         });
-        const copied = s.fill === fillCopies;
-        if (copied) for (const source of ["auth", "global:main"]) expect(readReplicaStatus((q, ...p) => d.exec(q, ...p).rows, source).state, at).toBe("pending");
-        const e = engine(d);
-        e.migrate();
-        // What was stopped runs again, as it would on the live shard (an import begun is begun again).
-        s.run?.(e);
-        const got = answers(e, d) as Record<string, unknown>;
-        if (copied) {
-          // Rebuilt or not, a copy only has to be there: its source fills it again.
-          fillCopies(e, d, 2, "1");
-          expect(read(e, (ctx) => ctx.db.query("rates").collect()), at).toHaveLength(1);
-          expect(d.exec(`SELECT 1 FROM "auth:member"`).rows, at).toHaveLength(1);
-        } else expect(got, at).toEqual(wantAnswers);
-        expect(objects(d), at).toEqual(want);
-        // An older runtime must refuse a shard with a format 3 table.
-        const v3 = d.exec("SELECT name, sql FROM sqlite_master WHERE type = 'table'").rows.filter((r) => Object.hasOwn(s.to.manifest.tables, String(r.name)) && isCompactV3Sql(String(r.sql)));
-        if (v3.length) expect(d.exec("SELECT value FROM _ember_meta WHERE key = 'storage'").rows, at).toEqual([{ value: "3" }]);
-        if (d.exec("SELECT 1 AS x FROM sqlite_master WHERE name = 'docs'").rows.length) {
-          if (s.from && !copied) expect(got.files, at).toEqual(wantFiles(d));
-          const id = write(e, (ctx) => ctx.db.insert(s.to === without ? "other" : "docs", s.to === without ? { at: 9 } : { title: "text new", n: 1 }));
-          expect(read(e, (ctx) => ctx.db.get(id)), at).toMatchObject({ _id: id });
+      } catch (e) {
+        expect(String(e), at).toMatch(/which is gone\. The table may have been empty/);
+        return false;
+      }
+      if (copied) for (const source of ["auth", "global:main"]) expect(readReplicaStatus((q, ...p) => d.exec(q, ...p).rows, source).state, at).toBe("pending");
+      return true;
+    };
+    const start = before();
+    const want = Object.fromEntries(
+      (["next", "previous"] as const).flatMap((which) => {
+        if (!versions[which].schema) return [];
+        const d = reopen(start);
+        turn(which)(d);
+        return [[which, { answers: answers(engine(d, which), d), objects: objects(d, versions[which].schema) }]];
+      }),
+    ) as Record<Which, { answers: unknown; objects: unknown }>;
+    /** An accepted shard on `which` works with everything it had. */
+    const works = (d: Driver, which: Which, at: string) => {
+      // What was stopped runs again, as it would on the live shard (an import begun is begun again).
+      const e = turn(which)(d);
+      const got = answers(e, d) as Record<string, unknown>;
+      if (copied) {
+        // Rebuilt or not, a copy only has to be there: its source fills it again.
+        fillCopies(e, d, ...(which === "next" ? ([2, "1"] as const) : []));
+        expect(read(e, (ctx) => ctx.db.query("rates").collect()), at).toHaveLength(1);
+        expect(d.exec(`SELECT 1 FROM "auth:member"`).rows, at).toHaveLength(1);
+      } else expect(got, at).toEqual(want[which].answers);
+      // A storage conversion is not taken back by a rollback, and may be what the cut left whole.
+      if (which === "next") expect(objects(d, s.to), at).toEqual(want.next.objects);
+      else expect(objects(d, s.from).staged, at).toEqual([]);
+      const tables = versions[which].schema.manifest.tables;
+      // An older runtime must refuse a shard with a format 3 table.
+      const v3 = d.exec("SELECT name, sql FROM sqlite_master WHERE type = 'table'").rows.filter((r) => Object.hasOwn(tables, String(r.name)) && isCompactV3Sql(String(r.sql)));
+      if (v3.length) expect(d.exec("SELECT value FROM _ember_meta WHERE key = 'storage'").rows, at).toEqual([{ value: "3" }]);
+      if (d.exec("SELECT 1 AS x FROM sqlite_master WHERE name = 'docs'").rows.length) {
+        if (s.from && !copied) expect(got.files, at).toEqual(wantFiles(d));
+        const id = write(e, (ctx) => ctx.db.insert(Object.hasOwn(tables, "docs") ? "docs" : "other", Object.hasOwn(tables, "docs") ? { title: "text new", n: 1 } : { at: 9 }));
+        expect(read(e, (ctx) => ctx.db.get(id)), at).toMatchObject({ _id: id });
+      }
+    };
+    const both: Which[] = s.from ? ["next", "previous"] : ["next"];
+
+    test(name, () => {
+      let cuts = 0;
+      let refused = 0;
+      /** Accepted states already looked at: two cuts often leave the same file. */
+      const seen = new Set<string>();
+      for (let k = 0; ; k++) {
+        const d = reopen(start);
+        if (!cutAt(d, k, turn("next"))) break;
+        cuts++;
+        const at = `stopped at write ${k}`;
+        if (!accepted(d, at)) {
+          refused++;
+          continue;
+        }
+        const bytes = d.db.serialize();
+        const state = content(d);
+        if (seen.has(state)) continue;
+        seen.add(state);
+        for (const which of both) works(reopen(bytes), which, `${at}, then the ${which} version`);
+        // The migration that repairs, on either version, is stopped too.
+        for (const second of both) {
+          for (let k2 = 0; ; k2++) {
+            const d2 = reopen(bytes);
+            if (!cutAt(d2, k2, turn(second))) break;
+            const at2 = `${at}, then the ${second} version at write ${k2}`;
+            if (!accepted(d2, at2)) {
+              expect(s.refused, at2).toBeGreaterThan(0);
+              continue;
+            }
+            const state2 = content(d2);
+            if (seen.has(state2)) continue;
+            seen.add(state2);
+            const bytes2 = d2.db.serialize();
+            for (const which of both) works(reopen(bytes2), which, `${at2}, then the ${which} version`);
+          }
         }
       }
+      if (process.env.SWEEP_STATS) console.log(name, { cuts, refused, states: seen.size });
       expect(cuts).toBeGreaterThan(5);
-    });
+      expect(refused).toBe(s.refused ?? 0);
+    }, 240_000);
   }
 });
 
@@ -218,7 +310,7 @@ describe("what an acceptance refuses", () => {
     e.migrate();
     fill(e, d);
     d.exec(`DROP TABLE "docs"`);
-    expect(() => rebuildDerived(d, base.indexKinds, { shard: SHARD })).toThrow(/replacing "docs", which is gone/);
+    expect(() => rebuildDerived(d, base.indexKinds, { shard: SHARD })).toThrow(/replacing "docs", which is gone\. The table may have been empty/);
   });
 
   test("more rows to count than one transaction can take, before anything is written", () => {
@@ -226,11 +318,60 @@ describe("what an acceptance refuses", () => {
     const e = createEngine({ schema: base, driver: d });
     e.migrate();
     fill(e, d);
-    const before = objects(d);
+    const before = objects(d, base);
     // 6 documents and 4 files.
     expect(() => rebuildDerived(d, base.indexKinds, { shard: SHARD, maxRows: 9 })).toThrow(/more than 9 documents and files[^]*Nothing was changed/);
-    expect(objects(d)).toEqual(before);
+    expect(objects(d, base)).toEqual(before);
     expect(rebuildDerived(d, base.indexKinds, { shard: SHARD, maxRows: 10 }).refcounts).toBe(3);
+  });
+});
+
+describe("an index that a migration made again and never filled", () => {
+  const emptied = (index: string, schema: CreateEngineOptions["schema"] = keyed2, table = "docs", tableStorage: "classic" | "compact" = "compact") => {
+    const d = createNodeSqliteDriver();
+    const e = createEngine({ schema, driver: d, tableStorage });
+    e.migrate();
+    fill(e, d);
+    d.exec(`UPDATE "${table}" SET "_k_${index}" = NULL`);
+    return { d, e };
+  };
+  const found = (e: ReturnType<typeof createEngine>, index: string) => (read(e, (ctx) => ctx.db.query("docs").withIndex(index).collect()) as unknown[]).length;
+
+  test("is staged by the acceptance itself; one that is full is not, and a sparse one always is", () => {
+    const { d, e } = emptied("by_n");
+    expect(found(e, "by_n")).toBe(0);
+    expect(rebuildDerived(d, keyed2.indexKinds, { shard: SHARD }).staged).toEqual([{ table: "docs", index: "by_n", kind: "db" }, { table: "docs", index: "by_file", kind: "db" }]);
+    // The object starts again.
+    const after = createEngine({ schema: keyed2, driver: d });
+    expect(() => found(after, "by_n")).toThrow(/by_n/);
+    while (!after.backfillStep(2).done);
+    expect([found(after, "by_n"), found(after, "by_file")]).toEqual([6, 3]);
+    // Also when no document is outside it: nothing but a scan of the table would tell.
+    d.exec(`DELETE FROM "docs" WHERE "_k_by_file" IS NULL`);
+    expect(rebuildDerived(d, keyed2.indexKinds, { shard: SHARD }).staged).toEqual([{ table: "docs", index: "by_file", kind: "db" }]);
+  });
+
+  test("one document without its key is enough, and is looked for in the index, not in the documents", () => {
+    const { d, e } = emptied("by_n");
+    d.exec(`UPDATE "docs" SET "_k_by_n" = x'01' WHERE "_rowid" != (SELECT max("_rowid") FROM "docs")`);
+    expect(rebuildDerived(d, keyed2.indexKinds, { shard: SHARD }).staged.map((s) => s.index)).toContain("by_n");
+    expect(d.exec(`EXPLAIN QUERY PLAN SELECT 1 AS x FROM "docs" WHERE "_k_by_n" IS NULL LIMIT 1`).rows[0]!.detail).toMatch(/^SEARCH docs USING COVERING INDEX docs__by_n/);
+    while (!e.backfillStep(100).done);
+    expect(found(e, "by_n")).toBe(6);
+  });
+
+  test("the creation order of a classic table that is out of the schema is filled when a deploy brings the table back", () => {
+    const { d } = emptied("by_creation_time", base, "docs", "classic");
+    const run = (schema: typeof base) => {
+      const e = createEngine({ schema, driver: d, tableStorage: "classic" });
+      e.migrate();
+      while (!e.backfillStep(100).done);
+      return e;
+    };
+    run(without as never);
+    rebuildDerived(d, without.indexKinds, { shard: SHARD });
+    run(without as never);
+    expect(read(run(base), (ctx) => ctx.db.query("docs").collect())).toHaveLength(6);
   });
 });
 

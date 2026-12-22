@@ -8,7 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { setEmberConfig } from "../src/config.ts";
 import { CUT_TEST_FLAG, cutTest } from "../src/cut-test.ts";
 import type { Shard } from "../src/index.ts";
-import { accept, codeOf, cutAt, deploy, filled, fresh, inside, mutate, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, VEC } from "./cut-turns.ts";
+import { accept, codeOf, cutAt, deploy, filled, forget, fresh, inside, mutate, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, VEC } from "./cut-turns.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -25,6 +25,7 @@ async function sweep(t: Turn, unguarded = false): Promise<{ cuts: number; torn: 
       if (process.env.CUT_DEBUG || !unguarded) console.log("TORN", k, c.inside, c.found.length, c.found.split("\n").filter((l) => !c.before.includes(l)).map((l) => l.slice(0, 900)), "WANT", c.before.split("\n").filter((l) => !c.found.includes(l)).map((l) => l.slice(0, 900)));
     }
     if (t.pair && !t.pair(c.found, c.before)) apart.push(k);
+    await forget(c.shard);
     if (k > 200) throw new Error("the turn never ends");
   }
 }
@@ -99,6 +100,7 @@ describe("the data a half-saved transaction left is accepted (src/accept.ts)", (
       const after = await agree(c.shard);
       expect(after.got, `stopped at write ${k}`).toEqual(after.wanted);
       expect(await inside(c.shard, (_i, s) => s.storage.sql.exec("SELECT * FROM docs").toArray())).toEqual(documents);
+      await forget(c.shard);
     }
     expect(apart, "some cut leaves an aggregate that does not agree").toBeGreaterThan(0);
   }, 120_000);
@@ -127,6 +129,7 @@ describe("the data a half-saved transaction left is accepted (src/accept.ts)", (
       const after = await agree(c.shard);
       expect(after.got).toEqual(after.wanted);
       expect(after.docs).toBe(2);
+      await forget(c.shard);
     }
     expect(cuts).toBeGreaterThan(10);
   }, 120_000);

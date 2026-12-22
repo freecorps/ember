@@ -28,8 +28,9 @@ const ACCEPTED = "accepted";
 const KEPT = 20;
 /**
  * How far the first start with accepted data got (`_ember_rt_meta`): `TRIAL_DUE` from the acceptance, `TRIAL_RUNNING` once
- * that start began, or why it failed. Gone once it finished. A boot that finds anything but `TRIAL_DUE` stops the shard
- * again (`acceptedUnusable`): whatever the checks here missed must not cost the operator the restore.
+ * that start began, or why it failed. Gone once it finished; due again when its migration was refused, for the deploy that
+ * fixes that to be the first start. A boot that finds anything but `TRIAL_DUE` stops the shard again (`acceptedUnusable`):
+ * whatever the checks here missed must not cost the operator the restore.
  */
 export const ACCEPT_TRIAL = "accept_trial";
 export const TRIAL_DUE = "due";

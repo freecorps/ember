@@ -1,12 +1,12 @@
 // What an operator accepts (src/accept.ts, docs/design/partial-writes.md §5, #493), over every kind of turn that writes
 // (cut-turns.ts), stopped at every one of its writes with the guard's mark stored: the shard really boots stopped, its data
 // is accepted, and it must then work with all of it. No cut is skipped: what a known list of tables or of turns would
-// miss is what costs a shard. In two files, for CI: accept-sweep-boots.test.ts and accept-sweep-turns.test.ts. The acceptance alone, over the same migrations: packages/server/test/rebuild.test.ts.
+// miss is what costs a shard. In files that CI runs side by side: accept-sweep-*.test.ts. The acceptance alone, over the same migrations: packages/server/test/rebuild.test.ts.
 import { evictDurableObject } from "cloudflare:test";
-import { afterAll, beforeEach, expect, it } from "vitest";
+import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { getEmberConfig, setEmberConfig } from "../src/config.ts";
 import { cutTest } from "../src/cut-test.ts";
-import { accept, answers, codeOf, cutAt, deploy, fillCopies, filled, fresh, inside, mutate, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
+import { accept, acceptAndCut, answers, codeOf, copied, cutAt, deploy, fillCopies, filled, forget, fresh, inside, metaOf, mutate, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -63,7 +63,7 @@ async function healthy(shard: string, as: string, stopped: string, kept: Record<
   // A copy is only there to be filled again by its source.
   if ("auth:member" in found) {
     await expect
-      .poll(() => inside(shard, async (i) => (await fillCopies(i, as, 2, "1"), Object.entries(await answersOf(i, as)).flatMap(([table, x]) => (["shared", "auth:member"].includes(table) ? [[table, x.all.length]] : [])))), { timeout: 10_000 })
+      .poll(() => inside(shard, async (i) => (await fillCopies(i, as, ...copied()), Object.entries(await answersOf(i, as)).flatMap(([table, x]) => (["shared", "auth:member"].includes(table) ? [[table, x.all.length]] : [])))), { timeout: 10_000 })
       .toEqual(expect.arrayContaining([["shared", 1], ["auth:member", 1]]));
   }
   // A job that is not due yet cannot have ended meanwhile.
@@ -106,45 +106,160 @@ async function works(t: Turn, shard: string, as: string): Promise<void> {
   for (const [how, found] of Object.entries(docs!.by)) expect(found, `docs by ${how}, after new writes`).toEqual(docs!.all.map((d) => d._id).sort());
 }
 
+/**
+ * What a boot can tell two stored states apart by: every object, what is null in each table's rows, and the marks (their
+ * values too, except times, ids and names, which are new in every shard).
+ */
+const stateOf = (s: DurableObjectState): string => {
+  const { sql } = s.storage;
+  const master = sql.exec("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' ORDER BY name").toArray();
+  const mark = (x: unknown) => (typeof x === "string" && !/^cut:|\d{6}|[0-9a-f]{8}-[0-9a-f]{4}-/.test(x.replace(/^[0-9a-f]{64}$/, (h) => h.replace(/\d/g, "x"))) ? x : typeof x);
+  const rows = master.flatMap((m) => {
+    if (m.type !== "table" || String(m.sql).startsWith("CREATE VIRTUAL")) return [];
+    const all = [...sql.exec(`SELECT * FROM "${String(m.name)}"`).raw()];
+    return [/^_ember_(rt_meta|meta|indexes)$/.test(String(m.name)) ? all.map((r) => JSON.stringify([r[0], mark(r[1])])).sort() : all.map((r) => r.map((x) => x === null))];
+  });
+  return JSON.stringify([master, rows]);
+};
+
+const prepare = (): void => {
+  beforeEach(() => {
+    deploy(v1);
+    // Every stop says so, with its stack: thousands of lines that no reader of a failure needs.
+    for (const how of ["error", "warn"] as const) vi.spyOn(console, how).mockImplementation(() => undefined);
+  });
+  afterAll(() => {
+    vi.restoreAllMocks();
+    setEmberConfig(config);
+  });
+};
+
 /** One test per turn of `which`. */
 export function acceptSweep(which: (t: Turn) => boolean): void {
-  beforeEach(() => deploy(v1));
-  afterAll(() => setEmberConfig(config));
+  prepare();
   for (const [name, t] of Object.entries(turns).filter(([, t]) => which(t))) {
     it(name, async () => {
       let stops = 0;
       for (let k = 0; ; k++) {
-        let kept: Record<string, Answers> | null = null;
-        const recorded: Turn = {
-          ...t,
-          setup: async (i, s, shard) => {
-            await t.setup?.(i, s, shard);
-            if (t.keeps) kept = await answersOf(i, shard);
-          },
-        };
-        const c = await cutAt(recorded, k, false, fresh("accept"), storeMark);
-        if (!c.cut) break;
-        cutTest.atEnd = undefined;
-        const as = t.as ?? c.shard;
-        const code = await codeOf(c.shard, as);
+        const { shard, as, at, found, kept, code, cut } = await stopped(name, t, k);
+        if (!cut) break;
         // Between two transactions no mark is open: what is stored is whole.
         if (code === null) continue;
-        const at = `${name}, stopped at write ${k}`;
         expect(code, at).toBe("PartialWrite");
         stops++;
-        try {
+        await said(at, async () => {
           // Before the restart, whose jobs and copies may change documents: the ones the cut left, as they were.
-          expect(await accept(c.shard, as, (s) => sameRows(s, c.found))).toMatchObject({ ok: true });
-          await healthy(c.shard, as, c.found, kept);
-          await works(t, c.shard, as);
-        } catch (e) {
-          (e as Error).message = `${at}: ${(e as Error).message}`;
-          throw e;
-        }
-        await sleep(0);
+          expect(await accept(shard, as, (s) => sameRows(s, found))).toMatchObject({ ok: true });
+          await healthy(shard, as, found, kept);
+          await works(t, shard, as);
+        });
+        await forget(shard);
       }
       if (t.single) expect(stops).toBe(0);
       else expect(stops).toBeGreaterThan(0);
     }, 240_000);
   }
+}
+
+const said = async (at: string, f: () => Promise<void>): Promise<void> => {
+  try {
+    await f();
+  } catch (e) {
+    (e as Error).message = `${at}: ${(e as Error).message}`;
+    throw e;
+  }
+};
+/** A new shard, stopped before write `k` of `t` with the mark stored. */
+async function stopped(name: string, t: Turn, k: number) {
+  let kept: Record<string, Answers> | null = null;
+  const recorded: Turn = {
+    ...t,
+    setup: async (i, s, shard) => {
+      await t.setup?.(i, s, shard);
+      if (t.keeps) kept = await answersOf(i, shard);
+    },
+  };
+  const { shard, cut, found } = await cutAt(recorded, k, false, fresh("accept"), storeMark);
+  cutTest.atEnd = undefined;
+  const as = t.as ?? shard;
+  return { shard, as, cut, found, kept: kept as Record<string, Answers> | null, code: cut ? await codeOf(shard, as) : null, at: `${name}, stopped at write ${k}` };
+}
+
+/** The deploys: a boot that goes from one version to another. */
+const deploys = Object.entries(turns).filter(([, t]) => t.previous);
+/** They by test file of `twiceSweep`, about as many pairs of cuts in each. */
+const TWICE: string[][] = [
+  ["a deploy's migration and what it does to the due rows", "a deploy that takes a table away and adds one"],
+  ["a deploy's migration and the report it owes to the shard's bucket", "the first table of storage format 3"],
+  ["a deploy that rebuilds the copies of other shards' tables"],
+  ["the storage of every table becomes compact"],
+];
+
+/** The deploy is rolled back while the shard is stopped: accepted under the version before, and then deployed again. */
+export function rollbackSweep(): void {
+  prepare();
+  it.each(deploys)("%s", async (name, t) => {
+    let stops = 0;
+    for (let k = 0; ; k++) {
+      const { shard, as, at, found, kept, code, cut } = await stopped(name, t, k);
+      if (!cut) break;
+      if (code === null) continue;
+      stops++;
+      await said(`${at}, then rolled back`, async () => {
+        deploy(t.from ?? v1);
+        expect(await accept(shard, as, (s) => sameRows(s, found))).toMatchObject({ ok: true });
+        await healthy(shard, as, found, kept);
+        // Runs the deploy again.
+        await works(t, shard, as);
+      });
+      await forget(shard);
+    }
+    expect(stops).toBeGreaterThan(0);
+  }, 240_000);
+}
+
+/**
+ * The start after the acceptance is stopped too, at each of its writes: from every state that an acceptance leaves. Every
+ * pair of cuts is made, accepted and started; `healthy` looks at each state once. `part`: the test file, from 0.
+ */
+export function twiceSweep(part: number): void {
+  prepare();
+  it("no deploy is left out", () => expect(TWICE.flat().sort()).toEqual(deploys.map(([name]) => name).sort()));
+  it.each(deploys.filter(([name]) => TWICE[part]!.includes(name)))("%s", async (name, t) => {
+    /** States an acceptance left: those the second cut starts from, and all that were looked at. */
+    const from = new Set<string>();
+    const seen = new Set<string>();
+    let pairs = 0;
+    for (let k = 0; ; k++) {
+      const one = await stopped(name, t, k);
+      if (!one.cut) break;
+      if (one.code === null) continue;
+      let state = "";
+      expect(await accept(one.shard, one.as, (s) => void (state = stateOf(s)))).toMatchObject({ ok: true });
+      await forget(one.shard);
+      if (from.has(state)) continue;
+      from.add(state);
+      for (let k2 = 0; ; k2++) {
+        const { shard, as, at, found, kept } = await stopped(name, t, k);
+        const c = await acceptAndCut(t, shard, k2);
+        cutTest.atEnd = undefined;
+        if (!c.cut) break;
+        pairs++;
+        await said(`${at}, accepted, and stopped at write ${k2} of the next start`, async () => {
+          // Between two transactions no mark is open, and what stops the shard then is a first start that did not end.
+          const code = await codeOf(shard, as);
+          let again = `not stopped, ${from.size}, ${k2}`;
+          if (code !== null || metaOf(c.found, "accept_trial") === "running") {
+            expect(code).toBe("PartialWrite");
+            expect(await accept(shard, as, (s) => void (again = stateOf(s)))).toMatchObject({ ok: true });
+          }
+          if (seen.has(again)) return;
+          seen.add(again);
+          await healthy(shard, as, found, kept);
+        });
+        await forget(shard);
+      }
+    }
+    expect(pairs).toBeGreaterThan(0);
+  }, 240_000);
 }

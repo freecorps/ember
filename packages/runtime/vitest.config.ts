@@ -15,44 +15,53 @@ const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replica
 const DUE_FLAG_ON = ["test/due-indexes.test.ts"];
 // The transaction guard's test hook (#493, src/cut-test.ts): stops a turn at a write, as a kill by the memory limit does.
 // A build-time constant of the `cut` project only, inert unless a test sets a target.
-const CUT_FLAG_ON = ["test/turn-guard.test.ts", "test/accept-sweep-boots.test.ts", "test/accept-sweep-turns.test.ts"];
+const CUT_FLAG_ON = ["test/turn-guard.test.ts", "test/accept-sweep-boots.test.ts", "test/accept-sweep-turns.test.ts", "test/accept-sweep-rollback.test.ts", ...[1, 2, 3, 4].map((n) => `test/accept-sweep-twice-${n}.test.ts`)];
 // In both projects (#218 slice 8, D-87): the singleton guard runs the `global` layout with pushed replicas in
 // `runtime` (an environment created before slice 8) and a new environment in `replicas` (born bucketed, #218 slice 8,
 // and in the pull layout, #220 slice 3), each with its own exact expectations.
 const GUARD_BOTH = "test/singleton-guard.test.ts";
-// Recorded CI durations (seconds, including cold-import cost) for balanced `--shard=i/n` packing: the mean per file
-// over two green runs on main (49573189445, 49579524772), every file at 2 s or more; any other file counts as 1.5 s (each
-// took under 2 s). accept-sweep-* and turn-guard are estimates from a laptop, until CI has run them.
+// Recorded CI durations (seconds) for balanced `--shard=i/n` packing: from the end of the file before to the end of this one
+// in the log, so with its start and imports, which are most of a small file. One run (51096136072); any other file
+// counts as 4.5 s, the median. accept-sweep-boots, -rollback and -twice-* have changed since or are new: twice what a laptop
+// takes, as that sweep's first cuts were in the run, until CI has run them.
 // Re-record when a file grows past that: an unlisted 190 s file packed as 4 s put shard 1 past its 10-minute job
 // timeout on a slow runner (#447).
 const RUNTIME_WEIGHTS: Record<string, number> = {
-  "test/directory-acceptance.test.ts": 189,
-  "test/directory-acceptance-list.test.ts": 108,
-  "test/accept-sweep-boots.test.ts": 160,
-  "test/accept-sweep-turns.test.ts": 80,
-  "test/queue-partitions.test.ts": 34,
-  "test/turn-guard.test.ts": 32,
-  "test/singleton-guard.test.ts": 23,
-  "test/due-indexes.test.ts": 22,
-  "test/rows-written.test.ts": 18,
-  "test/replicated-pull-shard.test.ts": 16,
-  "test/catalog-gate-buckets.test.ts": 8,
-  "test/directory-reader.test.ts": 6,
-  "test/scheduler.test.ts": 6,
-  "test/directory-root-loss.test.ts": 5,
-  "test/lease-batch.test.ts": 5,
-  "test/singleton-guard-pull.test.ts": 5,
-  "test/directory-reports.test.ts": 4,
-  "test/files.test.ts": 4,
-  "test/perf-counters.test.ts": 4,
-  "test/replicated-migrate.test.ts": 4,
-  "test/shared-cache.test.ts": 4,
-  "test/directory-migrate.test.ts": 3,
-  "test/restore.test.ts": 3,
-  "test/auth-inbox.test.ts": 2,
-  "test/auth.test.ts": 2,
-  "test/dedup-ring.test.ts": 2,
-  "test/replicated-publish.test.ts": 2,
+  "test/turn-guard.test.ts": 137,
+  "test/directory-acceptance.test.ts": 136,
+  "test/accept-sweep-twice-4.test.ts": 115,
+  "test/directory-acceptance-list.test.ts": 115,
+  "test/accept-sweep-twice-1.test.ts": 80,
+  "test/accept-sweep-twice-2.test.ts": 80,
+  "test/accept-sweep-turns.test.ts": 73,
+  "test/singleton-guard.test.ts": 61,
+  "test/accept-sweep-boots.test.ts": 60,
+  "test/accept-sweep-twice-3.test.ts": 60,
+  "test/due-indexes.test.ts": 56,
+  "test/accept-sweep-rollback.test.ts": 40,
+  "test/queue-partitions.test.ts": 29,
+  "test/rows-written.test.ts": 21,
+  "test/replicated-pull-shard.test.ts": 18,
+  "test/directory-reports.test.ts": 16,
+  "test/catalog-gate-buckets.test.ts": 15,
+  "test/auth-commands.test.ts": 13,
+  "test/auth-outbox-lineage.test.ts": 13,
+  "test/turn-guard-shipped.test.ts": 12,
+  "test/directory-legacy.test.ts": 11,
+  "test/directory-root-loss.test.ts": 11,
+  "test/perf-counters.test.ts": 11,
+  "test/directory.test.ts": 10,
+  "test/files.test.ts": 10,
+  "test/replicated-migrate.test.ts": 10,
+  "test/replicated-pull.test.ts": 10,
+  "test/restore.test.ts": 10,
+  "test/scheduler.test.ts": 10,
+  "test/shared-cache.test.ts": 10,
+  "test/directory-reader.test.ts": 9,
+  "test/due-model/due-bugs.test.ts": 9,
+  "test/lease-batch.test.ts": 9,
+  "test/auth.test.ts": 7,
+  "test/singleton-guard-pull.test.ts": 7,
 };
 
 // A commit that writes after its change record throws in every project of this suite; in the build that ships it only costs
@@ -75,7 +84,7 @@ export default defineConfig({
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
-    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 1.5) },
+    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 4.5) },
     projects: [
       { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
       { extends: true, define: { ...STRICT, __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },

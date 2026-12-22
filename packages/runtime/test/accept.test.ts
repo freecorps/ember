@@ -1,6 +1,6 @@
 // What an acceptance of half-saved data owes when its checks missed something, and to the shards around it (src/accept.ts,
 // docs/design/partial-writes.md §5, #493): the first start with the data is a trial that keeps the restore, and copies of
-// other shards' rows are asked for again. In the build that ships; every cut of every turn: accept-sweep.test.ts.
+// other shards' rows are asked for again. In the build that ships; every cut of every turn: accept-sweep.ts.
 import { evictDurableObject } from "cloudflare:test";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { createEngine, readReplicaStatus } from "@freecorps/ember-server";
@@ -8,7 +8,7 @@ import { INBOX_DDL } from "../src/auth-inbox.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/index.ts";
 import { resyncAllTargets } from "../src/replicated.ts";
-import { accept, answers, codeOf, copies1, deploy, fillCopies, filled, fresh, inside, INBOX, meta, mutate, stop, v1, v2 } from "./cut-turns.ts";
+import { accept, answers, bootAs, codeOf, copies1, deploy, fillCopies, filled, fresh, inside, INBOX, meta, mutate, stop, v1, v2 } from "./cut-turns.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -111,17 +111,77 @@ describe("the first start with accepted data", () => {
     expect(await trialOf(shard)).toBeNull();
   });
 
-  it("whose schema the data refuses is no reason to stop: a deploy fixes that, as on any shard", async () => {
-    const shard = await made("refused");
-    await stop(shard);
-    deploy({ ...v2, createEngine: (o) => Object.assign(createEngine(o), { migrate: () => { throw Object.assign(new Error("injected: the documents do not match"), { code: "MigrationRefused" }); } }) });
-    await acceptThen(shard, () => undefined);
-    expect(await codeOf(shard)).toBe("MigrationRefused");
-    expect(await trialOf(shard)).toBeNull();
-    deploy(v2);
-    await evictDurableObject(shardStub(shard));
-    expect(await codeOf(shard)).toBeNull();
-    expect(await docsOf(shard)).toBe(1);
+  describe("whose schema the data refuses is no reason to stop: a deploy fixes that, as on any shard", () => {
+    const failing = (c: EmberConfig, message: string, code?: string): EmberConfig => ({ ...c, createEngine: (o) => Object.assign(createEngine(o), { migrate: () => { throw Object.assign(new Error(message), code ? { code } : {}); } }) });
+    /** Accepted, and refused by the deploy that was there: the next one's boot is the first start. */
+    const refused = async (name: string) => {
+      const shard = await made(name);
+      await inside(shard, (i) => i.authInbox(shard, 1, INBOX as never));
+      await stop(shard);
+      deploy(failing(v2, "injected: the documents do not match", "MigrationRefused"));
+      await acceptThen(shard, () => undefined);
+      expect(await codeOf(shard)).toBe("MigrationRefused");
+      expect(await trialOf(shard)).toBe("due");
+      // However often it starts.
+      await evictDurableObject(shardStub(shard));
+      expect(await codeOf(shard)).toBe("MigrationRefused");
+      expect(await trialOf(shard)).toBe("due");
+      return shard;
+    };
+    const next = async (shard: string, c: EmberConfig) => {
+      deploy(c);
+      await evictDurableObject(shardStub(shard));
+    };
+    /** What the shard is stopped for goes, and the operator accepts again. */
+    const again = async (shard: string) => {
+      await next(shard, v2);
+      expect(await codeOf(shard)).toBe("PartialWrite");
+      expect(await accept(shard)).toMatchObject({ ok: true });
+      expect(await docsOf(shard)).toBe(1);
+      expect(await trialOf(shard)).toBeNull();
+    };
+
+    it("and the shard works", async () => {
+      const shard = await refused("refused");
+      await next(shard, v2);
+      expect(await codeOf(shard)).toBeNull();
+      expect(await docsOf(shard)).toBe(1);
+      expect(await trialOf(shard)).toBeNull();
+    });
+
+    it("also one whose own migration fails, which stops the shard", async () => {
+      const shard = await refused("refused-fails");
+      await next(shard, failing(v2, "injected: no such table: docs__gone"));
+      await until(() => codeOf(shard).catch(String)).toBe("PartialWrite");
+      await stoppedAgain(shard, /MigrationFailed: injected: no such table: docs__gone/);
+      await again(shard);
+    });
+
+    it("also one that migrates, and then cannot start with the data", async () => {
+      const shard = await refused("refused-later");
+      await inside(shard, async (_i, s) => (s.storage.sql.exec("DROP TABLE _ember_auth_inbox_hw"), s.storage.sync()));
+      await next(shard, v2);
+      await until(() => codeOf(shard).catch(String)).toBe("PartialWrite");
+      await stoppedAgain(shard, /no such table: _ember_auth_inbox_hw/);
+      await again(shard);
+    });
+
+    it.each([["once", 1], ["at every start", Infinity]] as const)("also one killed while it migrates, %s", async (_how, times) => {
+      const shard = await refused("refused-killed");
+      let kills = 0;
+      let abort = (): void => undefined;
+      // As a kill does: the object goes, and what this start had made durable stays.
+      const killed: EmberConfig = { ...v2, createEngine: (o) => {
+        const e = createEngine(o);
+        const migrate = e.migrate.bind(e);
+        return Object.assign(e, { migrate: () => { if (kills >= times) return migrate(); kills++; abort(); throw new Error("test: killed"); } });
+      } };
+      await inside(shard, (i, s) => ((abort = () => s.abort("test: the memory limit")), bootAs(killed)(i, s, shard))).catch(() => undefined);
+      await until(() => codeOf(shard).catch(String)).toBe("PartialWrite");
+      await stoppedAgain(shard, /the object was stopped before its first start finished/);
+      expect(kills).toBe(1);
+      await again(shard);
+    });
   });
 });
 

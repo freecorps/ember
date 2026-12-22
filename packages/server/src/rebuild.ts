@@ -2,17 +2,17 @@
 // accepts the data a half-saved transaction left (docs/design/partial-writes.md §5, #493).
 
 import { AGGREGATE_KIND } from "./aggregate.ts";
-import { ownedObjects, SYSTEM_DDL } from "./ddl.ts";
+import { CREATION_INDEX, ownedObjects, SYSTEM_DDL } from "./ddl.ts";
 import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { collectFiles, FILES_TABLE, shapeHasFiles } from "./files.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, projectLayout, tableLayout } from "./layout.ts";
+import { decodeRow, keyColumn, projectLayout, tableLayout } from "./layout.ts";
 import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
 import { REPLICATED_SOURCE } from "./replica.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { storageAhead, storageTooNew } from "./storage.ts";
-import type { OwnedObject } from "./types.ts";
+import type { IndexSpec, OwnedObject } from "./types.ts";
 
 /** Largest JSON parameter of one bulk statement (DO SQLite caps a value at 2 MB). */
 const BULK_JSON_MAX = 900_000;
@@ -26,9 +26,14 @@ export type RebuildReport = {
 
 /** Empties an index (its objects dropped and created again) and stages it: the backfill adds every row once. */
 export function restageIndex(driver: SqlDriver, table: string, index: string, kind: string, objects: readonly OwnedObject[]): void {
-  const until = Number(driver.exec(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`).rows[0]!.m);
   for (const o of [...objects].reverse()) driver.exec(`DROP ${o.type.toUpperCase()} IF EXISTS ${q(o.name)}`);
   for (const o of objects) driver.exec(o.sql);
+  stageIndex(driver, table, index, kind);
+}
+
+/** The backfill goes over every row the table has now. */
+function stageIndex(driver: SqlDriver, table: string, index: string, kind: string): void {
+  const until = Number(driver.exec(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`).rows[0]!.m);
   driver.exec(
     `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("tbl", "name") DO UPDATE SET "kind" = excluded."kind", "cursor" = excluded."cursor", "until" = excluded."until"`,
     table, index, kind, BACKFILL_START, until,
@@ -49,9 +54,19 @@ export type RebuildOptions = {
 };
 
 /**
+ * Whether some document may be missing from a `db` index whose column and SQLite index are both there. A document's keys
+ * are columns of its row, written with it; but a migration adds the column empty, and stages its backfill in a later
+ * statement. A key is NULL only until it is filled, so one seek in the index tells. A sparse index holds no NULL to find,
+ * and its column may have some for good: it always counts as unfilled.
+ */
+const maybeUnfilled = (driver: SqlDriver, table: string, index: IndexSpec): boolean =>
+  index.sparse === true || driver.exec(`SELECT 1 AS x FROM ${q(table)} WHERE ${q(keyColumn(index.name))} IS NULL LIMIT 1`).rows.length > 0;
+
+/**
  * Everything derived from the documents, for a shard whose last transaction was saved halfway: aggregates, search and
- * external indexes are staged, `_files` refcounts are counted again (one too low would have the GC delete a file that is
- * referenced), and the next `migrate()` checks every table's objects against the schema. The documents stay as they are.
+ * external indexes are staged, and so is a `db` index that may miss documents (`maybeUnfilled`); `_files` refcounts are
+ * counted again (one too low would have the GC delete a file that is referenced), and the next `migrate()` checks every
+ * table's objects against the schema. The documents stay as they are.
  *
  * It works from the schema stored in the shard, not from the deployed one, which the shard may not have migrated to yet.
  * A storage conversion cut between dropping a table and renaming its new copy is finished: the copy has every row.
@@ -70,7 +85,7 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
   const isCopy = (t: string) => m.tables[t]!.replica !== undefined || (!!m.tables[t]!.replicated && o.shard !== null && o.shard !== REPLICATED_SOURCE);
   const gone = Object.keys(m.tables).filter((t) => !cur.tables.has(t) && !isCopy(t));
   if (gone.length) {
-    throw new EmberError("PartialWrite", `The transaction saved halfway was replacing ${gone.map((t) => JSON.stringify(t)).join(", ")}, which is gone: accepting the data would lose every document of it. Only a restore brings the shard back.`, { tables: gone });
+    throw new EmberError("PartialWrite", `The transaction saved halfway was replacing ${gone.map((t) => JSON.stringify(t)).join(", ")}, which is gone. The table may have been empty, which nothing left in the shard can tell: if it was not, accepting the data would lose every document of it. Only a restore brings the shard back.`, { tables: gone });
   }
   const files = Object.values(m.tables).some((t) => shapeHasFiles(t.document));
   if (files) assertCountable(driver, m, cur, o.maxRows ?? RECOUNT_MAX_ROWS);
@@ -81,11 +96,24 @@ export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, Ind
     // A kind this deployment does not have: its migration drops the index, or refuses.
     const known = { ...t, indexes: t.indexes.filter((i) => i.kind === "db" || kinds.has(i.kind)) };
     for (const { index, objects } of ownedObjects(table, known, kinds, tableLayout(table, t), have.storage.compact)) {
-      // A document's own index keys are columns of its row, written with it.
-      if (index.kind === "db" || (index.kind !== AGGREGATE_KIND && !kinds.get(index.kind)?.backfill)) continue;
+      if (index.kind === "db") {
+        // Without its column or its SQLite index, the next migration makes both and stages it.
+        const there = have.columns.has(keyColumn(index.name)) && objects.length > 0 && objects.every((o) => have.objects.has(o.name));
+        if (!there || !maybeUnfilled(driver, table, index)) continue;
+        stageIndex(driver, table, index.name, index.kind);
+        out.staged.push({ table, index: index.name, kind: index.kind });
+        continue;
+      }
+      if (index.kind !== AGGREGATE_KIND && !kinds.get(index.kind)?.backfill) continue;
       restageIndex(driver, table, index.name, index.kind, objects);
       out.staged.push({ table, index: index.name, kind: index.kind });
     }
+  }
+  // A table the schema no longer has: a deploy that brings it back makes every index again, except the one it knows by name.
+  for (const table of keptTables(m, cur)) {
+    const have = cur.tables.get(table)!;
+    const name = `${table}__${CREATION_INDEX.name}`;
+    if (have.objects.has(name) && have.columns.has(keyColumn(CREATION_INDEX.name)) && maybeUnfilled(driver, table, CREATION_INDEX)) driver.exec(`DROP INDEX ${q(name)}`);
   }
   if (files) out.refcounts = recountFiles(driver, m, cur);
   driver.exec(`DELETE FROM "_ember_meta" WHERE "key" = 'version'`);
@@ -146,9 +174,12 @@ export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspe
     counts.clear();
   };
   for (const [table, t] of Object.entries(m.tables)) {
-    if (!cur.tables.has(table) || !shapeHasFiles(t.document)) continue;
+    const have = cur.tables.get(table);
+    if (!have || !shapeHasFiles(t.document)) continue;
     const full = tableLayout(table, t);
-    const { layout, select } = projectLayout(full, Object.entries(full.document.fields).filter(([, f]) => shapeHasFiles(f.shape)).map(([k]) => k));
+    // A deploy cut after it removed a field's column: it does so only when no document has the field.
+    const named = Object.entries(full.document.fields).filter(([k, f]) => shapeHasFiles(f.shape) && (!full.column(k) || have.columns.has(k))).map(([k]) => k);
+    const { layout, select } = projectLayout(full, named);
     for (const page of pages(rows, table, layout.dataColumns, select)) {
       for (const r of page) for (const id of collectFiles(layout.document, decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
       if (counts.size >= COUNTED) flush();

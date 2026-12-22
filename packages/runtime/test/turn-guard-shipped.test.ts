@@ -516,8 +516,10 @@ describe("the data of a stopped shard is accepted", () => {
       await evictDurableObject(shardStub(shard));
       expect((await send(shard)).body.error.code).toBe("PartialWrite");
 
+      // Not `optPlain`'s and the other plain indexes, which are full; a sparse one cannot tell.
+      const staged = [{ table: "messages", index: "search_body", kind: "search" }, { table: "optSparse", index: "by_k", kind: "db" }];
       const r = await accept(shard, "  ada  ");
-      expect(r).toMatchObject({ status: 200, body: { ok: true, shard, accepted: { by: "ada", undo: expect.stringMatching(/^[0-9a-f]{8}-/) as string, at: expect.any(Number) as number }, staged: [{ table: "messages", index: "search_body", kind: "search" }], refused: null } });
+      expect(r).toMatchObject({ status: 200, body: { ok: true, shard, accepted: { by: "ada", undo: expect.stringMatching(/^[0-9a-f]{8}-/) as string, at: expect.any(Number) as number }, staged, refused: null } });
       expect(await rowsOf(shard, "SELECT * FROM messages")).toEqual(documents);
       expect(await rowsOf(shard, "SELECT open FROM _ember_guard WHERE open IS NOT NULL UNION ALL SELECT open FROM _ember_changes WHERE open IS NOT NULL")).toEqual([]);
       expect((await shardStub(shard).inspect()).epoch).not.toBe(epoch);

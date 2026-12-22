@@ -1,5 +1,5 @@
 // Every kind of turn that writes, and what stops one at its k-th write (src/cut-test.ts, #493): the guard's sweep
-// (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.test.ts) run the same ones.
+// (turn-guard.test.ts) and the sweep of what an operator accepts (accept-sweep.ts) run the same ones.
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
 import { action, createEngine, defineApp, defineSchema, defineTable, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, query, seededRandom, unsafeRef, v, type ReplicaTableSpec } from "@freecorps/ember-server";
@@ -26,7 +26,7 @@ export type Ctx = { db: Db; authCommands: { user: { update(where: unknown[], fie
 export const app = (ctx: unknown) => ctx as Ctx;
 export const ref = (name: string) => unsafeRef<"mutation">(name);
 
-export const docs = () => defineTable({ body: v.string(), room: v.string(), n: v.number() }).index("by_room", ["room"]).searchIndex("search", { searchField: "body" }).aggregate("rooms", { by: ["room"] });
+export const docs = (byRoom: Array<"room" | "n"> = ["room"]) => defineTable({ body: v.string(), room: v.string(), n: v.number() }).index("by_room", byRoom as ["room"]).searchIndex("search", { searchField: "body" }).aggregate("rooms", { by: ["room"] });
 export const sessions = defineTable({ at: v.union(v.number(), v.null()), note: v.optional(v.string()) }).index("by_at", ["at"]).due("at", ref("t:expire"), { batch: 4 });
 export const VEC = [1, ...new Array<number>(31).fill(0)];
 export const tables = {
@@ -134,8 +134,8 @@ export const withTables = (t: Record<string, unknown>): EmberConfig => ({
   auth: { ...config.auth!, appSync: { shards: 2, row: async () => null as never, targets: async () => [] as never, audit: async () => ({}) as never }, commands: { apply: async (_e, _t, _s, batch) => batch.map((c) => ({ id: c.id, ok: true as const })) } },
 });
 export const v1 = withTables(tables);
-/** The next deploy: a new index over existing rows (staged above its limit or not), and a due binding gone. */
-export const v2 = withTables({ ...tables, docs: docs().index("by_n", ["n"]), sessions: defineTable({ at: v.union(v.number(), v.null()), note: v.optional(v.string()) }).index("by_at", ["at"]) });
+/** The next deploy: a new index over existing rows (staged above its limit or not), another that gets one more field, and a due binding gone. */
+export const v2 = withTables({ ...tables, docs: docs(["room", "n"]).index("by_n", ["n"]), sessions: defineTable({ at: v.union(v.number(), v.null()), note: v.optional(v.string()) }).index("by_at", ["at"]) });
 const { attached: _a, ...others } = tables;
 /** The next deploy: a table gone, whose rows stay, and one more. */
 export const v2Tables = withTables({ ...others, added: defineTable({ body: v.string(), file: v.optional(v.file()) }).index("by_body", ["body"]) });
@@ -146,11 +146,19 @@ export const copies1 = withCopies(COPIED, { v: v.number() });
 export const copies2 = withCopies({ ...COPIED, fields: [{ name: "role", type: "number", optional: false }] }, { v: v.string() });
 /** Fills this shard's copies, as their sources do. */
 export const fillCopies = async (i: Inst, shard: string, role: unknown, value: unknown): Promise<void> => {
-  for (const [source, table, id, doc] of [["auth", "auth:member", "m1", { role }], ["global:main", "shared", "shared_01J00000000000000000000000", { _creationTime: 1, v: value }]] as const) {
+  for (const [source, table, id, doc] of [["auth", "auth:member", "m1", { role }], ["global:main", "shared", SHARED, { _creationTime: 1, v: value }]] as const) {
     const args = { source, snapshot: { id: "s", first: true, rows: [{ table, id, doc }], end: { cut: 5 } } };
     expect(await i.mutation(shard, REPLICA_APPLY_FN, args, null, true)).toMatchObject({ ok: true });
   }
 };
+/** What `fillCopies` gives the copies of the version deployed now. */
+export const copied = (): [role: unknown, value: unknown] => (deployed === copies2 ? [2, "1"] : ["owner", 1]);
+/** Applies copies, all of them. */
+const applied = async (i: Inst, shard: string, n: number, args: Record<string, unknown>) => expect(await i.mutation(shard, REPLICA_APPLY_FN, args, null, true)).toMatchObject({ ok: true, value: { applied: n } });
+const SHARED = "shared_01J00000000000000000000000";
+const sharedRow = (v: number) => ({ table: "shared", id: SHARED, doc: { _creationTime: 1, v } });
+/** What a target pulls (docs/design/replicated-snapshots.md §6.3): a snapshot, and the deltas after it. */
+const pull = (g: string, seq: number) => ({ source: "global:main", pull: { tl: [1, "n"], g, prev: seq, snapshot: { seq, rows: [sharedRow(seq)] }, rows: [{ seq: seq + 1, op: "upsert", ...sharedRow(seq + 1) }] } });
 /** Two files whose bytes have arrived. */
 const twoFiles = async (i: Inst, s: DurableObjectState, shard: string): Promise<string[]> => {
   const ids: string[] = [];
@@ -163,12 +171,13 @@ const attachedTo = async (i: Inst, shard: string, files: string[]): Promise<void
   for (const file of files) expect(await mutate(i, shard, "t:put", { table: "attached", doc: { note: "old", file } })).toMatchObject({ ok: true });
 };
 /** Sets the config the shards boot with, the Worker's own functions included. */
-export const deploy = (c: EmberConfig): void => void createEmberWorker(c);
+export const deploy = (c: EmberConfig): void => void createEmberWorker((deployed = c));
+let deployed: EmberConfig | undefined;
 
 // ------------------------------------------------------------------ driving a shard
 
 /** What the turns call: the shard's RPCs and its private boot. */
-export type Inst = Pick<Shard, "alarm" | "authInbox" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "settleActionJobs"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
+export type Inst = Pick<Shard, "alarm" | "authInbox" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
 export const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 export const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 export const mutate = (i: Inst, shard: string, fn: string, args: unknown = {}) => i.mutation(shard, fn, args, null, true);
@@ -233,6 +242,8 @@ export interface Turn {
   boot?: true;
   /** It changes no document. */
   keeps?: true;
+  /** That boot is a deploy, from the version before to another one. */
+  previous?: true;
   /** The version the shard is set up with (default: `v1`). */
   from?: EmberConfig;
 }
@@ -387,6 +398,7 @@ export const turns: Record<string, Turn> = {
     },
     run: bootAs(v2),
     boot: true,
+    previous: true,
     keeps: true,
     pair: (d) => (metaOf(d, "schema_version") === v2.schema.manifest.version) === (rowsOf(d, "_ember_due").length === 0),
   },
@@ -422,6 +434,7 @@ export const turns: Record<string, Turn> = {
     },
     run: bootAs(v2),
     boot: true,
+    previous: true,
     pair: (d) => (metaOf(d, "schema_version") === v2.schema.manifest.version) === (metaOf(d, "dir_report_due") !== null),
   },
   "the first command to the Auth shards": {
@@ -455,6 +468,7 @@ export const turns: Record<string, Turn> = {
     setup: async (i, s, shard) => attachedTo(i, shard, await twoFiles(i, s, shard)),
     run: bootAs(v2Tables),
     boot: true,
+    previous: true,
     keeps: true,
   },
   "a deploy that rebuilds the copies of other shards' tables": {
@@ -462,6 +476,7 @@ export const turns: Record<string, Turn> = {
     setup: (i, _s, shard) => fillCopies(i, shard, "owner", 1),
     run: bootAs(copies2),
     boot: true,
+    previous: true,
   },
   "the storage of every table becomes compact": {
     from: { ...v1, createEngine: (o) => createEngine({ ...o, tableStorage: "classic" }) },
@@ -472,6 +487,7 @@ export const turns: Record<string, Turn> = {
     },
     run: bootAs(v1),
     boot: true,
+    previous: true,
     keeps: true,
   },
   "the first table of storage format 3": {
@@ -479,7 +495,46 @@ export const turns: Record<string, Turn> = {
     setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
     run: bootAs(v2Tables),
     boot: true,
+    previous: true,
     keeps: true,
+  },
+  "a backfill step": {
+    setup: async (i, s, shard) => {
+      for (const n of [1, 2, 3]) await mutate(i, shard, "t:add", { room: "a", n });
+      await bootAs(v2)(i, s, shard);
+      expect((await i.status(shard)).staged).not.toEqual([]);
+    },
+    run: (i) => i.alarm(),
+  },
+  "the first delivery of copies": {
+    from: copies1,
+    run: (i, _s, shard) => fillCopies(i, shard, ...copied()),
+  },
+  "a later delivery of copies": {
+    from: copies1,
+    setup: (i, _s, shard) => fillCopies(i, shard, "owner", 1),
+    run: (i, _s, shard) => applied(i, shard, 2, { source: "auth", prev: 5, rows: ["m1", "m2"].map((id, n) => ({ seq: 6 + n, op: "upsert", table: "auth:member", id, doc: { role: "admin" } })) }),
+  },
+  "a pull of copies": {
+    from: copies1,
+    run: (i, _s, shard) => applied(i, shard, 2, pull("a", 5)),
+  },
+  "a pull that switches to another snapshot": {
+    from: copies1,
+    setup: (i, _s, shard) => applied(i, shard, 2, pull("a", 5)),
+    run: (i, _s, shard) => applied(i, shard, 2, pull("b", 9)),
+  },
+  "a restore's end": {
+    setup: async (i, s, shard) => {
+      await mutate(i, shard, "t:add", { room: "a", n: 1 });
+      // The turn waits for the platform here, which stores what came before: longer than the hook takes to notice (`cutCheck`).
+      (i as unknown as { ctx: { storage: { getCurrentBookmark(): Promise<string> } } }).ctx.storage.getCurrentBookmark = async () => (await s.storage.sync(), "bookmark-7");
+    },
+    run: (i, _s, shard) => i.restoreFinish(shard, { nonce: "n", instance: "the one before", rows: [{ id: 91, at: 1, bookmark: "b1", reason: "hourly" }], undo: "b2", bookmark: "b0", label: "test" }),
+  },
+  "a registration in global:main": {
+    as: "global:main",
+    run: (i) => i.registerShard(fresh("registered")),
   },
   "a registration's ack and the announcement it owes": {
     setup: (i) => inBuckets(i, { dirRegister: async () => ({ ok: true, registeredAt: 1, gen: 0, layout: LAYOUT }) }),
@@ -507,12 +562,18 @@ export interface Cut {
 export async function cutAt(t: Turn, at: number | undefined, unguarded = false, shard = fresh("s"), atEnd?: typeof cutTest.atEnd): Promise<Cut> {
   deploy(t.from ?? v1);
   await inside(shard, async (i, s) => {
+    // Registered, as far as it knows: the real call writes at a time of its own, which would shift the numbers of the
+    // turn's writes, and makes the real `global:main` deliver its copies to this shard in the middle of them.
+    (i as unknown as { setMeta(key: string, value: string): void }).setMeta("catalog_registered", String(Date.now()));
     await t.setup?.(i, s, shard);
-    // A new shard registers in the background: its write would shift the numbers of the turn's own.
-    await i.registerInCatalog(false);
     await s.storage.deleteAlarm();
   });
+  return cutRun(t, at, shard, unguarded, atEnd);
+}
+/** `cutAt` on a shard that is there. `first`: what comes before it, with no yield in between. */
+export async function cutRun(t: Pick<Turn, "run" | "ahead">, at: number | undefined, shard: string, unguarded = false, atEnd?: typeof cutTest.atEnd, first?: (i: Inst, s: DurableObjectState) => unknown): Promise<Cut> {
   await inside(shard, async (i, s) => {
+    await first?.(i, s);
     await s.storage.sync();
     Object.assign(cutTest, { storage: s.storage, id: idOf(shard), at, unguarded, writes: 0, cut: false, inside: false, before: "", during: "", booted: undefined, bootOf: undefined, pending: false, atEnd });
     cutTest.abort = () => s.abort("test: the memory limit");
@@ -530,6 +591,20 @@ export async function cutAt(t: Turn, at: number | undefined, unguarded = false, 
   if (!cut) return { writes, cut, inside: false, before: "", during: "", found: "", shard };
   return { writes, cut, inside: within, before: before ?? "", during: during ?? "", found: cutTest.booted ?? "never booted", shard };
 }
+
+/** Removes a shard a sweep is done with: hundreds of them, each with an alarm, retries and a place among `global:main`'s targets, slow every later one. */
+export const forget = async (shard: string): Promise<void> => {
+  await inside("global:main", (_i, s) => {
+    for (const [table, column] of [["_ember_bcast_targets", "target"], ["_ember_shard_directory", "shard"]] as const) {
+      if (s.storage.sql.exec("SELECT 1 AS x FROM sqlite_master WHERE name = ?", table).toArray().length) s.storage.sql.exec(`DELETE FROM ${table} WHERE ${column} = ?`, shard);
+    }
+  });
+  await inside(shard, async (_i, s) => {
+    await s.storage.deleteAlarm();
+    await s.storage.deleteAll();
+    s.abort("test: done with this shard");
+  }).catch(() => undefined);
+};
 
 // ------------------------------------------------------------------ a shard stopped by a stored mark, and accepting its data
 
@@ -559,6 +634,15 @@ export const accept = async (shard: string, as = shard, between?: (s: DurableObj
   if (r.ok) await expect.poll(() => codeOf(shard, as).catch((e: unknown) => String(e)), { timeout: 10_000 }).toBeNull();
   return r;
 };
+/** Accepts, and the start that follows is itself stopped before write `at`: `t.run`, a boot. */
+export const acceptAndCut = (t: Turn, shard: string, at: number): Promise<Cut> =>
+  cutRun(t, at, shard, false, storeMark, async (i, s) => {
+    expect(await (i as unknown as Shard).acceptPartialWrite(shard, "ada")).toMatchObject({ ok: true });
+    // What a new object does not have.
+    Object.assign(i as object, { readOnlyStop: null });
+    (i as unknown as { driver: { readOnly: unknown } }).driver.readOnly = null;
+    await s.storage.deleteAlarm();
+  });
 /** Runs the backfill to its end. */
 export const filled = async (shard: string, as = shard): Promise<void> => {
   for (let n = 0; n < 50 && (await shardStub(shard).status(as)).staged.length; n++) await inside(shard, (i) => i.alarm());

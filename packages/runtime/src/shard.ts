@@ -1384,15 +1384,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.bornMarker(stored);
   }
 
-  /** The first start with accepted data finished, once what every later one needs was read too: its tables are made as a group and looked for by one of them. */
+  /**
+   * The first start with accepted data finished, once what every later one needs was read too: its tables are made as a
+   * group and looked for by one of them. One that ended early, its migration refused, has shown nothing: the next is the first.
+   */
   private async trialEnded(): Promise<void> {
     if (this.refused?.code === "MigrationFailed") throw new EmberError("MigrationFailed", this.refused.message);
-    if (!this.refused) this.alarmCandidates(Date.now());
     this.statusNow(this.shardName ?? "");
+    if (this.refused) return this.setMeta(ACCEPT_TRIAL, TRIAL_DUE);
+    this.alarmCandidates(Date.now());
     this.resetAlarmCache();
     this.deleteMeta(ACCEPT_TRIAL);
     // Not before: a restore to this bookmark would find the trial unfinished.
-    if (!this.refused) await this.recordBookmark("migrate");
+    await this.recordBookmark("migrate");
   }
 
   /** It threw: the boot goes with it, and the next one stops the shard (`acceptedUnusable`), so that it can still be restored. */
