@@ -144,8 +144,9 @@ export function checkLibraries(src: string): LibraryCheck {
   if (!existsSync(root) || !statSync(root).isDirectory()) return { packageJson: null, findings: [], blocking: [] };
   const byModule = new Map<string, LibraryFinding>();
   const files = walk(root).filter((f) => !CONVEX_CONFIG.test(f));
-  // And the server modules outside the folder that are converted with it (outside.ts).
-  for (const f of [...files, ...outsideModules(root, files).copies.values()]) {
+  // And the modules outside the folder that the functions load, converted or not (outside.ts).
+  const outside = outsideModules(root, files);
+  for (const f of [...files, ...outside.copies.values(), ...outside.plain.filter((x) => CODE.test(x) && !/\.d\.[cm]?ts$/.test(x))]) {
     for (const spec of importSpecifiers(readFileSync(join(root, f), "utf8"), f)) {
       if (REWRITTEN.test(spec)) continue;
       const pkg = packageOf(spec);

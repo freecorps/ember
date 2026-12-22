@@ -9,14 +9,15 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { Analysis, keyOf, type Finding } from "./analyze.ts";
 import { compatFile, NOT_CONVERTED_FILE } from "./auth-compat.ts";
-import { BETTER_AUTH_PKG } from "./auth-config.ts";
+import { BETTER_AUTH_PKG, resolveModule } from "./auth-config.ts";
+import { quiet } from "./auth-path.ts";
 import { BetterAuth, promotedFiles } from "./better-auth.ts";
 import { updateOneThrew } from "./component-version.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
-import { outsideModules, rebased } from "./outside.ts";
+import { loadsOf, outsideModules, rebased } from "./outside.ts";
 import { renderReport } from "./report.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
@@ -82,7 +83,7 @@ export interface MigrateResult {
   roots: RootReport;
 }
 
-const CODE = /\.(ts|tsx|mts|js|mjs|jsx)$/;
+const CODE = /\.([cm]?ts|tsx|[cm]?js|jsx)$/;
 const posix = (p: string) => p.split(sep).join("/");
 
 function walk(dir: string, root = dir, out: string[] = []): string[] {
@@ -204,7 +205,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const taken = new Set(all.map((f) => f.replace(CODE, "")));
   /** A module name none of the app's has, as a file or as a folder: `authCompat`, `emberAuthCompat`, `emberEmberAuthCompat`… */
   const free = (name: string): string => (taken.has(name) || all.some((f) => f.startsWith(`${name}/`)) ? free(`ember${name[0]!.toUpperCase()}${name.slice(1)}`) : name);
-  const auth = new BetterAuth(a, [...all, ...outside.copies.keys(), ...outside.plain], components, authNames, start);
+  const auth = new BetterAuth(a, [...all, ...outside.copies.keys(), ...outside.plain], components, authNames, start, outside.linked);
   auth.compatModule = free("authCompat");
   auth.placeholderModule = free("notConverted");
   if (auth.active) {
@@ -214,15 +215,40 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   }
   a.run();
   a.findings.push(...unreadNames);
-  const routes = new Routes(a, (fn) => auth.isHandler(fn));
+  const routes = new Routes(a, auth.routes);
   auth.leftOut = (n) => routes.has(n);
   auth.plan();
+  for (const what of routes.closes) auth.config?.close(what);
   if (auth.active) reportReservedTables(a, auth.optionsNode);
 
   const errorsModule = free("errors");
   const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], auth, routes };
   if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
+  /**
+   * Says of each copy whether the output loads it. A copy is a module only by what imports it, unlike a file of the
+   * folder: when that was Better Auth's setup, what the copy does as it loads never happens.
+   */
+  const unusedCopies = (): void => {
+    const code = new Set(files.filter((r) => r.status !== "skipped" && CODE.test(r.file)).map((r) => r.file));
+    const loaded = new Set([...code].filter((f) => !outside.copies.has(f)));
+    for (const f of auth.config?.modules ?? []) if (code.has(f)) loaded.add(f);
+    for (const f of loaded) for (const spec of loadsOf(outputs.get(f) ?? start(f), f)) {
+      const to = resolveModule(code, f, spec);
+      if (to) loaded.add(to);
+    }
+    for (const f of code) {
+      if (!outside.copies.has(f)) continue;
+      a.findings.push(outside.review(f, loaded.has(f) ? "imported" : "unused"));
+      const sf = loaded.has(f) ? undefined : program.getSourceFile(join(src, f));
+      const kept = sf && ts.createSourceFile(f, outputs.get(f) ?? sf.text, ts.ScriptTarget.ES2022, true).statements.map((st) => st.getText());
+      const effects = sf ? auth.effectsOf(sf).filter((st) => ts.isImportDeclaration(st) || kept!.includes(st.getText())) : [];
+      if (!effects.length) continue;
+      const what = effects.map((st) => `\`${quiet(st)}\` (line ${a.line(st)})`).join(", ");
+      a.find(effects[0]!, "manual", "outside-module", `${what}: what this module does as it loads. Its copy, ${f}, is imported by nothing in the converted app, since what it had of Better Auth is in ember/auth.config.ts, so that would never run. Do it in ember/auth.config.ts${auth.config ? ": a `todo(…)` there makes `ember deploy` refuse until you do, since it may be what restricts who signs in" : ""}`);
+      auth.config?.close(`what ${a.name(sf!.fileName)} does as it loads (${effects.map((st) => `line ${a.line(st)}`).join(", ")})`, "tables");
+    }
+  };
 
   for (const [file, f] of abs) {
     const sf = program.getSourceFile(file);
@@ -242,7 +268,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     }
     const from = outside.copies.get(f);
     const empty = text !== null && !text.trim() && auth.edited(sf) && (!options.inPlace || from !== undefined);
-    if (from !== undefined) a.findings.push(outside.review(f, !empty));
+    if (from !== undefined && empty) a.findings.push(outside.review(f, "empty"));
     if (empty) {
       files.push({ file: f, status: "skipped", changes: {}, note: "only Better Auth's setup: it is in ember/auth.config.ts now", ...(from ? { from } : {}) });
       continue;
@@ -252,6 +278,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     files.push({ file: f, status: text === null && !moved ? "unchanged" : "converted", changes: { ...Object.fromEntries(rw.counts), ...(moved ? { "import paths": 1 } : {}) }, ...(from ? { from } : {}) });
     if (text !== null || moved) outputs.set(f, text ?? sf.text);
   }
+  unusedCopies();
   a.reportBlocked();
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
     outputs.set(f, text);

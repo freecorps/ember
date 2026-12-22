@@ -6,12 +6,16 @@
 import { isReservedAuthTable } from "@freecorps/ember-auth/reserved-tables";
 import ts from "typescript";
 import { keyOf, skipOuter, type Analysis } from "./analyze.ts";
-import { literalsOf } from "./auth-config.ts";
+import { literalsOf, returned } from "./auth-config.ts";
 
 /** The tables of `defineSchema(...)` in the app's schema.ts, by the node that names each. */
 function tablesOf(a: Analysis): Map<string, ts.Node> {
   const out = new Map<string, ts.Node>();
   const read = (e: ts.Expression, depth: number): void => {
+    // `...billingTables()`: what the function returns.
+    const x = skipOuter(e);
+    const made = ts.isCallExpression(x) && depth < 8 ? a.functionOf(x.expression) : undefined;
+    if (made) for (const r of returned(made)) read(r, depth + 1);
     for (const o of (depth < 8 && literalsOf(a, e, ts.isObjectLiteralExpression)) || []) {
       for (const p of o.properties) {
         const name = keyOf(p.name);
@@ -27,6 +31,10 @@ function tablesOf(a: Analysis): Map<string, ts.Node> {
       ts.forEachChild(n, visit);
     };
     visit(sf);
+    // `export { default } from "../backend/schema"`: the module that has it.
+    const s = a.checker.getSymbolAtLocation(sf)?.exports?.get(ts.InternalSymbolName.Default);
+    const d = s && s.flags & ts.SymbolFlags.Alias ? a.checker.getAliasedSymbol(s).declarations?.[0] : undefined;
+    if (d && d.getSourceFile() !== sf && a.files.has(d.getSourceFile().fileName)) visit(d.getSourceFile());
   }
   return out;
 }
