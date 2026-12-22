@@ -1,0 +1,435 @@
+import { describe, expect, expectTypeOf, test } from "vitest";
+import { createNodeSqliteDriver } from "../src/testing.ts";
+import {
+  anyComponents as components,
+  composeApp,
+  createEngine,
+  defineApp,
+  defineComponent,
+  defineSchema,
+  defineTable,
+  defineTriggers,
+  defineTxnState,
+  internalMutationGeneric,
+  mutationGeneric,
+  queryGeneric,
+  trigger,
+  v,
+  type AnyRegisteredFunction,
+  type Change,
+  type DataModelFromSchema,
+  type DefineTriggers,
+  type DefineTxnState,
+  type Limits,
+  type TxnStateSlot,
+} from "../src/index.ts";
+import type { GenericId as Id } from "@freecorps/ember-values";
+
+// A library: loans of books, a search row per book, and totals. What a transaction touched is written out once, at its end.
+const schema = defineSchema({
+  tables: {
+    books: defineTable({ title: v.string() }),
+    loans: defineTable({ bookId: v.string(), who: v.string() }),
+    search: defineTable({ bookId: v.string(), text: v.string() }),
+    totals: defineTable({ n: v.number() }),
+    log: defineTable({ what: v.string() }),
+  },
+  privateSql: { tables: ["notes"], ddl: ["CREATE TABLE IF NOT EXISTS notes (n INTEGER)"] },
+});
+type DM = DataModelFromSchema<typeof schema>;
+// Untyped on purpose: the types have their own test.
+type Ctx = any;
+
+const mutation = (handler: (ctx: Ctx, a: any) => unknown) => internalMutationGeneric({ args: { a: v.optional(v.any()) }, handler: handler as any }) as unknown as AnyRegisteredFunction;
+const insertLoan = mutation((ctx, { a }) => ctx.db.insert("loans", { bookId: a.bookId ?? a, who: a.who ?? "ana" }));
+
+function setup(o: { triggers?: unknown; limits?: Partial<Limits>; functions?: Record<string, unknown> } = {}) {
+  let clock = 1_700_000_000_000;
+  const all = queryGeneric({ args: { table: v.string() }, handler: (ctx: any, { table }: { table: string }) => ctx.db.query(table).collect() });
+  const e = createEngine({
+    schema,
+    functions: { lib: { all, loan: insertLoan, ...o.functions } },
+    driver: createNodeSqliteDriver(),
+    now: () => (clock += 1),
+    ...(o.triggers ? { triggers: o.triggers as Record<string, unknown> } : {}),
+    ...(o.limits ? { limits: o.limits } : {}),
+  });
+  e.migrate();
+  const rows = (table: string) => e.runQuery("lib:all", { table }).value as Array<Record<string, any>>;
+  return { e, rows, log: () => rows("log").map((d) => d.what), run: (handler: (ctx: Ctx, a: any) => unknown, a?: unknown) => e.runMutation(mutation(handler), a === undefined ? {} : { a }) };
+}
+const code = (c: string) => expect.objectContaining({ code: c });
+const say = (ctx: Ctx, what: string) => ctx.db.insert("log", { what });
+
+/** The books a transaction touched, reindexed once each at its end; filled by a trigger. */
+const touched = () =>
+  defineTxnState("touched", {
+    create: () => new Set<string>(),
+    flush: (ctx, ids) => {
+      for (const bookId of ids) ctx.db.insert("search", { bookId, text: `book ${bookId}` });
+    },
+  });
+const fills = (slot: TxnStateSlot<Set<string>>) => ({ loans: (ctx: Ctx, c: Change<any>) => void ctx.txn.get(slot).add((c.newDoc ?? c.oldDoc).bookId) });
+
+describe("defineTxnState", () => {
+  test("one value per transaction: made on first use, shared by the handler, a middleware and triggers, flushed once", () => {
+    let made = 0;
+    const seen: string[][] = [];
+    const slot = defineTxnState("touched", { create: () => (made++, new Set<string>()), flush: (_ctx, ids) => void seen.push([...ids]) });
+    const s = setup({ triggers: fills(slot) });
+    const withSlot = mutationGeneric.use((ctx) => {
+      ctx.txn.get(slot).add("from the middleware");
+      return { onSuccess: () => void ctx.txn.get(slot).add("from onSuccess") };
+    });
+    s.e.runMutation(
+      withSlot({
+        args: {},
+        handler: (ctx) => {
+          ctx.db.insert("loans", { bookId: "b1", who: "ana" });
+          ctx.db.insert("loans", { bookId: "b1", who: "bia" });
+          expect([...ctx.txn.get(slot)]).toEqual(["from the middleware", "b1"]);
+        },
+      }) as unknown as AnyRegisteredFunction,
+    );
+    expect(seen).toEqual([["from the middleware", "b1", "from onSuccess"]]);
+    expect(made).toBe(1);
+    // Not used: not made, not flushed. The next one that uses it starts from nothing.
+    s.run((ctx) => say(ctx, "x"));
+    expect(made).toBe(1);
+    s.e.runMutation("lib:loan", { a: "b2" });
+    expect(seen[1]).toEqual(["b2"]);
+    expect(made).toBe(2);
+  });
+
+  test("a flush's writes are the mutation's: its changes, its jobs, and gone with it when it fails", () => {
+    const slot = touched();
+    const s = setup({ triggers: fills(slot) });
+    const r = s.e.runMutation("lib:loan", { a: "b1" });
+    expect(r.changes.map((c) => c.table).sort()).toEqual(["loans", "search"]);
+    expect(s.rows("search")).toMatchObject([{ bookId: "b1" }]);
+    expect(() =>
+      s.run((ctx) => {
+        ctx.db.insert("loans", { bookId: "b2", who: "ana" });
+        throw new Error("no");
+      }),
+    ).toThrow("no");
+    expect(s.rows("search")).toHaveLength(1);
+    const jobs = defineTxnState("jobs", { create: () => ({}), flush: (ctx) => void (ctx as Ctx).scheduler.runAfter(0, "lib:loan", { a: "b9" }) });
+    expect(s.run((ctx) => void ctx.txn.get(jobs)).scheduled).toHaveLength(1);
+  });
+
+  test("a throw in a flush fails the whole mutation, and in a batch that item alone", () => {
+    const slot = defineTxnState("strict", {
+      create: () => [] as string[],
+      flush: (ctx, ids) => {
+        for (const id of ids) say(ctx, id);
+        if (ids.includes("bad")) throw new Error("cannot index");
+      },
+    });
+    const s = setup({ triggers: { loans: (ctx: Ctx, c: Change<any>) => void ctx.txn.get(slot).push(c.newDoc.bookId) } });
+    expect(() => s.e.runMutation("lib:loan", { a: "bad" })).toThrow("cannot index");
+    expect([s.rows("loans"), s.log()]).toEqual([[], []]);
+    // The batch runs again one by one: each run has new state, and nothing of the first pass stays.
+    const out = s.e.runMutationBatch(["b1", "bad", "b2"].map((a) => ({ name: "lib:loan", args: { a }, ctx: { identity: null } })));
+    expect(out.map((r) => r.ok)).toEqual([true, false, true]);
+    expect([s.rows("loans").map((d) => d.bookId), s.log()]).toEqual([["b1", "b2"], ["b1", "b2"]]);
+  });
+
+  test("slots flush by order, then by name; one without a flush only carries its value", () => {
+    const slot = (name: string, order?: number) => defineTxnState(name, { create: () => name, flush: (ctx, n) => void say(ctx, n), ...(order === undefined ? {} : { order }) });
+    const [last, b, a, first] = [slot("last", 2), slot("b", 1), slot("a", 1), slot("first")];
+    const carried = defineTxnState("carried", { create: () => ({ n: 0 }), order: -1 });
+    const s = setup();
+    s.run((ctx) => {
+      for (const x of [last, b, a, first]) ctx.txn.get(x);
+      ctx.txn.get(carried).n++;
+      expect(ctx.txn.get(carried).n).toBe(1);
+    });
+    expect(s.log()).toEqual(["first", "a", "b", "last"]);
+  });
+
+  test("a flush reads and fills slots of its own order or later; its own starts a new round", () => {
+    const order: string[] = [];
+    const later = defineTxnState("later", { create: () => [] as number[], flush: (_ctx, x) => void order.push(`later ${x}`), order: 5 });
+    const self: TxnStateSlot<number[]> = defineTxnState("self", {
+      create: () => [] as number[],
+      flush: (ctx, x) => {
+        order.push(`self ${x}`);
+        expect(ctx.txn.get(later)).not.toBe(x);
+        ctx.txn.get(later).push(x[0]!);
+        if (x[0]! < 3) ctx.txn.get(self).push(x[0]! + 1);
+      },
+      order: 1,
+    });
+    setup().run((ctx) => void ctx.txn.get(self).push(1));
+    expect(order).toEqual(["self 1", "self 2", "self 3", "later 1,2,3"]);
+  });
+
+  test("a flush that uses a slot whose turn is over throws TxnStateFlushed: directly, through a trigger, and when it had no value", () => {
+    const search = defineTxnState("search", { create: () => new Set<string>(), flush: (ctx) => void say(ctx, "search"), order: 1 });
+    const totals = (then: (ctx: Ctx) => void) => defineTxnState("totals", { create: () => ({}), flush: (ctx) => then(ctx), order: 2 });
+    const direct = totals((ctx) => ctx.txn.get(search).add("late"));
+    const byTrigger = totals((ctx) => ctx.db.insert("loans", { bookId: "late", who: "ana" }));
+    for (const slot of [direct, byTrigger]) {
+      const fresh = setup({ triggers: { loans: (ctx: Ctx) => void ctx.txn.get(search).add("x") } });
+      for (const used of [true, false]) {
+        const run = () => fresh.run((ctx) => { if (used) ctx.txn.get(search); ctx.txn.get(slot); });
+        expect(run).toThrow(code("TxnStateFlushed"));
+        expect(run).toThrow(/totals \(order 2\) used search \(order 1\)/);
+      }
+      expect([fresh.log(), fresh.rows("loans")]).toEqual([[], []]);
+    }
+  });
+
+  test("triggers fire on a flush's writes, and what they fill is flushed too", () => {
+    const slot = defineTxnState("words", { create: () => [] as string[], flush: (ctx, w) => void ctx.db.insert("search", { bookId: "b", text: w.join(" ") }), order: 1 });
+    const count = defineTxnState("count", { create: () => ({ n: 0 }), flush: (ctx, c) => void ctx.db.insert("totals", { n: c.n }), order: 2 });
+    const s = setup({ triggers: { loans: (ctx: Ctx) => void ctx.txn.get(slot).push("w"), search: (ctx: Ctx) => void ctx.txn.get(count).n++ } });
+    s.run((ctx) => { for (const who of ["a", "b"]) ctx.db.insert("loans", { bookId: "b", who }); });
+    expect(s.rows("search")).toMatchObject([{ text: "w w" }]);
+    expect(s.rows("totals")).toMatchObject([{ n: 1 }]);
+  });
+
+  test("a flush that never ends stops at limits.triggerRuns, with or without triggers", () => {
+    const loop: TxnStateSlot<object> = defineTxnState("loop", { create: () => ({}), flush: (ctx) => void ctx.txn.get(loop) });
+    for (const triggers of [undefined, { loans: () => {} }]) {
+      const s = setup({ limits: { triggerRuns: 20 }, ...(triggers ? { triggers } : {}) });
+      expect(() => s.run((ctx) => void ctx.txn.get(loop))).toThrow(code("TriggerLoop"));
+    }
+    // One budget: 3 trigger runs and 1 flush are 4 runs.
+    const slot = touched();
+    const three = (ctx: Ctx) => { for (const bookId of ["1", "2", "3"]) ctx.db.insert("loans", { bookId, who: "a" }); };
+    expect(() => setup({ limits: { triggerRuns: 3 }, triggers: fills(slot) }).run(three)).toThrow(code("TriggerLoop"));
+    expect(() => setup({ limits: { triggerRuns: 4 }, triggers: fills(slot) }).run(three)).not.toThrow();
+  });
+
+  test("a flush has the mutation's write limit, not one of its own", () => {
+    const slot = touched();
+    const s = setup({ limits: { rowsWritten: 3 }, triggers: fills(slot) });
+    expect(() => s.run((ctx) => { for (const bookId of ["1", "2"]) ctx.db.insert("loans", { bookId, who: "a" }); })).toThrow(code("TooManyWrites"));
+    expect(s.rows("loans")).toEqual([]);
+  });
+
+  test("create and flush are synchronous", () => {
+    const s = setup();
+    const flush = defineTxnState("f", { create: () => 1, flush: (async () => {}) as never });
+    const create = defineTxnState("c", { create: async () => 1 });
+    expect(() => s.run((ctx) => void ctx.txn.get(flush))).toThrow(code("AsyncHandler"));
+    expect(() => s.run((ctx) => void ctx.txn.get(create))).toThrow(code("AsyncHandler"));
+  });
+
+  test("what is not a slot, a wrong option, and two slots of one name are refused", () => {
+    const s = setup();
+    for (const x of [undefined, null, {}, "touched"]) expect(() => s.run((ctx) => ctx.txn.get(x))).toThrow(code("InvalidTxnState"));
+    for (const o of [undefined, {}, { create: 1 }, { create: () => 1, flush: 1 }, { create: () => 1, order: Number.NaN }, { create: () => 1, order: "1" }])
+      expect(() => defineTxnState("x", o as never)).toThrow(code("InvalidTxnState"));
+    expect(() => defineTxnState("", { create: () => 1 })).toThrow(code("InvalidTxnState"));
+    const [one, two] = [defineTxnState("same", { create: () => 1 }), defineTxnState("same", { create: () => 2 })];
+    expect(() => s.run((ctx) => void (ctx.txn.get(one), ctx.txn.get(two)))).toThrow(/Two transaction states are named "same"/);
+    // Also when each is used in a mutation of its own.
+    expect(() => s.run((ctx) => ctx.txn.get(two))).toThrow(code("InvalidTxnState"));
+  });
+});
+
+describe("transaction state and what is rolled back", () => {
+  test("a nested ctx.runMutation has its own state, flushed inside its savepoint", () => {
+    const rounds: string[][] = [];
+    const slot = defineTxnState("touched", {
+      create: () => new Set<string>(),
+      flush: (ctx, ids) => { rounds.push([...ids]); say(ctx, [...ids].join()); if (ids.has("bad")) throw new Error("bad flush"); },
+    });
+    const s = setup({ triggers: fills(slot) });
+    s.run((ctx) => {
+      ctx.db.insert("loans", { bookId: "outer", who: "a" });
+      ctx.runMutation("lib:loan", { a: "inner" });
+      // Flushed when it returned: the caller sees its rows, and not its state.
+      expect(ctx.db.query("log").collect().map((d: any) => d.what)).toEqual(["inner"]);
+      expect([...ctx.txn.get(slot)]).toEqual(["outer"]);
+      // One whose flush throws is undone alone, state and all: the caller's is as it was.
+      expect(() => ctx.runMutation("lib:loan", { a: "bad" })).toThrow("bad flush");
+      expect([...ctx.txn.get(slot)]).toEqual(["outer"]);
+    });
+    expect(rounds).toEqual([["inner"], ["bad"], ["outer"]]);
+    expect(s.log()).toEqual(["inner", "outer"]);
+    expect(s.rows("loans").map((d) => d.bookId)).toEqual(["outer", "inner"]);
+  });
+
+  test("a trigger of a nested mutation's write, run by the caller's queue, fills the caller's state: nothing is lost", () => {
+    const slot = touched();
+    const s = setup({
+      triggers: {
+        ...fills(slot),
+        books: (ctx: Ctx, c: Change<any>) => void ctx.runMutation("lib:loan", { a: c.id }),
+      },
+    });
+    const id = s.run((ctx) => ctx.db.insert("books", { title: "t" })).value;
+    expect(s.rows("loans")).toMatchObject([{ bookId: id }]);
+    expect(s.rows("search")).toMatchObject([{ bookId: id }]);
+  });
+
+  test("a slot used in a part that rolled back, its error caught, throws TxnStateRolledBack at its next use or its flush", () => {
+    const slot = touched();
+    const other = defineTxnState("other", { create: () => ({}), flush: (ctx) => void say(ctx, "other") });
+    const triggers = {
+      loans: [fills(slot).loans, (_ctx: Ctx, c: Change<any>) => { if (c.newDoc?.bookId === "bad") throw new Error("refused"); }],
+    };
+    const s = setup({ triggers });
+    const failing: Record<string, (ctx: Ctx) => void> = {
+      "a write whose trigger threw": (ctx) => ctx.db.insert("loans", { bookId: "bad", who: "a" }),
+      "ctx.sql.transaction": (ctx) => ctx.sql.transaction(() => { ctx.db.insert("loans", { bookId: "ok", who: "a" }); throw new Error("no"); }),
+      "a direct use in it": (ctx) => ctx.sql.transaction(() => { ctx.txn.get(slot); throw new Error("no"); }),
+    };
+    for (const [name, fail] of Object.entries(failing)) {
+      for (const before of [true, false]) {
+        for (const again of [true, false]) {
+          const run = () =>
+            s.run((ctx) => {
+              if (before) ctx.db.insert("loans", { bookId: "kept", who: "a" });
+              try { fail(ctx); } catch {}
+              if (again) ctx.txn.get(slot);
+            });
+          expect(run, `${name}, before ${before}, again ${again}`).toThrow(code("TxnStateRolledBack"));
+        }
+      }
+    }
+    expect([s.rows("loans"), s.rows("search")]).toEqual([[], []]);
+    // One not used inside it is as good as before, and a part that did not throw spoils nothing.
+    s.run((ctx) => {
+      ctx.txn.get(other);
+      ctx.db.insert("loans", { bookId: "kept", who: "a" });
+      ctx.sql.transaction(() => ctx.db.insert("loans", { bookId: "fine", who: "a" }));
+      try { ctx.sql.transaction(() => { throw new Error("no"); }); } catch {}
+    });
+    expect(s.log()).toEqual(["other"]);
+    expect(s.rows("search").map((d) => d.bookId)).toEqual(["kept", "fine"]);
+    // The way out the message names: that part in a nested mutation.
+    s.run((ctx) => {
+      ctx.db.insert("loans", { bookId: "mine", who: "a" });
+      try { ctx.runMutation("lib:loan", { a: "bad" }); } catch {}
+    });
+    expect(s.rows("search").map((d) => d.bookId)).toEqual(["kept", "fine", "mine"]);
+  });
+
+  test("ctx.txn does not outlive its mutation, nor a nested mutation's ctx the nested one", () => {
+    const slot = touched();
+    let kept: Ctx;
+    const s = setup({ triggers: fills(slot), functions: { keep: mutation((ctx) => { kept = ctx; }) } });
+    s.run((ctx) => { kept = ctx; });
+    expect(() => kept.txn.get(slot)).toThrow(/ended/);
+    s.run((ctx) => {
+      ctx.runMutation("lib:keep");
+      expect(() => kept.txn.get(slot)).toThrow(code("TxnStateFlushed"));
+      // A write through it stands alone: what its trigger fills is flushed with it.
+      kept.db.insert("loans", { bookId: "late", who: "a" });
+      expect(ctx.db.query("search").collect()).toMatchObject([{ bookId: "late" }]);
+    });
+    expect(s.rows("search")).toHaveLength(1);
+  });
+
+  test("lateCtx (emberTest's async t.run): each late write flushes what its triggers filled", () => {
+    const slot = touched();
+    const s = setup({ triggers: fills(slot) });
+    let late: Ctx;
+    s.e.runMutation(mutation((ctx) => { late = ctx; ctx.db.insert("loans", { bookId: "1", who: "a" }); }), {}, undefined, { lateCtx: () => true });
+    expect(s.rows("search").map((d) => d.bookId)).toEqual(["1"]);
+    late.db.insert("loans", { bookId: "2", who: "a" });
+    expect(s.rows("search").map((d) => d.bookId)).toEqual(["1", "2"]);
+    expect(() => late.txn.get(slot)).toThrow(code("TxnStateFlushed"));
+  });
+
+  test("a component's functions have none; a query has no ctx.txn", () => {
+    const slot = touched();
+    const c = defineComponent({
+      name: "c",
+      schema: defineSchema({ tables: { items: defineTable({ k: v.string() }) } }),
+      functions: { lib: { use: mutationGeneric({ args: {}, handler: (ctx: any) => ctx.txn.get(slot) }) } },
+    });
+    let query: Ctx;
+    const app = composeApp({
+      schema,
+      functions: {
+        f: {
+          use: mutation((ctx) => ctx.runMutation((components as any).c.lib.use)),
+          q: queryGeneric({ args: {}, handler: (ctx: any) => { query = ctx; } }),
+        },
+      },
+      app: defineApp().use(c, { name: "c" }),
+    });
+    const e = createEngine({ schema: app.schema, functions: app.functions, driver: createNodeSqliteDriver() });
+    e.migrate();
+    e.runQuery("f:q");
+    expect("txn" in query).toBe(false);
+    expect(() => e.runMutation("f:use")).toThrow(/ctx\.txn is for the app's own mutations and triggers/);
+  });
+});
+
+describe("trigger(fn, { nested: false })", () => {
+  const cascade = (options?: { nested?: boolean }) => {
+    const seen: string[] = [];
+    const s = setup({
+      triggers: defineTriggers({
+        loans: trigger((ctx: Ctx, c: Change<any>) => {
+          if (c.operation !== "insert") return;
+          ctx.db.insert("log", { what: "a loan" });
+          ctx.db.patch(c.id, { who: "seen" });
+          ctx.runMutation("lib:book", { a: "nested" });
+        }, options),
+        log: () => void seen.push("log"),
+        books: () => void seen.push("books"),
+      }) as never,
+      functions: { book: mutation((ctx, { a }) => ctx.db.insert("books", { title: a })) },
+    });
+    s.e.runMutation("lib:loan", { a: "b" });
+    expect(s.rows("loans")).toMatchObject([{ who: "seen" }]);
+    expect(s.log()).toEqual(["a loan"]);
+    return seen;
+  };
+  test("its own writes fire no triggers; a mutation it runs fires as always", () => {
+    expect(cascade({ nested: false })).toEqual(["books"]);
+    expect(cascade({ nested: true })).toEqual(["log", "books"]);
+    expect(cascade()).toEqual(["log", "books"]);
+  });
+
+  test("the other triggers of the same write are not affected, and it shares their state", () => {
+    const slot = touched();
+    const s = setup({
+      triggers: {
+        loans: [trigger((ctx: Ctx) => { ctx.txn.get(slot).add("quiet"); say(ctx, "1"); }, { nested: false }), (ctx: Ctx) => { ctx.txn.get(slot).add("loud"); say(ctx, "2"); }],
+        log: (ctx: Ctx, c: Change<any>) => void ctx.txn.get(slot).add(`log ${c.newDoc.what}`),
+      },
+    });
+    s.e.runMutation("lib:loan", { a: "b" });
+    expect(s.rows("search").map((d) => d.bookId)).toEqual(["quiet", "loud", "log 2"]);
+  });
+
+  test("a trigger bound to its table keeps the option", async () => {
+    const { isQuietTrigger, resolveTriggers, TRIGGER_BIND } = await import("../src/triggers.ts");
+    const bound = () => undefined;
+    const base = Object.assign(() => undefined, { [TRIGGER_BIND]: () => bound });
+    const r = resolveTriggers(schema.manifest, { loans: [trigger(base, { nested: false }), base] }).get("loans")!;
+    expect(r.map(isQuietTrigger)).toEqual([true, false]);
+    expect(r[1]).toBe(bound);
+    expect(() => trigger(1 as never, { nested: false })).toThrow(code("InvalidTrigger"));
+  });
+});
+
+test("types: the value's type, a flush over the app's tables, a trigger with options typed as without", () => {
+  const define = defineTxnState as unknown as DefineTxnState<DM>;
+  const slot = define("t", {
+    create: () => new Set<Id<"books">>(),
+    flush: (ctx, ids) => {
+      expectTypeOf(ids).toEqualTypeOf<Set<Id<"books">>>();
+      for (const id of ids) expectTypeOf(ctx.db.get(id)!.title).toEqualTypeOf<string>();
+      // @ts-expect-error unknown table
+      if (ids.size > 99) ctx.db.insert("nope", {});
+    },
+  });
+  expectTypeOf(slot).toEqualTypeOf<TxnStateSlot<Set<Id<"books">>>>();
+  (defineTriggers as unknown as DefineTriggers<DM>)({
+    loans: trigger((ctx, change) => {
+      if (change.operation === "insert") expectTypeOf(change.newDoc.who).toEqualTypeOf<string>();
+      expectTypeOf(ctx.txn.get(slot)).toEqualTypeOf<Set<Id<"books">>>();
+    }, { nested: false }),
+    books: [trigger((_ctx, change) => expectTypeOf(change.id).toEqualTypeOf<Id<"books">>(), { nested: false })],
+  });
+});

@@ -11,6 +11,7 @@ import {
   defineSchema,
   defineTable,
   defineTriggers,
+  defineTxnState,
   internalMutation,
   internalQuery,
   mutation,
@@ -613,15 +614,31 @@ const shared = {
 const tallies = {
   add: mutation({ args: { key: v.string(), fail: v.optional(v.boolean()) }, handler: (ctx: M, a: { key: string; fail?: boolean }) => ctx.db.insert("tallied", a) }),
   addLater: mutation({ args: { key: v.string() }, handler: (ctx: M, { key }: { key: string }) => ctx.scheduler.runAfter(0, "tallies:add" as any, { key } as any) }),
+  addAll: mutation({ args: { keys: v.array(v.string()) }, handler: (ctx: M, { keys }: { keys: string[] }) => { for (const key of keys) ctx.db.insert("tallied", { key }); } }),
   addFromAction: action({ args: { key: v.string() }, handler: async (ctx: ActionCtx, { key }: { key: string }) => ctx.runMutation("tallies:add" as any, { key } as any) }),
   get: query({ args: { key: v.string() }, handler: (ctx: Q, { key }: { key: string }) => ctx.db.query("tally").withIndex("by_key", (q: any) => q.eq("key", key)).unique()?.ops ?? [] }),
 };
+
+/**
+ * Keys that start with "txn:" also join a state of their transaction (`defineTxnState`), whose flush writes them once, as
+ * the ops of `txn-log`: several of one mutation are one row write. "txn:bad" makes the flush throw.
+ */
+const talliedKeys = defineTxnState("talliedKeys", {
+  create: () => [] as string[],
+  flush: (ctx, keys) => {
+    const row = ctx.db.query("tally").withIndex("by_key", (q: any) => q.eq("key", "txn-log")).unique();
+    if (row) ctx.db.patch(row._id, { ops: [...row.ops, keys.join()] });
+    else ctx.db.insert("tally", { key: "txn-log", ops: [keys.join()] });
+    if (keys.includes("txn:bad")) throw new Error("flush refused");
+  },
+});
 
 /** `ember/triggers.ts` of the test app: `tally.ops` lists every write of `tallied` rows with that key. */
 export const appTriggers = defineTriggers({
   tallied: (ctx, change) => {
     const doc = (change.newDoc ?? change.oldDoc) as { key: string; fail?: boolean };
     if (change.newDoc && doc.fail) throw new Error("trigger refused");
+    if (doc.key.startsWith("txn:")) ctx.txn.get(talliedKeys).push(doc.key);
     const row = ctx.db.query("tally").withIndex("by_key", (q: any) => q.eq("key", doc.key)).unique();
     if (row) ctx.db.patch(row._id, { ops: [...row.ops, change.operation] });
     else ctx.db.insert("tally", { key: doc.key, ops: [change.operation] });

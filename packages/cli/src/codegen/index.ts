@@ -605,8 +605,10 @@ export {
   httpActionGeneric as httpAction,
   anyComponents as components,
   defineTriggers,
+  defineTxnState,
   dueArgs,
   fromAuth,
+  trigger,
 } from "@freecorps/ember-server";
 `;
 /** The part of server.js that does not depend on the app (the env declaration comes last). */
@@ -628,6 +630,7 @@ import type {
   ActionCtx as GenericActionCtx,
   DataModelFromSchema,
   DefineTriggers,
+  DefineTxnState,
   DueArgsBuilder,
   Change as GenericChange,
   FromAuth,
@@ -677,6 +680,13 @@ export declare const httpAction: HttpActionBuilder<DataModel, EnvCtx, Claims>;
  * mutation's transaction after every write of a row of its table (contracts.md "Triggers").
  */
 export declare const defineTriggers: DefineTriggers<DataModel>;
+/** \`trigger(fn, { nested: false })\` in ember/triggers.ts: what this trigger writes fires no triggers. */
+export { trigger } from "@freecorps/ember-server";
+/**
+ * State of one transaction: \`const touched = defineTxnState("touched", { create: () => new Set<string>(), flush: (ctx, ids) => ... })\`,
+ * then \`ctx.txn.get(touched)\` in mutations and triggers. Flushed before the mutation commits (contracts.md "Transaction state").
+ */
+export declare const defineTxnState: DefineTxnState<DataModel>;
 /**
  * \`args: dueArgs("sessions")\`: the arguments of a \`.due()\` handler of that table (\`{ ids: Id<"sessions">[]; now: number }\`,
  * docs/design/due-indexes.md §2.2). Codegen checks that every handler named by a \`.due()\` takes exactly these.

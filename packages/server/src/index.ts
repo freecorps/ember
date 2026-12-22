@@ -92,6 +92,7 @@ export {
 export { errorCodesOf, isLazyFunction, lazyActions, loadFunction, type LazyActionMeta } from "./lazy.ts";
 export * from "./crons.ts";
 export * from "./triggers.ts";
+export { defineTxnState, type DefineTxnState, type TxnState, type TxnStateOptions, type TxnStateSlot } from "./txn.ts";
 export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
 export * from "./channels.ts";

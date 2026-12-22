@@ -63,6 +63,36 @@ describe("codegen: ember/triggers.ts", () => {
     expect(check(project, "ember/triggers.ts")).toEqual(errs);
   });
 
+  it("types defineTxnState, ctx.txn and trigger(fn, options) with the DataModel", async () => {
+    const source = `import { defineTriggers, defineTxnState, mutation, trigger } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
+
+const touched = defineTxnState("touched", {
+  create: () => new Set<Id<"messages">>(),
+  flush: (ctx, ids) => {
+    for (const id of ids) ctx.db.patch(id, { body: "seen" });
+    ctx.db.insert("notATable", {}); // ERR unknown table
+  },
+  order: 1,
+});
+export const add = mutation({ handler: (ctx) => { ctx.txn.get(touched).add(1); } }); // ERR not an id
+export default defineTriggers({
+  messages: trigger((ctx, change) => {
+    ctx.txn.get(touched).add(change.id);
+    const nope: number = change.newDoc?.body; // ERR string is not number
+    void nope;
+  }, { nested: false }),
+});
+`;
+    writeFileSync(join(project.dir, "triggers.ts"), `import { defineTriggers } from "./_generated/server";\nexport default defineTriggers({});\n`);
+    await codegen(project);
+    writeFileSync(join(project.dir, "triggers.ts"), source);
+    expect(check(project, "ember/triggers.ts")).toEqual(source.split("\n").flatMap((l, i) => (l.includes("// ERR") ? [i + 1] : [])));
+    // At run time too: codegen evaluates the file with the generated server.js.
+    writeFileSync(join(project.dir, "triggers.ts"), source.split("\n").filter((l) => !l.includes("// ERR")).join("\n"));
+    await codegen(project);
+  });
+
   it("refuses triggers on tables the app does not have", async () => {
     writeFileSync(join(project.dir, "triggers.ts"), `import { defineTriggers } from "@freecorps/ember-server";\nexport default defineTriggers({ nope: () => {} });\n`);
     await expect(codegen(project)).rejects.toThrow(/ember\/triggers\.ts: .*"nope" is not a table of the app/);

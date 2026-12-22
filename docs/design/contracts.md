@@ -212,10 +212,35 @@ type MigrationReport = { changed: boolean; fromVersion: string | null; toVersion
 - **App tables only.** Any name that is not an app table (unknown, component table `<install>$<table>`, internal `_*`) → `InvalidTrigger` in `ember codegen`, `createEmberWorker`, and `createEngine`. Component writes never fire app triggers (components cannot reach app tables); internal tables (`_jobs`, `_files`, aggregates) do not fire triggers.
 - **When they fire:** after every `insert`/`patch`/`replace`/`delete`/`increment` on app-scoped `ctx.db` **that actually wrote a row**. A no-op `patch`/`replace` writes nothing, emits no `RowChange`, and does not fire (`convex-helpers` fires on every call). Applies to every write going through the engine: client mutations, nested `ctx.runMutation`, scheduled jobs, action `ctx.runMutation`, crons, and dashboard data edits (`_ember:data*`). Does not run in local client mutations (`runLocalMutation`, optimistic or offline): trigger effects arrive with the server result.
 - **Ordering:** each write appends `(trigger, change)` to a per-mutation queue, one entry per trigger on that table, in declared order. The queue drains FIFO before the outermost `ctx.db.*` call returns; a write made inside a trigger only enqueues (no reentrant execution): the next trigger for the same change runs before triggers caused by the first trigger. The handler sees all trigger effects immediately after its write returns.
-- **Context:** that of an app mutation (writable `db`, `auth`, the mutation's `now` and `random`, `scheduler`, `storage`, `runQuery`, `runMutation`, `sql`), in the same transaction. Synchronous: returning a Promise throws `AsyncHandler`.
+- **Context:** that of an app mutation (writable `db`, `auth`, the mutation's `now` and `random`, `scheduler`, `storage`, `runQuery`, `runMutation`, `sql`, `txn`), in the same transaction. Synchronous: returning a Promise throws `AsyncHandler`.
+- **`trigger(fn, { nested: false })`** (from `_generated/server`), in place of the function: what this trigger writes with its own `ctx.db` fires no triggers, on any table. That includes the triggers of `auditTriggers` and an `.e2ee()` table's epoch guard, so use it only for writes none of them must see. The choice is the trigger's, not each write's: to have some writes fire and others not, write two triggers. A `ctx.runMutation` it makes fires triggers as always.
 - **Atomicity:** the outermost write and all triggers it caused run inside a savepoint. A throwing trigger rolls back that write and everything its triggers did (documents, jobs, read cache, queue), propagating the error out of `ctx.db.*`: uncaught, the entire mutation fails; in group commit (`runMutationBatch`), only that item rolls back. A failing nested `ctx.runMutation` rolls back the triggers it enqueued as well.
 - **Limits:** trigger writes count toward `rowsWritten` (8k) and transaction reads, and produce normal `RowChange`s (reactivity, aggregates, external-index outbox, and file refcounts follow the engine's `record()`). At most `limits.triggerRuns` (10,000) executions per mutation; exceeding it throws `TriggerLoop` and nothing is persisted.
 - **Replica tables** (see "Cross-shard replication") support triggers: every change applied by replication fires app triggers inside the delivery transaction (letting an app derive data from a membership change). The trigger can read the replica, but cannot write to it (`ReadOnlyTable`).
+
+### Transaction state (`defineTxnState`, #240)
+
+State one mutation shares between its handler, its `.use()` middlewares and its triggers, written out once at its end:
+
+```ts
+const touched = defineTxnState("touched", {          // from ./_generated/server, in any module of ember/
+  create: () => new Set<Id<"books">>(),
+  flush: (ctx, ids) => { for (const id of ids) reindex(ctx, id); },
+  order: 1,
+});
+// in a trigger, a handler, a middleware or another flush:
+ctx.txn.get(touched).add(change.id);
+```
+
+- **API:** `ctx.txn.get(slot)` returns this transaction's value, made by `create` on the first `get`. `flush` is optional: without it the slot only carries a value. A slot is known by its identity, not its name; two slots of one name used in one shard throw `InvalidTxnState`. `create` and `flush` are synchronous (`AsyncHandler`). A query has no `ctx.txn`; in a component's functions it throws (v1). The ESLint rules treat both functions as a mutation's.
+- **When:** after the handler, its `onSuccess` hooks and the `returns` check, before the mutation's result is built, in the same transaction. A flush gets the ctx a trigger gets. Its writes are the mutation's: the same version, change record and push. They fire triggers. It runs wherever a mutation does (client, job, cron, action, dashboard edit, a replica's delivery), once per mutation of a group commit. The replay of a deduplicated mutation returns the stored result and flushes nothing.
+- **Order:** used slots flush from the lowest `order` (default 0) to the highest, and by name within one. A flush may use its own slot (a new round, with a new value) and slots of the same or a later order. A slot of an earlier order has had its turn: using it throws `TxnStateFlushed`, always, since what it adds would be lost.
+- **Limits:** the mutation's own, shared. Each flush counts as one trigger run (`limits.triggerRuns`, `TriggerLoop`).
+- **A throw** in a flush fails the mutation, with nothing committed; in a group commit, that item alone; in a replica's delivery, the delivery, which is retried.
+- **Nested `ctx.runMutation`** has its own values, flushed inside its savepoint before it returns: a callee that throws takes its values with it, and leaves the caller's as they were. Triggers belong to the call whose queue runs them: those of a mutation run *by a trigger* wait in the outer queue, so they fill the outer call's values.
+- **Any other part that rolls back**, its error caught (`ctx.sql.transaction`, or a `ctx.db` write whose trigger threw): a slot used inside it may describe writes that did not happen, and the engine cannot undo changes to a value of yours. Its next `get`, or its flush, throws `TxnStateRolledBack`. "Used" means a `get` inside that part: do not carry a value into it from outside. Let the error through, or do that part in a nested `ctx.runMutation`.
+- **After the mutation** `ctx.txn` throws, as `ctx.db` does. In `emberTest`'s async `t.run`, whose ctx goes on, `ctx.txn.get` throws after the first `await`, and each later write flushes what its own triggers filled.
+- **Local runs** (optimistic, offline): `get` works and nothing is flushed, as triggers do not run there either.
 
 ## Cross-shard replication (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime`) — PLAN §22
 
