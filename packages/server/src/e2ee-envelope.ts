@@ -79,21 +79,22 @@ export type E2eeEnvelope = {
   fv?: string;
 };
 
-/** `v.*` validator of the envelope's shape (sizes are checked by `isE2eeEnvelope`). */
-export const e2eeEnvelopeValidator = v.object({
-  __e2ee: v.literal(1),
-  alg: v.literal("aes-256-gcm"),
-  scope: v.string().nonempty().max(E2EE_LIMITS.scope),
-  epoch: v.number().int().nonnegative(),
-  wk: v.bytes(),
-  wkm: v.union(v.literal("scope-aes-gcm"), v.literal("hpke-x25519"), v.literal("hpke-x25519-mlkem768")),
-  gid: v.optional(v.string().max(E2EE_LIMITS.gid)),
-  iv: v.bytes(),
-  ct: v.bytes(),
-  kc: v.bytes(),
-  files: v.optional(v.array(v.file()).max(E2EE_LIMITS.files)),
-  fv: v.optional(v.string().max(E2EE_LIMITS.fv)),
-});
+/** `v.*` validator of the envelope's shape (sizes are checked by `isE2eeEnvelope`). Pure: a bundle that never reads it leaves it out. */
+export const e2eeEnvelopeValidator = /* @__PURE__ */ (() =>
+  v.object({
+    __e2ee: v.literal(1),
+    alg: v.literal("aes-256-gcm"),
+    scope: v.string().nonempty().max(E2EE_LIMITS.scope),
+    epoch: v.number().int().nonnegative(),
+    wk: v.bytes(),
+    wkm: v.union(v.literal("scope-aes-gcm"), v.literal("hpke-x25519"), v.literal("hpke-x25519-mlkem768")),
+    gid: v.optional(v.string().max(E2EE_LIMITS.gid)),
+    iv: v.bytes(),
+    ct: v.bytes(),
+    kc: v.bytes(),
+    files: v.optional(v.array(v.file()).max(E2EE_LIMITS.files)),
+    fv: v.optional(v.string().max(E2EE_LIMITS.fv)),
+  }))();
 
 // Compile-time check that the validator and the type agree.
 type _Check = [Infer<typeof e2eeEnvelopeValidator>] extends [E2eeEnvelope] ? ([E2eeEnvelope] extends [Infer<typeof e2eeEnvelopeValidator>] ? true : never) : never;

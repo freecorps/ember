@@ -28,7 +28,23 @@ export interface FunctionTypeInfo {
   source: { file: string; line: number; character: number } | null;
   /** Why the return type is not useful (`any`, `unknown`), for warnings. */
   problem?: string;
+  /** TypeScript itself crashed on this function (`isTypeScriptCrash`): on its return type, or on the errors it throws. */
+  crash?: { returns?: string; errors?: string };
 }
+
+/**
+ * TypeScript threw instead of answering: `Debug Failure. ...` (an assertion of the compiler), or another exception
+ * raised in its own code (a stack overflow in the checker). Not an error in the app, and not one of codegen's either:
+ * anything else is rethrown.
+ */
+export function isTypeScriptCrash(e: unknown): e is Error {
+  if (!(e instanceof Error)) return false;
+  if (e.message.startsWith("Debug Failure")) return true;
+  const top = String(e.stack ?? "").split("\n").find((l) => /^\s+at /.test(l));
+  return !!top && /[\\/]typescript[\\/]lib[\\/]/.test(top);
+}
+/** A crash as a warning quotes it: its first line. */
+const crashText = (e: Error) => `${e.message.startsWith("Debug Failure") ? "" : `${e.name}: `}${e.message.split("\n")[0]!.trim()}`;
 
 export interface NamedType {
   name: string;
@@ -57,7 +73,16 @@ export interface InferResult {
   named: NamedType[];
   /** Modules (paths) whose functions this pass inferred; the others came from the cache. */
   inferred: string[];
+  /** TypeScript crashes no function carries (`FunctionTypeInfo.crash`): on a module as a whole, on the data model. */
+  crashes: string[];
 }
+
+/** Questions the checker crashed on (`Inference.ask`), with what it said: not asked again of the next checker. */
+type Crashes = Map<string, string>;
+/** Checkers one `infer` may start again with, each time some question crashed the last one. */
+const MAX_RESTARTS = 4;
+/** Crashes on one file `diagnostics` goes past before it gives the file up. */
+const MAX_DIAGNOSTIC_CRASHES = 20;
 
 const COMPILER_OPTIONS: ts.CompilerOptions = {
   strict: true,
@@ -178,7 +203,7 @@ export class TypeOracle {
       const hit = this.checked.get(file);
       if (hit && hit.key === key) return hit.diagnostics;
       const sf = program.getSourceFile(file);
-      const diagnostics = sf ? [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)].map((d) => formatDiagnostic(d)) : [];
+      const diagnostics = sf ? diagnosticsOf(program, sf) : [];
       this.checked.set(file, { key, diagnostics });
       return diagnostics;
     });
@@ -235,22 +260,27 @@ export class TypeOracle {
     const probe = resolve(o.generatedDir, "__ember_claims.ts");
     const spec = JSON.stringify(relative(o.generatedDir, o.authConfig).split("\\").join("/").replace(/^(?!\.)/, "./"));
     const virtual = new Map([[probe, `import type config from ${spec};\nimport type { ClaimsOf } from "@freecorps/ember-auth";\nexport type __EmberClaims = ClaimsOf<typeof config>;\n`]]);
+    let result: ClaimsResult;
     const program = ts.createProgram({ rootNames: [probe], options: COMPILER_OPTIONS, host: this.host(virtual), ...(this.claimsProgram ? { oldProgram: this.claimsProgram } : {}) });
     this.claimsProgram = program;
-    const c = program.getTypeChecker();
-    const sf = program.getSourceFile(probe);
-    const errors = sf ? program.getSemanticDiagnostics(sf) : [];
-    const mod = sf && c.getSymbolAtLocation(sf);
-    const alias = mod && c.getExportsOfModule(mod).find((x) => x.getName() === "__EmberClaims");
-    let result: ClaimsResult;
-    if (!alias) result = { problem: "no ClaimsOf in @freecorps/ember-auth" };
-    else if (errors.length) result = { problem: formatDiagnostic(errors[0]!) };
-    else {
-      const t = c.getDeclaredTypeOfSymbol(alias);
-      const printer = new TypePrinter(c, program, o, () => new Map(), true);
-      const text = printer.print(t, "", false);
-      // An `any` anywhere (the printer saw one), not the word in the text (`"read:any"` is a fine literal).
-      result = t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || printer.sawAny ? { problem: `ClaimsOf<typeof config> is \`${text}\`` } : { text };
+    try {
+      const c = program.getTypeChecker();
+      const sf = program.getSourceFile(probe);
+      const errors = sf ? program.getSemanticDiagnostics(sf) : [];
+      const mod = sf && c.getSymbolAtLocation(sf);
+      const alias = mod && c.getExportsOfModule(mod).find((x) => x.getName() === "__EmberClaims");
+      if (!alias) result = { problem: "no ClaimsOf in @freecorps/ember-auth" };
+      else if (errors.length) result = { problem: formatDiagnostic(errors[0]!) };
+      else {
+        const t = c.getDeclaredTypeOfSymbol(alias);
+        const printer = new TypePrinter(c, program, o, () => new Map(), true);
+        const text = printer.print(t, "", false);
+        // An `any` anywhere (the printer saw one), not the word in the text (`"read:any"` is a fine literal).
+        result = t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) || printer.sawAny ? { problem: `ClaimsOf<typeof config> is \`${text}\`` } : { text };
+      }
+    } catch (e) {
+      if (!isTypeScriptCrash(e)) throw e;
+      result = { problem: `TypeScript itself crashed on them: ${crashText(e)}` };
     }
     if (!("text" in result)) {
       // Nor its program: reused, it would keep a module resolution that failed (the file is there now).
@@ -282,17 +312,47 @@ export class TypeOracle {
     const docsFile = resolve(o.generatedDir, "__ember_docs.ts");
     virtual.set(docsFile, DOCS_PROBE);
     const rootNames = [...o.modules.map((m) => m.file), docsFile];
-    // Only its program and reference graph are used: its own diagnostics bookkeeping (declaration emits to compare
-    // signatures) costs more than it saves here, where a module's results depend on its imports' bodies too (errors).
-    const builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
-    this.builder = builder;
     const present = new Set(o.modules.map((m) => m.file));
     for (const f of this.modules.keys()) if (!present.has(f)) this.modules.delete(f);
-    const inference = new Inference(builder.getProgram(), o, builder, this.modules);
-    const result = inference.run();
-    this.last = inference.keys;
-    return result;
+    const crashes: Crashes = new Map();
+    for (let restarts = 0; ; restarts++) {
+      // Only its program and reference graph are used: its own diagnostics bookkeeping (declaration emits to compare
+      // signatures) costs more than it saves here, where a module's results depend on its imports' bodies too (errors).
+      const builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
+      this.builder = builder;
+      const inference = new Inference(builder.getProgram(), o, builder, this.modules, crashes, restarts === MAX_RESTARTS);
+      const result = inference.run();
+      this.last = inference.keys;
+      // A checker that threw half way through a question may answer the next ones wrongly (it keeps what it was
+      // resolving): the pass runs again on a new one, without the questions that crashed. Files are not parsed again.
+      // The last one stops at its first crash instead: what it was not asked is told as a crash is, function by function.
+      if (!inference.crashed) return result;
+      if (restarts === MAX_RESTARTS) {
+        // `diagnostics()` checks the files with this builder's checker: not with one that crashed.
+        this.builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
+        return result;
+      }
+    }
   }
+}
+
+/**
+ * The syntax and type errors of a file. When TypeScript crashes on it, asking again goes on past the node it crashed on
+ * (which it has marked as resolved), so the file's other errors are still listed, after a line that says what happened.
+ */
+function diagnosticsOf(program: ts.Program, sf: ts.SourceFile): string[] {
+  const crashes = new Set<string>();
+  const done = (semantic: readonly ts.Diagnostic[]) => [...crashes, ...[...program.getSyntacticDiagnostics(sf), ...semantic].map((d) => formatDiagnostic(d))];
+  for (let i = 0; i < MAX_DIAGNOSTIC_CRASHES; i++) {
+    try {
+      return done(program.getSemanticDiagnostics(sf));
+    } catch (e) {
+      if (!isTypeScriptCrash(e)) throw e;
+      crashes.add(`${sf.fileName}: TypeScript itself crashed while checking this file (${crashText(e)}): an error at that place is not listed`);
+    }
+  }
+  crashes.add(`${sf.fileName}: TypeScript keeps crashing on this file: its type errors are not listed (run \`tsc\`)`);
+  return done([]);
 }
 
 /** `sf` (a module) declares into the global scope or into another module. */
@@ -328,7 +388,14 @@ class Inference {
   private readonly sharedKey: string;
   /** Each module's dependency key (its diagnostics depend on nothing else). */
   readonly keys: Array<{ file: string; key: string }> = [];
-  constructor(program: ts.Program, o: InferOptions, builder: ts.SemanticDiagnosticsBuilderProgram, cache: Map<string, ModuleCache>) {
+  /** A question crashed this checker: nothing it says from then on is cached, and `infer` starts again. */
+  crashed = false;
+  private readonly crashes: Crashes;
+  /** No other checker comes after this one (`MAX_RESTARTS`): once it crashes, nothing more is asked of it. */
+  private readonly last: boolean;
+  constructor(program: ts.Program, o: InferOptions, builder: ts.SemanticDiagnosticsBuilderProgram, cache: Map<string, ModuleCache>, crashes: Crashes, last: boolean) {
+    this.crashes = crashes;
+    this.last = last;
     this.program = program;
     this.o = o;
     this.builder = builder;
@@ -355,9 +422,31 @@ class Inference {
       .join(",");
   }
 
+  /**
+   * `ask()`, or undefined and why when TypeScript crashes on it (`question` names it; one known to crash is not asked).
+   * Any other exception is codegen's own and goes through.
+   */
+  private ask<T>(question: string, ask: () => T): { value: T } | { crash: string } {
+    const known = this.crashes.get(question);
+    if (known !== undefined) return { crash: known };
+    if (this.last && this.crashed) return { crash: `not asked: it had crashed on ${this.crashes.size} other questions` };
+    try {
+      return { value: ask() };
+    } catch (e) {
+      if (!isTypeScriptCrash(e)) throw e;
+      this.crashed = true;
+      const crash = crashText(e);
+      this.crashes.set(question, crash);
+      return { crash };
+    }
+  }
+
   run(): InferResult {
     const functions = new Map<string, FunctionTypeInfo>();
     const inferred: string[] = [];
+    const crashes: string[] = [];
+    // Asked once, by the first module that is not in the cache: before anything of this pass could crash.
+    let docs: { value: unknown } | { crash: string } | undefined;
     for (const m of this.o.modules) {
       const sf = this.program.getSourceFile(m.file);
       if (!sf) {
@@ -376,13 +465,22 @@ class Inference {
         continue;
       }
       inferred.push(m.path);
-      this.printer.docs();
+      if (!docs) {
+        docs = this.ask("docs", () => this.printer.docs());
+        if ("crash" in docs) this.printer.withoutDocs();
+        if ("crash" in docs) crashes.push(`TypeScript itself crashed on the data model (${docs.crash}): the documents functions return are printed as objects, not as Doc<"table">`);
+      }
       const mark = this.printer.mark();
-      const own = this.inferModule(m, sf);
+      const asking = this.ask(`module ${m.path}`, () => this.inferModule(m, sf));
+      if ("crash" in asking) crashes.push(`${relative(dirname(this.o.projectDir), m.file).split("\\").join("/")}: TypeScript itself crashed on this module (${asking.crash}): the return types of its functions are \`unknown\`; add \`returns:\` validators`);
+      const own = "value" in asking ? asking.value : asked.map((n): [string, FunctionTypeInfo] => [n, { returns: "unknown", errors: [], doc: [], source: null }]);
       for (const [name, info] of own) functions.set(name, info);
-      this.cache.set(m.file, { key, before, functions: own, named: this.printer.since(mark) });
+      // A crash of the module or of the data model (every module's documents) is told by the pass, not by a function: a
+      // cached module would not repeat it. Another module's crash says nothing about this one, on a checker without any.
+      if (!this.crashed && !("crash" in docs) && !("crash" in asking)) this.cache.set(m.file, { key, before, functions: own, named: this.printer.since(mark) });
+      else this.cache.delete(m.file);
     }
-    return { functions, named: this.printer.namedTypes(), inferred };
+    return { functions, named: this.printer.namedTypes(), inferred, crashes };
   }
 
   private inferModule(m: { path: string; file: string }, sf: ts.SourceFile): Array<[string, FunctionTypeInfo]> {
@@ -403,18 +501,23 @@ class Inference {
         info.source = { file: at.getSourceFile().fileName, line: pos.line, character: pos.character };
       }
       if (this.o.inferReturns.has(name)) {
-        const t = c.getTypeOfSymbolAtLocation(sym, sf);
-        const ret = registeredReturnType(c, t);
-        info.returns = ret ? this.printer.print(ret, "", true) : "unknown";
-        if (ret && ret.flags & ts.TypeFlags.Any) info.problem = "is `any`";
+        const asked = this.ask(`returns ${name}`, () => {
+          const ret = registeredReturnType(c, c.getTypeOfSymbolAtLocation(sym, sf));
+          return { ret, text: ret ? this.printer.print(ret, "", true) : "unknown" };
+        });
+        const ret = "value" in asked ? asked.value.ret : undefined;
+        info.returns = "value" in asked ? asked.value.text : "unknown";
+        if ("crash" in asked) info.crash = { returns: asked.crash };
+        else if (ret && ret.flags & ts.TypeFlags.Any) info.problem = "is `any`";
         else if (/\bany\b/.test(info.returns)) info.problem = "contains `any`";
         else if (info.returns === "unknown") info.problem = "could not be inferred (`unknown`)";
       }
-      const handlers = decl ? handlersOf(c, decl) : [];
-      if (handlers.length) {
+      const walked = this.ask(`errors ${name}`, () => {
         const walker = new ErrorWalker(c, this.o.projectDir);
-        info.errors = [...new Set(handlers.flatMap((h) => [...walker.errorsOf(h)]))].sort();
-      }
+        return [...new Set((decl ? handlersOf(c, decl) : []).flatMap((h) => [...walker.errorsOf(h)]))].sort();
+      });
+      if ("value" in walked) info.errors = walked.value;
+      else info.crash = { ...info.crash, errors: walked.crash };
       out.push([name, info]);
     }
     return out;
@@ -712,6 +815,11 @@ class TypePrinter {
   /** The document type of each table (resolved on first use: a pass that infers nothing does not check the schema). */
   docs(): Map<string, ts.Type> {
     return (this.docsCache ??= this.docsOf());
+  }
+
+  /** No document types (the data model could not be read): documents print structurally. */
+  withoutDocs() {
+    this.docsCache = new Map();
   }
 
   namedTypes(): NamedType[] {

@@ -37,20 +37,25 @@ describe("codegen", () => {
 
   it("a plugin that fails without the missing option: the error names the option, and keeps the plugin's", async () => {
     const plugin = `const vault = (o: { key: string }) => ({ id: "vault", key: o.key.toUpperCase() }) as never;\n`;
-    for (const text of [`${plugin}export default defineAuth({ plugins: [vault({ key: todo("vault's key (auth.ts:9)") })] });\n`, `${plugin}export default defineAuth(() => ({ plugins: [vault({ key: todo("vault's key (auth.ts:9)") })] }));\n`]) {
+    // An error of the module scope has its line (#245); the function form is called after the evaluation, and has none.
+    for (const [at, text] of [
+      [/^ember\/auth\.config\.ts:3:\d+: Cannot read prop/, `${plugin}export default defineAuth({ plugins: [vault({ key: todo("vault's key (auth.ts:9)") })] });\n`],
+      [/^Cannot read prop/, `${plugin}export default defineAuth(() => ({ plugins: [vault({ key: todo("vault's key (auth.ts:9)") })] }));\n`],
+    ] as const) {
       const e = await codegen(app(text)).then(() => null, (x: Error) => x);
-      expect(e?.message).toMatch(/^Cannot read prop.*toUpperCase.*\nThis may be because ember\/auth\.config\.ts is missing:\n {2}- vault's key \(auth\.ts:9\)$/);
+      expect(e?.message).toMatch(at);
+      expect(e?.message).toMatch(/toUpperCase.*\nThis may be because ember\/auth\.config\.ts is missing:\n {2}- vault's key \(auth\.ts:9\)$/);
       expect((e?.cause as Error).message).toMatch(/toUpperCase/);
     }
     // Only when read later, as the tables are made.
     const later = `const vault = (o: { fields: string[] }) => ({ id: "vault", get schema() { return { vault: { fields: Object.fromEntries(o.fields.map((f) => [f, { type: "string" }])) } }; } }) as never;\n`;
     await expect(codegen(app(`${later}export default defineAuth({ plugins: [vault({ fields: todo("vault's fields (auth.ts:9)") })] });\n`))).rejects.toThrow(/'map'\)\nThis may be because ember\/auth\.config\.ts is missing:\n {2}- vault's fields/);
     // Nothing missing: the error is the plugin's own.
-    await expect(codegen(app(`${plugin}export default defineAuth({ plugins: [vault({} as never)] });\n`))).rejects.toThrow(/^Cannot read prop/);
+    await expect(codegen(app(`${plugin}export default defineAuth({ plugins: [vault({} as never)] });\n`))).rejects.toThrow(/^ember\/auth\.config\.ts:3:\d+: Cannot read prop/);
   }, 60_000);
 
   it("an error of another file leads, with what is missing after it", async () => {
-    await expect(codegen(app(VALUE, { "boom.ts": 'throw new Error("boom.ts is broken");\nexport {};\n' }))).rejects.toThrow(/^boom\.ts is broken\nThis may be because ember\/auth\.config\.ts is missing:\n {2}- emailAndPassword/);
+    await expect(codegen(app(VALUE, { "boom.ts": 'throw new Error("boom.ts is broken");\nexport {};\n' }))).rejects.toThrow(/^ember\/boom\.ts:1:7: boom\.ts is broken\nThis may be because ember\/auth\.config\.ts is missing:\n {2}- emailAndPassword/);
   }, 60_000);
 
   it("two plugins missing under one text are one warning, not a plugin listed twice", async () => {
