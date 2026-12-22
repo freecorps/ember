@@ -10,7 +10,7 @@
 
 import { posix } from "node:path";
 import ts from "typescript";
-import { isAsync, isFnNode, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { Edits } from "./edits.ts";
 
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
@@ -127,7 +127,7 @@ function variablesOf(sf: ts.SourceFile): { names: Set<string>; why?: string } {
     else names.add(r.name);
   };
   const visit = (n: ts.Node): void => {
-    if (why || ts.isImportDeclaration(n) || ts.isTypeNode(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
+    if (why || ts.isImportDeclaration(n) || isTypeOnly(n) || ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n)) return;
     if (ts.isMetaProperty(n)) return bad(n);
     if (ts.isPropertyAccessExpression(n) && n.name.text === "env" && ts.isIdentifier(n.expression) && n.expression.text === "process") return read(n);
     const key = ts.isIdentifier(n) && (n.parent as { name?: ts.Node }).name === n && !ts.isShorthandPropertyAssignment(n.parent) && !ts.isExportSpecifier(n.parent);
@@ -555,7 +555,7 @@ export class AuthConfigWriter {
     const visit = (x: ts.Node): void => {
       if (why || this.out.has(x)) return;
       if (ts.isMetaProperty(x)) why = `\`${x.getText(this.sf)}\``;
-      if (ts.isTypeNode(x)) return; // types are checked by tsc, and dropped with what holds them
+      if (isTypeOnly(x)) return; // types are checked by tsc, and dropped with what holds them
       if (ts.isIdentifier(x) && this.isReference(x)) why = this.refBlocked(x, n, need, seen);
       ts.forEachChild(x, visit);
     };

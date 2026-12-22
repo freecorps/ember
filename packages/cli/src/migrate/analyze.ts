@@ -233,10 +233,14 @@ export const keyOf = (name: ts.Node | undefined): string | undefined => {
   return name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) ? name.text : undefined;
 };
 const propName = (p: ts.ObjectLiteralElementLike): string | undefined => keyOf(p.name);
+/** A node that is only a type: `class A extends make(x)` has an expression there, which runs. */
+export function isTypeOnly(n: ts.Node): boolean {
+  return ts.isTypeNode(n) && !(ts.isExpressionWithTypeArguments(n) && ts.isHeritageClause(n.parent) && n.parent.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(n.parent.parent));
+}
 /** Inside a type (`typeof f`, an annotation): a reference that names a declaration, never calls it. */
 function inType(n: ts.Node): boolean {
   for (let p: ts.Node | undefined = n.parent; p && !ts.isSourceFile(p); p = p.parent) {
-    if (ts.isTypeNode(p)) return true;
+    if (isTypeOnly(p)) return true;
     if (ts.isStatement(p) || isFnNode(p)) return false;
   }
   return false;

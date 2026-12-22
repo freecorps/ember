@@ -26,7 +26,7 @@
 import { posix } from "node:path";
 import { authCommandRoute, placedBy, type AuthAdminReadModelName, type AuthCommandModelName, type AuthCommandOp, type AuthCommandWhere } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isFnNode, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
+import { isFnNode, isTypeOnly, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
 import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, plainModule, resolveModule, returned, type AuthConfigResult } from "./auth-config.ts";
 import { authFields, declaredFields, TENANT_MODELS, type AuthFields } from "./auth-fields.ts";
@@ -1099,8 +1099,6 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       });
     }
   }
-
-  /** `createAuthOptions`, `createAuth`: removed, or bound to `notConverted` while something still names them. */
   /** A function that runs Better Auth itself: one thing to port, whatever it does around it. */
   private planRunners(): void {
     for (const [fn, use] of this.runners) {
@@ -1112,6 +1110,8 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         : `${who} makes a Better Auth of its own and calls it (\`${norm(use, 60)}\`). Better Auth's server API runs in the Auth Durable Object: read and write its rows from an action with \`ctx.authAdmin.<model>\`, or call the endpoint from the client (\`authClient\`). It throws there until you port it`);
     }
   }
+
+  /** `createAuthOptions`, `createAuth`: removed, or bound to `notConverted` while something still names them. */
   private planOwn(): void {
     for (const fn of this.own) {
       const decl: ts.Declaration | undefined = ts.isFunctionDeclaration(fn) ? fn : ts.isVariableDeclaration(this.up(fn)) ? (this.up(fn) as ts.VariableDeclaration) : undefined;
@@ -1244,7 +1244,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       if (!names.size) return;
       for (const sf of this.sources) {
         const visit = (n: ts.Node): void => {
-          if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isExportAssignment(n) || ts.isTypeNode(n) || (isFnNode(n) && this.own.has(n))) return;
+          if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isExportAssignment(n) || isTypeOnly(n) || (isFnNode(n) && this.own.has(n))) return;
           if (ts.isIdentifier(n) && names.has(n.text) && !done.has(n) && this.isUse(n)) {
             const name = this.placeholderOf(n);
             if (name !== undefined && !this.gone(n)) {
@@ -1677,7 +1677,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const uses = new Map<ts.Node, Array<{ node: ts.Node; later: boolean }>>();
       const add = (to: FnNode | undefined, node: ts.Node, later: boolean) => void (to && uses.set(to, [...(uses.get(to) ?? []), { node, later }]));
       const visit = (n: ts.Node): void => {
-        if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || ts.isTypeNode(n)) return;
+        if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || isTypeOnly(n)) return;
         if (ts.isCallExpression(n)) {
           const run = this.runs(n);
           if (run) add(this.registered(run.ref), n, run.later);

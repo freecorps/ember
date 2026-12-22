@@ -158,6 +158,7 @@ describe("a module of the options that reads the environment", () => {
     ["a computed name", 'const read = (n: string) => process.env[n];\nexport const closed = () => read("SIGN_UPS") !== "open";\n', /`process\.env\[n\]`/],
     ["the whole object", 'const { SIGN_UPS } = process.env;\nexport const closed = () => SIGN_UPS !== "open";\n', /process\.env/],
     ["the module-level env handed on", 'import { env } from "../_generated/server";\nconst read = (e: { SIGN_UPS?: string }) => e.SIGN_UPS;\nexport const closed = () => read(env as never) !== "open";\n', /`env as never`/],
+    ["read in a class's extends", 'const make = (mode?: string) => class { open = mode === "test"; };\nclass Gate extends make(process.env.NODE_ENV) {}\nexport const closed = () => !new Gate().open;\n', /NODE_ENV/],
     ["re-exported", 'import { env } from "../_generated/server";\nexport { env };\nexport const closed = () => false;\n', /`env` \(line 2\)/],
     ["written", 'process.env.SIGN_UPS ??= "closed";\nexport const closed = () => process.env.SIGN_UPS !== "open";\n', /process\.env\.SIGN_UPS/],
     ["another part of process", 'export const closed = () => process.argv.length > 9;\n', /`process\.argv`/],
