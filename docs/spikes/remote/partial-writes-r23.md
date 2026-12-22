@@ -96,15 +96,18 @@ between the guard's two writes.
 
 - **The earlier transaction of the turn (`by`)** is kept with `order`, `tx` and the bookmarks, and lost with the guards, whose
   rollback takes everything since the last `sync()`, as a CPU kill does. With `tx` it is kept even after the CPU kill, because
-  starting an asynchronous transaction first commits what came before. What was synced, and the alarm, stayed in all 345.
+  starting an asynchronous transaction first commits what came before. What was synced stayed in all 345, and the
+  alarm in all 45 repeats that set one.
 - **Time back.** From the kill's answer to the first good read: medians of 311 to 345 ms for requests, the same with and
   without a guard. In an alarm, 2.3 to 2.8 s, counted from half a second after the alarm's time and including the kill itself.
 - **The restore** took 700 ms at the median (614 to 1,046, 45 restores) from the request to the first good read.
 - **Reading a bookmark:** p50 0 ms, p95 0 ms with nothing pending; p50 0 ms, p95 1 ms, at most 4 ms, right after an unsynced
   write (150 each). `sync()` after the same write: p50 7 ms, p95 18 ms.
-- **Eight other failed invocations** are in the tail (5 `exception`, 3 `exceededMemory`), dated 0.10 to 0.15 s after a repeat began,
-  which is its preparation call. Every preparation had answered at the first try, and each outcome is that of the repeat's own
-  kill, so we read them as preparation calls still open in the platform when the kill came. No rule depends on them.
+- **The tail's other failed invocations** (`otherDeaths` in the evidence) are 53. 45 are `aborted`: the restores' own `abort()`,
+  as intended; the script has since been changed to count those apart. The other eight (5 `exception`, 3 `exceededMemory`) are
+  dated 0.10 to 0.15 s after a repeat began, which is its preparation call. Every preparation had answered at the first try, and
+  each outcome is that of the repeat's own kill, so we read them as preparation calls still open in the platform when the kill
+  came. No rule depends on them.
 
 **Cost per commit** (200 commits per run, five runs each):
 
@@ -117,10 +120,11 @@ between the guard's two writes.
 | `storage.transaction()` | 2 | 74, 152, 39, 44, 12 |
 
 The times are mostly the final `sync()`. They show no cost of the guards at this size, and a higher one for `storage.transaction()`;
-five runs are too few for more.
+five runs are too few for more. The rows are this Worker's, not Ember's.
 
 **What this does not show:** that the reading of the source above is the cause, only that three predictions from it came true;
 other regions, dates, plans or compatibility dates (one Worker, date 2026-10-01, one day); or anything inside Ember.
+`fkring` was not killed in an alarm or in a nested transaction.
 
 ### Cleanup
 

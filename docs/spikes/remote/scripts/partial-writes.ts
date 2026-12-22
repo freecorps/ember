@@ -227,6 +227,7 @@ async function setup() {
         if (e.entrypoint !== "Probe") return;
         const line = (e.logs ?? []).flatMap((l) => l.message).find((m): m is string => typeof m === "string" && m.startsWith("r23 dying "));
         if (line) tail.set(line.slice(10), e.outcome ?? "");
+        else if (e.outcome === "aborted") ev.intendedAborts = (ev.intendedAborts ?? 0) + 1; // the restores' own abort()
         else if (e.outcome !== "ok") (ev.otherDeaths ??= []).push({ t: e.eventTimestamp, outcome: e.outcome });
       },
     }).catch(failed);
