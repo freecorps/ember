@@ -7,6 +7,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
+import { load, runConvex, runEmber } from "./convex-sim.ts";
 import { TMP } from "./helpers.ts";
 
 const HEAD = `import { query, mutation, type QueryCtx, type MutationCtx } from "./_generated/server";
@@ -71,18 +72,48 @@ describe("a. a held promise tested for whether it was started", () => {
   });
 
   it.each([
-    ["the result can be undefined", "    const p = id ? maybe(ctx, id) : null;\n    return p ? await p : 0;", "its type includes `undefined`"],
-    ["the result has no known type", "    const p = id ? loose(ctx, id) : null;\n    return p ? await p : 0;", "its type is not known"],
     ["it starts as something else", '    const p = id ? item(ctx, id) : "";\n    return p ? await p : 0;', "is not a plain `null` or `undefined`"],
-    ["it starts as null and as undefined", "    const p = id ? item(ctx, id) : ids.length ? null : undefined;\n    return p ? await p : 0;", "as `null` in one place and as `undefined` in another"],
     ["it starts as the left side of &&", "    const p = ids.length > 0 && item(ctx, id);\n    return p ? await p : 0;", "is not a plain `null` or `undefined`"],
     ["tested under another name", "    const p = id ? item(ctx, id) : null;\n    const q = p;\n    return q ? await q : 0;", "it has another name"],
-    ["a test for the empty value it never holds", "    const p = id ? item(ctx, id) : null;\n    return p === undefined ? 0 : await p;", "an empty value it never holds"],
+    ["a box would hide `.then`", "    const p = id ? maybe(ctx, id) : null;\n    return p ? await p.then((d) => d?.name) : 0;", "its type includes `undefined`"],
   ])("negative: %s: manual, naming the replacement", (_, body, why) => {
     const { why: message, handler } = run("query", body, "async function maybe(ctx: QueryCtx, id: Id<\"items\">): Promise<Item | undefined> {\n  return (await ctx.db.get(id)) ?? undefined;\n}\nasync function loose(ctx: QueryCtx, id: Id<\"items\">): Promise<any> {\n  return await ctx.db.get(id);\n}\n");
     expect(handler).toContain(kept(body));
     expect(message).toContain(why);
     expect(message).toContain("Test what decides whether to load it instead, or start it as `undefined` and compare with `=== undefined`");
+  });
+
+  const LOADS = `async function maybe(ctx: QueryCtx, id: Id<"items">): Promise<Item | undefined> {
+  return (await ctx.db.get(id)) ?? undefined;
+}
+async function given(ctx: QueryCtx, id: Id<"items">): Promise<any> {
+  const d = await ctx.db.get(id);
+  if (!d) return null;
+  return d.name === "none" ? null : { name: d.name };
+}
+async function loose(ctx: QueryCtx, id: Id<"items">): Promise<any> {
+  const d = await ctx.db.get(id);
+  return d && d.name;
+}
+`;
+  it.each<[string, string, string]>([
+    ["no type, but its function returns an object or null", "    const p = ids.length ? given(ctx, id) : null;\n    return p ? await p : 0;", "    const p = ids.length ? given(ctx, id) : undefined;\n    return p !== undefined ? p : 0;"],
+    ["the result can be undefined", "    const p = ids.length ? maybe(ctx, id) : null;\n    return p ? await p : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : null;\n    return p ? p.value : 0;"],
+    ["the result has no known type", "    const p = ids.length ? loose(ctx, id) : null;\n    return p ? await p : 0;", "    const p = ids.length ? { value: loose(ctx, id) } : null;\n    return p ? p.value : 0;"],
+    ["read where it may not have been started", "    const p = ids.length ? loose(ctx, id) : null;\n    const n = p ? 1 : 2;\n    return [n, await p];", "    const p = ids.length ? { value: loose(ctx, id) } : null;\n    const n = p ? 1 : 2;\n    return [n, (p ? p.value : null)];"],
+    ["it starts as null and as undefined", "    const p = ids.length ? maybe(ctx, id) : id ? null : undefined;\n    return p ? await p : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : id ? null : undefined;\n    return p ? p.value : 0;"],
+    ["a test for the empty value it never holds", "    const p = ids.length ? item(ctx, id) : null;\n    return p === undefined ? 0 : await p;", "    const p = ids.length ? { value: item(ctx, id) } : null;\n    return p === undefined ? 0 : (p ? p.value : null);"],
+    ["a declared type, `??` and `&&`", "    const p: Promise<Item | undefined> | undefined = ids.length ? maybe(ctx, id) : undefined;\n    const n = p && (await p);\n    return [n, await (p ?? item(ctx, id))];", "    const p: { value: Item | undefined } | undefined = ids.length ? { value: maybe(ctx, id) } : undefined;\n    const n = p && p.value;\n    return [n, (p ? p.value : item(ctx, id))];"],
+    ["a `let`, filled when it is asked for", "    let p: Promise<Item | undefined> | undefined;\n    const get = () => (p ??= maybe(ctx, id));\n    if (ids.length) await get();\n    return [p ? 1 : 0, await get()];", "    let p: { value: Item | undefined } | undefined;\n    const get = () => (p ??= { value: maybe(ctx, id) }).value;\n    if (ids.length) get();\n    return [p ? 1 : 0, get()];"],
+  ])("a result that can be empty in more ways (%s): the readable form where it says the same, else a box", async (_, body, want) => {
+    const { manual, handler, r } = run("query", body, LOADS);
+    expect(manual).toEqual([]);
+    expect(handler).toContain(converted(want));
+    const before = load(`${HEAD}${LOADS}export const f = query({\n${kept(body)}\n});`, "f");
+    const after = load(r.outputs["a.ts"]!, "f");
+    const rows = { items: [{ _id: "items:1", _creationTime: 1, name: "a" }, { _id: "items:2", _creationTime: 2, name: "none" }] };
+    for (const id of ["items:1", "items:2", "items:9"])
+      for (const ids of [[], [id]]) expect(runEmber(after, { ids, id }, rows)).toEqual(await runConvex(before, { ids, id }, rows));
   });
 
   it("does not take `normalizeId`, or a query not run yet, for a Promise", () => {

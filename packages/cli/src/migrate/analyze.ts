@@ -17,7 +17,7 @@
 
 import ts from "typescript";
 import { Caches, MODULE_WHY } from "./caches.ts";
-import { fnOf, Held, outer } from "./held.ts";
+import { fnOf, Held, outer, type BoxPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -2212,6 +2212,7 @@ export class Analysis {
       if (array ? !d.type || !this.arrayOfSync(d.name) : this.classify(init).k !== "sync") return;
     } else if (this.classifyLet(d.name, 0)?.k !== "sync" || !this.held.isPromise(d)) return;
     const plan = array ? null : this.held.slot(d);
+    if (plan && typeof plan !== "string" && plan.box) return this.boxEdits(d, plan, e, count);
     if (d.type) this.unpromise(d.type, e, !!plan && typeof plan !== "string" && plan.nulls.length > 0);
     if (!plan || typeof plan === "string") return;
     const at = (n: ts.Node) => n.getStart();
@@ -2230,6 +2231,34 @@ export class Analysis {
     for (const r of plan.present) this.present(r, { nullable: true, maybeUndefined: false }, promiseText(d.type), e);
     for (const r of plan.reads) e.replace(at(r), r.end, ts.isShorthandPropertyAssignment(r.parent) ? `${d.name.text}: ${d.name.text} ?? null` : `(${d.name.text} ?? null)`);
     count("presence test of a held Promise → === undefined");
+  }
+  /** `const p = c ? load() : null; p ? await p : x` → `const p = c ? { value: load() } : null; p ? p.value : x`. */
+  private boxEdits(d: ts.VariableDeclaration, plan: BoxPlan, e: Edits, count: (what: string) => void): void {
+    const name = d.name.getText();
+    const type = (t: ts.TypeNode): void => {
+      if (ts.isUnionTypeNode(t)) t.types.forEach(type);
+      else if (ts.isParenthesizedTypeNode(t)) type(t.type);
+      else if (ts.isTypeReferenceNode(t) && t.typeArguments?.length === 1) {
+        e.replace(t.getStart(), t.typeArguments[0]!.getStart(), "{ value: ");
+        e.replace(t.typeArguments[0]!.end, t.end, " }");
+      }
+    };
+    if (d.type) type(d.type);
+    for (const s of plan.starts) e.rearrange(s.getStart(), s.end, ["{ value: ", [s.getStart(), s.end], " }"]);
+    for (const { node, sure } of plan.reads) {
+      const read = sure ? `${name}.value` : plan.empty === "undefined" ? `${name}?.value` : `(${name} ? ${name}.value : ${plan.empty === "p" ? name : "null"})`;
+      if (ts.isNonNullExpression(node.parent)) e.delete(node.end, node.parent.end); // (it said that it was started)
+      e.replace(node.getStart(), node.end, ts.isShorthandPropertyAssignment(node.parent) ? `${name}: ${read}` : read);
+    }
+    for (const o of plan.ors) this.orEdits(o, name, `${name}.value`, e);
+    for (const g of plan.given) {
+      if (ts.isParenthesizedExpression(g.parent)) e.insert(g.parent.end, ".value");
+      else {
+        e.insert(g.getStart(), "(");
+        e.insert(g.end, ").value");
+      }
+    }
+    count("presence test of a held Promise → { value }");
   }
   /** `p ?? x` → `test ? p : x`; `p ??= x` → `test ? p : (p = x)`, or as a statement `if (p === undefined) p = x`. */
   private orEdits(n: ts.BinaryExpression, test: string, value: string, e: Edits): void {

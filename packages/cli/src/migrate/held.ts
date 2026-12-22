@@ -46,6 +46,21 @@ export interface SlotPlan {
   reads: ts.Expression[];
   /** `p!`, over a result that can be null. */
   present: ts.NonNullExpression[];
+  box?: undefined;
+}
+/**
+ * The other rewrite, exact whatever the load answers: the slot holds `{ value: load() }` where it was started, so its
+ * tests, its `null`s and its `undefined`s stay as they are, and what reads it reads `p.value`.
+ */
+export interface BoxPlan {
+  box: true;
+  starts: ts.Expression[];
+  /** Reads; `sure`: known to be started there, else `null` or `undefined` is what an unstarted one reads as. */
+  reads: Array<{ node: ts.Identifier; sure: boolean }>;
+  /** `(p ??= load())` where its value is read. */
+  given: ts.BinaryExpression[];
+  ors: ts.BinaryExpression[];
+  empty: "null" | "undefined" | "p";
 }
 /** What a load may answer: always truthy, perhaps `undefined`, perhaps `null`. */
 export interface Answer {
@@ -56,6 +71,7 @@ export interface Answer {
 const OBJECT: Answer = { truthy: true, maybeUndefined: false, nullable: false };
 const FALSY: Answer = { truthy: false, maybeUndefined: false, nullable: false };
 const NULLABLE: Answer = { truthy: false, maybeUndefined: false, nullable: true };
+const UNDEFINED: Answer = { truthy: false, maybeUndefined: true, nullable: false };
 /** All of them together; undefined when one is not known. */
 export const either = (xs: ReadonlyArray<Answer | undefined>): Answer | undefined =>
   xs.length && xs.every((x) => x) ? { truthy: xs.every((x) => x!.truthy), maybeUndefined: xs.some((x) => x!.maybeUndefined), nullable: xs.some((x) => x!.nullable) } : undefined;
@@ -80,6 +96,8 @@ export function outer(x: ts.Expression): ts.Expression {
 }
 const isMap = (t: ts.Type) => (t.isUnion() ? t.types : [t]).some((p) => /^(Weak|Readonly)?Map$/.test(p.getSymbol()?.name ?? ""));
 const OR = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
+/** `p = x`, `p ??= x`, `p ||= x`. */
+const GIVES = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
 const isLoop = (n: ts.Node) => ts.isIterationStatement(n, false);
 export const isNull = (e: ts.Expression) => skipOuter(e).kind === ts.SyntaxKind.NullKeyword;
 const isNullType = (t: ts.TypeNode) => ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword;
@@ -100,6 +118,17 @@ export function triesAround(n: ts.Node, top: ts.Node): ts.TryStatement[] {
     if (ts.isTryStatement(t) && (t.tryBlock === p || (t.catchClause === p && t.finallyBlock))) out.push(t);
   }
   return out;
+}
+/** Whether a block's end is never reached: it returns or throws on every way through. */
+function leaves(b: ts.Block): boolean {
+  const ends = (s: ts.Statement | undefined): boolean =>
+    !!s &&
+    (ts.isReturnStatement(s) ||
+      ts.isThrowStatement(s) ||
+      (ts.isBlock(s) && ends(s.statements[s.statements.length - 1])) ||
+      (ts.isIfStatement(s) && !!s.elseStatement && ends(s.thenStatement) && ends(s.elseStatement)) ||
+      (ts.isTryStatement(s) && ((!!s.finallyBlock && ends(s.finallyBlock)) || (ends(s.tryBlock) && (!s.catchClause || ends(s.catchClause.block))))));
+  return ends(b);
 }
 /** Whether a `catch` never lets the code after it run: it ends in a `throw` and leaves in no other way. */
 function rethrows(block: ts.Block): boolean {
@@ -144,7 +173,7 @@ function isCondition(x: ts.Expression): boolean {
 export class Held {
   private readonly a: Analysis;
   private readonly cache = new Map<FnNode, Hazard[]>();
-  private readonly slots = new Map<ts.VariableDeclaration, SlotPlan | string | null>();
+  private readonly slots = new Map<ts.VariableDeclaration, SlotPlan | BoxPlan | string | null>();
   constructor(a: Analysis) {
     this.a = a;
   }
@@ -642,12 +671,70 @@ export class Held {
   // ------------------------------------------------------------------------------------ a slot's presence (a)
 
   /** The slot's rewrite; null when nothing has to change; why it cannot be done otherwise. */
-  slot(d: ts.VariableDeclaration): SlotPlan | string | null {
+  slot(d: ts.VariableDeclaration): SlotPlan | BoxPlan | string | null {
     const hit = this.slots.get(d);
     if (hit !== undefined) return hit;
-    const plan = this.planSlot(d);
+    const why = this.planSlot(d);
+    const plan = typeof why === "string" ? (this.planBox(d) ?? why) : why;
     this.slots.set(d, plan);
     return plan;
+  }
+  /** Only where the readable rewrite cannot be shown to say the same. */
+  private planBox(d: ts.VariableDeclaration): BoxPlan | undefined {
+    const leaves = this.leavesOf(d);
+    const refs = this.refs(d);
+    if (!leaves || refs.some((r) => this.isAlias(r) || this.isStored(r) || ts.isExportSpecifier(r.parent))) return undefined;
+    const starts = leaves.filter((l) => !isNull(l) && !isUndefined(l));
+    for (const l of starts) {
+      if (this.a.caches.readBy(l) || this.a.classify(l).k !== "sync") return undefined;
+      // A branch or the whole value: not `load() ?? x`, whose left side is asked for its own value, nor under a cast.
+      let x: ts.Expression = l;
+      while (ts.isParenthesizedExpression(x.parent) || (ts.isConditionalExpression(x.parent) && x.parent.condition !== x) || (ts.isBinaryExpression(x.parent) && x.parent.right === x && LOGICAL.has(x.parent.operatorToken.kind) && x.parent.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken && ts.isIdentifier(skipOuter(x.parent.left)) && this.a.declOf(skipOuter(x.parent.left)) === d)) x = x.parent as ts.Expression;
+      const p = x.parent;
+      if (!((ts.isVariableDeclaration(p) && p === d) || (ts.isBinaryExpression(p) && p.right === x && GIVES.has(p.operatorToken.kind)))) return undefined;
+    }
+    if (d.type && !this.boxable(d.type)) return undefined;
+    const nulls = leaves.some(isNull);
+    const undefs = leaves.some(isUndefined) || !d.initializer;
+    const plan: BoxPlan = { box: true, starts, reads: [], given: [], ors: [], empty: nulls && undefs ? "p" : nulls ? "null" : "undefined" };
+    for (const r of refs) {
+      const x = outer(r);
+      const p = x.parent;
+      const or = this.orOf(r);
+      if (this.isWritten(r)) {
+        const w = outer(p as ts.Expression);
+        if (!ts.isExpressionStatement(w.parent) && !testOf(p as ts.Expression)) {
+          if (!ts.isParenthesizedExpression(p.parent) && !this.standsAlone(p as ts.Expression)) return undefined;
+          plan.given.push(p as ts.BinaryExpression);
+        }
+      } else if (or) plan.ors.push(or);
+      else if (testOf(r) || (ts.isBinaryExpression(p) && p.left === x && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)) {
+        if (x !== r) return undefined;
+      } else {
+        // (`p.then(...)`: its rewrite takes the Promise's place, and a box is none.)
+        if (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p) || (ts.isCallExpression(p) && p.expression === x)) return undefined;
+        plan.reads.push({ node: r, sure: this.isFull(r) });
+      }
+    }
+    return plan;
+  }
+  /** `p ??= load()` alone as what is returned, awaited or given: parentheses can go around it. */
+  private standsAlone(n: ts.Expression): boolean {
+    const p = n.parent;
+    return ts.isReturnStatement(p) || (ts.isArrowFunction(p) && p.body === n) || (ts.isVariableDeclaration(p) && p.initializer === n);
+  }
+  /** `Promise<T>`, with `null` and `undefined` beside it. */
+  private boxable(t: ts.TypeNode): boolean {
+    if (ts.isParenthesizedTypeNode(t)) return this.boxable(t.type);
+    if (ts.isUnionTypeNode(t)) return t.types.every((x) => x.kind === ts.SyntaxKind.UndefinedKeyword || isNullType(x) || this.boxable(x));
+    return ts.isTypeReferenceNode(t) && t.typeArguments?.length === 1 && /^Promise(Like)?$/.test(t.typeName.getText());
+  }
+  /** Whether a slot is known to have been started where it is read. */
+  private isFull(r: ts.Identifier): boolean {
+    const t = this.a.checker.getTypeAtLocation(r);
+    const known = (t.isUnion() ? t.types : [t]).every((p) => !(p.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Any | ts.TypeFlags.Unknown)));
+    const d = this.a.declOf(r);
+    return known || (!!d && ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const) && this.guarded(r, d));
   }
   private planSlot(d: ts.VariableDeclaration): SlotPlan | string | null {
     const refs = this.refs(d);
@@ -708,7 +795,76 @@ export class Held {
     const segs = this.a.isSyncCtxCall(x) ? this.a.chain(x) : undefined;
     if (segs) return READS.get(segs[segs.length - 1]!);
     const f = this.a.functionOf(x.expression);
-    return f?.type && this.answerOf(f.type);
+    return f && ((f.type && this.answerOf(f.type)) ?? this.returned(f));
+  }
+  private readonly returning = new Map<FnNode, Answer | null>();
+  /** What a function's own `return`s say it answers, where no type does. */
+  private returned(f: FnNode): Answer | undefined {
+    const hit = this.returning.get(f);
+    if (hit !== undefined) return hit ?? undefined;
+    this.returning.set(f, null); // (one that returns what it returns)
+    const out = this.a.returnsOf(f).map((r) => (r ? this.gives(r, 0) : UNDEFINED));
+    if (f.body && ts.isBlock(f.body) && !leaves(f.body)) out.push(UNDEFINED);
+    const all = either(out);
+    this.returning.set(f, all ?? null);
+    return all;
+  }
+  /** What an expression answers once awaited, by its type or by how it is written. */
+  private gives(e: ts.Expression, depth: number): Answer | undefined {
+    const x = skipOuter(e);
+    if (depth > 8) return undefined;
+    const sub = (y: ts.Expression) => this.gives(y, depth + 1);
+    if (ts.isAwaitExpression(x)) return sub(x.expression);
+    if (isNull(x)) return NULLABLE;
+    if (isUndefined(x)) return UNDEFINED;
+    if (ts.isObjectLiteralExpression(x) || ts.isArrayLiteralExpression(x) || ts.isNewExpression(x) || isFnNode(x)) return OBJECT;
+    if (ts.isLiteralExpression(x) || ts.isTemplateExpression(x) || ts.isTypeOfExpression(x) || ts.isPrefixUnaryExpression(x) || x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword) return FALSY;
+    if (ts.isConditionalExpression(x)) return either([sub(x.whenTrue), sub(x.whenFalse)]);
+    if (ts.isBinaryExpression(x)) {
+      const op = x.operatorToken.kind;
+      if (op === ts.SyntaxKind.AmpersandAmpersandToken) return either([sub(x.left), sub(x.right)]);
+      if (op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.BarBarToken) {
+        // What is on the left is never the empty value here; it may be another that is false.
+        const right = sub(x.right);
+        return right && { ...right, truthy: right.truthy && !!sub(x.left)?.truthy };
+      }
+    }
+    const typed = this.typed(this.a.checker.getTypeAtLocation(x), 0);
+    if (typed) return typed;
+    if (ts.isIdentifier(x)) {
+      const init = this.a.constDecl(x)?.initializer;
+      return init && sub(init);
+    }
+    if (!ts.isCallExpression(x)) return undefined;
+    if (isSettle(x)) {
+      const c = skipOuter(x.expression) as ts.PropertyAccessExpression;
+      const h = x.arguments[0] && this.a.callbackOf(x.arguments[0]);
+      if (c.name.text === "finally") return sub(c.expression);
+      const then = h && this.returned(h);
+      return c.name.text === "then" ? then : either([sub(c.expression), then]);
+    }
+    if (promiseStatic(x) === "all") return OBJECT;
+    if (promiseStatic(x) === "resolve") return x.arguments[0] ? sub(x.arguments[0]) : UNDEFINED;
+    return this.answer(x);
+  }
+  private typed(type: ts.Type, depth: number): Answer | undefined {
+    const out = { ...OBJECT };
+    for (const q of type.isUnion() ? type.types : [type]) {
+      if (q.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.InstantiableNonPrimitive)) return undefined;
+      if (this.a.checker.getPropertyOfType(this.a.checker.getApparentType(q), "then")) {
+        const v = this.a.checker.getAwaitedType(q);
+        const a = v && depth < 2 ? this.typed(v, depth + 1) : undefined;
+        if (!a) return undefined;
+        out.truthy &&= a.truthy;
+        out.maybeUndefined ||= a.maybeUndefined;
+        out.nullable ||= a.nullable;
+        continue;
+      }
+      if (q.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) out.maybeUndefined = true;
+      if (q.flags & ts.TypeFlags.Null) out.nullable = true;
+      if (!(q.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive))) out.truthy = false;
+    }
+    return out;
   }
   /** `T` of the `Promise<T>` in a type, as it is written. */
   answerOf(t: ts.TypeNode): Answer | undefined {
@@ -729,17 +885,7 @@ export class Held {
       const d = name && this.a.declOf(name);
       if (d && ts.isTypeAliasDeclaration(d) && !d.typeParameters && this.a.inProject(d)) return this.written(d.type, depth + 1);
     }
-    const type = this.a.checker.getTypeFromTypeNode(t);
-    let some = false;
-    const out = { ...OBJECT };
-    for (const q of type.isUnion() ? type.types : [type]) {
-      if (q.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.InstantiableNonPrimitive)) return undefined;
-      some = true;
-      if (q.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) out.maybeUndefined = true;
-      if (q.flags & ts.TypeFlags.Null) out.nullable = true;
-      if (!(q.flags & (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive))) out.truthy = false;
-    }
-    return some ? out : undefined;
+    return this.typed(this.a.checker.getTypeFromTypeNode(t), 2);
   }
   /** What the Promise in a type resolves to: always truthy, perhaps `undefined`; and what else the type holds. */
   awaited(t: ts.Type): { truthy: boolean; maybeUndefined: boolean; nullable: boolean; empty: Set<"null" | "undefined" | "other"> } | undefined {
