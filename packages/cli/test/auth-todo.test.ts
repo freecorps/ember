@@ -138,7 +138,7 @@ describe("ember deploy refuses before it touches the account", () => {
     expect(cf.calls).toEqual([]);
     return e?.message ?? "deployed";
   };
-  const LIST = new RegExp(`^nothing was deployed: ember/auth\\.config\\.ts is missing 3 options.*\\n  - ${MISSING.map((m) => m.replace(/[()]/g, "\\$&")).join("\\n  - ")}$`);
+  const LIST = new RegExp(`^nothing was deployed: ember/auth\\.config\\.ts is missing 3 options.*\\n  - ${MISSING.map((m) => m.replace(/[()]/g, "\\$&")).join("\\n  - ")}\\n\\(One in a callback or behind a condition is not in this list: .*\\)$`);
 
   it.each([
     ["ember deploy", { env: "prod" }],
@@ -149,13 +149,24 @@ describe("ember deploy refuses before it touches the account", () => {
     expect(await refusal(opts)).toMatch(LIST);
   }, 60_000);
 
+  it("a build with both kinds: one refusal names what is missing and every line that may call todo()", async () => {
+    const both = app('export default defineAuth({ emailAndPassword: todo("emailAndPassword (auth.ts:12)"), databaseHooks: { user: { create: { after: async () => {\n  todo("the quarantine (auth.ts:9)");\n} } } } });\n');
+    const gen = await codegen(both);
+    const build = await buildWorker(both, { loaded: gen.loaded });
+    const prebuilt = { build, hasCrons: false, schemaVersion: gen.manifest.schema.version } as unknown as NonNullable<DeployOptions["prebuilt"]>;
+    expect(await refusal({ env: "prod", prebuilt }, both)).toMatch(/^nothing was deployed: .*missing an option\. .*\n {2}- emailAndPassword \(auth\.ts:12\)\nThe lines that may call todo\(\), .*did not reach.*\n {2}- ember\/auth\.config\.ts:3\n {2}- ember\/auth\.config\.ts:4$/);
+  }, 60_000);
+
   it("a prebuilt build, made with the option missing", async () => {
     const gen = await codegen(project);
     const build = await buildWorker(project, { loaded: gen.loaded, outDir: join(project.stateDir, "build", "prebuilt"), minify: true });
     expect(build.authTodos?.map((t) => t.what)).toEqual(MISSING);
     const prebuilt = { build, hasCrons: false, schemaVersion: gen.manifest.schema.version } as unknown as NonNullable<DeployOptions["prebuilt"]>;
-    expect(await refusal({ env: "prod", prebuilt })).toMatch(LIST);
-    expect(await refusal({ env: "prod", gradual: 10, prebuilt })).toMatch(LIST);
+    for (const opts of [{ env: "prod", prebuilt }, { env: "prod", gradual: 10, prebuilt }]) {
+      const says = await refusal(opts);
+      for (const m of MISSING) expect(says).toContain(`\n  - ${m}`);
+      expect(says).toMatch(/^nothing was deployed: ember\/auth\.config\.ts is missing 3 options/);
+    }
     // Without codegen's evaluated project, the build evaluates the file itself.
     const alone = app(FACTORY);
     await codegen(alone);
