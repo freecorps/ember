@@ -810,6 +810,25 @@ async function listed(prefix: string) {
   return { workers: (await cf.call<Array<{ id: string }>>("GET", "/workers/scripts")).map((s) => s.id).filter(is), queues: queues.filter((q) => is(q.queue_name)), buckets: (buckets.result?.buckets ?? []).map((b: any) => b.name as string).filter(is) as string[], d1: d1.filter((d) => is(d.name)), namespaces: ns.filter((n) => is(n.script) || is(n.name)) };
 }
 const names = (l: Awaited<ReturnType<typeof listed>>) => ({ workers: l.workers, queues: l.queues.map((q) => q.queue_name), buckets: l.buckets, d1: l.d1.map((d) => d.name), namespaces: l.namespaces.map((n) => `${n.script}/${n.class ?? n.name}`) });
+/** The machine's lock for heavy jobs, held for a build only: the run itself is waiting, mostly. */
+async function locked<T>(fn: () => Promise<T>): Promise<T> {
+  const dir = "/tmp/ember-heavy.lock";
+  for (;;) {
+    try {
+      mkdirSync(dir);
+      break;
+    } catch {
+      say("the heavy lock is held; waiting");
+      await sleep(10_000);
+    }
+  }
+  try {
+    writeFileSync(join(dir, "pid"), `${process.pid}\n`);
+    return await fn();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 async function put(b: Build, message: string) {
   tokens[b] = TOKEN;
   const r = await deploy(loadProject(rootOf(b)), { env: ENV, adminToken: TOKEN, registryName: REGISTRY, token: resolveToken(), wait: { timeoutMs: 180_000 }, message, log: (l) => say(`  deploy ${b}: ${l}`) });
@@ -916,7 +935,7 @@ try {
   mkdirSync(TMP, { recursive: true });
   for (const b of ["on", "off", "stale"] as const) {
     writeProject(b, false);
-    await put(b, "R24 v1");
+    await locked(() => put(b, "R24 v1"));
   }
   await putProbe();
   const l = await listed(OURS);
@@ -933,7 +952,7 @@ try {
     await Promise.all([question1("on"), question1("off")]);
     await migration("on", "off", async (b) => {
       writeProject(b, true);
-      await put(b, "R24 v2");
+      await locked(() => put(b, "R24 v2"));
     });
   };
   // One part that fails does not stop the others: each is reported.
