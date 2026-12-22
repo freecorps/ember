@@ -614,4 +614,31 @@ describe("transaction state (defineTxnState)", () => {
     expect(await index()).toEqual(["a,b", "c", "d,e", "f", "g"]);
     t.close();
   });
+
+  it("fails an async t.run whose flush throws: nothing of it is written, before its first await or after", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }), notes: defineTable({ text: v.string() }) } });
+    const strict = defineTxnState("strict", { create: () => ({}), flush: () => { throw new Error("cannot index"); } });
+    const t = emberTest({ schema, modules: {}, triggers: defineTriggers({ books: (ctx) => void ctx.txn.get(strict) }) });
+    const unhandled: unknown[] = [];
+    const on = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", on);
+    let after: unknown;
+    try {
+      await expect(
+        t.run(async (ctx) => {
+          ctx.db.insert("books", { title: "a" });
+          await Promise.resolve();
+          try { ctx.db.insert("notes", { text: "kept?" }); } catch (e) { after = e; }
+          throw new Error("later");
+        }),
+      ).rejects.toThrow("cannot index");
+      await new Promise((r) => setTimeout(r, 5));
+    } finally {
+      process.off("unhandledRejection", on);
+    }
+    expect(after).toMatchObject({ code: "AsyncHandler" });
+    expect(unhandled).toEqual([]);
+    expect(await t.run((ctx) => [...ctx.db.query("books").collect(), ...ctx.db.query("notes").collect()])).toEqual([]);
+    t.close();
+  });
 });

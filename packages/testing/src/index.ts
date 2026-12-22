@@ -889,7 +889,15 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           return out;
         },
       };
-      const r = engineOf(shard).runMutation(inline as never, {}, auth, { lateCtx: () => pending !== undefined });
+      let r;
+      try {
+        r = engineOf(shard).runMutation(inline as never, {}, auth, { lateCtx: () => pending !== undefined });
+      } catch (e) {
+        // It failed after the callback handed its Promise back (a flush, a limit): what is left of the callback finds its ctx
+        // ended, and this error is the one that tells.
+        void Promise.resolve(pending).catch(() => {});
+        throw e;
+      }
       record(r.usage);
       // After its first await the callback's statements still add to the engine's usage object: count only what
       // they added, once it settles.

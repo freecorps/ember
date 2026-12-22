@@ -31,6 +31,10 @@ describe("runLocalMutation", () => {
     }, { x: v.string() });
     for (const x of ["a", "b"]) expect(runLocalMutation(send, { x }, { schema, reader: overlayReader(EMPTY, schema) }).value).toEqual([x]);
     expect(flushed).toBe(0);
+    // Refused as in a real run.
+    const using = (x: unknown) => () => runLocalMutation(mutation((ctx) => void ctx.txn.get(x)), {}, { schema, reader: overlayReader(EMPTY, schema) });
+    expect(using({})).toThrow(expect.objectContaining({ code: "InvalidTxnState" }));
+    expect(using(defineTxnState("late", { create: async () => 1 }))).toThrow(expect.objectContaining({ code: "AsyncHandler" }));
   });
 
   it("inserts, patches and deletes in an overlay; queries over it see the writes in index order", () => {

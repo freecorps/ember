@@ -385,6 +385,9 @@ export function buildManifest(loaded: LoadedProject): EmberManifest {
   if (loaded.http !== undefined && !Array.isArray((loaded.http as HttpRouter | null)?.routes)) {
     throw new Error("ember/http.ts must `export default httpRouter()...` from @freecorps/ember-server");
   }
+  // (The engine refuses the second one a shard uses: which function fails would depend on what ran there before.)
+  const twice = loaded.txnStates?.find((name, i, all) => all.indexOf(name) !== i);
+  if (twice !== undefined) throw new Error(`Two transaction states are named ${JSON.stringify(twice)}: give each defineTxnState its own name`);
   // Components (PLAN §12): the manifest carries the composed schema (component tables under `<install>$<table>`)
   // and every component function (`@<install>/<module>:<fn>`), the same composition the Worker runs.
   const composed = composeApp({

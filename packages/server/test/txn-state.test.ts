@@ -203,6 +203,42 @@ describe("defineTxnState", () => {
     expect(() => setup({ limits: { triggerRuns: 4 }, triggers: fills(slot) }).run(three)).not.toThrow();
   });
 
+  test("the budget of runs is one for the mutation and those it calls", () => {
+    const slot = touched();
+    // Each nested call is one trigger run and one flush.
+    const three = (ctx: Ctx) => { for (const a of ["1", "2", "3"]) ctx.runMutation("lib:loan", { a }); };
+    expect(() => setup({ limits: { triggerRuns: 5 }, triggers: fills(slot) }).run(three)).toThrow(code("TriggerLoop"));
+    expect(() => setup({ limits: { triggerRuns: 6 }, triggers: fills(slot) }).run(three)).not.toThrow();
+  });
+
+  test("a flush runs after the returns check: a wrong result is refused before it", () => {
+    let flushed = 0;
+    const slot = defineTxnState("f", { create: () => ({}), flush: () => void flushed++ });
+    const returning = (value: unknown) => mutationGeneric({ args: {}, returns: v.string(), handler: ((ctx: Ctx) => { ctx.txn.get(slot); return value; }) as never }) as unknown as AnyRegisteredFunction;
+    const s = setup();
+    expect(() => s.e.runMutation(returning(1))).toThrow(code("ValidationError"));
+    expect(flushed).toBe(0);
+    s.e.runMutation(returning("ok"));
+    expect(flushed).toBe(1);
+  });
+
+  test("a call from a flush is one level deeper than one from the handler", () => {
+    let calls = 0;
+    const again: TxnStateSlot<object> = defineTxnState("again", { create: () => ({}), flush: (ctx) => void (ctx as Ctx).runMutation("lib:again") });
+    const s = setup({ functions: { again: mutation((ctx) => { calls++; ctx.txn.get(again); }) } });
+    expect(() => s.e.runMutation("lib:again")).toThrow(/Too many nested calls \(limit 32\)/);
+    // Two levels each time, one for the flush's ctx and one for its call: at 0, 2, ... 32.
+    expect(calls).toBe(17);
+  });
+
+  test("a flush may use for the first time a slot of an earlier order that has no flush of its own", () => {
+    const carried = defineTxnState("carried", { create: () => ({ n: 1 }), order: 1 });
+    const seen: number[] = [];
+    const slot = defineTxnState("f", { create: () => ({}), flush: (ctx) => void seen.push(ctx.txn.get(carried).n), order: 2 });
+    setup().run((ctx) => void ctx.txn.get(slot));
+    expect(seen).toEqual([1]);
+  });
+
   test("a flush has the mutation's write limit, not one of its own", () => {
     const slot = touched();
     const s = setup({ limits: { rowsWritten: 3 }, triggers: fills(slot) });
@@ -228,6 +264,10 @@ describe("defineTxnState", () => {
     expect(() => s.run((ctx) => void (ctx.txn.get(one), ctx.txn.get(two)))).toThrow(/Two transaction states are named "same"/);
     // Also when each is used in a mutation of its own.
     expect(() => s.run((ctx) => ctx.txn.get(two))).toThrow(code("InvalidTxnState"));
+    // One whose create threw was never used: it does not keep the name.
+    const broken = defineTxnState("free", { create: () => { throw new Error("cannot"); } });
+    expect(() => s.run((ctx) => ctx.txn.get(broken))).toThrow("cannot");
+    expect(s.run((ctx) => ctx.txn.get(defineTxnState("free", { create: () => 3 }))).value).toBe(3);
   });
 });
 
@@ -310,12 +350,33 @@ describe("transaction state and what is rolled back", () => {
     expect(s.rows("search").map((d) => d.bookId)).toEqual(["kept", "fine", "mine"]);
   });
 
+  test("a part of a nested call that rolls back spoils what the caller's ctx, kept by a closure, filled in it", () => {
+    const slot = touched();
+    let outer: Ctx;
+    const inside = (ctx: Ctx, bookId: string, fail: boolean) => {
+      try { ctx.sql.transaction(() => { outer.db.insert("loans", { bookId, who: "a" }); if (fail) throw new Error("no"); }); } catch {}
+    };
+    const s = setup({ triggers: fills(slot), functions: { part: mutation((ctx, { a }) => inside(ctx, a.bookId, a.fail)) } });
+    const run = (fail: boolean) => () => s.run((ctx) => { outer = ctx; ctx.runMutation("lib:part", { a: { bookId: "b", fail } }); });
+    expect(run(true)).toThrow(code("TxnStateRolledBack"));
+    expect([s.rows("loans"), s.rows("search")]).toEqual([[], []]);
+    expect(run(false)).not.toThrow();
+    expect(s.rows("search")).toMatchObject([{ bookId: "b" }]);
+    // The other way round: a part of the caller's that rolls back takes the nested call's with it, and spoils nothing after it.
+    s.run((ctx) => {
+      try { ctx.sql.transaction(() => { ctx.runMutation("lib:loan", { a: "gone" }); throw new Error("no"); }); } catch {}
+      ctx.db.insert("loans", { bookId: "c", who: "a" });
+    });
+    expect(s.rows("search").map((d) => d.bookId)).toEqual(["b", "c"]);
+  });
+
   test("ctx.txn does not outlive its mutation, nor a nested mutation's ctx the nested one", () => {
     const slot = touched();
     let kept: Ctx;
     const s = setup({ triggers: fills(slot), functions: { keep: mutation((ctx) => { kept = ctx; }) } });
     s.run((ctx) => { kept = ctx; });
-    expect(() => kept.txn.get(slot)).toThrow(/ended/);
+    // As ctx.db: refused by the transaction that ended, not by the state.
+    expect(() => kept.txn.get(slot)).toThrow(code("AsyncHandler"));
     s.run((ctx) => {
       ctx.runMutation("lib:keep");
       expect(() => kept.txn.get(slot)).toThrow(code("TxnStateFlushed"));
@@ -335,6 +396,21 @@ describe("transaction state and what is rolled back", () => {
     late.db.insert("loans", { bookId: "2", who: "a" });
     expect(s.rows("search").map((d) => d.bookId)).toEqual(["1", "2"]);
     expect(() => late.txn.get(slot)).toThrow(code("TxnStateFlushed"));
+  });
+
+  test("lateCtx: a late write whose flush failed leaves nothing for the next; a mutation that throws never goes on", () => {
+    const search = defineTxnState("search", { create: () => [] as string[], flush: (ctx, xs) => { for (const x of xs) say(ctx, x); }, order: 1 });
+    const strict = defineTxnState("strict", { create: () => ({}), flush: () => { throw new Error("cannot index"); }, order: 2 });
+    const s = setup({ triggers: { loans: (ctx: Ctx) => void ctx.txn.get(strict), books: (ctx: Ctx, c: Change<any>) => void ctx.txn.get(search).push(c.newDoc.title) } });
+    let late: Ctx;
+    const begin = (first: (ctx: Ctx) => void) => s.e.runMutation(mutation((ctx) => { late = ctx; first(ctx); }), {}, undefined, { lateCtx: () => true });
+    begin(() => {});
+    expect(() => late.db.insert("loans", { bookId: "1", who: "a" })).toThrow("cannot index");
+    late.db.insert("books", { title: "after" });
+    expect([s.rows("loans"), s.log()]).toEqual([[], ["after"]]);
+    expect(() => begin((ctx) => ctx.db.insert("loans", { bookId: "1", who: "a" }))).toThrow("cannot index");
+    expect(() => late.db.insert("books", { title: "never" })).toThrow(code("AsyncHandler"));
+    expect(s.rows("books")).toHaveLength(1);
   });
 
   test("a component's functions have none; a query has no ctx.txn", () => {
@@ -416,6 +492,11 @@ describe("trigger(fn, { nested: false })", () => {
     expect(r.map(skipsNested)).toEqual([true, false]);
     expect(r[1]).toBe(bound);
     expect(() => trigger(1 as never, { nested: false })).toThrow(code("InvalidTrigger"));
+    // The outer option wins; without one, what it was.
+    const off = trigger(() => undefined, { nested: false });
+    expect([trigger(off, { nested: true }), trigger(off), trigger(trigger(off, { nested: true }), { nested: false })].map(skipsNested)).toEqual([false, true, true]);
+    expect(trigger(bound, { nested: true })).toBe(bound);
+    expect("skipsNested" in (await import("../src/index.ts"))).toBe(false);
   });
 });
 

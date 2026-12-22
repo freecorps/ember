@@ -16,6 +16,8 @@ import type { AnyDataModel, GenericDataModel } from "./schema.ts";
 import type { TriggerCtx } from "./triggers.ts";
 
 const TXN_STATE = Symbol.for("ember.txnState");
+/** The names defined while `ember codegen` evaluates the app, which refuses two slots of one name (cli build.ts). */
+const DEFINED = Symbol.for("ember.txnState.defined");
 
 export interface TxnStateOptions<S, DM extends GenericDataModel = AnyDataModel> {
   /** Makes the value, on the first `ctx.txn.get(slot)` of a transaction (and again after each of its flushes). */
@@ -41,7 +43,12 @@ export type DefineTxnState<DM extends GenericDataModel> = <S>(name: string, opti
 
 /** `ctx.txn` of a mutation or a trigger. */
 export interface TxnState {
-  /** This transaction's value of the slot, created on first use. Do not keep it across a call that may flush it: get it again. */
+  /**
+   * This transaction's value of the slot, created on first use. Get it where you use it, and do not keep it: not on `ctx`
+   * in a `.use()`, nor across a call that may flush it. A part of the mutation that rolls back (a `ctx.db` write whose
+   * trigger throws, `ctx.sql.transaction`) with its error caught makes a slot it got throw `TxnStateRolledBack`, since the
+   * value may describe writes that did not happen. What such a part adds through a reference from outside is not seen, and is flushed.
+   */
   get<S>(slot: TxnStateSlot<S>): S;
 }
 
@@ -53,17 +60,26 @@ export const defineTxnState: DefineTxnState<AnyDataModel> = (name, options) => {
   if (typeof create !== "function") throw invalid("create must be a function that returns the state");
   if (flush !== undefined && typeof flush !== "function") throw invalid("flush must be a function (ctx, state) => void");
   if (typeof order !== "number" || !Number.isFinite(order)) throw invalid("order must be a finite number");
+  (globalThis as unknown as Record<symbol, string[] | undefined>)[DEFINED]?.push(name);
   return Object.freeze({ name, order, [TXN_STATE]: Object.freeze({ create, flush: flush as ((ctx: unknown, state: unknown) => unknown) | undefined }) }) as never;
 };
 
 type AnySlot = TxnStateSlot;
 type Entry = {
   value: unknown;
-  /** The number of its last `get` (`TxnFrame.gets`): what a savepoint that rolls back compares with where it began. */
+  /** The number of its last `get` (`TxnClock.gets`): what a savepoint that rolls back compares with where it began. */
   touched: number;
   /** A savepoint in which it was used rolled back: the value may describe writes that did not happen. */
   stale: boolean;
 };
+
+/** What the calls of one mutation share: a savepoint of any of them may undo what triggers filled for another. */
+export interface TxnClock {
+  /** Counts `get`s: orders them against savepoints. */
+  gets: number;
+  /** The open frames with a slot in use. Made with the first. */
+  used: Set<TxnFrame> | undefined;
+}
 
 /** A promise-like value: `create` and `flush` are synchronous. */
 const refuseAsync = (r: unknown, what: string) => {
@@ -79,8 +95,6 @@ const refuseAsync = (r: unknown, what: string) => {
 export class TxnFrame {
   /** Made on the first `get`: most mutations use none. */
   private slots: Map<AnySlot, Entry> | undefined;
-  /** Counts `get`s: orders them against savepoints. */
-  gets = 0;
   /** The ctx of the triggers that run in this call, and that of its flushes, each built on first use. */
   trigger: Record<string, unknown> | undefined;
   flushCtx: Record<string, unknown> | undefined;
@@ -90,16 +104,22 @@ export class TxnFrame {
   private open = true;
 
   /** `names`: the engine's slot by name, so two slots of one name never run together. */
-  constructor(private readonly names: Map<string, AnySlot>) {}
+  constructor(
+    private readonly names: Map<string, AnySlot>,
+    readonly clock: TxnClock = { gets: 0, used: undefined },
+  ) {}
+
+  /** The frame of a nested `ctx.runMutation`. */
+  nested(): TxnFrame {
+    return new TxnFrame(this.names, this.clock);
+  }
 
   get<S>(slot: TxnStateSlot<S>): S {
-    const def = (slot as AnySlot | null | undefined)?.[TXN_STATE];
-    if (!def) throw new EmberError("InvalidTxnState", "ctx.txn.get(slot) takes what defineTxnState(...) returned");
+    const def = defOf(slot);
     if (!this.open) {
       throw new EmberError("TxnStateFlushed", `ctx.txn.get(${slot.name}): the mutation this ctx belongs to has ended and flushed its state`, { slot: slot.name });
     }
-    const slots = (this.slots ??= new Map());
-    let e = slots.get(slot);
+    let e = this.slots?.get(slot);
     if (e?.stale) throw rolledBack(slot);
     if (!e) {
       const at = this.flushing;
@@ -112,20 +132,20 @@ export class TxnFrame {
       }
       const known = this.names.get(slot.name);
       if (known && known !== slot) throw new EmberError("InvalidTxnState", `Two transaction states are named ${JSON.stringify(slot.name)}: give each its own name`);
+      e = { value: created(slot), touched: 0, stale: false };
       this.names.set(slot.name, slot);
-      const value = def.create();
-      refuseAsync(value, `create of the transaction state ${slot.name}`);
-      e = { value, touched: 0, stale: false };
-      slots.set(slot, e);
+      (this.slots ??= new Map()).set(slot, e);
+      (this.clock.used ??= new Set()).add(this);
     }
-    e.touched = ++this.gets;
+    e.touched = ++this.clock.gets;
     return e.value as S;
   }
 
-  /** A savepoint that began at `mark` (`gets` then) rolled back. */
+  /** A savepoint that began at `mark` (`clock.gets` then) rolled back, of this call or of one that it runs or that runs it. */
   rollback(mark: number): void {
-    if (this.gets === mark || !this.slots) return;
-    for (const e of this.slots.values()) if (e.touched > mark) e.stale = true;
+    const { gets, used } = this.clock;
+    if (gets === mark || !used) return;
+    for (const frame of used) for (const e of frame.slots?.values() ?? []) if (e.touched > mark) e.stale = true;
   }
 
   /** Flushes every used slot. `run`: counts the run against the mutation's limit. */
@@ -150,6 +170,7 @@ export class TxnFrame {
   /** The call is over, returned or thrown. */
   close(): void {
     this.slots = undefined;
+    this.clock.used?.delete(this);
     this.open = false;
   }
 
@@ -191,10 +212,23 @@ export function localTxn(): TxnState {
   const values = new Map<AnySlot, unknown>();
   return {
     get: (slot) => {
-      if (!values.has(slot)) values.set(slot, slot[TXN_STATE].create());
+      defOf(slot);
+      if (!values.has(slot)) values.set(slot, created(slot));
       return values.get(slot) as never;
     },
   };
+}
+
+function defOf(slot: unknown): AnySlot[typeof TXN_STATE] {
+  const def = (slot as AnySlot | null | undefined)?.[TXN_STATE];
+  if (!def) throw new EmberError("InvalidTxnState", "ctx.txn.get(slot) takes what defineTxnState(...) returned");
+  return def;
+}
+
+function created(slot: AnySlot): unknown {
+  const value = slot[TXN_STATE].create();
+  refuseAsync(value, `create of the transaction state ${slot.name}`);
+  return value;
 }
 
 const rolledBack = (slot: AnySlot) =>

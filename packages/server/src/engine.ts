@@ -392,7 +392,7 @@ export interface Engine {
   indexReady(table: string, index: string): boolean;
   runQuery(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: RunQueryOptions): QueryResult;
   /**
-   * `lateCtx`: asked when the mutation ends. True: its ctx goes on working, each write on its own, with no version and no
+   * `lateCtx`: asked when the mutation ends without an error. True: its ctx goes on working, each write on its own, with no version and no
    * change record. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
    */
   runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: { lateCtx?: () => boolean }): MutationResult;
@@ -2069,10 +2069,13 @@ class EngineImpl implements Engine {
     };
     // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
     let value: unknown;
+    let late = false;
     try {
       value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
+      late = lateCtx?.() === true;
     } finally {
-      if (!lateCtx?.()) st.tx.ended = fnName;
+      // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
+      if (!late) st.tx.ended = fnName;
     }
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
     const out = [...st.changes.values()].filter(
@@ -2136,7 +2139,7 @@ class EngineImpl implements Engine {
     const cancelled = st.cancelled.length ? [...st.cancelled] : [];
     const queued = st.trig?.queue.length ?? 0;
     const cmds = st.cmds.n;
-    const gets = st.txn.gets;
+    const { gets } = st.txn.clock;
     try {
       return this.driver.transaction(fn);
     } catch (e) {
@@ -2235,7 +2238,7 @@ class EngineImpl implements Engine {
       runMutation: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "mutation");
-        return this.savepoint(st, () => this.mutateIn(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1, txn: new TxnFrame(this.txnNames) }));
+        return this.savepoint(st, () => this.mutateIn(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1, txn: st.txn.nested() }));
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,

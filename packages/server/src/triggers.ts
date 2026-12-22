@@ -40,7 +40,8 @@ export interface TriggerOptions {
   /**
    * `false`: this trigger does not run for what triggers write with their own `ctx.db` (itself included). The other
    * triggers of the table do: no write hides from `auditTriggers`. It runs as always for the writes of a mutation, also
-   * one that a trigger runs (`ctx.runMutation`), and for those of a `defineTxnState` flush. Default true.
+   * one that a trigger runs (`ctx.runMutation`), and for those of a `defineTxnState` flush. Default: as `fn` was, which is
+   * `true` for a plain function.
    */
   nested?: boolean;
 }
@@ -50,12 +51,12 @@ export interface TriggerOptions {
  */
 export function trigger<Ctx, C>(fn: (ctx: Ctx, change: C) => void, options: TriggerOptions = {}): (ctx: Ctx, change: C) => void {
   if (typeof fn !== "function") throw new EmberError("InvalidTrigger", "trigger(fn, options): fn must be a function (ctx, change) => void");
-  if (options.nested !== false) return fn;
+  if (options.nested === undefined || options.nested === !skipsNested(fn)) return fn;
   const bind = (fn as Bindable)[TRIGGER_BIND];
-  return Object.assign((ctx: Ctx, change: C) => fn(ctx, change), { [NOT_NESTED]: true, ...(bind ? { [TRIGGER_BIND]: bind } : {}) });
+  return Object.assign((ctx: Ctx, change: C) => fn(ctx, change), { [NOT_NESTED]: !options.nested, ...(bind ? { [TRIGGER_BIND]: bind } : {}) });
 }
 
-/** Whether a resolved trigger is a `trigger(fn, { nested: false })`. */
+/** Whether a trigger is a `trigger(fn, { nested: false })`. For the engine: not in the package's exports. */
 export const skipsNested = (fn: unknown): boolean => (fn as Record<symbol, unknown>)[NOT_NESTED] === true;
 
 /** What `defineTriggers` returns (the default export of `ember/triggers.ts`). */
