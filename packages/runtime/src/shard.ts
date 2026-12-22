@@ -704,6 +704,8 @@ export interface ShardInspection {
     zframes: number;
     zframeBytesIn: number;
     zframeBytesOut: number;
+    /** Commits that wrote after their change record, at two rows more each (turn-guard.ts): 0, or a fault of the runtime. */
+    guardReopened: number;
   };
   /** External-index outbox (Vectorize / AI Search). */
   outbox: OutboxStats;
@@ -1339,10 +1341,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const schemaVersion = this.cfg.schema.manifest.version;
     const idKey = this.ctx.id.toString();
     const cached = verifiedInIsolate.get(idKey) === schemaVersion;
-    // Before any write (docs/design/partial-writes.md §5), on every boot: a stored open guard, two small reads.
+    // Before any write (docs/design/partial-writes.md §5), on every boot: a stored open guard.
     const guard = guardAtBoot(this.ctx.storage.sql, idKey);
-    this.driver.counters.select[0]++;
+    this.driver.counters.select[0] += guard.statements - 1;
     this.driver.counters.select[1] += guard.read;
+    this.driver.rowsRead += guard.read;
     this.driver.counters.other[0]++;
     this.driver.guard.known(guard.exists);
     if (guard.stop) return this.refuseReadOnly(guard.stop, create, schemaVersion);
@@ -1357,7 +1360,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (runtimeSchemaAhead(storedRt)) return this.refuseReadOnly(runtimeSchemaTooNew(storedRt!), create, schemaVersion);
     this.metaCache = stored ?? new Map();
     try {
-      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt);
+      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt, guard.newest);
     } finally {
       this.metaCache = null;
     }
@@ -1382,7 +1385,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm();
   }
 
-  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null): Promise<void> {
+  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined): Promise<void> {
     // PITR (restore.ts): the first boot under a new Worker version records the state the previous code left behind,
     // before the migration and before any request of the new code runs. The bookmark is taken here, before the
     // runtime tables are created or upgraded (its row is written with them, below): restoring
@@ -1432,6 +1435,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           this.setMeta("deploy_version", deploy.id);
         }
       });
+      // The upgrade may have filled the change log.
+      if (upgrade) newest = undefined;
     }
 
     this.engine = create({
@@ -1509,8 +1514,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
 
     // The newest change-log entry carries the version (meta `version` is only what runtimes before v3 wrote).
-    const newest = this.driver.exec("SELECT MAX(version) AS v FROM _ember_changes").rows[0]?.v;
-    this.version = Math.max(Number(this.getMeta("version") ?? "0"), Number(newest ?? 0));
+    // Read by the guard's check (`guardAtBoot`), except on the first boot under a runtime with the guard.
+    newest ??= Number(this.driver.exec("SELECT MAX(version) AS v FROM _ember_changes").rows[0]?.v ?? 0);
+    this.version = Math.max(Number(this.getMeta("version") ?? "0"), newest);
     this.loadDedup();
     if (!cached) this.trimRing();
     this.loadOversized();
@@ -4718,10 +4724,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return true;
   }
 
-  /** Writes version bump, change log, scheduled and cancelled jobs. Must run inside a transaction. */
-  private recordCommit(changes: RowChange[], jobs: Job[], cancelled: string[] = [], outcomes: OutcomeEntry[] = []): number {
+  /** Runs the transaction that ends in `recordCommit`: the transaction guard sits on the change record's slot (turn-guard.ts). */
+  private committing<T>(fn: () => T): T {
+    return this.driver.guard.commit((this.version + 1) % ringSize(this.cfg), fn);
+  }
+
+  /**
+   * Writes the scheduled and cancelled jobs, `rest` (what else the caller writes), then the version bump and change record.
+   * Must run inside `committing`'s transaction, as its last write: the change record closes the transaction guard, and a
+   * write after it costs two rows more.
+   */
+  private recordCommit(changes: RowChange[], jobs: Job[], cancelled: string[] = [], rest?: () => void, outcomes: OutcomeEntry[] = []): number {
     let v = this.version;
     const now = Date.now();
+    let record: (() => void) | null = null;
     if (changes.length) {
       v++;
       // A commit may append to the outbox (external indexes) or the broadcast log (`.replicated()`).
@@ -4744,10 +4760,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.oversizedRows.push(v);
       }
       this.dropOversized(v);
-      this.driver.exec(
-        "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(slot) DO UPDATE SET version = excluded.version, at = excluded.at, changes = excluded.changes, dedup = excluded.dedup, acks = excluded.acks",
-        v % ringSize(this.cfg), v, now, text, ring.dedup, ring.acks,
-      );
+      record = () =>
+        this.driver.execRecord(
+          v % ringSize(this.cfg),
+          "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(slot) DO UPDATE SET version = excluded.version, at = excluded.at, changes = excluded.changes, dedup = excluded.dedup, acks = excluded.acks, open = NULL",
+          v, now, text, ring.dedup, ring.acks,
+        );
       // Once known set (most commits), no meta read per commit; the in-memory flag follows the commit (applyRing).
       if (this.maintArmed !== true) {
         if (this.getMeta("next_maint") === null) {
@@ -4759,6 +4777,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     for (const j of jobs) this.insertJob({ jobId: j.id, fn: j.fn, args: j.args, kind: j.kind, runAt: j.runAt });
     for (const id of cancelled) this.cancelRow(id);
+    rest?.();
+    record?.();
     return v;
   }
 
@@ -4801,8 +4821,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const items: MutationBatchItem[] = toRun.map((i) => ({ name: batch[i]!.fn, args: batch[i]!.args, ctx: batch[i]!.ctx }));
         const r0 = this.driver.rowsRead;
         const w0 = this.driver.rowsWritten;
+        // Before the transaction, whose arm reads them: one that only keeps an outcome may write nothing else (`loneWrite`).
+        if (this.pushArms()) this.readyBroadcast();
         // One transaction for the items and the commit's rows, no savepoint unless an item fails (engine.ts).
-        const res = this.engine.commitMutationBatch(items, (results) => {
+        const res = this.committing(() => this.engine.commitMutationBatch(items, (results) => {
           if (results.length !== items.length) throw new Error("engine returned a result count different from the batch size");
           // Nothing written by the batch's runs (private `ctx.sql` tables included): a successful item without changes,
           // jobs or files had no effect at all.
@@ -4847,18 +4869,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               else volatile.push(e);
             } else (all.length ? inRing : inTable).push(e);
           });
-          if (this.recordCommit(all, jobs, cancelled, inRing) !== v) throw new Error("commit version mismatch");
-          if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(items[j]!.args as { table: string; id: string }, r.changes));
-          for (const e of inTable) this.spill(e, now);
-          // #235: Auth commands written by the batch: their tables exist now, and their pair is due.
-          if (cmds) this.authCommandsWritten();
-          // Jobs, `_files` rows (uploads, refcounts reaching zero) whose GC the alarm must schedule, the outbox, the hourly
-          // maintenance, a due time. A commit that touched none of them cannot move the alarm (5 SQL reads saved per
-          // commit); the first one after a wake always arms (`lastArmed` unknown). With the rows, and before
-          // `publish` re-runs subscriptions, where a kill would keep a job and lose its alarm.
-          if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.lastArmed === undefined) this.armInside();
+          // Only an outcome to keep (nothing written, or an error): one write needs no guard.
+          if (!all.length && !jobs.length && !cancelled.length && inTable.length === 1) this.driver.guard.loneWrite();
+          const rest = () => {
+            if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(items[j]!.args as { table: string; id: string }, r.changes));
+            for (const e of inTable) this.spill(e, now);
+            // #235: Auth commands written by the batch: their tables exist now, and their pair is due.
+            if (cmds) this.authCommandsWritten();
+            // Jobs, `_files` rows (uploads, refcounts reaching zero) whose GC the alarm must schedule, the outbox, the hourly
+            // maintenance, a due time. A commit that touched none of them cannot move the alarm (5 SQL reads saved per
+            // commit); the first one after a wake always arms (`lastArmed` unknown). With the rows, and before
+            // `publish` re-runs subscriptions, where a kill would keep a job and lose its alarm.
+            if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.lastArmed === undefined) this.armInside();
+          };
+          if (this.recordCommit(all, jobs, cancelled, rest, inRing) !== v) throw new Error("commit version mismatch");
           return { v, all, volatile };
-        });
+        }));
         this.insideEnded(true);
         this.version = res.v;
         this.applyRing();
@@ -5252,12 +5278,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (pub.committed && (this.pushRowsLeft ??= this.driver.exec("SELECT 1 FROM _ember_bcast_targets LIMIT 1").rows.length > 0)) candidates.push(now);
     }
     // Push: no publisher, or one whose layout is not committed yet, once it booted (it fenced R2 first, §5.1).
-    if (this.replicated.size && this.isReplicatedSource && (!pub || (!pub.committed && pub.isBooted)) && !this.bcastDraining) {
+    if (this.pushArms()) {
       this.bcastNew = false;
-      if (!this.bcastReady) {
-        ensureBroadcastTables(this.driver);
-        this.bcastReady = true;
-      }
+      this.readyBroadcast();
       if (!jobsOnly || this.nextBcastAt === undefined) {
         this.nextBcastAt = nextBroadcastAt(this.driver);
         this.alarmStats.alarmBcastReads++;
@@ -5275,6 +5298,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.refused) for (const at of this.due.candidates(now)) candidates.push(Math.max(at, now));
     else if (this.due.active) candidates.push(now + REFUSED_ALARM_MS);
     return candidates;
+  }
+
+  /** Whether the push layout's broadcast log asks the alarm for a turn. */
+  private pushArms(): boolean {
+    if (!this.replicated.size || !this.isReplicatedSource || this.bcastDraining) return false;
+    const pub = this.publisher;
+    return !pub || (!pub.committed && pub.isBooted);
+  }
+
+  /** The broadcast log's tables, which the arm reads. */
+  private readyBroadcast(): void {
+    if (this.bcastReady) return;
+    ensureBroadcastTables(this.driver);
+    this.bcastReady = true;
   }
 
   private backoff(attempts: number): number {
@@ -5362,7 +5399,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // #235: a job wrote Auth commands. Noted once the transaction committed: a rollback takes their tables away again.
     let cmds = false;
     try {
-      committed = this.driver.transaction(() => {
+      committed = this.committing(() => this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
         const w0 = this.driver.rowsWritten;
         const all: RowChange[] = [];
@@ -5395,7 +5432,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         results.forEach((r, i) => points.push({ fn: jobs[i]!.fn as string, at, error: r.ok ? null : r.error, rowsRead: rr, rowsWritten: ww, usage: r.ok ? r.usage : undefined }));
         const v = this.recordCommit(all, []);
         return { v, changes: all };
-      });
+      }));
     } catch (e) {
       this.ringPending = null;
       points = [];
@@ -5431,7 +5468,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let cmds = false;
     try {
       // The job, its effects and its state update share one transaction (alarm writes are never rolled back: R5).
-      committed = this.driver.transaction(() => {
+      committed = this.committing(() => this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
         const w0 = this.driver.rowsWritten;
         const [r] = this.engine.runMutationBatch([{ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM }]);
@@ -5442,11 +5479,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           this.failJob(job, r.error);
           return null;
         }
-        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []);
+        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? [], () => this.succeedJob(job));
         if (r.authCommands) cmds = true;
-        this.succeedJob(job);
         return { v, changes: r.changes };
-      });
+      }));
     } catch (e) {
       this.ringPending = null;
       this.driver.transaction(() => (isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"))));
@@ -5805,18 +5841,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let cmds = false;
     const { event, user, key } = row.args;
     try {
-      committed = this.driver.transaction(() => {
+      committed = this.committing(() => this.driver.transaction(() => {
         const [r] = this.engine.runMutationBatch([{ name: row.fn, args: { event, user, key }, ctx: SYSTEM }]);
         if (!r) throw new Error("engine returned no result");
         if (!r.ok) {
           this.inboxFail(row, r.error);
           return null;
         }
-        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []);
+        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? [], () => inboxApplied(this.driver, row, Date.now()));
         if (r.authCommands) cmds = true;
-        inboxApplied(this.driver, row, Date.now());
         return { v, changes: r.changes };
-      });
+      }));
     } catch (e) {
       this.ringPending = null;
       // The replicas' pause refused the commit: nothing ran, so it is not an attempt (#370 A-M1).
@@ -6255,7 +6290,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let out: { v: number; changes: RowChange[]; leftDue: number; cmds: boolean } | null = null;
     let point: Parameters<Shard["emitAfterCommit"]>[1][number] | null = null;
     try {
-      out = this.driver.transaction(() => {
+      out = this.committing(() => this.driver.transaction(() => {
         const now = Date.now();
         due.clearPause(item, now);
         ran = due.recheck(item, now);
@@ -6276,7 +6311,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const leftDue = due.postCheck(item, ran, now, Math.max(now, Date.now()), lease);
         due.batchDone(item, item.ids, true);
         return { v: this.recordCommit(r.changes, r.scheduled, r.cancelled ?? []), changes: r.changes, leftDue, cmds: !!r.authCommands };
-      });
+      }));
     } catch (e) {
       this.ringPending = null;
       due.running = null;
@@ -7506,7 +7541,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       version: this.version,
       epoch: this.epoch,
       shard: this.shardName,
-      stats: { ...this.stats, ...this.alarmStats, alarmDueReads, batchSizes: [...this.stats.batchSizes] },
+      stats: { ...this.stats, ...this.alarmStats, guardReopened: this.driver.guard.reopened, alarmDueReads, batchSizes: [...this.stats.batchSizes] },
       subs,
       queries: this.queries.size,
       shared: [...this.queries.values()].filter((e) => e.shared).length,

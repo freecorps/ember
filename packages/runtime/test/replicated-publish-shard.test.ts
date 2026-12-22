@@ -205,8 +205,8 @@ describe("global:main publishes under the test flag", () => {
     const at50 = await perWrite("fifty");
     expect(at50).toBe(at5);
     // E1, exact (replicated-snapshots.md Appendix E): a change here changes the per-write cost. 12 of the write and its
-    // publication, and 2 for the transaction guard (turn-guard.ts, #493) in each of their 4 transactions.
-    expect(at5).toBe(12 + 4 * 2);
+    // publication, and the transaction guard's (turn-guard.ts, #493): 1 in the write's commit, 2 in each of the 3 other transactions.
+    expect(at5).toBe(12 + 1 + 3 * 2);
     // E1's numbers (the PR body): rows written per write in global:main, and push RPCs, at 5 and 50 targets.
     console.log(`C1/E1: global:main rows written per write: ${at5} at 5 targets, ${at50} at 50; push RPCs: ${replicasTest.pushRpcs}`);
     // The push drain never ran: no target was delivered anything, and there is no target row to deliver to.

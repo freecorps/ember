@@ -10,7 +10,15 @@ import { forgetVerifiedInIsolate, type Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { api, connect, hello, shardStub, sleep } from "./helpers.ts";
 
-const OPEN = "INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1";
+const OPEN = {
+  "its own row": "INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1",
+  "a used change-log slot": "UPDATE _ember_changes SET open = 1 WHERE slot = 1",
+  "a new change-log slot": "INSERT INTO _ember_changes(slot, version, at, changes, open) VALUES (2, 0, 0, '', 1)",
+};
+const CLOSE_ALL = ["UPDATE _ember_guard SET open = NULL", "UPDATE _ember_changes SET open = NULL WHERE open IS NOT NULL", "DELETE FROM _ember_changes WHERE version = 0"];
+/** The change log as a runtime before the guard made it, and a commit's change record as `recordCommit` writes it. */
+const LOG_DDL = "CREATE TABLE _ember_changes (slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT) STRICT";
+const RECORD = "INSERT INTO _ember_changes(slot, version, at, changes) VALUES (?, ?, 0, '[]') ON CONFLICT(slot) DO UPDATE SET version = excluded.version, changes = excluded.changes, open = NULL";
 type Inner = { boot(): Promise<void>; alarm(): Promise<void>; driver: DoSqlDriver; storedAlarm: number | null; lastArmed: number | null | undefined; armAlarm(): void; armEarlier(all: boolean): void; resetAlarmCache(): void; pullUnknown(): boolean };
 const inside = <T>(shard: string, f: (i: Inner, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i: Shard, s) => f(i as unknown as Inner, s));
 const send = (shard: string, body = "x") => api("mutation", { fn: "messages:send", args: { channel: "g", body }, shard });
@@ -23,9 +31,9 @@ const dump = (shard: string) =>
     return names.map(({ name }) => `${String(name)}: ${JSON.stringify([...s.storage.sql.exec(`SELECT * FROM "${String(name)}"`).raw()], (_k, v: unknown) => (v instanceof ArrayBuffer ? [...new Uint8Array(v)] : v))}`);
   });
 /** What no turn should ever leave: a committed open guard. `defer_foreign_keys` set to off forgets the violation. */
-const storeOpenGuard = async (shard: string) => {
+const storeOpenGuard = async (shard: string, where: keyof typeof OPEN) => {
   await inside(shard, async (_i, s) => {
-    s.storage.sql.exec(OPEN);
+    s.storage.sql.exec(OPEN[where]);
     s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
     await s.storage.sync();
   });
@@ -36,13 +44,13 @@ it("the cut hook is compiled out of a normal build", () => {
 });
 
 describe("the driver's guard", () => {
-  const withDriver = <T>(name: string, f: (d: DoSqlDriver, open: () => unknown) => T) =>
+  const withDriver = <T>(name: string, f: (d: DoSqlDriver, open: () => unknown, sql: SqlStorage) => T) =>
     runInDurableObject(shardStub(`guard:${name}`), (_i, s) => {
       const d = new DoSqlDriver(s.storage);
       d.exec("CREATE TABLE t (v INTEGER)");
       s.storage.sql.exec("DROP TABLE IF EXISTS _ember_guard");
       s.storage.sql.exec("DROP TABLE IF EXISTS _ember_never");
-      return f(d, () => s.storage.sql.exec("SELECT open FROM _ember_guard").toArray()[0]?.open);
+      return f(d, () => s.storage.sql.exec("SELECT open FROM _ember_guard").toArray()[0]?.open, s.storage.sql);
     });
 
   it("costs two rows and two statements per transaction that writes, none for one that only reads; counted apart from the functions' rows", async () => {
@@ -186,57 +194,71 @@ describe("the driver's guard", () => {
       }
     }
 
-    it("random nested savepoints: the flag is the row's state after every step, and a transaction that ends well commits", async () => {
-      const rng = seededRandom(493);
-      const out = await withDriver("random", (d, stored) => {
-        const isOpen = () => {
-          try {
-            return stored() === 1;
-          } catch {
-            return false; // its tables were rolled back
-          }
-        };
-        let kept = 0;
-        const seen = { commits: 0, rollbacks: 0, savepoints: 0 };
-        for (let run = 0; run < 400; run++) {
-          if (rng() < 0.2) {
-            // As a new shard: the tables are made again, wherever the first write is.
-            d.exec("DROP TABLE IF EXISTS _ember_guard");
-            d.exec("DROP TABLE IF EXISTS _ember_never");
-            d.guard.known(false);
-          }
-          /** Writes that stay if this level is released. */
-          const level = (depth: number): number => {
-            let mine = 0;
-            for (let n = Math.floor(rng() * 5); n > 0; n--) {
-              const r = rng();
-              if (r < 0.4) (write(d, 1), mine++);
-              else if (r < 0.9 && depth < 4) {
-                seen.savepoints++;
-                try {
-                  mine += d.transaction(() => level(depth + 1));
-                } catch (e) {
-                  if ((e as Error).message !== "boom") throw e;
-                }
-              }
-              if (d.guard.isOpen !== isOpen()) throw new Error(`run ${run}, depth ${depth}: the flag says ${d.guard.isOpen}, the row ${isOpen()}`);
+    for (const place of ["its own row", "the change log"] as const) {
+      const ring = place === "the change log";
+      /** As a shard no guarded runtime wrote yet: the guard's place is made again, wherever the first write is. */
+      const fresh = (d: DoSqlDriver) => {
+        for (const q of ring ? ["DROP TABLE _ember_changes", LOG_DDL] : ["DROP TABLE IF EXISTS _ember_guard", "DROP TABLE IF EXISTS _ember_never"]) d.exec(q);
+        d.guard.known({ row: false, ring: false });
+      };
+      it(`random nested savepoints, the guard on ${place}: the flag is the row's state after every step, and a transaction that ends well commits`, async () => {
+        const rng = seededRandom(493);
+        const out = await withDriver(`random-${ring}`, (d, _open, sql) => {
+          const isOpen = () => {
+            try {
+              return sql.exec(`SELECT MAX(open) AS open FROM ${ring ? "_ember_changes" : "_ember_guard"}`).toArray()[0]?.open === 1;
+            } catch {
+              return false; // its place was rolled back
             }
-            return rng() < 0.3 ? boom() : mine;
           };
-          try {
-            kept += d.transaction(() => level(1));
-            seen.commits++;
-          } catch (e) {
-            if ((e as Error).message !== "boom") throw e;
-            seen.rollbacks++;
+          fresh(d);
+          let kept = 0;
+          let version = 0;
+          const seen = { commits: 0, rollbacks: 0, savepoints: 0, records: 0 };
+          for (let run = 0; run < 400; run++) {
+            if (rng() < 0.2) fresh(d);
+            const slot = (version + 1) % 4;
+            /** Writes that stay if this level is released. */
+            const level = (depth: number): number => {
+              let mine = 0;
+              for (let n = Math.floor(rng() * 5); n > 0; n--) {
+                const r = rng();
+                if (r < 0.4) (write(d, 1), mine++);
+                else if (r < 0.9 && depth < 4) {
+                  seen.savepoints++;
+                  try {
+                    mine += d.transaction(() => level(depth + 1));
+                  } catch (e) {
+                    if ((e as Error).message !== "boom") throw e;
+                  }
+                }
+                if (d.guard.isOpen !== isOpen()) throw new Error(`run ${run}, depth ${depth}: the flag says ${d.guard.isOpen}, the row ${isOpen()}`);
+              }
+              // A commit with changes ends in its change record; one without has none.
+              if (ring && depth === 1 && rng() < 0.5) {
+                seen.records++;
+                d.execRecord(slot, RECORD, version + 1);
+                if (d.guard.isOpen || isOpen()) throw new Error(`run ${run}: open after its change record`);
+              }
+              return rng() < 0.3 ? boom() : mine;
+            };
+            const turn = () => d.transaction(() => level(1));
+            try {
+              kept += ring ? d.guard.commit(slot, turn) : turn();
+              seen.commits++;
+              version++;
+            } catch (e) {
+              if ((e as Error).message !== "boom") throw e;
+              seen.rollbacks++;
+            }
+            if (d.guard.isOpen || isOpen()) throw new Error(`run ${run}: open after its end`);
           }
-          if (d.guard.isOpen || isOpen()) throw new Error(`run ${run}: open after its end`);
-        }
-        return { ...seen, kept, rows: d.exec("SELECT COUNT(*) AS n FROM t").rows[0]!.n };
+          return { ...seen, kept, rows: d.exec("SELECT COUNT(*) AS n FROM t").rows[0]!.n };
+        });
+        expect(out.rows).toBe(out.kept);
+        expect(Math.min(out.commits, out.rollbacks, out.savepoints, ring ? out.records : 99)).toBeGreaterThan(50);
       });
-      expect(out.rows).toBe(out.kept);
-      expect(Math.min(out.commits, out.rollbacks, out.savepoints)).toBeGreaterThan(50);
-    });
+    }
   });
 
   it("DDL, renames, cascades and FTS5 run under an open guard", async () => {
@@ -280,14 +302,125 @@ describe("a group whose first mutation succeeds and whose last one fails", () =>
   }
 });
 
+/** The guard of a commit: the change log's slot (`guard.commit`, `execRecord`). */
+describe("the commit's guard, on the change log", () => {
+  type Log = Array<{ slot: number; version: number; changes: string; open: number | null }>;
+  const withLog = <T>(name: string, f: (d: DoSqlDriver, log: () => Log, cost: (fn: () => void) => { own: number; guard: number; statements: number }) => T) =>
+    runInDurableObject(shardStub(`guard-log:${name}`), (_i, s) => {
+      const d = new DoSqlDriver(s.storage);
+      d.exec("CREATE TABLE t (v INTEGER)");
+      // As a runtime before the guard left it.
+      d.exec("DROP TABLE _ember_changes");
+      d.exec(LOG_DDL);
+      d.exec("INSERT INTO _ember_changes(slot, version, at, changes) VALUES (1, 1, 0, '[1]')");
+      const statements = () => Object.values(d.counters).reduce((n: number, c) => n + (Array.isArray(c) ? c[0]! : 0), 0);
+      const cost = (fn: () => void) => {
+        const [w, g, st] = [d.rowsWritten, d.guardRows.rowsWritten, statements()];
+        d.transaction(fn);
+        return { own: d.rowsWritten - w, guard: d.guardRows.rowsWritten - g, statements: statements() - st };
+      };
+      return f(d, () => s.storage.sql.exec("SELECT slot, version, changes, open FROM _ember_changes ORDER BY slot").toArray() as unknown as Log, cost);
+    });
+
+  it("adds its column to an older log on the first commit; costs 1 row with a change record and 2 without", async () => {
+    const out = await withLog("cost", (d, log, cost) => {
+      const seen: Record<string, unknown> = {};
+      d.guard.commit(1, () => d.transaction(() => (d.exec("INSERT INTO t VALUES (1)"), (seen.first = log()))));
+      seen.after = log();
+      seen.withRecord = d.guard.commit(1, () => cost(() => (d.exec("INSERT INTO t VALUES (1)"), d.execRecord(1, RECORD, 2))));
+      seen.recorded = log();
+      seen.without = d.guard.commit(2, () => cost(() => d.exec("INSERT INTO t VALUES (1)")));
+      // The new slot stays, with no version.
+      seen.newSlot = log();
+      seen.newest = d.exec("SELECT MAX(version) AS v FROM _ember_changes").rows[0]!.v;
+      return seen;
+    });
+    expect(out).toEqual({
+      first: [{ slot: 1, version: 1, changes: "[1]", open: 1 }],
+      after: [{ slot: 1, version: 1, changes: "[1]", open: null }],
+      withRecord: { own: 2, guard: 1, statements: 3 },
+      recorded: [{ slot: 1, version: 2, changes: "[]", open: null }],
+      without: { own: 1, guard: 2, statements: 3 },
+      newSlot: [{ slot: 1, version: 2, changes: "[]", open: null }, { slot: 2, version: 0, changes: "", open: null }],
+      newest: 2,
+    });
+  });
+
+  it("each savepoint that rolls back with the mark in it costs one more row and statement", async () => {
+    const out = await withLog("reopen", (d, _log, cost) => {
+      const write = () => d.exec("INSERT INTO t VALUES (1)");
+      const failing = () => expect(() => d.transaction(() => (write(), JSON.parse("boom")))).toThrow();
+      const commit = (version: number, fn: () => void) => d.guard.commit(1, () => cost(() => (fn(), d.execRecord(1, RECORD, version))));
+      commit(2, write); // adds the column
+      return [0, 1, 2].map((n) => commit(3 + n, () => (Array.from({ length: n }, failing), write())));
+    });
+    // Its own rows: the kept one, the record, and each one rolled back, which the platform bills too.
+    expect(out).toEqual([0, 1, 2].map((n) => ({ own: 2 + n, guard: 1 + n, statements: 3 + 2 * n })));
+  });
+
+  it("is closed by the driver when the record went elsewhere, or inside a savepoint; and a rolled-back commit leaves the slot as it was", async () => {
+    const out = await withLog("odd", (d, log) => {
+      const write = () => d.exec("INSERT INTO t VALUES (1)");
+      const seen: Record<string, unknown> = {};
+      d.guard.commit(1, () => d.transaction(() => (write(), d.execRecord(2, RECORD, 2), (seen.otherSlot = d.guard.isOpen))));
+      d.guard.commit(1, () => d.transaction(() => (write(), d.transaction(() => d.execRecord(1, RECORD, 3)), (seen.savepoint = d.guard.isOpen))));
+      seen.log = log().map((r) => [r.slot, r.version, r.open]);
+      try {
+        d.guard.commit(2, () => d.transaction(() => (write(), d.execRecord(2, RECORD, 4), JSON.parse("boom"))));
+      } catch {
+        seen.rolledBack = log().map((r) => [r.slot, r.version, r.open]);
+      }
+      // Nothing of it is remembered: the next commit opens the guard again.
+      d.guard.commit(2, () => d.transaction(() => (write(), (seen.next = d.guard.isOpen))));
+      return { ...seen, end: log().filter((r) => r.open !== null) };
+    });
+    expect(out).toEqual({ otherSlot: true, savepoint: true, log: [[1, 3, null], [2, 2, null]], rolledBack: [[1, 3, null], [2, 2, null]], next: true, end: [] });
+  });
+
+  it("a write after the change record fails the suite (in the build that ships it reopens the guard and is counted)", async () => {
+    const out = await withLog("order", (d) => {
+      const bad = () => d.guard.commit(1, () => d.transaction(() => (d.exec("INSERT INTO t VALUES (1)"), d.execRecord(1, RECORD, 2), d.exec("INSERT INTO t VALUES (2)"))));
+      expect(bad).toThrow(/wrote after its change record/);
+      return { reopened: d.guard.reopened, rows: d.exec("SELECT * FROM t").rows, versions: d.exec("SELECT version FROM _ember_changes").rows.map((r) => r.version) };
+    });
+    expect(out).toEqual({ reopened: 1, rows: [], versions: [1] });
+  });
+
+  it("a transaction declared as one write has no guard, and cannot write twice; the declaration does not outlive it, and counts for nothing after a write", async () => {
+    const out = await withLog("lone", (d, _log, cost) => {
+      const write = (v: number) => d.exec("INSERT INTO t VALUES (?)", v);
+      const one = cost(() => (d.guard.loneWrite(), write(1)));
+      expect(() => d.transaction(() => (d.guard.loneWrite(), write(2), write(3)))).toThrow(/declared as a single write/);
+      const next = cost(() => write(4));
+      const late = cost(() => (write(5), d.guard.loneWrite(), write(6)));
+      return { one, next: next.guard > 0, late: late.guard, rows: d.exec("SELECT v FROM t ORDER BY v").rows.map((r) => r.v) };
+    });
+    expect(out).toEqual({ one: { own: 1, guard: 0, statements: 1 }, next: true, late: 2, rows: [1, 4, 5, 6] });
+  });
+
+  it("a commit without changes does not move the shard's version", async () => {
+    const shard = "guard:no-changes";
+    const later = () => api("mutation", { fn: "jobs:later", args: { label: "x" }, shard });
+    expect((await later()).body.ok).toBe(true);
+    await evictDurableObject(shardStub(shard));
+    expect((await shardStub(shard).inspect()).version).toBe(0);
+    expect((await send(shard)).body.version).toBe(1);
+    expect((await later()).body.ok).toBe(true);
+    await evictDurableObject(shardStub(shard));
+    const { version, stats } = await shardStub(shard).inspect();
+    expect({ version, reopened: stats.guardReopened }).toEqual({ version: 1, reopened: 0 });
+    expect(await inside(shard, (_i, s) => s.storage.sql.exec("SELECT slot, version, open FROM _ember_changes ORDER BY slot").toArray())).toEqual([{ slot: 1, version: 1, open: null }, { slot: 2, version: 0, open: null }]);
+  });
+});
+
 describe("a stored open guard", () => {
-  for (const cached of [false, true]) {
-    it(`stops the shard at boot (${cached ? "cached" : "uncached"}), and is still there after requests, an alarm and a socket`, async () => {
-      const shard = `guard:stored-${cached}`;
+  for (const [cached, where] of [[false, "its own row"], [true, "its own row"], [false, "a used change-log slot"], [true, "a used change-log slot"], [true, "a new change-log slot"]] as const) {
+    it(`stops the shard at boot (${cached ? "cached" : "uncached"}, on ${where}), and is still there after requests, an alarm and a socket`, async () => {
+      const shard = `guard:stored-${cached}-${where.replaceAll(" ", "-")}`;
       const stub = shardStub(shard);
       expect((await send(shard)).body.ok).toBe(true);
       await stub.enqueueJob(shard, { fn: "messages:send", args: { channel: "g", body: "job" }, runAt: Date.now() + 86_400_000 });
-      await storeOpenGuard(shard);
+      await storeOpenGuard(shard, where);
       const before = await dump(shard);
       const id = (await inside(shard, (_i, s) => s.id.toString()));
       if (!cached) forgetVerifiedInIsolate(id);
@@ -317,7 +450,7 @@ describe("a stored open guard", () => {
       expect(await dump(shard)).toEqual(before);
 
       // The operator's exit (a restore: test/restore.test.ts) leaves no open guard, and the shard serves.
-      await inside(shard, (_i, s) => void s.storage.sql.exec("UPDATE _ember_guard SET open = NULL"));
+      await inside(shard, (_i, s) => CLOSE_ALL.forEach((q) => void s.storage.sql.exec(q)));
       await evictDurableObject(stub);
       expect(await list(shard)).toEqual(["x"]);
     });
@@ -352,7 +485,12 @@ it("a brand-new shard whose connection does not check foreign keys says so", asy
 
 describe("a commit the platform refuses", () => {
   /** The next transaction of the shard is never closed, as if the isolate had been stopped inside it. */
-  const breakNext = (shard: string) => inside(shard, (i) => void (i.driver.guard.beforeCommit = () => undefined));
+  const breakNext = (shard: string) =>
+    inside(shard, (i) => {
+      i.driver.guard.beforeCommit = () => undefined;
+      const exec = i.driver.exec.bind(i.driver);
+      i.driver.execRecord = (slot, sql, ...params) => void exec(sql.replace("open = NULL", "open = 1"), slot, ...params);
+    });
 
   it("saves nothing, resets the shard, and tells the caller what happened without naming a cause for sure", async () => {
     const shard = "guard:refused";

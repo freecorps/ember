@@ -3,7 +3,7 @@
 // turn at its k-th write, leaves what a killed isolate leaves (transactions neither rolled back nor finished), makes the
 // turn durable and aborts the object. Every kind of write turn is cut at every write; what the next boot finds must be
 // a state the platform may keep. The same sweep without the guard must fail.
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { action, defineApp, defineSchema, defineTable, DUE_DDL, dueArgs, internalMutation, makeConvexId, mutation, query, seededRandom, unsafeRef, v } from "@freecorps/ember-server";
 import { ADMIN_MODULE } from "../src/admin-data.ts";
@@ -56,6 +56,8 @@ const functions = {
         if (a.cancel !== undefined) scheduler.cancel(a.cancel);
       },
     }),
+    plan: mutation({ args: {}, handler: (ctx) => ([2, 3].forEach((n) => app(ctx).scheduler.runAfter(later, ref("t:job"), { n })), null) }),
+    nothing: mutation({ args: {}, handler: () => null }),
     fail: mutation({
       args: {},
       handler: (ctx) => {
@@ -184,6 +186,18 @@ const turns: Record<string, Turn> = {
   },
   "a group whose first mutation writes no document and whose last one fails": {
     run: async (i, _s, shard) => expect(await Promise.all([mutate(i, shard, "t:upload"), mutate(i, shard, "t:fail")])).toMatchObject([{ ok: true }, { ok: false }]),
+  },
+  // The guard sits on the change log's next slot: here one that held an older version, and is the commit's own (ring of 2).
+  "a group of mutations on a change-log slot used before": {
+    setup: async (i, _s, shard) => {
+      i.cfg = { ...i.cfg, changeLogVersions: 2 };
+      for (const n of [1, 2, 3]) await mutate(i, shard, "t:add", { room: "a", n });
+    },
+    run: (i, _s, shard) => Promise.all([mutate(i, shard, "t:busy", {}), mutate(i, shard, "t:fail"), mutate(i, shard, "t:add", { room: "a", n: 4 })]),
+  },
+  "a mutation that only schedules": {
+    setup: (i, _s, shard) => mutate(i, shard, "t:add", { room: "a", n: 1 }),
+    run: (i, _s, shard) => mutate(i, shard, "t:plan"),
   },
   "a write to a replicated table in global:main": {
     setup: (i) => mutate(i, "global:main", "t:put", { table: "shared", doc: { v: 1 } }),
@@ -424,4 +438,16 @@ describe("a turn stopped at every one of its writes", () => {
       if (t.pair) expect(without.apart.length, "without the guard, some cut parts the writes that must agree").toBeGreaterThan(0);
     }, 120_000);
   }
+});
+
+it("a commit that only keeps an outcome is one write, also as the first of global:main after a wake (whose arm makes the broadcast log's tables)", async () => {
+  await inside("global:main", (i) => mutate(i, "global:main", "t:put", { table: "shared", doc: { v: 1 } }));
+  await evictDurableObject(shardStub("global:main"));
+  const out = await inside("global:main", async (i, s) => {
+    for (const t of ["_ember_bcast", "_ember_bcast_targets"]) s.storage.sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    Object.assign(i, { bcastReady: false, lastArmed: undefined }); // no arm of this instance made them yet
+    const r = await i.mutation("global:main", "t:nothing", {}, null, true, { dedupKey: "once" });
+    return { ok: r.ok, guard: (i as unknown as { driver: { guardRows: { rowsWritten: number } } }).driver.guardRows.rowsWritten };
+  });
+  expect(out).toEqual({ ok: true, guard: 0 });
 });

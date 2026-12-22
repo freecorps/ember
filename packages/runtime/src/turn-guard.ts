@@ -8,68 +8,148 @@
 import { EmberError, type EmberErrorCode } from "@freecorps/ember-server";
 import { CUT_TEST_FLAG, cutTest, dumpTables } from "./cut-test.ts";
 
+declare const __EMBER_GUARD_TEST__: boolean | undefined;
+
+/** A commit that writes after its change record throws, so the suite fails (a Vitest build-time constant of every runtime project; `false` in `dist/`, where it only counts). */
+const GUARD_TEST_FLAG: boolean = typeof __EMBER_GUARD_TEST__ === "boolean" && __EMBER_GUARD_TEST__;
+
 /**
  * `_ember_never` never has a row, so `open` set to anything violates the key until it is NULL again. Created on the first
  * guarded write, without a new `rt_schema` (older runtimes ignore both tables). The guard's table comes last: seeing it
  * means both exist.
  */
-export const GUARD_DDL =
-  "CREATE TABLE IF NOT EXISTS _ember_never (id INTEGER PRIMARY KEY); " +
-  "CREATE TABLE IF NOT EXISTS _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)";
+const NEVER_DDL = "CREATE TABLE IF NOT EXISTS _ember_never (id INTEGER PRIMARY KEY); ";
+const KEY = "open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED";
+export const GUARD_DDL = `${NEVER_DDL}CREATE TABLE IF NOT EXISTS _ember_guard (one INTEGER PRIMARY KEY, ${KEY})`;
 const OPEN = "INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1";
 const CLOSE = "UPDATE _ember_guard SET open = NULL WHERE one = 1";
+
+/**
+ * A commit marks the change-log slot its version will take instead, and its change record, written last, clears the mark:
+ * 1 row instead of 2 (docs/design/partial-writes.md §4). A slot never used gets version 0, which no reader of the log takes
+ * for a version. An older runtime names the columns it writes, so it leaves this one NULL.
+ */
+export const RING_GUARD_DDL = `${NEVER_DDL}ALTER TABLE _ember_changes ADD COLUMN ${KEY}`;
+const OPEN_SLOT = "INSERT INTO _ember_changes(slot, version, at, changes, open) VALUES (?, 0, 0, '', 1) ON CONFLICT(slot) DO UPDATE SET open = 1";
+const CLOSE_SLOT = "UPDATE _ember_changes SET open = NULL WHERE slot = ?";
+
+/** A guard's place in the database exists: seen at boot, or created at this depth of the transaction now running. */
+type Made = "no" | "yes" | number;
 
 /** One driver's guard. `depth`: 1 is the outermost transaction, more are savepoints. */
 export class TurnGuard {
   /** The depth the guard was opened at in the transaction now running (0: closed). A savepoint's rollback closes it again. */
   private open = 0;
-  /** The tables exist: seen at boot (`known`), or created at this depth of the transaction now running. */
-  private made: "no" | "yes" | number = "no";
+  /** The slot it was opened on (null: the guard's own row). */
+  private at: number | null = null;
+  private readonly made: { row: Made; ring: Made } = { row: "no", ring: "no" };
+  /** While a commit runs (`Shard.committing`): the slot its change record goes to. */
+  private slot: number | null = null;
+  /** The change record of the transaction now running closed the guard: it had to be its last write. */
+  private recorded = false;
+  /** The transaction now running is one write (`loneWrite`): declared, then done. */
+  private lone: "no" | "declared" | "done" = "no";
+  /** Transactions that wrote after their change record: safe, at 2 more rows each. A write on the wrong side of `recordCommit`. */
+  reopened = 0;
 
   /** `run`: executes one statement and counts its rows. */
-  constructor(private readonly run: (sql: string) => void) {}
+  constructor(private readonly run: (sql: string, ...params: number[]) => void) {}
 
   get isOpen(): boolean {
     return this.open > 0;
   }
 
-  /** The boot found the tables. */
-  known(exists: boolean): void {
-    this.made = exists ? "yes" : "no";
+  /** What the boot found. */
+  known(exists: { row: boolean; ring: boolean }): void {
+    this.made.row = exists.row ? "yes" : "no";
+    this.made.ring = exists.ring ? "yes" : "no";
   }
 
-  /** Before a write inside a transaction. */
-  beforeWrite(depth: number): void {
-    if (CUT_TEST_FLAG && cutTest.unguarded) return;
-    if (this.made === "no") {
-      this.run(GUARD_DDL);
-      this.made = depth;
+  /** `fn` runs the transaction of a commit whose change record goes to `slot`. */
+  commit<T>(slot: number, fn: () => T): T {
+    this.slot = slot;
+    try {
+      return fn();
+    } finally {
+      this.slot = null;
     }
-    this.run(OPEN);
+  }
+
+  /**
+   * The next write is the only one of the transaction now running: no guard, since a kill does not split a statement. A
+   * second write throws before it runs. Ignored once something was written.
+   */
+  loneWrite(): void {
+    if (!this.open && !this.recorded && this.lone === "no") this.lone = "declared";
+  }
+
+  /** Before a write inside a transaction, while the guard is closed. */
+  beforeWrite(depth: number): void {
+    if (this.lone === "done") throw new Error("a transaction declared as a single write (loneWrite) wrote again");
+    if (this.lone === "declared") {
+      this.lone = "done";
+      return;
+    }
+    if (this.recorded) {
+      this.reopened++;
+      if (GUARD_TEST_FLAG) throw new Error("a commit wrote after its change record (recordCommit)");
+    }
+    const kind = this.slot === null ? "row" : "ring";
+    if (this.made[kind] === "no") {
+      this.run(kind === "row" ? GUARD_DDL : RING_GUARD_DDL);
+      this.made[kind] = depth;
+    }
+    if (CUT_TEST_FLAG && cutTest.unguarded) return;
+    this.at = this.slot;
+    if (this.at === null) this.run(OPEN);
+    else this.run(OPEN_SLOT, this.at);
     this.open = depth;
+  }
+
+  /** The change record of `slot` was written, clearing the mark. In a savepoint its rollback would bring it back: closed at the end instead. */
+  recordWritten(slot: number, depth: number): void {
+    if (depth !== 1 || !this.open || this.at !== slot) return;
+    this.open = 0;
+    this.recorded = true;
   }
 
   /** The outermost transaction's last statement. */
   beforeCommit(): void {
-    if (this.open) this.run(CLOSE);
+    if (!this.open) return;
+    if (this.at === null) this.run(CLOSE);
+    else this.run(CLOSE_SLOT, this.at);
   }
 
   /** The outermost transaction ended well. */
   committed(): void {
-    this.open = 0;
-    if (this.made !== "no") this.made = "yes";
+    this.ended();
+    if (this.made.row !== "no") this.made.row = "yes";
+    if (this.made.ring !== "no") this.made.ring = "yes";
   }
 
   /** The savepoint at `depth` was released: what it opened and created is its parent's now, and only the parent's rollback undoes it. */
   released(depth: number): void {
     if (this.open >= depth) this.open = depth - 1;
-    if (typeof this.made === "number" && this.made >= depth) this.made = depth - 1;
+    for (const k of ["row", "ring"] as const) {
+      const at = this.made[k];
+      if (typeof at === "number" && at >= depth) this.made[k] = depth - 1;
+    }
   }
 
   /** The transaction or savepoint at `depth` rolled back, with what was written in it. */
   rolledBack(depth: number): void {
     if (this.open >= depth) this.open = 0;
-    if (typeof this.made === "number" && this.made >= depth) this.made = "no";
+    for (const k of ["row", "ring"] as const) {
+      const at = this.made[k];
+      if (typeof at === "number" && at >= depth) this.made[k] = "no";
+    }
+    if (depth === 1) this.ended();
+  }
+
+  private ended(): void {
+    this.open = 0;
+    this.recorded = false;
+    this.lone = "no";
   }
 }
 
@@ -78,25 +158,34 @@ export const READ_ONLY_CODES: readonly string[] = ["RuntimeSchemaTooNew", "Parti
 
 /**
  * The boot's check, before anything is written: the next guarded transaction would close a stored guard, and with it
- * the only evidence. `stop`: why this shard must not run. `exists`: the guard's tables are there. `read`:
- * the rows it read (it goes around the driver, which counts them).
+ * the only evidence. `stop`: why this shard must not run. `exists`: which guards' places are there. `newest`: the change
+ * log's newest version, which the boot needs and this reads on its way (undefined: not read). `statements` and `read`: what
+ * it ran and the rows it read (it goes around the driver, which counts them).
  */
-export function guardAtBoot(sql: SqlStorage, id: string): { exists: boolean; stop: EmberError | null; read: number } {
+export function guardAtBoot(sql: SqlStorage, id: string): { exists: { row: boolean; ring: boolean }; stop: EmberError | null; newest: number | undefined; statements: number; read: number } {
   if (CUT_TEST_FLAG && cutTest.bootOf === id) {
     cutTest.bootOf = undefined;
     cutTest.booted = dumpTables(sql);
   }
-  let row: Record<string, SqlStorageValue> | undefined;
-  let exists = true;
-  try {
-    row = sql.exec("SELECT open FROM _ember_guard WHERE one = 1").toArray()[0];
-  } catch (e) {
-    if (!/no such table/i.test(String((e as Error | null)?.message ?? e))) throw e;
-    exists = false;
-  }
-  const read = row ? 1 : 0;
-  if (row && row.open !== null) return { exists, stop: partialWrite(), read };
-  return { exists, stop: sql.exec("PRAGMA foreign_keys").toArray()[0]?.foreign_keys === 1 ? null : guardOff(), read };
+  let read = 0;
+  let statements = 1;
+  /** The row of `query`, or null where its table or column was never created. */
+  const first = (query: string): Record<string, SqlStorageValue> | null => {
+    statements++;
+    try {
+      const c = sql.exec(query);
+      const row = c.toArray()[0] ?? {};
+      read += c.rowsRead;
+      return row;
+    } catch (e) {
+      if (!/no such (?:table|column)/i.test(String((e as Error | null)?.message ?? e))) throw e;
+      return null;
+    }
+  };
+  const row = first("SELECT open FROM _ember_guard WHERE one = 1");
+  const ring = first("SELECT MAX(version) AS v, MAX(open) AS open FROM _ember_changes");
+  const stop = (row?.open ?? null) !== null || (ring?.open ?? null) !== null ? partialWrite() : sql.exec("PRAGMA foreign_keys").toArray()[0]?.foreign_keys === 1 ? null : guardOff();
+  return { exists: { row: row !== null, ring: ring !== null }, stop, newest: ring === null ? undefined : Number(ring.v ?? 0), statements, read };
 }
 
 const partialWrite = (): EmberError =>

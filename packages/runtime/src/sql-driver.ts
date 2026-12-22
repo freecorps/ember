@@ -56,7 +56,8 @@ const isRead = (sql: string): boolean => isSingleSelect(sql) || (/^\s*WITH\b/i.t
  * - Nested `transaction` calls are savepoints (DO nests transactionSync natively).
  * - A callback that returns a Promise is rejected and its writes rolled back:
  *   transactionSync would otherwise commit before the async work runs.
- * - A transaction that writes is guarded (turn-guard.ts): opened before its first write, closed as its last statement.
+ * - A transaction that writes is guarded (turn-guard.ts): opened before its first write, closed as its last statement, or by
+ *   a commit's change record (`execRecord`).
  */
 export class DoSqlDriver implements SqlDriver {
   depth = 0;
@@ -80,9 +81,9 @@ export class DoSqlDriver implements SqlDriver {
   onRollback: (() => void) | null = null;
 
   /** Against a transaction saved halfway (turn-guard.ts). */
-  readonly guard = new TurnGuard((sql) => {
+  readonly guard = new TurnGuard((sql, ...params) => {
     if (CUT_TEST_FLAG) cutCheck(this.storage, true, this.depth);
-    this.count(sql, this.storage.sql.exec(sql), this.guardRows);
+    this.count(sql, this.storage.sql.exec(sql, ...params), this.guardRows);
   });
   /** The rows the guard read and wrote. Apart from `rowsRead` / `rowsWritten`, which functions are measured by; billed all the same. */
   readonly guardRows = { rowsRead: 0, rowsWritten: 0 };
@@ -106,6 +107,12 @@ export class DoSqlDriver implements SqlDriver {
     }
     const { r, w } = this.count(sql, cursor);
     return { rows, rowsRead: r, rowsWritten: w };
+  }
+
+  /** The change record of a commit (`guard.commit`), into `slot`: `sql` clears the guard's mark there, so it is the commit's last write. */
+  execRecord(slot: number, sql: string, ...params: SqlValue[]): void {
+    this.exec(sql, slot, ...params);
+    this.guard.recordWritten(slot, this.depth);
   }
 
   /**
