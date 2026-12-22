@@ -1,0 +1,283 @@
+{
+ "mode": "local",
+ "run": "42bbb8",
+ "startedAt": "2026-12-22T11:17:46.218Z",
+ "checks": [
+  {
+   "q": "1",
+   "rule": "import: a killed batch is wholly absent or wholly there, and the batch sent again is whole",
+   "ok": true,
+   "got": {
+    "counted": "9/9",
+    "found": {
+     "absent": 7,
+     "whole": 2
+    },
+    "logged": {
+     "between 1 of 2": 7,
+     "at the kill": 2
+    },
+    "outcomes": {
+     "no line": 9
+    },
+    "fails": [],
+    "withoutTheGuard": "6/6 half-written"
+   }
+  },
+  {
+   "q": "1b",
+   "rule": "import: the caller gets 503, Retry-After, `unavailable` and the reset text",
+   "ok": true,
+   "got": {
+    "right": "6/6",
+    "others": {}
+   }
+  },
+  {
+   "q": "2",
+   "rule": "due batch, killed by CPU: no boot finds a half-written state, and every row is delivered once",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 8
+    },
+    "logged": {
+     "between 2 of 2": 8
+    },
+    "outcomes": {
+     "no line": 8
+    },
+    "fails": []
+   }
+  },
+  {
+   "q": "3",
+   "rule": "a job killed on every try, one request 5.5 minutes after the last: it runs once within 60 s",
+   "ok": false,
+   "got": [
+    {
+     "tries": 14,
+     "lastTryMs": 147367,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 0,
+     "ranMs": null
+    }
+   ]
+  },
+  {
+   "q": "1",
+   "rule": "PLANTED, must be caught: import without the guard, by rule 1",
+   "ok": true,
+   "got": {
+    "counted": "6/6",
+    "found": {
+     "half": 6
+    },
+    "logged": {
+     "at the kill": 6
+    },
+    "outcomes": {
+     "no line": 6
+    },
+    "fails": [
+     "off/import/first/heap/0: boot 1 found a half-written state: the documents, without the delete, the epoch",
+     "off/import/mid/heap/0: boot 1 found a half-written state: the documents, without the delete, the epoch",
+     "off/import/last/heap/0: boot 1 found a half-written state: the delete, the documents, without the epoch",
+     "off/import/first/buffer/1: boot 1 found a half-written state: the documents, without the delete, the epoch",
+     "off/import/mid/buffer/1: boot 1 found a half-written state: the documents, without the delete, the epoch",
+     "off/import/last/buffer/1: boot 1 found a half-written state: the delete, the documents, without the epoch"
+    ]
+   }
+  },
+  {
+   "q": "1b",
+   "rule": "PLANTED, must be caught: its callers, by rule 1b",
+   "ok": true,
+   "got": {
+    "{\"status\":500,\"retryAfter\":null,\"body\":{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"internal error\"}}}": 6
+   }
+  },
+  {
+   "q": "2",
+   "rule": "PLANTED, must be caught: a due batch without the guard, by rule 2",
+   "ok": true,
+   "got": {
+    "counted": "3/3",
+    "found": {
+     "half": 3
+    },
+    "logged": {
+     "at the kill": 3
+    },
+    "outcomes": {
+     "no line": 3
+    },
+    "fails": [
+     "off/due/last/heap/0: boot 1 found a half-written state: notes_01MAEQHQGB00P4JRY28AZG0WRX is stored, and no change record has it; wakes_01MAEQHQ3Q009W11TEGB8Y2R69 differs from its last change record; wakes_01MAEQHQ3Q0170SP9K11G5AD1N differs from its last change record; wakes_01MAEQHQ3Q02Q15M4TAZEPY5AD differs from its last change record; not done once: half notes_01MAEQHQGB00P4JRY28AZG0WRX is stored, and no change record has it; wakes_01MAEQHQ3Q009W11TEGB8Y2R69 differs from its last change record; wakes_01MAEQHQ3Q0170SP9K11G5AD1N differs from its last change record; wakes_01MAEQHQ3Q02Q15M4TAZEPY5AD differs from its last change record ",
+     "off/due/last/heap/1: boot 1 found a half-written state: notes_01MAEQHSA500TQGAPQ6RQXCXDS is stored, and no change record has it; wakes_01MAEQHRXJ00QDA5HBBJCCH8X6 differs from its last change record; wakes_01MAEQHRXJ01X9754GNCYJV8Y3 differs from its last change record; wakes_01MAEQHRXJ02D7F1HH50X056AP differs from its last change record; not done once: half notes_01MAEQHSA500TQGAPQ6RQXCXDS is stored, and no change record has it; wakes_01MAEQHRXJ00QDA5HBBJCCH8X6 differs from its last change record; wakes_01MAEQHRXJ01X9754GNCYJV8Y3 differs from its last change record; wakes_01MAEQHRXJ02D7F1HH50X056AP differs from its last change record ",
+     "off/due/last/heap/2: boot 1 found a half-written state: notes_01MAEQHV3Y009CDZ9W2QCFJNPJ is stored, and no change record has it; wakes_01MAEQHTQB00NQDHANS5R07SSA differs from its last change record; wakes_01MAEQHTQB01B9M6W9AZJTNV0T differs from its last change record; wakes_01MAEQHTQB02X2B9G8XXYS587Z differs from its last change record; not done once: half notes_01MAEQHV3Y009CDZ9W2QCFJNPJ is stored, and no change record has it; wakes_01MAEQHTQB00NQDHANS5R07SSA differs from its last change record; wakes_01MAEQHTQB01B9M6W9AZJTNV0T differs from its last change record; wakes_01MAEQHTQB02X2B9G8XXYS587Z differs from its last change record "
+    ]
+   }
+  },
+  {
+   "q": "3",
+   "rule": "PLANTED, must be caught: an instance whose alarm is never set, by rule 3",
+   "ok": true,
+   "got": [
+    {
+     "build": "noarm",
+     "kind": "late",
+     "shard": "stuck-late-0",
+     "tries": [
+      5,
+      5,
+      2091,
+      2309,
+      6863,
+      6893,
+      15664,
+      16544,
+      33067,
+      34201,
+      71091,
+      72916,
+      145131,
+      147367
+     ],
+     "outcomes": [
+      ""
+     ],
+     "askedMs": 531059,
+     "quietMs": 531059,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 0,
+     "ranMs": null,
+     "jobAfter": [
+      "pending"
+     ],
+     "alarmAfter": null
+    }
+   ]
+  }
+ ],
+ "invalid": [],
+ "writes": {
+  "due": [
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "DELETE FROM _ember_rt_meta WHERE k = ?",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ],
+  "import": [
+   "INSERT INTO \"notes\" (\"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by_creation_",
+   "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+   "DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"",
+   "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+  ]
+ },
+ "stucks": [
+  {
+   "build": "on",
+   "kind": "late",
+   "shard": "stuck-late-0",
+   "tries": [
+    5,
+    5,
+    2091,
+    2309,
+    6863,
+    6893,
+    15664,
+    16544,
+    33067,
+    34201,
+    71091,
+    72916,
+    145131,
+    147367
+   ],
+   "outcomes": [
+    ""
+   ],
+   "askedMs": 531058,
+   "quietMs": 531058,
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 0,
+   "ranMs": null,
+   "jobAfter": [
+    "pending"
+   ],
+   "alarmAfter": null
+  },
+  {
+   "build": "noarm",
+   "kind": "late",
+   "shard": "stuck-late-0",
+   "tries": [
+    5,
+    5,
+    2091,
+    2309,
+    6863,
+    6893,
+    15664,
+    16544,
+    33067,
+    34201,
+    71091,
+    72916,
+    145131,
+    147367
+   ],
+   "outcomes": [
+    ""
+   ],
+   "askedMs": 531059,
+   "quietMs": 531059,
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 0,
+   "ranMs": null,
+   "jobAfter": [
+    "pending"
+   ],
+   "alarmAfter": null
+  }
+ ],
+ "endedAt": "2026-12-22T11:27:51.491Z",
+ "repeats": [
+  {"id":"off/import/first/heap/0","build":"off","case":"import","cut":"first","how":"heap","n":0,"shard":"org:off-import-first-heap-0","at":1797938272353,"armedBoot":"7cfc586f","armedAlarm":1797941872363,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":55,"killAt":1797938272431,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941872363},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872363,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/first/heap/0","build":"on","case":"import","cut":"first","how":"heap","n":0,"shard":"org:on-import-first-heap-0","at":1797938272353,"armedBoot":"a3f87c7c","armedAlarm":1797941872364,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":55,"killAt":1797938272442,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941872364},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872364,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/mid/heap/0","build":"off","case":"import","cut":"mid","how":"heap","n":0,"shard":"org:off-import-mid-heap-0","at":1797938272500,"armedBoot":"29aeedc3","armedAlarm":1797941872510,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":55,"killAt":1797938272572,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941872510},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872510,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/heap/0","build":"on","case":"import","cut":"mid","how":"heap","n":0,"shard":"org:on-import-mid-heap-0","at":1797938272509,"armedBoot":"ef510289","armedAlarm":1797941872519,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":53,"killAt":1797938272579,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941872519},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872519,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/last/heap/0","build":"off","case":"import","cut":"last","how":"heap","n":0,"shard":"org:off-import-last-heap-0","at":1797938272637,"armedBoot":"8f45c624","armedAlarm":1797941872647,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":58,"killAt":1797938272709,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"half","why":["the delete, the documents, without the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the delete, the documents, without the epoch"],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941872647},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872647,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/last/heap/0","build":"on","case":"import","cut":"last","how":"heap","n":0,"shard":"org:on-import-last-heap-0","at":1797938272641,"armedBoot":"9fab4ec7","armedAlarm":1797941872650,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":55,"killAt":1797938272711,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941872650},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872650,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/heap/0","build":"on","case":"import","cut":"after","how":"heap","n":0,"shard":"org:on-import-after-heap-0","at":1797938272777,"armedBoot":"7448a24f","armedAlarm":1797941872787,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":55,"killAt":1797938272851,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941872787},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872787,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"off/import/first/buffer/1","build":"off","case":"import","cut":"first","how":"buffer","n":1,"shard":"org:off-import-first-buffer-1","at":1797938272777,"armedBoot":"a6f4518b","armedAlarm":1797941872787,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":56,"killAt":1797938272850,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941872787},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872787,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/first/buffer/1","build":"on","case":"import","cut":"first","how":"buffer","n":1,"shard":"org:on-import-first-buffer-1","at":1797938272915,"armedBoot":"9377f965","armedAlarm":1797941872927,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":56,"killAt":1797938272990,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941872927},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872927,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/mid/buffer/1","build":"off","case":"import","cut":"mid","how":"buffer","n":1,"shard":"org:off-import-mid-buffer-1","at":1797938272915,"armedBoot":"76391cb5","armedAlarm":1797941872927,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":55,"killAt":1797938272990,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941872927},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941872927,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/buffer/1","build":"on","case":"import","cut":"mid","how":"buffer","n":1,"shard":"org:on-import-mid-buffer-1","at":1797938273054,"armedBoot":"698d7c6b","armedAlarm":1797941873064,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":55,"killAt":1797938273132,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941873064},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941873064,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/last/buffer/1","build":"off","case":"import","cut":"last","how":"buffer","n":1,"shard":"org:off-import-last-buffer-1","at":1797938273054,"armedBoot":"33b1bf33","armedAlarm":1797941873064,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":55,"killAt":1797938273131,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"half","why":["the delete, the documents, without the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the delete, the documents, without the epoch"],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941873064},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941873064,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"off/import/last/cpu/0","build":"off","case":"import","cut":"last","how":"cpu","n":0,"shard":"org:off-import-last-cpu-0","at":1797938273197,"armedBoot":"c2ec73ff","armedAlarm":1797941873204,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":56,"killAt":1797938273267,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941873204},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941873204,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/buffer/1","build":"on","case":"import","cut":"last","how":"buffer","n":1,"shard":"org:on-import-last-buffer-1","at":1797938273196,"armedBoot":"1df6d59a","armedAlarm":1797941873207,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":56,"killAt":1797938273267,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941873207},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941873207,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/buffer/1","build":"on","case":"import","cut":"after","how":"buffer","n":1,"shard":"org:on-import-after-buffer-1","at":1797938273333,"armedBoot":"3e82abba","armedAlarm":1797941873342,"answer":{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}},"backMs":56,"killAt":1797938273404,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797941873342},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941873342,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/last/cpu/0","build":"on","case":"import","cut":"last","how":"cpu","n":0,"shard":"org:on-import-last-cpu-0","at":1797938273469,"armedBoot":"5d45ae81","armedAlarm":1797941873480,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":56,"killAt":1797938273542,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797941873480},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941873480,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/due/last/cpu/0","build":"on","case":"due","cut":"last","how":"cpu","n":0,"shard":"org:on-due-last-cpu-0","at":1797938273606,"armedBoot":"43143172","armedAlarm":1797938274069,"backMs":58,"killAt":1797938274077,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938276073},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941873613}},
+  {"id":"off/due/last/heap/0","build":"off","case":"due","cut":"last","how":"heap","n":0,"shard":"org:off-due-last-heap-0","at":1797938273332,"armedBoot":"52525491","armedAlarm":1797938273797,"backMs":58,"killAt":1797938273804,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"half","why":["notes_01MAEQHQGB00P4JRY28AZG0WRX is stored, and no change record has it","wakes_01MAEQHQ3Q009W11TEGB8Y2R69 differs from its last change record","wakes_01MAEQHQ3Q0170SP9K11G5AD1N differs from its last change record","wakes_01MAEQHQ3Q02Q15M4TAZEPY5AD differs from its last change record"],"counted":true,"fails":["boot 1 found a half-written state: notes_01MAEQHQGB00P4JRY28AZG0WRX is stored, and no change record has it; wakes_01MAEQHQ3Q009W11TEGB8Y2R69 differs from its last change record; wakes_01MAEQHQ3Q0170SP9K11G5AD1N differs from its last change record; wakes_01MAEQHQ3Q02Q15M4TAZEPY5AD differs from its last change record","not done once: half notes_01MAEQHQGB00P4JRY28AZG0WRX is stored, and no change record has it; wakes_01MAEQHQ3Q009W11TEGB8Y2R69 differs from its last change record; wakes_01MAEQHQ3Q0170SP9K11G5AD1N differs from its last change record; wakes_01MAEQHQ3Q02Q15M4TAZEPY5AD differs from its last change record "],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797938275802},"final":{"ok":false,"is":"half","why":["notes_01MAEQHQGB00P4JRY28AZG0WRX is stored, and no change record has it","wakes_01MAEQHQ3Q009W11TEGB8Y2R69 differs from its last change record","wakes_01MAEQHQ3Q0170SP9K11G5AD1N differs from its last change record","wakes_01MAEQHQ3Q02Q15M4TAZEPY5AD differs from its last change record"],"alarm":1797938275802}},
+  {"id":"on/due/last/cpu/1","build":"on","case":"due","cut":"last","how":"cpu","n":1,"shard":"org:on-due-last-cpu-1","at":1797938274445,"armedBoot":"d264e88e","armedAlarm":1797938274914,"backMs":57,"killAt":1797938274919,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938276917},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941874457}},
+  {"id":"on/due/last/cpu/2","build":"on","case":"due","cut":"last","how":"cpu","n":2,"shard":"org:on-due-last-cpu-2","at":1797938275279,"armedBoot":"ed7bf7a0","armedAlarm":1797938275744,"backMs":57,"killAt":1797938275749,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938277746},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941875288}},
+  {"id":"on/due/last/cpu/3","build":"on","case":"due","cut":"last","how":"cpu","n":3,"shard":"org:on-due-last-cpu-3","at":1797938276107,"armedBoot":"270badae","armedAlarm":1797938276572,"backMs":58,"killAt":1797938276580,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938278574},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941876116}},
+  {"id":"off/due/last/heap/1","build":"off","case":"due","cut":"last","how":"heap","n":1,"shard":"org:off-due-last-heap-1","at":1797938275181,"armedBoot":"3159ef4c","armedAlarm":1797938275648,"backMs":56,"killAt":1797938275653,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"half","why":["notes_01MAEQHSA500TQGAPQ6RQXCXDS is stored, and no change record has it","wakes_01MAEQHRXJ00QDA5HBBJCCH8X6 differs from its last change record","wakes_01MAEQHRXJ01X9754GNCYJV8Y3 differs from its last change record","wakes_01MAEQHRXJ02D7F1HH50X056AP differs from its last change record"],"counted":true,"fails":["boot 1 found a half-written state: notes_01MAEQHSA500TQGAPQ6RQXCXDS is stored, and no change record has it; wakes_01MAEQHRXJ00QDA5HBBJCCH8X6 differs from its last change record; wakes_01MAEQHRXJ01X9754GNCYJV8Y3 differs from its last change record; wakes_01MAEQHRXJ02D7F1HH50X056AP differs from its last change record","not done once: half notes_01MAEQHSA500TQGAPQ6RQXCXDS is stored, and no change record has it; wakes_01MAEQHRXJ00QDA5HBBJCCH8X6 differs from its last change record; wakes_01MAEQHRXJ01X9754GNCYJV8Y3 differs from its last change record; wakes_01MAEQHRXJ02D7F1HH50X056AP differs from its last change record "],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797938277651},"final":{"ok":false,"is":"half","why":["notes_01MAEQHSA500TQGAPQ6RQXCXDS is stored, and no change record has it","wakes_01MAEQHRXJ00QDA5HBBJCCH8X6 differs from its last change record","wakes_01MAEQHRXJ01X9754GNCYJV8Y3 differs from its last change record","wakes_01MAEQHRXJ02D7F1HH50X056AP differs from its last change record"],"alarm":1797938277651}},
+  {"id":"on/due/last/cpu/4","build":"on","case":"due","cut":"last","how":"cpu","n":4,"shard":"org:on-due-last-cpu-4","at":1797938276938,"armedBoot":"22a5d30a","armedAlarm":1797938277403,"backMs":57,"killAt":1797938277408,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938279406},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941876946}},
+  {"id":"on/due/last/cpu/5","build":"on","case":"due","cut":"last","how":"cpu","n":5,"shard":"org:on-due-last-cpu-5","at":1797938277769,"armedBoot":"3b609307","armedAlarm":1797938278237,"backMs":58,"killAt":1797938278243,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938280240},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941877779}},
+  {"id":"off/due/last/heap/2","build":"off","case":"due","cut":"last","how":"heap","n":2,"shard":"org:off-due-last-heap-2","at":1797938277032,"armedBoot":"38cbb7cc","armedAlarm":1797938277498,"backMs":58,"killAt":1797938277503,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"half","why":["notes_01MAEQHV3Y009CDZ9W2QCFJNPJ is stored, and no change record has it","wakes_01MAEQHTQB00NQDHANS5R07SSA differs from its last change record","wakes_01MAEQHTQB01B9M6W9AZJTNV0T differs from its last change record","wakes_01MAEQHTQB02X2B9G8XXYS587Z differs from its last change record"],"counted":true,"fails":["boot 1 found a half-written state: notes_01MAEQHV3Y009CDZ9W2QCFJNPJ is stored, and no change record has it; wakes_01MAEQHTQB00NQDHANS5R07SSA differs from its last change record; wakes_01MAEQHTQB01B9M6W9AZJTNV0T differs from its last change record; wakes_01MAEQHTQB02X2B9G8XXYS587Z differs from its last change record","not done once: half notes_01MAEQHV3Y009CDZ9W2QCFJNPJ is stored, and no change record has it; wakes_01MAEQHTQB00NQDHANS5R07SSA differs from its last change record; wakes_01MAEQHTQB01B9M6W9AZJTNV0T differs from its last change record; wakes_01MAEQHTQB02X2B9G8XXYS587Z differs from its last change record "],"outcome":"","error":"","logged":"at the kill","boots":1,"marker":null,"alarm":1797938279500},"final":{"ok":false,"is":"half","why":["notes_01MAEQHV3Y009CDZ9W2QCFJNPJ is stored, and no change record has it","wakes_01MAEQHTQB00NQDHANS5R07SSA differs from its last change record","wakes_01MAEQHTQB01B9M6W9AZJTNV0T differs from its last change record","wakes_01MAEQHTQB02X2B9G8XXYS587Z differs from its last change record"],"alarm":1797938279500}},
+  {"id":"on/due/last/cpu/6","build":"on","case":"due","cut":"last","how":"cpu","n":6,"shard":"org:on-due-last-cpu-6","at":1797938278601,"armedBoot":"7c4f1ccc","armedAlarm":1797938279067,"backMs":57,"killAt":1797938279074,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938281071},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941878610}},
+  {"id":"on/due/last/cpu/7","build":"on","case":"due","cut":"last","how":"cpu","n":7,"shard":"org:on-due-last-cpu-7","at":1797938279431,"armedBoot":"4adf504a","armedAlarm":1797938279893,"backMs":58,"killAt":1797938279899,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"","error":"","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797938281897},"final":{"ok":true,"is":"whole","why":[],"alarm":1797941879438}}
+ ]
+}
