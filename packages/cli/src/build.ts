@@ -8,11 +8,13 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { constants as vmConstants, runInThisContext } from "node:vm";
-import { cronList, setEnvSource } from "@freecorps/ember-server";
+import { cronList, setEnvSource, type EnvSource } from "@freecorps/ember-server";
 import * as esbuild from "esbuild";
 import type { AuthStaticSettings } from "@freecorps/ember-auth";
+import { authTodoRecorder, authTodosLeft, explainAuthTodos, type AuthTodo, type AuthTodoRecorder } from "./auth-todo.ts";
 import type { RefreshDeployOptions } from "./deploy/claims.ts";
 import { authSettings, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
+import { locateEvalError } from "./eval-error.ts";
 import { discover, ident, type ProjectFiles } from "./modules.ts";
 import { CLI_ROOT, SOURCE_CONDITIONS } from "./source.ts";
 import { WORKER_BUILD_OPTIONS } from "./worker-bundle.ts";
@@ -396,6 +398,8 @@ export interface LoadedProject {
   modules: Record<string, Record<string, unknown>>;
   /** The files the evaluation bundled (absolute; generated files served from memory excluded). */
   inputs?: string[];
+  /** The options `todo()` marks as missing in ember/auth.config.ts; the function form adds its own when it is called. */
+  authTodos?: AuthTodo[];
 }
 
 type EvalExports = { schema: unknown; crons: unknown[]; authConfig: unknown; app: unknown; http: unknown; triggers: unknown; importConfig: unknown; modules: LoadedProject["modules"] };
@@ -437,6 +441,8 @@ export async function loadProjectCode(project: Project, files = discover(project
     metafile: true as const,
     ...(virtual ? { plugins: [virtualFiles(project.generatedDir, virtual)] } : {}),
   };
+  const defines = { cjs: { "import.meta": "__ember_import_meta", __EMBER_AUTH_TODO__: "__ember_auth_todo" }, esm: { __EMBER_AUTH_TODO__: "__ember_auth_todo" } };
+  let authTodos: AuthTodo[] = [];
   let cjs: string | null = null;
   let inputs: string[] = [];
   try {
@@ -444,7 +450,7 @@ export async function loadProjectCode(project: Project, files = discover(project
       ...options,
       format: "cjs",
       // The object itself, so `const { url } = import.meta` (or passing it along) sees the bundle's path too.
-      define: { "import.meta": "__ember_import_meta" },
+      define: defines.cjs,
     });
     cjs = result.outputFiles[0]!.text;
     inputs = bundledInputs(result.metafile);
@@ -467,26 +473,101 @@ export async function loadProjectCode(project: Project, files = discover(project
   let mod: EvalExports;
   // The module-level `env` (#245) while the code is evaluated here: the shell's environment, and an unset var reads as
   // "" (module scope often builds clients from secrets this machine does not have: `new Client(env.KEY)`).
-  const previousEnv = setEnvSource(() => process.env, { placeholders: true });
+  const done = beginEvaluation();
+  const file = join(outDir, "ember-eval.cjs");
+  let evaluated: { format: "cjs" | "esm"; code: string; file: string } = { format: "cjs", code: cjs ?? "", file };
   try {
-    if (cjs !== null) mod = evaluateCjs(cjs, join(outDir, "ember-eval.cjs"));
+    if (cjs !== null) mod = evaluateCjs(cjs, file, authTodoRecorder(authTodos));
     else {
-      const esm = await esbuild.build({ ...options, format: "esm" });
+      const esm = await esbuild.build({ ...options, format: "esm", define: defines.esm });
       inputs = bundledInputs(esm.metafile);
-      mod = await importEsm(outDir, esm.outputFiles[0]!.text);
+      const code = esm.outputFiles[0]!.text;
+      evaluated = { format: "esm", code, file: evalModuleName(code) };
+      const r = await importEsm(outDir, code);
+      authTodos = r.authTodos;
+      mod = r.exports();
     }
+  } catch (e) {
+    // The source map is built only now (the same bundle again, with one): an evaluation that works does not pay for it.
+    const located = await locateEvalError(e, {
+      root: project.root,
+      dir: project.dir,
+      generatedDir: project.generatedDir,
+      file: evaluated.file,
+      code: evaluated.code,
+      bundle: async () => {
+        const r = await esbuild.build({
+          ...options,
+          format: evaluated.format,
+          define: defines[evaluated.format],
+          outfile: file,
+          sourcemap: "external",
+          sourcesContent: false,
+        });
+        const [map, code] = [r.outputFiles.find((f) => f.path.endsWith(".map"))!, r.outputFiles.find((f) => !f.path.endsWith(".map"))!];
+        return { outfile: file, code: code.text, map: map.text, meta: r.metafile };
+      },
+    });
+    mod = explainAuthTodos(authTodos, () => {
+      throw located;
+    });
   } finally {
-    setEnvSource(previousEnv.source, { placeholders: previousEnv.placeholders === true });
+    done();
   }
-  return { files, schema: mod.schema, crons: cronList(mod.crons), authConfig: mod.authConfig, app: mod.app, http: mod.http, triggers: mod.triggers, importConfig: mod.importConfig, modules: mod.modules, inputs };
+  return { files, schema: mod.schema, crons: cronList(mod.crons), authConfig: evaluatedAuth(mod.authConfig, authTodos), authTodos, app: mod.app, http: mod.http, triggers: mod.triggers, importConfig: mod.importConfig, modules: mod.modules, inputs };
+}
+
+let evaluating = 0;
+let outer: { env: EnvSource; frames: number } | undefined;
+/**
+ * What the evaluated code runs with: the shell's env, an unset var reading as a placeholder, and stacks deeper than V8's
+ * 10 frames (an error thrown inside a library still has the app's line in its stack). Call the answer when done. Counted,
+ * since evaluations overlap (one that waits on top-level await): the last one to end puts both back.
+ */
+function beginEvaluation(): () => void {
+  if (evaluating++ === 0) {
+    outer = { env: setEnvSource(() => process.env, { placeholders: true }), frames: Error.stackTraceLimit };
+    Error.stackTraceLimit = 100;
+  }
+  return () => {
+    if (--evaluating > 0) return;
+    setEnvSource(outer!.env.source, { placeholders: outer!.env.placeholders === true });
+    Error.stackTraceLimit = outer!.frames;
+  };
+}
+
+/**
+ * ember/auth.config.ts's default export, whose function form (`defineAuth((env) => …)`) the CLI calls after the
+ * evaluation, for the tables and the settings. One that fails with an option missing is called again as the module scope
+ * ran, with placeholders for the unset vars: nothing of it deploys. A config with none never gets a placeholder here, which
+ * could end in a table's name.
+ */
+function evaluatedAuth(config: unknown, todos: readonly AuthTodo[]): unknown {
+  const factory = typeof config === "object" && config !== null ? (config as { factory?: unknown }).factory : undefined;
+  if (typeof factory !== "function") return config;
+  const called = (env: unknown): unknown => {
+    const call = () => (factory as (env: unknown) => unknown)(env);
+    try {
+      return call();
+    } catch (e) {
+      if (!todos.length) throw e;
+    }
+    const done = beginEvaluation();
+    try {
+      return explainAuthTodos(todos, call);
+    } finally {
+      done();
+    }
+  };
+  return Object.freeze({ ...(config as object), factory: called });
 }
 
 /** The files of a bundle's metafile, absolute: not stdin nor a plugin's namespace (`ember-virtual:...`). */
-function bundledInputs(meta: esbuild.Metafile | undefined): string[] {
+function bundledInputs(meta: esbuild.Metafile | undefined, workingDir = process.cwd()): string[] {
   if (!meta) return [];
   return Object.keys(meta.inputs)
     .filter((p) => !p.startsWith("<") && !/^[A-Za-z][\w-]+:/.test(p))
-    .map((p) => resolve(process.cwd(), p));
+    .map((p) => resolve(workingDir, p));
 }
 
 /** What `import.meta` reads as in the CommonJS evaluation: the bundle file's, as an ES module there would have. */
@@ -501,7 +582,7 @@ interface EvalImportMeta {
  * Runs a CommonJS bundle as a function of this realm; `file` names it in stack traces and anchors `require`,
  * `import.meta` and dynamic `import()` (Node's default ES module loader, as for a module at `file`).
  */
-function evaluateCjs(code: string, file: string): EvalExports {
+function evaluateCjs(code: string, file: string, authTodo: AuthTodoRecorder): EvalExports {
   const req = createRequire(file);
   const url = pathToFileURL(file).href;
   const resolveFrom = (specifier: string): string => {
@@ -515,27 +596,54 @@ function evaluateCjs(code: string, file: string): EvalExports {
     }
   };
   const meta: EvalImportMeta = { url, filename: file, dirname: dirname(file), resolve: resolveFrom };
-  const fn = runInThisContext(`(function (exports, require, module, __filename, __dirname, __ember_import_meta) {${code}\n})`, {
+  const fn = runInThisContext(`(function (exports, require, module, __filename, __dirname, __ember_import_meta, __ember_auth_todo) {${code}\n})`, {
     filename: file,
     // `import()` in the script goes through the main context's ES module loader (Node >= 21.7; a callback instead
     // would need --experimental-vm-modules). Node prints an ExperimentalWarning the first time a project uses it.
     importModuleDynamically: vmConstants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
-  }) as (exports: object, require: NodeJS.Require, module: { exports: object }, filename: string, dirname: string, meta: EvalImportMeta) => void;
+  }) as (exports: object, require: NodeJS.Require, module: { exports: object }, filename: string, dirname: string, meta: EvalImportMeta, authTodo: AuthTodoRecorder) => void;
   const module = { exports: {} };
-  fn(module.exports, req, module, file, dirname(file), meta);
+  fn(module.exports, req, module, file, dirname(file), meta, authTodo);
   return module.exports as EvalExports;
 }
 
+const evalModuleName = (code: string) => `eval-${createHash("sha256").update(code).digest("hex").slice(0, 12)}.mjs`;
+
 /** The fallback for top-level await: an ES module file, imported (and kept by Node for the life of the process). */
-async function importEsm(outDir: string, code: string): Promise<EvalExports> {
-  const out = join(outDir, `eval-${createHash("sha256").update(code).digest("hex").slice(0, 12)}.mjs`);
-  writeFileSync(out, code);
+async function importEsm(outDir: string, code: string): Promise<{ authTodos: AuthTodo[]; exports: () => EvalExports }> {
+  const out = join(outDir, evalModuleName(code));
+  // The recorder of this file, found by name: a module has no arguments. Node evaluates a file once, so the same code
+  // again answers what that evaluation recorded.
+  const all = esmTodos();
+  let mine = all.get(out);
+  if (!mine) {
+    const todos: AuthTodo[] = [];
+    all.set(out, (mine = { todos, record: authTodoRecorder(todos) }));
+  }
+  // On the bundle's first line, not one of its own: the lines of a stack stay the bundle's (`locateEvalError`).
+  writeFileSync(out, `const __ember_auth_todo = globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(ESM_TODOS))})].get(${JSON.stringify(out)}).record; ${code}`);
   try {
-    return (await import(pathToFileURL(out).href)) as EvalExports;
+    const exports = (await import(pathToFileURL(out).href)) as EvalExports;
+    return { authTodos: mine.todos, exports: () => exports };
+  } catch (e) {
+    return {
+      authTodos: mine.todos,
+      exports: () => {
+        throw e;
+      },
+    };
   } finally {
     rmSync(out, { force: true });
   }
 }
+const ESM_TODOS = Symbol.for("ember.cli.authTodos");
+type EsmTodos = Map<string, { todos: AuthTodo[]; record: AuthTodoRecorder }>;
+/** The recorders by file, in a slot of the process the evaluated code cannot replace. */
+function esmTodos(): EsmTodos {
+  if (!Object.hasOwn(globalThis, ESM_TODOS)) Object.defineProperty(globalThis, ESM_TODOS, { value: new Map() });
+  return (globalThis as unknown as Record<symbol, EsmTodos>)[ESM_TODOS]!;
+}
+esmTodos();
 
 /** A build through the caller's context: reused while the options are the same, else replaced. */
 async function incremental(c: WorkerBuildContext, options: esbuild.BuildOptions & { write: false; metafile: true }) {
@@ -609,6 +717,10 @@ export interface WorkerBuild {
    * `disabledPaths`, an entry that matches nothing), carried so a `--prebuilt` deploy, which runs no codegen, says it too.
    */
   authRefreshNotes?: string[];
+  /** The options missing in ember/auth.config.ts (`todo()`): a deploy refuses the build, a `--prebuilt` one too. */
+  authTodos?: AuthTodo[];
+  /** Where the built code still has a `todo()` (`authTodosLeft`), one codegen did not reach too: refused the same way. */
+  authTodosLeft?: string[];
   /** The bundled runtime's directory protocol (`runtimeDirectoryProtocol`); null or absent: no bucket support. */
   directoryProtocol?: number | null;
   /** The bundled runtime's replicated tables' layout version (`runtimeReplicasLayout`); null or absent: push only. */
@@ -672,7 +784,9 @@ async function localAuthStatic(project: Project, files: ProjectFiles, auth: Extr
   }
   // An older @freecorps/ember-auth has no replication.
   const spec = "authReplicaSpec" in mod && typeof mod.authReplicaSpec === "function" ? mod.authReplicaSpec(cfg, { project: auth.project }) : null;
-  return { settings: authStaticSettings(cfg), replicate: spec };
+  // With an option missing (`ember dev`), the Worker embeds no settings of an incomplete config (its replicas' list is
+  // there, which lets nobody in): it loads the file, which throws.
+  return { settings: loaded?.authTodos?.length ? null : authStaticSettings(cfg), replicate: spec };
 }
 
 /**
@@ -720,10 +834,11 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
   // Local auth evaluates the project anyway (lazy entry); the eager one only when codegen already did.
   const loaded = auth?.kind === "local" ? (opts.loaded ?? (lazy ? await loadProjectCode(project, files) : undefined)) : opts.loaded;
   if (auth?.kind === "local" && loaded) auth = { ...auth, profileSync: hasProfileSync(loaded.modules) };
-  const local = auth?.kind === "local" && lazy ? await localAuthStatic(project, files, auth, loaded) : null;
+  const todos = loaded?.authTodos ?? [];
+  const local = auth?.kind === "local" && lazy ? await localAuthStatic(project, files, auth, loaded).catch((e) => explainAuthTodos(todos, () => { throw e; })) : null;
   // #217 c6d: N > 1 needs the object form (the build embeds N), an auth package that embeds it and a runtime that runs it.
   const asked = auth?.kind === "local" && loaded ? shardsAsked(loaded.authConfig) : 1;
-  if (asked > 1 && (local?.settings?.shards !== asked || !runtimeAuthShards(project.dir))) {
+  if (asked > 1 && !todos.length && (local?.settings?.shards !== asked || !runtimeAuthShards(project.dir))) {
     throw new Error(`auth: ember.shards ${asked} needs ${local?.settings?.shards === asked ? "an @freecorps/ember-runtime that runs Auth shards (#217 c6d): update it" : "defineAuth({ ... })'s object form and an @freecorps/ember-auth with ember.shards (#217 c6d)"}; nothing was built`);
   }
   const authRefresh = auth?.kind === "local" && loaded ? await refreshDeployOptions(loaded.authConfig) : undefined;
@@ -777,6 +892,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     });
   const hash = createHash("sha256").update(code);
   for (const m of modules) hash.update(`\0${m.name}\0`).update(m.code);
+  const left = authTodosLeft([code, ...modules.map((m) => m.code)], bundledInputs(result.metafile, project.root), project.root);
   const bytes = Buffer.byteLength(code) + modules.reduce((n, m) => n + Buffer.byteLength(m.code), 0);
   return {
     code,
@@ -790,6 +906,8 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     ...(authRefresh !== undefined ? { authRefresh } : {}),
     ...(authRefreshMissing ? { authRefreshMissing } : {}),
     ...(authRefreshNotes.length ? { authRefreshNotes } : {}),
+    ...(todos.length ? { authTodos: todos } : {}),
+    ...(left ? { authTodosLeft: left } : {}),
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
     replicasLayout: runtimeReplicasLayout(project.dir),
     dueIndexes: runtimeDueIndexes(project.dir),

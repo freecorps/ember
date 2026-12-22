@@ -747,6 +747,17 @@ export const q = query(async (ctx) => await ctx.runQuery(components.rateLimiter.
   });
 });
 
+describe("v.record(keys, values)", () => {
+  it("keys that were ids: the review item says that a walker no longer finds their table through `.key`", () => {
+    const r = snippet({ "a.ts": `import { v } from "convex/values";\nexport const votes = v.record(v.id("users"), v.number());\nexport const flags = v.record(v.union(v.literal("a"), v.literal("b")), v.boolean());\nexport const plain = v.record(v.string(), v.number());\n` });
+    expect(r.outputs["a.ts"]).toContain("votes = v.record(v.number())");
+    const items = r.findings.filter((f) => f.code === "record-keys");
+    expect(items.map((f) => f.line)).toEqual([2, 3]);
+    expect(items[0]!.message).toMatch(/no longer finds the table of those ids in `\.key`.*check this record's keys by hand/);
+    expect(items[1]!.message).not.toContain(".key`");
+  });
+});
+
 describe("Edits.rearrange (the reordering rewrites above)", () => {
   it("renders its parts with the edits inside them, nests, and drops edits in the gaps", () => {
     const text = "await a(X).then(f).then(g);";
