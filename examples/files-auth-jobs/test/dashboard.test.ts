@@ -234,7 +234,7 @@ describe("dashboard → runtime (workerd)", () => {
     expect((await write("/api/files/delete", { ...target, id, confirm: id })).status).toBe(200);
 
     // Run the cron now: its job lands on its shard.
-    const cron = await write("/api/crons/run", { project: "files-auth-jobs", env: "test", name: "retry-stuck-uploads" });
+    const cron = await write("/api/crons/run", { project: "files-auth-jobs", env: "test", name: "count-uploads" });
     expect(cron.status).toBe(200);
     // A job scheduled for later, then cancelled before it runs.
     const job = await write("/api/jobs/run", { ...target, fn: "files:sweep", args: {} });
@@ -243,15 +243,21 @@ describe("dashboard → runtime (workerd)", () => {
     expect((await write("/api/jobs/cancel", { ...target, id: jobId })).status).toBe(200);
     expect((await write("/api/jobs/run", { ...target, fn: "files:list", args: {} })).status).toBe(404);
 
-    // Due indexes (#247): this app declares none, so the real runtime lists none and knows no index to page or retry.
-    const due = await read<{ value: unknown[] }>(`/api/due?${q}&shard=global:main`);
-    expect([due.status, due.body.value]).toEqual([200, []]);
+    // Due indexes (#247): the app's one, with nothing parked to page or retry; an index without `.due()` is unknown.
+    const due = await read<{ value: Array<Record<string, unknown>> }>(`/api/due?${q}&shard=global:main`);
+    expect(due.status).toBe(200);
+    expect(due.body.value).toMatchObject([{ table: "uploads", index: "by_status", fn: "files:retry", ready: true, leased: 0, parked: 0, halted: false }]);
+    const byStatus = "table=uploads&index=by_status";
+    expect((await read<{ value: unknown }>(`/api/due/parked?${q}&shard=global:main&${byStatus}`)).body.value).toEqual({ rows: [], cursor: null });
+    expect((await read(`/api/due/parked?${q}&shard=global:main&table=uploads&index=by_user`)).status).toBe(404);
     expect((await read(`/api/due/parked?${q}&shard=global:main&table=files&index=by_x`)).status).toBe(404);
+    expect((await write("/api/due/retry", { ...target, table: "uploads", index: "by_status" })).body).toMatchObject({ ok: true, value: { retried: 0 } });
     expect((await write("/api/due/retry", { ...target, table: "files", index: "by_x" })).status).toBe(404);
 
-    const log = await read<{ entries: Array<{ action: string; outcome: string }> }>("/api/audit?project=files-auth-jobs&env=test&limit=7");
+    const log = await read<{ entries: Array<{ action: string; outcome: string }> }>("/api/audit?project=files-auth-jobs&env=test&limit=8");
     expect(log.body.entries.map((e) => [e.action, e.outcome])).toEqual([
       ["due.retry", "error"],
+      ["due.retry", "ok"],
       ["job.run", "error"],
       ["job.cancel", "ok"],
       ["job.run", "ok"],

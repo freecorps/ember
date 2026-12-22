@@ -3,10 +3,9 @@
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
 > revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16), revision 6 the reviews of slice 2
-> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled (§16). Slices 1
-> (schema and codegen, §13), 2 (delivery, the runtime marker, the deploy's arm walk, the testing harness) and 3
-> (operations: `ember due ls|parked|retry`, the dashboard) are implemented; slices 4 (codemod) and 5 (docs and example)
-> are not. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
+> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled, revision 8 what slice 4 settled, revision 9 what slice 5 settled (§16). All the slices
+> of §13 are implemented: schema and codegen, delivery, operations, the codemod's suggestions, and the docs and example.
+> §14 names the test of each criterion and lists what is not met. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
 **Goal.** A table's own rows wake their shard when they fall due. A sweep that Convex apps run as a global cron over a
 due, TTL or lease index (one `System` wake fanned out to every tenant, ~4.1M wakes/day at 1,000 orgs in the reference
@@ -905,18 +904,20 @@ the codemod's existing call graph) is classified as:
 - **Sweep → `.due`** (`due-index`, severity `manual`). The handler reads `ctx.db.query(T).withIndex(I, q => …)` where the
   range is `lt`/`lte` on the field right after the equality chain, the bound is `Date.now()` (or a local initialized from
   it, optionally minus a constant), and the equality values are literals or absent. With equalities on a tenant field
-  (the field iterated from another table, or the field `ember.json`'s shard mapping keys on), it is still a sweep: the
+  (its value is a row being iterated from another table), it is still a sweep: the
   report suggests an index without that field, since the shard is the tenant. The suggestion: the `.due(...)` line for
   `schema.ts` (literal equalities become `where`, a subtracted constant becomes `after`; a `.filter(q =>
   q.lt(q.field(F), Date.now()))` over a full scan is reported `review`, with "add an index on F"), the handler's new
   signature (`dueArgs`, rescheduling from `now`), a `coalesceMs` equal to the old cron's interval (the latency the app
-  already accepted), and, when the handler does I/O per row (an action, or `runAction`/`fetch` reachable), the lease
+  already accepted; at most 1 h, `.due()`'s limit), and, when the handler does I/O per row (an action, or `runAction`/`fetch` reachable), the lease
   shape of §8.2.
+  A range inside a loop over constants is one sweep per value: one index (a copy) and `.due()` each, one handler.
 - **Per-tenant schedule → due row** (`due-schedule`, `manual`). The handler iterates every row of a table (`collect`,
-  `paginate`, a `for` over a query) and, per row, schedules or runs a function with that row's id (the fan-out). The
-  suggestion: a per-tenant settings row with `next<Name>At`, `.due(...)` on it, and a handler that runs the work and
-  sets the next time from the old cron's schedule and time zone (`nextCronMatch(parseCron(schedule), now, tz)` from
-  `packages/server/src/cron-expr.ts`, exported from the package in slice 4).
+  pages it continues itself with `continueCursor`, a `for` over a query) and, per row, schedules or runs a function
+  with that row's id or the field that names the tenant (the fan-out). Tested before the read model. The suggestion: a
+  per-tenant settings row with `next<Name>At`, `.due(...)` on it, and a handler that runs the work and sets the next
+  time from the old cron's schedule and time zone (`nextCronMatch(parseCron(schedule), now, tz)` from
+  `packages/server/src/cron-expr.ts`, which the package exports).
 - **Global** (everything else): kept on `System` as today (`cronJobs({ shard: "global:main" })`), listed under
   "Crons kept on global:main" with a one-line reason (no index range on `Date.now()`, a `gt` bound, a read across tables
   that is a read model: #249).
@@ -951,20 +952,39 @@ signature.
 | 1. Schema and codegen | `.due` on `.index()`'s return type, the pinned `DueResult` return type, `dueArgs` in `_generated/server` typed by `DataModel`, `DueSpec` in the manifest (outside `IndexSpec`), `defineSchema` checks and the per-table handler type, `composeApp` rewrite for components, codegen's exact args check and handler-exists check, planner ignores `due` | `packages/server/src/due.ts` (new: the types, `resolveDue`, `rewriteComponentDue`), `schema.ts` (`.index()`'s return type, `TableManifest.due`), `canonical-json.ts` (shared with the schema hash), `functions.ts` (the `dueArgs` builder), `components.ts`, `migrate.ts` (test only: no DDL), `packages/cli/src/codegen/index.ts` (`server.d.ts`/`server.js`, the handler checks), `build.ts` (the runtime marker, §6.1), `dev.ts` and `deploy/index.ts` (its refusal); tests `packages/server/test/due-schema.test.ts`, `packages/server/test/due.typecheck.ts`, `packages/cli/test/codegen-due.test.ts`, `packages/cli/test/due-runtime.test.ts` |
 | 2. Runtime | the runtime marker `ember.dueIndexes` in `packages/runtime/package.json` and the arm walk over every binding on the deploy that ships it (§6.1), lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/server/src/due-state.ts` (the key range helper and every statement on `_ember_due`, pure SQL over `SqlDriver`, so the testing harness runs the same code), `packages/server/src/engine.ts` (`indexReady`), new `packages/runtime/src/due.ts` (cache, candidates, marker, suspects, deferrals), `shard.ts` hooks (the alarm turn, `gateSettled`, the job terminal paths, commit, import, restore), `sql-driver.ts` (`onRollback`: a rolled-back transaction drops what `due.ts` holds in memory), `admin-api.ts` (`due/arm`), `packages/testing/src/due.ts` (the harness's due turns), `packages/cli/src/due.ts` (the arm walk, `ember due arm`), `deploy/index.ts` and `registry.ts` (`due_armed`); tests `packages/testing/test/due.test.ts`, `packages/cli/test/due-arm.test.ts`, `packages/server/test/due-state.test.ts`, `packages/runtime/test/due-indexes.test.ts` (workerd, the `due` Vitest project, whose build flag `__EMBER_DUE_TEST__` turns the crash seams on), `test/due-model/*`. Two PRs: delivery first, then the marker, `due/arm`, the arm walk and the harness |
 | 3. Operations | admin level 40 (`due`, `due/parked`, `due/retry`: Shard RPCs, §10; an edit of a parked row in `admin-data.ts`), dashboard section and routes, `ember due ls|parked|retry`, `ember dev` lines, `ember deploy` notices, singleton guard scenario | `packages/runtime/src/admin-api.ts`, `admin-data.ts`, `apps/dashboard/src/worker.ts` (`ROUTES`), its Schedules page, `packages/cli/src/due.ts`, `packages/cli/src/deploy/*`, `packages/runtime/test/singleton-guard.test.ts`, `examples/files-auth-jobs/test/dashboard.test.ts`; tests `due-indexes.test.ts` ("operations"), `packages/cli/test/due-ops.test.ts`, `dev-due.test.ts` (the CLI against a real shard), the model's `operator` jobs |
-| 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/analyze.ts`, `report.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
-| 5. Docs and example | PLAN §8 (a "Due indexes" bullet, D10 extended), contracts.md "Due indexes" (manifest, engine, admin rows in "Dashboard"), dx.md example (with the `now` vs `Date.now()` note), AGENTS.md layout line, `examples/files-auth-jobs`: its `retry-stuck-uploads` cron (`files.ts` `sweep`: uploads still `processing` 10 minutes after creation, each re-processed by an action) becomes `.index("by_status", ["status"]).due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS })` with a job-tied lease (§8.2): the example covers the lease path end to end | as named |
+| 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/crons.ts` (new: it reads the handlers on `analyze.ts`'s program), `index.ts`, `report.ts`; test `packages/cli/test/migrate-due.test.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
+| 5. Docs and example | PLAN §8 and D10, contracts.md "Due indexes" (manifest, engine, arm walk, operations, operators, codemod in one place), dx.md §3.14 (with the `now` vs `Date.now()` note), AGENTS.md. `examples/files-auth-jobs`: its `retry-stuck-uploads` cron became `uploads.by_status` with `.due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS, batch: 1 })` and a job-tied lease (§8.2), 5 minutes after creation as before. The codemod's suggested handlers run, not only compile | `docs/`, `examples/files-auth-jobs`, its `test/uploads.test.ts` ("the due index"), `packages/cli/test/migrate-due.test.ts` ("run by the due turns of emberTest") |
 
 Follow-ups (not in #247): retention crons of the audit, sentry and analytics components moved to due indexes; the
 fleet-wide parked count; `.retain` (#222) and `v.blob` retention (#244) on top of §8.
 
 ## 14. Acceptance tests
 
-| Issue criterion | Test |
-|---|---|
-| A shard with no due rows sets no alarm for due indexes (workerd) | `due-indexes.test.ts` "idle": a shard with due bindings and no deliverable row (null, undefined, outside `where`, parked, leased) → `getAlarm()` is null after boot, after commits, after a drain; `alarmDueReads` is 0 for a commit to another table. A row due beyond 30 days is the one exception: the alarm is the 30-day chain (`MAX_ALARM_AHEAD_MS`), which fires, delivers nothing and chains again. Model: I2. |
-| 10,000 due rows drain in batches of `batch`, one transaction each, re-armed between | "draining": 10,000 rows due, `batch: 100` → 100 handler calls of exactly 100 ids in index order, each its own transaction (one change-log version each), an alarm set between them, all rows not due at the end, one `storage.sync()` per turn; the wall time is recorded (expected ≥ 19 s (the alarm floor) + handler time, §4.3, R20); a client mutation issued mid-drain commits between two batches; a row written during the `await` is not delivered. |
-| A handler that leaves a row due parks it after the retry budget and does not loop | "parking": a handler leaving one row due → `maxAttempts` deliveries at backoff times, then parked, no further alarm for it, listed by `due/parked`; a client write to another field keeps it parked; a write of its due field, `due/retry` or an admin edit un-parks it. "self-patch": a handler that schedules a patch of the row it leaves due still parks after `maxAttempts`. "present": a handler that sets the due field to `Date.now()` (in workerd, and in the Node harness with the clock moving during the handler) is charged and parks after `maxAttempts`; one that sets `now + 1` is not charged and is delivered again at that time. "throw": a batch of 8 with one throwing row → the others succeed within ⌈log₂ 8⌉ extra deliveries, the bad one parks. "crash": a handler that exceeds the CPU limit → charged through the marker, parks; the fallback wakes the shard with no platform retry (`retryCount` 0), after its backed-off delay (2 s, then 4 s for a second consecutive crash). "unsynced crash": the same with step 2's `sync()` skipped (a test seam) is retried by the platform and redelivered uncharged (why the `sync()` is required). "ambiguous": two bindings due in one turn, one handler killing the isolate → the other binding's rows are not charged, each binding then runs alone, and only the killer is charged and parks. "fallback kept": a commit interleaved during step 2's `await sync()` neither postpones nor deletes the fallback; `armAlarm` with a non-empty marker arms at `now`, so its `deleteAlarm()` and `next_maint` cannot replace it; a crash after such an arm re-fires at once. "outside": a handler that deletes a row outside its `ids` that had a retry entry → the entry is gone and the alarm is not armed for it. Model: I1–I8, no cycle. |
-| The codemod suggests `.due` for 38 sweeps, per-tenant schedules for the 3 fan-outs, leaves ≤ 4 global (+ read model) on `System` | `packages/cli/test/migrate-due.test.ts` over the fixture: each class reported with its snippet, negatives kept global. The reference app itself is private: the owner runs the codemod there and records the counts on #247. |
+"due" is `packages/runtime/test/due-indexes.test.ts` (workerd), quoted by test name; "model" is
+`packages/runtime/test/due-model/` (§9).
+
+| # | Issue criterion | Status | Test or measurement |
+|---|---|---|---|
+| 1 | A shard with no due rows sets no alarm for due indexes (workerd) | **Met** | due, "idle": "a shard with no deliverable row arms nothing: not at boot, not after commits, not after a drain" (null, undefined, outside `where`), "parked and leased rows arm nothing at boot", "a commit to another table reads no minimum…" (`alarmDueReads` stays the same). The one exception is a row due beyond 30 days: "…arms the alarm's 30-day chain, which delivers nothing and chains again". Model: I2 |
+| 2 | 10,000 due rows drain in batches of `batch`, one transaction each, re-armed between | **Met** | due, "draining": "10,000 due rows: 100 batches of 100 in index order, one version and one sync each, a client's mutation between two"; "a row written while the turn waits for its sync is not delivered at its old time". Wall time on Cloudflare: R20, ~190 ms per turn with empty handlers, so ≥ 19 s |
+| 3 | A handler that leaves a row due parks it after the retry budget and does not loop | **Met** | the nine rows below |
+| 3a | left due | Met | due, "left due": "parks after maxAttempts at the backoff's times; only a write of its due field gives it back"; "operations": `due/retry` and an admin edit give it back |
+| 3b | the handler patches the row itself, later | Met | "a handler that schedules a patch of the row it leaves due still parks it after maxAttempts" |
+| 3c | the due field set to the present | Met | "the due field set to the present is still due (charged, parked); set to now + 1 it is not"; in the harness, `packages/testing/test/due.test.ts` "present: …" |
+| 3d | a throwing batch | Met | "a batch of 8 with one throwing row: the other 7 succeed within log2(8) more deliveries, the bad one parks" |
+| 3e | the handler kills the isolate | Met, with a stand-in | "a handler that kills the isolate" (8 tests: charged through the marker, 2 s then 4 s, no platform retry, parks). In workerd the kill is `ctx.abort()`. A real kill by the CPU and the memory limit was measured on Cloudflare by R20, on a prototype |
+| 3f | the `sync()` before the handler is needed | Met | "unsynced crash: …the platform retries the turn and the batch is redelivered uncharged" |
+| 3g | two bindings in the crashed turn | Met | "ambiguous: two bindings in the crashed turn, nothing charged; each then runs alone, and only the killer is charged and parks" |
+| 3h | the fallback alarm stays | Met | "fallback kept: a commit during step 2's sync neither postpones nor deletes the wake; a crash after it re-fires at once" |
+| 3i | a row outside `ids` is deleted | Met | "a handler that deletes a row outside its ids ends that row's retry entry, and the alarm is not armed for it". Model: I1 to I9, no cycle |
+| 4 | The codemod suggests `.due` for the reference app's 38 sweeps and per-tenant schedules for its 3 fan-outs | **Met in kind, other numbers** | `packages/cli/test/migrate-due.test.ts`: each class of the fixture with its suggestion, the negatives kept with a reason; "the suggested schema and handlers pass codegen and tsc"; "a sweep, a sweep with I/O and a per-tenant schedule" runs them. Measured on the reference app on 2026-12-21, which then had 50 crons and not 46: 27 sweeps and 6 per-tenant schedules |
+| 5 | …leaving at most the 4 global crons (plus the read model) on `System` | **Not met** | 17 stay on `global:main`: 5 read models (#249), 3 with no time range, 2 whose retention is not a constant, 2 with an equality on `undefined`, and 1 each: due rows grouped in code before being handed on, a window of time, a bound ahead of now, a page of rows by status, state of the whole app. Each was read and is right to stay as written, so the estimate was wrong, not the classifier |
+| 6 | DX: the developer deletes the sweep cron, adds `.due(...)` to the index, and gets ids | **Met** | `examples/files-auth-jobs/test/uploads.test.ts`, "the due index" (6 tests, on workerd with the platform's own alarm) |
+| 7 | DX: idle tenants are never woken | **Met**, but for deploys | criterion 1. A deploy that adds or changes a binding wakes every shard once (§6.1), and `--no-due-arm` opts out |
+| 8 | DX: `ember dev` and the dashboard show each due index's next timestamp and parked rows | **Met in part** | The dashboard shows both (`apps/dashboard/test/browser/dashboard.browser.test.ts` "schedules: …"). `ember dev`'s terminal prints a line when a row parks, a binding halts or a row repeats ("`ember dev`'s terminal"), and does not print next times: `ember due ls` against it does (`packages/cli/test/dev-due.test.ts`) |
+
+**Never run on Cloudflare:** the delivery as shipped. R20 measured the platform's behaviour with a prototype of the turn;
+every test above runs in workerd or Node.
 
 From the review of #478: a boot keeps the alarm of a live pull subscription (`replicated-pull-shard.test.ts`); a rollback
 and forward again (parked row, ended lease, live lease); an import delivers nothing before its end, across a restart, and
@@ -1116,3 +1136,43 @@ Revision 7 (slice 3, operations), what it settled:
   (§6.2); an admin edit gives back the row it names, not what a trigger wrote with it (§5.4); the CLI prints a due time
   past what a Date holds (an app's "never") as its number, and quotes a component's index in the commands it suggests.
 - **The data point does not carry the binding** (§10): it has no free column for it.
+
+Revision 8 (slice 4, the codemod), what it settled (§11):
+- **A sweep must do something to its rows:** the handler writes a row the range returned (by its own `_id`) or hands it to
+  a function it runs or schedules. A handler that only reads the due rows (a report, a mail of what is overdue) stays on
+  `global:main`: as a due handler it would leave them due, and they would park.
+- **The function a fan-out schedules per tenant is followed.** When it is a sweep keyed on the tenant, the cron is a sweep
+  (its index without the tenant), not a per-tenant schedule.
+- **The tenant is recognized by its value** (a row iterated from another table): `ember.json` has no shard mapping.
+- **A write "of the whole app"** is one to another table made once per run and not keyed on a swept row.
+- **A fan-out counts for every row of a table only:** rows an index range, a `.filter()` or a `.take()` selects are as
+  likely a queue, so that cron stays global and its reason names the per-tenant row as the other reading.
+- **A comparison made in code after a scan** is not matched (its direction is not read); the reason names the scan.
+- **The suggestions are code that compiles:** the test puts all of the fixture's together and runs codegen and `tsc`.
+- **A handler is read with the cron's own arguments:** one the cron does not pass is absent, so a bound that defaults to
+  the clock is the clock and a branch that needs the argument is not read. An undecided condition keeps both branches;
+  a custom builder that can add arguments leaves the missing ones undecided. `customCtx`, and `{ args, input }` with a
+  literal `args: {}` there and in every return of `input`, add none (a triggers wrapper).
+- **A tenant needs evidence.** In a fan-out: another table holds the row's id, the function run reads another table by
+  the value, or the app reads the table one row at a time by the field. A read of several rows by that field counts
+  against it, unless the app also reads it by exactly that field with `.unique()`: that throws on a second row, so it
+  is the app's own statement (`getOneFrom` ends in it), and the other read is a cautious one. `.first()` says less. In
+  a sweep's equality: the iterated row's own id, a field with the same name on both sides, or such a one-row read. Any
+  field of an iterated row was enough before, and a table of stored states was taken for the tenants.
+- **Every row includes the pages a function continues itself;** skips in code do not make it a queue. A skip by local hour
+  becomes the next time in the row's own time zone.
+- **A retention that is a policy stays global,** per row or per tenant, also through a fan-out: `after` is a constant.
+- **No guessed default:** what was not read is a hole that does not compile, or that throws when the module loads. A cron
+  part that is not a literal (shorthand, spread, left out) reads as unknown; it read as 0, a midnight nobody wrote.
+
+Revision 9 (slice 5, docs and example), what it settled:
+- **The example keeps 5 minutes,** the delay its cron had; §13 said 10.
+- **`batch: 1` when each row gets a job of its own.** A batch has one `leaseJob`, so with a larger one the rows that job
+  does not handle are held until it ends and then charged.
+- **The job must not hide an outage.** The example's `process` answered `failed` for any error, so an R2 outage would
+  have ended the row's wait. It now answers `failed` for a bad file only, and throws for R2.
+- **A shard that dies in the middle of a job keeps the lease.** The job is given back after the runtime's
+  `RUNNING_RECOVERY_MS` (5 minutes), and the row is not delivered before that.
+- **The suggested code runs** (§11): a sweep, a sweep with I/O and a per-tenant schedule from the fixture, with only what
+  they leave to write filled in, delivered by `emberTest`'s due turns.
+- **§14 lists what is not met** (criteria 5 and 8) and what was never run on Cloudflare.

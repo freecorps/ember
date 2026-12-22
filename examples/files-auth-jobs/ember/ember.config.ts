@@ -33,7 +33,7 @@ export default defineApp({
             label: "Maintenance",
             actions: [
               { id: "setRate", label: "Set a rate", fn: api.rates.setRate },
-              { id: "sweep", label: "Re-run stuck uploads", fn: internal.files.sweep, destructive: true, description: "Schedules the processing job again for uploads stuck in processing." },
+              { id: "sweep", label: "Re-run stuck uploads", fn: internal.files.sweep, destructive: true, description: "Starts the processing job now for uploads past their time, the parked ones included." },
             ],
           },
         ],

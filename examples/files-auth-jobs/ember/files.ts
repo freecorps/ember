@@ -1,12 +1,11 @@
 import { v } from "@freecorps/ember-server";
 import { internal } from "./_generated/api";
-import { internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
+import { dueArgs, internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
 import { describe, metadata } from "./_metadata";
 import { errors } from "./errors";
+import { STUCK_AFTER_MS } from "./schema";
 
 const MAX_SIZE = 5 * 1024 * 1024;
-/** How long an upload may stay `processing` before the cron schedules its job again. */
-export const STUCK_AFTER_MS = 5 * 60_000;
 
 function requireUser(ctx: Pick<MutationCtx, "auth">) {
   const identity = ctx.auth.getUserIdentity();
@@ -83,21 +82,27 @@ export const remove = mutation({
 /**
  * The scheduled job (an action: it runs in the Worker and may do I/O). It reads the file from R2, works out its
  * metadata and writes the result back with a mutation, which pushes it to every subscribed client.
- * Safe to run twice (the cron may re-schedule it): it only acts on uploads still `processing`.
+ * Safe to run twice (`retry` may start it again): it only acts on uploads still `processing`.
+ *
+ * A bad file is an answer (`failed`). An error of R2 is not: it is thrown, so the scheduler retries the job, and when
+ * the job gives up the upload stays `processing` until its due index takes it up.
  */
 export const process = internalAction({
   args: { id: v.id("uploads") },
   handler: async (ctx, { id }) => {
     const upload = await ctx.runQuery(internal.files.get, { id });
     if (!upload || upload.status !== "processing") return;
+    const stored = await ctx.storage.get(upload.file);
+    const bytes = stored && new Uint8Array(await stored.arrayBuffer());
+    let meta;
     try {
-      const stored = await ctx.storage.get(upload.file);
-      if (!stored) throw new Error("The file is missing from storage");
-      const meta = { ...describe(new Uint8Array(await stored.arrayBuffer()), upload.contentType), ...(stored.sha256 ? { sha256: stored.sha256 } : {}) };
-      await ctx.runMutation(internal.files.finish, { id, status: "ready", meta });
+      if (!bytes) throw new Error("The file is missing from storage");
+      meta = { ...describe(bytes, upload.contentType), ...(stored.sha256 ? { sha256: stored.sha256 } : {}) };
     } catch (e) {
       await ctx.runMutation(internal.files.finish, { id, status: "failed", error: (e as Error).message });
+      return;
     }
+    await ctx.runMutation(internal.files.finish, { id, status: "ready", meta });
   },
 });
 
@@ -119,7 +124,18 @@ export const finish = internalMutation({
   },
 });
 
-/** Run by the cron: schedules the job again for uploads stuck in `processing` (a lost job, a deploy in the middle). */
+/**
+ * The due handler of `uploads.by_status` (schema.ts): an upload still `processing` 5 minutes after it was created. It
+ * reads R2, which a mutation cannot, so it starts a job and leases the row to it: the shard does not deliver the upload
+ * again while the job runs or waits for a retry. If the job ends and the upload is still `processing`, that is one
+ * attempt: the shard tries again later, and parks the row after the last one (`ember due parked`, `ember due retry`).
+ */
+export const retry = internalMutation({
+  args: dueArgs("uploads"),
+  handler: (ctx, { ids }) => ({ leaseJob: ctx.scheduler.runAfter(0, internal.files.process, { id: ids[0]! }) }), // batch: 1
+});
+
+/** The operator's button (ember.config.ts): a job now for every upload past its time, the parked ones included. */
 export const sweep = internalMutation({
   handler: (ctx) => {
     const stuck = ctx.db
@@ -128,5 +144,21 @@ export const sweep = internalMutation({
       .collect();
     for (const u of stuck) ctx.scheduler.runAfter(0, internal.files.process, { id: u._id });
     return stuck.length;
+  },
+});
+
+/**
+ * Run by the daily cron: the uploads by status, one row per day. State of the whole app and of no row in particular, so
+ * no row can be due for it: this is what stays a cron.
+ */
+export const countUploads = internalMutation({
+  handler: (ctx) => {
+    const uploads = ctx.db.aggregate("uploads", "count_by_status"); // kept by the engine: no scan of the table
+    const count = (status: "processing" | "ready" | "failed") => uploads.get([status]).count;
+    const totals = { processing: count("processing"), ready: count("ready"), failed: count("failed") };
+    const day = new Date(ctx.now).toISOString().slice(0, 10);
+    const row = ctx.db.query("uploadTotals").withIndex("by_day", (q) => q.eq("day", day)).unique();
+    if (row) ctx.db.patch(row._id, totals);
+    else ctx.db.insert("uploadTotals", { day, ...totals });
   },
 });

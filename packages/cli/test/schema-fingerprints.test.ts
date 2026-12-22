@@ -13,6 +13,8 @@
 // index) for archive purge-generation fencing and per-archive scrub leases; the migration is additive (createTable).
 // #218 (slice 3) re-recorded `components/audit` (hash and DDL) on purpose: the `fanout` table (one row, no index)
 // keeps the resumable cron fan-out's position and learned page size; the migration is additive (createTable).
+// #247 (slice 5) re-recorded `examples/files-auth-jobs` (hash and DDL) on purpose: `uploads.by_status` is a due index
+// (no DDL), `uploads` has the aggregate `count_by_status`, and the table `uploadTotals` is new.
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { fingerprint, schemas, type Fingerprint } from "./schema-fingerprints.ts";
