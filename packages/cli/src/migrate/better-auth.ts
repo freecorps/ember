@@ -621,13 +621,13 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       for (const x of config.dropped) this.find(x.node, "info", "auth-config", x.message);
       for (const f of config.modules) this.carry(f);
       for (const o of this.otherOptions) {
-        this.find(o, "manual", "auth-config", `a second set of Better Auth options: ember/auth.config.ts has those of ${this.a.where(this.options.node)}. Ember has one Better Auth: add what differs here to it by hand. The file throws as it loads until you do`);
-        config.close(`the second set of options of ${this.a.where(o)}`);
+        this.find(o, "manual", "auth-config", `a second set of Better Auth options: ember/auth.config.ts has those of ${this.a.where(this.options.node)}. Ember has one Better Auth: add what differs here to it by hand. A \`todo(…)\` there makes \`ember deploy\` refuse until you do`);
+        config.close(`the second set of options of ${this.a.where(o)}`, "tables");
       }
       const gaps = [...this.gaps, ...[...this.own].flatMap((fn) => this.lostStatements(fn))];
       for (const g of gaps) {
-        this.find(g.node, "manual", "auth-config", `${g.what}: not in ember/auth.config.ts, which has the options object of ${this.a.where(this.options.node)}. Add what it does there by hand${g.harmless ? "" : ": the file throws as it loads until you do, since it may be what restricts who signs in"}`);
-        if (!g.harmless) config.close(`${g.what.replaceAll("`", "")} (${this.a.where(g.node)})`);
+        this.find(g.node, "manual", "auth-config", `${g.what}: not in ember/auth.config.ts, which has the options object of ${this.a.where(this.options.node)}. Add what it does there by hand${g.harmless ? "" : ": a `todo(…)` there makes `ember deploy` refuse until you do, since it may be what restricts who signs in"}`);
+        if (!g.harmless) config.close(`${g.what.replaceAll("`", "")} (${this.a.where(g.node)})`, "tables");
       }
     } else if (this.clients.length) {
       this.find(this.clients[0]!.call, "manual", "auth-config", "Better Auth's options were not found (an object with `database: authComponent.adapter(ctx)`), so ember/auth.config.ts was not generated: write it by hand, `export default defineAuth({ … })` (@freecorps/ember-auth), with `ember: { replicate: { organization: true } }` when the organization plugin is on");
@@ -951,7 +951,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       if (this.copies && COPIED.has(model)) this.parts.add("authTrigger");
       const refuses = this.refusing(p);
       if (refuses) this.config?.close(`the ${model} trigger that throws (${this.a.where(refuses)}), which undid Better Auth's write in Convex`);
-      this.find(p, "manual", "auth-trigger", `${this.triggerTarget(model)}${refuses ? `. It can throw (${this.a.where(refuses)}), and in Convex that undid Better Auth's write: a sign-up it refused did not happen. Nothing in Ember's trigger can, so put the check in a \`before\` hook (\`databaseHooks.${model}\`, a plugin's own) in ember/auth.config.ts, which throws as it loads until you do` : ""}`);
+      this.find(p, "manual", "auth-trigger", `${this.triggerTarget(model)}${refuses ? `. It can throw (${this.a.where(refuses)}), and in Convex that undid Better Auth's write: a sign-up it refused did not happen. Nothing in Ember's trigger can, so put the check in a \`before\` hook (\`databaseHooks.${model}\`, a plugin's own) in ember/auth.config.ts, where a \`todo(…)\` makes \`ember deploy\` refuse until you do` : ""}`);
     }
   }
   private exported(st: ts.Statement): string {

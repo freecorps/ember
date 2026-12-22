@@ -267,9 +267,9 @@ describe("tsconfig paths", () => {
     expect(run('export const NAME = process.env.NAME ?? "x";\n')).toContain("../shared/brand.ts reads the environment");
     const closed = run('export const NAME = process.env.CONVEX_SITE_URL ?? "x";\n');
     expect(closed).not.toContain("shared/brand");
-    expect(closed).toContain("notPorted(");
+    expect(closed).toContain("todo(");
     // Through a barrel, what it names is another package's: it is the barrel that would be imported.
-    expect(run('export { version as NAME } from "typescript";\nexport const at = process.env.CONVEX_CLOUD_URL;\n')).toContain("notPorted(");
+    expect(run('export { version as NAME } from "typescript";\nexport const at = process.env.CONVEX_CLOUD_URL;\n')).toContain("todo(");
   });
 
   it("negative: an alias that names nothing is a manual item; one into another package is that package's", () => {

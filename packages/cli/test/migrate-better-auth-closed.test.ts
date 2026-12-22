@@ -42,7 +42,7 @@ describe("options on the way to betterAuth()", () => {
       factory(`{ const appUrl = process.env.SITE_URL!; console.log("x"); return { baseURL: appUrl, ${LITERAL.slice(2)}; }`.replace("] });", "] };").replace("] })", "] }")),
     ]) {
       expect(manual(r, "auth-config")).toEqual([]);
-      expect(config(r)).not.toContain("notPorted");
+      expect(config(r)).not.toContain("todo(");
       expect((await load(config(r))).emailAndPassword).toEqual({ enabled: true });
     }
   });
@@ -61,12 +61,12 @@ describe("options on the way to betterAuth()", () => {
       const messages = manual(r, "auth-config");
       expect(messages, String(what)).toHaveLength(1);
       expect(messages[0]).toMatch(what);
-      expect(config(r)).toMatch(/\n {2}notPorted\("/);
+      expect(config(r)).toMatch(/\n {2}void todo\("/);
       await expect(load(config(r)), String(what)).rejects.toThrow(/TODO\(ember\): ember\/auth\.config\.ts is missing/);
     }
   });
 
-  it("ember codegen stops on a closed config, and says what to port", async () => {
+  it("ember codegen goes on with a closed config, and says what to port", async () => {
     const dir = project("codegen");
     mkdirSync(join(dir, "convex"));
     writeFileSync(join(dir, "convex", "schema.ts"), 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n');
@@ -74,7 +74,24 @@ describe("options on the way to betterAuth()", () => {
     writeFileSync(join(dir, "convex", "auth.ts"), setup().replace("betterAuth({", "betterAuth({ ...hardening,").replace("export const createAuth", "const hardening = Object.assign({}, { emailAndPassword: { enabled: false } });\nexport const createAuth"));
     const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
     expect(manual(r, "auth-config")).toEqual([expect.stringMatching(/`\.\.\.hardening` did not move/)]);
-    expect((await verify(join(dir, "ember"), false)).codegenError).toMatch(/ember\/auth\.config\.ts is missing \.\.\.hardening/);
+    const v = await verify(join(dir, "ember"), false);
+    expect(v.codegenError).toBeUndefined();
+    expect(v.codegenWarnings.join("\n")).toMatch(/ember\/auth\.config\.ts is missing[^]*\.\.\.hardening/);
+    await expect(load(config(r))).rejects.toThrow(/TODO\(ember\): ember\/auth\.config\.ts is missing \.\.\.hardening/);
+  }, 60_000);
+
+  it("ember codegen lists everything that is missing, and types the rest", async () => {
+    const dir = project("codegen-all");
+    mkdirSync(join(dir, "convex"));
+    writeFileSync(join(dir, "convex", "schema.ts"), 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n');
+    writeFileSync(join(dir, "convex", "convex.config.ts"), CONFIG);
+    writeFileSync(join(dir, "convex", "auth.ts"), setup().replace("betterAuth({", 'betterAuth({ emailVerification: { sendOnSignUp: process.env.NODE_ENV === "test" },').replace("plugins: [", "plugins: [made(1), made(2), ").replace("export const createAuth", "declare function made(n: number): never;\nexport const createAuth"));
+    const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
+    const v = await verify(join(dir, "ember"), false);
+    expect(v.codegenError).toBeUndefined();
+    const missing = v.codegenWarnings.filter((w) => w.includes("ember/auth.config.ts is missing"));
+    expect(missing).toEqual([expect.stringMatching(/NODE_ENV/), expect.stringMatching(/made\(1\).*the plugin's tables/), expect.stringMatching(/made\(2\).*the plugin's tables/)]);
+    expect(manual(r, "auth-config")).toHaveLength(3);
   }, 60_000);
 
   it("a constant that changes after it is made is not copied as it was", async () => {
@@ -104,7 +121,7 @@ describe("options on the way to betterAuth()", () => {
     await expect((options.databaseHooks!.user!.create!.before as () => Promise<unknown>)()).rejects.toThrow(/port databaseHooks\.user\.create\.before/);
 
     const option = factory(LITERAL.replace("emailAndPassword: { enabled: true }", "emailAndPassword: { enabled: true, disableSignUp: closed(ctx) }"), undefined, "const closed = (ctx: GenericCtx<DataModel>) => !ctx;\n");
-    expect(manual(option, "auth-config")).toEqual([expect.stringMatching(/`emailAndPassword\.disableSignUp` did not move.*throws as it loads/)]);
+    expect(manual(option, "auth-config")).toEqual([expect.stringMatching(/`emailAndPassword\.disableSignUp` did not move.*`ember deploy` refuses/)]);
     await expect(load(config(option))).rejects.toThrow(/disableSignUp/);
 
     const name = factory(LITERAL.replace("plugins:", "appName: nameOf(ctx), plugins:"), undefined, "const nameOf = (ctx: GenericCtx<DataModel>) => String(ctx);\n");
@@ -186,11 +203,11 @@ describe("options on the way to betterAuth()", () => {
     const through = t("await check(ctx, doc.email);", 'async function check(ctx: unknown, email: string) { if (!email) throw new Error("no"); }\n');
     for (const r of [direct, through]) {
       expect(manual(r, "auth-trigger")[0]).toMatch(/It can throw \(auth\.ts:\d+\), and in Convex that undid Better Auth's write/);
-      expect(config(r)).toMatch(/notPorted\("the user trigger that throws/);
+      expect(config(r)).toMatch(/void todo\("the user trigger that throws/);
     }
     const quiet = t('await ctx.db.insert("profiles", { userId: doc._id }); try { throw new Error("x"); } catch { console.log("x"); }');
     expect(manual(quiet, "auth-trigger")).toHaveLength(1);
-    expect(config(quiet)).not.toContain("notPorted");
+    expect(config(quiet)).not.toContain("todo(");
   });
 });
 

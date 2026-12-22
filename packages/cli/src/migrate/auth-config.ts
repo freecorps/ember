@@ -5,11 +5,13 @@
 // `defineAuth((env) => ...)`. Better Auth runs in the Auth Durable Object, where there is no Convex ctx.
 //
 // What cannot be carried over never just goes: an option may be the one that keeps strangers out (`disableSignUp`, a hook
-// that refuses). A callback becomes one that throws; any other option becomes `notPorted("...")`, which throws as soon as
-// the file loads, so neither `ember codegen` nor a deploy gets past it. Each is a manual item of the report.
+// that refuses). A callback becomes one that throws; any other option becomes `todo("...")` of
+// @freecorps/ember-auth, which throws as soon as a Worker loads the file: `ember codegen` warns and goes on, `ember
+// deploy` refuses. Each is a manual item of the report.
 
 import { posix } from "node:path";
 import ts from "typescript";
+import type { AuthTodoAdds } from "@freecorps/ember-auth";
 import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { Edits } from "./edits.ts";
 
@@ -46,7 +48,7 @@ export interface AuthConfigResult {
   /** Statements of the options' own functions the output has. */
   carried: (st: ts.Statement) => boolean;
   /** Makes the file throw when it loads, until `what` is ported. */
-  close: (what: string) => void;
+  close: (what: string, adds?: AuthTodoAdds) => void;
 }
 
 /** Options no one's access depends on: one that cannot move is left out (and reported) instead of closing the app. */
@@ -79,6 +81,14 @@ export function resolveModule(files: ReadonlySet<string>, from: string, spec: st
   for (const c of [base, `${base}.ts`, `${base}.tsx`, `${base}.js`, `${base}.mjs`, `${base}/index.ts`, `${base}/index.js`]) if (files.has(c)) return c;
   return undefined;
 }
+
+/** What `todo()` stands for, and what it may add to the auth tables. */
+interface Todo {
+  what: string;
+  adds?: AuthTodoAdds;
+}
+/** Options whose value adds tables or fields. */
+const TABLES = new Set(["plugins", "user", "session", "account", "verification"]);
 
 /** What the modules ember/auth.config.ts imports use of the platform. */
 export interface ModuleReads {
@@ -251,19 +261,23 @@ export class AuthConfigWriter {
   /** Nodes the output replaced or left out: nothing inside them needs to move. */
   private readonly out = new Set<ts.Node>();
   /** What the file throws for when it loads. */
-  private readonly closed: string[] = [];
+  private readonly closed: Todo[] = [];
   /** What was left out and changes what others see (a review finding). */
   private readonly review: AuthConfigNote[] = [];
   /** The lifetime `jwt()` gives its tokens. */
   private jwtTtl: { node: ts.Node; text: string } | undefined;
   /** `ember` settings that replace options of Convex's own plugin. */
   private readonly ember: string[] = [];
+  /** The lists of plugins. */
+  private readonly lists = new Set<ts.ArrayLiteralExpression>();
   private readonly plugins: Plugins = { organization: false, unknown: [], teams: false, roles: false, calls: new Map() };
   private usesEnv = false;
   /** The variables the modules it imports read by themselves, by file. */
   private readonly moduleEnv = new Map<string, Set<string>>();
   private readonly envSeen = new Set<ts.Node>();
-  private usesNotPorted = false;
+  private usesTodo = false;
+  /** Inside a plugin that is being fixed. */
+  private inPlugin = false;
   /** The statement that changes a constant after it is made, if any (better-auth.ts looks in every file). */
   private readonly changed: (d: ts.VariableDeclaration) => ts.Node | undefined;
   private readonly modules = new Set<string>();
@@ -286,8 +300,8 @@ export class AuthConfigWriter {
       const other = this.ember.find((x) => x.startsWith("jwtTtl:"));
       if (!other) this.ember.push(`jwtTtl: ${JSON.stringify(this.jwtTtl.text)}`);
       else if (other !== `jwtTtl: ${JSON.stringify(this.jwtTtl.text)}`) {
-        this.closed.push(`one lifetime for the tokens (${this.name}:${this.a.line(this.jwtTtl.node)})`);
-        this.manual.push({ node: this.jwtTtl.node, message: `the \`jwt()\` and \`convex()\` plugins give their tokens different lifetimes, and Ember signs both with one, \`ember.jwtTtl\`: choose it in ember/auth.config.ts, which throws until you do` });
+        this.closed.push({ what: `one lifetime for the tokens (${this.name}:${this.a.line(this.jwtTtl.node)})` });
+        this.manual.push({ node: this.jwtTtl.node, message: `the \`jwt()\` and \`convex()\` plugins give their tokens different lifetimes, and Ember signs both with one, \`ember.jwtTtl\`: choose it in ember/auth.config.ts, where a \`todo(…)\` makes \`ember deploy\` refuse until you do` });
       }
     }
     return {
@@ -303,7 +317,7 @@ export class AuthConfigWriter {
       manual: this.manual,
       replaced: (n) => this.within(n),
       carried: (st) => this.need.decls.has(st),
-      close: (what) => void this.closed.push(what),
+      close: (what, adds) => void this.closed.push({ what, ...(adds ? { adds } : {}) }),
       text: (organization, indexes) => this.render(options, organization, indexes),
     };
   }
@@ -366,6 +380,7 @@ export class AuthConfigWriter {
     const lists = literalsOf(this.a, e, ts.isArrayLiteralExpression);
     if (!lists) return false;
     for (const list of lists) {
+      this.lists.add(list);
       for (const el of list.elements) {
         if (ts.isSpreadElement(el)) {
           if (this.pluginsIn(el.expression)) continue;
@@ -411,7 +426,11 @@ export class AuthConfigWriter {
       if (this.on(call!, "teams")) this.plugins.teams = true;
       if (this.on(call!, "dynamicAccessControl")) this.plugins.roles = true;
     } else if (!imp || imp.module.startsWith(".")) this.plugins.unknown.push(el); // the app's own code: it may return any plugin
-    if (here && !this.fix(el, "plugins")) this.leaveOut(el, `the plugin \`${this.short(el)}\``);
+    if (!here) return true;
+    this.inPlugin = true;
+    const fixed = this.fix(el, "plugins");
+    this.inPlugin = false;
+    if (!fixed) this.leaveOut(el, `the plugin \`${this.short(el)}\``);
     return true;
   }
   private sameCall(e: ts.Expression, imp: { name: string; module: string }): boolean {
@@ -498,8 +517,8 @@ export class AuthConfigWriter {
     for (const c of changes) lost.push(`\`${this.short(c)}\`, which changes it (${line(c)})`);
     if (!lost.length) return void this.review.push({ node: el, message: `${left}. Whatever verifies its tokens outside the app must read only those claims, and Ember's issuer` });
     const what = lost.join(", ");
-    this.closed.push(`${what.replaceAll("`", "")} of the jwt() plugin (${this.name}:${this.a.line(el)})`);
-    this.manual.push({ node: el, message: `${left}, and what the app set in it goes with it: ${what}. The payload is \`ember.claims\`, the lifetime \`ember.jwtTtl\`, the keys rotate with \`ember keys rotate\`; an issuer, an audience, a subject or a signer of the app's own has no option in Ember. The file throws as it loads until you decide each` });
+    this.closed.push({ what: `${what.replaceAll("`", "")} of the jwt() plugin (${this.name}:${this.a.line(el)})` });
+    this.manual.push({ node: el, message: `${left}, and what the app set in it goes with it: ${what}. The payload is \`ember.claims\`, the lifetime \`ember.jwtTtl\`, the keys rotate with \`ember keys rotate\`; an issuer, an audience, a subject or a signer of the app's own has no option in Ember. Auth does not load and \`ember deploy\` refuses until you decide each` });
   }
   /** `convex({ authConfig, jwt, ... })`: what Ember has elsewhere of it. */
   private convexPlugin(el: ts.Expression, call: ts.CallExpression): void {
@@ -527,8 +546,8 @@ export class AuthConfigWriter {
     if (!ttl) return void this.dropped.push({ node: el, message: `${left}. Its tokens lived 15 minutes; Ember's live 5 (\`ember.jwtTtl\`)` });
     const value = skipOuter(ttl);
     if (!ts.isNumericLiteral(value) && !this.keep(value)) {
-      this.closed.push(`the lifetime of its tokens (${this.name}:${this.a.line(ttl)})`);
-      this.manual.push({ node: ttl, message: `${left}. The lifetime of its tokens, \`${this.short(ttl)}\`, uses what ember/auth.config.ts does not have: set \`ember.jwtTtl\` ("15m") there, which throws until you do` });
+      this.closed.push({ what: `the lifetime of its tokens (${this.name}:${this.a.line(ttl)})` });
+      this.manual.push({ node: ttl, message: `${left}. The lifetime of its tokens, \`${this.short(ttl)}\`, uses what ember/auth.config.ts does not have: set \`ember.jwtTtl\` ("15m") there, where a \`todo(…)\` makes \`ember deploy\` refuse until you do` });
       return;
     }
     this.ember.push(ts.isNumericLiteral(value) ? `jwtTtl: "${value.text}s"` : `jwtTtl: \`\${${this.e.renderWith(value.getStart(this.sf), value.end, [])}}s\``);
@@ -677,17 +696,19 @@ export class AuthConfigWriter {
       return;
     }
     const label = `${what.replaceAll("`", "")} (${where})`;
+    /** An element of the list itself: Better Auth reads each one. */
+    const isPlugin = !this.inPlugin && ts.isArrayLiteralExpression(n.parent) && this.lists.has(n.parent);
     const start = n.getStart(this.sf);
     if (ts.isSpreadAssignment(n)) {
       this.drop(n);
-      this.closed.push(label);
+      this.closed.push({ what: label, adds: "tables" });
     } else {
       this.forget(n, start, n.end);
       const key = ts.isObjectLiteralElementLike(n) && n.name ? `${n.name.getText(this.sf)}: ` : "";
       if (HOOK.test(this.path(n))) this.e.replace(start, n.end, `${key}async ${this.thrower(n, label)}`);
-      else this.e.replace(start, n.end, `${key}${this.notPorted(label)}`);
+      else this.e.replace(start, n.end, `${key}${this.todo(label, isPlugin ? "plugin" : this.addsTables(n) ? "tables" : undefined)}`);
     }
-    this.manual.push({ node: n, message: `${what} did not move to ember/auth.config.ts: ${needs}. ${HOOK.test(this.path(n)) ? "It throws there, so what it guards is refused," : "The file throws as it loads (`notPorted`), so nothing deploys without it,"} until you port it. ${target}` });
+    this.manual.push({ node: n, message: `${what} did not move to ember/auth.config.ts: ${needs}. ${HOOK.test(this.path(n)) ? "It throws there, so what it guards is refused," : "`todo(…)` is in its place, so auth does not load and `ember deploy` refuses,"} until you port it. ${target}` });
   }
   /** `() => { throw … }` in place of `n`. */
   private thrower(n: ts.Node, what: string): string {
@@ -695,9 +716,22 @@ export class AuthConfigWriter {
     const pad = this.sf.text.slice(this.sf.text.lastIndexOf("\n", at - 1) + 1).slice(0, this.indentOf(at));
     return `() => {\n${pad}  throw new Error(${JSON.stringify(`TODO(ember): port ${what}`)});\n${pad}}`;
   }
-  private notPorted(what: string): string {
-    this.usesNotPorted = true;
-    return `notPorted(${JSON.stringify(what)})`;
+  /** Whether what is missing may add tables or fields: in a plugin, or in an option of `TABLES`. */
+  private addsTables(n: ts.Node): boolean {
+    if (this.inPlugin) return true;
+    for (let p: ts.Node | undefined = n; p; p = p.parent) {
+      const name = ts.isObjectLiteralElementLike(p) ? nameOf(p) : undefined;
+      if (name !== undefined && TABLES.has(name)) return true;
+    }
+    return false;
+  }
+  /** `todo`, as the file imports it. */
+  private get todoName(): string {
+    return /\btodo\b/.test(this.sf.text) ? "emberTodo" : "todo";
+  }
+  private todo(what: string, adds: AuthTodoAdds | undefined): string {
+    this.usesTodo = true;
+    return `${this.todoName}(${JSON.stringify(what)}${adds ? `, ${JSON.stringify(adds)}` : ""})`;
   }
   /** The option a property is (`databaseHooks.user.create.before`), from the object literals around it. */
   private path(n: ts.Node): string {
@@ -785,7 +819,7 @@ export class AuthConfigWriter {
         this.envSeen.add(x);
         if (name === "NODE_ENV" || (name && /^CONVEX_/.test(name))) {
           this.forget(p, p.getStart(this.sf), p.end);
-          this.e.replace(p.getStart(this.sf), p.end, this.notPorted(`process.env.${name} (${this.name}:${this.a.line(p)})`));
+          this.e.replace(p.getStart(this.sf), p.end, this.todo(`process.env.${name} (${this.name}:${this.a.line(p)})`, this.addsTables(p) ? "tables" : undefined));
           this.manual.push({ node: p, message: `\`process.env.${name}\` is set by Convex on every deployment, and Ember has no such variable, so an option that depends on it would change silently: write its value in ember/auth.config.ts, or read a variable of your own (\`ember env set\`). It throws there until you do` });
           return;
         }
@@ -805,7 +839,7 @@ export class AuthConfigWriter {
     const out: string[] = [
       `// Better Auth's options for this project's Auth Durable Object, from ${this.name} (\`ember migrate convex\`). Ember adds the`,
       "// database, the secret, the URL and the JWT.",
-      'import { defineAuth } from "@freecorps/ember-auth";',
+      `import { defineAuth${this.usesTodo || this.closed.length ? `, ${this.todoName === "todo" ? "todo" : `todo as ${this.todoName}`}` : ""} } from "@freecorps/ember-auth";`,
     ];
     for (const [m, specs] of [...this.need.imports].sort(([x], [y]) => (x < y ? -1 : 1))) {
       const all = [...specs].sort();
@@ -814,17 +848,8 @@ export class AuthConfigWriter {
       if (named.length) out.push(`import { ${named.join(", ")} } from ${JSON.stringify(m)};`);
     }
     out.push("");
-    if (this.usesNotPorted || this.closed.length) {
-      out.push(
-        "/** What `ember migrate convex` could not carry over: the file does not load, so nothing deploys without it. Port it, then remove the call. */",
-        "const notPorted = (what: string): never => {",
-        "  throw new Error(`TODO(ember): ember/auth.config.ts is missing ${what}: port it (see the migration report)`);",
-        "};",
-        "",
-      );
-    }
     const decls = [...this.need.decls].sort((x, y) => x.pos - y.pos).map((d) => this.dedent(this.e.renderWith(d.getStart(this.sf), d.end, []).replace(/^export /, ""), this.indentOf(d.getStart(this.sf))));
-    const closed = this.closed.map((what) => `notPorted(${JSON.stringify(what)});`);
+    const closed = this.closed.map((c) => `void ${this.todo(c.what, c.adds)};`);
     const moduleEnv = this.moduleEnv.size > 0 || this.need.imports.has("./_generated/server");
     const factory = this.usesEnv || moduleEnv || decls.length > 0 || closed.length > 0;
     let body = this.dedent(this.e.renderWith(options.getStart(this.sf), options.end, []), this.indentOf(options.end - 1));

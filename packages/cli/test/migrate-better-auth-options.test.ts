@@ -59,7 +59,7 @@ describe("a function that runs Better Auth itself is not where its options are m
     const r = files(OPTIONS + CREATE, { "relay.ts": relay(make) });
     expect(manual(r)).toEqual([expect.stringContaining(says)]);
     expect(manual(r, "auth-api")).toHaveLength(1);
-    expect(config(r)).not.toContain("notPorted");
+    expect(config(r)).not.toContain("todo(");
     // It throws until it is ported: the options' function is a placeholder.
     expect(r.outputs["auth.ts"]).toMatch(/export const createAuth(Options)? = notConverted\(/);
     expect(r.outputs["relay.ts"]).toContain("await auth.handler(request)");
@@ -77,17 +77,17 @@ export const who = action({ args: {}, handler: async (ctx) => {
 `,
     });
     expect(manual(r)).toEqual([expect.stringMatching(/makes a Better Auth of its own and calls it \(`betterAuth\(createAuthOptions\(ctx\)\)\.api\.getSession`\).*ctx\.authAdmin/)]);
-    expect(config(r)).not.toContain("notPorted");
+    expect(config(r)).not.toContain("todo(");
   });
 
   it("the options it changes first still close the config", () => {
     const r = files(OPTIONS, { "relay.ts": relay("betterAuth(options)", "const options = createAuthOptions(ctx);\n    options.emailAndPassword.enabled = false;\n    ").replace("createAuth, ", "") });
     expect(manual(r, "auth-config")).toEqual([expect.stringMatching(/`options\.emailAndPassword\.enabled = false`, which changes the options/)]);
     expect(manual(r, "auth-api")).toHaveLength(1);
-    expect(config(r)).toContain("notPorted(");
+    expect(config(r)).toContain("todo(");
     const beside = files(OPTIONS, { "relay.ts": relay("betterAuth({ ...createAuthOptions(ctx), emailAndPassword: { enabled: false } })").replace("createAuth, ", "") });
     expect(manual(beside, "auth-config")).toEqual([expect.stringMatching(/`emailAndPassword`, given beside/)]);
-    expect(config(beside)).toContain("notPorted(");
+    expect(config(beside)).toContain("todo(");
   });
 
   it("an instance that goes elsewhere: the function makes it, so what it does before counts", () => {
@@ -100,7 +100,7 @@ export const createAuth = (ctx: GenericCtx<DataModel>) => {
 };
 `);
     expect(manual(made, "auth-config")).toEqual([expect.stringMatching(/^2 statements of `createAuth` that run before.*line \d+: `if \(!ctx\) refuse\(\);`; line \d+: `void auth\.api;`/)]);
-    expect(config(made)).toContain("notPorted(");
+    expect(config(made)).toContain("todo(");
   });
 
   it("the statements before an options object are one item, with each one's line", () => {
@@ -114,7 +114,7 @@ ${CREATE}`);
     const items = manual(r, "auth-config");
     expect(items).toHaveLength(1);
     expect(items[0]).toMatch(/^\d statements of `createAuthOptions` that run before Better Auth gets its options \(line \d+: .*allowed\.add\("b\.test"\);`; line \d+: `if \(allowed\.size > 1\)/);
-    expect(config(r).match(/\n {2}notPorted\(/g)).toHaveLength(1);
+    expect(config(r).match(/\n {2}void todo\(/g)).toHaveLength(1);
   });
 });
 
@@ -133,7 +133,7 @@ describe("a module of the options that reads the environment", () => {
     expect(config(r)).toContain('import { closed } from "./lib/settings";');
     expect(config(r)).toContain("defineAuth((env) => {");
     expect(config(r)).toMatch(/if \(env\.EMBER_PROJECT !== undefined && process\.env\.EMBER_PROJECT === undefined\) \{\n {4}throw new Error/);
-    expect(config(r)).not.toContain("notPorted");
+    expect(config(r)).not.toContain("todo(");
     expect(r.findings.filter((f) => f.severity === "info" && f.code === "auth-config" && names.every((n) => f.message.includes(`\`${n}\``)) && f.message.includes("lib/settings.ts"))).toHaveLength(1);
   });
 
@@ -167,7 +167,7 @@ describe("a module of the options that reads the environment", () => {
   ])("refused: %s", (_, settings, why) => {
     const r = withSettings(settings);
     expect(manual(r, "auth-config")).toEqual([expect.stringMatching(why)]);
-    expect(config(r)).toMatch(/disableSignUp: notPorted\(/);
+    expect(config(r)).toMatch(/disableSignUp: todo\(/);
     expect(config(r)).not.toContain("lib/settings");
   });
 
@@ -175,7 +175,7 @@ describe("a module of the options that reads the environment", () => {
     for (const use of ["env.NODE_ENV === \"production\"", "Object.keys(env).length > 0"]) {
       const r = files(`import { env } from "./_generated/server";\n${OPTIONS.replace("enabled: true }", `enabled: true, disableSignUp: ${use} }`)}${CREATE}`);
       expect(manual(r, "auth-config"), use).toHaveLength(1);
-      expect(config(r)).toMatch(/disableSignUp: notPorted\(/);
+      expect(config(r)).toMatch(/disableSignUp: todo\(/);
     }
   });
 });
@@ -215,7 +215,7 @@ describe("what Ember's resolveAuthOptions refuses never reaches ember/auth.confi
     expect(config(r)).toContain('jwtTtl: "10m"');
     const two = withPlugins('jwt({ jwt: { expirationTime: "10m" } })', "", "convex({ jwtExpirationSeconds: 60 } as never)".replace(" as never", ""));
     expect(manual(two)).toEqual([expect.stringMatching(/different lifetimes/)]);
-    expect(config(two)).toContain("notPorted(");
+    expect(config(two)).toContain("todo(");
   });
 
   it.each([
@@ -229,7 +229,7 @@ describe("what Ember's resolveAuthOptions refuses never reaches ember/auth.confi
   ])("jwt() with %s: one manual item, and the file is closed", (_, plugin, what) => {
     const r = withPlugins(plugin, "const settings = JSON.parse('{}');\n");
     expect(manual(r)).toEqual([expect.stringMatching(what)]);
-    expect(config(r)).toMatch(/\n {2}notPorted\(".* of the jwt\(\) plugin \(auth\.ts:\d+\)"\);/);
+    expect(config(r)).toMatch(/\n {2}void todo\(".* of the jwt\(\) plugin \(auth\.ts:\d+\)"\);/);
     expect(config(r)).not.toMatch(/jwt\(\{|jwt\(settings|\bjwt\b.*from/);
   });
 
@@ -242,13 +242,13 @@ describe("what Ember's resolveAuthOptions refuses never reaches ember/auth.confi
   ])("a plugin that cannot be told is not carried: %s", (plugin, before) => {
     const r = withPlugins(plugin, before);
     expect(manual(r, "auth-config").filter((m) => /did not move/.test(m))).toEqual([expect.stringMatching(/what it makes is not known here/)]);
-    expect(config(r)).toMatch(/plugins: \[notPorted\(/);
+    expect(config(r)).toMatch(/plugins: \[todo\(/);
   });
 
   it("the app's own plugin, or a package's made in a block, is carried as it is", () => {
     const own = withPlugins("vault()", 'const vault = () => ({ id: "vault" }) satisfies BetterAuthPlugin;\n');
     expect(config(own)).toContain("vault()");
-    expect(config(own)).not.toContain("notPorted");
+    expect(config(own)).not.toContain("todo(");
     const block = withPlugins("(() => { const p = organization({ teams: { enabled: true } }); return p; })()");
     expect(manual(block)).toEqual([]);
     expect(config(block)).toContain("replicate: { organization: true }");
@@ -257,12 +257,37 @@ describe("what Ember's resolveAuthOptions refuses never reaches ember/auth.confi
   it("a plugin twice: the second is for a person", () => {
     const r = withPlugins("organization(), organization({ teams: { enabled: true } })");
     expect(manual(r, "auth-config")).toEqual([expect.stringMatching(/a second `organization\(\)` plugin did not move/)]);
-    expect(config(r)).toContain("notPorted(");
+    expect(config(r)).toContain("todo(");
   });
 
   it("jwt() in a list of another module closes the whole list", () => {
     const r = files(`import { base } from "./lib/plugins";\n${OPTIONS.replace("[organization(), convex()]", "base")}${CREATE}`, { "lib/plugins.ts": 'import { jwt } from "better-auth/plugins";\nexport const base = [jwt()];\n' });
     expect(manual(r, "auth-config").some((m) => /`plugins` did not move/.test(m))).toBe(true);
-    expect(config(r)).toMatch(/plugins: notPorted\(/);
+    expect(config(r)).toMatch(/plugins: todo\(/);
+  });
+});
+
+describe("what is missing is a `todo()` of @freecorps/ember-auth that says whether it may add tables", () => {
+  const todos = (r: MigrateResult) => [...config(r).matchAll(/odo\("(?:[^"\\]|\\.)*"(?:, "(\w+)")?\)/g)].map((m) => m[1]);
+
+  it.each([
+    ["an element of the plugins", () => withPlugins("wrap(organization())", "const wrap = <T,>(p: T): T => p;\n"), "plugin"],
+    ["the whole list", () => files(`declare function list(): never[];\n${OPTIONS.replace("[organization(), convex()]", "list()")}${CREATE}`), "tables"],
+    ["a value in a plugin's options", () => withPlugins('organization({ teams: { enabled: process.env.NODE_ENV === "test" } })'), "tables"],
+    ["a user field", () => files(`${OPTIONS.replace("emailAndPassword", 'user: { additionalFields: { plan: { type: "string", required: process.env.NODE_ENV === "test" } } }, emailAndPassword')}${CREATE}`), "tables"],
+    ["what is spread in", () => files(`declare const more: object;\n${OPTIONS.replace("emailAndPassword", "...more, emailAndPassword")}${CREATE}`), "tables"],
+    ["an option that adds none", () => files(OPTIONS.replace("enabled: true }", 'enabled: true, disableSignUp: process.env.NODE_ENV === "test" }') + CREATE), undefined],
+    ["a lifetime of jwt()", () => withPlugins('jwt({ jwt: { issuer: "x" } })'), undefined],
+  ] as const)("%s", (_, make, adds) => {
+    const r = make();
+    expect(todos(r)).toEqual([adds]);
+    expect(config(r)).toContain('import { defineAuth, todo } from "@freecorps/ember-auth";');
+  });
+
+  it("under another name where the options' file has a `todo` of its own; not imported when nothing is missing", async () => {
+    const own = files(`const todo = "todo";\n${OPTIONS.replace("emailAndPassword: { enabled: true }", 'appName: todo, emailAndPassword: { enabled: process.env.NODE_ENV === "test" }')}${CREATE}`);
+    expect(config(own)).toContain('import { defineAuth, todo as emberTodo } from "@freecorps/ember-auth";');
+    await expect(load(config(own))).rejects.toThrow(/is missing process\.env\.NODE_ENV/);
+    expect(config(files(OPTIONS + CREATE))).toContain('import { defineAuth } from "@freecorps/ember-auth";');
   });
 });
