@@ -321,8 +321,8 @@ type TxState = ReturnType<EngineImpl["tx"]>;
  * transaction is over, so a write would be stored by itself, with no version and no change record. Every SQL statement
  * of a ctx passes here (`tx`), and so does each member that may do its work without one.
  */
-const alive = (tx: { ended: boolean }): void => {
-  if (tx.ended) throw new EmberError("AsyncHandler", "ctx was used after its function ended (after an await, in a timer or in a promise): nothing was read or written. Queries and mutations must be synchronous");
+const alive = (tx: { ended: string | null }): void => {
+  if (tx.ended !== null) throw new EmberError("AsyncHandler", `ctx was used after its function, ${tx.ended}, ended (after an await, in a timer or in a promise): nothing was read or written. Queries and mutations must be synchronous`);
 };
 
 type FnArg = string | AnyFunctionReference | AnyRegisteredFunction;
@@ -390,10 +390,10 @@ export interface Engine {
   indexReady(table: string, index: string): boolean;
   runQuery(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: RunQueryOptions): QueryResult;
   /**
-   * `lateCtx`: the ctx goes on working after the mutation ended, each write on its own, with no version and no change
-   * record. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
+   * `lateCtx`: asked when the mutation ends. True: its ctx goes on working, each write on its own, with no version and no
+   * change record. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
    */
-  runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: { lateCtx?: boolean }): MutationResult;
+  runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: { lateCtx?: () => boolean }): MutationResult;
   /**
    * Group commit: one transaction, one savepoint per item; a failing item is rolled back alone. Never throws per item.
    * `savepointEach`: one savepoint per item from the start (items likely to fail, such as retried jobs), instead of one
@@ -1088,9 +1088,9 @@ class EngineImpl implements Engine {
     const rows: Map<string, SqlRow> | undefined = readSet ? undefined : new Map();
     // `ctx.meta`: one per transaction, shared by the nested calls and triggers that spend its budget.
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
-    // `ended`: set when the top-level function is over. Shared by every ctx of the transaction (nested calls, triggers):
+    // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
     // they are synchronous too, so none of them runs late while it is still open.
-    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: false };
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null };
     return tx;
   }
 
@@ -1118,6 +1118,7 @@ class EngineImpl implements Engine {
       return { t, row, doc: t.decode(row) };
     };
     const getById = (id: string): Doc | null => {
+      alive(tx); // a mutation's row cache answers without SQL, also for a `by_id` query built before the end
       if (typeof id !== "string") throw new EmberError("ValidationError", "db.get() needs an id string");
       const table = this.tableOfId(id);
       if (!table) return null;
@@ -1178,7 +1179,6 @@ class EngineImpl implements Engine {
     const db = {
       // `databaseQueries`: each `get`, each `query(...)` and each `sql` statement the function asks for.
       get: (id: string): Doc | null => {
-        alive(tx);
         usage.databaseQueries++;
         return getById(id);
       },
@@ -1191,6 +1191,7 @@ class EngineImpl implements Engine {
       },
       normalizeId: (table: string, id: string) => (typeof table === "string" && scope.tables.has(table) && this.tableOfId(id) === scope.tables.get(table) ? id : null),
       aggregate: (logical: string, name: string) => {
+        alive(tx);
         const table = this.phys(scope, logical);
         const t = this.table(table);
         const spec = t.aggregates.find((a) => a.name === name);
@@ -1206,6 +1207,7 @@ class EngineImpl implements Engine {
        * query re-runs when a delivery changes them (a delivery that changes no row does not move it).
        */
       replicaStatus: (logical: string): ReplicaStatus => {
+        alive(tx);
         const table = this.phys(scope, logical);
         const t = this.table(table);
         if (!t.manifest.replicated && !t.manifest.replica) throw new EmberError("QueryError", `${table} is not a replicated table`);
@@ -1222,6 +1224,7 @@ class EngineImpl implements Engine {
       // Read-only SQL; reactivity is table-level: the full key range of every table it references.
       sql: makeSqlReader(
         (c) => {
+          alive(tx);
           if (profile) profile.sql++;
           const { lo, hi } = rangeFor([]);
           for (const logical of c.tables) {
@@ -1858,7 +1861,7 @@ class EngineImpl implements Engine {
     try {
       value = this.query(fnName, fn, args, { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo }, phase);
     } finally {
-      tx.ended = true;
+      tx.ended = fnName;
     }
     // A run that did not read the identity serves the nested calls of the runs after it (the same list for everyone).
     // Only for functions some query calls with ctx.runQuery (a copy of every result would be wasted otherwise).
@@ -1963,7 +1966,7 @@ class EngineImpl implements Engine {
     return value;
   }
 
-  runMutation(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON, opts?: { lateCtx?: boolean }): MutationResult {
+  runMutation(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON, opts?: { lateCtx?: () => boolean }): MutationResult {
     this.ensureMigrated();
     const { name: fnName, fn } = this.resolve(name, "mutation");
     return this.driver.transaction(() => this.mutate(fnName, fn, args, ctx, opts?.lateCtx));
@@ -2036,7 +2039,7 @@ class EngineImpl implements Engine {
     }
   }
 
-  private mutate(fnName: string, fn: AnyRegisteredFunction, args: unknown, ctx: AuthCtx | undefined, lateCtx = false): MutationResult {
+  private mutate(fnName: string, fn: AnyRegisteredFunction, args: unknown, ctx: AuthCtx | undefined, lateCtx?: () => boolean): MutationResult {
     const st: MutationState = {
       tx: this.tx(null, this.limitsOf(fn)),
       now: this.now(),
@@ -2055,7 +2058,7 @@ class EngineImpl implements Engine {
     try {
       value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
     } finally {
-      st.tx.ended = !lateCtx;
+      if (!lateCtx?.()) st.tx.ended = fnName;
     }
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
     const out = [...st.changes.values()].filter(

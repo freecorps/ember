@@ -156,10 +156,61 @@ describe("a mutation's ctx after it ended", () => {
     expect(answers).toEqual(["AsyncHandler"]);
   });
 
+  test("a by_id query built before the end does not answer from the row cache of a mutation that rolled back", async () => {
+    const s = shard();
+    let q: any;
+    late = () => q.first();
+    const run = mutationGeneric({
+      handler: (async (ctx: any) => {
+        const id = insert(ctx, "rolled back");
+        expect(ctx.db.get(id).text).toBe("rolled back");
+        q = ctx.db.query("notes").withIndex("by_id", (x: any) => x.eq("_id", id));
+        await null;
+        attempt(() => late(ctx, id));
+      }) as any,
+    });
+    expect(() => s.engine.runMutation(run as any)).toThrow(/returned a Promise/);
+    await settle();
+    expect(answers).toEqual(["AsyncHandler"]);
+  });
+
+  test("the error names the function that ended: the outermost one", async () => {
+    const s = shard();
+    const said: string[] = [];
+    late = (ctx) => {
+      try {
+        insert(ctx, "late");
+      } catch (e) {
+        said.push((e as Error).message);
+      }
+    };
+    s.engine.runMutation("t:outer", { id: s.id });
+    s.engine.runMutation("t:fires");
+    await settle();
+    expect(said).toEqual([expect.stringContaining("after its function, t:outer, ended"), expect.stringContaining("after its function, t:fires, ended")]);
+  });
+
+  test("an async onSuccess is refused, and its own late error is no unhandled rejection", async () => {
+    const s = shard();
+    const unhandled: unknown[] = [];
+    const on = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", on);
+    try {
+      const fn = mutationGeneric.use((() => ({ onSuccess: async (c: any) => (await null, insert(c, "late")) })) as any)({ handler: (ctx: any) => void insert(ctx, "x") });
+      expect(() => s.engine.runMutation(fn as any)).toThrow(/onSuccess of queries and mutations must be synchronous/);
+      await settle();
+      await settle();
+    } finally {
+      process.off("unhandledRejection", on);
+    }
+    expect(unhandled).toEqual([]);
+    expect(s.texts()).toEqual(["seed"]);
+  });
+
   test("a mutation that threw", () => {
     const s = shard();
     expect(() => s.engine.runMutation("t:throws")).toThrow("no");
-    expect(() => insert(leaked, "late")).toThrow(/after its function ended/);
+    expect(() => insert(leaked, "late")).toThrow(/after its function, t:throws, ended/);
     expect(s.texts()).toEqual(["seed"]);
   });
 
@@ -205,4 +256,23 @@ describe("a query's ctx after it ended", () => {
       expect(answers).toEqual(["AsyncHandler"]);
     });
   }
+
+  test("a refused read adds nothing to the read set the run handed over", async () => {
+    const s = shard();
+    let q: any;
+    const calls: Late[] = [(ctx, id) => ctx.db.get(id), (ctx) => ctx.db.sql`SELECT text FROM notes`, () => q.first(), (ctx) => ctx.db.query("notes").collect()];
+    late = (ctx, id) => calls.forEach((c) => attempt(() => c(ctx, id)));
+    const readSet: unknown[] = [];
+    const run = queryGeneric({
+      handler: (ctx: any) => {
+        q = ctx.db.query("notes").withIndex("by_id", (x: any) => x.eq("_id", s.id));
+        void Promise.resolve().then(() => late(ctx, s.id));
+        return null;
+      },
+    });
+    s.engine.runQuery(run as any, {}, undefined, { readSet: readSet as any });
+    await settle();
+    expect(answers).toEqual(["AsyncHandler", "AsyncHandler", "AsyncHandler", "AsyncHandler"]);
+    expect(readSet).toEqual([]);
+  });
 });

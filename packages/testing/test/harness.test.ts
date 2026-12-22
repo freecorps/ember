@@ -295,6 +295,31 @@ describe("measure / lastStats", () => {
     expect(m.stats.rowsWritten).toBe(3);
   });
 
+  it("t.run: a synchronous callback's ctx ends with it, as a mutation's (#518)", async () => {
+    const t = emberTest({
+      schema: defineSchema({ items: defineTable({ n: v.number() }) }),
+      modules: {
+        m: {
+          late: mutation({
+            handler: (async (ctx: any) => {
+              await null;
+              ctx.db.insert("items", { n: 1 });
+            }) as any,
+          }),
+        },
+      },
+    });
+    await t.run((ctx) => {
+      try {
+        (ctx as any).runMutation("m:late");
+      } catch {
+        // refused: it returned a Promise
+      }
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await t.run((ctx) => ctx.db.query("items").collect())).toEqual([]);
+  });
+
   it("t.run: what an async callback writes after its first await counts too (once)", async () => {
     using t = emberTest({ schema, modules: { items } });
     const { stats } = await t.measure(() =>
