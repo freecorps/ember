@@ -1,0 +1,502 @@
+/**
+ * Whose rows an Auth command may write (#235 slice 3, docs/design/auth-commands.md §7), at one Auth DO and at N = 4 with
+ * the organizations X and Y and their users on different shards. Every operation of §7.3's table has a case that is
+ * applied and one that is refused; what is refused is refused without a trace of the other tenant: the same answer as for
+ * a row that does not exist. Then the whole path, from a mutation on the organization's own shard. Synthetic data only.
+ */
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { COMMAND_MODELS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
+import { randomAlnum, shardOf, taggedRandom } from "../../src/routing.ts";
+import type { AuthRpc } from "../../src/worker.ts";
+import { ORIGIN } from "./auth.config.ts";
+import { rnd, sleep } from "./helpers.ts";
+import { auth, CMD_SHARDS, cmdShardName, commandsTo, tenantCommands, tenantFour, tenantHooks, tenantOne } from "./worker.ts";
+
+type Row = Record<string, SqlStorageValue>;
+type Data = Record<string, unknown>;
+const MAIN = "global:main";
+const by = (field: string, value: unknown) => [{ field, value }];
+const now = () => Date.now();
+/** One field an organization may set, per model of its tier. */
+const SETS: Record<string, Data> = { organization: { name: "Renamed" }, member: { role: "admin" }, invitation: { status: "canceled" }, team: { name: "Renamed" }, teamMember: { createdAt: 1_000 }, organizationRole: { role: "Renamed" }, subscription: { seats: 7 } };
+
+afterEach(() => {
+  tenantHooks.on = undefined;
+  tenantHooks.down = undefined;
+  for (const k of Object.keys(tenantCommands)) delete tenantCommands[k as keyof typeof tenantCommands];
+  vi.restoreAllMocks();
+});
+
+describe.each([1, CMD_SHARDS])("N = %i", (N) => {
+  const stub = (k: number) => (N === 1 ? env.AUTH_TENANT_ONE.get(env.AUTH_TENANT_ONE.idFromName("auth")) : env.AUTH_TENANT_FOUR.get(env.AUTH_TENANT_FOUR.idFromName(cmdShardName(k))));
+  const at = (id: string) => (N === 1 ? 0 : shardOf(id, N));
+  const on = (k: number, q: string, ...args: SqlStorageValue[]) => runInDurableObject(stub(k), (_i, s) => s.storage.sql.exec(q, ...args).toArray() as Row[]);
+  /** A new id on Auth shard `k` (at N = 1, everywhere). */
+  const idOn = (k: number) => (N === 1 ? randomAlnum(32) : taggedRandom(k));
+
+  /** One command from `source`, sent to Auth shard `k` again while it answers `retry`, as the alarm does. */
+  async function to(k: number, source: string, model: string, op: string, where: unknown[], data: Data = {}, o: Partial<AuthCommandIn> = {}): Promise<AuthCommandOut> {
+    const c: AuthCommandIn = { id: crypto.randomUUID().replaceAll("-", ""), model, op, where, data, createdAt: now(), ...o };
+    for (let i = 0; ; i++) {
+      const a = ((await (stub(k) as unknown as AuthRpc).applyCommands(source, [c])) as AuthCommandOut[])[0]!;
+      if (!("retry" in a) || i >= 100) return a;
+      await sleep(20);
+    }
+  }
+  const update = (source: string, model: string, id: string, data: Data) => to(at(id), source, model, "update", by("id", id), data);
+  const remove = (source: string, model: string, id: string) => to(at(id), source, model, "delete", by("id", id));
+  const rowOf = async (model: string, id: string) => (await on(at(id), `SELECT * FROM "${model}" WHERE "id" = ?`, id))[0];
+  /** The answer without the command's id: what the app learns. */
+  const answer = (a: AuthCommandOut) => ("ok" in a ? (a.ok ? { ok: true, ...(a.result === undefined ? {} : { result: a.result }) } : a.error) : a);
+  const code = (a: AuthCommandOut) => ("error" in a ? a.error.code : a);
+  const applied = (a: AuthCommandOut, result?: Data) => expect(a, JSON.stringify(a)).toMatchObject({ ok: true, ...(result ? { result } : {}) });
+  const make = async (model: string, owner: string, data: Data) => {
+    const id = idOn(at(owner));
+    applied(await to(at(owner), MAIN, model, "create", [], { id, ...data }));
+    return id;
+  };
+
+  interface Tenant { id: string; from: string; user: string; member: string; team: string; teamMember: string; invitation: string; organizationRole: string; subscription: string; session: string }
+  const rowsOf = { member: (o: string, u: string) => ({ organizationId: o, userId: u, role: "member", createdAt: now() }), team: (o: string) => ({ organizationId: o, name: "Synthetic team", createdAt: now() }) };
+  const session = async (user: string, org: string | null, team: string | null = null) => {
+    const id = idOn(at(user));
+    await on(at(user), `INSERT INTO "session" ("id", "userId", "token", "expiresAt", "createdAt", "updatedAt", "ipAddress", "activeOrganizationId", "activeTeamId") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, user, N === 1 ? randomAlnum(32) : taggedRandom(shardOf(user, N)), new Date(now() + 3_600_000).toISOString(), new Date().toISOString(), new Date().toISOString(), "192.0.2.7", org, team);
+    return id;
+  };
+  const userOn = async (k: number) => {
+    const id = idOn(k);
+    applied(await to(N === 1 ? 0 : k, MAIN, "user", "create", [], { id, name: "Synthetic", email: `tenant-${rnd()}@example.test`, emailVerified: false, createdAt: now(), updatedAt: now() }));
+    return id;
+  };
+  /** An organization on shard `k` with one row of every model, its user homed on shard `u`. */
+  async function tenant(k: number, u: number): Promise<Tenant> {
+    const [id, user] = [idOn(k), await userOn(u)];
+    applied(await to(N === 1 ? 0 : k, MAIN, "organization", "create", [], { id, name: "Synthetic org", slug: `tenant-${rnd()}`, createdAt: now() }));
+    const team = await make("team", id, rowsOf.team(id));
+    return {
+      id, user, team, from: `org:${id}`,
+      member: await make("member", id, rowsOf.member(id, user)),
+      teamMember: await make("teamMember", team, { teamId: team, userId: user, createdAt: now() }),
+      invitation: await make("invitation", id, { organizationId: id, email: `tenant-${rnd()}@example.test`, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: user, createdAt: now() }),
+      organizationRole: await make("organizationRole", id, { organizationId: id, role: "auditor", permission: "{}", createdAt: now() }),
+      subscription: await make("subscription", id, { plan: "pro", referenceId: id, stripeSubscriptionId: `sub_${rnd()}`, status: "active" }),
+      session: await session(user, id, team),
+    };
+  }
+  let X: Tenant;
+  let Y: Tenant;
+  // X on shard 1 with its user on 2, Y on shard 3 with its user on 0: the member read crosses shards.
+  beforeEach(async () => void ([X, Y] = await Promise.all([tenant(1, 2), tenant(3, 0)])));
+
+  describe("an organization's shard", () => {
+    const SET = SETS;
+    const rowId = (t: Tenant, model: string) => (model === "organization" ? t.id : t[model as "member"]);
+
+    it.each(Object.keys(SET))("%s update: its own row; another organization's is NotFound, exactly as a missing one, and unchanged", async (model) => {
+      applied(await update(X.from, model, rowId(X, model), SET[model]!), SET[model]!);
+      const before = await rowOf(model, rowId(Y, model));
+      const other = await update(X.from, model, rowId(Y, model), SET[model]!);
+      expect(code(other)).toBe("NotFound");
+      expect(answer(other)).toEqual(answer(await update(X.from, model, idOn(3), SET[model]!)));
+      expect(await rowOf(model, rowId(Y, model))).toEqual(before);
+    });
+
+    it.each(["organization", "member", "invitation", "team", "teamMember", "organizationRole"])("%s delete: the same", async (model) => {
+      const other = await remove(X.from, model, rowId(Y, model));
+      expect(code(other)).toBe("NotFound");
+      expect(answer(other)).toEqual(answer(await remove(X.from, model, idOn(3))));
+      expect(await rowOf(model, rowId(Y, model))).toBeDefined();
+      applied(await remove(X.from, model, rowId(X, model)));
+      expect(await rowOf(model, rowId(X, model))).toBeUndefined();
+    });
+
+    it.each(["member", "invitation", "team", "teamMember", "organizationRole"])("%s create: in its own organization; in another's CommandRefused", async (model) => {
+      const user = await userOn(2);
+      const data = (t: Tenant): Data => ({
+        member: rowsOf.member(t.id, user), team: rowsOf.team(t.id), teamMember: { teamId: t.team, userId: user, createdAt: now() },
+        invitation: { organizationId: t.id, email: `tenant-${rnd()}@example.test`, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: user, createdAt: now() },
+        organizationRole: { organizationId: t.id, role: "viewer", permission: "{}", createdAt: now() },
+      })[model]!;
+      const create = (t: Tenant, d = data(t)) => { const id = idOn(at(t.id)); return to(at(t.id), X.from, model, "create", [], { id, ...d }).then((a) => ({ id, a })); };
+      const [own, other] = [await create(X), await create(Y)];
+      applied(own.a, { id: own.id });
+      expect(code(other.a)).toBe("CommandRefused");
+      expect(await rowOf(model, other.id)).toBeUndefined();
+      if (model !== "teamMember") return;
+      // A team of another organization and one that does not exist: the same answer.
+      const missing = await create(Y, { ...data(Y), teamId: idOn(3) });
+      expect(answer(missing.a)).toEqual(answer(other.a));
+    });
+
+    it.each([["member", "organizationId"], ["invitation", "organizationId"], ["team", "organizationId"], ["organizationRole", "organizationId"], ["teamMember", "teamId"], ["subscription", "referenceId"]])("%s: never moved to another organization (%s)", async (model, field) => {
+      const before = await rowOf(model, rowId(X, model));
+      for (const to of [model === "teamMember" ? Y.team : Y.id, null]) expect(code(await update(X.from, model, rowId(X, model), { [field]: to }))).toBe("CommandRefused");
+      expect(await rowOf(model, rowId(X, model))).toEqual(before);
+      if (model !== "teamMember") return;
+      const second = await make("team", X.id, rowsOf.team(X.id));
+      applied(await update(X.from, model, X.teamMember, { teamId: second }), { teamId: second });
+    });
+
+    it.each([["member", "organizationId"], ["invitation", "organizationId"], ["team", "organizationId"], ["organizationRole", "organizationId"], ["teamMember", "teamId"]])("%s deleteMany by %s: its own rows; another's count 0, as none", async (model, field) => {
+      const owner = (t: Tenant) => (model === "teamMember" ? t.team : t.id);
+      const many = (id: string) => to(at(id), X.from, model, "deleteMany", by(field, id));
+      expect(answer(await many(owner(Y)))).toEqual({ ok: true, result: { count: 0 } });
+      expect(answer(await many(idOn(3)))).toEqual({ ok: true, result: { count: 0 } });
+      expect(await rowOf(model, rowId(Y, model))).toBeDefined();
+      applied(await many(owner(X)), { count: 1 });
+    });
+
+    it("no slug, no Stripe id, no field the schema keeps from input", async () => {
+      const refused = [
+        ["organization", X.id, { slug: "taken" }], ["organization", X.id, { stripeCustomerId: "cus_other" }], ["member", X.member, { seat: 3 }], ["team", X.team, { memberCount: 9 }], ["teamMember", X.teamMember, { membershipKey: "k" }],
+        ["subscription", X.subscription, { stripeCustomerId: "cus_other" }], ["subscription", X.subscription, { stripeSubscriptionId: "sub_other" }], ["subscription", X.subscription, { stripeScheduleId: "sched" }], ["subscription", X.subscription, { status: "active" }],
+      ] as const;
+      for (const [model, id, data] of refused) {
+        const before = await rowOf(model, id);
+        // With an allowed field beside it, nothing is written either.
+        expect([model, data, code(await update(X.from, model, id, { ...SET[model], ...data }))]).toEqual([model, data, "CommandRefused"]);
+        expect(await rowOf(model, id)).toEqual(before);
+      }
+      applied(await update(MAIN, "organization", X.id, { stripeCustomerId: `cus_${rnd()}`, slug: `tenant-${rnd()}` }));
+      applied(await update(MAIN, "subscription", X.subscription, { stripeCustomerId: `cus_${rnd()}`, status: "canceled" }));
+    });
+
+    it("what it never does, on its own rows or not: create users, organizations, sessions, subscriptions; delete a user or a subscription", async () => {
+      const k = at(X.id);
+      const out = [
+        await to(k, X.from, "user", "create", [], { id: idOn(1), name: "x", email: `tenant-${rnd()}@example.test`, emailVerified: false }),
+        await to(k, X.from, "organization", "create", [], { id: idOn(1), name: "x", slug: `tenant-${rnd()}`, createdAt: now() }),
+        await to(at(X.user), X.from, "session", "create", [], { id: idOn(2), userId: X.user, token: "t", expiresAt: now() + 1000 }),
+        await to(k, X.from, "subscription", "create", [], { id: idOn(1), plan: "pro", referenceId: X.id }),
+        await remove(X.from, "subscription", X.subscription),
+        await to(k, X.from, "subscription", "deleteMany", by("referenceId", X.id)),
+        await remove(X.from, "user", X.user),
+        await update(X.from, "account", idOn(1), { password: "x" }),
+      ];
+      expect(out.map(code)).toEqual(out.map(() => "CommandRefused"));
+    });
+
+    it("sessions: deletes and clears the ones active in it, never sets one, never sees the token or the device", async () => {
+      const set = (id: string, data: Data) => update(X.from, "session", id, data);
+      for (const data of [{ activeOrganizationId: Y.id }, { activeOrganizationId: X.id }, { activeTeamId: X.team }, { expiresAt: now() + 1e9 }, { token: "t" }, { userId: Y.user }]) expect([data, code(await set(X.session, data))]).toEqual([data, "CommandRefused"]);
+      // Another organization's session, one with none active, and none at all.
+      const idle = await session(X.user, null);
+      const others = [Y.session, idle, idOn(0)];
+      const answers: unknown[] = [];
+      for (const id of others) answers.push(answer(await set(id, { activeOrganizationId: null })), answer(await remove(X.from, "session", id)));
+      expect(new Set(answers.map((a) => JSON.stringify(a))).size).toBe(1);
+      expect(answers[0]).toMatchObject({ code: "NotFound" });
+      expect(await rowOf("session", Y.session)).toMatchObject({ activeOrganizationId: Y.id, activeTeamId: Y.team });
+
+      // Clearing the organization clears its team; the result says nothing of the user's network or device.
+      const cleared = await set(X.session, { activeOrganizationId: null });
+      applied(cleared, { id: X.session, activeOrganizationId: null, activeTeamId: null });
+      expect(Object.keys((cleared as { result: object }).result).sort()).toEqual(["activeOrganizationId", "activeTeamId", "createdAt", "expiresAt", "id", "updatedAt", "userId"]);
+
+      // `deleteMany` of a user's sessions: only those active in X.
+      const [a, b] = [await session(X.user, X.id), await session(X.user, Y.id)];
+      const many = (user: string) => to(at(user), X.from, "session", "deleteMany", by("userId", user));
+      applied(await many(X.user), { count: 1 });
+      expect([await rowOf("session", a), !!(await rowOf("session", b)), !!(await rowOf("session", idle))]).toEqual([undefined, true, true]);
+      expect(answer(await many(Y.user))).toEqual({ ok: true, result: { count: 0 } });
+      // A session active in it may go too.
+      const c = await session(X.user, X.id);
+      applied(await remove(X.from, "session", c));
+    });
+
+    it("no lookup by a field no result shows: a where would tell it, one command at a time", async () => {
+      const probe = [{ field: "id", value: X.session }, { field: "token", operator: "starts_with", value: "e" }];
+      expect(code(await to(at(X.user), X.from, "session", "delete", probe))).toBe("CommandRefused");
+      expect(code(await to(at(X.user), X.from, "session", "delete", [{ field: "id", value: X.session }, { field: "ipAddress", value: "192.0.2.7" }]))).toBe("CommandRefused");
+      // Nor a user's shard by a field hidden from everyone, on its own rows.
+      tenantCommands.userShard = "user";
+      expect(code(await to(at(X.user), `user:${X.user}`, "session", "delete", probe))).toBe("CommandRefused");
+      expect(code(await to(at(X.user), `user:${X.user}`, "user", "update", [{ field: "id", value: X.user }, { field: "vault", operator: "starts_with", value: "a" }], { name: "x" }))).toBe("CommandRefused");
+      expect(await rowOf("session", X.session)).toBeDefined();
+    });
+
+    it("its members' user rows only with orgMemberUsers: not a stranger's, nor a removed member's", async () => {
+      const rename = (id: string) => update(X.from, "user", id, { name: "By its organization" });
+      expect(code(await rename(X.user))).toBe("CommandRefused");
+      // Without the option a user that exists and one that does not get one answer.
+      expect(answer(await rename(X.user))).toEqual(answer(await rename(idOn(2))));
+
+      tenantCommands.orgMemberUsers = true;
+      const done = await rename(X.user);
+      applied(done, { id: X.user, name: "By its organization" });
+      // What Better Auth shows an organization of its members, not the rest of their account.
+      expect(Object.keys((done as { result: object }).result).filter((k) => !["id", "name", "email", "image", "emailVerified", "createdAt", "updatedAt"].includes(k))).toEqual([]);
+      const stranger = await rename(Y.user);
+      expect(code(stranger)).toBe("NotFound");
+      expect(answer(stranger)).toEqual(answer(await rename(idOn(0))));
+      expect(await rowOf("user", Y.user)).toMatchObject({ name: "Synthetic" });
+      expect(code(await to(at(X.user), X.from, "user", "update", [{ field: "id", value: X.user }, { field: "stripeCustomerId", value: "cus" }], { name: "x" }))).toBe("CommandRefused");
+      expect(code(await remove(X.from, "user", X.user))).toBe("CommandRefused");
+
+      applied(await remove(X.from, "member", X.member));
+      expect(answer(await rename(X.user))).toEqual(answer(stranger));
+      // The option's documented consequence (§7.1): it can make anyone a member, then write their row.
+      applied(await to(at(X.id), X.from, "member", "create", [], { id: idOn(1), ...rowsOf.member(X.id, Y.user) }));
+      applied(await rename(Y.user));
+    });
+  });
+
+  describe("a user's shard", () => {
+    const me = () => `user:${X.user}`;
+    beforeEach(() => void (tenantCommands.userShard = "user"));
+
+    it("its own profile, but not what identifies, restricts or bills it; no other user's row", async () => {
+      applied(await update(me(), "user", X.user, { name: "Mine", locale: "pt-BR" }), { name: "Mine", locale: "pt-BR" });
+      const before = await rowOf("user", X.user);
+      const never: Data[] = [{ email: "a@example.test" }, { emailVerified: true }, { phoneNumber: "+15550100" }, { phoneNumberVerified: true }, { role: "admin" }, { banned: false }, { banReason: "x" }, { banExpires: null }, { stripeCustomerId: "cus" }, { tier: "gold" }];
+      for (const data of never) expect([data, code(await update(me(), "user", X.user, { name: "x", ...data }))]).toEqual([data, "CommandRefused"]);
+      expect(await rowOf("user", X.user)).toEqual(before);
+      const other = await update(me(), "user", Y.user, { name: "Theirs" });
+      expect(code(other)).toBe("NotFound");
+      expect(answer(other)).toEqual(answer(await update(me(), "user", idOn(0), { name: "Theirs" })));
+      expect(await rowOf("user", Y.user)).toMatchObject({ name: "Synthetic" });
+      expect(code(await remove(me(), "user", X.user))).toBe("CommandRefused");
+      applied(await update(MAIN, "user", X.user, { role: "admin", tier: "gold", phoneNumber: `+1555${Date.now()}` }));
+    });
+
+    it("its own sessions; no other user's, and nothing of an organization", async () => {
+      const other = await remove(me(), "session", Y.session);
+      expect(answer(other)).toEqual(answer(await remove(me(), "session", idOn(0))));
+      expect(code(other)).toBe("NotFound");
+      expect(answer(await to(at(Y.user), me(), "session", "deleteMany", by("userId", Y.user)))).toEqual({ ok: true, result: { count: 0 } });
+      expect(await rowOf("session", Y.session)).toBeDefined();
+      expect(code(await update(me(), "session", X.session, { expiresAt: now() + 1e9 }))).toBe("CommandRefused");
+      const second = await session(X.user, null);
+      applied(await remove(me(), "session", second));
+      applied(await to(at(X.user), me(), "session", "deleteMany", by("userId", X.user)), { count: 1 });
+      for (const model of ["organization", "member", "invitation", "team", "teamMember", "organizationRole", "subscription"]) {
+        const id = model === "organization" ? X.id : X[model as "member"];
+        expect([model, code(await update(me(), model, id, { name: "x" })), code(await remove(me(), model, id))]).toEqual([model, "CommandRefused", "CommandRefused"]);
+      }
+    });
+  });
+
+  describe("a session's active organization and team pass set-active's checks", () => {
+    const sources = () => [MAIN, `user:${X.user}`];
+    beforeEach(() => void (tenantCommands.userShard = "user"));
+
+    it("only where the user is a member, and only a team of that organization with the user in it", async () => {
+      const [open, foreign] = [await make("team", X.id, rowsOf.team(X.id)), Y.team];
+      // In Y's team too: with X active, it is still not a team of X.
+      await make("teamMember", Y.team, { teamId: Y.team, userId: X.user, createdAt: now() });
+      for (const source of sources()) {
+        const id = await session(X.user, null);
+        const set = (data: Data) => update(source, "session", id, data);
+        const no = [{ activeOrganizationId: Y.id }, { activeOrganizationId: idOn(1) }, { activeOrganizationId: "" }, { activeTeamId: X.team }, { activeOrganizationId: X.id, activeTeamId: foreign }, { activeOrganizationId: X.id, activeTeamId: open }, { activeOrganizationId: X.id, activeTeamId: idOn(1) }, { activeOrganizationId: null, activeTeamId: X.team }];
+        const answers: unknown[] = [];
+        for (const data of no) answers.push(answer(await set(data)));
+        // One answer: neither an organization's nor a team's existence shows.
+        expect(answers).toEqual(no.map(() => answers[0]));
+        expect(answers[0]).toMatchObject({ code: "CommandRefused" });
+        expect(await rowOf("session", id)).toMatchObject({ activeOrganizationId: null, activeTeamId: null });
+        applied(await set({ activeOrganizationId: X.id }), { activeOrganizationId: X.id });
+        applied(await set({ activeTeamId: X.team }), { activeOrganizationId: X.id, activeTeamId: X.team });
+      }
+    });
+
+    it("a member removed, an organization changed: refused, and no team of the old one stays", async () => {
+      for (const source of sources()) {
+        const Z = idOn(3);
+        applied(await to(at(Z), MAIN, "organization", "create", [], { id: Z, name: "Second", slug: `tenant-${rnd()}`, createdAt: now() }));
+        const member = await make("member", Z, rowsOf.member(Z, X.user));
+        const id = await session(X.user, X.id, X.team);
+        applied(await update(source, "session", id, { activeOrganizationId: Z }), { activeOrganizationId: Z, activeTeamId: null });
+        applied(await update(source, "session", id, { activeOrganizationId: X.id, activeTeamId: X.team }), { activeTeamId: X.team });
+        applied(await remove(MAIN, "member", member));
+        expect(code(await update(source, "session", id, { activeOrganizationId: Z }))).toBe("CommandRefused");
+        expect(await rowOf("session", id)).toMatchObject({ activeOrganizationId: X.id, activeTeamId: X.team });
+      }
+    });
+
+    it("clearing: a user's shard clears the team with the organization; global:main only what it names, as before", async () => {
+      const [a, b] = [await session(X.user, X.id, X.team), await session(X.user, X.id, X.team)];
+      applied(await update(`user:${X.user}`, "session", a, { activeOrganizationId: null }), { activeOrganizationId: null, activeTeamId: null });
+      applied(await update(MAIN, "session", b, { activeOrganizationId: null }), { activeOrganizationId: null, activeTeamId: X.team });
+    });
+  });
+
+  describe("sources", () => {
+    it("global:main and the kinds of ember.commands.system write any tenant's rows; a kind of no class writes none", async () => {
+      tenantCommands.system = ["ops"];
+      for (const source of [MAIN, "ops:nightly"]) for (const t of [X, Y]) applied(await update(source, "member", t.member, { role: source }), { role: source });
+      const before = await rowOf("member", X.member);
+      // `user` is no kind of the config here; the rest are names, not shards of a class.
+      for (const source of [`user:${X.user}`, `room:${X.id}`, "org:", "org", X.id, `ORG:${X.id}`, "global:other", "global", "ops", ` org:${X.id}`]) {
+        expect([source, code(await update(source, "member", X.member, { role: "x" }))]).toEqual([source, "CommandRefused"]);
+      }
+      expect(await rowOf("member", X.member)).toEqual(before);
+      // Nothing in the command says who it is from.
+      const forged = await to(at(Y.id), X.from, "member", "update", by("id", Y.member), { role: "x" }, { source: MAIN, org: Y.id, as: "system" } as Partial<AuthCommandIn>);
+      expect(code(forged)).toBe("NotFound");
+    });
+
+    it("no class creates a session or writes a credential table", async () => {
+      Object.assign(tenantCommands, { system: ["ops"], userShard: "user", orgMemberUsers: true });
+      for (const source of [MAIN, "ops:x", X.from, `user:${X.user}`]) {
+        expect(code(await to(at(X.user), source, "session", "create", [], { id: idOn(2), userId: X.user, token: "t", expiresAt: now() + 1000 }))).toBe("CommandRefused");
+        for (const data of [{ token: "t" }, { userId: X.user }]) expect(code(await update(source, "session", X.session, data))).toBe("CommandRefused");
+        for (const model of ["account", "verification", "jwks", "passkey", "ssoProvider", "nope"]) expect([model, code(await remove(source, model, idOn(2)))]).toEqual([model, "CommandRefused"]);
+      }
+    });
+  });
+
+  describe("the app's database hooks", () => {
+    it("never run for another tenant's row, nor see it", async () => {
+      Object.assign(tenantCommands, { userShard: "user", orgMemberUsers: true });
+      const ran: string[] = [];
+      tenantHooks.on = (model, op) => void ran.push(`${model}.${op}`);
+      await update(X.from, "member", Y.member, { role: "x" });
+      await remove(X.from, "member", Y.member);
+      await to(at(Y.id), X.from, "member", "deleteMany", by("organizationId", Y.id));
+      await update(X.from, "user", Y.user, { name: "x" });
+      await update(X.from, "session", Y.session, { activeOrganizationId: null });
+      await update(`user:${X.user}`, "session", X.session, { activeOrganizationId: Y.id });
+      await update(`user:${X.user}`, "user", Y.user, { name: "x" });
+      expect(ran).toEqual([]);
+      applied(await update(X.from, "member", X.member, { role: "x" }));
+      expect(ran).toEqual(["member.update"]);
+    });
+
+    it("may change the row's other fields, but not whose row it is", async () => {
+      tenantCommands.userShard = "user";
+      tenantHooks.on = (model) => (model === "member" ? { data: { seat: 4 } } : undefined);
+      applied(await update(X.from, "member", X.member, { role: "x" }), { role: "x", seat: 4 });
+
+      // At N = 4 the router refuses an owner on another shard first: an organization of X's own shard shows this check.
+      const Z = idOn(1);
+      applied(await to(at(Z), MAIN, "organization", "create", [], { id: Z, name: "Neighbor", slug: `tenant-${rnd()}`, createdAt: now() }));
+      const team = await make("team", Z, rowsOf.team(Z));
+      const user = await userOn(1);
+      const before = [await rowOf("member", X.member), await rowOf("teamMember", X.teamMember), await rowOf("session", X.session)];
+      tenantHooks.on = (model) => ({ data: model === "member" ? { organizationId: Z } : model === "teamMember" ? { teamId: team } : { activeOrganizationId: Y.id } });
+      const out = [
+        await update(X.from, "member", X.member, { role: "y" }),
+        await to(at(X.id), X.from, "member", "create", [], { id: idOn(1), ...rowsOf.member(X.id, user) }),
+        await update(X.from, "teamMember", X.teamMember, { createdAt: 5 }),
+        await update(X.from, "session", X.session, { activeTeamId: null }),
+        await update(`user:${X.user}`, "session", X.session, { activeOrganizationId: null }),
+        await update(MAIN, "session", X.session, { activeTeamId: X.team }),
+      ];
+      expect(out.map(code)).toEqual(out.map(() => "CommandRefused"));
+      expect([await rowOf("member", X.member), await rowOf("teamMember", X.teamMember), await rowOf("session", X.session)]).toEqual(before);
+      expect(await on(at(Z), `SELECT * FROM "member" WHERE "organizationId" = ?`, Z)).toEqual([]);
+      // A system source's row may go where its hook sends it, as before these checks.
+      applied(await update(MAIN, "member", X.member, { role: "y" }), { organizationId: Z });
+    });
+  });
+
+  if (N === 1) {
+    it("a where that matches several rows is searched in the source's own: another tenant's neither hides one nor shows itself", async () => {
+      // Y's rows come first in every table here: X's search must not stop at them.
+      const Z = await tenant(1, 2);
+      tenantCommands.userShard = "user";
+      const email = `tenant-${rnd()}@example.test`;
+      for (const t of [Y, Z]) applied(await update(MAIN, "invitation", t.invitation, { email }));
+      applied(await to(0, Z.from, "invitation", "update", by("email", email), { status: "canceled" }), { id: Z.invitation });
+      const either = (model: "member" | "team" | "organizationRole" | "invitation" | "session") => [{ field: "id", value: Y[model], connector: "OR" }, { field: "id", value: Z[model], connector: "OR" }];
+      for (const model of ["member", "team", "organizationRole", "invitation"] as const) applied(await to(0, Z.from, model, "update", either(model), SETS[model]!), { id: Z[model] });
+      applied(await to(0, Z.from, "organization", "update", [{ field: "id", value: Y.id, connector: "OR" }, { field: "id", value: Z.id, connector: "OR" }], { name: "Mine" }), { id: Z.id });
+      applied(await to(0, `user:${Z.user}`, "session", "update", either("session"), { activeTeamId: null }), { id: Z.session });
+      applied(await to(0, Z.from, "session", "delete", either("session")));
+      applied(await to(0, `user:${Z.user}`, "user", "update", by("name", "Synthetic"), { name: "Mine" }), { id: Z.user });
+      // The tenant's clause is a value of its own: no other clause's value takes its place, whatever their order.
+      const crafted = [{ field: "role", value: Y.id, connector: "OR" }, { field: "id", value: "member", connector: "OR" }];
+      expect(answer(await to(0, Z.from, "member", "deleteMany", crafted))).toEqual({ ok: true, result: { count: 0 } });
+      expect(await rowOf("member", Y.member)).toMatchObject({ role: "member" });
+      expect(await rowOf("invitation", Y.invitation)).toMatchObject({ status: "pending" });
+      expect(await rowOf("user", Y.user)).toMatchObject({ name: "Synthetic" });
+      expect(await rowOf("session", Y.session)).toMatchObject({ activeTeamId: Y.team });
+
+      // Where no column names the organization, the command names one row or one team.
+      tenantCommands.orgMemberUsers = true;
+      const several = [
+        await to(0, Z.from, "teamMember", "update", by("userId", Y.user), { createdAt: 5 }),
+        await to(0, Z.from, "teamMember", "delete", [{ field: "id", value: Y.teamMember, connector: "OR" }, { field: "id", value: Z.teamMember, connector: "OR" }]),
+        await to(0, Z.from, "teamMember", "deleteMany", by("userId", Z.user)),
+        await to(0, Z.from, "user", "update", by("name", "Synthetic"), { name: "x" }),
+      ];
+      expect(several.map(code)).toEqual(several.map(() => "CommandNotRoutable"));
+      applied(await to(0, Z.from, "teamMember", "update", by("teamId", Z.team), { createdAt: 5 }), { id: Z.teamMember });
+      expect(code(await to(0, Z.from, "teamMember", "delete", by("teamId", Y.team)))).toBe("NotFound");
+      const { email: address } = (await rowOf("user", Z.user)) as { email: string };
+      applied(await to(0, Z.from, "user", "update", by("email", address), { name: "By email" }), { id: Z.user });
+    });
+  }
+
+  if (N > 1) {
+    it("the member row is read on the organization's own shard: down, the command waits; it is never decided from a copy", async () => {
+      Object.assign(tenantCommands, { userShard: "user", orgMemberUsers: true });
+      const c = (model: string, id: string, data: Data): AuthCommandIn => ({ id: crypto.randomUUID().replaceAll("-", ""), model, op: "update", where: by("id", id), data, createdAt: now() });
+      const once = async (source: string, x: AuthCommandIn) => ((await (stub(at(X.user)) as unknown as AuthRpc).applyCommands(source, [x])) as AuthCommandOut[])[0]!;
+      const [rename, point] = [c("user", X.user, { name: "Waited" }), c("session", await session(X.user, null), { activeOrganizationId: X.id })];
+      tenantHooks.down = at(X.id);
+      expect(await once(X.from, rename)).toHaveProperty("retry");
+      expect(await once(`user:${X.user}`, point)).toHaveProperty("retry");
+      expect(await rowOf("user", X.user)).toMatchObject({ name: "Synthetic" });
+      tenantHooks.down = undefined;
+      applied(await once(X.from, rename), { name: "Waited" });
+      // Removed at the organization's shard while the user's home still has the membership in its mirror.
+      await on(at(X.id), `DELETE FROM "member" WHERE "id" = ?`, X.member);
+      expect(await on(at(X.user), `SELECT "orgId" FROM "_ember_auth_memberships" WHERE "userId" = ?`, X.user)).toEqual([{ orgId: X.id }]);
+      expect(code(await once(`user:${X.user}`, point))).toBe("CommandRefused");
+      expect(code(await once(X.from, c("user", X.user, { name: "x" })))).toBe("NotFound");
+    });
+
+    it("by a directory key: an organization reaches its own row only, and the key's shard says no more than NotFound", async () => {
+      const { slug: own } = (await rowOf("organization", X.id)) as { slug: string };
+      const { slug: other } = (await rowOf("organization", Y.id)) as { slug: string };
+      const bySlug = async (slug: string) => {
+        const d = await tenantFour.commands.resolve!(env as never, "slug", slug);
+        const c: Partial<AuthCommandIn> = { id: crypto.randomUUID().replaceAll("-", ""), key: { kind: "slug", key: slug } };
+        const a = await to(d, X.from, "organization", "update", by("slug", slug), { name: "By slug" }, c);
+        return "redirect" in a ? to(a.redirect.holder, X.from, "organization", "update", by("slug", slug), { name: "By slug" }, { ...c, bid: a.redirect.bid }) : a;
+      };
+      applied(await bySlug(own), { id: X.id, name: "By slug" });
+      const [theirs, nobody] = [await bySlug(other), await bySlug(`tenant-${rnd()}`)];
+      expect(code(theirs)).toBe("NotFound");
+      expect(answer(theirs)).toEqual(answer(nobody));
+      expect(await rowOf("organization", Y.id)).toMatchObject({ name: "Synthetic org" });
+      // What its class may not do is refused before the key is looked up, whether or not anyone has it.
+      const email = async (e: string) => answer(await to(await tenantFour.commands.resolve!(env as never, "email", e), X.from, "user", "update", by("email", e), { name: "x" }, { key: { kind: "email", key: e } }));
+      const { email: known } = (await rowOf("user", Y.user)) as { email: string };
+      expect(await email(known)).toEqual(await email(`tenant-${rnd()}@example.test`));
+    });
+  }
+
+  it("from a mutation on the organization's own shard, end to end", async () => {
+    const source = env.SHARD.get(env.SHARD.idFromName(X.from));
+    commandsTo.auth = (N === 1 ? tenantOne : tenantFour) as unknown as typeof commandsTo.auth;
+    try {
+      await runInDurableObject(source, () => {});
+      await evictDurableObject(source);
+      const commands = [
+        { model: "member", op: "update", where: by("id", X.member), data: { role: "admin" } },
+        { model: "member", op: "update", where: by("id", Y.member), data: { role: "admin" } },
+        { model: "invitation", op: "deleteMany", where: by("organizationId", X.id) },
+        { model: "organization", op: "update", where: by("id", X.id), data: { stripeCustomerId: "cus_other" } },
+      ];
+      const res = await SELF.fetch(`${ORIGIN}/api/mutation`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:issue", args: { commands }, shard: X.from }) });
+      const { value } = (await res.json()) as { value: { id: string }[] };
+      const results = () => runInDurableObject(source, (_i, s) => s.storage.sql.exec(`SELECT * FROM "commandResults"`).toArray().map((r) => JSON.stringify(r)));
+      await vi.waitFor(async () => expect(await results()).toHaveLength(4), { timeout: 15_000, interval: 25 });
+      const got = await results();
+      const of = (i: number) => got.find((r) => r.includes(value[i]!.id))!;
+      expect([of(0).includes("admin"), of(1).includes("NotFound"), of(2).includes("count"), of(3).includes("CommandRefused")]).toEqual([true, true, true, true]);
+      expect([await rowOf("member", X.member), await rowOf("member", Y.member)]).toMatchObject([{ role: "admin" }, { role: "member" }]);
+    } finally {
+      commandsTo.auth = auth;
+      await evictDurableObject(source);
+    }
+  });
+});
+
+it("the cases above cover every model a command may name", () => {
+  expect([...COMMAND_MODELS].sort()).toEqual(["invitation", "member", "organization", "organizationRole", "session", "subscription", "team", "teamMember", "user"]);
+});

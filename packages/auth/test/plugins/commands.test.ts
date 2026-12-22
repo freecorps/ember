@@ -616,8 +616,8 @@ it("stuckAuthCommands: a pair failing for 10 minutes is reported, never parked",
   expect(await status()).toMatchObject({ pending: 0, stuckAuthCommands: [] });
 });
 
-describe("what slice 1 refuses, in the Auth DO itself (until slice 3's tenant checks)", () => {
-  it.each(["org:acme", "user:u1", "global:main2", "global", "GLOBAL:MAIN", "system"])("every command from %s", async (source) => {
+describe("what no source may do, checked in the Auth DO itself (whose rows a source may write: commands-tenant.test.ts)", () => {
+  it.each(["org:acme", "user:u1", "global:main2", "global", "GLOBAL:MAIN", "system"])("a user's create from %s, with no ember.commands", async (source) => {
     const c = wire(createUser());
     const [a] = await apply([c], source);
     expect(codeOf(a)).toBe("CommandRefused");
@@ -647,7 +647,7 @@ describe("what slice 1 refuses, in the Auth DO itself (until slice 3's tenant ch
     expect(out.map(codeOf)).toEqual(["CommandRefused", "CommandRefused", "CommandRefused", "CommandRefused"]);
   });
 
-  it("a session create; a session's active org or team set; its token or user changed. Clearing and deleting work", async () => {
+  it("a session create; its active org or team set where the user is no member; its token or user changed. Clearing and deleting work", async () => {
     const { user } = await signedUp("cmd-session");
     const [s] = await onAuth(`SELECT * FROM "session" WHERE "userId" = ?`, user.id);
     const where = byId(String(s!.id));

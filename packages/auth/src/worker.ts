@@ -2731,6 +2731,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         context: () => this.auth.$context as unknown as Promise<CommandContext>,
         hooks: this.#databaseHooks,
         hiddenUserFields: hiddenUserFieldsOf(config),
+        ember: (config as EmberAuthConfig).ember,
         ...(layout ? { shards: this.#commandShards() } : {}),
       });
       const commands = this.#commands;

@@ -110,7 +110,7 @@ import {
 import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { addSingletonCounts, currentSingletonScope, installSingletonHook, scopeEntryPoints, singletonScope, takeScopeCounts, takeSingletonCounts, type SingletonCounts } from "./singletons.ts";
-import { dirStub, isDirectoryId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
+import { dirStub, isDirectoryId, isShardId, replicasCacheScope, rootStub, shardStub, singletonStub } from "./stubs.ts";
 import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type OpenAnswer, type StartAnswer, type VerifyAnswer } from "./directory-legacy.ts";
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
@@ -5469,6 +5469,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let failure: string | null = null;
     if (!hook) failure = "no Auth commands sender: the app has no @freecorps/ember-auth Auth DO (or one before #235), so its commands wait";
     else if (!source) failure = "this shard does not know its name yet";
+    // Auth takes the source's authority from this name (§7.1), and what is stored is what callers said it is: only the
+    // name of this very object is stated.
+    else if (!isShardId(this.env, this.ctx.id, source)) failure = `this shard is not ${source}, the name it holds`;
     else {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {

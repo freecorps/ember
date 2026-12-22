@@ -11,6 +11,7 @@
  * `@better-auth/core/db/internal`, which is not a public API.
  */
 import type { BetterAuthOptions } from "better-auth";
+import { commandClassesOf, type EmberAuthCommands } from "./command-classes.ts";
 import { installFetchTimeout } from "./fetch-timeout.ts";
 import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
@@ -53,6 +54,14 @@ export interface EmberAuthExtras {
    * member goes to each organization shard the user belongs to. Needs the `organization()` plugin.
    */
   replicate?: { organization?: boolean | { shard?: string } };
+  /**
+   * Who may write what with `ctx.authCommands` (docs/design/auth-commands.md §7, contracts.md "Auth commands").
+   * `global:main` writes any row. The shard of an organization (`org:<id>`, or `replicate.organization.shard`'s kind)
+   * writes that organization's rows, always. `system` lists the shard kinds that write any row, like `global:main`;
+   * `userShard` names the kind of the per-user shards, each of which writes its user's own rows; `orgMemberUsers` lets an
+   * organization's shard update its members' `user` rows, **and so any user's**, since it may create member rows too.
+   */
+  commands?: EmberAuthCommands;
   /**
    * Password-bearing endpoints of plugins Ember does not know (relative to `basePath`), so their passwords are hashed
    * and verified in the Worker like the built-in ones (`PASSWORD_RULES`; a rule here replaces a built-in one for the
@@ -192,6 +201,7 @@ function assertEmberExtras(ember: unknown): void {
   if (hidden !== undefined && (!Array.isArray(hidden) || !hidden.every((f) => typeof f === "string" && f.length > 0))) {
     throw new Error('defineAuth: ember.hiddenUserFields must be an array of user field names, like ["pluginSecret"]');
   }
+  commandClassesOf(e, "defineAuth");
   fetchTimeoutMsOf(e.fetchTimeoutMs, "defineAuth");
   refreshOptionsOf(e as { refresh?: unknown; jwtTtl?: unknown }, "defineAuth");
   if (e.shards !== undefined && !isAuthShardCount(e.shards)) throw new Error(`defineAuth: ember.shards must be a power of two from 1 to 64 (got ${String(e.shards)})`);

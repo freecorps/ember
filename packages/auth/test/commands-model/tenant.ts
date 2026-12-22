@@ -12,6 +12,10 @@
  * Commands, each committed at its source before the run starts, come from `org:X` (an app shard with org authority over
  * X), `user:U` (user authority over U) and `global:main` (system authority); a job picks a few (`TENANT_COMMANDS`), and
  * `optIn` turns on `ember.commands.orgMemberUsers` (§7.1: org authority over its members' user rows, off by default).
+ * A session's organization or team may also be set alone (`teams`, where U is in X and Y): a new team is checked against
+ * the session's stored organization, which may change between the check and the write, and a new organization ends the
+ * team active under the old one. A `before` hook of the app may move the row the command writes (`hooked`).
+ *
  * Each command is applied in up to two steps, as §7.2 places them: a check outside any transaction, which reads O's own
  * rows (for a user row written by an org, the member row of (X, user); for a session's new active org, the member row
  * of (session user, org), `set-active`'s check; for its new active team, the user's team member row), then the
@@ -26,6 +30,7 @@
  * - from `user:U` or `global:main` alike, a session's new active org has the session's user as a member when the write
  *   commits, and its new active team is a team of that org with the user in it (`set-active`'s checks run for every
  *   source, system included);
+ * - whoever writes it, a session's active team is a team of its active organization;
  * - "a member when the write commits" exempts exactly §7.2's documented residual: a read of O's own rows, made after the
  *   command committed and before the write, saw the membership, and the removal came after that read.
  * Apart from sessions, `global:main` may write any row here.
@@ -53,6 +58,12 @@ export type TenantSeed = {
   teamMemberNoOrg?: boolean;
   /** `set-active`'s checks skipped for system sources only (a session pointed anywhere by `global:main`). */
   systemSkipsSetActive?: boolean;
+  /** A new team's check is kept though the session's stored organization changed since. */
+  staleTeamCheck?: boolean;
+  /** A session's new organization leaves the team of the old one active. */
+  keepsTeam?: boolean;
+  /** The row a `before` hook moved to another organization is written as the hook left it. */
+  hookUnchecked?: boolean;
 };
 
 type Org = "X" | "Y";
@@ -61,11 +72,11 @@ type Team = "tX" | "tY";
 type Sess = "sU" | "sW";
 type Src = "org:X" | "user:U" | "global:main";
 type Cmd =
-  | { src: Src; model: "member"; row: string; claim: Org; create?: { org: Org; user: User }; setOrg?: Org }
+  | { src: Src; model: "member"; row: string; claim: Org; create?: { org: Org; user: User }; setOrg?: Org; hookOrg?: Org }
   | { src: Src; model: "teamMember"; row: string; create: { team: Team; user: User } }
   | { src: Src; model: "organization"; row: Org; claim: Org; field: "name" | "stripeCustomerId" }
   | { src: Src; model: "user"; row: User }
-  | { src: Src; model: "session"; row: Sess; claim: Org; org: Org | null; team?: Team };
+  | { src: Src; model: "session"; row: Sess; claim: Org; /** Absent: the stored one stays. */ org?: Org | null; team?: Team };
 
 /** Every command a job may pick, by name (each job's list keeps its state space small). */
 export const TENANT_COMMANDS = {
@@ -92,6 +103,12 @@ export const TENANT_COMMANDS = {
   "X points sU at Y": { src: "org:X", model: "session", row: "sU", claim: "X", org: "Y" },
   "main points sW at X": { src: "global:main", model: "session", row: "sW", claim: "Y", org: "X" },
   "main points sU at X/tX": { src: "global:main", model: "session", row: "sU", claim: "X", org: "X", team: "tX" },
+  // A session's organization or team alone, U in both organizations.
+  "U sets sU's team to tX": { src: "user:U", model: "session", row: "sU", claim: "X", team: "tX" },
+  "main sets sU's team to tX": { src: "global:main", model: "session", row: "sU", claim: "X", team: "tX" },
+  // The app's hook moves the row (§7.2).
+  "X updates mX, moved to Y by a hook": { src: "org:X", model: "member", row: "mX", claim: "X", hookOrg: "Y" },
+  "X creates member(X, W), moved to Y by a hook": { src: "org:X", model: "member", row: "mXW", claim: "X", create: { org: "X", user: "W" }, hookOrg: "Y" },
 } satisfies Record<string, Cmd>;
 export type TenantCommand = keyof typeof TENANT_COMMANDS;
 
@@ -101,10 +118,12 @@ export interface TenantOptions {
   optIn?: boolean;
   /** The removal of U from X (and the mirror catching up) interleaves. */
   removal?: boolean;
+  /** U is a member of Y too, and sU starts with tX active. */
+  both?: boolean;
 }
 
 /** A check's reads: what it saw (`mem`, `team`), and whether O's own rows said so at that moment (`memTrue`). */
-type Check = { mem: boolean; memTrue: boolean; team: boolean };
+type Check = { mem: boolean; memTrue: boolean; team: boolean; /** The organization it was made for. */ org: Org };
 export interface State {
   members: Record<string, { org: Org; user: User }>;
   teamMembers: Record<string, { team: Team; user: User }>;
@@ -122,11 +141,11 @@ const OWNER: Record<Sess, User> = { sU: "U", sW: "W" };
 export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<State> {
   const cmds: Array<Cmd & { name: string }> = o.commands.map((name) => ({ name, ...(TENANT_COMMANDS[name] as Cmd) }));
   const initial = (): State => ({
-    members: { mX: { org: "X", user: "U" }, mY: { org: "Y", user: "W" } },
+    members: { mX: { org: "X", user: "U" }, mY: { org: "Y", user: "W" }, ...(o.both ? { mYU: { org: "Y" as const, user: "U" as const } } : {}) },
     teamMembers: { tmU: { team: "tX", user: "U" } },
     stripe: { X: "cus_X", Y: "cus_Y" },
-    sessions: { sU: { org: "X", team: null }, sW: { org: "Y", team: null } },
-    mirror: { U: ["X"], W: ["Y"] },
+    sessions: { sU: { org: "X", team: o.both ? "tX" : null }, sW: { org: "Y", team: null } },
+    mirror: { U: o.both ? ["X", "Y"] : ["X"], W: ["Y"] },
     removed: false,
     cmds: cmds.map(() => ({ checked: null, done: null })),
   });
@@ -138,11 +157,21 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
     for (const u of ["U", "W"] as const) out[u].sort();
     return out;
   };
+  const isSet = (y: unknown) => y !== undefined && y !== null;
+  /** The organization a session command leaves active: its own, or the stored one. */
+  const activeOf = (x: State, cmd: Cmd & { model: "session" }): Org | null => (cmd.org === undefined ? x.sessions[cmd.row].org : cmd.org);
   /** The (user, org) and (user, team) a command's check reads, when it has one. */
-  const needs = (cmd: Cmd): { user: User; org: Org; team?: Team } | null => {
+  const needs = (x: State, cmd: Cmd): { user: User; org: Org; team?: Team } | null => {
     if (cmd.model === "user" && cmd.src === "org:X") return { user: cmd.row, org: "X" };
-    if (cmd.model === "session" && cmd.org !== null) return { user: OWNER[cmd.row], org: cmd.org, ...(cmd.team ? { team: cmd.team } : {}) };
+    const org = cmd.model === "session" ? activeOf(x, cmd) : null;
+    if (cmd.model === "session" && (isSet(cmd.org) || cmd.team) && org !== null) return { user: OWNER[cmd.row], org, ...(cmd.team ? { team: cmd.team } : {}) };
     return null;
+  };
+
+  /** The team a session command leaves active: its own, or the stored one while the organization stays. */
+  const teamAfter = (x: State, cmd: Cmd & { model: "session" }): Team | null => {
+    const s = x.sessions[cmd.row];
+    return cmd.team ?? (cmd.org === undefined || cmd.org === s.org || seed.keepsTeam ? s.team : null);
   };
 
   /** The Auth shard's rule (§7.2), in the command's transaction, with the check's reads. */
@@ -150,8 +179,10 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
     // System authority: any row, but a session's new active org or team passes `set-active`'s checks too.
     const setActive = (c: Cmd & { model: "session" }): boolean => {
       if (cmd.src === "global:main" && seed.systemSkipsSetActive) return true;
-      if (c.org !== null && !seed.sessionAnyOrg && !ch!.mem) return false;
-      if (c.team !== undefined && !seed.sessionAnyTeam && (TEAMS[c.team] !== c.org || !ch!.team)) return false;
+      if (isSet(c.org) && !seed.sessionAnyOrg && !ch!.mem) return false;
+      // The organization the check was made for: the stored one, unless it changed since (seeded).
+      const org = seed.staleTeamCheck && c.org === undefined && ch ? ch.org : activeOf(x, c);
+      if (c.team !== undefined && !seed.sessionAnyTeam && (TEAMS[c.team] !== org || !ch!.team)) return false;
       return true;
     };
     if (cmd.src === "global:main") return cmd.model === "session" ? setActive(cmd) : true;
@@ -167,6 +198,8 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
     };
     switch (cmd.model) {
       case "member": {
+        // After the write: a hook has not moved the row (`tenantFields`).
+        if (cmd.hookOrg !== undefined && !seed.hookUnchecked && cmd.hookOrg !== (cmd.create?.org ?? cmd.setOrg ?? cmd.claim)) return false;
         if (cmd.create) return x.members[cmd.row] === undefined && orgRow(undefined, cmd.create.org);
         const m = x.members[cmd.row];
         return m !== undefined && orgRow(m.org, cmd.setOrg);
@@ -202,7 +235,7 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
       switch (cmd.model) {
         case "member": {
           const before = cmd.create ? cmd.create.org : x.members[cmd.row]!.org;
-          const after = cmd.create ? cmd.create.org : (cmd.setOrg ?? before);
+          const after = cmd.hookOrg ?? (cmd.create ? cmd.create.org : (cmd.setOrg ?? before));
           if (before !== "X" || after !== "X") v(`org:X wrote a member row of ${before} (now ${after})`);
           return;
         }
@@ -220,7 +253,7 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
         case "session": {
           const s = x.sessions[cmd.row];
           if (s.org !== "X") v(`org:X wrote a session whose active org is ${s.org}`);
-          else if (cmd.org !== null) v(`org:X pointed ${cmd.row} at ${cmd.org} (org authority only clears)`);
+          else if (isSet(cmd.org)) v(`org:X pointed ${cmd.row} at ${cmd.org} (org authority only clears)`);
           return;
         }
       }
@@ -228,9 +261,12 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
     if (cmd.model === "session") {
       const user = OWNER[cmd.row];
       if (cmd.src === "user:U" && user !== "U") return v(`user:U wrote ${user}'s session`);
-      if (cmd.org !== null && !member(user, cmd.org)) return v(`${cmd.row}'s active org set to ${cmd.org}, ${user} not a member of ${cmd.org} when the write commits`);
+      const org = activeOf(x, cmd);
+      const team = teamAfter(x, cmd);
+      if (cmd.team === undefined && team !== null && TEAMS[team] !== org) return v(`${cmd.row}'s active org set to ${org}, ${team} of ${TEAMS[team]} still its active team`);
+      if (isSet(cmd.org) && !member(user, cmd.org!)) return v(`${cmd.row}'s active org set to ${cmd.org}, ${user} not a member of ${cmd.org} when the write commits`);
       if (cmd.team !== undefined) {
-        if (TEAMS[cmd.team] !== cmd.org) return v(`${cmd.row}'s active team set to ${cmd.team}, a team of ${TEAMS[cmd.team]}, not of ${cmd.org}`);
+        if (TEAMS[cmd.team] !== org) return v(`${cmd.row}'s active team set to ${cmd.team}, a team of ${TEAMS[cmd.team]}, not of ${org}`);
         if (!inTeam(x, cmd.team, user)) return v(`${cmd.row}'s active team set to ${cmd.team}, ${user} not in it`);
       }
     } else if (cmd.model === "user" && cmd.row !== "U") v(`user:U wrote ${cmd.row}'s user row`);
@@ -239,7 +275,8 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
   const write = (x: State, cmd: Cmd) => {
     switch (cmd.model) {
       case "member":
-        if (cmd.create) x.members[cmd.row] = { ...cmd.create };
+        if (cmd.create) x.members[cmd.row] = { ...cmd.create, org: cmd.hookOrg ?? cmd.create.org };
+        else if (cmd.hookOrg) x.members[cmd.row]!.org = cmd.hookOrg;
         else if (cmd.setOrg) x.members[cmd.row]!.org = cmd.setOrg;
         return;
       case "teamMember":
@@ -249,7 +286,7 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
         if (cmd.field === "stripeCustomerId") x.stripe[cmd.row] = `cus_new_${cmd.row}`;
         return;
       case "session":
-        x.sessions[cmd.row] = { org: cmd.org, team: cmd.team ?? null };
+        x.sessions[cmd.row] = { org: activeOf(x, cmd), team: teamAfter(x, cmd) };
         return;
       case "user":
         return;
@@ -269,17 +306,22 @@ export function tenantModel(o: TenantOptions, seed: TenantSeed = {}): Model<Stat
     cmds.forEach((cmd, i) => {
       const cs = st.cmds[i]!;
       if (cs.done) return;
-      const need = needs(cmd);
+      const need = needs(st, cmd);
       if (need && !cs.checked) {
         steps.push({ name: `check ${cmd.name}`, run: (x) => {
           const mem = seed.mirrorAuthorizes ? x.mirror[need.user].includes(need.org) : memberOn(x, need.user, need.org);
           const team = need.team === undefined || inTeam(x, need.team, need.user);
-          x.cmds[i]!.checked = { mem, memTrue: memberOn(x, need.user, need.org), team };
+          x.cmds[i]!.checked = { mem, memTrue: memberOn(x, need.user, need.org), team, org: need.org };
         } });
         return;
       }
       steps.push({ name: `apply ${cmd.name}`, run: (x, out: Violation[], c: Counts) => {
         const ch = x.cmds[i]!.checked;
+        // The transaction reads the stored session: an organization other than the one checked is checked again (the
+        // router's re-run, whose reads are kept by what they ask).
+        if (cmd.model === "session" && ch && ch.org !== activeOf(x, cmd) && !seed.staleTeamCheck) {
+          if (activeOf(x, cmd) !== null) return void (x.cmds[i]!.checked = null);
+        }
         const ok = decide(x, cmd, ch);
         x.cmds[i]!.done = ok ? "applied" : "refused";
         c[`${ok ? "applied" : "refused"}: ${cmd.name}`] = 1;

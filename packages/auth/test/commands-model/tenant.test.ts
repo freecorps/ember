@@ -11,7 +11,8 @@
  * a removal); a row checked against the command's own `where`; a session pointed at any org, or at any team (B1), or anywhere by a
  * system source (`set-active`'s checks skipped for system only); org
  * authority over user rows without the opt-in (M3: create member(X, W), then write W); no field list (M5: an org sets
- * its own `stripeCustomerId`); a team member row authorized without resolving its team's org. Under five seconds.
+ * its own `stripeCustomerId`); a new team checked against an organization the session has left, or the old one's team kept
+ * under a new organization; a row a hook moved; a team member row authorized without resolving its team's org. Under five seconds.
  */
 import { describe, expect, it } from "vitest";
 import { explore } from "./checker.ts";
@@ -45,6 +46,16 @@ describe("#235 model T: what the Auth shard checks, and against what", () => {
     expect(r.states).toBe(169);
     expect(r.counts).toEqual({ "applied: X creates member(X, W)": 26, "applied: X updates U": 3, "applied: X updates W": 26, "refused: X updates U": 4, "refused: X updates W": 39 });
   });
+  it("a session's organization or team alone, against each other: the active team is always the active organization's", () => {
+    const r = run(TENANT.teams);
+    expect(r.failing).toBeNull();
+    expect({ states: r.states, counts: r.counts }).toEqual({ states: 919, counts: { "applied: U points sU at Y": 212, "applied: U sets sU's team to tX": 14, "applied: X clears sU": 118, "applied: main sets sU's team to tX": 46, "refused: U sets sU's team to tX": 106, "refused: X clears sU": 123, "refused: main sets sU's team to tX": 162 } });
+  });
+  it("a hook that moves the row to another organization: refused", () => {
+    const r = run(TENANT.hooked);
+    expect(r.failing).toBeNull();
+    expect({ states: r.states, counts: r.counts }).toEqual({ states: 4, counts: { "refused: X creates member(X, W), moved to Y by a hook": 2, "refused: X updates mX, moved to Y by a hook": 1 } });
+  });
 });
 
 describe("#235 model T: seeded bugs, each caught", () => {
@@ -60,6 +71,9 @@ describe("#235 model T: seeded bugs, each caught", () => {
     ["a session pointed at any org", { sessionAnyOrg: true }, TENANT.sessions, "I-tenant: U points sU at Y: sU's active org set to Y, U not a member of Y when the write commits", []],
     ["a session pointed at any team", { sessionAnyTeam: true }, TENANT.sessions, "I-tenant: U points sU at X/tY: sU's active team set to tY, a team of Y, not of X", []],
     ["set-active's checks skipped for system sources", { systemSkipsSetActive: true }, TENANT.sessions, "I-tenant: main points sW at X: sW's active org set to X, W not a member of X when the write commits", []],
+    ["a new team checked against an organization the session has left", { staleTeamCheck: true }, TENANT.teams, "I-tenant: U sets sU's team to tX: sU's active team set to tX, a team of X, not of Y", ["check U sets sU's team to tX"]],
+    ["a new organization keeps the old one's team", { keepsTeam: true }, TENANT.teams, "I-tenant: U points sU at Y: sU's active org set to Y, tX of X still its active team", []],
+    ["a row a hook moved is written", { hookUnchecked: true }, TENANT.hooked, "I-tenant: X updates mX, moved to Y by a hook: org:X wrote a member row of X (now Y)", []],
     ["a session's member check read from the mirror", { mirrorAuthorizes: true }, TENANT.sessions, "I-tenant: U points sU at X/tX: sU's active org set to X, U not a member of X when the write commits",
       ["remove U from X", "check U points sU at X/tX"]],
     ["a user row's member check read from the mirror", { mirrorAuthorizes: true }, TENANT.optIn, "I-tenant: X updates U: org:X wrote U's user row without U in X when the write commits",

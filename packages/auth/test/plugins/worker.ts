@@ -4,7 +4,8 @@ import { env } from "cloudflare:workers";
 import { stripe } from "@better-auth/stripe";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
-import { organization } from "better-auth/plugins";
+import { admin, organization, phoneNumber } from "better-auth/plugins";
+import { createAccessControl } from "better-auth/plugins/access";
 import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { withTestShards } from "../../src/shards/flag.ts";
@@ -168,6 +169,45 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
     return commandGate.on ? commandGate.on({ shard: this.#index(), source, batch, run, abort: () => this.ctx.abort("test: the Auth shard crashes") }) : run();
   }
 }
+/**
+ * #235 slice 3 (`commands-tenant.test.ts`): the same app at one Auth DO and at N = 4, with every model of the tenant
+ * checks and fields only a system source writes. The commands' options are read on every call, so a test sets them;
+ * `tenantHooks.on` is the app's `before` hooks (its answer included), `down` an Auth shard no other can read.
+ */
+export const tenantCommands: { system?: string[]; userShard?: string; orgMemberUsers?: boolean } = {};
+export const tenantHooks: { on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined } = {};
+const tenantHooksOf = (model: string) => Object.fromEntries(["create", "update", "delete"].map((op) => [op, { before: async (row: Record<string, unknown>) => tenantHooks.on?.(model, op, row) }]));
+const tenantOptions = {
+  emailAndPassword: { enabled: true },
+  baseURL: ORIGIN,
+  trustedOrigins: [ORIGIN],
+  databaseHooks: Object.fromEntries(["user", "session", "member", "teamMember", "organization"].map((m) => [m, tenantHooksOf(m)])),
+  user: { additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
+  plugins: [
+    organization({
+      teams: { enabled: true },
+      ac: createAccessControl({ project: ["read"] }),
+      dynamicAccessControl: { enabled: true },
+      // `stripeCustomerId` as the stripe plugin's organization mode declares it.
+      schema: { member: { additionalFields: { seat: { type: "number", required: false, input: false } } }, organization: { additionalFields: { stripeCustomerId: { type: "string", required: false, input: false } } } },
+    }),
+    admin(),
+    phoneNumber({ sendOTP: () => {} }),
+    stripe({ stripeClient, stripeWebhookSecret: "whsec_test_ember_tenant", subscription: { enabled: true, plans: [{ name: "pro", priceId: PRICE_PRO }] } }),
+  ],
+  ember: { commands: tenantCommands },
+};
+export const tenantOne = emberAuth(tenantOptions as never, { project: "plug-tenant", binding: "AUTH_TENANT_ONE" });
+export const tenantFour = emberAuth(tenantOptions as never, withTestShards({ project: "plug-tenant", binding: "AUTH_TENANT_FOUR" }, { shards: CMD_SHARDS, placeKey: CMD_PLACE_KEY }));
+export const TenantOneAuth = tenantOne.Auth;
+export class TenantFourAuth extends tenantFour.Auth {
+  override async remote(m: Parameters<InstanceType<typeof tenantFour.Auth>["remote"]>[0]) {
+    const ns = (env as { AUTH_TENANT_FOUR: DurableObjectNamespace }).AUTH_TENANT_FOUR;
+    if (tenantHooks.down !== undefined && ns.idFromName(cmdShardName(tenantHooks.down)).equals(this.ctx.id)) throw new Error("test: this Auth shard is down");
+    return super.remote(m);
+  }
+}
+
 /** Whose Auth shards the app shard's commands go to: the Auth DO above, or the 4 shards (a new `Shard` instance reads it). */
 export const commandsTo: { auth: { commands: typeof auth.commands } } = { auth };
 
