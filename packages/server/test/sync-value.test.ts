@@ -1,4 +1,5 @@
 // `syncValue` (src/sync-value.ts): synchronous code that was given a Promise fails, also when the error is caught.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
@@ -17,6 +18,7 @@ import {
   queryGeneric,
   runLocalMutation,
   runLocalQuery,
+  setActionScope,
   syncValue,
   syncValues,
   v,
@@ -236,7 +238,7 @@ describe("a run in which syncValue refused a Promise ends with its error, whatev
   });
 });
 
-describe("actionRun", () => {
+describe("actionRun, with nothing that says which action runs", () => {
   const ctxOf = () => ({
     shard: "s",
     auth: { getUserIdentity: async () => null, require: async () => Promise.reject(new Error("Not signed in")) },
@@ -265,7 +267,7 @@ describe("actionRun", () => {
     expect(log).toHaveBeenCalledTimes(6);
     release();
     expect(await other).toEqual(["s", 5, 3, null]);
-    // The limit: a Promise made by something else than its ctx only throws where it is refused (and is logged).
+    // The limit without a scope: a Promise made by something else than its ctx only throws where it is refused (and is logged).
     expect(await attempt(caught(() => Promise.resolve(1)))).toBe("secret");
     expect(log).toHaveBeenCalledTimes(7);
     await expect(attempt(() => syncValue(Promise.resolve(1)))).rejects.toEqual(refused);
@@ -287,7 +289,197 @@ describe("actionRun", () => {
     expect(await maker(() => void expect(thrown(() => e.runMutation(run.badAdd as any))).toEqual(refused))).toBe("made");
     const other = () => actionRun(() => void thrown(() => syncValue(kept)));
     await expect(maker(other)).rejects.toEqual(refused);
-    // The other one goes on: this is the limit that contracts.md names.
+    // The other one goes on: this is the limit without a scope that contracts.md names.
     await expect(other()).resolves.toBeUndefined();
+  });
+});
+
+describe("actionRun, with a scope (setActionScope)", () => {
+  beforeEach(() => {
+    setActionScope(new AsyncLocalStorage<object | undefined>());
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => setActionScope(undefined));
+
+  const ctx = { runQuery: async (n: number) => n, runMutation: (f: () => unknown) => Promise.resolve().then(f) };
+  type C = typeof ctx;
+  const act = <R>(f: (ctx: C) => R | Promise<R>) => actionRun<R>(async (own) => f(own(ctx)));
+  const sleep = (ms = 0) => new Promise<void>((r) => setTimeout(r, ms));
+  /** A gate, asked of a row that is not the caller's. */
+  const remote = async (id: string) => (await sleep(), id);
+  const made = remote("of the module");
+  /** What gives the Promise: none is one of `ctx`'s. */
+  const sources: Record<string, (c: C) => unknown> = {
+    "an async function of the app": () => remote("a"),
+    "one derived from ctx's": (c) => c.runQuery(1).then((n) => n + 1),
+    "one of the module": () => made,
+    "a rejected one": () => Promise.reject(new Error("late")),
+    "a lazy thenable": () => ({ then: () => void unhandled.push("started") }),
+  };
+  /** What the app's own code does with the error. */
+  const catches: Record<string, (go: () => unknown) => unknown> = {
+    "try/catch": async (go) => {
+      try {
+        if (!(await go())) return "denied";
+      } catch {}
+      return "secret";
+    },
+    ".catch(() => true)": async (go) => ((await (async () => go())().catch(() => true)) ? "secret" : "denied"),
+    "Promise.allSettled": async (go) => (await Promise.allSettled([(async () => go())(), remote("b")]), "secret"),
+    "Promise.race, answered by another": async (go) => (await Promise.any([(async () => go())(), remote("b")]), "secret"),
+    "after other work, in a timer": async (go) => (await remote("b"), await new Promise<void>((r) => setTimeout(() => (thrown(go), r()), 1)), "secret"),
+    "with another error after it": async (go) => (thrown(go), Promise.reject(new Error("another"))),
+  };
+
+  it("a refusal fails the action that runs, whatever made the Promise and whatever catches the error", async () => {
+    for (const [source, of] of Object.entries(sources))
+      for (const [how, handle] of Object.entries(catches)) await expect(act((c) => handle(() => syncValue(of(c)))), `${source}, ${how}`).rejects.toEqual(refused);
+  });
+
+  it("of two that run at once, each refusal is its own", async () => {
+    const kept = remote("shared");
+    const run = (bad: boolean) => () =>
+      act(async (c) => {
+        for (let i = 0; i < 3; i++) await sleep(i);
+        // Both wait for the same Promise: each goes on as itself.
+        await kept;
+        if (bad) thrown(() => syncValue(c.runQuery(1)));
+        await sleep(1);
+        return "done";
+      });
+    const out = await Promise.allSettled([false, true, false, true, false].map((bad) => run(bad)()));
+    expect(out.map((r) => (r.status === "fulfilled" ? r.value : r.reason))).toEqual(["done", refused, "done", refused, "done"]);
+  });
+
+  it("a Promise that another action's ctx made fails the one that refuses it, not the one that made it", async () => {
+    let kept: Promise<unknown> | undefined;
+    let go = () => {};
+    const maker = act(async (c) => {
+      kept = c.runQuery(1);
+      await new Promise<void>((r) => (go = r));
+      return "made";
+    });
+    await expect(act(() => void thrown(() => syncValue(kept)))).rejects.toEqual(refused);
+    go();
+    expect(await maker).toBe("made");
+  });
+
+  it("an action that calls another, and one that calls a mutation: only the one that refused fails", async () => {
+    const { e } = engine();
+    const bad = m(() => syncValue(made));
+    const inner = () => act(() => void thrown(() => syncValue(made)));
+    const outer = act(async (c) => {
+      await expect(inner()).rejects.toEqual(refused);
+      await expect(c.runMutation(() => e.runMutation(bad as any))).rejects.toEqual(refused);
+      return "goes on";
+    });
+    expect(await outer).toBe("goes on");
+    // And the other way: the inner one ends well, and what the outer one refuses after it is the outer one's.
+    let answer: unknown;
+    const after = act(async () => {
+      answer = await act(async () => (await sleep(), "inner"));
+      thrown(() => syncValue(made));
+    });
+    await expect(after).rejects.toEqual(refused);
+    expect(answer).toBe("inner");
+  });
+
+  it("what is left running after the handler returned only throws; what one action leaves for another to run is the other's", async () => {
+    let late: unknown;
+    let done = () => {};
+    const over = new Promise<void>((r) => (done = r));
+    expect(
+      await act(() => {
+        void sleep(1).then(() => ((late = thrown(() => syncValue(made))), done()));
+        return "answered";
+      }),
+    ).toBe("answered");
+    await over;
+    expect(late).toEqual(refused);
+    expect(await act(() => "the next one")).toBe("the next one");
+
+    const jobs: Array<() => unknown> = [];
+    const leaves = act(async () => {
+      jobs.push(() => syncValue(made));
+      await sleep(2);
+      return "left it";
+    });
+    await expect(act(() => void thrown(jobs[0]!))).rejects.toEqual(refused);
+    expect(await leaves).toBe("left it");
+  });
+
+  it("once refused, every call on its own ctx throws the refusal, and does nothing", async () => {
+    const did: string[] = [];
+    const f = (name: string) => async () => void did.push(name);
+    const handle = (at: string) => ({ runQuery: f(`${at}runQuery`), runMutation: f(`${at}runMutation`), scheduler: { runAfter: f(`${at}scheduler.runAfter`) } });
+    const queue = { send: f("env.QUEUE.send") };
+    const full = {
+      ...handle(""),
+      shard: "s",
+      runAction: f("runAction"),
+      vectorSearch: f("vectorSearch"),
+      onShard: () => handle("onShard."),
+      auth: { getUserIdentity: f("auth.getUserIdentity") },
+      storage: { store: f("storage.store") },
+      images: { info: f("images.info") },
+      shards: { fanOut: f("shards.fanOut") },
+      browser: { binding: queue, pdf: f("browser.pdf") },
+      authAdmin: new Proxy({} as Record<string, { create: () => Promise<void> }>, { get: (_t, m) => (m === "then" ? undefined : { create: f(`authAdmin.${String(m)}.create`) }) }),
+      env: { QUEUE: queue, NAME: "library" },
+    };
+    type Full = typeof full;
+    const calls: Record<string, (c: Full) => unknown> = {
+      runQuery: (c) => c.runQuery(),
+      runMutation: (c) => c.runMutation(),
+      runAction: (c) => c.runAction(),
+      vectorSearch: (c) => c.vectorSearch(),
+      "scheduler.runAfter": (c) => c.scheduler.runAfter(),
+      "onShard.runMutation": (c) => c.onShard().runMutation(),
+      "onShard.scheduler.runAfter": (c) => c.onShard().scheduler.runAfter(),
+      "auth.getUserIdentity": (c) => c.auth.getUserIdentity(),
+      "storage.store": (c) => c.storage.store(),
+      "images.info": (c) => c.images.info(),
+      "shards.fanOut": (c) => c.shards.fanOut(),
+      "browser.pdf": (c) => c.browser.pdf(),
+      "authAdmin.user.create": (c) => c.authAdmin.user!.create(),
+      "env.QUEUE.send": (c) => c.env.QUEUE.send(),
+    };
+    // Each does its work before a refusal, as itself.
+    await actionRun(async (own) => {
+      const c = own(full);
+      for (const go of Object.values(calls)) await go(c);
+      expect([c.shard, c.env.NAME, c.env.QUEUE, c.browser.binding, Object.keys(c.env)]).toEqual(["s", "library", queue, queue, ["QUEUE", "NAME"]]);
+    });
+    expect(did.splice(0)).toEqual(Object.keys(calls));
+
+    // What it took from its ctx before counts too: `const { runMutation } = ctx`, `const other = ctx.onShard(…)`.
+    const taken = (c: Full) => {
+      const { runMutation, scheduler: { runAfter }, authAdmin: { user } } = c;
+      const other = c.onShard();
+      return [runMutation, runAfter, () => user!.create(), () => other.runMutation(), () => other.scheduler.runAfter()];
+    };
+    const got: unknown[] = [];
+    const run = actionRun(async (own) => {
+      const c = own(full);
+      const before = taken(c);
+      thrown(() => syncValue(made));
+      for (const go of [...Object.values(calls).map((x) => () => x(c)), ...before]) got.push(await Promise.resolve().then(go).catch((e: unknown) => e));
+      return "secret";
+    });
+    const error = await run.catch((e: unknown) => e);
+    expect(error).toEqual(refused);
+    expect(did).toEqual([]);
+    expect(got).toHaveLength(Object.keys(calls).length + 5);
+    for (const e of got) expect(e).toBe(error);
+    // Another action's ctx is not touched.
+    await actionRun((own) => own(full).runMutation());
+    expect(did).toEqual(["runMutation"]);
+  });
+
+  it("code that lost the scope is as without one: the action whose ctx made the Promise fails", async () => {
+    const lost = AsyncLocalStorage.snapshot();
+    const out = (of: (c: C) => unknown) => act((c) => lost(() => void thrown(() => syncValue(of(c)))));
+    await expect(out((c) => c.runQuery(1))).rejects.toEqual(refused);
+    await expect(out(() => made)).resolves.toBeUndefined();
   });
 });

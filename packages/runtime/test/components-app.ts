@@ -161,6 +161,34 @@ const gate = (ctx: { auth: { getUserIdentity(): unknown } }) => {
   return "secret";
 };
 
+/** The same over a Promise that no `ctx` made, and each way an app's own code goes on after its error. */
+const remote = async (allowed: boolean) => (await new Promise((r) => setTimeout(r, 1)), allowed);
+const allowed = () => syncValue(remote(false));
+export const remoteGate = async (how: string): Promise<string> => {
+  if (how === "none") return (await remote(true)) ? "open" : "denied";
+  if (how === "try") {
+    try {
+      if (!allowed()) return "denied";
+    } catch {}
+    return "secret";
+  }
+  const asked = async () => allowed();
+  if (how === "catch") return (await asked().catch(() => true)) ? "secret" : "denied";
+  if (how === "settled") return (await Promise.allSettled([asked(), remote(true)])).length === 2 ? "secret" : "denied";
+  if (how === "timer") return await new Promise((r) => setTimeout(() => void remoteGate("try").then(r), 1));
+  // Read by the action itself, through a stream of its own.
+  return await new Response(gateStream()).text();
+};
+const gateStream = () =>
+  new ReadableStream({
+    async pull(c) {
+      // (The first pull starts with the stream: this one is still going when the handler has returned it.)
+      await new Promise((r) => setTimeout(r, 20));
+      c.enqueue(new TextEncoder().encode(await remoteGate("try")));
+      c.close();
+    },
+  });
+
 /** A component with every hook: a cron, a queue it owns and consumes, and the Worker's email() handler. */
 export const hooksComponent = defineComponent({
   name: "hooks",
@@ -191,8 +219,9 @@ export const hooksComponent = defineComponent({
       consumer: { maxBatchSize: 10 },
       handler: async (ctx, batch) => {
         for (const m of batch.messages) {
-          const body = m.body as { key: string; fail?: boolean; sync?: boolean };
+          const body = m.body as { key: string; fail?: boolean; sync?: boolean; remote?: string };
           if (body.sync) swallowed(ctx);
+          if (body.remote) await remoteGate(body.remote);
           if (body.fail && m.attempts < 2) {
             m.retry();
             continue;
@@ -213,6 +242,7 @@ export const hooksComponent = defineComponent({
         return;
       }
       if (message.to.startsWith("sync@")) return swallowed(ctx);
+      if (message.to.startsWith("remote@")) return void (await remoteGate("catch"));
       await ctx.runMutation("lib:record" as any, { kind: "email", key: message.to, data: { from: message.from, subject: message.headers.get("subject"), size: message.rawSize, raw } });
     },
   },
@@ -342,6 +372,8 @@ export const http = httpRouter()
     handler: async (ctx, { params, body }) => ({ id: await ctx.runMutation("messages:send" as any, { channel: params.channel, body: body.body }), big: body.big ?? null }),
   })
   .route({ path: "/gate", method: "GET", handler: httpActionGeneric(async (ctx) => new Response(gate(ctx))) })
+  .route({ path: "/gate/remote", method: "GET", handler: httpActionGeneric(async (_ctx, request) => new Response(await remoteGate(new URL(request.url).searchParams.get("how")!))) })
+  .route({ path: "/gate/stream", method: "GET", handler: httpActionGeneric(async () => new Response(gateStream())) })
   .route({
   path: "/hello",
   method: "GET",
@@ -358,4 +390,24 @@ export const hooksFunctions = {
   /** `gate`, called by an action and by a query. */
   who: actionGeneric({ handler: async (ctx) => gate(ctx) }),
   whoQuery: queryGeneric({ handler: (ctx) => gate(ctx) }),
+  remote: actionGeneric({ args: { how: v.string() }, handler: (_ctx, { how }: { how: string }) => remoteGate(how) }),
+  remoteMutation: mutationGeneric({ handler: () => void allowed() }),
+  /** Is refused, ignores it, and writes: here, on another shard, and in a job. */
+  goesOn: actionGeneric({
+    args: { refused: v.boolean() },
+    handler: async (ctx: any, { refused }: { refused: boolean }) => {
+      if (refused) await remoteGate("try");
+      const row = { channel: "sync", body: "written" };
+      const calls = [() => ctx.runMutation("messages:send", row), () => ctx.onShard("sync:other").runMutation("messages:send", row), () => ctx.scheduler.runAfter(0, "messages:send", row)];
+      return await Promise.allSettled(calls.map(async (go) => await go())).then((all) => all.map((x) => x.status));
+    },
+  }),
+  /** Ignores that what it calls was refused. */
+  calls: actionGeneric({
+    handler: async (ctx: any) => {
+      const codes: unknown[] = [];
+      for (const call of [() => ctx.runAction("hooks:remote", { how: "try" }), () => ctx.runMutation("hooks:remoteMutation", {})]) await call().catch((e: { code: string }) => codes.push(e.code));
+      return codes;
+    },
+  }),
 };
