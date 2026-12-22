@@ -81,7 +81,7 @@ Evidence: [`evidence/due-shipped-r21.json`](evidence/due-shipped-r21.json),
 
 ### The memory kill: two rows lost
 
-*Written before R22, which has since shown the cause: a kill by the memory limit keeps the writes made before it, also
+*Written before R22, which has since explained it: a kill by the memory limit keeps the writes made before it, also
 inside `transactionSync` ([`memory-kill-r22.md`](memory-kill-r22.md)). The text below is what this run alone could say.*
 
 The kill handler sets `at` to `null` row by row, in batch order (healthy, healthy, killer, healthy), and inserts its

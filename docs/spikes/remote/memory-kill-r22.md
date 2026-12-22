@@ -111,7 +111,8 @@ variants are atomic with 10 counted repeats each.
 
 **What it means for R21.** Its memory case is explained without an error of the engine: the kill handler's first two rows had
 `at` set to `null`, that stayed, and the rest of the mutation (its `calls` row, its version, its change record) was never
-written. So the extra case in Ember that the plan allowed for was not run.
+written. That is an explanation of the state R21 recorded, not a second observation: the plan asked for an extra case inside
+Ember only if every variant was atomic, so it was not run.
 
 **What it means for Ember.** Every mutation runs in `transactionSync`. One that is killed by the memory limit can leave some
 of its writes, with no version, no change record, no published update and no error in the database. This is tracked in an

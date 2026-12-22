@@ -3,7 +3,7 @@
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
 > revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16), revision 6 the reviews of slice 2
-> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled, revision 8 what slice 4 settled, revision 9 what slice 5 settled, revision 10 what slice 6 found on Cloudflare, revision 11 the cause of its memory kill (§16). All the slices
+> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled, revision 8 what slice 4 settled, revision 9 what slice 5 settled, revision 10 what slice 6 found on Cloudflare, revision 11 what explains its memory kill (§16). All the slices
 > of §13 are implemented: schema and codegen, delivery, operations, the codemod's suggestions, and the docs and example.
 > §14 names the test of each criterion and lists what is not met. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
@@ -31,7 +31,7 @@ shard with no due row arms nothing.
 | D-d6 | **A durable in-flight marker and a fallback alarm**, both written and synced before any handler runs, so a batch that kills the isolate (CPU, memory) is charged like a throw: the fallback is an alarm present in storage after the failed invocation, so the platform does not retry it (R20), and it wakes the shard after a delay backed off per consecutive crash (§4.4). |
 | D-d7 | **Not due after the handler, or charged.** A row still due after a successful handler costs one attempt (the scheduler's backoff) and parks after `maxAttempts` (§5). A thrown multi-row batch charges nothing and is bisected; a row that throws alone is charged. A replication pause defers the batch uncharged; the replicated cap halves it (as for mutation jobs). |
 | D-d8 | **Retry, lease and parked state live in `_ember_due`**, a runtime table keyed by `(binding, row id)`, created lazily, never in the app's row (§5.1). An entry ends only when its row's due or `where` fields change, the row is deleted, the operator retries it, or (a lease) its job ends: other writes, the handler's scheduled ones included, keep the budget (§5.4). |
-| D-d9 | **At-least-once per due episode, exactly-once effects for what the handler writes** (§8): a row is never delivered early, never to two batches at once, never while leased, and the handler's writes commit atomically with the check that made the row not due. |
+| D-d9 | **At-least-once per due episode, exactly-once effects for what the handler writes** (§8): a row is never delivered early, never to two batches at once, never while leased, and the handler's writes commit atomically with the check that made the row not due. The exception is a kill by the memory limit on Cloudflare, which keeps the writes made before it (R22, #493, §4.4, §16 revision 11). |
 | D-d10 | **No singleton RPC** (D16): the whole path runs in the shard's own alarm (§7.5). |
 | D-d11 | **v1 scope:** app and component tables, `.e2ee()` tables on a clear field; `.replicated()` and replica tables refused (§7). |
 
@@ -977,7 +977,7 @@ fleet-wide parked count; `.retain` (#222) and `v.blob` retention (#244) on top o
 | 3b | the handler patches the row itself, later | Met | "a handler that schedules a patch of the row it leaves due still parks it after maxAttempts" |
 | 3c | the due field set to the present | Met | "the due field set to the present is still due (charged, parked); set to now + 1 it is not"; in the harness, `packages/testing/test/due.test.ts` "present: …" |
 | 3d | a throwing batch | Met | "a batch of 8 with one throwing row: the other 7 succeed within log2(8) more deliveries, the bad one parks" |
-| 3e | the handler kills the isolate | **Met for the CPU limit, not for the memory limit** | "a handler that kills the isolate" (8 tests: charged through the marker, 2 s then 4 s, no platform retry, parks). In workerd the kill is `ctx.abort()`. On Cloudflare (R21) a real kill by the CPU limit does the same. A real kill by the memory limit parks the killer and charges no other binding, but two healthy rows of its batch were never delivered, because the platform keeps the writes a mutation made before such a kill (R22, #493; [`due-shipped-r21.md`](../spikes/remote/due-shipped-r21.md)) |
+| 3e | the handler kills the isolate | **Met for the CPU limit, not for the memory limit** | "a handler that kills the isolate" (8 tests: charged through the marker, 2 s then 4 s, no platform retry, parks). In workerd the kill is `ctx.abort()`. On Cloudflare (R21) a real kill by the CPU limit does the same. A real kill by the memory limit parks the killer and charges no other binding, but two healthy rows of its batch were never delivered. The platform keeps the writes a mutation made before such a kill (R22, #493), which explains the state R21 found; it was not reproduced inside Ember ([`due-shipped-r21.md`](../spikes/remote/due-shipped-r21.md)) |
 | 3f | the `sync()` before the handler is needed | Met | "unsynced crash: …the platform retries the turn and the batch is redelivered uncharged" |
 | 3g | two bindings in the crashed turn | Met | "ambiguous: two bindings in the crashed turn, nothing charged; each then runs alone, and only the killer is charged and parks" |
 | 3h | the fallback alarm stays | Met | "fallback kept: a commit during step 2's sync neither postpones nor deletes the wake; a crash after it re-fires at once" |
@@ -1194,7 +1194,7 @@ Revision 10 (slice 6, on Cloudflare), what it found:
 - **"No alarm" means none of the due indexes'.** A shard keeps an hourly tick until an idle hour has passed, and in a
   bucketed environment owes the catalog one report within an hour of a new schema.
 
-Revision 11 (R22), the cause of revision 10's open point:
+Revision 11 (R22), what explains revision 10's open point:
 - **On Cloudflare a kill by the memory limit does not roll back.** The writes made before it stay, also inside
   `transactionSync`, without the rest: 300 of 300 on a Worker without Ember, against 0 of 150 for the CPU limit
   ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)). It concerns every mutation and is tracked in #493.
