@@ -155,26 +155,28 @@ describe("the due index", () => {
     vi.restoreAllMocks();
     clock.skew = 0;
   });
-  type Rows = Array<{ _id: string; status: string; meta?: unknown; error?: string }>;
+  type Rows = Array<{ _id: string; _creationTime: number; status: string; meta?: unknown; error?: string }>;
   const listed = async (client: EmberClient): Promise<Rows> => await client.query(api.files.list, {});
   const statusOf = async (client: EmberClient, id: string) => (await listed(client)).find((u) => u._id === id)?.status;
   /** `uploads.by_status` in the shard's own counters. */
   const due = async () => (await shard().inspect()).due.find((d) => d.table === "uploads")!;
   /** The processing jobs of an upload, oldest first (finished ones are kept). */
   const jobsOf = (id: string) =>
-    runInDurableObject(shard(), (_i, state) => state.storage.sql.exec<{ state: string; attempts: number }>("SELECT state, attempts FROM _jobs WHERE fn = 'files:process' AND args LIKE ? ORDER BY id", `%${id}%`).toArray());
+    runInDurableObject(shard(), (_i, state) => state.storage.sql.exec<{ state: string; attempts: number; scheduled_at: number }>("SELECT state, attempts, scheduled_at FROM _jobs WHERE fn = 'files:process' AND args LIKE ? ORDER BY id", `%${id}%`).toArray());
   const admin = async <T,>(path: string, body?: unknown) => {
     const res = await SELF.fetch(`http://x/api/_ember/${path}`, { method: body ? "POST" : "GET", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
     expect(res.status).toBe(200);
     return ((await res.json()) as { value: T }).value;
   };
   /** An upload as a lost job leaves it: the bytes in R2, the row `processing` and created `age` ms ago, no job. */
-  async function stuck(client: EmberClient, text: string, age = STUCK_AFTER_MS + 60_000) {
+  const stuck = async (client: EmberClient, text: string, age?: number) => (await allStuck(client, text, ["stuck.txt"], age))[0]!;
+  /** Several of them, of one commit. */
+  async function allStuck(client: EmberClient, text: string, names: string[], age = STUCK_AFTER_MS + 60_000) {
     const { storageId } = await client.files.upload(new Blob([text], { type: "text/plain" }), { mutation: api.files.generateUploadUrl, fetch: selfFetch });
     clock.skew = -age;
-    const id = await client.mutation(unsafeRef<"mutation">("testing:insertStuck"), { storageId, name: "stuck.txt" });
+    const ids = await client.mutation(unsafeRef<"mutation">("testing:insertStuck"), { storageId, names });
     clock.skew = 0;
-    return id as string;
+    return ids as string[];
   }
   /** Every R2 binding of this isolate, the shard's included. */
   const r2 = Object.getPrototypeOf(env.EMBER_FILES) as R2Bucket;
@@ -192,6 +194,16 @@ describe("the due index", () => {
     ana.client.close();
   });
 
+  it("gives each of several stuck at once a job and a lease of its own", async () => {
+    const ana = await signUp("Ana");
+    await startOver(ana.client);
+    const ids = await allStuck(ana.client, "one of three", ["a.txt", "b.txt", "c.txt"]);
+    await expect.poll(async () => (await listed(ana.client)).map((u) => u.status), poll).toEqual(["ready", "ready", "ready"]);
+    for (const id of ids) expect(await jobsOf(id)).toMatchObject([{ state: "success" }]);
+    await expect.poll(due, poll).toMatchObject({ next: null, delivered: 3, leased: 0, retrying: 0, leftDue: 0 });
+    ana.client.close();
+  });
+
   it("leaves alone an upload whose own job finished in time", async () => {
     const ana = await signUp("Ana");
     await startOver(ana.client);
@@ -201,8 +213,10 @@ describe("the due index", () => {
     const saved = (await ana.client.mutation(api.files.save, { storageId: storageId as never, name: "saved.txt" })) as string;
     await expect.poll(() => statusOf(ana.client, saved), poll).toBe("ready");
     const lost = await stuck(ana.client, "lost", STUCK_AFTER_MS - 2_000);
-    expect(await statusOf(ana.client, lost)).toBe("processing");
     await expect.poll(() => statusOf(ana.client, lost), poll).toBe("ready");
+    // Its job started when the upload was 5 minutes old, not before.
+    const { _creationTime } = (await listed(ana.client)).find((u) => u._id === lost)!;
+    expect((await jobsOf(lost))[0]!.scheduled_at).toBeGreaterThanOrEqual(_creationTime + STUCK_AFTER_MS);
     expect([await jobsOf(saved), await jobsOf(lost)]).toMatchObject([[{ state: "success" }], [{ state: "success" }]]);
     await expect.poll(due, poll).toMatchObject({ next: null, delivered: 1, leased: 0 });
     ana.client.close();
