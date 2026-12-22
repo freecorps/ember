@@ -157,6 +157,22 @@ describe("the fixture app: a local install with organizations", () => {
     expect(await send("member", "update", id("m1"), { userId: "u2" })("org:acme")).toEqual(refused);
   });
 
+  it("null finds the row whose field is missing, as the component did, and no other", async () => {
+    const load = async (p: string) => (await import(pathToFileURL(join(out, p)).href)) as Record<string, unknown>;
+    if (!existsSync(join(out, "_generated"))) await verify(out);
+    const { query } = (await load("_generated/server.js")) as { query: (d: unknown) => unknown };
+    const { authCopyFindOne } = (await load("authCompat.ts")) as { authCopyFindOne: (...a: unknown[]) => { id: string } | null };
+    const t = emberTest({
+      schema: (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>,
+      modules: { r: { noImage: query({ args: {}, handler: (ctx: any) => ["u1", "u2"].map((id) => authCopyFindOne(ctx, "user", { id }, { image: null })?.id ?? null) }) } },
+      replicas: authReplicaTables((await load("auth.config.ts")).default as EmberAuthConfig),
+      defaultShard: "org:acme",
+    });
+    const user = { email: "a@example.test", name: "Ana", emailVerified: true, createdAt: 1, updatedAt: 1 };
+    await t.seedReplica("auth:user", [{ ...user, id: "u1" }, { ...user, id: "u2", image: "https://example.test/i.png" }]);
+    expect(await t.query((anyApi as any).r.noImage, {})).toEqual(["u1", null]);
+  });
+
   it("only a plain equality that every row must meet names the row a mutation writes", async () => {
     const { authCommands } = (await import(pathToFileURL(join(out, "authCompat.ts")).href)) as { authCommands: (ctx: unknown, model: string) => Record<string, (...a: unknown[]) => unknown> };
     const issued: unknown[] = [];
