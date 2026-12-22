@@ -1,0 +1,38 @@
+[2026-12-22T04:25:10.873Z] abort/one/alarm: {"rows":"base:1","restarted":true,"caught":null,"alarm":false}
+[2026-12-22T04:25:11.801Z] abort/one/alarm+sync: {"rows":"base:1 pre:2","restarted":true,"caught":null,"alarm":false}
+[2026-12-22T04:25:12.714Z] abort/one/alarm+sync+alarm: {"rows":"base:1 pre:2","restarted":true,"caught":null,"alarm":true}
+[2026-12-22T04:25:12.872Z] abort/one/request: {"rows":"base:1","restarted":true,"caught":null,"answer":"Error: r22","alarm":false}
+[2026-12-22T04:25:13.030Z] abort/one/request+sync: {"rows":"base:1 pre:2","restarted":true,"caught":null,"answer":"Error: r22","alarm":false}
+[2026-12-22T04:25:13.950Z] abort/nested/alarm: {"rows":"base:1","restarted":true,"caught":null,"alarm":false}
+[2026-12-22T04:25:14.873Z] abort/nested/alarm+sync: {"rows":"base:1 pre:2","restarted":true,"caught":null,"alarm":false}
+[2026-12-22T04:25:15.794Z] abort/nested/alarm+sync+alarm: {"rows":"base:1 pre:2","restarted":true,"caught":null,"alarm":true}
+[2026-12-22T04:25:15.957Z] abort/nested/request: {"rows":"base:1","restarted":true,"caught":null,"answer":"Error: r22","alarm":false}
+[2026-12-22T04:25:16.127Z] abort/nested/request+sync: {"rows":"base:1 pre:2","restarted":true,"caught":null,"answer":"Error: r22","alarm":false}
+[2026-12-22T04:25:17.051Z] abort/plain/alarm: {"rows":"base:1","restarted":true,"caught":null,"alarm":false}
+[2026-12-22T04:25:17.964Z] abort/plain/alarm+sync: {"rows":"base:1 pre:2","restarted":true,"caught":null,"alarm":false}
+[2026-12-22T04:25:18.873Z] abort/plain/alarm+sync+alarm: {"rows":"base:1 pre:2","restarted":true,"caught":null,"alarm":true}
+[2026-12-22T04:25:19.034Z] abort/plain/request: {"rows":"base:1","restarted":true,"caught":null,"answer":"Error: r22","alarm":false}
+[2026-12-22T04:25:19.203Z] abort/plain/request+sync: {"rows":"base:1 pre:2","restarted":true,"caught":null,"answer":"Error: r22","alarm":false}
+[2026-12-22T04:25:20.119Z] range/one/alarm+sync+alarm: {"rows":"base:1 pre:2 by:3 caught-outside:7","restarted":false,"caught":"caught-outside: RangeError: Array buffer allocation failed (inside: RangeError: Array buffer allocation failed)","alarm":true}
+[2026-12-22T04:25:21.038Z] range/nested/alarm+sync+alarm: {"rows":"base:1 pre:2 by:3 caught-outside:7","restarted":false,"caught":"caught-outside: RangeError: Array buffer allocation failed (inside: RangeError: Array buffer allocation failed)","alarm":true}
+[2026-12-22T04:25:21.955Z] range/plain/alarm+sync+alarm: {"rows":"base:null pre:2 by:3 A:4 caught-inside:6 caught-outside:7","restarted":false,"caught":"caught-inside: RangeError: Array buffer allocation failed","alarm":true}
+[2026-12-22T04:25:21.955Z] round 1/1: {"unseen":18} A without B so far: 0/18
+[2026-12-22T04:25:21.982Z] {"variant":"abort/one/alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":null,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/one/alarm+sync","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/one/alarm+sync+alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":1,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/one/request","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":null,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/one/request+sync","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/nested/alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":null,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/nested/alarm+sync","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/nested/alarm+sync+alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":1,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/nested/request","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":null,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/nested/request+sync","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/plain/alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":null,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/plain/alarm+sync","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/plain/alarm+sync+alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":1,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/plain/request","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":null,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"abort/plain/request+sync","repeats":1,"counted":1,"outcome":"unseen 1","restarted":1,"caught":0,"insertKept":0,"updateKept":0,"B":0,"byKept":0,"preKept":1,"alarmKept":null,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"atomic"}
+[2026-12-22T04:25:21.982Z] {"variant":"range/one/alarm+sync+alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":0,"caught":1,"insertKept":0,"updateKept":0,"B":0,"byKept":1,"preKept":1,"alarmKept":1,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"control"}
+[2026-12-22T04:25:21.982Z] {"variant":"range/nested/alarm+sync+alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":0,"caught":1,"insertKept":0,"updateKept":0,"B":0,"byKept":1,"preKept":1,"alarmKept":1,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"control"}
+[2026-12-22T04:25:21.982Z] {"variant":"range/plain/alarm+sync+alarm","repeats":1,"counted":1,"outcome":"unseen 1","restarted":0,"caught":1,"insertKept":1,"updateKept":1,"B":0,"byKept":1,"preKept":1,"alarmKept":1,"indexMismatch":0,"changedLater":0,"broken":0,"verdict":"control"}
+[2026-12-22T04:25:21.982Z] invalid: 0
