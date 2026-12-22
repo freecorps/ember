@@ -269,6 +269,8 @@ export class Caches {
     // Module level: only per call, by the ctx.
     const shared = vars.find((v) => this.atModule(v) && !(this.isWeakVar(v) && !weak.length));
     if (shared) c.problem = `it ${fnOf(shared) ? "lives as long as the isolate" : "is at module level"}${weak.length ? ` and \`${norm(weak[0]!.parent, 50)}\` keys it by something other than \`ctx\`` : ""}: ${MODULE_WHY}`;
+    const trigger = !c.problem && vars.some((v) => this.atModule(v)) ? [...c.touches.keys()].map((f) => this.inTrigger(f)).find(Boolean) : undefined;
+    if (trigger) c.problem = this.triggerWhy(trigger);
     // (`new Map()` where a variable, a parameter or a function says what it is.)
     if (!values.length)
       for (const [h, d] of c.holders) {
@@ -290,9 +292,10 @@ export class Caches {
   private isWeakVar(v: ts.VariableDeclaration): boolean {
     return this.isWeak(v.name as ts.Identifier);
   }
+  /** `ctx`, or `ctx.db`: both are made for one call of a function (packages/server/test/ctx-identity.test.ts). */
   private isCtx(e: ts.Expression): boolean {
     const p = this.a.ctxPath(e);
-    return p?.length === 1 && p[0] === "ctx";
+    return p?.[0] === "ctx" && (p.length === 1 || (p.length === 2 && p[1] === "db"));
   }
   /** The `.then`/`.catch`/`.finally` whose handler `n` is in, inside `f`'s own code or as `f` itself. */
   private settler(n: ts.Node, f: FnNode | undefined): string | undefined {
@@ -549,28 +552,31 @@ export class Caches {
   /** A variable that outlives the call and keeps what the database answered: what touches it stays as it was. */
   private moduleState(at: ts.Node, name: string, first: readonly ts.Expression[]): void {
     const a = this.a;
-    // Under other names too: `const m = cache`, `put(cache, id, doc)`.
-    const refs = [...first];
+    // Under other names too: `const m = cache`, `put(cache, id, doc)`, and what is inside it (`const list = cache.get(id)`).
+    const refs = first.map((e) => ({ e, alias: false, inside: false }));
     const seen = new Set<ts.Node>();
-    for (let i = 0; i < refs.length; i++) {
-      const x = outer(refs[i]!);
-      const p = x.parent;
-      let to: ts.Node | undefined;
-      if (ts.isVariableDeclaration(p) && p.initializer === x && ts.isIdentifier(p.name)) to = p;
-      else if (ts.isParameter(p) && p.initializer === x && ts.isIdentifier(p.name)) to = p;
-      else if (ts.isCallExpression(p) && p.expression !== x) {
-        const q = a.functionOf(p.expression)?.parameters[p.arguments.indexOf(x)];
-        if (q && ts.isIdentifier(q.name) && !q.dotDotDotToken) to = q;
-      }
-      if (to && !seen.has(to)) {
+    for (const r of refs)
+      for (const { to, inside } of this.namesFor(r.e)) {
+        if (seen.has(to)) continue;
         seen.add(to);
-        refs.push(...a.refsOf(to as Holder));
+        refs.push(...a.refsOf(to).map((e) => ({ e, alias: true, inside: r.inside || inside })));
       }
+    const whole = refs.filter((r) => !r.inside).map((r) => r.e);
+    if (this.all.some((c) => c.at === at && c.problem)) return;
+    if (whole.length && this.isWeak(whole[0]!) && whole.every((r) => this.keyedByCtx(r))) {
+      const trigger = whole.map((r) => this.inTrigger(fnOf(r))).find(Boolean);
+      if (!trigger) return;
+      return this.keep(at, whole, { k: "promise", why: `\`${name}\` (${a.where(at)}), ${this.triggerWhy(trigger)}`, root: { kind: "promise-cache", at } });
     }
-    if (refs.length && this.isWeak(refs[0]!) && refs.every((r) => this.keyedByCtx(r))) return;
-    const saved = refs.flatMap((r) => this.saved(r)).find((v) => v.of.some((e) => this.fromDb(e, v.key, 0)))?.of[0];
-    if (!saved || this.all.some((c) => c.at === at && c.problem)) return;
+    const stores = refs.flatMap((r) => this.saved(r.e, r.alias).map((v) => ({ ...v, at: r.e })));
+    const saved = stores.find((v) => v.of.some((e) => this.fromDb(e, v.key, 0)))?.of[0];
+    if (!saved) return;
     const klass: Klass = { k: "promise", why: `\`${name}\` (${a.where(at)}), ${ts.isVariableDeclaration(at) && !fnOf(at) ? "a module-level variable" : "which lives as long as the isolate,"} that keeps what \`${norm(saved, 40)}\` (${a.where(saved)}) read: ${MODULE_WHY}`.replace("isolate, that", "isolate and"), root: { kind: "promise-cache", at } };
+    this.keep(at, [...whole, ...stores.map((v) => v.at)], klass);
+  }
+  /** What touches `refs` stays as it was, for the reason of `klass`. */
+  private keep(at: ts.Node, refs: readonly ts.Expression[], klass: Klass): void {
+    const a = this.a;
     const blocked = new Set<FnNode>();
     const block = (f: FnNode | undefined, node: ts.Node): void => {
       if (!f || blocked.has(f)) return;
@@ -580,6 +586,62 @@ export class Caches {
       else for (const u of a.usesOf(f) ?? a.refsTo(f) ?? (f.name ? a.memberRefs(f as ts.MethodDeclaration) : [])) block(fnOf(u), u);
     };
     for (const r of refs) block(fnOf(r), r);
+  }
+  /**
+   * The variables that name the same object as `r`, or one inside it (`inside`). A string or a number has no other name:
+   * assigning to a variable that started as one (`let left = LIMIT; left -= n`) changes nothing else.
+   */
+  private namesFor(r: ts.Expression): Array<{ to: Holder | ts.BindingElement; inside: boolean }> {
+    let x = outer(r);
+    let inside = false;
+    for (;;) {
+      const p = x.parent;
+      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) {
+        const call = p.parent;
+        const called = ts.isCallExpression(call) && call.expression === p;
+        if (called && !(ts.isPropertyAccessExpression(p) && ["get", "at"].includes(p.name.text))) return [];
+        inside = true;
+        x = outer(called ? call : p);
+      } else if ((ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind)) || (ts.isConditionalExpression(p) && p.condition !== x)) x = outer(p);
+      else break;
+    }
+    const p = x.parent;
+    const parts = this.parts(this.a.checker.getTypeAtLocation(x));
+    if (parts.every((t) => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined))) return [];
+    const named = (n: ts.BindingName, to: Holder | ts.BindingElement, deep: boolean): Array<{ to: Holder | ts.BindingElement; inside: boolean }> =>
+      ts.isIdentifier(n) ? [{ to, inside: deep }] : n.elements.flatMap((el) => (ts.isBindingElement(el) ? named(el.name, el, true) : []));
+    if ((ts.isVariableDeclaration(p) || ts.isParameter(p)) && p.initializer === x) return named(p.name, p, inside);
+    if (ts.isForOfStatement(p) && p.expression === x && ts.isVariableDeclarationList(p.initializer)) return p.initializer.declarations.flatMap((d) => named(d.name, d, true));
+    if (ts.isBinaryExpression(p) && p.right === x && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(skipOuter(p.left))) {
+      const d = this.a.declOf(skipOuter(p.left));
+      return d && ts.isVariableDeclaration(d) && fnOf(d) ? [{ to: d, inside }] : [];
+    }
+    if (ts.isCallExpression(p) && p.expression !== x) {
+      const q = this.a.functionOf(p.expression)?.parameters[p.arguments.indexOf(x)];
+      return q && !q.dotDotDotToken ? named(q.name, q, inside) : [];
+    }
+    return [];
+  }
+  /**
+   * The trigger that runs `f`, if one does. Each change has a ctx of its own in Convex (convex-helpers makes it), and
+   * the triggers of a mutation share one in Ember: what the first change read would answer for the next.
+   */
+  private inTrigger(f: FnNode | undefined, seen = new Set<FnNode>()): string | undefined {
+    if (!f || seen.has(f) || !this.a.triggerRegistrations.length) return undefined;
+    seen.add(f);
+    const c = this.a.candidates.get(f);
+    if (c?.role === "trigger") return c.name;
+    if (c?.role === "handler") return undefined;
+    const uses = this.a.usesOf(f) ?? this.a.refsTo(f);
+    if (!uses && this.a.triggerRegistrations.some((t) => !t.fn)) return "a trigger the analysis cannot see";
+    for (const u of [...(uses ?? []).map(fnOf), fnOf(f)]) {
+      const t = this.inTrigger(u, seen);
+      if (t) return t;
+    }
+    return undefined;
+  }
+  private triggerWhy(trigger: string): string {
+    return `keyed by \`ctx\` and used by ${trigger}: in Convex each change that fires a trigger has a \`ctx\` of its own, and in Ember the triggers of a mutation share one, so a change would be answered with what an earlier one read. Read without it in the trigger`;
   }
   private keyedByCtx(r: ts.Expression): boolean {
     const p = outer(r).parent;
@@ -594,7 +656,7 @@ export class Caches {
    * What a reference to a module-level variable puts in it: `x = v`, `x.set(k, v)`, `x[k] = v`, `x.push(v)`. With the
    * names its key is made of: what is computed from those alone (`x.set(source, new RegExp(source))`) is the same for all.
    */
-  private saved(r: ts.Expression): Array<{ of: readonly ts.Expression[]; key: ReadonlySet<ts.Declaration> }> {
+  private saved(r: ts.Expression, alias = false): Array<{ of: readonly ts.Expression[]; key: ReadonlySet<ts.Declaration> }> {
     const names = (e: ts.Expression | undefined): Set<ts.Declaration> => {
       const out = new Set<ts.Declaration>();
       const visit = (n: ts.Node): void => {
@@ -612,6 +674,10 @@ export class Caches {
       if (ts.isPropertyAccessExpression(x.parent) && ts.isCallExpression(call) && call.expression === x.parent) {
         const m = x.parent.name.text;
         if (call.arguments.some((y) => this.a.ctxPath(y))) return []; // (`counter.add(ctx, …)`: a component's client)
+        if (m === "get" || m === "at") {
+          x = outer(call); // `byName.get(name)!.push(doc)`
+          continue;
+        }
         const args = call.arguments.map((y) => (ts.isSpreadElement(y) ? y.expression : y));
         if (m === "set") return [{ of: args.slice(1), key: names(args[0]) }];
         return ["add", "push", "unshift"].includes(m) ? [{ of: args, key: new Set() }] : [];
@@ -620,6 +686,7 @@ export class Caches {
       x = outer(x.parent);
     }
     const p = x.parent;
+    if (alias && x === outer(r)) return []; // (another value for that name)
     return ts.isBinaryExpression(p) && p.left === x && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment ? [{ of: [p.right], key: names(key) }] : [];
   }
   /** Whether a value comes from the database or from who is signed in: read there, held in a variable, or a document by its type. */

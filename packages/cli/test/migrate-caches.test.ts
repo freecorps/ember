@@ -327,6 +327,52 @@ describe("a load whose error or steps would come at another point", () => {
   });
 });
 
+describe("a module-level WeakMap", () => {
+  it("keyed by ctx.db, which is made for one call as ctx is", () => {
+    const r = run(`const caches = new WeakMap<QueryCtx["db"], Map<ItemId, Promise<Item | null>>>();
+const names = new WeakMap<object, string>();
+function cacheFor(ctx: QueryCtx) {
+  let c = caches.get(ctx.db);
+  if (!c) caches.set(ctx.db, (c = new Map()));
+  return c;
+}
+${q("  const { db } = ctx;\n  const cache = cacheFor(ctx);\n  if (!cache.has(id)) cache.set(id, item(ctx, id));\n  const d = await cache.get(id)!;\n  if (d) names.set(db, d.name);\n  return names.get(db);")}`);
+    expect(r.why).toBe("");
+    expect(r.out).toContain('const caches = new WeakMap<QueryCtx["db"], Map<ItemId, Item | null>>();');
+    expect(r.out).not.toMatch(/await|handler: async/);
+  });
+
+  it.each<[string, string]>([
+    ["something the db is in", "ctx.db.query"],
+    ["another part of ctx", "ctx.storage"],
+  ])("keyed by %s is refused", (_, key) => {
+    const r = run(`const cache = new WeakMap<object, Promise<Item | null>>();\n${q(`  if (!cache.has(${key})) cache.set(${key}, item(ctx, id));\n  return await cache.get(${key})!;`)}`);
+    expect(r.why).toMatch(/keys it by something other than `ctx`: one isolate serves several shards/);
+    expect(r.out).toContain("handler: async (ctx");
+  });
+
+  const trigger = (key: string, cache: string, body: string) => `import { Triggers } from "convex-helpers/server/triggers";
+const cache = new WeakMap<object, ${cache}>();
+async function first(ctx: QueryCtx, id: ItemId) {
+${body.replaceAll("KEY", key)}
+}
+const triggers = new Triggers();
+triggers.register("items", async (ctx: MutationCtx, change: { id: ItemId }) => {
+  const d = await first(ctx, change.id);
+  if (d) await ctx.db.insert("log", { name: d.name });
+});
+${q("  return await first(ctx, id);")}`;
+  it.each<[string, string]>([
+    ["of Promises, keyed by ctx", trigger("ctx", "Promise<Item | null>", "  if (!cache.has(KEY)) cache.set(KEY, item(ctx, id));\n  return await cache.get(KEY)!;")],
+    ["of Promises, keyed by ctx.db", trigger("ctx.db", "Promise<Item | null>", "  if (!cache.has(KEY)) cache.set(KEY, item(ctx, id));\n  return await cache.get(KEY)!;")],
+    ["of documents", trigger("ctx", "Item", "  const hit = cache.get(KEY);\n  if (hit) return hit;\n  const d = await item(ctx, id);\n  if (d) cache.set(KEY, d);\n  return d;")],
+  ])("read by a trigger is refused: the triggers of a mutation share one ctx (%s)", (_, source) => {
+    const r = run(source);
+    expect(r.why).toMatch(/keyed by `ctx` and used by trigger items: in Convex each change that fires a trigger has a `ctx` of its own/);
+    expect(r.out).toContain("async function first(");
+  });
+});
+
 describe("what a module-level variable keeps of the database", () => {
   const SHARDS = /one isolate serves several shards, so one tenant's rows could answer another's call\. Make it inside the function, or in a module-level `WeakMap` keyed by `ctx`/;
   it.each<[string, string, RegExp]>([
@@ -336,6 +382,9 @@ describe("what a module-level variable keeps of the database", () => {
     ["documents by id", `const cache = new Map<ItemId, Item | null>();\n${q("  const hit = cache.get(id);\n  if (hit) return hit;\n  const d = await item(ctx, id);\n  cache.set(id, d);\n  return d;")}`, /uses `cache` \(a\.ts:24\), a module-level variable that keeps what `d` \(a\.ts:29\) read/],
     ["documents in an object", `const byId: Record<string, Item> = {};\n${q("  return (byId[id] ??= await sure(ctx, id));")}`, /`byId` \(a\.ts:24\), a module-level variable/],
     ["a field of a row", `let title: string | undefined;\n${q("  if (title === undefined) {\n    const d = await sure(ctx, id);\n    title = d.name;\n  }\n  return title;")}`, /`title` \(a\.ts:24\), a module-level variable/],
+    ["rows, through another name of it", `const names: string[] = [];\n${q("  const list = names;\n  list.push((await sure(ctx, id)).name);\n  return list.length;")}`, /`names` \(a\.ts:24\), a module-level variable/],
+    ["rows, in an array it holds", `const byName = new Map<string, string[]>();\n${q("  const d = await sure(ctx, id);\n  const list = byName.get(d.name) ?? [];\n  list.push(d._id);\n  return list.length;")}`, /`byName` \(a\.ts:24\), a module-level variable/],
+    ["rows, in a field taken out of it", `const state = { names: [] as string[] };\n${q("  const { names } = state;\n  names.push((await sure(ctx, id)).name);\n  return names.length;")}`, /`state` \(a\.ts:24\), a module-level variable/],
     ["who is signed in", `let me: unknown;\n${q("  me ??= await ctx.auth.getUserIdentity();\n  return me;")}`, /`me` \(a\.ts:24\), a module-level variable/],
     ["rows, through a plain helper", `const seen: string[] = [];\nfunction keep(names: string[]) { seen.push(...names); }\n${q('  const all = await ctx.db.query("items").collect();\n  keep(all.map((d: Item) => d.name));\n  return all.length;')}`, /`seen` \(a\.ts:24\), a module-level variable/],
     ["rows, in a cache handed to a helper", `const cache = new Map<string, string>();\nfunction put(to: Map<string, string>, key: string, d: Item) { to.set(key, d.name); }\n${q("  put(cache, id, await sure(ctx, id));\n  return cache.get(id);")}`, /`cache` \(a\.ts:24\), a module-level variable/],
@@ -369,6 +418,8 @@ export const f = query({ handler: (ctx) => {
   it.each<[string, string]>([
     ["what is computed from its key alone", `const cache = new Map<string, RegExp>();\nfunction re(source: string) {\n  let r = cache.get(source);\n  if (!r) cache.set(source, (r = new RegExp(source)));\n  return r;\n}\n${q("  return re((await sure(ctx, id)).name).test(id);")}`],
     ["what never comes from the database", `let calls = 0;\n${q("  calls++;\n  return await item(ctx, id);")}`],
+    ["a constant that a local starts from", `const LIMIT = 500;\nexport const NAMES = ["a", "b"];\n${q("  let left = LIMIT;\n  let all = NAMES;\n  const rows = await ctx.db.query(\"items\").collect();\n  left -= rows.length;\n  all = rows.map((d: Item) => d.name);\n  return [left, all, (await item(ctx, id))?.name];")}`],
+    ["a constant given to a parameter that is changed", `const PAGE = 10;\nfunction pages(size = PAGE, n: number) { size += n; return size; }\n${q("  const d = await sure(ctx, id);\n  return pages(PAGE, d.name.length);")}`],
     ["a component's client", `import { Counter } from "counter-client";\nconst counter = new Counter({} as never);\n${m('  const d = await sure(ctx, id);\n  counter.add(ctx, d.name, 1);\n  return d.name;')}`],
     ["what only actions use", `const tokens = new Map<string, string>();\nexport const g = action({ handler: async (ctx) => {\n  tokens.set("a", await ctx.runQuery("a:f" as never, {}));\n} });\n${q("  return await item(ctx, id);")}`],
   ])("%s is left alone", (_, source) => {
