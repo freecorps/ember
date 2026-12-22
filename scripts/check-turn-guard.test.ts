@@ -44,6 +44,25 @@ describe("check-turn-guard", () => {
     expect(messages(`// transactionSync\nconst s = "a transactionSync call"; type S = Pick<DurableObjectStorage, "transactionSync">;`)).toEqual([]);
   });
 
+  test("rejects SQL run on the storage itself, unless it is one literal SELECT or in a listed file", () => {
+    for (const code of [
+      `this.ctx.storage.sql.exec("UPDATE t SET v = 1");`,
+      `storage.sql.exec("SELECT 1; DELETE FROM t");`,
+      "storage.sql.exec(`SELECT * FROM ${t}`);",
+      "this.ctx.storage!.sql.exec(q);",
+      `this.#storage["sql"].exec("DROP TABLE t");`,
+      "const sql = this.ctx.storage.sql;",
+      "const { sql } = this.ctx.storage;",
+      "const { sql: db } = storage;",
+      "write(this.ctx.storage.sql);",
+    ]) {
+      expect(messages(code), code).toHaveLength(1);
+      expect(messages(code)[0]).toContain("goes around the guard");
+      expect(messages(`${code}\ns.transactionSync(f);`, FILE, { [FILE]: { uses: 1 } }), code).toEqual([]);
+    }
+    expect(messages(`storage.sql.exec("SELECT v FROM t WHERE k = ?", k); guardAtBoot(this.ctx.storage.sql, id); f(storage.sql.databaseSize); db.sql.exec("DROP TABLE t");`)).toEqual([]);
+  });
+
   test("a listed file may not add one, and its count is lowered when one goes", () => {
     const allowed = { [FILE]: { uses: 1 } };
     const call = "s.transactionSync(f);\n";
