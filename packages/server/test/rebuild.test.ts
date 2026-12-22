@@ -373,6 +373,63 @@ describe("an index that a migration made again and never filled", () => {
     run(without as never);
     expect(read(run(base), (ctx) => ctx.db.query("docs").collect())).toHaveLength(6);
   });
+
+  for (const [name, start, run] of [
+    ["classic storage to compact", "classic", undefined],
+    ["an import takes a table back to classic storage", "compact", scenarios["an import takes a table back to classic storage"]!.run],
+  ] as const) {
+    test(`the creation order still being filled when a deploy takes the table away is made again when it comes back: ${name}`, () => {
+      let interrupted = 0;
+      for (let k = 0; ; k++) {
+        const d = createNodeSqliteDriver();
+        const before = createEngine({ schema: base, driver: d, tableStorage: start });
+        before.migrate();
+        fill(before, d);
+        const cut = cutAt(d, k, (driver) => {
+          const e = createEngine({ schema: base, driver });
+          e.migrate();
+          run?.(e);
+        });
+        // The last one is not cut: a shard that never was stages no such thing.
+        if (cut) rebuildDerived(d, base.indexKinds, { shard: SHARD });
+        const deploy = (schema: typeof base) => {
+          const e = createEngine({ schema, driver: d });
+          e.migrate();
+          return e;
+        };
+        deploy(base);
+        const staged = d.exec(`SELECT 1 FROM "_ember_indexes" WHERE "tbl" = 'docs' AND "name" = 'by_creation_time'`).rows.length;
+        if (!cut) expect(staged).toBe(0);
+        interrupted += staged;
+        const gone = deploy(without as never);
+        while (!gone.backfillStep(2).done);
+        const back = deploy(base);
+        while (!back.backfillStep(2).done);
+        expect(read(back, (ctx) => ctx.db.query("docs").collect()), `stopped at write ${k}`).toHaveLength(N);
+        if (!cut) break;
+      }
+      expect(interrupted).toBeGreaterThan(0);
+    });
+  }
+
+  test("a migration that nothing stopped never fills the creation order, so no table pays for it when it leaves the schema", () => {
+    for (const [name, s] of Object.entries(scenarios)) {
+      const d = createNodeSqliteDriver();
+      const names: unknown[] = [];
+      let filled = false;
+      for (const [schema, opts, run] of [[s.from, s.start], [s.to, s.end, s.run], [without, s.end], [s.to, s.end]] as Array<[any, any, Scenario["run"]?]>) {
+        if (!schema) continue;
+        const e = createEngine({ schema, driver: d, storage: { shard: () => SHARD }, ...opts });
+        e.migrate();
+        run?.(e);
+        names.push(...d.exec(`SELECT "name" FROM "_ember_indexes"`).rows.map((r) => r.name));
+        while (!e.backfillStep(100).done);
+        if (!filled) (s.fill ?? fill)(e, d);
+        filled = true;
+      }
+      expect(names, name).not.toContain("by_creation_time");
+    }
+  });
 });
 
 describe("the file recount", () => {

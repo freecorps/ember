@@ -20,6 +20,7 @@
 import { columnSpecFor, type FieldShape, type Shape, storageShape, validate } from "@freecorps/ember-values";
 import { lit, q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import {
+  CREATION_INDEX,
   createTableDdl,
   createTableSql,
   dbIndexesOf,
@@ -914,6 +915,10 @@ export function backfillStep(driver: SqlDriver, m: SchemaManifest, kinds: Readon
     const finish = () => driver.exec(`DELETE FROM "_ember_indexes" WHERE "tbl" = ? AND "name" = ?`, table, index);
     if (!t) {
       finish();
+      // A deploy that brings the table back makes every index again, except this one, which it knows by its objects alone: left
+      // half filled, it would list only some documents. Staged only after a turn saved halfway (partial-writes.md §5): a
+      // table gets it with its first row.
+      if (index === CREATION_INDEX.name) driver.exec(`DROP INDEX IF EXISTS ${q(`${table}__${index}`)}`);
       return { done: stagedIndexes(driver).length === 0, table, index, processed: 0, indexReady: true };
     }
     const spec = t.indexes.find((i) => i.name === index);

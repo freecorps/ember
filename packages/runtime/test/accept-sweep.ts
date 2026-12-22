@@ -7,7 +7,7 @@ import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { getEmberConfig, setEmberConfig } from "../src/config.ts";
 import { cutTest } from "../src/cut-test.ts";
 import { accept, acceptAndCut, answers, codeOf, copied, cutAt, deploy, fillCopies, filled, forget, fresh, inside, metaOf, mutate, rowsOf, storeMark, tables, turns, v1, type Answers, type Inst, type Turn } from "./cut-turns.ts";
-import { shardStub, sleep } from "./helpers.ts";
+import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
 /** What the shard answers about every table of the deployed schema. */

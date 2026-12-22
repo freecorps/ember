@@ -353,7 +353,8 @@ cut, so the shard really boots stopped. Two sweeps, and a turn, a kind of migrat
   their indexes; an empty table made again for another type; a shard's first migration; both storage conversions, alone and with a new
   schema; the first format 3 table; a table leaving the schema; copies made again; an import that takes a table back to classic storage.
   Each is cut at every *k*, and the migration that repairs is cut at every *k* again, going forward or back; each state that leaves
-  must work under both versions.
+  must work under both versions. The two that leave a classic table's creation order to fill are also swept with a deploy that takes
+  the table away before it is full, and one that brings it back.
 
 Not swept: a change of a union table's variants and the `.e2ee()` toggle, which add no kind of statement; the publisher's side of the
 pull layout in `global:main`, whose half-made tables have a test of their own (`replicated-publish-shard.test.ts`); and the fetch from
