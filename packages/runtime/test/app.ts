@@ -36,6 +36,8 @@ export const probes = {
   /** `users:sync` fails while > 0 (decremented per call): exercises outbox retries. */
   syncFailures: 0,
   syncCalls: 0,
+  /** What each call `misc:late` made after its mutation ended answered (#518). */
+  late: [] as string[],
 };
 
 const messageFields = {
@@ -272,6 +274,22 @@ const misc = {
   // Deliberately async: the engine must reject it and roll back.
   async: mutation((async (ctx: M) => {
     ctx.db.insert("messages", { channel: "async", body: "x" });
+  }) as any),
+  /** Refused too, and still running after its `await` (#518): `probes.late` holds what each late call answered. */
+  late: mutation((async (ctx: M) => {
+    await Promise.resolve();
+    for (const call of [
+      () => ctx.db.insert("messages", { channel: "late", body: "x" }),
+      () => ctx.scheduler.runAfter(0, "jobs:record" as any, { label: "late" } as any),
+      () => ctx.runMutation("messages:send" as any, { channel: "late", body: "y" } as any),
+    ]) {
+      try {
+        call();
+        probes.late.push("accepted");
+      } catch (e) {
+        probes.late.push((e as { code?: string }).code ?? String(e));
+      }
+    }
   }) as any),
   ping: internalMutation({ args: { n: v.optional(v.number()), fail: v.optional(v.boolean()) }, handler: () => null }),
   /** Writes nothing (rows-written bench: a barrier on the socket). */
