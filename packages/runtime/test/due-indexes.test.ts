@@ -1701,6 +1701,8 @@ describe("operations", () => {
       /** What the lines say: the shard, the index and the time. */
       const said = () => nextLines().map((l) => /^ember: (\S+): due index (\S+): next due (\S+)( \(in \d+ (?:s|min|h|d)\))?$/.exec(l)!.slice(1, 4));
       const iso = (t: number) => new Date(t).toISOString();
+      /** As if the last line were older than `DUE_NEXT_LINE_MS`. */
+      const free = (shard: string) => inside(shard, (inst) => (dueOf(inst) as unknown as { told: Map<unknown, { printed: number }> }).told.forEach((t) => (t.printed = -Infinity)));
 
       it("printed when it appears and when it moves earlier; not when it moves later, nor again for another row", async () => {
         const shard = "due:ops-dev-next";
@@ -1712,16 +1714,19 @@ describe("operations", () => {
         expect(nextLines()[0]).toMatch(/\(in 2 h\)$/);
         await put(shard, "sessions", [{ expiresAt: t + 3 * HOUR }]); // Later than the next one.
         await put(shard, "plain", [{ n: 1 }]);
+        await free(shard);
         await patch(shard, first!, { expiresAt: null }); // The next one is 3 h away: later, so nothing is said.
+        expect(said()).toHaveLength(1);
         // Another binding has its own line and its own limit.
         await put(shard, "solo", [{ at: t + 5 * 60_000 }]);
         expect(said().slice(1)).toEqual([[shard, "solo.by_at", iso(t + 5 * 60_000)]]);
-        // Earlier than 3 h, within the 5 s: held back, and only the last of them is printed.
-        for (const h of [2.5, 1.5, 1]) await put(shard, "sessions", [{ expiresAt: t + h * HOUR }]);
-        expect(said()).toHaveLength(2);
-        await until("the line held back", () => said().length === 3, 10_000);
-        expect(said()[2]).toEqual([shard, "sessions.by_expiresAt", iso(t + HOUR)]);
-        expect(Date.now() - t).toBeGreaterThanOrEqual(DUE_NEXT_LINE_MS);
+        // Earlier than 3 h: said. Then three more within 5 s are held back, and only the last of them is printed.
+        const t1 = Date.now();
+        for (const h of [2.5, 2, 1.5, 1]) await put(shard, "sessions", [{ expiresAt: t + h * HOUR }]);
+        expect(said().slice(2)).toEqual([[shard, "sessions.by_expiresAt", iso(t + 2.5 * HOUR)]]);
+        await until("the line held back", () => said().length === 4, 10_000);
+        expect(said()[3]).toEqual([shard, "sessions.by_expiresAt", iso(t + HOUR)]);
+        expect(Date.now() - t1).toBeGreaterThanOrEqual(DUE_NEXT_LINE_MS - 50);
       });
 
       it("a restarted shard prints the time it finds, once; a line reads no minimum", async () => {
