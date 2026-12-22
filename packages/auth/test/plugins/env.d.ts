@@ -15,6 +15,8 @@ declare namespace Cloudflare {
     AUTH_TENANT_ONE: DurableObjectNamespace;
     AUTH_TENANT_FOUR: DurableObjectNamespace;
     AUTH_TENANT_SERIAL: DurableObjectNamespace;
+    AUTH_RENAMED_ONE: DurableObjectNamespace;
+    AUTH_RENAMED_FOUR: DurableObjectNamespace;
     AUTH_BEFORE_TENANTS: DurableObjectNamespace;
     SHARD: DurableObjectNamespace;
     SYSTEM: DurableObjectNamespace;

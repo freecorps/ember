@@ -1018,6 +1018,7 @@ An action reads Better Auth's tables, and writes them with the result in hand. E
   - `findOne(where, { select? })` → the row or `null`; `findMany(where, { limit?, offset?, sortBy?: { field, direction? }, select? })` → rows; `count(where)` → a number. `where` as for commands; `[]` is every row, in `findMany` and `count`;
   - **`limit` is 100 by default and at most 1000.** A higher one is a `ValidationError`, never cut in silence: read the next page with `offset` and a `sortBy`;
   - `create(data)` → the row, `update(where, data)` → the row, `delete(where)`, `deleteMany(where)` → `{ count }`, each with `{ key? }`, on the nine models of `ctx.authCommands`. There is no `onComplete`: the call answers its result, or throws an `EmberError` with a command's error code;
+  - fields are named by their schema key, as for commands: a renamed column's own name (`fieldName`), `_id` or an unknown field is a `ValidationError`;
   - there is no `join` and no `updateMany`.
 - **Who may read and write what:** by the shard the action runs on, as for commands (the table above), whose functions decide. **An action without a `shard:` runs on whichever shard its caller names, `global:main` included, whose authority is the system's.** So an action that uses `ctx.authAdmin` needs a `shard:` or its own access check, or to be internal, as a mutation that issues commands does.
 

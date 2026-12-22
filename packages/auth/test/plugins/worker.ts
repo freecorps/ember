@@ -209,6 +209,18 @@ export class TenantOneAuth extends tenantOne.Auth {
 /** The same with integer ids, which Better Auth converts (`Number`) on their way to SQLite. */
 export const tenantSerial = emberAuth({ ...tenantOptions, advanced: { database: { generateId: "serial" } } } as never, { project: "plug-tenant", binding: "AUTH_TENANT_SERIAL" });
 export const TenantSerialAuth = tenantSerial.Auth;
+/** Columns with names of their own (`fieldName`), hidden fields' among them (`auth-aliases.test.ts`), at one Auth DO and at N = 4. */
+const renamedOptions = {
+  baseURL: ORIGIN,
+  session: { fields: { token: "session_token" } },
+  user: { additionalFields: { vault: { type: "string", required: false, returned: false, fieldName: "vault_col" } } },
+  plugins: [organization({ teams: { enabled: true }, schema: { organization: { fields: { name: "org_name" } }, teamMember: { fields: { membershipKey: "member_key" } } } })],
+  ember: { commands: tenantCommands },
+};
+export const renamedOne = emberAuth(renamedOptions as never, { project: "plug-renamed", binding: "AUTH_RENAMED_ONE" });
+export const renamedFour = emberAuth(renamedOptions as never, withTestShards({ project: "plug-renamed", binding: "AUTH_RENAMED_FOUR" }, { shards: CMD_SHARDS, placeKey: CMD_PLACE_KEY }));
+export const RenamedOneAuth = renamedOne.Auth;
+export const RenamedFourAuth = renamedFour.Auth;
 /** The commands' side of an Auth DO of the version before the tenant checks: it has `applyCommands` only, and refuses for good. */
 export class BeforeTenantsAuth extends DurableObject {
   applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
