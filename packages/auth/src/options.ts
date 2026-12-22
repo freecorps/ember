@@ -11,7 +11,7 @@ import { bearer, jwt, magicLink, organization } from "better-auth/plugins";
 import type { AuthSession, EmberAuthConfig, EmberAuthExtras } from "./define.ts";
 import { clientIpHeaders, RATE_LIMIT_IP_HEADERS } from "./client-ip.ts";
 import { deferGenericOAuthDiscovery } from "./generic-oauth.ts";
-import { overlay } from "./overlay.ts";
+import { overlay, sectionOf, viewOf, wrapped } from "./overlay.ts";
 import { withoutReservedClaims } from "./refresh/claims.ts";
 import { rebuildApiKey } from "./shards/api-key.ts";
 import type { ShardHooks } from "./shards/placement.ts";
@@ -141,15 +141,13 @@ type RateLimitRule = RateLimitRules[string];
  * paths no rule names: Better Auth then neither counts nor writes them, and its router answers 404.
  */
 function rateLimitRules(app: RateLimitRules | undefined, routable: ResolveOptions["routable"]): RateLimitRules {
-  const rules: RateLimitRules = overlay(app ?? {}, {});
+  const rules: RateLimitRules = { ...app };
   for (const path of RATE_LIMIT_EXEMPT_PATHS) if (!Object.hasOwn(rules, path)) rules[path] = false;
   if (!routable) return rules;
   if (!Object.hasOwn(rules, "/**")) rules["/**"] = (_request, current) => current;
   const onlyRoutable = (rule: RateLimitRule): RateLimitRule =>
     rule === false ? false : async (request, current) => ((await routable(request)) ? (typeof rule === "function" ? rule(request, current) : rule) : false);
-  const routed: RateLimitRules = {};
-  for (const path of Object.keys(rules)) Object.defineProperty(routed, path, { get: () => onlyRoutable(rules[path]!), enumerable: true, configurable: true });
-  return overlay(rules, routed);
+  return Object.fromEntries(Object.entries(rules).map(([path, rule]) => [path, onlyRoutable(rule)]));
 }
 
 /** The id of the plugin that keeps the app's rule windows visible to Better Auth's prune (`rateLimitWindowsPlugin`). */
@@ -161,13 +159,15 @@ const RATE_LIMIT_WINDOWS_PLUGIN = "ember-rate-limit-windows";
  * that are functions. `rateLimitRules` turns the app's object rules into functions, so without this a rule
  * `{ window: 3600, max: 1 }` would see its row pruned after about 60 s and allow a request per minute. This plugin
  * carries the longest of those windows under a rule that matches no path, so the prune keeps their rows. `undefined`
- * when there is nothing to carry (no `routable`, or no app object rule).
+ * when there is nothing to carry (no `routable`, or no app object rule). The limiter reads a rule at each request, so
+ * the window is read at each prune too: a rule object the app changes later is not pruned by its old window (#497).
  */
 function rateLimitWindowsPlugin(app: RateLimitRules | undefined, routable: ResolveOptions["routable"]): BetterAuthPlugin | undefined {
   if (!routable || !app) return undefined;
-  const windows = Object.values(app).flatMap((rule) => (rule && typeof rule === "object" && Number.isFinite(rule.window) && rule.window > 0 ? [rule.window] : []));
-  if (windows.length === 0) return undefined;
-  return { id: RATE_LIMIT_WINDOWS_PLUGIN, rateLimit: [{ pathMatcher: () => false, window: Math.max(...windows), max: 1 }] };
+  const rules = Object.values(app).filter((rule) => rule && typeof rule === "object");
+  if (rules.length === 0) return undefined;
+  const longest = () => Math.max(0, ...rules.map((rule) => rule.window).filter((w) => Number.isFinite(w)));
+  return { id: RATE_LIMIT_WINDOWS_PLUGIN, rateLimit: [{ pathMatcher: () => false, get window() { return longest(); }, max: 1 }] };
 }
 
 const PROJECT_RE = /^[a-z0-9][a-z0-9_-]{0,62}$/;
@@ -394,14 +394,14 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     ...options,
     basePath: authBasePath(options.basePath),
     plugins,
-    advanced: overlay(options.advanced ?? {}, {
+    advanced: sectionOf(options.advanced, {
       cookiePrefix: r.project,
       // Ember reads an empty list as unset (`cf-connecting-ip`), where Better Auth would read it as "no header" and fall
       // back to the client-chosen `x-forwarded-for` (`client-ip.ts`).
-      ipAddress: overlay(options.advanced?.ipAddress ?? {}, { ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders) }),
+      ipAddress: sectionOf(options.advanced?.ipAddress, { ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders) }),
     }),
-    session: overlay(options.session ?? {}, {
-      cookieCache: overlay(cookieCache ?? {}, {
+    session: sectionOf(options.session, {
+      cookieCache: sectionOf(cookieCache, {
         ...(cookieCache && "maxAge" in cookieCache ? {} : { maxAge: extras.cookieCacheMaxAge ?? DEFAULT_COOKIE_CACHE_MAX_AGE }),
         enabled: cookieCache?.enabled ?? true,
         strategy,
@@ -409,7 +409,7 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
     }),
     // No secondaryStorage (PLAN §9): rate limits live in the Auth DO's SQLite. On by default in a deployed app (#285):
     // Better Auth's own default is `NODE_ENV === "production"`, which no Ember Worker sets. Off under `ember dev`.
-    rateLimit: overlay(options.rateLimit ?? {}, {
+    rateLimit: sectionOf(options.rateLimit, {
       enabled: options.rateLimit?.enabled ?? !r.local,
       storage: options.rateLimit?.storage ?? "database",
       customRules: rateLimitRules(options.rateLimit?.customRules, r.routable),
@@ -425,13 +425,14 @@ export function resolveAuthOptions(config: EmberAuthConfig | BetterAuthOptions, 
   // `enabled: false` is what an absent section means (email sign-in/sign-up stay off).
   if (r.password) {
     const enabled = options.emailAndPassword?.enabled ?? false;
-    out.emailAndPassword = overlay(options.emailAndPassword ?? { enabled }, { enabled, password: r.password });
+    out.emailAndPassword = sectionOf(options.emailAndPassword, { enabled, password: r.password });
   }
   return r.shards ? withShardHooks(out, r.shards) : out;
 }
 
 type OrganizationOptions = NonNullable<Parameters<typeof organization>[0]>;
 type OrgHooks = NonNullable<OrganizationOptions["organizationHooks"]>;
+type HookData<K extends keyof OrgHooks> = Parameters<NonNullable<OrgHooks[K]>>[0];
 
 /**
  * §6.2 (#217 c5a1, D-85): the organization plugin rebuilt so that the organization's shard registers with a user's home
@@ -449,41 +450,29 @@ function rebuildOrganization(p: BetterAuthPlugin, refAdd: ShardHooks["refAdd"]):
   const register = async (userId: unknown, organizationId: unknown) => {
     if (refAdd && typeof userId === "string" && userId) await refAdd(userId, organizationId);
   };
-  const registering = (app: OrgHooks) => overlay<OrgHooks>(app, {
-    beforeCreateOrganization: async (d) => {
-      await register(d.user.id, null);
-      return app.beforeCreateOrganization?.(d);
-    },
-    beforeCreateInvitation: async (d) => {
-      await register(d.invitation.inviterId ?? d.inviter.id, d.organization.id);
-      return app.beforeCreateInvitation?.(d);
-    },
-    beforeAcceptInvitation: async (d) => {
-      await register(d.user.id, d.organization.id);
-      return app.beforeAcceptInvitation?.(d);
-    },
-    beforeAddMember: async (d) => {
-      await register(d.member.userId, d.organization.id);
-      return app.beforeAddMember?.(d);
-    },
-    beforeAddTeamMember: async (d) => {
-      await register(d.teamMember.userId, d.organization.id);
-      return app.beforeAddTeamMember?.(d);
-    },
-  });
+  /** `app`'s hooks, the five below run after the registration of the user each names. */
+  const registering = (app: OrgHooks): OrgHooks => {
+    const over: OrgHooks = {};
+    const first = <K extends keyof OrgHooks>(name: K, users: (d: HookData<K>) => [user: unknown, org: unknown]) =>
+      wrapped(over, name, () => app[name], (hook) => (async (d: HookData<K>) => {
+        await register(...users(d));
+        return (hook as ((d: HookData<K>) => unknown) | undefined)?.call(app, d);
+      }) as OrgHooks[K]);
+    first("beforeCreateOrganization", (d) => [d.user.id, null]);
+    first("beforeCreateInvitation", (d) => [d.invitation.inviterId ?? d.inviter.id, d.organization.id]);
+    first("beforeAcceptInvitation", (d) => [d.user.id, d.organization.id]);
+    first("beforeAddMember", (d) => [d.member.userId, d.organization.id]);
+    first("beforeAddTeamMember", (d) => [d.teamMember.userId, d.organization.id]);
+    return overlay(app, over);
+  };
   // Better Auth reads both per request, through the closure of its endpoints over these options: read from the app's at
-  // each read. The Stripe plugin's `init` (organization mode) assigns `organizationHooks`, each of its hooks run after the
-  // one it finds here (#488); the write stays on this Auth DO's view, so the app's plugin never gets them.
-  const rebuilt = organization(
-    overlay<OrganizationOptions>(o, {
-      get organizationHooks() {
-        return registering(o.organizationHooks ?? {});
-      },
-      get sendInvitationEmail() {
-        return deferSend(o.sendInvitationEmail, o);
-      },
-    }),
-  );
+  // each read. A plugin's `init` may write them: in place (one view per app object), or whole, as the Stripe plugin does
+  // (organization mode, #488: `organizationHooks`, each of its hooks run after the one it finds here). Either stays on
+  // this Auth DO's view, so the app's plugin never gets it.
+  const hooks = viewOf(() => o.organizationHooks, registering);
+  const over: OrganizationOptions = { get organizationHooks() { return hooks(); } };
+  if ("sendInvitationEmail" in o) wrapped(over, "sendInvitationEmail", () => o.sendInvitationEmail, (send) => deferSend(send, o));
+  const rebuilt = organization(overlay(o, over));
   return rebuiltPlugin(p, rebuilt);
 }
 
@@ -496,7 +485,8 @@ const rebuiltPlugin = (p: BetterAuthPlugin, rebuilt: { endpoints: unknown; optio
 
 type DatabaseHooks = NonNullable<BetterAuthOptions["databaseHooks"]>;
 type SessionHooks = NonNullable<DatabaseHooks["session"]>;
-type SessionCreateBefore = NonNullable<NonNullable<SessionHooks["create"]>["before"]>;
+type SessionCreateHooks = NonNullable<SessionHooks["create"]>;
+type SessionCreateBefore = NonNullable<SessionCreateHooks["before"]>;
 
 /**
  * The options at N > 1 (§2.2). The adapter draws tagged ids (`doSqliteAdapter`'s `placement`, the factory's
@@ -517,8 +507,7 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
     throw new Error("auth: Auth shards draw tagged ids (docs/design/auth-sharding.md D-c10): remove advanced.database.generateId (and advanced.generateId) from auth.config.ts");
   }
   const appHooks = out.databaseHooks;
-  const before: SessionCreateBefore = async (session, ctx) => {
-    const app = appHooks?.session?.create?.before;
+  const tagging = (app: SessionCreateBefore | undefined): SessionCreateBefore => async (session, ctx) => {
     let data: Record<string, unknown> = session;
     if (app) {
       const r: unknown = await app(session, ctx);
@@ -527,6 +516,10 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
     }
     return { data: { ...data, ...shards.sessionIds(data.userId) } as typeof session };
   };
+  // One view per app object (`viewOf`): what a plugin's `init` writes to one of them stays. A `before` it writes runs
+  // where the app's did, so the session's ids are still tagged.
+  const create = viewOf<SessionCreateHooks>(() => appHooks?.session?.create, (h) => overlay(h, wrapped<SessionCreateHooks, "before">({}, "before", () => h.before, tagging)));
+  const session = viewOf<SessionHooks>(() => appHooks?.session, (h) => overlay<SessionHooks>(h, { get create() { return create(); } }));
   const plugins = (out.plugins ?? []).map((p) => {
     // API keys carry their owner's shard suffix (D-71); a plugin not built by Ember's `apiKey` is refused there.
     if (p.id === "api-key") return rebuildApiKey(p, (owner) => shards.apiKeySuffix(owner));
@@ -561,14 +554,6 @@ function withShardHooks(out: BetterAuthOptions, shards: ShardHooks): BetterAuthO
   return {
     ...out,
     plugins: [...plugins, tagged],
-    databaseHooks: overlay<DatabaseHooks>(appHooks ?? {}, {
-      get session() {
-        return overlay<SessionHooks>(appHooks?.session ?? {}, {
-          get create() {
-            return overlay<NonNullable<SessionHooks["create"]>>(appHooks?.session?.create ?? {}, { before });
-          },
-        });
-      },
-    }),
+    databaseHooks: overlay<DatabaseHooks>(appHooks ?? {}, { get session() { return session(); } }),
   };
 }

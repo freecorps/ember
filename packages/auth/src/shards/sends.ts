@@ -14,7 +14,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { BetterAuthOptions } from "better-auth";
-import { overlay } from "../overlay.ts";
+import { overlay, viewOf, wrapped } from "../overlay.ts";
 
 /** The open run's send queue (the router's `transaction`): a send called here is queued, not run. */
 export const sendScope = new AsyncLocalStorage<(send: () => Promise<unknown>) => void>();
@@ -58,7 +58,11 @@ export function deferSends(options: BetterAuthOptions): void {
   for (const [section, sub, name] of CORE) {
     const sec = o[section];
     if (!sec) continue;
-    const deferred = (h: Section): Section => overlay(h, { get [name]() { return deferSend(h[name], h); } });
-    o[section] = sub ? overlay(sec, { get [sub]() { const h = sec[sub] as Section | undefined; return h && deferred(h); } }) : deferred(sec);
+    const deferred = (h: Section): Section => overlay(h, name in h ? wrapped<Section, string>({}, name, () => h[name], (send) => deferSend(send, h)) : {});
+    if (!sub) o[section] = deferred(sec);
+    else if (sub in sec) {
+      const view = viewOf(() => sec[sub] as Section | undefined, deferred);
+      o[section] = overlay(sec, { get [sub]() { return sec[sub] && view(); } });
+    }
   }
 }

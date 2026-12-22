@@ -16,7 +16,7 @@
  * the same fake siteverify.
  */
 import { clientIpHeaders } from "./client-ip.ts";
-import { overlay } from "./overlay.ts";
+import { sectionOf } from "./overlay.ts";
 import { authBasePath } from "./types.ts";
 
 /** Worker secret holding the Turnstile secret key. */
@@ -81,7 +81,7 @@ export function turnstileGate(settings: TurnstileSettings | true, options: Turns
   const basePath = authBasePath(options.basePath);
   // The client IP as the Auth DO reads it (`client-ip.ts`): `cf-connecting-ip` unless the config names headers, never
   // the client-chosen `x-forwarded-for` by default (an empty list counts as unset).
-  const ip: TurnstileIpAddressOptions = overlay(options.advanced?.ipAddress ?? {}, {
+  const ip: TurnstileIpAddressOptions = sectionOf(options.advanced?.ipAddress, {
     ipAddressHeaders: clientIpHeaders(options.advanced?.ipAddress?.ipAddressHeaders),
   });
   const endpoints = s.endpoints?.length ? s.endpoints : TURNSTILE_DEFAULT_ENDPOINTS;

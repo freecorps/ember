@@ -611,7 +611,6 @@ export async function cluster(
       arm: async (at) => {
         if (shard.alarmAt === null || at < shard.alarmAt) shard.alarmAt = at;
       },
-      genericDuplicates: false,
       ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
       apply: (msg) => refs!.apply(msg) || mirror!.apply(msg),
       prune: (now) => refs!.prune(now),

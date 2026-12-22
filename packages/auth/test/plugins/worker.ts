@@ -18,6 +18,7 @@ import { shapes } from "./shapes.ts";
 
 export { System } from "@freecorps/ember-runtime";
 export { OrgStripeFourAuth, OrgStripeOneAuth } from "./org-stripe.ts";
+export { InitWritesFourAuth, InitWritesOneAuth } from "./init-writes.ts";
 export { OrgFrozenFourAuth, OrgFrozenOneAuth, OrgGetterFourAuth, OrgGetterOneAuth, OrgInstanceFourAuth, OrgInstanceOneAuth } from "./org-options.ts";
 
 // The sso and genericOAuth plugins reach the IdP with the global fetch, from inside the Auth DO (same isolate); so do
