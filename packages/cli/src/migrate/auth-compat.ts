@@ -5,7 +5,7 @@
 // that has no target, so that the module using it still loads.
 
 export type CompatPart = "getAuthUser" | "safeGetAuthUser" | "getAnyUserById" | "authCopyFindOne" | "authCopyFindPage" | "authFindOne" | "authFindPage" | "authTrigger" | "AuthTriggers" | "AuthDoc" | "AuthUser";
-type Part = CompatPart | "AuthRow" | "AuthWhere" | "authRow" | "authCopy";
+type Part = CompatPart | "AuthRow" | "AuthWhere" | "authRow" | "authCopy" | "assertAdminAnswers";
 
 interface Block {
   needs?: Part[];
@@ -136,21 +136,40 @@ export function authCopyFindPage<M extends keyof AuthCopies & string>(
   return { ...result, page: result.page.map((row) => authRow(row)) as unknown as AuthDoc<M>[] };
 }`,
   },
-  authFindOne: {
-    needs: ["AuthDoc", "AuthWhere"],
+  assertAdminAnswers: {
+    needs: ["AuthWhere"],
     S: ["ActionCtx"],
-    text: `/** One Better Auth row, read by an action (\`ctx.authAdmin\`): never a token, a password or another secret field. */
+    ember: true,
+    text: `/**
+ * Outside \`global:main\`, \`ctx.authAdmin\` looks among the rows of the shard's own organization (or user) only, and
+ * shows part of a user's: a row of another one looks like no row. So there this throws unless \`where\` names the
+ * shard's own.
+ */
+function assertAdminAnswers(ctx: ActionCtx, model: string, where: AuthWhere): void {
+  if (ctx.shard === "global:main") return;
+  const [kind, field] = model === "user" ? ["user", "id"] : ["org", model === "organization" ? "id" : "organizationId"];
+  if (where.some((w) => w.field === field && ctx.shard === \`\${kind}:\${String(w.value)}\`)) return;
+  throw new EmberError("WrongShard", \`auth:\${model}: an action in \${ctx.shard} sees only that shard's own Better Auth rows, and what was asked for is not known to be one of them: run the action on global:main\`);
+}`,
+  },
+  authFindOne: {
+    needs: ["AuthDoc", "AuthWhere", "assertAdminAnswers"],
+    S: ["ActionCtx"],
+    text: `/** One Better Auth row, read by an action (\`ctx.authAdmin\`): never a token, a password or another secret field; null only when no organization has it. */
 export async function authFindOne<M extends keyof ActionCtx["authAdmin"]>(ctx: ActionCtx, model: M, where: AuthWhere): Promise<AuthDoc<M> | null> {
+  if (model === "user") assertAdminAnswers(ctx, model, where);
   const row = await ctx.authAdmin[model].findOne(where);
+  if (!row) assertAdminAnswers(ctx, model, where);
   return row && ({ ...row, _id: row.id } as unknown as AuthDoc<M>);
 }`,
   },
   authFindPage: {
-    needs: ["AuthDoc", "AuthWhere"],
+    needs: ["AuthDoc", "AuthWhere", "assertAdminAnswers"],
     S: ["ActionCtx"],
     text: `/** The first \`numItems\` (at most 999) Better Auth rows that match, read by an action, oldest first. */
 export async function authFindPage<M extends "user" | "session" | "organization" | "member" | "invitation" | "team">(ctx: ActionCtx, model: M, where: AuthWhere, numItems: number): Promise<{ page: AuthDoc<M>[]; isDone: boolean }> {
   if (!Number.isInteger(numItems) || numItems < 1 || numItems > 999) throw new RangeError(\`authFindPage: numItems is \${numItems}, and ctx.authAdmin reads 1 to 999 rows here: page with its own \\\`offset\\\`\`);
+  assertAdminAnswers(ctx, model, where);
   const rows = await ctx.authAdmin[model].findMany(where, { limit: numItems + 1, sortBy: { field: "createdAt" } });
   return { page: rows.slice(0, numItems).map((row) => ({ ...row, _id: row.id }) as unknown as AuthDoc<M>), isDone: rows.length <= numItems };
 }`,
@@ -205,8 +224,8 @@ function userParts(copies: boolean): Record<"AuthUser" | "safeGetAuthUser" | "ge
   const S = ["ActionCtx", "MutationCtx", "QueryCtx"];
   const inAction = `(async () => {
     const identity = await ctx.auth.getUserIdentity();
-    const user = identity && (await ctx.authAdmin.user.findOne([{ field: "id", value: identity.subject }]));
-    return user ? ({ ...user, _id: user.id } as unknown as AuthUser) : undefined;
+    const user = identity && (await authFindOne(ctx, "user", [{ field: "id", value: identity.subject }]));
+    return user ? (user as unknown as AuthUser) : undefined;
   })()`;
   return {
     AuthUser: copies
@@ -227,7 +246,7 @@ const claimsOnly = (user: AuthUser): AuthUser =>
   });`,
         },
     safeGetAuthUser: {
-      needs: ["AuthUser"],
+      needs: ["AuthUser", "authFindOne"],
       S,
       text: copies
         ? either("The signed-in user, or undefined. In queries and mutations: the shard's copy (`ctx.auth.user()`), so in an organization's shard only.", "safeGetAuthUser", "", "AuthUser | undefined", `  const user = ctx.auth.user();\n  return user ? { ...user, _id: user.id } : undefined;`, inAction)
@@ -260,7 +279,7 @@ export function getAnyUserById(ctx: QueryCtx | MutationCtx | ActionCtx, id: stri
   };
 }
 
-const ORDER: Part[] = ["AuthRow", "AuthDoc", "AuthUser", "AuthWhere", "authRow", "authCopy", "authCopyFindOne", "authCopyFindPage", "safeGetAuthUser", "getAuthUser", "authFindOne", "authFindPage", "getAnyUserById", "AuthTriggers", "authTrigger"];
+const ORDER: Part[] = ["AuthRow", "AuthDoc", "AuthUser", "AuthWhere", "authRow", "authCopy", "authCopyFindOne", "authCopyFindPage", "safeGetAuthUser", "getAuthUser", "assertAdminAnswers", "authFindOne", "authFindPage", "getAnyUserById", "AuthTriggers", "authTrigger"];
 
 /** `authCompat.ts` with `parts` and what they need. `copies`: the organization shards have `auth:*` tables. */
 export function compatFile(parts: Iterable<CompatPart>, copies: boolean, errorsModule: string): string {

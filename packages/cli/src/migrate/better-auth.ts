@@ -1419,7 +1419,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       rw.e.rearrange(c.call.getStart(rw.sf), c.call.end, [...parts, ")"]);
       rw.count(`adapter.${c.op} in an action → ctx.authAdmin`);
     });
-    this.find(c.call, "review", "auth-read", `\`${this.label(c)}\` became \`ctx.authAdmin.${model}.${c.op}\`: it reads with the authority of the shard the action runs in (\`global:main\` reads any row; an organization's shard its own organization's, and refuses the rest with an error), and never answers a secret field${items && !ts.isNumericLiteral(skipOuter(items)) ? ". It takes at most 999 rows a call and throws for more" : ""}${c.op === "findOne" ? this.several(model, where) : ""}`);
+    this.find(c.call, "review", "auth-read", `\`${this.label(c)}\` became \`ctx.authAdmin.${model}.${c.op}\`: it reads with the authority of the shard the action runs in: \`global:main\`, where a converted function runs by default, reads any row; in an organization's shard it throws (\`WrongShard\`) unless it can answer from that organization's rows. It never answers a secret field${items && !ts.isNumericLiteral(skipOuter(items)) ? ". It takes at most 999 rows a call and throws for more" : ""}${c.op === "findOne" ? this.several(model, where) : ""}`);
     return undefined;
   }
 

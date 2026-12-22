@@ -109,6 +109,22 @@ describe("the fixture app: a local install with organizations", () => {
     expect(page).toMatchObject({ page: [{ _id: "m1", userId: "u1" }], isDone: false });
     expect(page.page[0]).not.toHaveProperty("_creationTime");
   });
+
+  it("its action helpers never take another organization's row for no row", async () => {
+    const m = (await import(pathToFileURL(join(out, "authCompat.ts")).href)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    // What ctx.authAdmin answers: outside global:main, only of the shard's own organization, and null for the rest.
+    const ctx = (shard: string, row: unknown = null) => ({ shard, runAction: () => {}, auth: { getUserIdentity: async () => ({ subject: "u1" }) }, authAdmin: { user: { findOne: async () => row }, member: { findOne: async () => row }, organization: { findOne: async () => row } } });
+    const id = (value: string, field = "id") => [{ field, value }];
+    expect(await m.authFindOne!(ctx("global:main"), "member", id("m9"))).toBeNull();
+    await expect(m.authFindOne!(ctx("org:acme"), "member", id("m9"))).rejects.toMatchObject({ code: "WrongShard" });
+    await expect(m.authFindOne!(ctx("org:acme"), "organization", id("other"))).rejects.toMatchObject({ code: "WrongShard" });
+    expect(await m.authFindOne!(ctx("org:acme"), "member", [...id("m9"), ...id("acme", "organizationId")])).toBeNull();
+    expect(await m.authFindOne!(ctx("org:acme", { id: "m1" }), "member", id("m1"))).toEqual({ id: "m1", _id: "m1" });
+    // An organization's shard gets part of a user's row: a field like `banned` would be missing, not false.
+    await expect(m.authFindOne!(ctx("org:acme", { id: "u1" }), "user", id("u1"))).rejects.toMatchObject({ code: "WrongShard" });
+    await expect(m.getAuthUser!(ctx("org:acme", { id: "u1" }))).rejects.toMatchObject({ code: "WrongShard" });
+    expect(await m.getAuthUser!(ctx("global:main", { id: "u1" }))).toEqual({ id: "u1", _id: "u1" });
+  });
 });
 
 it("takes Better Auth's plugins from Ember's entry, which has every name of theirs", async () => {

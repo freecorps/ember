@@ -104,8 +104,8 @@ export function safeGetAuthUser(ctx: QueryCtx | MutationCtx | ActionCtx): AuthUs
 export function safeGetAuthUser(ctx: QueryCtx | MutationCtx | ActionCtx): AuthUser | undefined | Promise<AuthUser | undefined> {
   if ("runAction" in ctx) return (async () => {
     const identity = await ctx.auth.getUserIdentity();
-    const user = identity && (await ctx.authAdmin.user.findOne([{ field: "id", value: identity.subject }]));
-    return user ? ({ ...user, _id: user.id } as unknown as AuthUser) : undefined;
+    const user = identity && (await authFindOne(ctx, "user", [{ field: "id", value: identity.subject }]));
+    return user ? (user as unknown as AuthUser) : undefined;
   })();
   const user = ctx.auth.user();
   return user ? { ...user, _id: user.id } : undefined;
@@ -124,8 +124,22 @@ function signedIn(user: AuthUser | undefined): AuthUser {
   return user;
 }
 
-/** One Better Auth row, read by an action (`ctx.authAdmin`): never a token, a password or another secret field. */
+/**
+ * Outside `global:main`, `ctx.authAdmin` looks among the rows of the shard's own organization (or user) only, and
+ * shows part of a user's: a row of another one looks like no row. So there this throws unless `where` names the
+ * shard's own.
+ */
+function assertAdminAnswers(ctx: ActionCtx, model: string, where: AuthWhere): void {
+  if (ctx.shard === "global:main") return;
+  const [kind, field] = model === "user" ? ["user", "id"] : ["org", model === "organization" ? "id" : "organizationId"];
+  if (where.some((w) => w.field === field && ctx.shard === `${kind}:${String(w.value)}`)) return;
+  throw new EmberError("WrongShard", `auth:${model}: an action in ${ctx.shard} sees only that shard's own Better Auth rows, and what was asked for is not known to be one of them: run the action on global:main`);
+}
+
+/** One Better Auth row, read by an action (`ctx.authAdmin`): never a token, a password or another secret field; null only when no organization has it. */
 export async function authFindOne<M extends keyof ActionCtx["authAdmin"]>(ctx: ActionCtx, model: M, where: AuthWhere): Promise<AuthDoc<M> | null> {
+  if (model === "user") assertAdminAnswers(ctx, model, where);
   const row = await ctx.authAdmin[model].findOne(where);
+  if (!row) assertAdminAnswers(ctx, model, where);
   return row && ({ ...row, _id: row.id } as unknown as AuthDoc<M>);
 }
