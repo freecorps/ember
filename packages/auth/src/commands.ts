@@ -115,7 +115,7 @@ export const READ_BYTES_MAX = 8 * 1024 * 1024;
  * What a read fails with whenever it runs again: a statement past one of SQLite's limits, or rows larger than an RPC between
  * Auth shards. By message: the code of the first, `SQLITE_ERROR`, is SQLite's for anything else too, which stays a `retry`.
  */
-const READ_REFUSED = /too many SQL variables|Expression tree is too large|LIKE or GLOB pattern too complex|string or blob too big|limited to 32MiB/;
+const READ_REFUSED = /too many SQL variables|Expression tree is too large|LIKE or GLOB pattern too complex|string or blob too big|statement too long|limited to 32MiB/;
 /**
  * The models a command may write (§7.1, decision 18): an allowlist, so a plugin's table that carries credentials
  * (`account`, `verification`, `twoFactor`, `jwks`, `passkey`, `apikey`, `deviceCode`, one not written yet) is refused
