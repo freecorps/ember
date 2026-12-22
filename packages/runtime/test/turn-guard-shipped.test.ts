@@ -9,6 +9,7 @@ import { CUT_TEST_FLAG } from "../src/cut-test.ts";
 import { forgetVerifiedInIsolate, type Shard } from "../src/shard.ts";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { api, connect, hello, shardStub, sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
 
 const OPEN = {
   "its own row": "INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1",
@@ -537,6 +538,71 @@ describe("a commit the platform refuses", () => {
     expect(body.ok).toBe(false);
     expect(body.error.message).toBe("the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; the call may have run if it had finished before");
     expect(await list(shard)).toEqual(["kept"]);
+  });
+
+  /** An admin (or storage) request's answer, and what every route owes the caller of a refused commit: 503, retry. */
+  const post = async (path: string, body: unknown, raw?: string) => {
+    const res = await SELF.fetch(`http://ember${path}`, { method: "POST", headers: { authorization: "Bearer admin-secret", "content-type": "application/json" }, body: raw ?? JSON.stringify(body) });
+    return { status: res.status, retryAfter: res.headers.get("retry-after"), body: (await res.json()) as { ok: boolean; value?: unknown; error?: { code: string; message: string } } };
+  };
+  const RESET = "was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved";
+  const refusedAnswer = { status: 503, retryAfter: "1", body: { ok: false, error: { code: "unavailable", message: `the shard ${RESET}: retry` } } };
+
+  // The admin routes have no answer of their own for what a shard's RPC throws: it leaves them for the Worker's `failed`,
+  // but for the routes of the next test. These stand for the others, each really refused by workerd.
+  for (const [name, path, body, raw] of [
+    ["import/batch", "import/batch", (shard: string, id: string) => ({ shard, table: "messages", deletes: [id] })],
+    ["data/insert", "data/insert", (shard: string) => ({ shard, table: "messages", doc: { channel: "g", body: "lost" } })],
+    ["jobs/run", "jobs/run", (shard: string) => ({ shard, fn: "messages:send", args: { channel: "g", body: "lost" } })],
+    ["run", "run", (shard: string) => ({ shard, fn: "messages:send", args: { channel: "g", body: "lost" } })],
+    ["files/upload", "files/upload", () => null, "bytes"],
+  ] as Array<[string, string, (shard: string, id: string) => unknown, string?]>) {
+    it(`POST /api/_ember/${name} answers 503 and retry, not an internal error`, async () => {
+      const shard = `guard:refused-${name.replace("/", "-")}`;
+      expect((await send(shard, "kept")).body.ok).toBe(true);
+      const [doc] = (await api("query", { fn: "messages:list", args: { channel: "g" }, shard })).body.value as Array<{ _id: string }>;
+      expect((await post("/api/_ember/import/begin", { shard, tables: ["messages"] })).body).toMatchObject({ ok: true });
+      await breakNext(shard);
+      const url = `/api/_ember/${path}${raw === undefined ? "" : `?shard=${shard}`}`;
+      expect(await post(url, body(shard, doc!._id), raw)).toEqual(refusedAnswer);
+      expect(await list(shard)).toEqual(["kept"]);
+      // The same request again, as told.
+      expect((await post(url, body(shard, doc!._id), raw)).body).toMatchObject({ ok: true });
+    });
+  }
+
+  it("the routes that answer a shard's throw themselves leave this one to the Worker; a restore says it may be scheduled", async () => {
+    // The platform's error as a stub throws it, with no mark; also as a throw of the object's own code would come.
+    const refusal = (remote: boolean) => Object.assign(new Error("Durable Object was reset because the following constraints were violated: FOREIGN KEY constraint failed"), remote ? { remote: true } : {});
+    const shard = "guard:refused-own-catch";
+    const proto = await inside(shard, (i) => Object.getPrototypeOf(i) as Record<string, unknown>);
+    const kept = { replicas: config.replicas, restorePrepare: proto.restorePrepare, inspect: proto.inspect, fileUploadTarget: proto.fileUploadTarget, fileFail: proto.fileFail };
+    try {
+      for (const remote of [false, true]) {
+        const refuse = () => Promise.reject(refusal(remote));
+        Object.assign(proto, { restorePrepare: refuse, inspect: refuse, fileFail: refuse });
+        config.replicas = { tables: [], sources: { "global:main": () => ({ replicaStatus: refuse, replicaResync: refuse, replicaMigration: refuse }) } } as unknown as NonNullable<typeof config.replicas>;
+        const get = async (path: string) => {
+          const res = await SELF.fetch(`http://ember/api/_ember/${path}`, { headers: { authorization: "Bearer admin-secret" } });
+          return { status: res.status, retryAfter: res.headers.get("retry-after"), body: await res.json() };
+        };
+        for (const path of [`inspect?shard=${shard}`, "replicas", "replicas/migration"]) expect([path, await get(path)]).toEqual([path, refusedAnswer]);
+        expect(await post("/api/_ember/replicas/resync", { all: true })).toEqual(refusedAnswer);
+
+        const ticket = (await api("mutation", { fn: "files:generate", args: { size: 6_000_000, multipart: true, contentType: "text/plain" }, shard })).body.value as { storageId: string; token: string };
+        const upload = { shard, storageId: ticket.storageId, token: ticket.token };
+        const created = (await post("/api/storage/multipart", { ...upload, op: "create" })).body as unknown as { uploadId: string };
+        expect(await post("/api/storage/multipart", { ...upload, op: "abort", uploadId: created.uploadId })).toEqual(refusedAnswer);
+
+        const r = await post("/api/_ember/restore", { shard, bookmark: `0000000a-0000000b-0000000c-${"a".repeat(32)}` });
+        expect(r).toMatchObject({ status: 503, retryAfter: null, body: { ok: false, error: { code: "unavailable" } } });
+        expect(r.body.error!.message).toBe(`${shard} ${RESET}; the restore may have been scheduled before: look at GET /api/_ember/status before asking again`);
+      }
+    } finally {
+      const { replicas, ...methods } = kept;
+      Object.assign(proto, methods);
+      config.replicas = replicas;
+    }
   });
 
   it("a migration it undoes is not remembered as done: the next boot in the same isolate migrates", async () => {

@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, type WorkerBuild } from "./build.ts";
 import { codegen } from "./codegen/index.ts";
+import { authTodosLeftWarning } from "./auth-todo.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
 import { CONFIG_FILE, DirectoryLayoutError, loadProject, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
 import { devDirectory, devDirectoryMismatch, type DevDirectory } from "./dev-directory.ts";
@@ -66,6 +67,8 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     const gen = await codegen(p, { oracle });
     for (const w of gen.warnings) log(`warning: ${w}`);
     const build = await buildWorker(p, { outDir, loaded: gen.loaded, context: buildContext });
+    // (With one codegen did reach, its warnings already say that nothing deploys.)
+    if (build.authTodosLeft && !build.authTodos) log(`warning: ${authTodosLeftWarning(build.authTodosLeft)}`);
     // `.due()` on a runtime that does not deliver due rows (#247): refused, like the deploy.
     const dueProblem = dueRuntimeProblem(gen.manifest.schema as { tables?: Record<string, unknown> }, build.dueIndexes);
     if (dueProblem) throw new Error(dueProblem);

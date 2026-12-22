@@ -237,6 +237,11 @@ migrated, and that secret fields are hidden.
   when built (`Stripe.createFetchHttpClient()`) gets the bound when built in `auth.config.ts` after importing
   `defineAuth`; built in a module evaluated earlier, give it `(input, init) => fetch(input, init)`. Only Better Auth's
   calls in the `Auth` object are affected, not your actions or the rest of the Worker.
+- `todo("emailAndPassword (auth.ts:12)")` stands for an option still to write (`ember migrate convex` leaves them).
+  `ember codegen` warns about them and goes on, and `ember deploy` refuses while one is left, inside a callback too. In
+  place of an option it throws as the file loads, so auth answers 500. Inside a callback it throws when Better Auth calls
+  it, which does not close what the callback guards: an `after` hook runs once the user is stored, and the error of a
+  `sendVerificationEmail` is only logged. `todo("…", "plugin")` takes the place of an element of `plugins`.
 - Turnstile on sign-up / sign-in: `ember.json` `auth.turnstile`. Rotating keys: `ember keys rotate`.
 
 Contracts: [`docs/design/contracts.md`](https://github.com/freecorps/ember/blob/main/docs/design/contracts.md):

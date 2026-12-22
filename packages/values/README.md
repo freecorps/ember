@@ -36,7 +36,9 @@ decodeJson(encodeJson({ seq: 1n }));            // bigint and bytes survive: {"s
   `unsafeAny` (typed `any`). Refinements: strings `min`, `max`, `nonempty`, `email`, `url`, `uuid`, `regex`; numbers
   `int`, `min`, `max`, `positive`, `nonnegative`; arrays `min`, `max`, `nonempty`; objects `pick`, `omit`, `partial`,
   `extend`. Every validator has `describe(text)`, `validate(value)` and, for function arguments, `default(value)`.
-  Validators implement Standard Schema v1.
+  Validators implement Standard Schema v1. They describe themselves as Convex's do: `kind` (`"file"` for `v.file()`),
+  `isOptional` (`"required"` or `"optional"`), and `fields`, `members`, `element`, `key`, `value`, `tableName` by kind;
+  `Validator<any, any, any>` narrows on `kind`.
 - **Types**: `Infer<V>`, `InferInput<V>`, `GenericId<"table">`, `FileId`, `FunctionReference` and friends.
 - **Pagination**: `paginationOptsValidator` (`{ numItems, cursor, endCursor? }`) and `paginationResultValidator(item)`.
 - **Shapes and validation**: `Shape`, `validate(shape, value)`, `validatorFromShape`, `withDefaults`, `shapeAtPath`.

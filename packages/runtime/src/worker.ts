@@ -19,7 +19,7 @@ import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { installModuleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
-import { READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
+import { isRefusedCommit, READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -134,15 +134,19 @@ class PlatformFailure extends Error {
   }
 }
 
-/** Whether a Durable Object stub marked `e` as worth retrying (Cloudflare sets `retryable` / `overloaded` on them). */
+/**
+ * Whether what a Durable Object stub threw is worth retrying: Cloudflare marked it (`retryable` / `overloaded`), or it
+ * is a commit the transaction guard had refused, which Cloudflare does not mark (turn-guard.ts, #493).
+ */
 const retryableThrow = (e: unknown): boolean => {
+  if (isRefusedCommit(e)) return true;
   const x = e as { retryable?: unknown; overloaded?: unknown } | null;
   return typeof x === "object" && x !== null && (x.retryable === true || x.overloaded === true);
 };
 
 /**
  * What an exception out of a Durable Object stub's RPC is: `unavailable` (503, retry) when the platform raised it (the
- * stub marked it retryable or overloaded, or it did not come from the object's own code: no `remote`), `internal`
+ * stub marked it retryable or overloaded, it is a refused commit, or it did not come from the object's own code: no `remote`), `internal`
  * (500) when the object's own code threw it without such a mark (a bug or a deliberate refusal: retrying cannot help).
  */
 const stubFailure = (e: unknown): "unavailable" | "internal" => (retryableThrow(e) || (e as { remote?: unknown } | null)?.remote !== true ? "unavailable" : "internal");
@@ -465,8 +469,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
    * What `fetch` answers for an exception that reached it. A `PlatformFailure` (#424): 503 with `Retry-After`,
    * `auth_unavailable` or `unavailable`, or 500 `internal` for a stub's permanent failure (`stubFailure`), told to
    * `onError` with the platform's message and stack (the caller gets a fixed message). Anything else escaped by
-   * mistake (defence in depth: never Cloudflare's bare 1101): 503 `unavailable` when the stub marked it retryable or
-   * overloaded, else 500 `internal`; told to `onError` as the request's (`kind: "http"`). The log names the call (method
+   * mistake (defence in depth: never Cloudflare's bare 1101): 503 `unavailable` when it is worth retrying
+   * (`retryableThrow`), else 500 `internal`; told to `onError` as the request's (`kind: "http"`). The log names the call (method
    * and path, the shard), never the URL's query.
    */
   const failed = (request: Request, env: EmberEnv, ctx: ExecutionContext, e: unknown): Response => {

@@ -214,3 +214,9 @@ export function refusedCommit(message: string): string | null {
     ? "was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved"
     : null;
 }
+
+/** Whether a stub threw `refusedCommit`'s error. The platform does not mark it `retryable`, though the call may be sent again. */
+export function isRefusedCommit(e: unknown): boolean {
+  const message = (e as { message?: unknown } | null | undefined)?.message;
+  return typeof message === "string" && refusedCommit(message) !== null;
+}
