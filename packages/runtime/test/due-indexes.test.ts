@@ -5,7 +5,7 @@
 // its own time as a fresh invocation, and with none synced the platform retries (`isRetry`). The `due` Vitest project
 // builds with `__EMBER_DUE_TEST__`, which only turns the seams of `dueTest` (src/due.ts) on.
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   action,
   anyComponents as components,
@@ -1567,7 +1567,10 @@ describe("operations", () => {
   });
 
   describe("`ember dev`'s terminal", () => {
-    const dev = (shard: string) => inside(shard, (inst) => void ((inst as unknown as { env: Record<string, unknown> }).env.EMBER_DEV_PERF = "1"));
+    // The isolate's shards share one `env`: what a test turns on, it turns off.
+    let shared: Record<string, unknown> | undefined;
+    const dev = (shard: string) => inside(shard, (inst) => void ((shared = (inst as unknown as { env: Record<string, unknown> }).env).EMBER_DEV_PERF = "1"));
+    afterEach(() => void delete shared?.EMBER_DEV_PERF);
     const warned = vi.spyOn(console, "warn");
     const lines = () => warned.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("due index "));
     beforeEach(() => void warned.mockClear());
