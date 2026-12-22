@@ -77,7 +77,11 @@ export const RENAMED: Record<string, string> = {
 };
 
 /** Validator types Ember keeps in `@freecorps/ember-values` (a dependency of `@freecorps/ember-server`). */
-export const VALUES_ONLY = new Set(["Validator", "PropertyValidators", "ObjectType", "GenericValidator", "ObjectValidator", "JSONValue"]);
+export const VALUES_ONLY = new Set([
+  "Validator", "PropertyValidators", "ObjectType", "GenericValidator", "ObjectValidator", "JSONValue",
+  // One per kind, with Convex's type parameters (#245).
+  "VId", "VFloat64", "VInt64", "VBoolean", "VBytes", "VString", "VNull", "VAny", "VObject", "VLiteral", "VArray", "VRecord", "VUnion", "VOptional",
+]);
 
 /** Notes for renamed names whose shape differs. */
 export const RENAME_NOTES: Record<string, string> = {
