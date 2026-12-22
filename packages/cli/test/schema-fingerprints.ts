@@ -20,6 +20,7 @@ const isSchema = (x: unknown): x is AnySchema => typeof x === "object" && x !== 
  */
 async function exampleSchema(app: string): Promise<unknown> {
   const dir = new URL(`./.tmp/fingerprints-${app}-${process.pid}/`, import.meta.url);
+  rmSync(dir, { recursive: true, force: true }); // what a killed run with the same pid left
   try {
     cpSync(new URL(`../../../examples/${app}/ember/`, import.meta.url), dir, { recursive: true, filter: (f) => basename(f) !== "_generated" });
     mkdirSync(new URL("_generated/", dir));
