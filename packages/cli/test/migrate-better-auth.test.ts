@@ -533,6 +533,11 @@ describe("the name Better Auth's component is installed as", () => {
     ["an imported constant", "betterAuth, { name: LOGIN }", 'import { LOGIN } from "./names";\n'],
     ["a variable that may change", "betterAuth, { name: login }", 'let login = "login";\n'],
     ["options that change", "betterAuth, options", 'const options = { name: "betterAuth" };\noptions.name = "login";\n'],
+    ["options changed through an alias", "betterAuth, options", 'const options = { name: "betterAuth" };\nconst same = options;\nsame.name = "login";\n'],
+    ["options read through an alias", "betterAuth, same", 'const options = { name: "betterAuth" };\nconst same = options;\n'],
+    ["exported options", "betterAuth, options", 'export const options = { name: "betterAuth" };\n'],
+    ["options exported by a list", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport { options };\n'],
+    ["options held by another object", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport const all = [options];\n'],
     ["a call", 'betterAuth, { name: ["lo", "gin"].join("") }', ""],
     ["a spread after it", 'betterAuth, { name: "betterAuth", ...other }', 'const other = { name: "login" };\n'],
   ])("negative: %s is a manual item, and no name is guessed", (_, args, before) => {

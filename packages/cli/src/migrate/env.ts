@@ -88,30 +88,36 @@ export function readConvexAppConfig(fileName: string, text: string): ConvexAppCo
   return out;
 }
 
-/** What an expression holds, through the file's own constants: the expression itself where it is not one of them. */
+/**
+ * What an expression holds, through the file's own constants: the expression itself where it is not one of them. An
+ * object may change through any other reference to it (an alias, an export, a write to it), so one held by a constant is
+ * read only when the constant's one use is as an argument of `.use(…)`.
+ */
 function constants(sf: ts.SourceFile): (e: ts.Expression) => ts.Expression {
   const made = new Map<string, ts.Expression | null>();
-  /** Names used for more than their value (`opts.name = "x"`, `fill(opts)`): what they hold may change. */
-  const touched = new Set<string>();
+  const uses = new Map<string, ts.Identifier[]>();
   const visit = (n: ts.Node): void => {
     if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n)) && ts.isIdentifier(n.name)) {
       const init = ts.isVariableDeclaration(n) && n.parent.flags & ts.NodeFlags.Const ? n.initializer : undefined;
       made.set(n.name.text, init && !made.has(n.name.text) ? init : null);
-    } else if (ts.isIdentifier(n)) {
-      const p = n.parent;
-      const given = ts.isCallExpression(p) && p.arguments.includes(n) && ts.isPropertyAccessExpression(p.expression) && p.expression.name.text === "use";
-      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p) || ts.isCallExpression(p)) && !given) touched.add(n.text);
-    }
+    } else if (ts.isIdentifier(n)) uses.set(n.text, [...(uses.get(n.text) ?? []), n]);
     ts.forEachChild(n, visit);
   };
   visit(sf);
+  /** `const o = {…}`, not exported, whose name appears once more: `app.use(component, o)`. */
+  const onlyUsed = (init: ts.Expression, name: string): boolean => {
+    const st = init.parent.parent?.parent;
+    const [, use, more] = uses.get(name) ?? []; // (the first is the declaration's own name)
+    const call = use?.parent;
+    return !more && !!st && ts.isVariableStatement(st) && !st.modifiers?.length && !!call && ts.isCallExpression(call) && call.arguments.includes(use!) && ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "use";
+  };
   return (e) => {
     let x = skipOuter(e);
     for (let i = 0; i < 10 && ts.isIdentifier(x); i++) {
       const init = made.get(x.text);
       if (!init) break;
       const value = skipOuter(init);
-      if (ts.isObjectLiteralExpression(value) && touched.has(x.text)) break;
+      if (ts.isObjectLiteralExpression(value) && !onlyUsed(init, x.text)) break;
       x = value;
     }
     return x;
