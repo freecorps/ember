@@ -23,6 +23,7 @@ Run on 2026-11-04, between 16:35 and 17:20 UTC, against account `<ACCOUNT_ID>`, 
 | X1 | One DO, 3 row writes/mutation: **~1.1–2.2k msgs/s with 1 mutation per WS message** (saturates; ack p50 rises to ~1 s at 2,000 in flight). **Batching 10/txn: 6.7–10.5k mut/s. Batching 100/txn: 32.5k mut/s.** CPU (GraphQL analytics): **~166 µs per single-mutation message**, **~17–20 µs per mutation** inside a batch, so ~120–150 µs is fixed per event. | `evidence/x1-*` | Group commit (many mutations per event / per `transactionSync`) is a ~15× throughput lever. Design the shard runtime to coalesce queued mutations per turn. |
 | X2 | `await ctx.storage.sync()` after a write: **32–34 ms (p50) in MIA, 22 ms in EWR**. Client RTT: mutation − query = **~30 ms** p50 (178 vs 148). WS mutation vs WS ping without write: 167 vs 133 ms = **~33 ms**. | `evidence/r8-http.json`, `r8-ws-cold.json` | The output gate adds ~30 ms to every acknowledged write. Every round trip pays it unless acks are optimistic. |
 | R20 | (2026-12-21, #247) **A failed alarm invocation keeps the alarm it set and made durable**, after a throw, a CPU kill and a memory kill: it fires at its time with `retryCount` 0 and **replaces the platform's retry**. Unsynced, a kill loses it (and the marker). The platform retries a failed invocation that set nothing 6 times (delays doubling from ~2 s after a throw, ~6 s after a kill), then drops the alarm. In an alarm turn, marker + `setAlarm` + `sync()` p50 **78 ms** (from a request: meta-only `sync()` 15 ms, with the `setAlarm` 103 ms; the alarm write is the cost), re-fire after a re-arm at `Date.now()` p50 94 ms: **~190 ms per turn** plus handlers. | [`due-alarm-r20.md`](due-alarm-r20.md), `evidence/due-alarm-r20*` | Due indexes' marker + fallback alarm stand (§4.4); one turn ≈ 190 ms + handlers, 10,000 rows at `batch: 100` ≥ 19 s (the alarm floor) + handler time (§4.3). |
+| R21 | (2026-12-22, #247) Due indexes as shipped, deployed with the CLI. **10,000 rows due at once: each delivered once, 100 turns, 19.8 s** (199 ms per turn). Parking, a CPU kill, a job-tied lease and the deploy's arm walk did what the design says. **A memory kill did not: two healthy rows of the killed batch were never delivered.** Cause inferred, not shown: the shard's state fits a killed mutation whose first writes stayed. | `due-shipped-r21.md`, `evidence/due-shipped-r21*` | Due indexes stand for everything but a memory kill. Its cause is open: R22, a minimal reproduction without Ember. |
 
 ---
 
@@ -236,6 +237,18 @@ run), every case, the numbers and the consequences are in [`due-alarm-r20.md`](d
   invocation that dies with no alarm set gets a fresh budget of retries; a memory kill with no alarm set. The memory
   kill is inferred (an allocation loop and a new instance), not reported by the platform.
 
+## R21: due indexes as shipped (#247)
+
+Full plan and results: [`due-shipped-r21.md`](due-shipped-r21.md). A small app deployed with `ember deploy`'s own code, one
+run, one failed rule:
+
+- **Passed:** exactly-once delivery of 10,000 rows in 19.8 s; a row left due parks after 5 deliveries, and nothing fires in
+  the 5 minutes after; a handler over the CPU limit parks alone; a 33 s job-tied lease is not delivered again; an idle shard
+  with rows already due starts through the deploy's arm walk.
+- **Failed:** a handler over the memory limit parks, but two healthy rows of its batch were never delivered. The cause
+  is inferred, not shown: the state left behind fits a killed mutation whose first writes stayed.
+- **Not run:** a `null` alarm on a shard with nothing due after two idle hours.
+
 ## Implications to fold into PLAN.md
 
 1. **Deploy (§11, §18 R1/R2).**
@@ -268,7 +281,8 @@ run), every case, the numbers and the consequences are in [`due-alarm-r20.md`](d
 ## Resources created and deleted
 
 (For the 2026-11-04 run. Later runs list their own: R20's in [`due-alarm-r20.md`](due-alarm-r20.md), one Worker and its
-DO namespace, deleted and verified.)
+DO namespace; R21's in [`due-shipped-r21.md`](due-shipped-r21.md), one Worker, its two DO namespaces, a queue and a D1
+database; all deleted and verified.)
 
 The cleanup script `scripts/cleanup.mjs` wrote its log to `evidence/cleanup.txt`.
 

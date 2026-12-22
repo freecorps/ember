@@ -28,7 +28,7 @@ import {
   type MutationCtx,
 } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
-import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection, type DueListed, type DueParkedPage } from "../src/due.ts";
+import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_NEXT_LINE_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection, type DueListed, type DueParkedPage } from "../src/due.ts";
 import { createEmberWorker, Shard, type EmberConfig } from "../src/index.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
@@ -231,7 +231,7 @@ const of = (fn: string) => calls.filter((c) => c.fn === fn);
 const count = (id: string) => calls.filter((c) => c.ids.includes(id)).length;
 
 /** The shard's `DueIndexes`, for the tests that stub one method of an instance (gone with the next restart). */
-const dueOf = (inst: Shard) => (inst as unknown as { due: { onChanges(c: unknown): void; candidates(now: number): number[] } }).due;
+const dueOf = (inst: Shard) => (inst as unknown as { due: { onChanges(c: unknown): void; candidates(now: number): number[]; resetStore(): void } }).due;
 /** Stops the shard from arming for its due rows until its next restart: a test writes a backlog, then `restart`s. */
 const hold = (shard: string) => inside(shard, (inst) => void (dueOf(inst).candidates = () => []));
 /** No hourly tick, and no alarm stored for it (a boot leaves an alarm it knows nothing about). */
@@ -1619,9 +1619,17 @@ describe("operations", () => {
     const dev = (shard: string) => inside(shard, (inst) => void ((shared = (inst as unknown as { env: Record<string, unknown> }).env).EMBER_DEV_PERF = "1"));
     afterEach(() => void delete shared?.EMBER_DEV_PERF);
     const warned = vi.spyOn(console, "warn");
+    const logged = vi.spyOn(console, "log");
     const lines = () => warned.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("due index "));
-    beforeEach(() => void warned.mockClear());
-    afterAll(() => warned.mockRestore());
+    const nextLines = () => logged.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("due index "));
+    beforeEach(() => {
+      warned.mockClear();
+      logged.mockClear();
+    });
+    afterAll(() => {
+      warned.mockRestore();
+      logged.mockRestore();
+    });
 
     it("one line when rows park, with the handler's error", async () => {
       const shard = "due:ops-dev-park";
@@ -1647,7 +1655,8 @@ describe("operations", () => {
       await rows(shard, "plain");
       await dev(shard);
       let n = 0;
-      on.sessions = (ctx, ids) => (++n < 14 ? ids.forEach((id) => ctx.db.patch(id, { expiresAt: Date.now() + 1 })) : take.sessions!(ctx, ids, 0));
+      // Far enough ahead that the post-check never finds it due (it would be charged as left due, and park).
+      on.sessions = (ctx, ids) => (++n < 14 ? ids.forEach((id) => ctx.db.patch(id, { expiresAt: Date.now() + 100 })) : take.sessions!(ctx, ids, 0));
       const [id] = await put(shard, "sessions", [{ expiresAt: 1 }]);
       await until("the last delivery", () => n >= 14, 20_000);
       expect(lines()).toEqual([expect.stringContaining(`t:sessions got row ${id} more than 10 times in a minute`)]);
@@ -1681,7 +1690,109 @@ describe("operations", () => {
 
     it("nothing outside `ember dev`", async () => {
       await park("due:ops-prod", 1);
-      expect(lines()).toEqual([]);
+      await put("due:ops-prod", "sessions", [{ expiresAt: Date.now() + 3_600_000 }]);
+      await restart("due:ops-prod");
+      await rows("due:ops-prod", "sessions");
+      expect(await inspectDue("due:ops-prod", "sessions")).toMatchObject({ next: expect.any(Number) as number }); // It has a time to say.
+      expect([...lines(), ...nextLines()]).toEqual([]);
+    });
+
+    describe("a binding's next time", () => {
+      const HOUR = 3_600_000;
+      /** What the lines say: the shard, the index and the time. */
+      const said = () => nextLines().map((l) => /^ember: (\S+): due index (\S+): next due (\S+)( \(in \d+ (?:s|min|h|d)\))?$/.exec(l)!.slice(1, 4));
+      const iso = (t: number) => new Date(t).toISOString();
+      /** As if the last line were older than `DUE_NEXT_LINE_MS`. */
+      const free = (shard: string) => inside(shard, (inst) => (dueOf(inst) as unknown as { told: Map<unknown, { printed: number }> }).told.forEach((t) => (t.printed = -Infinity)));
+
+      it("printed when it appears and when it moves earlier; not when it moves later, nor again for another row", async () => {
+        const shard = "due:ops-dev-next";
+        await rows(shard, "plain");
+        await dev(shard);
+        const t = Date.now();
+        const [first] = await put(shard, "sessions", [{ expiresAt: t + 2 * HOUR }]);
+        expect(said()).toEqual([[shard, "sessions.by_expiresAt", iso(t + 2 * HOUR)]]);
+        expect(nextLines()[0]).toMatch(/\(in 2 h\)$/);
+        await put(shard, "sessions", [{ expiresAt: t + 3 * HOUR }]); // Later than the next one.
+        await put(shard, "plain", [{ n: 1 }]);
+        await free(shard);
+        await patch(shard, first!, { expiresAt: null }); // The next one is 3 h away: later, so nothing is said.
+        expect(said()).toHaveLength(1);
+        // Another binding has its own line and its own limit.
+        await put(shard, "solo", [{ at: t + 5 * 60_000 }]);
+        expect(said().slice(1)).toEqual([[shard, "solo.by_at", iso(t + 5 * 60_000)]]);
+        // Earlier than 3 h: said. Then three more within 5 s are held back, and only the last of them is printed.
+        const t1 = Date.now();
+        for (const h of [2.5, 2, 1.5, 1]) await put(shard, "sessions", [{ expiresAt: t + h * HOUR }]);
+        expect(said().slice(2)).toEqual([[shard, "sessions.by_expiresAt", iso(t + 2.5 * HOUR)]]);
+        await until("the line held back", () => said().length === 4, 10_000);
+        expect(said()[3]).toEqual([shard, "sessions.by_expiresAt", iso(t + HOUR)]);
+        expect(Date.now() - t1).toBeGreaterThanOrEqual(DUE_NEXT_LINE_MS - 50);
+      });
+
+      it("a restore or an import drops the time it knew and the line held back, and keeps the limit", async () => {
+        const shard = "due:ops-dev-next-reset";
+        await rows(shard, "plain");
+        await dev(shard);
+        const t = Date.now();
+        await put(shard, "sessions", [{ expiresAt: t + 2 * HOUR }]);
+        await put(shard, "sessions", [{ expiresAt: t + HOUR }]); // Held back.
+        const timers = () => inside(shard, (inst) => [...(dueOf(inst) as unknown as { told: Map<unknown, { timer?: unknown }> }).told.values()].filter((x) => x.timer !== undefined).length);
+        expect(await timers()).toBe(1);
+        await inside(shard, (inst) => dueOf(inst).resetStore());
+        expect(await timers()).toBe(0);
+        const arm = () => inside(shard, (inst) => void dueOf(inst).candidates(Date.now()));
+        await arm(); // Within the limit still: held back again.
+        expect(await timers()).toBe(1);
+        expect(said()).toHaveLength(1);
+        await free(shard);
+        await inside(shard, (inst) => dueOf(inst).resetStore());
+        await arm();
+        expect(said().slice(1)).toEqual([[shard, "sessions.by_expiresAt", iso(t + HOUR)]]);
+        // The same time once more: after a restore it is news again.
+        await free(shard);
+        await arm();
+        expect(said()).toHaveLength(2);
+        await inside(shard, (inst) => dueOf(inst).resetStore());
+        await arm();
+        expect(said()).toHaveLength(3);
+      });
+
+      it("not while the binding is halted; printed once the halt ends", async () => {
+        const shard = "due:ops-dev-next-halt";
+        const ids = await put(shard, "sessions", Array.from({ length: DUE_PARKED_MAX }, () => ({ expiresAt: null })));
+        const binding = (await inspectDue(shard, "sessions")).binding;
+        await inside(shard, (_i, s) => {
+          for (const d of DUE_DDL) s.storage.sql.exec(d);
+          for (const id of ids) s.storage.sql.exec("INSERT INTO _ember_due (binding, id, state, attempts, parked_at, updated_at) VALUES (?, ?, 'parked', 3, 0, 0)", binding, id);
+        });
+        await restart(shard);
+        await rows(shard, "plain");
+        await dev(shard);
+        const at = Date.now() + HOUR;
+        await put(shard, "sessions", [{ expiresAt: at }]);
+        expect(await inspectDue(shard, "sessions")).toMatchObject({ halted: true });
+        expect(said()).toEqual([]);
+        await call("mutation", shard, "t:del", { id: ids[0] });
+        expect(said()).toEqual([[shard, "sessions.by_expiresAt", iso(at)]]);
+      });
+
+      it("a restarted shard prints the time it finds, once; a line reads no minimum", async () => {
+        const shard = "due:ops-dev-next-boot";
+        await rows(shard, "plain");
+        await dev(shard);
+        const at = Date.now() + HOUR;
+        await put(shard, "sessions", [{ expiresAt: at }]);
+        logged.mockClear();
+        await restart(shard);
+        for (let i = 0; i < 3; i++) await put(shard, "plain", [{ n: i }]);
+        expect(said()).toEqual([[shard, "sessions.by_expiresAt", iso(at)]]);
+        const reads = async () => (await shardStub(shard).inspect()).stats.alarmDueReads;
+        await reads();
+        const r0 = await reads();
+        await put(shard, "sessions", [{ expiresAt: at - 1000 }]);
+        expect((await reads()) - r0).toBe(0);
+      });
     });
   });
 });

@@ -657,7 +657,7 @@ type CronDef = { name: string; schedule: string; tz?: string; shard: string; fn:
 - **An admin edit** (`data/patch`, `data/replace`) of a parked row gives it back too, that row alone (not one a trigger writes with it); any other write that leaves its due and `where` fields does not.
 - **`ember due ls|parked|retry --shard <s> [--env | --url]`** (`--json` on the first two). A shard outside the catalog is refused, since the call would create it (`--force`).
 - **`ember deploy`** prints the parked rows of each due index: those of the shards its walk arms (every shard, unless it goes on from an earlier walk), of `global:main` and of the shards `--wait` polls, each counted once. It never fails or delays the deploy by more than 5 s.
-- **`ember dev`** prints a line when a row parks, a binding halts, or a row is delivered more than 10 times in a minute.
+- **`ember dev`** prints a line when a row parks, a binding halts, or a row is delivered more than 10 times in a minute. It also prints when a binding's next row is due (`due index <table>.<index>: next due <time>`), when that time appears or moves earlier and once when a shard starts, at most one line per binding every 5 s.
 
 ### Running them (operators)
 

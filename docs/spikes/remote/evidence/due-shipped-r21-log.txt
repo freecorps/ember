@@ -1,0 +1,73 @@
+[2026-12-22T03:18:51.711Z]   deploy:   registry: created D1 database ember-bench-due-7f14e6-registry
+[2026-12-22T03:19:01.426Z]   deploy: deploy ember-bench-due-7f14e6-run: create (new DO classes: Shard, System)
+[2026-12-22T03:19:01.427Z]   deploy:   bundle 790.3 KiB (main module 37.5 KiB + 16 chunks) sha256 e5d2bf1bf24a
+[2026-12-22T03:19:01.427Z]   deploy:   worker settings: limits.cpu_ms 1000
+[2026-12-22T03:19:02.101Z]   deploy:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T03:19:02.556Z]   deploy:   directory: a new environment, born bucketed (N = 32, incarnation i3e4da9699fba18fd793f)
+[2026-12-22T03:19:02.796Z]   deploy:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i3e4da9699fba18fd793f:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T03:19:04.337Z]   deploy:   queues (partitions 1): 1 queue (created ember-bench-due-7f14e6-run-actions)
+[2026-12-22T03:19:07.468Z]   deploy:   uploaded ember-bench-due-7f14e6-run (created Shard, System)
+[2026-12-22T03:19:08.389Z]   deploy:   deployed a71a1713@100%
+[2026-12-22T03:19:09.373Z]   deploy:   cron triggers: none
+[2026-12-22T03:19:12.821Z]   deploy:   queues: Worker consumer added (ember-bench-due-7f14e6-run-actions)
+[2026-12-22T03:19:13.562Z]   deploy:   registry: recorded bench-due-7f14e6/run
+[2026-12-22T03:19:17.085Z]   deploy:   warning: post-deploy verification: version <uuid>: its directory could not be read (HTTP 404); it was not verified
+[2026-12-22T03:19:17.085Z]   deploy: 
+ember-bench-due-7f14e6-run → <url>
+[2026-12-22T03:19:17.300Z]   deploy: waiting for shards to migrate (schema 272f859d925c)...
+[2026-12-22T03:19:17.326Z]   deploy:   status endpoint answered HTTP 404; retrying
+[2026-12-22T03:19:20.363Z]   deploy:   shards ready: global:main
+[2026-12-22T03:19:24.233Z] inventory after the first deploy, before any load: {"workers":["ember-bench-due-7f14e6-run"],"queues":["ember-bench-due-7f14e6-run-actions"],"buckets":[],"d1":["ember-bench-due-7f14e6-registry"],"namespaces":["ember-bench-due-7f14e6-run/Shard","ember-bench-due-7f14e6-run/System"]}
+[2026-12-22T03:19:31.898Z] q1: 10000 rows due at once in 55602 ms
+[2026-12-22T03:21:14.242Z] q1: {"rows":10000,"firstBatchAfterDueMs":60,"wallMs":19837,"gapMs":{"p50":199,"p95":212,"max":215},"tailShardAlarms":28,"due":{"table":"drain","index":"by_at","fn":"bench:drain","binding":"drain.by_at#e22748a8","next":null,"retrying":0,"leased":0,"parked":0,"halted":false,"deferredUntil":null,"delivered":0,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true}}
+[2026-12-22T03:21:14.242Z] PASS 1: every one of 10000 rows delivered exactly once, none left due {"rows":10000,"once":10000}
+[2026-12-22T03:21:14.243Z] PASS 1: 100 batches of 100 {"batches":100}
+[2026-12-22T03:21:14.243Z] PASS 1: one batch per turn, the alarm re-armed between: every batch has its own clock, and the driver sent nothing {"distinct":100,"requests":0}
+[2026-12-22T03:21:14.243Z] PASS 1: nothing is left retrying, parked or due {"retrying":0,"parked":0,"dueNow":0,"next":null}
+[2026-12-22T03:23:05.386Z] q3 cpu: {"extraMinutes":0,"calls":[{"fn":"stand","n":1,"afterDueMs":3955},{"fn":"kill","n":2,"afterDueMs":4046},{"fn":"stand","n":1,"afterDueMs":7563},{"fn":"kill","n":1,"afterDueMs":10098},{"fn":"stand","n":1,"afterDueMs":10098}],"parkedKillers":[{"id":"killers_01MADW8YJ7040M0Y4N2XEQB0MH","due":1797909684244,"attempts":2,"lastError":"crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)","parkedAt":1797909697580}],"parkedBy":[{"id":"bystander_01MADW8YJ701KETJZZ5009959F","due":1797909684244,"attempts":2,"lastError":"left due","parkedAt":1797909694342}],"deaths":[{"afterDueMs":0,"outcome":"exceededCpu","entrypoint":"Shard"},{"afterDueMs":4095,"outcome":"exceededCpu","entrypoint":"Shard"},{"afterDueMs":7624,"outcome":"exceededCpu","entrypoint":"Shard"},{"afterDueMs":11046,"outcome":"exceededCpu","entrypoint":"Shard"}],"due":[{"table":"bystander","index":"by_at","fn":"bench:stand","binding":"bystander.by_at#e22748a8","next":null,"retrying":0,"leased":0,"parked":1,"halted":false,"deferredUntil":null,"delivered":0,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true},{"table":"killers","index":"by_at","fn":"bench:kill","binding":"killers.by_at#e22748a8","next":null,"retrying":0,"leased":0,"parked":1,"halted":false,"deferredUntil":null,"delivered":0,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true}]}
+[2026-12-22T03:23:05.386Z] PASS 3 (cpu): the platform reports every failed alarm as exceededCpu ["exceededCpu","exceededCpu","exceededCpu","exceededCpu"]
+[2026-12-22T03:23:05.387Z] PASS 3 (cpu): the killer parks after 2 charged attempts, with the crash as its error [{"id":"killers_01MADW8YJ7040M0Y4N2XEQB0MH","due":1797909684244,"attempts":2,"lastError":"crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)","parkedAt":1797909697580}]
+[2026-12-22T03:23:05.387Z] PASS 3 (cpu): the three other rows of its batch are delivered once [1,1,1]
+[2026-12-22T03:23:05.387Z] PASS 3 (cpu): the other binding: its healthy row is delivered once and does not park {"delivered":1}
+[2026-12-22T03:23:05.387Z] PASS 3 (cpu): the other binding: no crash is charged (a row always left due parks after exactly 2 committed deliveries) {"delivered":2,"parkedBy":[{"id":"bystander_01MADW8YJ701KETJZZ5009959F","due":1797909684244,"attempts":2,"lastError":"left due","parkedAt":1797909694342}]}
+[2026-12-22T03:24:56.540Z] q3 mem: {"extraMinutes":0,"calls":[{"fn":"stand","n":2,"afterDueMs":44},{"fn":"stand","n":1,"afterDueMs":6291},{"fn":"kill","n":1,"afterDueMs":30498}],"parkedKillers":[{"id":"killers_01MADWCBAK040D49A3P6DPBFSS","due":1797909795387,"attempts":2,"lastError":"crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)","parkedAt":1797909828917}],"parkedBy":[{"id":"bystander_01MADWCBAK01BV2HD987QB8ECM","due":1797909795387,"attempts":2,"lastError":"left due","parkedAt":1797909801678}],"deaths":[{"afterDueMs":0,"outcome":"exceededMemory","entrypoint":"Shard"},{"afterDueMs":2153,"outcome":"exceededMemory","entrypoint":"Shard"},{"afterDueMs":6247,"outcome":"exceededMemory","entrypoint":"Shard"},{"afterDueMs":14343,"outcome":"exceededMemory","entrypoint":"Shard"},{"afterDueMs":31427,"outcome":"exceededMemory","entrypoint":"Shard"}],"due":[{"table":"bystander","index":"by_at","fn":"bench:stand","binding":"bystander.by_at#e22748a8","next":null,"retrying":0,"leased":0,"parked":1,"halted":false,"deferredUntil":null,"delivered":0,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true},{"table":"killers","index":"by_at","fn":"bench:kill","binding":"killers.by_at#e22748a8","next":null,"retrying":2,"leased":0,"parked":1,"halted":false,"deferredUntil":null,"delivered":0,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true}]}
+[2026-12-22T03:24:56.540Z] PASS 3 (mem): the platform reports failed alarms, none of them as a CPU kill or an exception ["exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory"]
+[2026-12-22T03:24:56.540Z] PASS 3 (mem): the killer parks after 2 charged attempts, with the crash as its error [{"id":"killers_01MADWCBAK040D49A3P6DPBFSS","due":1797909795387,"attempts":2,"lastError":"crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)","parkedAt":1797909828917}]
+[2026-12-22T03:24:56.541Z] FAIL 3 (mem): the three other rows of its batch are delivered once [0,0,1]
+[2026-12-22T03:24:56.541Z] PASS 3 (mem): the other binding: its healthy row is delivered once and does not park {"delivered":1}
+[2026-12-22T03:24:56.541Z] PASS 3 (mem): the other binding: no crash is charged (a row always left due parks after exactly 2 committed deliveries) {"delivered":2,"parkedBy":[{"id":"bystander_01MADWCBAK01BV2HD987QB8ECM","due":1797909795387,"attempts":2,"lastError":"left due","parkedAt":1797909801678}]}
+[2026-12-22T03:26:02.060Z] q4: {"leaseMs":33338,"deliveries":1,"otherTurnsMeanwhile":31,"mid":{"table":"leased","index":"by_at","fn":"bench:lease","binding":"leased.by_at#e22748a8","next":null,"retrying":0,"leased":1,"parked":0,"halted":false,"deferredUntil":null,"delivered":1,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true},"after":{"table":"leased","index":"by_at","fn":"bench:lease","binding":"leased.by_at#e22748a8","next":null,"retrying":0,"leased":0,"parked":0,"halted":false,"deferredUntil":null,"delivered":0,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true}}
+[2026-12-22T03:26:02.061Z] PASS 4: the row is delivered once, although its job runs through at least 10 other turns {"deliveries":1,"otherTurns":31,"leaseMs":33338}
+[2026-12-22T03:26:02.061Z] PASS 4: it is leased meanwhile, and has no entry after {"mid":1,"after":0}
+[2026-12-22T03:26:44.519Z] q2: parked 1; quiet from here {"alarm":1797913562749,"others":{"hourly":1797913562749}}
+[2026-12-22T03:31:48.217Z] q2: {"deliveriesAfterDueMs":[33,1083,3122,7154,15186],"parked":[{"id":"stubborn_01MADWHQZX002MTF18NJNMNK65","due":1797909964061,"attempts":5,"lastError":"left due","parkedAt":1797909979247}],"before":{"alarm":1797913562749,"others":{"hourly":1797913562749}},"after":{"alarm":1797913562749,"others":{"hourly":1797913562749}},"quietMs":300002,"requestsInQuiet":0,"alarmsOfAnyShardInQuiet":[],"tailEventsAfterQuiet":6,"due":{"table":"stubborn","index":"by_at","fn":"bench:leave","binding":"stubborn.by_at#e22748a8","next":null,"retrying":0,"leased":0,"parked":1,"halted":false,"deferredUntil":null,"delivered":0,"leftDue":0,"threw":0,"bisected":0,"dueNow":0,"ready":true}}
+[2026-12-22T03:31:48.217Z] PASS 2: the row is delivered 5 times (the default maxAttempts), then parks {"deliveries":5,"attempts":5}
+[2026-12-22T03:31:48.217Z] PASS 2: nothing fires in the 300 s after: no due time, the stored alarm unchanged and another subsystem's, no function run by any alarm {"next":null,"alarm":{"alarm":1797913562749,"others":{"hourly":1797913562749}},"alarmsOfAnyShard":0}
+[2026-12-22T03:31:53.498Z]   deploy: deploy ember-bench-due-7f14e6-run: code-only
+[2026-12-22T03:31:53.498Z]   deploy:   bundle 790.3 KiB (main module 37.4 KiB + 16 chunks) sha256 95307434f868
+[2026-12-22T03:31:53.498Z]   deploy:   worker settings: limits.cpu_ms 1000 (unchanged)
+[2026-12-22T03:31:54.914Z]   deploy:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i3e4da9699fba18fd793f:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T03:31:54.915Z]   deploy:   queues (partitions 1): 1 queue (ok)
+[2026-12-22T03:31:57.075Z]   deploy:   uploaded version <uuid> (#2)
+[2026-12-22T03:31:57.830Z]   deploy:   deployed 5c0c133f@100%
+[2026-12-22T03:31:58.218Z]   deploy:   cron triggers: none
+[2026-12-22T03:31:59.174Z]   deploy:   registry: recorded bench-due-7f14e6/run
+[2026-12-22T03:32:00.498Z]   deploy: 
+ember-bench-due-7f14e6-run → <url>
+[2026-12-22T03:32:00.727Z]   deploy: waiting for shards to migrate (schema 8bd908bce5a6)...
+[2026-12-22T03:32:01.233Z]   deploy:   shards ready: global:main
+[2026-12-22T03:32:21.574Z]   deploy:   due indexes: 8 shards armed for the schema's bindings (1 with rows that are or will be due)
+[2026-12-22T03:32:21.574Z]   deploy:   due indexes: 2 parked rows of bystander.by_at in org:cpu, org:mem: they stay undelivered, also after this deploy. If it fixes the handler: ember due retry --env run --shard org:cpu --index bystander.by_at --all
+[2026-12-22T03:32:21.574Z]   deploy:   due indexes: 2 parked rows of killers.by_at in org:cpu, org:mem: they stay undelivered, also after this deploy. If it fixes the handler: ember due retry --env run --shard org:cpu --index killers.by_at --all
+[2026-12-22T03:32:21.574Z]   deploy:   due indexes: 1 parked row of stubborn.by_at in org:park: it stays undelivered, also after this deploy. If it fixes the handler: ember due retry --env run --shard org:park --index stubborn.by_at --all
+[2026-12-22T03:32:42.261Z] q5: {"deployMs":33356,"report":{"bindings":["late.by_at#e22748a8"],"report":{"shards":8,"armed":1,"failed":[],"parked":[{"binding":"bystander.by_at#e22748a8","rows":2,"shards":2,"first":["org:cpu","org:mem"]},{"binding":"killers.by_at#e22748a8","rows":2,"shards":2,"first":["org:cpu","org:mem"]},{"binding":"stubborn.by_at#e22748a8","rows":1,"shards":1,"first":["org:park"]}]}},"lateDoneAfterDeployStartMs":[26949,26949,26949,26949,26949],"empty":{"alarm":1797911460090,"others":{"hourly":1797913167297,"report":1797911460090}}}
+[2026-12-22T03:32:42.261Z] PASS 5: the deploy's arm walk reached every shard (the run's 7), and none failed {"bindings":["late.by_at#e22748a8"],"report":{"shards":8,"armed":1,"failed":[],"parked":[{"binding":"bystander.by_at#e22748a8","rows":2,"shards":2,"first":["org:cpu","org:mem"]},{"binding":"killers.by_at#e22748a8","rows":2,"shards":2,"first":["org:cpu","org:mem"]},{"binding":"stubborn.by_at#e22748a8","rows":1,"shards":1,"first":["org:park"]}]}}
+[2026-12-22T03:32:42.261Z] PASS 5: the idle shard's 5 rows, due before the binding existed, are delivered before any request of the driver {"delivered":5,"requests":0}
+[2026-12-22T03:32:42.261Z] PASS 5: the shard with nothing due has no due time, and its stored alarm, if any, is another subsystem's {"alarm":1797911460090,"others":{"hourly":1797913167297,"report":1797911460090},"next":[null,null,null,null,null,null,null]}
+[2026-12-22T03:32:50.064Z] teardown: before {"workers":["ember-bench-due-7f14e6-run"],"queues":["ember-bench-due-7f14e6-run-actions"],"buckets":[],"d1":["ember-bench-due-7f14e6-registry"],"namespaces":["ember-bench-due-7f14e6-run/Shard","ember-bench-due-7f14e6-run/System"]}
+[2026-12-22T03:32:58.596Z]   destroy:   detached ember-bench-due-7f14e6-run from queue ember-bench-due-7f14e6-run-actions
+[2026-12-22T03:33:08.064Z]   destroy:   deleted worker ember-bench-due-7f14e6-run
+[2026-12-22T03:33:08.064Z]   destroy:   deleted registry catalog of bench-due-7f14e6/run (1 shard row)
+[2026-12-22T03:33:08.064Z]   destroy:   deleted queue ember-bench-due-7f14e6-run-actions
+[2026-12-22T03:33:21.444Z] teardown verified by listing: no ember-bench-due-7f14e6-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}
+[2026-12-22T03:33:21.449Z] remote: NOT every check passed (or the run is invalid); torn down

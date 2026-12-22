@@ -1,0 +1,1659 @@
+{
+ "mode": "remote",
+ "startedAt": "2026-12-22T03:18:42.675Z",
+ "worker": "ember-bench-due-7f14e6-run",
+ "checks": [
+  {
+   "q": "1",
+   "rule": "every one of 10000 rows delivered exactly once, none left due",
+   "ok": true,
+   "got": {
+    "rows": 10000,
+    "once": 10000
+   }
+  },
+  {
+   "q": "1",
+   "rule": "100 batches of 100",
+   "ok": true,
+   "got": {
+    "batches": 100
+   }
+  },
+  {
+   "q": "1",
+   "rule": "one batch per turn, the alarm re-armed between: every batch has its own clock, and the driver sent nothing",
+   "ok": true,
+   "got": {
+    "distinct": 100,
+    "requests": 0
+   }
+  },
+  {
+   "q": "1",
+   "rule": "nothing is left retrying, parked or due",
+   "ok": true,
+   "got": {
+    "retrying": 0,
+    "parked": 0,
+    "dueNow": 0,
+    "next": null
+   }
+  },
+  {
+   "q": "3 (cpu)",
+   "rule": "the platform reports every failed alarm as exceededCpu",
+   "ok": true,
+   "got": [
+    "exceededCpu",
+    "exceededCpu",
+    "exceededCpu",
+    "exceededCpu"
+   ]
+  },
+  {
+   "q": "3 (cpu)",
+   "rule": "the killer parks after 2 charged attempts, with the crash as its error",
+   "ok": true,
+   "got": [
+    {
+     "id": "killers_01MADW8YJ7040M0Y4N2XEQB0MH",
+     "due": 1797909684244,
+     "attempts": 2,
+     "lastError": "crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)",
+     "parkedAt": 1797909697580
+    }
+   ]
+  },
+  {
+   "q": "3 (cpu)",
+   "rule": "the three other rows of its batch are delivered once",
+   "ok": true,
+   "got": [
+    1,
+    1,
+    1
+   ]
+  },
+  {
+   "q": "3 (cpu)",
+   "rule": "the other binding: its healthy row is delivered once and does not park",
+   "ok": true,
+   "got": {
+    "delivered": 1
+   }
+  },
+  {
+   "q": "3 (cpu)",
+   "rule": "the other binding: no crash is charged (a row always left due parks after exactly 2 committed deliveries)",
+   "ok": true,
+   "got": {
+    "delivered": 2,
+    "parkedBy": [
+     {
+      "id": "bystander_01MADW8YJ701KETJZZ5009959F",
+      "due": 1797909684244,
+      "attempts": 2,
+      "lastError": "left due",
+      "parkedAt": 1797909694342
+     }
+    ]
+   }
+  },
+  {
+   "q": "3 (mem)",
+   "rule": "the platform reports failed alarms, none of them as a CPU kill or an exception",
+   "ok": true,
+   "got": [
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory"
+   ]
+  },
+  {
+   "q": "3 (mem)",
+   "rule": "the killer parks after 2 charged attempts, with the crash as its error",
+   "ok": true,
+   "got": [
+    {
+     "id": "killers_01MADWCBAK040D49A3P6DPBFSS",
+     "due": 1797909795387,
+     "attempts": 2,
+     "lastError": "crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)",
+     "parkedAt": 1797909828917
+    }
+   ]
+  },
+  {
+   "q": "3 (mem)",
+   "rule": "the three other rows of its batch are delivered once",
+   "ok": false,
+   "got": [
+    0,
+    0,
+    1
+   ]
+  },
+  {
+   "q": "3 (mem)",
+   "rule": "the other binding: its healthy row is delivered once and does not park",
+   "ok": true,
+   "got": {
+    "delivered": 1
+   }
+  },
+  {
+   "q": "3 (mem)",
+   "rule": "the other binding: no crash is charged (a row always left due parks after exactly 2 committed deliveries)",
+   "ok": true,
+   "got": {
+    "delivered": 2,
+    "parkedBy": [
+     {
+      "id": "bystander_01MADWCBAK01BV2HD987QB8ECM",
+      "due": 1797909795387,
+      "attempts": 2,
+      "lastError": "left due",
+      "parkedAt": 1797909801678
+     }
+    ]
+   }
+  },
+  {
+   "q": "4",
+   "rule": "the row is delivered once, although its job runs through at least 10 other turns",
+   "ok": true,
+   "got": {
+    "deliveries": 1,
+    "otherTurns": 31,
+    "leaseMs": 33338
+   }
+  },
+  {
+   "q": "4",
+   "rule": "it is leased meanwhile, and has no entry after",
+   "ok": true,
+   "got": {
+    "mid": 1,
+    "after": 0
+   }
+  },
+  {
+   "q": "2",
+   "rule": "the row is delivered 5 times (the default maxAttempts), then parks",
+   "ok": true,
+   "got": {
+    "deliveries": 5,
+    "attempts": 5
+   }
+  },
+  {
+   "q": "2",
+   "rule": "nothing fires in the 300 s after: no due time, the stored alarm unchanged and another subsystem's, no function run by any alarm",
+   "ok": true,
+   "got": {
+    "next": null,
+    "alarm": {
+     "alarm": 1797913562749,
+     "others": {
+      "hourly": 1797913562749
+     }
+    },
+    "alarmsOfAnyShard": 0
+   }
+  },
+  {
+   "q": "5",
+   "rule": "the deploy's arm walk reached every shard (the run's 7), and none failed",
+   "ok": true,
+   "got": {
+    "bindings": [
+     "late.by_at#e22748a8"
+    ],
+    "report": {
+     "shards": 8,
+     "armed": 1,
+     "failed": [],
+     "parked": [
+      {
+       "binding": "bystander.by_at#e22748a8",
+       "rows": 2,
+       "shards": 2,
+       "first": [
+        "org:cpu",
+        "org:mem"
+       ]
+      },
+      {
+       "binding": "killers.by_at#e22748a8",
+       "rows": 2,
+       "shards": 2,
+       "first": [
+        "org:cpu",
+        "org:mem"
+       ]
+      },
+      {
+       "binding": "stubborn.by_at#e22748a8",
+       "rows": 1,
+       "shards": 1,
+       "first": [
+        "org:park"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "q": "5",
+   "rule": "the idle shard's 5 rows, due before the binding existed, are delivered before any request of the driver",
+   "ok": true,
+   "got": {
+    "delivered": 5,
+    "requests": 0
+   }
+  },
+  {
+   "q": "5",
+   "rule": "the shard with nothing due has no due time, and its stored alarm, if any, is another subsystem's",
+   "ok": true,
+   "got": {
+    "alarm": 1797911460090,
+    "others": {
+     "hourly": 1797913167297,
+     "report": 1797911460090
+    },
+    "next": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ]
+   }
+  }
+ ],
+ "invalid": [],
+ "deploys": [
+  {
+   "message": "v1: late has no .due()",
+   "log": [
+    "  registry: created D1 database ember-bench-due-7f14e6-registry",
+    "deploy ember-bench-due-7f14e6-run: create (new DO classes: Shard, System)",
+    "  bundle 790.3 KiB (main module 37.5 KiB + 16 chunks) sha256 e5d2bf1bf24a",
+    "  worker settings: limits.cpu_ms 1000",
+    "  instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload",
+    "  directory: a new environment, born bucketed (N = 32, incarnation i3e4da9699fba18fd793f)",
+    "  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i3e4da9699fba18fd793f:born), EMBER_INSTANCE_ID from the registry",
+    "  queues (partitions 1): 1 queue (created ember-bench-due-7f14e6-run-actions)",
+    "  uploaded ember-bench-due-7f14e6-run (created Shard, System)",
+    "  deployed a71a1713@100%",
+    "  cron triggers: none",
+    "  queues: Worker consumer added (ember-bench-due-7f14e6-run-actions)",
+    "  registry: recorded bench-due-7f14e6/run",
+    "  warning: post-deploy verification: version <uuid>: its directory could not be read (HTTP 404); it was not verified",
+    "\nember-bench-due-7f14e6-run → <url>",
+    "waiting for shards to migrate (schema 272f859d925c)...",
+    "  status endpoint answered HTTP 404; retrying",
+    "  shards ready: global:main"
+   ],
+   "dueArm": {
+    "bindings": [
+     "bystander.by_at#e22748a8",
+     "drain.by_at#e22748a8",
+     "killers.by_at#e22748a8",
+     "leased.by_at#e22748a8",
+     "stubborn.by_at#e22748a8",
+     "ticks.by_at#e22748a8"
+    ],
+    "fresh": true
+   }
+  },
+  {
+   "message": "v2: adds late.by_at's .due()",
+   "log": [
+    "deploy ember-bench-due-7f14e6-run: code-only",
+    "  bundle 790.3 KiB (main module 37.4 KiB + 16 chunks) sha256 95307434f868",
+    "  worker settings: limits.cpu_ms 1000 (unchanged)",
+    "  directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i3e4da9699fba18fd793f:born), EMBER_INSTANCE_ID from the registry",
+    "  queues (partitions 1): 1 queue (ok)",
+    "  uploaded version <uuid> (#2)",
+    "  deployed 5c0c133f@100%",
+    "  cron triggers: none",
+    "  registry: recorded bench-due-7f14e6/run",
+    "\nember-bench-due-7f14e6-run → <url>",
+    "waiting for shards to migrate (schema 8bd908bce5a6)...",
+    "  shards ready: global:main",
+    "  due indexes: 8 shards armed for the schema's bindings (1 with rows that are or will be due)",
+    "  due indexes: 2 parked rows of bystander.by_at in org:cpu, org:mem: they stay undelivered, also after this deploy. If it fixes the handler: ember due retry --env run --shard org:cpu --index bystander.by_at --all",
+    "  due indexes: 2 parked rows of killers.by_at in org:cpu, org:mem: they stay undelivered, also after this deploy. If it fixes the handler: ember due retry --env run --shard org:cpu --index killers.by_at --all",
+    "  due indexes: 1 parked row of stubborn.by_at in org:park: it stays undelivered, also after this deploy. If it fixes the handler: ember due retry --env run --shard org:park --index stubborn.by_at --all"
+   ],
+   "dueArm": {
+    "bindings": [
+     "late.by_at#e22748a8"
+    ],
+    "report": {
+     "shards": 8,
+     "armed": 1,
+     "failed": [],
+     "parked": [
+      {
+       "binding": "bystander.by_at#e22748a8",
+       "rows": 2,
+       "shards": 2,
+       "first": [
+        "org:cpu",
+        "org:mem"
+       ]
+      },
+      {
+       "binding": "killers.by_at#e22748a8",
+       "rows": 2,
+       "shards": 2,
+       "first": [
+        "org:cpu",
+        "org:mem"
+       ]
+      },
+      {
+       "binding": "stubborn.by_at#e22748a8",
+       "rows": 1,
+       "shards": 1,
+       "first": [
+        "org:park"
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "inventory": {
+  "workers": [
+   "ember-bench-due-7f14e6-run"
+  ],
+  "queues": [
+   "ember-bench-due-7f14e6-run-actions"
+  ],
+  "buckets": [],
+  "d1": [
+   "ember-bench-due-7f14e6-registry"
+  ],
+  "namespaces": [
+   "ember-bench-due-7f14e6-run/Shard",
+   "ember-bench-due-7f14e6-run/System"
+  ]
+ },
+ "q1": {
+  "rows": 10000,
+  "firstBatchAfterDueMs": 60,
+  "wallMs": 19837,
+  "gapMs": {
+   "p50": 199,
+   "p95": 212,
+   "max": 215
+  },
+  "tailShardAlarms": 28,
+  "due": {
+   "table": "drain",
+   "index": "by_at",
+   "fn": "bench:drain",
+   "binding": "drain.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 0,
+   "parked": 0,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 0,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  }
+ },
+ "q3_cpu": {
+  "extraMinutes": 0,
+  "calls": [
+   {
+    "fn": "stand",
+    "n": 1,
+    "afterDueMs": 3955
+   },
+   {
+    "fn": "kill",
+    "n": 2,
+    "afterDueMs": 4046
+   },
+   {
+    "fn": "stand",
+    "n": 1,
+    "afterDueMs": 7563
+   },
+   {
+    "fn": "kill",
+    "n": 1,
+    "afterDueMs": 10098
+   },
+   {
+    "fn": "stand",
+    "n": 1,
+    "afterDueMs": 10098
+   }
+  ],
+  "parkedKillers": [
+   {
+    "id": "killers_01MADW8YJ7040M0Y4N2XEQB0MH",
+    "due": 1797909684244,
+    "attempts": 2,
+    "lastError": "crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)",
+    "parkedAt": 1797909697580
+   }
+  ],
+  "parkedBy": [
+   {
+    "id": "bystander_01MADW8YJ701KETJZZ5009959F",
+    "due": 1797909684244,
+    "attempts": 2,
+    "lastError": "left due",
+    "parkedAt": 1797909694342
+   }
+  ],
+  "deaths": [
+   {
+    "afterDueMs": 0,
+    "outcome": "exceededCpu",
+    "entrypoint": "Shard"
+   },
+   {
+    "afterDueMs": 4095,
+    "outcome": "exceededCpu",
+    "entrypoint": "Shard"
+   },
+   {
+    "afterDueMs": 7624,
+    "outcome": "exceededCpu",
+    "entrypoint": "Shard"
+   },
+   {
+    "afterDueMs": 11046,
+    "outcome": "exceededCpu",
+    "entrypoint": "Shard"
+   }
+  ],
+  "due": [
+   {
+    "table": "bystander",
+    "index": "by_at",
+    "fn": "bench:stand",
+    "binding": "bystander.by_at#e22748a8",
+    "next": null,
+    "retrying": 0,
+    "leased": 0,
+    "parked": 1,
+    "halted": false,
+    "deferredUntil": null,
+    "delivered": 0,
+    "leftDue": 0,
+    "threw": 0,
+    "bisected": 0,
+    "dueNow": 0,
+    "ready": true
+   },
+   {
+    "table": "killers",
+    "index": "by_at",
+    "fn": "bench:kill",
+    "binding": "killers.by_at#e22748a8",
+    "next": null,
+    "retrying": 0,
+    "leased": 0,
+    "parked": 1,
+    "halted": false,
+    "deferredUntil": null,
+    "delivered": 0,
+    "leftDue": 0,
+    "threw": 0,
+    "bisected": 0,
+    "dueNow": 0,
+    "ready": true
+   }
+  ],
+  "cause": "named by the platform: exceededCpu"
+ },
+ "q3_mem": {
+  "extraMinutes": 0,
+  "calls": [
+   {
+    "fn": "stand",
+    "n": 2,
+    "afterDueMs": 44
+   },
+   {
+    "fn": "stand",
+    "n": 1,
+    "afterDueMs": 6291
+   },
+   {
+    "fn": "kill",
+    "n": 1,
+    "afterDueMs": 30498
+   }
+  ],
+  "parkedKillers": [
+   {
+    "id": "killers_01MADWCBAK040D49A3P6DPBFSS",
+    "due": 1797909795387,
+    "attempts": 2,
+    "lastError": "crashed: the isolate died while this batch was in flight (its handler over the CPU or memory limit, or a deploy or restart)",
+    "parkedAt": 1797909828917
+   }
+  ],
+  "parkedBy": [
+   {
+    "id": "bystander_01MADWCBAK01BV2HD987QB8ECM",
+    "due": 1797909795387,
+    "attempts": 2,
+    "lastError": "left due",
+    "parkedAt": 1797909801678
+   }
+  ],
+  "deaths": [
+   {
+    "afterDueMs": 0,
+    "outcome": "exceededMemory",
+    "entrypoint": "Shard"
+   },
+   {
+    "afterDueMs": 2153,
+    "outcome": "exceededMemory",
+    "entrypoint": "Shard"
+   },
+   {
+    "afterDueMs": 6247,
+    "outcome": "exceededMemory",
+    "entrypoint": "Shard"
+   },
+   {
+    "afterDueMs": 14343,
+    "outcome": "exceededMemory",
+    "entrypoint": "Shard"
+   },
+   {
+    "afterDueMs": 31427,
+    "outcome": "exceededMemory",
+    "entrypoint": "Shard"
+   }
+  ],
+  "due": [
+   {
+    "table": "bystander",
+    "index": "by_at",
+    "fn": "bench:stand",
+    "binding": "bystander.by_at#e22748a8",
+    "next": null,
+    "retrying": 0,
+    "leased": 0,
+    "parked": 1,
+    "halted": false,
+    "deferredUntil": null,
+    "delivered": 0,
+    "leftDue": 0,
+    "threw": 0,
+    "bisected": 0,
+    "dueNow": 0,
+    "ready": true
+   },
+   {
+    "table": "killers",
+    "index": "by_at",
+    "fn": "bench:kill",
+    "binding": "killers.by_at#e22748a8",
+    "next": null,
+    "retrying": 2,
+    "leased": 0,
+    "parked": 1,
+    "halted": false,
+    "deferredUntil": null,
+    "delivered": 0,
+    "leftDue": 0,
+    "threw": 0,
+    "bisected": 0,
+    "dueNow": 0,
+    "ready": true
+   }
+  ],
+  "cause": "named by the platform: exceededMemory"
+ },
+ "q4": {
+  "leaseMs": 33338,
+  "deliveries": 1,
+  "otherTurnsMeanwhile": 31,
+  "mid": {
+   "table": "leased",
+   "index": "by_at",
+   "fn": "bench:lease",
+   "binding": "leased.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 1,
+   "parked": 0,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 1,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  },
+  "after": {
+   "table": "leased",
+   "index": "by_at",
+   "fn": "bench:lease",
+   "binding": "leased.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 0,
+   "parked": 0,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 0,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  }
+ },
+ "q2": {
+  "deliveriesAfterDueMs": [
+   33,
+   1083,
+   3122,
+   7154,
+   15186
+  ],
+  "parked": [
+   {
+    "id": "stubborn_01MADWHQZX002MTF18NJNMNK65",
+    "due": 1797909964061,
+    "attempts": 5,
+    "lastError": "left due",
+    "parkedAt": 1797909979247
+   }
+  ],
+  "before": {
+   "alarm": 1797913562749,
+   "others": {
+    "hourly": 1797913562749
+   }
+  },
+  "after": {
+   "alarm": 1797913562749,
+   "others": {
+    "hourly": 1797913562749
+   }
+  },
+  "quietMs": 300002,
+  "requestsInQuiet": 0,
+  "alarmsOfAnyShardInQuiet": [],
+  "tailEventsAfterQuiet": 6,
+  "due": {
+   "table": "stubborn",
+   "index": "by_at",
+   "fn": "bench:leave",
+   "binding": "stubborn.by_at#e22748a8",
+   "next": null,
+   "retrying": 0,
+   "leased": 0,
+   "parked": 1,
+   "halted": false,
+   "deferredUntil": null,
+   "delivered": 0,
+   "leftDue": 0,
+   "threw": 0,
+   "bisected": 0,
+   "dueNow": 0,
+   "ready": true
+  }
+ },
+ "q5": {
+  "deployMs": 33356,
+  "report": {
+   "bindings": [
+    "late.by_at#e22748a8"
+   ],
+   "report": {
+    "shards": 8,
+    "armed": 1,
+    "failed": [],
+    "parked": [
+     {
+      "binding": "bystander.by_at#e22748a8",
+      "rows": 2,
+      "shards": 2,
+      "first": [
+       "org:cpu",
+       "org:mem"
+      ]
+     },
+     {
+      "binding": "killers.by_at#e22748a8",
+      "rows": 2,
+      "shards": 2,
+      "first": [
+       "org:cpu",
+       "org:mem"
+      ]
+     },
+     {
+      "binding": "stubborn.by_at#e22748a8",
+      "rows": 1,
+      "shards": 1,
+      "first": [
+       "org:park"
+      ]
+     }
+    ]
+   }
+  },
+  "lateDoneAfterDeployStartMs": [
+   26949,
+   26949,
+   26949,
+   26949,
+   26949
+  ],
+  "empty": {
+   "alarm": 1797911460090,
+   "others": {
+    "hourly": 1797913167297,
+    "report": 1797911460090
+   }
+  }
+ },
+ "tail": [
+  {
+   "t": 1797909566524,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909566485,
+   "exec": [
+    "_dir:root _dir.alarm ok"
+   ]
+  },
+  {
+   "t": 1797909627501,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909627500,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909627658,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909627560,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909627848,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909627739,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909628042,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909627930,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909628237,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909628123,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909628433,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909628319,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909628645,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909628521,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909628845,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909628733,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909629047,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909628927,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909629247,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909629130,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909629444,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909629327,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909630856,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909630737,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909631858,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909631741,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909632839,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909632722,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909633830,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909633711,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909634830,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909634714,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909635841,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909635728,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909636853,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909636739,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909637877,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909637755,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909638871,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909638758,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909639862,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909639745,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909640061,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909639943,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909641859,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909641741,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909642855,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909642737,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909643851,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909643734,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909644865,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909644740,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909645853,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909645733,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909646851,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909646731,
+   "exec": [
+    "org:drain bench:drain ok"
+   ]
+  },
+  {
+   "t": 1797909684244,
+   "kind": "alarm",
+   "outcome": "exceededCpu",
+   "scheduledTime": 1797909684244,
+   "exec": []
+  },
+  {
+   "t": 1797909687962,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909686245,
+   "exec": [
+    "org:cpu bench:stand ok"
+   ]
+  },
+  {
+   "t": 1797909688245,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909688199,
+   "exec": [
+    "org:cpu bench:kill ok"
+   ]
+  },
+  {
+   "t": 1797909688339,
+   "kind": "alarm",
+   "outcome": "exceededCpu",
+   "scheduledTime": 1797909688290,
+   "exec": []
+  },
+  {
+   "t": 1797909691570,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909690339,
+   "exec": [
+    "org:cpu bench:stand ok"
+   ]
+  },
+  {
+   "t": 1797909691868,
+   "kind": "alarm",
+   "outcome": "exceededCpu",
+   "scheduledTime": 1797909691807,
+   "exec": []
+  },
+  {
+   "t": 1797909694018,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909693868,
+   "exec": [
+    "org:cpu bench:kill ok",
+    "org:cpu bench:stand ok"
+   ]
+  },
+  {
+   "t": 1797909695290,
+   "kind": "alarm",
+   "outcome": "exceededCpu",
+   "scheduledTime": 1797909695294,
+   "exec": []
+  },
+  {
+   "t": 1797909697392,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909697294,
+   "exec": []
+  },
+  {
+   "t": 1797909795387,
+   "kind": "alarm",
+   "outcome": "exceededMemory",
+   "scheduledTime": 1797909795387,
+   "exec": []
+  },
+  {
+   "t": 1797909797540,
+   "kind": "alarm",
+   "outcome": "exceededMemory",
+   "scheduledTime": 1797909797388,
+   "exec": []
+  },
+  {
+   "t": 1797909801634,
+   "kind": "alarm",
+   "outcome": "exceededMemory",
+   "scheduledTime": 1797909801541,
+   "exec": []
+  },
+  {
+   "t": 1797909809730,
+   "kind": "alarm",
+   "outcome": "exceededMemory",
+   "scheduledTime": 1797909809635,
+   "exec": []
+  },
+  {
+   "t": 1797909825830,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909825731,
+   "exec": [
+    "org:mem bench:kill ok"
+   ]
+  },
+  {
+   "t": 1797909826814,
+   "kind": "alarm",
+   "outcome": "exceededMemory",
+   "scheduledTime": 1797909826832,
+   "exec": []
+  },
+  {
+   "t": 1797909828916,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909828832,
+   "exec": []
+  },
+  {
+   "t": 1797909901541,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909901541,
+   "exec": [
+    "org:lease bench:lease ok",
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909901674,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909901589,
+   "exec": []
+  },
+  {
+   "t": 1797909902584,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909902589,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909903634,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909903637,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909904684,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909904686,
+   "exec": []
+  },
+  {
+   "t": 1797909905735,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909905738,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909906784,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909906786,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909907832,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909907834,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909908883,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909908886,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909909934,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909909936,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909910987,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909910989,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909912035,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909912037,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909913084,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909913086,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909914134,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909914136,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909915182,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909915184,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909916231,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909916233,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909917282,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909917284,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909918330,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909918333,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909919383,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909919384,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909920433,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909920434,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909921480,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909921483,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909922532,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909922534,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909923581,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909923582,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909924630,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909924632,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909925677,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909925679,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909926726,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909926728,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909927775,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909927776,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909928827,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909928829,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909929878,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909929879,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909930925,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909930926,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909931972,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909931974,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909933023,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909933026,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909934073,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909934075,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909936171,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909936173,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909937221,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909937223,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909938270,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909938272,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909939320,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909939321,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909940369,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909940370,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909941416,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909941417,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909942463,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909942464,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909943509,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909943511,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909944560,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909944562,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909945609,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909945611,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909946663,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909946665,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909947714,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909947715,
+   "exec": [
+    "org:lease bench:tick ok"
+   ]
+  },
+  {
+   "t": 1797909964055,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909964061,
+   "exec": [
+    "org:park bench:leave ok"
+   ]
+  },
+  {
+   "t": 1797909965089,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909965094,
+   "exec": [
+    "org:park bench:leave ok"
+   ]
+  },
+  {
+   "t": 1797909967143,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909967144,
+   "exec": [
+    "org:park bench:leave ok"
+   ]
+  },
+  {
+   "t": 1797909971183,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909971183,
+   "exec": [
+    "org:park bench:leave ok"
+   ]
+  },
+  {
+   "t": 1797909979215,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797909979215,
+   "exec": [
+    "org:park bench:leave ok"
+   ]
+  },
+  {
+   "t": 1797910320952,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797910320913,
+   "exec": []
+  },
+  {
+   "t": 1797910335066,
+   "kind": "alarm",
+   "outcome": "ok",
+   "scheduledTime": 1797910335027,
+   "exec": [
+    "org:late bench:lateDue ok"
+   ]
+  }
+ ],
+ "teardown": {
+  "at": "2026-12-22T03:33:21.443Z",
+  "before": {
+   "workers": [
+    "ember-bench-due-7f14e6-run"
+   ],
+   "queues": [
+    "ember-bench-due-7f14e6-run-actions"
+   ],
+   "buckets": [],
+   "d1": [
+    "ember-bench-due-7f14e6-registry"
+   ],
+   "namespaces": [
+    "ember-bench-due-7f14e6-run/Shard",
+    "ember-bench-due-7f14e6-run/System"
+   ]
+  },
+  "after": {
+   "workers": [],
+   "queues": [],
+   "buckets": [],
+   "d1": [],
+   "namespaces": []
+  },
+  "gone": true
+ }
+}
