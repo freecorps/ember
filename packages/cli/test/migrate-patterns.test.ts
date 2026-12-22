@@ -53,7 +53,7 @@ export async function viaAlias(db: ViaCount) {
     });
     const text = r.outputs["a.ts"]!;
     expect(text).toContain("export function count(db: Db) {\n  return (db.query(\"t\").collect()).length;");
-    expect(text).toContain("export function who(auth: Auth) {\n  return (auth.getUserIdentity())?.subject;");
+    expect(text).toContain("export function who(auth: Auth) {\n  return (syncValue(auth.getUserIdentity()))?.subject;");
     expect(text).toContain("export function viaHandler(ctx: Parameters<typeof handler>[0]) {\n  return ctx.db.query");
     expect(text).toContain("export function viaAlias(db: ViaCount) {\n  return db.get(");
     expect(manual(r)).toEqual([]);
@@ -489,7 +489,7 @@ export const act = action(async (ctx) => await mustBe(ctx));
     });
     const lib = r.outputs["lib/auth.ts"]!;
     expect(lib).toContain("export async function who(ctx: AnyCtx): Promise<string | null> {\n  return (await ctx.auth"); // the original stays
-    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return (ctx.auth.getUserIdentity())?.subject ?? null;\n}");
+    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return (syncValue(ctx.auth.getUserIdentity()))?.subject ?? null;\n}");
     expect(lib).toContain("export const need = async (ctx: QueryCtx | ActionCtx) => {\n  const id = await who(ctx);");
     expect(lib).toContain("export const needSync = (ctx: QueryCtx) => {\n  const id = whoSync(ctx);");
     const a = r.outputs["a.ts"]!;
@@ -531,10 +531,10 @@ export const act = action(async (ctx) => await later(ctx, "y"));
     const lib = r.outputs["lib/later.ts"]!;
     expect(original(lib)).toBe(translated);
     expect(lib).toContain(`export function laterSync(ctx: MutationCtx, id: string): string {
-  const who = ctx.auth.getUserIdentity();
+  const who = syncValue(ctx.auth.getUserIdentity());
   if (!who) throw errors.Unauthenticated("UNAUTHENTICATED");
-  const ticket = ctx.storage.generateUploadUrl();
-  ctx.scheduler.runAfter(0, internal.a.work, { id, ticket });
+  const ticket = syncValue(ctx.storage.generateUploadUrl());
+  syncValue(ctx.scheduler.runAfter(0, internal.a.work, { id, ticket }));
   return who.subject;
 }`);
     expect(r.outputs["a.ts"]).toContain('import { later, laterSync } from "./lib/later";');

@@ -469,7 +469,8 @@ export class FileRewriter {
   private wrappedBuilder(n: ts.CallExpression): void {
     const kindOf = (e: ts.Expression) => this.a.builderKind(e);
     const wrapped = this.a.wrapped.baseOf(n, kindOf);
-    if (!wrapped || kindOf(wrapped.base) === "action") return;
+    if (!wrapped) return this.unprovenWrapper(n);
+    if (kindOf(wrapped.base) === "action") return;
     const { fn, base } = wrapped;
     const name = this.a.nameOf(fn);
     this.refusedBuilder(n, name, base, isBuilder(this.a, base, kindOf(base)), `what \`${name}\` (${this.a.where(fn)}) does to its handlers was not converted`);
@@ -479,6 +480,17 @@ export class FileRewriter {
     const behind = [...new Set(made.flatMap((x) => this.behind(x)))];
     const names = [...new Set(made.map((x) => `${this.a.nameOf(x)} (${this.a.where(x)})`))];
     this.a.find(fn, "manual", "custom-builder", `${name} gives back the function builder it is given, with every handler wrapped. It was not converted, so what is built with it refuses every call: ${some(names)}. Port what it does before a handler to a \`.use()\` middleware (docs/design/dx.md §3.8), and what it does to the answer to a function the handlers call.${behind.length ? ` The ${builtWith(behind)}.` : ""}`);
+  }
+  /** `role("admin")(query)`: a function of the app gets a builder, and what it does with it is not told. One item for each. */
+  private unprovenWrapper(n: ts.CallExpression): void {
+    const base = n.arguments.find((x) => ["query", "mutation"].includes(this.a.builderKind(x) ?? ""));
+    if (!base) return;
+    let by = skipOuter(n.expression);
+    while (ts.isCallExpression(by) || ts.isElementAccessExpression(by)) by = skipOuter(by.expression);
+    const d = ts.isIdentifier(by) || ts.isPropertyAccessExpression(by) ? this.a.declOf(ts.isPropertyAccessExpression(by) ? by.name : by) : undefined;
+    if (!d || !this.a.inProject(d) || this.st.wrappers.has(d)) return;
+    this.st.wrappers.add(d);
+    this.find(n, "manual", "custom-builder", `\`${this.text(n).replace(/\s+/g, " ").slice(0, 60)}\`: \`${this.text(by)}\` (${this.a.where(d)}) is given the builder \`${this.text(base)}\`, and what it does with it cannot be followed, so what is built with the result was not converted: an asynchronous handler fails with "returned a Promise". Port it to a \`.use()\` middleware (docs/design/dx.md §3.8)`);
   }
   /** The functions a builder stands behind: `file:name`. */
   private behind(n: ts.CallExpression): string[] {

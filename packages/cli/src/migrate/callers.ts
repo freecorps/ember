@@ -14,7 +14,7 @@
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, COMPONENT_CALLBACKS, CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
-import { CALLS_BACK, Records, type End } from "./records.ts";
+import { Records, type End } from "./records.ts";
 import { isInNamespace, isTest, textOf, type References } from "./references.ts";
 
 const isEmber = (module: string) => module.startsWith("@freecorps/ember-server");
@@ -25,6 +25,7 @@ type Unit = FnNode | ts.ClassLikeDeclaration;
 
 export class Callers {
   private readonly a: Analysis;
+  private readonly guarded: ReadonlySet<FnNode>;
   /** The functions a query or a mutation is registered with, and the calls that do. (An action builder's own: `guarded`.) */
   private readonly registered = new Map<FnNode, Set<ts.Node>>();
   /** The uses of each function, class or object of the app. */
@@ -36,9 +37,12 @@ export class Callers {
   /** Why a unit is not known: the reference to blame, or itself when it has no name to follow. */
   private readonly unknown = new Map<Unit, End>();
 
+  private readonly taking = new Map<FnNode, boolean>();
+
   /** `guarded`: the functions of the builders of actions. builders.ts reads all they reach, and refuses what became synchronous. */
   constructor(a: Analysis, guarded: ReadonlySet<FnNode>) {
     this.a = a;
+    this.guarded = guarded;
     this.references = a.references;
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(sf));
     for (const sf of app) this.register(sf, guarded);
@@ -95,8 +99,10 @@ export class Callers {
       if (isFnNode(p) && this.a.actionHandlers.has(p)) return false;
       if (isFnNode(p) && !last) own = p;
       // (Written here, called elsewhere: kept by the helper it was given to. One whose own calls are all known is not where
-      // it is written: `const open = opener("a")` calls `opener`, not what it returns.)
-      if (this.unknown.get(p)?.call && !this.runsKnown(own)) return false;
+      // it is written: `const open = opener("a")` calls `opener`, not what it returns.
+      // Where its calls are not seen, only a ctx of its own is another's.)
+      const end = this.unknown.get(p);
+      if (end && (end.call || (isFnNode(p) && this.takesCtx(p))) && !this.runsKnown(own)) return false;
       if (isFnNode(p) && this.registered.has(p)) return (!stored && !this.unknown.has(p)) || this.runsKnown(own);
       stored ||= isFnNode(p) && isStored(p);
       last = p;
@@ -237,13 +243,66 @@ export class Callers {
     if (u.parameters.some((p) => [...(this.a.ctxType(p.type)?.kinds ?? [])].join() === "action")) return lost(u);
     const ends = this.records.ends(u);
     // Written in known code, and not kept there: it runs there, unless a call elsewhere is seen. (Or in the call that registers it.)
-    if (!this.isNamed(u) && !isStored(u) && (this.registered.has(u) || this.isKnown(u.parent))) return ends.find((e) => e.call && !this.isKnown(e.at));
+    // One with a ctx of its own gets it from what calls it: `kept.run = wrap(async (c) => check(c))`.
+    if (!this.isNamed(u) && !isStored(u) && (this.registered.has(u) || this.isKnown(u.parent))) return ends.find((e) => (e.call ? !this.isKnown(e.at) : !this.registered.has(u) && this.takesCtx(u)));
     return ends.find((e) => (e.call ? !this.isKnown(e.at) : !this.registers(e.at, u)));
+  }
+  /** Whether a parameter may be a ctx: by its type, or, when that says nothing, by where it goes. */
+  private takesCtx(fn: FnNode): boolean {
+    let takes = this.taking.get(fn);
+    if (takes === undefined) this.taking.set(fn, (takes = this.mayTakeCtx(fn)));
+    return takes;
+  }
+  private mayTakeCtx(fn: FnNode): boolean {
+    const on = new Set(["auth", "db", "storage", "scheduler", "runQuery", "runMutation"]);
+    return fn.parameters.some((p) => {
+      const t = this.a.checker.getTypeAtLocation(p);
+      if (!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter))) return ["auth", "db", "runQuery"].some((k) => t.getProperty(k));
+      if (!ts.isIdentifier(p.name)) return p.name.elements.some((x) => ts.isBindingElement(x) && on.has((x.propertyName ?? x.name).getText()));
+      return this.references.of(p).some((r) => {
+        const x = outerOf(r);
+        return ts.isCallExpression(x.parent) ? x.parent.arguments[0] === x : ts.isPropertyAccessExpression(x.parent) ? on.has(x.parent.name.text) : ts.isSpreadAssignment(x.parent) || ts.isVariableDeclaration(x.parent);
+      });
+    });
+  }
+  /**
+   * Whether the ctx a call is made on is that of a function written where it is registered (`query({ handler: async (ctx)
+   * => … })`): nothing else has that function, so its ctx is a query's or a mutation's.
+   */
+  isOwnCtx(call: ts.CallExpression): boolean {
+    let e: ts.Expression = call;
+    for (let i = 0; i < 20; i++) {
+      e = skipOuter(e);
+      if (ts.isCallExpression(e) || ts.isPropertyAccessExpression(e)) {
+        e = e.expression;
+        continue;
+      }
+      let d: ts.Node | undefined = ts.isIdentifier(e) ? this.a.declOf(e) : undefined;
+      while (d && ts.isBindingElement(d)) d = d.parent.parent;
+      if (d && ts.isVariableDeclaration(d) && d.initializer && isConst(d)) {
+        e = d.initializer;
+        continue;
+      }
+      return !!d && ts.isParameter(d) && isFnNode(d.parent) && d.parent.parameters[0] === d && !d.initializer && this.isInPlace(d.parent);
+    }
+    return false;
+  }
+  private isInPlace(fn: FnNode): boolean {
+    if (ts.isFunctionDeclaration(fn)) return false;
+    const at = ts.isMethodDeclaration(fn) ? fn : outerOf(fn).parent;
+    const o = ts.isObjectLiteralExpression(at.parent) ? outerOf(at.parent).parent : at;
+    const names = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || (ts.isFunctionExpression(fn) && !!fn.name && ts.isIdentifier(n) && n.text === fn.name.text) || !!ts.forEachChild(n, (x) => names(x) || undefined);
+    return !this.guarded.has(fn) && !!this.registered.get(fn)?.has(o) && !names(fn.body!);
+  }
+  /** Whether a reference to `fn` is a call of it, or ends only where queries and mutations call it. */
+  isRunBy(r: ts.Identifier, fn: FnNode): boolean {
+    const own = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
+    return this.records.endsFrom(r).every((e) => (e.call ? e.at === own || this.isKnown(e.at) : this.registers(e.at, fn)));
   }
   /** A method called, in known code. */
   private isCall(r: ts.Identifier): boolean {
     const x = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
-    return ts.isCallExpression(x.parent) && (x.parent.expression === x || (ts.isPropertyAccessExpression(x.parent.expression) && CALLS_BACK.has(x.parent.expression.name.text))) && this.isKnown(r);
+    return ts.isCallExpression(x.parent) && (x.parent.expression === x || this.records.callsBack(x.parent, x.parent.arguments.indexOf(x as ts.Expression))) && this.isKnown(r);
   }
   /** `new C()`, `C.of()`, `extends C`, `x instanceof C`. */
   private isClassUse(r: ts.Identifier): boolean {

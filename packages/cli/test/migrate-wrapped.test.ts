@@ -76,6 +76,21 @@ ${["query", "mutation"].map((k) => `export const plain_${k} = ${k}(${def()});`).
     expect(a.text).toContain(`const loanAction = stamped(baseAction);`);
   }, 60_000);
 
+  it("one that is not proven has an item, once, and an action's has none", async () => {
+    const b = `${HEAD}${MEMBER}const shelf: any = {};
+const role = (kind: string) => (base: any) => ((card: any) => base({ ...card, handler: async (ctx: any, args: any) => { if (kind) await member(ctx); return card.handler(ctx, args); } })) as any;
+const stored = (base: any) => { shelf.last = base; return base; };
+export const list = role("a")(query)(${def()});
+export const lend = role("b")(mutation)(${def()});
+export const kept = stored(query)(${def()});
+export const notify = stored(action)(${def()});\n`;
+    const a = await app("wrapped-unproven", b);
+    const items = a.r.findings.filter((f) => f.code === "custom-builder");
+    expect(items.map((f) => [f.severity, /^`[^`]*`/.exec(f.message)?.[0]])).toEqual([["manual", '`role("a")(query)`'], ["manual", "`stored(query)`"]]);
+    const out = await compare(a, [{ fn: "list", kind: "query" }, { fn: "lend", kind: "mutation" }, { fn: "kept", kind: "query" }]);
+    for (const x of Object.values(out)) for (const c of x.converted) expect(c).not.toEqual({ value: "secret" });
+  }, 60_000);
+
   it("on a builder of convex-helpers, and under another", async () => {
     const a = await app(
       "wrapped-custom",

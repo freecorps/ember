@@ -579,6 +579,21 @@ export class Analysis {
     const segs = this.chain(e);
     return !!segs && !segs.some((s) => s === "then" || s === "catch" || s === "finally") && isSyncCtxCall(segs);
   }
+  /**
+   * A call that a query has the answer of at once, and an action a Promise: what a function that became synchronous must
+   * refuse there (`syncValue`), whoever calls it. Not `ctx.db`, nor `ctx.meta`: an action has none, so it fails as it did in
+   * Convex. But `ctx.db.system.get(id)` becomes a call of `ctx.storage` or `ctx.scheduler`, which it has.
+   */
+  private isPromiseInActions(n: ts.CallExpression): boolean {
+    const callee = skipOuter(n.expression);
+    const up = outerOf(n).parent;
+    // (In an app that was converted.)
+    if (ts.isCallExpression(up) && this.importOf(up.expression)?.name === "syncValue") return false;
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === "getUserIdentity") return true;
+    if (!this.isSyncCtxCall(n)) return false;
+    const segs = this.chain(n)!;
+    return (segs[1] !== "db" && segs[1] !== "meta") || (segs[2] === "system" && !(ts.isPropertyAccessExpression(up) && ts.isCallExpression(up.parent)));
+  }
   /** `ctx.db.query(...)...` without a terminal (`.collect()`...): a query, iterable in Convex. */
   isOpenQuery(e: ts.Expression): boolean {
     const segs = this.chain(e);
@@ -1633,6 +1648,11 @@ export class Analysis {
         } else if (ts.isCallExpression(n)) {
           const callee = skipOuter(n.expression);
           const ps = promiseStatic(n);
+          if (this.isPromiseInActions(n) && !this.callers.isOwnCtx(n)) {
+            e.insert(n.getStart(sf), `${imp(EMBER_SERVER, "syncValue")}(`);
+            e.insert(n.end, ")");
+            count("calls on ctx that refuse to run in an action (syncValue)");
+          }
           if (ps === "all" && n.arguments[0] && this.arrayOfSync(n.arguments[0])) {
             e.delete(n.getStart(sf), n.arguments[0].getStart(sf));
             e.delete(n.arguments[0].end, n.end);
@@ -1701,7 +1721,15 @@ export class Analysis {
       while (p && !isFnNode(p)) p = p.parent;
       return !!p && this.candidates.has(p) && this.sync.has(p);
     };
-    const refs = new Map(mixed.map((c) => [c, this.refsTo(c.node)!.filter((r) => !inType(r) && syncCode(r))]));
+    const refs = new Map(
+      mixed.map((c) => {
+        const own = this.refsTo(c.node)!.filter((r) => !inType(r) && syncCode(r));
+        // (Kept, or handed to what may keep it, an action may call it there: `hooks.check = check`.)
+        const kept = own.filter((r) => !this.callers.isRunBy(r, c.node));
+        for (const r of kept) this.find(r, "manual", "mixed-ctx", `\`${useText(outerOf(r))}\` hands ${this.nameOf(c.node)} on, and ${OTHERS} there: it stays the asynchronous one, so a query or a mutation that calls it from there gets a Promise. Give each its own`);
+        return [c, own.filter((r) => !kept.includes(r))];
+      }),
+    );
     const texts = this.program.getSourceFiles().flatMap((f) => (this.files.has(f.fileName) ? [f.text] : []));
     const emitted = new Set<Candidate>();
     for (let grew = true; grew; ) {

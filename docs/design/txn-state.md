@@ -92,11 +92,14 @@ callers: they are not deployed. The function of an action's builder is not one e
 synchronous. Not covered: an action that calls a registered function's own handler (`list._handler(ctx, args)`), and one that gets an instance of a class that a query
 made and kept in module state.
 
-An option, not built: refuse at run time instead of copying. The engine alone cannot: `if (!who) throw` only asks whether the Promise is truthy. The
-converted code could: a helper with a caller that is not seen would convert in place, each `await` it loses on `ctx.auth`, `ctx.storage` or `ctx.run*`
-replaced by a call that throws when it is given a Promise (`ctx.db` needs none: an action has no `db`). The cost is one such call for each of these
-`await`s, and no engine change. The price is that an action that does call the helper fails when it runs, where a copy keeps it working, so it could only
-replace the copies made for callers that are not seen. Those are few, so a copy is the better trade today.
+**And the converted code checks itself.** The walk is not a proof: JavaScript has more ways to reach a function than it follows, and one missed way would
+let an anonymous caller in (`if (!who) throw` only asks whether a Promise is truthy). So a form without a rule is "unknown", and each helper made
+synchronous, in place or as a copy, wraps its calls that are a Promise in an action (`ctx.auth`, `ctx.storage`, `ctx.scheduler`, `ctx.run*`) in `syncValue`
+(contracts.md): there it throws, and the action fails even when its code catches the error. `ctx.db` and `ctx.meta` need none: an action has neither. A
+handler written where it is registered has none either, since nothing else gives it a ctx.
+
+An option, not built: with that check, a helper with a caller that is not seen could convert in place, without a copy. An action that does call it would
+then fail when it runs, where a copy keeps it working. Such helpers are few, so a copy is the better trade today.
 
 **A builder that the app wraps** (`wrapped.ts`): `const query = timed(baseQuery)`. A call that is given one builder gives a builder of its kind when the
 function called only calls that parameter, each time with one definition; returns one function of one parameter, whose every `return` is such a call; and

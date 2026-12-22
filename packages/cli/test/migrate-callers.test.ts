@@ -1,11 +1,13 @@
 // Who may call a function (`ember migrate convex`, src/migrate/callers.ts and records.ts): one that only queries and
 // mutations call becomes synchronous, however its calls are written; with an action among them, or a use that cannot be
 // followed, the check keeps its `await`. Each app runs as it was written and converted (migrate-app.ts).
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
-import { seededRandom } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
+import { pathToFileURL } from "node:url";
+import { actionGeneric, defineSchema, queryGeneric, seededRandom, unsafeRef } from "@freecorps/ember-server";
+import { emberTest } from "@freecorps/ember-testing";
+import { describe, expect, it, vi } from "vitest";
 import { Analysis } from "../src/migrate/analyze.ts";
 import { answered, app, HEAD, holes, REFUSED, root, type Call } from "./migrate-app.ts";
 
@@ -136,6 +138,62 @@ const HIDDEN: Record<string, [string, string]> = {
   optionalMember: ["const R: { one?: any } = { one: F };", "await R.one?.(ctx);"],
 };
 /** Written for the app: names of its own for each shape. */
+/** Those of the review of #536: what each keeps, how an action gets it, and what the query that uses `F` does first. */
+const DROPPED: Record<string, [string, string, string?, string?]> = {
+  then: ["const loadF = async (): Promise<any> => ({ user: F });", "await loadF().then((g) => g.user(ctx));"],
+  thenPicked: ["const loadF = async () => ({ user: F });", "await loadF().then(({ user }) => user(ctx as any));"],
+  thenPassed: ["const loadF = async () => ({ user: F });", "const g: any = await loadF().then((x) => x); await g.user(ctx);"],
+  caught: ["const loadF = async () => ({ user: F });", "const g = await loadF().catch(() => null); await g!.user(ctx);"],
+  finally: ["const loadF = async () => ({ user: F });", "const g = await loadF().finally(() => {}); await g.user(ctx);"],
+  thenClosure: ["const loadF = async (kind: string) => ({ user: async (c: any) => { if (kind) await F(c); } });", `await loadF("a").then((g) => g.user(ctx));`],
+  thenAny: ["const loadF: any = async () => ({ user: F });", "await loadF().then((g: any) => g.user(ctx));"],
+  thenAcross: [`import { loadF } from "./FILE";`, "await loadF().then((g) => g.user(ctx));", "", `import { F } from "./b";\nexport const loadF = async () => ({ user: F });\n`],
+  byRecord: [
+    "interface PolicyF { rule(kind: string): (c: any) => Promise<any> } class OrgF implements PolicyF { rule(kind: string) { return async (c: any) => { if (kind) await F(c); }; } } const R: Record<string, PolicyF> = { org: new OrgF() };",
+    `await R["org" as string]!.rule("x")(ctx);`,
+  ],
+  byAbstract: ["abstract class RootF { abstract make(): any; async run(c: any) { await this.make()(c); } } class LeafF extends RootF { make() { return F; } } const madeF: RootF = new LeafF();", "await madeF.run(ctx);"],
+  byInterface: ["interface MakerF { make(): any } class LocalF implements MakerF { make() { return F; } } const madeF: MakerF = new LocalF();", "await madeF.make()(ctx);"],
+  byBase: ["class BaseF { make(): any { return null; } } class SubF extends BaseF { override make() { return async (c: any) => { await F(c); }; } } const madeF: BaseF = new SubF();", "await madeF.make()(ctx);"],
+  byStatic: ["class HereF { static make() { return { one: F }; } } const madeF: any = HereF;", "await madeF.make().one(ctx);"],
+  thisApart: ["async function stepF(this: any, c: any) { await this.need(c); } const R = { need: F, run: stepF };", "await R.run(ctx);"],
+  thisMixin: ["const baseF = { async run(this: any, c: any) { await this.need(c); } }; const R = { need: F, ...baseF };", "await R.run(ctx);"],
+  thisBorrowed: ["const baseF = { async run(this: any, c: any) { await this.need(c); } }; const R = { need: F, run: baseF.run };", "await R.run(ctx);"],
+  thisWrapped: ["const sameF = <T,>(x: T): T => x; const R = { need: F, run: sameF(async function (this: any, c: any) { await this.need(c); }) };", "await R.run(ctx);"],
+  thisEither: ["const R = { need: F, run: Date.now() > 0 ? async function (this: any, c: any) { await this.need(c); } : async () => {} };", "await R.run(ctx);"],
+  thisMade: ["const makeF = () => ({ need: F, run: stepF }); async function stepF(this: any, c: any) { await this.need(c); }", "await makeF().run(ctx);"],
+  thisStored: ["const keptF: any = {}; const keepF = (x: any) => { keptF.r = x; }; const R = { need: F, share() { keepF(this); } }; R.share();", "await keptF.r.need(ctx);"],
+  entryAt: ["const R = { one: F };", "for (const e of Object.entries(R)) await (e.at(-1) as any)(ctx);"],
+  entryPop: ["const R = { one: F };", "for (const e of Object.entries(R)) await (e.pop() as any)(ctx);"],
+  entrySlice: ["const R = { one: F };", "for (const e of Object.entries(R)) await (e.slice(1)[0] as any)(ctx);"],
+  entryConcat: ["const R = { one: F };", "for (const e of Object.entries(R)) await ((e as any[]).concat([])[1] as any)(ctx);"],
+  entryMap: ["const R = { one: F };", `for (const e of Object.entries(R)) await Promise.all((e as any[]).map((x) => (typeof x === "function" ? x(ctx) : null)));`],
+  entrySpread: ["const R = { one: F };", "for (const e of Object.entries(R)) await ([0, ...e][2] as any)(ctx);"],
+  orWritten: ["const R: any = { one: F }; const otherF = async () => {};", "const f = (R.one ??= otherF); await f(ctx);"],
+  orWrittenLater: ["const R: any = { need: F }; const getF = () => (R.need ||= null);", "await getF()(ctx);"],
+  thisParameter: ["function giveF(this: any, step: any) { return step; }", "await (giveF as any)(F)(ctx);"],
+  defaulted: ["", "let a: any; ({ a = F } = {} as any); await a(ctx);"],
+  indexPattern: ["const R = [F];", "const { 0: first } = R; await (first as any)(ctx);"],
+  afterSpread: ["const twoF: any[] = [async () => {}, async () => {}]; const keptF: any = {}; const keepItF = (f: any) => { keptF.f = f; }; const R: any[] = [...twoF, keepItF, async () => {}]; R[2](F);", "await keptF.f(ctx);"],
+  whole: ["const R = { one: F };", "await (R.valueOf() as any).one(ctx);"],
+  prototype: ["const R = { one: F }; const childF: any = { __proto__: R };", "await childF.one(ctx);"],
+  // A function written in a query with a ctx of its own.
+  inlineMember: ["const keptF: any = {};", "await keptF.r.run(ctx);", "keptF.r = { run: async (c: any) => { await F(c); } };"],
+  inlineWrapped: ["const keptF: any = {}; const sameF = (x: any) => ({ x });", "await keptF.r.x(ctx);", "keptF.r = sameF(async (c: any) => { await F(c); });"],
+  inlineLibrary: ["const keptF: any = {};", "await keptF.r(ctx);", "keptF.r = keep(async (c: any) => { await F(c); });"],
+  inlineHelper: ["const keptF: any = {}; const holdF = (x: any) => { keptF.r = { x }; };", "await keptF.r.x(ctx);", "holdF(async (c: any) => { await F(c); });"],
+  // A reference in a query that an action calls: it is not the synchronous copy.
+  stored: ["const keptF: any = {};", "await keptF.f(ctx);", "keptF.f = F;"],
+  storedKey: ["const mapF = new Map<any, number>();", "for (const f of mapF.keys()) await f(ctx);", "mapF.set(F, 1);"],
+  storedSet: ["const setF = new Set<any>();", "for (const f of setF) await f(ctx);", "setF.add(F);"],
+  storedMember: ["const keptF: any = {};", "await keptF.r.one(ctx);", "keptF.r = { one: F };"],
+  ownName: ["const keptF: any = {}; const goF = async function me(c: any): Promise<void> { keptF.f = me; await F(c); };", "await keptF.f(ctx);", "await goF(ctx);"],
+  ownMap: ["const keptF: any = {}; const listF = { map(f: any) { keptF.f = f; } }; listF.map(F);", "await keptF.f(ctx);"],
+  ownThen: ["const keptF: any = {}; const laterF = { then(f: any) { keptF.f = f; } }; laterF.then(F);", "await keptF.f(ctx);"],
+  reduced: ["const keptF: any = {}; keptF.f = [1].reduce((x: any) => x, F as any);", "await keptF.f(ctx);"],
+  mapThis: ["const keptF: any = {}; [1].map(function (this: any) { keptF.f = this.f; }, { f: F });", "await keptF.f(ctx);"],
+};
+
 const own = (shape: string, text: string) => text.replace(/\bR\b/g, `R_${shape}`).replace(/\b([a-z]*)F\b/g, `$1F_${shape}`).replaceAll("FILE", `file_${shape}`);
 
 describe("ember migrate convex: who may call a function", () => {
@@ -195,6 +253,54 @@ describe("ember migrate convex: who may call a function", () => {
     expect(holes(out)).toEqual({});
     for (const n of names) expect(out[`${n}_a`]!.converted, n).toEqual(RIGHT);
   }, 120_000);
+
+  it("a use that is not followed is a caller nobody sees: the action keeps its check, and does not need the one at run time", async () => {
+    let text = "";
+    const files: Record<string, string> = {};
+    for (const [name, [pre, body, first = "", file]] of Object.entries(DROPPED)) {
+      if (file) files[`file_${name}.ts`] = own(name, file);
+      const as = (code: string) => own(name, code).replace(/\(ctx([,)])/g, "(ctx as any$1");
+      text += `${file ? "export " : ""}async function F_${name}(ctx: QueryCtx) { ${CHECK} }\n${own(name, pre)}\n${fnOf("query", `${name}_q`, `${as(first)} await F_${name}(ctx);`)}${fnOf("action", `${name}_a`, as(body))}`;
+    }
+    const a = await app("callers-dropped", `${HEAD}import { keep } from "guards";\n${text}`, files);
+    const names = Object.keys(DROPPED);
+    const out = await answered(a, names.flatMap((n): Call[] => [{ fn: `${n}_q`, kind: "query" }, { fn: `${n}_a`, kind: "action" }]));
+    for (const n of ["stored", "storedKey", "storedSet", "storedMember"]) expect(a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`hands F_${n} on`)), n).toHaveLength(1);
+    expect(Object.fromEntries(names.filter((n) => JSON.stringify(out[`${n}_a`]!.converted) !== JSON.stringify(RIGHT)).map((n) => [n, out[`${n}_a`]]))).toEqual({});
+    expect(holes(out)).toEqual({});
+  }, 120_000);
+
+  it("a helper made synchronous refuses to run in an action, for each thing that is a Promise there; its error cannot be ignored", async () => {
+    // What each asks of its ctx, and whether it is only what an action has not (there it fails as it did in Convex).
+    const ASKS: Record<string, [string, string?]> = {
+      auth: ["await ctx.auth.getUserIdentity()"],
+      authThen: ["await ctx.auth.getUserIdentity().then((x) => x)"],
+      authAll: ["(await Promise.all([ctx.auth.getUserIdentity(), null]))[0]"],
+      authTaken: ["await auth.getUserIdentity()", "const { auth } = ctx;"],
+      authHanded: ["await askedAuth(ctx.auth)"],
+      storageUrl: ["await ctx.storage.getUrl(args.file)"],
+      scheduled: ["await ctx.scheduler.runAfter(0, args.fn, {})"],
+      ran: ["await ctx.runQuery(args.fn, {})"],
+      system: ["await ctx.db.system.get(args.file as Id<\"_storage\">)"],
+      db: ["await ctx.db.query(\"docs\").first()"],
+    };
+    const text = Object.entries(ASKS).map(([n, [ask, before = ""]]) => `export async function ${n}(ctx: QueryCtx & MutationCtx, args: any) { try { ${before} if (!(${ask})) return "denied"; } catch { return "failed"; } return "secret"; }\nexport const ${n}_q = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => { return await ${n}(ctx, {}); } });\n`).join("");
+    const a = await app("callers-refuse", `${HEAD}import type { Id } from "./_generated/dataModel";\nasync function askedAuth(auth: QueryCtx["auth"]) { return await auth.getUserIdentity(); }\n${text}export const own = query({ args: { id: v.id("docs") }, handler: async (ctx) => { const { auth } = ctx; const who = (await ctx.auth.getUserIdentity()) ?? (await auth.getUserIdentity()); if (!who) throw new Error("denied"); return "secret"; } });\n`);
+    const made = (await import(pathToFileURL(join(a.dir, "ember", "b.ts")).href)) as Record<string, (ctx: unknown, args: unknown) => unknown>;
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const got: Record<string, string> = {};
+    for (const name of Object.keys(ASKS)) {
+      const act = actionGeneric({ args: {}, handler: async (ctx) => made[name]!(ctx, { file: "x", fn: unsafeRef("m:none") }) as string });
+      const t = emberTest({ schema: defineSchema({ tables: {} }), modules: { m: { act, none: queryGeneric({ args: {}, handler: () => null }) } } });
+      got[name] = await t.action(unsafeRef("m:act"), {}).then(String, (e: { code: string }) => e.code);
+    }
+    log.mockRestore();
+    expect(got).toEqual({ ...Object.fromEntries(Object.keys(ASKS).map((n) => [n, "AsyncHandler"])), db: "failed" });
+    // A handler written where it is registered has a ctx that nothing else gives.
+    const own = a.text.slice(a.text.indexOf("export const own"));
+    expect(own).not.toContain("syncValue");
+    expect(own).toContain("(ctx.auth.getUserIdentity()) ?? (auth.getUserIdentity())");
+  }, 60_000);
 
   // A check goes through a random chain of values, and comes out of it in a query, and in an action half the time.
   const SEED = Number(process.env.EMBER_BUILDERS_SEED ?? 1);
@@ -293,6 +399,81 @@ describe("ember migrate convex: who may call a function", () => {
     }
   }, 60_000);
 
+  /** More of what JavaScript has: not all of it is followed. */
+  const WILD: typeof WRAPS = [
+    ...WRAPS,
+    (x, n) => ({ pre: `const load${n} = async () => ({ a: ${x} });`, is: `load${n}`, get: (v) => `(await ${v}().then((g: any) => g)).a` }),
+    (x, n) => ({ pre: `const load${n} = async () => ({ a: ${x} });`, is: `load${n}`, get: (v) => `(await ${v}().catch(() => null as any)).a` }),
+    (x) => ({ is: `Promise.resolve(${x})`, get: (v) => `(await ${v})` }),
+    (x, n) => ({ pre: `interface Maker${n} { make(): any } class Local${n} implements Maker${n} { make() { return ${x}; } }`, is: `new Local${n}() as Maker${n}`, get: (v) => `${v}.make()` }),
+    (x, n) => ({ pre: `class Here${n} { static make() { return ${x}; } }`, is: `Here${n} as any`, get: (v) => `${v}.make()` }),
+    (x) => ({ is: `{ a: ${x}, give() { return this.a; } }`, get: (v) => `${v}.give()` }),
+    (x, n) => ({ pre: `const base${n} = { give(this: any) { return this.a; } };`, is: `{ a: ${x}, ...base${n} }`, get: (v) => `(${v} as any).give()` }),
+    (x, n) => ({ pre: `function give${n}(this: any) { return this.a; }`, is: `{ a: ${x}, give: give${n} }`, get: (v) => `(${v} as any).give()` }),
+    (x) => ({ is: `{ a: ${x} }`, get: (v) => `(Object.entries(${v})[0] as any[]).at(-1)` }),
+    (x) => ({ is: `{ a: ${x} }`, get: (v) => `([0, ...(Object.entries(${v})[0] as any[])] as any[])[2]` }),
+    (x) => ({ is: `{ a: ${x} } as any`, get: (v) => `(${v}.a ??= null)` }),
+    (x) => ({ is: `{ __proto__: { a: ${x} } } as any`, get: (v) => `${v}.a` }),
+    (x) => ({ is: `Object.create({ a: ${x} })`, get: (v) => `${v}.a` }),
+    (x) => ({ is: `{ a: ${x} }`, get: (v) => `(${v}.valueOf() as any).a` }),
+    (x) => ({ is: `{ get a() { return ${x}; } }`, get: (v) => `${v}.a` }),
+    (x) => ({ is: `(function* () { yield ${x}; })`, get: (v) => `([...${v}()] as any[])[0]` }),
+    (x) => ({ is: `new Proxy({ a: ${x} } as any, {})`, get: (v) => `${v}.a` }),
+    (x) => ({ is: `{ [Symbol.for("a")]: ${x} } as any`, get: (v) => `${v}[Symbol.for("a")]` }),
+    (x) => ({ is: `((f: any = ${x}) => f)`, get: (v) => `${v}()` }),
+    (x) => ({ is: `((_: TemplateStringsArray, f: any) => f)\`\${${x}}\``, get: (v) => v }),
+    (x) => ({ is: `(() => { try { throw ${x}; } catch (e) { return e as any; } })()`, get: (v) => v }),
+    (x) => ({ is: `new Set<any>([${x}])`, get: (v) => `[...${v}][0]` }),
+    (x) => ({ is: `Object.fromEntries([["a", ${x}]]) as any`, get: (v) => `${v}.a` }),
+    (x) => ({ is: `[0, ${x}] as any[]`, get: (v) => `${v}.reduce((_: any, f: any) => f)` }),
+    (x) => ({ is: `[${x}] as any[]`, get: (v) => `${v}.toReversed().concat([])[0]` }),
+    (x, n) => ({ pre: `const first${n} = (list: any) => { const { 0: f } = list; return f; };`, is: `[${x}] as any[]`, get: (v) => `first${n}(${v})` }),
+    (x) => ({ is: `(0, ${x}) as any`, get: (v) => v }),
+    (x, n) => ({ pre: `let kept${n}: any; const put${n} = (o: { f: any }) => { ({ f: kept${n} } = o); }; put${n}({ f: ${x} });`, is: `(() => kept${n})`, get: (v) => `${v}()` }),
+    (x, n) => ({ pre: `const all${n}: any[] = []; all${n}[all${n}.length] = ${x};`, is: `all${n}`, get: (v) => `${v}[0]` }),
+    (x, n) => ({ pre: `const all${n}: any = {}; Object.defineProperty(all${n}, "a", { value: ${x} });`, is: `all${n}`, get: (v) => `${v}.a` }),
+  ];
+  /** What only a function has: first in a chain. */
+  const FIRST: typeof WRAPS = [
+    OPENER,
+    (x) => ({ is: `(${x} as any).bind(null)`, get: (v) => v }),
+    (x) => ({ is: `((...given: any[]) => (${x} as any)(...given))`, get: (v) => v }),
+  ];
+  it("random chains of anything: no action lets anyone in; what is not followed fails with the check at run time", async () => {
+    const random = seededRandom(SEED + 1000);
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(random() * xs.length)]!;
+    const calls: Call[] = [];
+    const how: Record<string, string> = {};
+    let text = "";
+    for (let i = 0; i < 150; i++) {
+      let own = `async function check${i}(ctx: QueryCtx) { ${CHECK} }\nasync function given${i}(ctx: any, o: { run: any }) { await o.run(ctx); }\n`;
+      let value = `check${i}`;
+      let get = (v: string) => v;
+      for (let d = 0, depth = 1 + Math.floor(random() * 3); d < depth; d++) {
+        const w = pick(d === 0 && random() < 0.2 ? FIRST : WILD)(value, `${i}_${d}`);
+        own += `${w.pre ?? ""}\n${pick(["const", "const", "let"])} v${i}_${d} = ${w.is};\n`;
+        value = `v${i}_${d}`;
+        const outer = get;
+        get = (v) => outer(w.get(v));
+      }
+      own += `${fnOf("query", `q${i}`, `await check${i}(ctx);`)}${fnOf("action", `a${i}`, pick(IN_ACTIONS)(get(value), "ctx as any", String(i)))}`;
+      how[`a${i}`] = own;
+      text += own;
+      calls.push({ fn: `q${i}`, kind: "query" }, { fn: `a${i}`, kind: "action" });
+    }
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const a = await app(`callers-wild-${SEED}`, `${HEAD}import { keep } from "guards";\n${text}`);
+    const out = await answered(a, calls);
+    log.mockRestore();
+    const isCheck = (o: unknown) => /^threw: syncValue\(\) was given a Promise/.test((o as { error?: string }).error ?? "");
+    const late = calls.filter((c) => c.kind === "action" && out[c.fn]!.converted.every(isCheck)).map((c) => c.fn);
+    const wrong = calls.filter((c) => !late.includes(c.fn) && JSON.stringify(out[c.fn]!.converted) !== JSON.stringify(RIGHT)).map((c) => [how[c.fn] ?? c.fn, out[c.fn]]);
+    expect(wrong, `seed ${SEED}`).toEqual([]);
+    // (What the one at run time catches is what this analysis misses: it should stay rare.)
+    expect(late.length, late.map((f) => how[f]).join("\n")).toBeLessThan(150 / 20);
+    if (process.env.EMBER_WILD_OUT) appendFileSync(process.env.EMBER_WILD_OUT, `${JSON.stringify({ seed: SEED, late: late.length, sync: calls.filter((c) => a.text.includes(`\nfunction check${c.fn.slice(1)}(`) && c.kind === "query").length, how: late.map((f) => how[f]) })}\n`);
+  }, 120_000);
+
   it("a class or a member with a decorator is anyone's", async () => {
     const pre = "const kept: any = {}; const take = (x: any, _: any): any => { kept.x = x; };";
     for (const [name, text] of Object.entries({ whole: "@take class Guard { async run(ctx: QueryCtx) { await check(ctx); } }", member: "class Guard { @take async run(ctx: QueryCtx) { await check(ctx); } }" })) {
@@ -360,6 +541,21 @@ ${fnOf("query", "q", "await audit(ctx); await check(ctx);")}`, {}, true);
     // (The helper has: it is what to change.)
     expect([...of("async-helper"), ...of("mixed-ctx"), ...of("sync-twin")]).toContain("audit");
   }, 60_000);
+
+  it.each([["the same", "r"], ["a copy", "({ ...r, kind: 1 })"], ["through another", "same(same(r))"]])("the work grows with the app, not with its square, when a helper gives back what it is given: %s", (_, body) => {
+    const work = (rules: number) => {
+      const dir = join(root, `rules-${rules}-${body.length}`);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "a.ts");
+      const ns = Array.from({ length: rules }, (_, i) => i);
+      writeFileSync(file, `declare const k: "r0"; declare const ctx: any;\nconst same = <T,>(r: T): T => r;\nconst rule = <T extends object>(r: T) => ${body};\n${ns.map((i) => `export const r${i} = rule({ see: async (c: any) => { await c.auth.getUserIdentity(); }, edit: async (c: any) => { await c.auth.getUserIdentity(); } });\n`).join("")}const RULES = { ${ns.map((i) => `r${i}`).join(", ")} };\nexport const go = async () => { await RULES[k].see(ctx); await RULES[k].edit(ctx); };\n`);
+      const program = ts.createProgram([file], { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, strict: true, noEmit: true, types: [] });
+      const a = new Analysis(program, new Set([file]), () => "a.ts");
+      a.run();
+      return a.callers.records.followed;
+    };
+    expect(work(80)).toBeLessThan(2.2 * work(40));
+  });
 
   it("every function a callee may be, or none", () => {
     const dir = join(root, "called-at");
