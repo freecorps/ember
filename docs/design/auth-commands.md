@@ -393,8 +393,8 @@ The issue's count, from a large multi-tenant B2B app: `updateOne` ×8, `create` 
 | 12 | `create user` | random home, email reserved from there | system | rewritten |
 | 13 | `create team` or `subscription` (org-referenced) | O | org for a team; a subscription, system only (§7.3) | rewritten |
 | 14 | `deleteOne member where id` | O | org | rewritten |
-| 15 | `deleteMany session where userId` | H, by the placement field | user; or org, which deletes only sessions whose active org is X (§7.1); or system | rewritten |
-| 16 | `deleteMany invitation where organizationId` | O | org | rewritten |
+| 15 | `deleteMany session where userId` | H, by the placement field | user; or org, which deletes only sessions whose active org is X (§7.1); or system | reported: one page of Convex's may leave rows (§13) |
+| 16 | `deleteMany invitation where organizationId` | O | org | reported: one page of Convex's may leave rows (§13) |
 | 17 | a custom component mutation (an app function inside the Better Auth component, e.g. a multi-row write) | — | — | reported: its body runs inside Convex's component and has no Auth-side counterpart; the app ports it as commands or as an Auth hook. Decision 15 |
 
 A `where` that matches none of the routable forms throws `CommandNotRoutable` at N > 1 (§4.2), and the codemod reports it (§13).
@@ -515,7 +515,7 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 | `await ctx.runMutation(components.betterAuth.adapter.create, { input: { model, data } })` | `authCommands(ctx, "<model>").create(data)` |
 | `… adapter.updateOne, { input: { model, where, update } }` | `authCommands(ctx, "<model>").update(where, update)` |
 | `… adapter.deleteOne, { input: { model, where } }` | `authCommands(ctx, "<model>").delete(where)` |
-| `… adapter.deleteMany, { input: { model, where }, paginationOpts }` | `authCommands(ctx, "<model>").deleteMany(where)` |
+| `… adapter.deleteMany, { input: { model, where }, paginationOpts }` | `authCommands(ctx, "<model>").deleteMany(where)`, where the page held every match |
 
 - **`authCommands(ctx, model)`** is `ctx.authCommands[model]` behind a check, generated in the app's `authCompat.ts`. The Auth DO refuses a command its shard may not send (§7) only after the mutation committed, so the app would keep its half of the change. Convex's call had every organization's rows, so the helper throws `WrongShard` first, and nothing commits: outside `global:main` (`ctx.shard`), unless the write names the shard's own organization or a row its copy has, and always for `user`, `session` and `subscription`, whatever else the write names. In every shard it also refuses, with `ValidationError`, what the Auth DO finds wrong only later: a field Better Auth does not have with the app's plugins (the generated `AUTH_FIELDS`), one it sets itself (`input: false`, on the organization's rows), a unique one, a value of another type, a new row without a field it needs, and an update of the row's id or of what places it. For an app whose component threw on an `updateOne` that matched no row (up to 0.12.7), an update looks the row up in the shard's copy: `NotFound` when it is not there, `Unavailable` while the copy is not complete, and `WrongShard` on `global:main`, which has none. In an action, `ctx.authAdmin` has the same check where it would answer `NotFound`, or count 0, for another organization's row.
 - **What is reported** (findings of kind `manual`):
@@ -531,11 +531,11 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
   - a call whose failure something would catch, which now comes after the commit: a `try` with `catch` or `finally`, a `.catch`, a two-argument `.then`, or a function it is handed to, around the call or around any function that leads to it;
   - an update in a mutation of a row the shard's copy cannot tell of, when the component threw for a missing one (a `user`, a `session`, a role, a row not named by its id, an app without organizations): the target is an action;
   - a create or update for which the app has `databaseHooks`, a create with a `generateId` of the app's, an update of a session's active organization: Better Auth may refuse it after the commit;
-  - a `deleteMany` whose page is under 100 rows or not a literal: it chooses how many rows go;
+  - a `deleteMany` whose one page may leave rows that match, since the command deletes them all: all but a `member` or `teamMember` named by its organization or team and its user, with a page of `{ cursor: null, numItems }`, both literal, of 100 or more. A loop until `isDone` is one of those: its item names the one call that replaces it;
   - a call a trigger of the app reaches: Ember's triggers run for commands too, and it could set itself off again;
   - a call with a read of the same model after it in the transaction (later in the function, in a loop around it, in a function it calls or that calls it, through any reference to one) or in a function the transaction schedules or hands on, before the write too, since that may run before the command is sent, or one that cannot be told (after a delete, a read of any model, since deletes cascade): the read would see the row as it was, so a membership just deleted would still pass a check.
 - The component and its operations are followed through other names (`const ba = components.betterAuth`, `const { updateOne } = …adapter`), as for the reads.
-- A rewritten call loses `await`, since `ctx.authCommands` is synchronous, and gains a `// TODO(ember): onComplete` note. It is also listed under "To review" (`auth-write`): when it is applied, with what authority, what happens when no row matches, what a delete takes with it, how long the old access holds after a write that takes it away, and that `deleteMany` deletes every match where Convex deleted a page.
+- A rewritten call loses `await`, since `ctx.authCommands` is synchronous, and gains a `// TODO(ember): onComplete` note. It is also listed under "To review" (`auth-write`): when it is applied, with what authority, what happens when no row matches, what a delete takes with it, how long the old access holds after a write that takes it away, and that no match is a success for `deleteMany`.
 
 ## 14. The model (`packages/auth/test/commands-model/`)
 

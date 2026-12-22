@@ -497,7 +497,7 @@ describe("adapter writes", () => {
     ["updateOne", `{ model: "organization", ${BY_ID}, update: { name: args.b } }`, "", 'authCommands(ctx, "organization").update([{ field: "id", value: args.a }], { name: args.b })'],
     ["updateOne", `{ model: "member", ${BY_ID}, update: { role: args.b } }`, "", 'authCommands(ctx, "member").update([{ field: "id", value: args.a }], { role: args.b })'],
     ["deleteOne", `{ model: "invitation", ${BY_ID} }`, "", 'authCommands(ctx, "invitation").delete([{ field: "id", value: args.a }])'],
-    ["deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', ", paginationOpts: { cursor: null, numItems: 100 }", 'authCommands(ctx, "session").deleteMany([{ field: "userId", value: args.a }])'],
+    ["deleteMany", '{ model: "member", where: [{ field: "organizationId", value: args.a }, { field: "userId", value: args.b }] }', ", paginationOpts: { cursor: null, numItems: 100 }", 'authCommands(ctx, "member").deleteMany([{ field: "organizationId", value: args.a }, { field: "userId", value: args.b }])'],
   ])("in a mutation: %s %s", (op, input, more, out) => {
     const r = app(inMutation(`await ${write(op, input, more)};`));
     expect(r.outputs["a.ts"]).toContain(`handler: (ctx, args) => {\n  ${TODO}${out};\n}`);
@@ -523,14 +523,14 @@ describe("adapter writes", () => {
   const team = await ${write("create", '{ model: "team", data: { name: "x", organizationId: args.a, createdAt: 1 } }')};
   await ${write("updateOne", '{ model: "team", where: [{ field: "_id", value: team._id }], update: { name: "y" } }')};
   await ${write("deleteOne", `{ model: "invitation", ${BY_ID} }`)};
-  await ${write("deleteMany", '{ model: "member", where: [{ field: "organizationId", value: args.a }] }', ", paginationOpts: { cursor: null, numItems: 100 }")};
+  await ${write("deleteMany", '{ model: "member", where: [{ field: "organizationId", value: args.a }, { field: "userId", value: "u1" }] }', ", paginationOpts: { cursor: null, numItems: 100 }")};
 } });
 `, { plugins: "organization({ teams: { enabled: true } }), " });
     const text = r.outputs["a.ts"]!;
     expect(text).toContain('const team = await authCreate(ctx, "team", { name: "x", organizationId: args.a, createdAt: 1 });');
     expect(text).toContain('await authUpdateOne(ctx, "team", [{ field: "id", value: team._id }], { name: "y" });');
     expect(text).toContain('await authDeleteOne(ctx, "invitation", [{ field: "id", value: args.a }]);');
-    expect(text).toContain('await authDeleteMany(ctx, "member", [{ field: "organizationId", value: args.a }]);');
+    expect(text).toContain('await authDeleteMany(ctx, "member", [{ field: "organizationId", value: args.a }, { field: "userId", value: "u1" }]);');
     expect(new Set(found(r))).toEqual(new Set(["review auth-write"]));
   });
 

@@ -147,11 +147,11 @@ export function promotedFiles(components: readonly LocalComponent[], read: (f: s
 const HOOKS = "The `databaseHooks` of ember/auth.config.ts run on it, and the triggers of its model once you wire them, where Convex's component ran neither";
 /** The models whose rows other rows belong to (`onDelete: cascade` in Better Auth's tables): Convex's component left those. */
 const CASCADES: Readonly<Record<string, string>> = { user: "sessions, accounts, memberships and invitations", organization: "members, invitations, teams and roles", team: "members" };
-const ALL_ROWS = "It deletes every row that matches, where one call of Convex's deleted a page of them (`numItems`); none is a success";
+const ALL_ROWS = "It deletes every row that matches, as Convex's page did: it had room for 100 or more, and a user has one row there. None is a success";
 /** The fields an update may take access away with. (So does a delete, but of a subscription.) */
 const ACCESS = ["role", "permission", "status", "banned", "banExpires", "expiresAt"];
 const takesAccess = (model: string, op: AuthCommandOp, fields: ReadonlySet<string>): boolean => (op === "update" ? ACCESS.some((f) => fields.has(f)) : op !== "create" && model !== "subscription");
-/** The rows of a page of `deleteMany` from which its size bounds a transaction, and is not how many rows to delete. */
+/** A page of `deleteMany` with room for every row of one user in one organization or team (one, or a few after a race). */
 const WHOLE_PAGE = 100;
 /** Array methods and Promise combinators that call what they are given and hide none of its errors. */
 const PASSES_ERRORS = /^(map|forEach|flatMap|filter|reduce|reduceRight|find|findIndex|findLast|findLastIndex|sort|some|every|all|race|then|finally)$/;
@@ -1395,12 +1395,8 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const route = authCommandRoute(model, op, clauses, op === "create" ? Object.fromEntries([...fields].map((f) => [f, "x"])) : null);
     if (route.rule === "none") return `it cannot be routed when Better Auth has several shards: ${route.why}${op === "create" ? "" : ". Read the row first and name it by its id"}`;
     if (op === "deleteMany") {
-      const page = propOf(outer, "paginationOpts");
-      const literal = page && skipOuter(page);
-      const of = (name: string) => ((x) => x && skipOuter(x))(literal && ts.isObjectLiteralExpression(literal) ? propOf(literal, name) : undefined);
-      const n = of("numItems");
-      if (n && of("cursor")?.kind !== ts.SyntaxKind.NullKeyword) return "it deletes one page of the rows that match, from a cursor, and Ember's `deleteMany` all of them: read the rows, then delete each by its id";
-      if (!n || !ts.isNumericLiteral(n) || Number(n.text) < WHOLE_PAGE) return `it deletes one page of the rows that match (\`numItems\` is ${n ? `\`${norm(n, 30)}\`` : "not in sight"}), and Ember's \`deleteMany\` all of them: read the rows, then delete each by its id`;
+      const page = this.onePage(outer, model, where);
+      if (page) return `it deletes one page of the rows that match${page}, and Ember's \`deleteMany\` all of them. If the app means them all (a loop that ends with \`isDone\`), the one call replaces the loop; if not, read the rows, then delete each by its id`;
     }
 
     const statement = this.discarded(c.call);
@@ -1426,6 +1422,18 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     this.editWrite(c, op, where, dataExpr, statement);
     this.find(c.call, "review", "auth-write", `\`${this.label(c)}\` became \`ctx.authCommands.${model}.${op}\`: Better Auth's shard applies it once, after this mutation commits (one that throws sends nothing). A failure there no longer throws here: it is logged (\`AuthCommandFailed\`), or goes to the internal mutation you pass as \`onComplete\`. ${takesAccess(model, op, fields) ? "Until it is applied the old access still holds, and if it fails for good it stays: pass \`onComplete\` if the app must know. " : ""}${op === "delete" ? "No matching row is logged the same way (`NotFound`), where Convex did nothing. " : op === "update" ? (this.updateThrew ? "No such row in this shard's copy throws here, as in Convex: so it runs only in the organization's shard, and `global:main`, which has no copy, throws. " : "No matching row is logged the same way (`NotFound`), where Convex did nothing. ") : ""}It writes with this shard's authority: \`global:main\`, where a converted function runs by default, any row; an organization's shard only its own organization's, and a write that shard may not make throws here (\`WrongShard\`), as does a value its field does not hold. ${HOOKS}${op.startsWith("delete") && CASCADES[model] ? `. Better Auth deletes the row's ${CASCADES[model]} with it, which Convex's component left behind` : ""}${op === "deleteMany" ? `. ${ALL_ROWS}` : ""}`);
     return undefined;
+  }
+  /** Why one page of `deleteMany` may leave rows that match, as words after "the rows that match"; undefined: it holds them all. */
+  private onePage(outer: ts.ObjectLiteralExpression, model: string, where: readonly Clause[]): string | undefined {
+    const given = propOf(outer, "paginationOpts");
+    const page = given && skipOuter(given);
+    if (!page || !ts.isObjectLiteralExpression(page)) return " (`numItems` is not in sight)";
+    const more = page.properties.find((p) => !["numItems", "cursor"].includes(keyOf(p.name) ?? ""));
+    if (more) return `, and the page has \`${keyOf(more.name) ?? norm(more, 40)}\`, which may make it smaller`;
+    const [cursor, n] = ["cursor", "numItems"].map((name) => ((x) => x && skipOuter(x))(propOf(page, name)));
+    if (cursor?.kind !== ts.SyntaxKind.NullKeyword) return ", from a cursor";
+    const one = UNIQUE[model]?.every((f) => where.some((w) => w.name === f));
+    return one && n && ts.isNumericLiteral(n) && Number(n.text) >= WHOLE_PAGE ? undefined : ` (\`numItems\` is ${n ? `\`${norm(n, 30)}\`` : "not in sight"})`;
   }
   /** The field names of an object expression, or undefined when they are not all known. */
   private fieldsOf(e: ts.Expression): Set<string> | undefined {
