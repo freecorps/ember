@@ -176,6 +176,7 @@ const flush = () => {
 // ------------------------------------------------------------------ Cloudflare
 
 let cf: CfClient | null = null;
+let accountId = "";
 async function ours() {
   const scripts = (await cf!.call<Array<{ id: string }>>("GET", "/workers/scripts")).map((s) => s.id).filter((id) => id.startsWith(PREFIX));
   const namespaces = (await cf!.call<Array<{ name: string; script?: string }>>("GET", "/workers/durable_objects/namespaces?per_page=1000")).map((x) => x.script ?? x.name ?? "").filter((x) => x.startsWith(PREFIX));
@@ -187,6 +188,7 @@ async function setup() {
   const mine = (accounts.result ?? []).filter((a: any) => /freecorps/i.test(a.name));
   if (mine.length !== 1) throw new Error("the FreeCorps account was not found for this login: nothing was done");
   const account = mine[0].id as string;
+  accountId = account;
   const client = new CfClient({ accountId: account, token });
   const subdomain = ((await client.request<{ subdomain?: string }>("GET", "/workers/subdomain")).result?.subdomain ?? "") as string;
   redact = (s) => s.split(account).join("<ACCOUNT_ID>").split(subdomain).join("<subdomain>").split(TOKEN).join("<token>").replace(/https?:\/\/[^\s"',)]*workers\.dev[^\s"',)]*/g, "<url>");
@@ -225,6 +227,8 @@ let torn: Promise<void> | null = null;
 const teardown = () =>
   (torn ??= (async () => {
     if (!cf) return;
+    // A login token lasts under an hour, and this run is about that long: read again here (R22's own teardown met a 401).
+    cf = new CfClient({ accountId, token: resolveToken() });
     const r = await cf.request("DELETE", `/workers/scripts/${NAME}?force=true`);
     say(`delete ${NAME}:`, r.success ? "ok" : r.errors);
     await sleep(5_000);

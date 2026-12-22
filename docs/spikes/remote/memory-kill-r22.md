@@ -65,3 +65,61 @@ and lists Workers and namespaces afterwards.
 
 **Local check.** `local` runs the caught `RangeError` and `ctx.abort()` in place of the kills, on Miniflare, which has no
 memory or CPU limit. It checks the harness only. It does see a partial write where one is expected: `range/plain` keeps A.
+
+## Results
+
+One run on 2026-12-22, 03:41-04:15 UTC, account `<ACCOUNT_ID>`, Worker `ember-bench-mem-deb2c9`, from the commit that added
+this plan. 480 repeats, **0 invalid**. Evidence: [`evidence/memory-kill-r22.json`](evidence/memory-kill-r22.json) (the table
+and every repeat), [`evidence/memory-kill-r22-log.txt`](evidence/memory-kill-r22-log.txt).
+
+**A kill by the memory limit is not atomic: in 300 of 300, the writes made before the kill stayed, without the rest of their
+`transactionSync`. A kill by the CPU limit is: in 0 of 150.**
+
+| Kill | Where | Repeats | A kept without B | `by` kept | New instance | Tail |
+|---|---|---|---|---|---|---|
+| `cpu` | `one` | 50 | **0** | 0 | 50 | `exceededCpu` 50 |
+| `cpu` | `nested` | 50 | **0** | 0 | 50 | `exceededCpu` 50 |
+| `cpu` | `plain` | 50 | **0** | 0 | 50 | `exceededCpu` 50 |
+| `heap` | `one` | 50 | **50** | 50 | 50 | `exceededMemory` 50 |
+| `heap` | `nested` | 50 | **50** | 50 | 50 | `exceededMemory` 50 |
+| `heap` | `plain` | 50 | **50** | 50 | 50 | `exceededMemory` 50 |
+| `buffer` | `one` | 50 | **50** | 50 | 50 | `exceededMemory` 49, unseen 1 |
+| `buffer` | `nested` | 50 | **50** | 50 | 50 | `exceededMemory` 48, unseen 2 |
+| `buffer` | `plain` | 50 | **50** | 50 | 50 | `exceededMemory` 47, unseen 3 |
+| `range` (caught, no kill) | `one` | 10 | 0 | 10 | 0 | `ok` 9, unseen 1 |
+| `range` | `nested` | 10 | 0 | 10 | 0 | `ok` 10 |
+| `range` | `plain` | 10 | 10, as expected | 10 | 0 | `ok` 9, unseen 1 |
+
+Each row of 50 is the five surroundings (alarm; with `sync()`; with `sync()` and `setAlarm`; request; request with `sync()`),
+10 repeats each. All five gave the same counts in every row. By the plan's rule all 30 memory variants fail, and all 15 CPU
+variants are atomic with 10 counted repeats each.
+
+- **It was a kill, not an error.** No `catch` ran in any of the 300, and the constructor ran again in all of them. The tail
+  reported `exceededMemory` for 294; the other 6 (all `buffer`) are `unseen`: the tail has no event for them. All 60
+  `heap` and all 60 `buffer` requests were answered "Durable Object's isolate exceeded its memory limit and was reset".
+- **Both writes of A stayed, every time,** the insert and the update, also when the update was in the inner transaction.
+- **An earlier transaction of the same turn** (`by`) is kept after a memory kill and lost after a CPU kill. So after a memory
+  kill nothing of the turn is rolled back, and after a CPU kill everything since the last `sync()` is. What `sync()` had made durable
+  (`pre`), and an alarm set before it, stayed in both.
+- **The database is consistent, the data is not.** In all 480 repeats the table read by primary key and through the index
+  agree, and a second read gave the same rows.
+- **A caught `RangeError` rolls back** as any thrown error does.
+
+**What this does not show:** why the platform does it, and whether it differs by region, date, plan or compatibility date
+(this was one Worker with date 2026-10-01, on one day). Miniflare has no memory limit, and its stand-in,
+`ctx.abort()`, rolls back, so no local test can see it.
+
+**What it means for R21.** Its memory case is explained without an error of the engine: the kill handler's first two rows had
+`at` set to `null`, that stayed, and the rest of the mutation (its `calls` row, its version, its change record) was never
+written. So the extra case in Ember that the plan allowed for was not run.
+
+**What it means for Ember.** Every mutation runs in `transactionSync`. One that is killed by the memory limit can leave some
+of its writes, with no version, no change record, no published update and no error in the database. This is tracked in an
+issue of its own; nothing in the engine was changed here.
+
+### Cleanup
+
+Created: the Worker and its Durable Object namespace. **The driver's own teardown failed:** it had read its login token once,
+at the start, and the token expired before the end (HTTP 401). The Worker was deleted by its exact name about 25 seconds
+later, with a new token, and listing Workers and namespaces shows no `ember-bench-*` left. The driver now reads the token again
+before it deletes.
