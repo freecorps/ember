@@ -236,7 +236,7 @@ export class DueIndexes {
     this.store.reset();
     // What `ember dev` knew was of the data before. When it last printed stays: an import calls this for each chunk.
     for (const told of this.told.values()) {
-      clearTimeout(told.timer);
+      if (told.timer !== undefined) clearTimeout(told.timer);
       told.timer = undefined;
       told.at = null;
     }
