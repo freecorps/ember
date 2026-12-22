@@ -5048,20 +5048,23 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly readyReplicas = new Set<string>();
 
   /**
-   * The sources a batch delivers whose copy is not complete here yet. Empty with no live query to tell (`replicasReady`).
+   * The sources whose copy a batch may complete: one that is not complete here yet, and one a resync delivers a page of.
+   * The latter whatever its state is now: a batch may hold the first page and the last, and so leave it as complete as
+   * it was, with other rows, `seq` and `updatedAt`. Empty with no live query to tell (`replicasReady`).
    */
   private replicasPending(batch: readonly Pending[]): string[] {
-    const out = new Set<string>();
+    const sources = new Set<string>();
+    const resynced = new Set<string>();
     for (const it of batch) {
       if (it.fn !== REPLICA_APPLY_FN) continue;
-      const { source, snapshot } = it.args as { source?: unknown; snapshot?: { end?: unknown } };
+      const { source, snapshot } = it.args as { source?: unknown; snapshot?: unknown };
       if (typeof source !== "string") continue;
-      const live = this.queries.size > 0 || this.gates.size > 0;
-      if (live && !this.readyReplicas.has(source) && !this.replicaReady(source)) out.add(source);
-      // A page of a longer resync: `syncing` until its last one.
-      if (snapshot && !snapshot.end) this.readyReplicas.delete(source);
+      sources.add(source);
+      if (snapshot) resynced.add(source);
     }
-    return [...out];
+    for (const source of resynced) this.readyReplicas.delete(source);
+    if (!sources.size || (!this.queries.size && !this.gates.size)) return [];
+    return [...sources].filter((s) => resynced.has(s) || (!this.readyReplicas.has(s) && !this.replicaReady(s)));
   }
   private replicaReady(source: string): boolean {
     if (readReplicaStatus((sql, ...params) => this.driver.exec(sql, ...params).rows, source).state !== "ready") return false;
