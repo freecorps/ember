@@ -121,6 +121,15 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "mapped elements of a `for await`": handler('await ctx.db.get(id as never);\n  for await (const ok of ids.map((x) => remote(x))) if (!ok) return "denied";'),
     "a `yield`": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) {\n    await ctx.db.get(x as never);\n    yield remote(x);\n  }\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
     "a `yield*`": `async function* checks(ctx: QueryCtx) {\n  await ctx.db.get("x" as never);\n  yield* [remote("x")];\n}\n${handler('for await (const ok of checks(ctx)) if (!ok) return "denied";')}`,
+    // An object that holds what waits: the `await` of the object goes, the one of the field stays.
+    "a field, destructured": `async function rules(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return { ok: remote(id) };\n}\n${unless("await ok", "const { ok } = await rules(ctx, id);\n  ")}`,
+    "the same, of no known type": `async function rules(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return { ok: svc.allowed(id) };\n}\n${unless("await ok", "const { ok } = await rules(ctx, id);\n  ")}`,
+    "a field of a const of the object": `async function rules(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return { ok: svc.allowed(id) };\n}\n${unless("await held.ok", "const made = await rules(ctx, id);\n  const held = made;\n  ")}`,
+    "a field, returned": `async function rules(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return { ok: svc.allowed(id) };\n}\nasync function check(ctx: QueryCtx, id: string) {\n  return (await rules(ctx, id)).ok;\n}\n${unless("await check(ctx, id)")}`,
+    "a field read in another file": [`import { rules } from "./rules";\n${unless("await ok", "const { ok } = await rules(ctx, id);\n  ")}`, { "rules.ts": 'import type { QueryCtx } from "./_generated/server";\nimport * as svc from "acme-rules";\nexport async function rules(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return { ok: svc.allowed(id), sure: fetch(id).then((r) => r.ok) };\n}\n' }],
+    // A field of what a helper is given: a caller may hand over an object that holds a Promise.
+    "a field of an `any` parameter": `async function allowed(ctx: QueryCtx, row: any) {\n  await ctx.db.get(row._id as never);\n  return row.value;\n}\n${unless("await allowed(ctx, { _id: id, value: remote(id) })")}`,
+    "a field of a document that a caller made": `type Row = { _id: string; _creationTime: number; value: any };\nasync function allowed(ctx: QueryCtx, row: Row) {\n  await ctx.db.get(row._id as never);\n  return row.value;\n}\n${unless("await allowed(ctx, { _id: id, _creationTime: 0, value: remote(id) })")}`,
     // A ctx of the app's own.
     "a helper given a db of the app's": `async function load(ctx: QueryCtx, id: string) {\n  return await ctx.db.get(id as never);\n}\n${unless("await load({ ...ctx, db: { get: async (x: string) => ((await remote(x)) ? { _id: x } : null) } as never }, id)")}`,
     "the same, held and handed on": `async function load(ctx: QueryCtx, id: string) {\n  return await ctx.db.get(id as never);\n}\nasync function outer(ctx: QueryCtx, id: string) {\n  return await load(ctx, id);\n}\n${unless("await outer(own, id)", "const db = { get: async (x: string) => ((await remote(x)) ? { _id: x } : null) } as never;\n  const own = { ...ctx, db };\n  ")}`,
@@ -156,7 +165,7 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
       off.mockClear(); // (it holds every program it was called with)
     }
     // (The rules of analyze.ts and own-ctx.ts are enough for these.)
-    expect(kept).toEqual(["a helper given a db of the app's", "the same, held and handed on", "a db given to a helper", "a `let db` given another", "a db written on the ctx"]);
+    expect(kept).toEqual(["a field, destructured", "the same, of no known type", "a field of a const of the object", "a field read in another file", "a helper given a db of the app's", "the same, held and handed on", "a db given to a helper", "a `let db` given another", "a db written on the ctx"]);
   }, 60_000);
 
   it("one root for a callee of no known type, however many wait on it", () => {
@@ -170,6 +179,8 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "an array pushed to with what is synchronous": handler('const ps: Promise<boolean>[] = [];\n  for (const x of ids) ps.push(local(ctx, x));\n  ps[2] = local(ctx, id);\n  if (ps.length !== 3) return "denied";\n  const ok = await Promise.all(ps);\n  if (!ok.every(Boolean)) return "denied";'),
     "a field of any value": `async function field(ctx: QueryCtx, id: string) {\n  const row: any = await ctx.db.get(id as never);\n  return row?.open;\n}\n${unless("await field(ctx, id)")}`,
     "the same, destructured, and in rows": `async function field(ctx: QueryCtx, ids: string[]) {\n  const rows = await Promise.all(ids.map((x) => ctx.db.get(x as never) as any));\n  const [first] = rows;\n  const { open } = first;\n  return rows.map((r: any) => r.open).filter(Boolean).length && open;\n}\n${unless("await field(ctx, ids)")}`,
+    "a field of a document that every caller read": `type Row = { _id: string; _creationTime: number; open: any };\nasync function allowed(ctx: QueryCtx, row: Row) {\n  await ctx.db.get(row._id as never);\n  return row.open;\n}\n${unless("await allowed(ctx, row as any)", "const row = await ctx.db.get(id as never);\n  ")}`,
+    "an argument of any value": `export const see = query({ handler: async (ctx: QueryCtx, args: any) => {\n  const pick = async () => {\n    await ctx.db.get(args.id);\n    return args.id;\n  };\n  if (!(await pick())) return "denied";\n  return "secret";\n} });\n`,
     "JSON.parse": `async function parsed(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return JSON.parse("true");\n}\n${unless("await parsed(ctx, id)")}`,
     "a function of a type parameter, given a value": `async function first<T>(ctx: QueryCtx, v: T, id: string) {\n  await ctx.db.get(id as never);\n  return v;\n}\n${unless("await first(ctx, id, id)")}`,
     "a function that returns nothing": `async function touch(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  console.log(id);\n}\n${handler("await touch(ctx, id);\n  await local(ctx, id).then((x) => console.log(x));")}`,

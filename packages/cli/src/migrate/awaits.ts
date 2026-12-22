@@ -332,8 +332,10 @@ export class Awaits {
   }
 
   /**
-   * Whether a value of no known type is data: it comes from the database or the arguments of a function, whose values
-   * are none that a Promise is (`row.value` of a `v.any()` field), or from `JSON.parse`.
+   * Whether a value of no known type is data: it provably crossed the database (a row that the real `ctx.db` read, a
+   * result of `ctx.runQuery`), the wire (the arguments of a registered function) or `JSON.parse`, where no Promise goes.
+   * A field of what a plain helper is given is data only when its type says a document and every caller gives it one:
+   * of an `any`, a caller may hand over an object that holds a Promise.
    */
   private isData(e: ts.Expression, seen = new Set<ts.Node>()): boolean {
     const x = skipOuter(e);
@@ -349,16 +351,18 @@ export class Awaits {
     if (ts.isAwaitExpression(x)) return to(x.expression);
     if (ts.isConditionalExpression(x)) return to(x.whenTrue) && to(x.whenFalse);
     if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return to(x.left) && to(x.right);
-    if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) return this.isDocument(x.expression) || to(x.expression);
+    if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) return to(x.expression);
     if (ts.isIdentifier(x)) {
       const d = a.declOf(x);
       return !!d && this.boundTo(d, seen);
     }
     const all = (f: FnNode) => {
       const returned = a.returnsOf(f);
-      return returned.length > 0 && returned.every((r) => !r || to(r) || this.kindOf(a.checker.getTypeAtLocation(r)) === "plain");
+      return returned.length > 0 && returned.every((r) => !r || value(r));
     };
-    if (ts.isArrayLiteralExpression(x)) return x.elements.every((el) => to(ts.isSpreadElement(el) ? el.expression : el));
+    const value = (y: ts.Expression) => this.isPrimitive(y) || to(y);
+    if (ts.isObjectLiteralExpression(x)) return x.properties.every((p) => (ts.isPropertyAssignment(p) ? value(p.initializer) : ts.isShorthandPropertyAssignment(p) ? this.isPrimitive(p.name) || this.isShorthandData(p, seen) : ts.isSpreadAssignment(p) && to(p.expression)));
+    if (ts.isArrayLiteralExpression(x)) return x.elements.every((el) => (ts.isSpreadElement(el) ? to(el.expression) : value(el)));
     if (ts.isCallExpression(x)) {
       if (a.isSyncCtxCall(x)) return true;
       const callee = skipOuter(x.expression);
@@ -388,10 +392,11 @@ export class Awaits {
       if (this.a.reach.reassigned(d)) return false;
       const f = d.parent;
       const c = isFnNode(f) ? this.a.candidates.get(f) : undefined;
-      if (c?.role === "handler") return f.parameters[1] === d;
+      if (c?.role === "handler") return f.parameters[1] === d && this.isRegistered(f);
       // The element a callback of an array method is given, or the value a `.then` is.
       const call = f.parent;
-      if (!ts.isCallExpression(call) || call.arguments[0] !== (f as ts.Node) || f.parameters[0] !== d) return false;
+      if (!ts.isCallExpression(call) || call.arguments[0] !== (f as ts.Node)) return this.isGivenData(f, d, seen);
+      if (f.parameters[0] !== d) return false;
       const on = skipOuter(call.expression);
       return ts.isPropertyAccessExpression(on) && (on.name.text === "then" || (READS.has(on.name.text) && !on.name.text.startsWith("reduce"))) && this.isData(on.expression, seen);
     }
@@ -402,10 +407,34 @@ export class Awaits {
     const values = this.a.assignedValues(d);
     return !!values?.length && values.every((v) => this.isData(v, seen));
   }
-  /** A document, by its type: `_id` and `_creationTime`. */
-  private isDocument(e: ts.Expression): boolean {
-    const t = this.a.checker.getNonNullableType(this.a.checker.getTypeAtLocation(e));
-    return (t.isUnion() ? t.types : [t]).every((p) => !!p.getProperty("_id") && !!p.getProperty("_creationTime"));
+  private isShorthandData(p: ts.ShorthandPropertyAssignment, seen: Set<ts.Node>): boolean {
+    const d = this.a.declOf(p);
+    return !!d && this.boundTo(d, seen);
+  }
+  /** The handler of a builder of Convex's own: a custom one may put anything in the arguments. */
+  private isRegistered(f: ts.Node): boolean {
+    let n: ts.Node = f.parent;
+    while (n && !ts.isCallExpression(n) && !ts.isStatement(n)) n = n.parent;
+    const from = n && ts.isCallExpression(n) ? this.a.importOf(n.expression) : undefined;
+    return !!from && (/(^|\/)_generated\/server(\.js)?$/.test(from.module) || from.module === "convex/server");
+  }
+  /** A parameter with the type of a document, in a helper whose every reference is a call that gives it data. */
+  private isGivenData(f: ts.Node, d: ts.ParameterDeclaration, seen: Set<ts.Node>): boolean {
+    if (!isFnNode(f)) return false;
+    const t = this.a.checker.getNonNullableType(this.a.checker.getTypeAtLocation(d));
+    if (!(t.isUnion() ? t.types : [t]).every((p) => !!p.getProperty("_id") && !!p.getProperty("_creationTime"))) return false;
+    const refs = this.a.refsTo(f);
+    const at = f.parameters.indexOf(d);
+    return !!refs?.length && refs.every((r) => {
+      const callee = ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r;
+      const call = callee.parent;
+      const given = ts.isCallExpression(call) && call.expression === callee && !call.arguments.some(ts.isSpreadElement) ? call.arguments[at] : undefined;
+      return !!given && this.isData(given, seen);
+    });
+  }
+  private isPrimitive(e: ts.Expression): boolean {
+    const t = this.a.checker.getTypeAtLocation(e);
+    return (t.isUnion() ? t.types : [t]).every((p) => !!(p.flags & PLAIN) || (p.isIntersection() && p.types.some((q) => q.flags & PLAIN)));
   }
 }
 const norm2 = (t: string) => t.replace(/\s+/g, " ").slice(0, 60);

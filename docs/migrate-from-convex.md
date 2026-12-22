@@ -38,7 +38,7 @@ It uses the TypeScript compiler API (the same dependency as codegen, without ts-
 
 - a call of `ctx`'s own (`ctx.db`, `ctx.runQuery`...), and a function that is synchronous and whose returned values are proven too. A `ctx` that the app made with a member of its own (`{ ...ctx, db: guarded }`, `let db` given another, `ctx.db = ...`) is not Ember's: calls through it, in the helpers it is given to as well, keep their `await`;
 - a value whose type cannot be a Promise: a primitive, `null`, an `Id`, a document, an array or an object with members of its own;
-- data of no known type: a field of a row or of the arguments (`row.value` of a `v.any()`), and `JSON.parse`;
+- data of no known type: what provably crossed the database or the wire, a field of a row that the real `ctx.db` read or of the arguments of a registered function (`row.value` of a `v.any()`), and `JSON.parse`. A field of an `any` parameter of a helper is not: a caller may hand over an object that holds a Promise;
 - for `Promise.all`, `for await`, `yield` and `yield*`, every element. An array in a `const` counts with all that is pushed to it or written by index; one that is handed to a function, has another name or is exported does not.
 
 Anything else may wait: `any`, `unknown`, a type parameter, `{}`, `object`, `void`, a call of a package without types, a function that is not seen. The function that awaits it stays async, with a manual item ("may still wait on ..."), and so does what awaits that one. A handler's result that nobody awaits may be of any type, since Ember refuses a Promise there. The root-cause report has one root for each unknown callee or type, with what it blocks.
