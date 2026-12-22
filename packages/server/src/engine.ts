@@ -69,7 +69,7 @@ import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_INSERT
 import { idMicros } from "./ids.ts";
 
 import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
-import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMANDS_DDL, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
+import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMAND_PENDING_SQL, AUTH_COMMANDS_DDL, authCommandContent, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
 
 export interface CreateEngineOptions {
   schema: SchemaDefinition<any, any>;
@@ -2216,6 +2216,11 @@ class EngineImpl implements Engine {
     // resolve (`key_kind`/`key`, D(key) needs an async HMAC).
     const key = c.route.rule === "key" ? c.route : null;
     st.tx.exec(AUTH_COMMAND_INSERT_SQL, c.id, c.target, key?.kind ?? null, key?.key ?? null, c.model, c.op, c.whereJson, c.dataJson, onComplete, st.now, st.now);
+    // The insert above did nothing if the key's first command is still pending (§6.3): it must be this one.
+    const pending = c.key === undefined ? undefined : st.tx.exec(AUTH_COMMAND_PENDING_SQL, c.id)[0];
+    if (pending && authCommandContent(pending as never) !== authCommandContent({ model: c.model, op: c.op, where: c.whereJson, data: c.dataJson })) {
+      throw new EmberError("CommandKeyReused", `authCommands.${c.model}.${c.op}: opts.key ${JSON.stringify(c.key)} names a pending command with other content: give each command its own key`);
+    }
     st.cmds.n++;
   }
 

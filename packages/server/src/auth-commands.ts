@@ -6,7 +6,8 @@
 // Pure TypeScript: the engine runs it in workerd, browsers and React Native alike (no Cloudflare or Node API).
 
 import { v } from "@freecorps/ember-values";
-import type { FunctionReference } from "@freecorps/ember-values";
+import type { FunctionReference, JSONValue } from "@freecorps/ember-values";
+import { canonicalJson } from "./canonical-json.ts";
 import { EmberError } from "./errors.ts";
 import { sha256Hex } from "./sha256.ts";
 
@@ -29,7 +30,8 @@ export interface AuthCommandOptions {
   onComplete?: FunctionReference<"mutation", "internal"> | string;
   /**
    * Replaces the random id with `sha256(source ‖ key)` (§6.3): the app's re-issues of "the same" command get one effect
-   * and the first result. Never reuse a key for a different command. **For 31 days only**: the Auth DO forgets a result 31 days after it wrote it, and a re-issue
+   * and the first result. A key names one command: reused for other content (dates aside), it is refused with
+   * `CommandKeyReused` where the first one is still pending or its result still kept. **For 31 days only**: the Auth DO forgets a result 31 days after it wrote it, and a re-issue
    * after that runs again. For a "once ever", keep your own row. At most 128 characters.
    */
   key?: string;
@@ -99,6 +101,20 @@ export const AUTH_COMMANDS_DDL: readonly string[] = [
 export const AUTH_COMMAND_INSERT_SQL =
   `INSERT INTO "_ember_auth_commands" ("id", "target", "key_kind", "key", "model", "op", "where", "data", "on_complete", "created_at", "attempts", "next_at") ` +
   `VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT ("id") DO NOTHING`;
+export const AUTH_COMMAND_PENDING_SQL = `SELECT "model", "op", "where", "data" FROM "_ember_auth_commands" WHERE "id" = ?`;
+
+/** A time as a command carries one: ms since 1973 or later, or an ISO string. */
+const looksLikeDate = (x: unknown): boolean => (typeof x === "number" ? x >= 1e11 : typeof x === "string" && /^\d{4}-\d\d-\d\dT\d\d:/.test(x));
+/**
+ * What a pending command does, to tell a re-issue under its `opts.key` from another command (§6.3). A re-issue draws its
+ * dates again, so they are left out; this shard does not know the fields' types, so by their look (the Auth shard, which
+ * does, compares the rest once the command is answered). The row id a create drew is left out too: it comes from the key.
+ */
+export function authCommandContent(c: { model: unknown; op: unknown; where: unknown; data: unknown }): string {
+  const undated = (json: unknown): JSONValue => JSON.parse(String(json), (_k, x: unknown) => (looksLikeDate(x) ? "(date)" : x)) as JSONValue;
+  const { id: _drawn, ...data } = undated(c.data) as Record<string, JSONValue>;
+  return canonicalJson([String(c.model), String(c.op), undated(c.where), data]);
+}
 
 /**
  * How a command reaches its Auth shard (§4.2, auth-sharding.md §4.1's owner rule): by a tagged id (`owner`), as a new
@@ -239,7 +255,7 @@ function checkData(data: unknown, op: AuthCommandOp): Record<string, AuthCommand
 
 const UTF8 = new TextEncoder();
 /** The UTF-8 bytes of a command's JSON. */
-const utf8Bytes = (s: string): number => UTF8.encode(s).byteLength;
+export const utf8Bytes = (s: string): number => UTF8.encode(s).byteLength;
 
 /** 128 random bits as 32 hex digits (`crypto.getRandomValues`: workerd, browsers, React Native and Node). */
 export function randomCommandId(): string {
@@ -294,9 +310,9 @@ function placeCommand(route: AuthCommandRoute, shards: number, rowId: string): {
  * Checks one call of `ctx.authCommands.<model>.<op>`, draws its ids and routes it at `shards` Auth shards (§2, §4.1,
  * §4.2). Throws ValidationError, and at N > 1 CommandNotRoutable for a command that names no single owner (rule 4), or
  * for an update that gives its row an owner on another shard: a row never moves (the Auth shard checks the others).
- * `unkeyed`: the ids of a call without `opts.key` (default: random).
+ * `unkeyed`: the ids of a call without `opts.key`, from its checked `where` (default: random).
  */
-export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined, shards = 1, unkeyed?: () => { id: string; rowId: string }): PreparedAuthCommand {
+export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined, shards = 1, unkeyed?: (where: AuthCommandWhere[]) => { id: string; rowId: string }): PreparedAuthCommand {
   if (!MODEL_NAME.test(model)) throw new EmberError("ValidationError", `authCommands: ${JSON.stringify(model)} is not a model name`);
   if (!OPS.has(op)) throw new EmberError("ValidationError", `authCommands: unknown operation ${op}`);
   if (opts !== undefined && (opts === null || typeof opts !== "object")) throw new EmberError("ValidationError", "authCommands: options must be an object ({ onComplete?, key? })");
@@ -310,7 +326,7 @@ export function prepareAuthCommand(source: string, model: string, op: AuthComman
   const d = op === "create" || op === "update" ? checkData(data, op) : {};
   const route = authCommandRoute(model, op, w, op === "create" ? d : null);
   if (route.rule === "none" && shards > 1) throw new EmberError("CommandNotRoutable", `authCommands.${model}.${op}: ${route.why} (docs/design/auth-commands.md §4.2)`);
-  const drawn = key === undefined && unkeyed ? unkeyed() : authCommandIds(source, key);
+  const drawn = key === undefined && unkeyed ? unkeyed(w) : authCommandIds(source, key);
   const { target, rowId } = placeCommand(route, shards, drawn.rowId);
   if (op === "update" && target !== null) {
     const field = placedBy(model)[0];

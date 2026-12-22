@@ -2,7 +2,7 @@
 // types. The sender is in packages/runtime/test/auth-admin.test.ts, the real Auth DO in packages/auth/test/plugins.
 import { describe, expect, expectTypeOf, test } from "vitest";
 import { authAdminCtx, prepareAuthRead, type ActionCtx, type AuthAdminHost, type AuthAdminRow, type MutationCtx, type QueryCtx } from "../src/index.ts";
-import { authJobIds, AUTH_READ_LIMIT, AUTH_READ_LIMIT_MAX, type AuthReadOp } from "../src/auth-admin.ts";
+import { authJobIds, authJobWrite, AUTH_READ_LIMIT, AUTH_READ_LIMIT_MAX, type AuthReadOp } from "../src/auth-admin.ts";
 import { taggedAuthId } from "../src/auth-commands.ts";
 
 const by = (field: string, value: string) => [{ field, value }];
@@ -53,6 +53,7 @@ describe("a read's checks", () => {
       ["findOne []", () => q("findOne", []), /where/],
       ["no where", () => q("findMany", undefined), /where/],
       ["model", () => q("findMany", [], {}, "a b"), /model name/],
+      ["where past 64 KiB, in bytes", () => q("findMany", [{ field: "id", operator: "in", value: ["é".repeat(33_000)] }]), /at most 65536 bytes/],
     ];
     for (const [what, fn, message] of refused) {
       const e = thrown(fn);
@@ -85,10 +86,20 @@ describe("where a read goes", () => {
   });
 });
 
+test("a job's write: the model, the operation and the where, spelled one way; a create's has none", () => {
+  const w = authJobWrite("member", "delete", by("id", "m1"));
+  expect(authJobWrite("member", "delete", [{ value: "m1", field: "id", connector: "AND", operator: "eq" }])).toBe(w);
+  const others = [
+    authJobWrite("member", "delete", by("id", "m2")), authJobWrite("member", "delete", [{ field: "id", value: "m1", operator: "ne" }]), authJobWrite("member", "delete", [{ field: "id", value: "m1", connector: "OR" }]),
+    authJobWrite("member", "delete", by("userId", "m1")), authJobWrite("member", "update", by("id", "m1")), authJobWrite("team", "delete", by("id", "m1")), authJobWrite("member", "create", []),
+  ];
+  expect(new Set([w, ...others]).size).toBe(8);
+});
+
 test("a job's ids: the same for the same write of the same job, another for anything else", () => {
-  const base = ["org:a", "job", "member", "create", 0] as const;
+  const base: Parameters<typeof authJobIds> = ["org:a", "job", "write", 0];
   expect(authJobIds(...base)).toEqual(authJobIds(...base));
-  const all = [base, ["org:b", "job", "member", "create", 0], ["org:a", "job2", "member", "create", 0], ["org:a", "job", "team", "create", 0], ["org:a", "job", "member", "update", 0], ["org:a", "job", "member", "create", 1]] as Array<Parameters<typeof authJobIds>>;
+  const all: Array<typeof base> = [base, ["org:b", "job", "write", 0], ["org:a", "job2", "write", 0], ["org:a", "job", "write2", 0], ["org:a", "job", "write", 1]];
   const ids = all.flatMap((a) => Object.values(authJobIds(...a)));
   expect(new Set(ids).size).toBe(all.length * 2);
   for (const id of ids) expect(id).toMatch(/^[0-9a-f]{32}$/);

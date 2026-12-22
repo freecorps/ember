@@ -71,6 +71,7 @@ export {
 export {
   authAdminCtx,
   authJobIds,
+  authJobWrite,
   prepareAuthRead,
   runActionAs,
   AUTH_READ_LIMIT,

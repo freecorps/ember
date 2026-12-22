@@ -12,7 +12,7 @@ import * as app from "./app.ts";
 import { ORIGIN } from "./auth.config.ts";
 import { rnd } from "./helpers.ts";
 import { by as where, type Data, MAIN, now, type Row, type Tenant, tenantWorld } from "./tenant-world.ts";
-import { auth, CMD_SHARDS, commandsTo, tenantCommands, tenantFour, tenantHooks, tenantOne } from "./worker.ts";
+import { auth, CMD_SHARDS, commandsTo, tenantCommands, tenantFour, tenantHooks, tenantOne, tenantSerial } from "./worker.ts";
 
 /** The fixtures' clause, as the typed api takes it. */
 const by = where as (field: string, value: unknown) => AuthCommandWhere[];
@@ -178,6 +178,58 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       ]);
     });
 
+    it("invitations by email: one page of one order over every shard, by sortBy or createdAt, with select", async () => {
+      const email = `list-${rnd()}@example.test`;
+      const made: Array<{ id: string; role: string; createdAt: number }> = [];
+      for (let i = 0; i < 6; i++) {
+        const org = [X, Y][i % 2]!;
+        const createdAt = now() - 1_000 * ((i * 5) % 7);
+        const { id } = await admin(MAIN).invitation.create({ organizationId: org.id, email, role: `r${(i * 3) % 7}`, status: "pending", expiresAt: now() + 60_000, inviterId: org.user, createdAt });
+        made.push({ id: String(id), role: `r${(i * 3) % 7}`, createdAt });
+      }
+      const find = async (o: Data) => (await admin(MAIN).invitation.findMany(by("email", email), o as never)) as Array<Record<string, unknown>>;
+      const sorted = (f: "role" | "createdAt") => [...made].sort((a, b) => (a[f] < b[f] ? -1 : 1)).map((r) => r.id);
+      for (const [limit, offset] of [[1, 0], [3, 2], [100, 1], [2, 5], [5, 6]] as const) {
+        const page = (xs: string[]) => xs.slice(offset, offset + limit);
+        const got = async (o: Data) => (await find({ limit, offset, ...o })).map((r) => r.id);
+        expect(await got({ sortBy: { field: "role" } })).toEqual(page(sorted("role")));
+        expect(await got({ sortBy: { field: "role", direction: "desc" } })).toEqual(page(sorted("role").reverse()));
+        // With no sortBy one Auth DO answers in its table's order.
+        expect(await got({})).toEqual(page(N === 1 ? made.map((r) => r.id) : sorted("createdAt")));
+      }
+      expect(await find({ sortBy: { field: "role" }, select: ["status"], limit: 1 })).toEqual([{ status: "pending" }]);
+    });
+
+    it("what fails on every try is a ValidationError, not Unavailable: a statement SQLite refuses, an answer past 8 MiB", async () => {
+      // A lone surrogate is bound on its own (`inList`), and a statement takes 100.
+      const value = Array.from({ length: 101 }, (_, i) => `\ud800${i}`);
+      expect(await thrown(admin(MAIN).member.findMany([...by("organizationId", X.id), { field: "role", operator: "in", value }]))).toMatchObject({ code: "ValidationError", message: expect.stringContaining("too many SQL variables") });
+      const a = admin(X.from).team;
+      const big = async (t: string) => on(at(X.id), `UPDATE "team" SET "name" = hex(zeroblob(900000)) WHERE "id" = ?`, t);
+      await big(X.team);
+      for (let i = 0; i < 4; i++) await big(String((await a.create(rowsOf.team(X.id))).id));
+      expect(await thrown(a.findMany([]))).toMatchObject({ code: "ValidationError", message: expect.stringMatching(/8 MiB: select fewer fields, or page with a lower limit/) });
+      expect([(await a.findMany([], { limit: 4 })).length, await a.findMany([], { select: ["organizationId"] })]).toEqual([4, Array(5).fill({ organizationId: X.id })]);
+    });
+
+    it.runIf(N > 1)("rows past what an RPC between Auth shards carries: refused as too large; only the selected columns are read", async () => {
+      const email = `big-${rnd()}@example.test`;
+      const far = [X, Y].find((t) => at(t.id) !== 0)!;
+      for (let i = 0; i < 19; i++) {
+        const { id } = await admin(MAIN).invitation.create({ organizationId: far.id, email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: far.user, createdAt: now() });
+        await on(at(far.id), `UPDATE "invitation" SET "role" = hex(zeroblob(900000)) WHERE "id" = ?`, String(id));
+      }
+      const a = admin(MAIN).invitation;
+      expect(await thrown(a.findMany(by("email", email)))).toMatchObject({ code: "ValidationError", message: expect.stringContaining("8 MiB") });
+      expect(await a.findMany(by("email", email), { select: ["status"] })).toHaveLength(19);
+    });
+
+    it.runIf(N > 1)("a membership by its user with a clause the copy does not answer: the message names what would", async () => {
+      const { code, message } = await thrown(admin(MAIN).member.findMany([...by("userId", X.user), { field: "role", operator: "contains", value: "mem" }]));
+      expect([code, message]).toEqual(["CommandNotRoutable", expect.stringMatching(/by userId takes only eq, ne, in and not_in.*add organizationId or id/)]);
+      expect(message).not.toContain("name it by");
+    });
+
     it.runIf(N > 1)("a where that names no shard is CommandNotRoutable, with the fields that would", async () => {
       const a = admin(MAIN);
       const cases = [
@@ -226,6 +278,15 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       expect(await rowOf("member", Y.member)).toMatchObject({ role: "member" });
     });
 
+    it("no lookup by a hidden field, for global:main too: NotFound or the row would tell its value one call at a time", async () => {
+      const a = admin(MAIN);
+      const guess = (field: string) => ({ field, operator: "gte" as const, value: "0" });
+      expect(await thrown(a.session.update([...by("id", X.session), guess("token")], { activeTeamId: null }))).toMatchObject({ code: "CommandRefused", message: expect.stringContaining("by token") });
+      expect((await thrown(a.session.delete([...by("id", X.session), guess("token")]))).code).toBe("CommandRefused");
+      expect((await thrown(a.user.update([...by("id", X.user), guess("vault")], { name: "x" }))).code).toBe("CommandRefused");
+      expect(await rowOf("session", X.session)).toMatchObject({ activeTeamId: X.team });
+    });
+
     it("by a directory key; a user, then what names it, one after the other", async () => {
       const a = admin(MAIN);
       const { slug } = (await rowOf("organization", X.id)) as { slug: string };
@@ -240,7 +301,11 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     it("opts.key: once, for a mutation's command under it too; no onComplete", async () => {
       const a = admin(X.from);
       const first = await a.team.create(rowsOf.team(X.id), { key: "team-1" });
-      expect(await a.team.create({ ...rowsOf.team(X.id), name: "Another" }, { key: "team-1" })).toEqual(first);
+      expect(await a.team.create({ ...rowsOf.team(X.id), createdAt: now() + 5_000 }, { key: "team-1" })).toEqual(first);
+      // Another write under it is refused, never taken for the first (§6.3).
+      expect(await thrown(a.team.create({ ...rowsOf.team(X.id), name: "Another" }, { key: "team-1" }))).toMatchObject({ code: "CommandKeyReused", message: expect.stringMatching(/a key of its own/) });
+      expect((await thrown(a.team.delete(by("id", X.team), { key: "team-1" }))).code).toBe("CommandKeyReused");
+      expect([await rowOf("team", X.team), await a.team.create(rowsOf.team(X.id), { key: "team-1" })]).toEqual([expect.anything(), first]);
       expect(await a.team.create(rowsOf.team(X.id))).not.toMatchObject({ id: first.id });
       expect(await thrown(a.team.create(rowsOf.team(X.id), { onComplete: "x" } as never))).toMatchObject({ code: "ValidationError", message: expect.stringContaining("onComplete") });
       // The other shard's key of the same name is its own.
@@ -352,10 +417,75 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     });
   });
 
+  describe("a job's next run that skips what the last one did", () => {
+    /** Runs `app:adminWrites` with one list of calls per run of one job; answers each run's error, if a write threw. */
+    const runs = async (...lists: unknown[][]) => {
+      const job = `job-${rnd()}`;
+      const out: string[] = [];
+      for (const calls of lists) {
+        const r = (await runner().run("app:adminWrites", { calls, mark: "x" }, X.from, null, { internal: true, system: true, job })) as { ok: boolean; error?: { code: string; message: string } };
+        out.push(r.error!.code === "CommandKeyReused" ? r.error!.message : r.error!.code);
+      }
+      return out;
+    };
+
+    it("another row's delete, update or deleteMany is its own write, never the first one's success", async () => {
+      const [m1, m2] = [X.member, String((await admin(X.from).member.create(rowsOf.member(X.id, await userOn(0)))).id)];
+      const drop = (id: string) => ({ model: "member", op: "delete", where: by("id", id) });
+      const role = (id: string) => ({ model: "member", op: "update", where: by("id", id), data: { role: "admin" } });
+      await runs([role(m1)], [role(m2)]);
+      expect([(await rowOf("member", m1))!.role, (await rowOf("member", m2))!.role]).toEqual(["admin", "admin"]);
+      await runs([drop(m1)], [drop(m2)]);
+      expect([await rowOf("member", m1), await rowOf("member", m2)]).toEqual([undefined, undefined]);
+      const teams = [X.team, String((await admin(X.from).team.create(rowsOf.team(X.id))).id)];
+      await admin(X.from).teamMember.create({ teamId: teams[1]!, userId: X.user, createdAt: now() });
+      await runs(...teams.map((t) => [{ model: "teamMember", op: "deleteMany", where: by("teamId", t) }]));
+      expect(await admin(X.from).teamMember.count(by("teamId", teams[1]!))).toBe(0);
+    });
+
+    it("another create, or another update of the row, is refused and says to pass a key; the same with new dates is the first", async () => {
+      const [u1, u2] = [await userOn(0), await userOn(2)];
+      const add = (u: string, more: Data = {}) => ({ model: "member", op: "create", data: { ...rowsOf.member(X.id, u), ...more } });
+      const members = () => admin(X.from).member.count(by("organizationId", X.id));
+      const failed = (await runs([add(u1)], [add(u1, { createdAt: now() + 5_000 })]))[1];
+      expect(await members()).toBe(2);
+      const [, reused] = await runs([add(u2)], [add(u1)]);
+      expect(reused).toMatch(/a job's retry made a different write.*Pass each write a key/);
+      expect(failed).not.toMatch(/different write/);
+      expect(await members()).toBe(3);
+      const role = (r: string) => ({ model: "member", op: "update", where: by("id", X.member), data: { role: r } });
+      expect((await runs([role("admin"), role("owner")], [role("owner")]))[1]).toMatch(/Pass each write a key/);
+      expect((await rowOf("member", X.member))!.role).toBe("owner");
+    });
+  });
+
   it("the source is the action's own shard, whatever the action's arguments name", async () => {
     expect(await session(X.user, Y.id)).toBeTruthy();
     const r = await runner().run("app:adminWrites", { calls: [{ model: "member", op: "update", where: by("id", Y.member), data: { role: "owner" } }], mark: "x" }, X.from, null, { internal: true });
     expect(r).toMatchObject({ ok: false, error: { code: "NotFound" } });
     expect(await rowOf("member", Y.member)).toMatchObject({ role: "member" });
+  });
+});
+
+describe("integer ids (generateId \"serial\")", () => {
+  it("a subscription's referenceId may be a user's or an organization's: only a system shard reads or writes one", async () => {
+    const sql = (q: string, ...args: SqlStorageValue[]) => runInDurableObject(env.AUTH_TENANT_SERIAL.get(env.AUTH_TENANT_SERIAL.idFromName("auth")), (_i, s) => s.storage.sql.exec(q, ...args).toArray());
+    const runner = new ActionRunner({ schema: app.schema, functions: { app }, auth: tenantSerial } as never, env as never, () => { throw new Error("no shard call"); });
+    const subs = (source: string) => (runner.ctx(source, null).authAdmin as AuthAdmin).subscription;
+    tenantCommands.userShard = "user";
+    await subs(MAIN).count([]);
+    const d = new Date().toISOString();
+    await sql(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (50, 'Synthetic', 'serial-50@example.test', 0, ?, ?)`, d, d);
+    await sql(`INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES (50, 'Synthetic', 'serial-50', ?)`, d);
+    for (const [id, owner] of [[51, "the user"], [52, "the organization"]]) await sql(`INSERT INTO "subscription" ("id", "plan", "referenceId", "status") VALUES (?, ?, '50', 'active')`, id!, owner!);
+    for (const source of ["org:50", "user:50"]) {
+      const a = subs(source);
+      for (const call of [a.findMany([]), a.findOne(by("id", "51")), a.count(by("referenceId", "50")), a.update(by("id", "51"), { seats: 9 })]) {
+        expect(await thrown(call), source).toMatchObject({ code: "CommandRefused", message: expect.stringMatching(source === "org:50" ? /a user's id or an organization's.*global:main/ : /a user's shard does not/) });
+      }
+    }
+    expect((await subs(MAIN).findMany(by("referenceId", "50"))).map((r) => r.seats)).toEqual([null, null]);
+    // The rest of its own rows, as before.
+    expect(await (runner.ctx("org:50", null).authAdmin as AuthAdmin).organization.findOne(by("id", "50"))).toMatchObject({ id: "50" });
   });
 });

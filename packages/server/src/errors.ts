@@ -54,6 +54,8 @@ export type EmberErrorCode =
   | "ReadOnlyTable"
   /** `ctx.authCommands` at more than one Auth shard, with a `where` or `data` that names no single owner (#235). */
   | "CommandNotRoutable"
+  /** `ctx.authCommands` under an `opts.key` whose first command is still pending with other content (#235). */
+  | "CommandKeyReused"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**

@@ -6,18 +6,18 @@
 // - **A write** is one Auth command applied before it answers (`applyCommands`, as the alarm sends them, `auth-commands.ts`):
 //   the same id is applied once. It follows D's `redirect` and a holder's `notHeld` as the alarm does, and sends a
 //   command that answered `retry` (nothing was applied) again after 100 ms, doubling.
-// - **The id**: `opts.key`'s; else, in a job's run, derived from the job and the write's place in the run, so that the job's
-//   next run gets the first one's results; else random.
+// - **The id**: `opts.key`'s; else, in a job's run, derived from the job, the write and how many of the same the run made
+//   before it, so that the job's next run gets the first one's results; else random.
 // - **2 s** in all, then `Unavailable`. Nothing is queued. A write whose answer was lost may have been applied.
 
-import { authJobIds, EmberError, prepareAuthCommand, prepareAuthRead, type AuthAdminHost, type AuthCommandOp, type UnavailableData } from "@freecorps/ember-server";
+import { authJobIds, authJobWrite, EmberError, prepareAuthCommand, prepareAuthRead, type AuthAdminHost, type AuthCommandOp, type UnavailableData } from "@freecorps/ember-server";
 import type { EmberAuthHook, EmberEnv } from "./config.ts";
 import { cmdCheckAnswer, type AuthCommandAnswer, type AuthCommandSend } from "./auth-commands.ts";
 
 export const AUTH_ADMIN_DEADLINE_MS = 2_000;
 export const AUTH_ADMIN_RETRY_MS = 100;
 
-/** A job's run, shared by the actions it runs: the job, and how many writes of each kind it has made without a key. */
+/** A job's run, shared by the actions it runs: the job, and how many writes of each kind (`authJobWrite`) it has made without a key. */
 export interface AuthAdminRun {
   job: string;
   writes: Map<string, number>;
@@ -78,11 +78,11 @@ export function authAdminHost(o: { env: EmberEnv; hook: EmberAuthHook["commands"
       const extra = typeof given === "object" && given !== null ? Object.keys(given).find((k) => k !== "key") : undefined;
       if (extra !== undefined) throw new EmberError("ValidationError", `authAdmin: a write takes only { key }, not ${extra}: it answers its result itself`);
       const c = named(() =>
-        prepareAuthCommand(source, model, op, where, data, opts, shards, run && (() => {
-          const kind = `${model}.${op}`;
+        prepareAuthCommand(source, model, op, where, data, opts, shards, run && ((w) => {
+          const kind = authJobWrite(model, op, w);
           const n = run.writes.get(kind) ?? 0;
           run.writes.set(kind, n + 1);
-          return authJobIds(source, run.job, model, op, n);
+          return authJobIds(source, run.job, kind, n);
         })),
       );
       const key = c.target === null && c.route.rule === "key" ? { kind: c.route.kind, key: c.route.key } : undefined;

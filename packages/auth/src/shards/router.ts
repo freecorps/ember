@@ -195,7 +195,7 @@ export interface JoinOf {
   joins: readonly string[];
 }
 /** The membership mirror's clauses (§6.4): `<model> where userId` with no placement field. */
-const MIRROR: ReadonlySet<string> = new Set(["member", "teamMember"]);
+export const MIRROR: ReadonlySet<string> = new Set(["member", "teamMember"]);
 
 /** The field names the classifier compares: logical (schema) names, from the factory's helpers. */
 export interface FieldNames {
@@ -1343,7 +1343,8 @@ export function createRouter(h: RouterHost) {
   /**
    * §4.4's listed scatter (#217 c5b3): `invitation where email` on every shard at once, outside any transaction, each
    * shard's own rows with their organization (on the same shard: an invitation lives on its organization's) for the
-   * read's join (`unjoin`), so the list costs N calls and no more. Merged by `(createdAt, id)` (D-92); one shard that
+   * read's join (`unjoin`), so the list costs N calls and no more. Merged by the read's `sortBy` or `createdAt`, then id
+   * (D-92), and cut to its page; one shard that
    * fails or does not answer within its deadline fails the whole list (AUTH_BUSY), never a partial one. A count (sso's
    * providers by user) is each shard's, summed, under the same rule. `/sso/providers`' read (D-97) is each shard's
    * rows in its own insertion order (its SQL's, as at N = 1), shard after shard, cut to the read's page: a provider
@@ -1369,8 +1370,14 @@ export function createRouter(h: RouterHost) {
     if (users && (limit === undefined || limit < 1 || n * (offset + limit) > LIST_DEPTH)) throw fail(listTooDeep(`/admin/list-users holds offset + limit rows of each of the ${n} Auth shards: a limit of 1 or more, at most ${LIST_DEPTH} rows in all (the dashboard's list pages by cursor: GET /api/_ember/auth/users, §9)`));
     // Each shard cuts its rows in the merge's own total order, `sortBy` then id in its direction (the adapter's `tie`):
     // its first `offset + limit` are then the merge's, ties included, so no page skips or repeats a user.
-    const sorted = users && (args.sortBy as { field?: string } | undefined)?.field ? { sortBy: { ...(args.sortBy as object), tie: "id" } } : {};
-    const each: OpArgs = invitations ? args : { ...args, ...sorted, ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
+    // Invitations with no `sortBy` too, by `createdAt` (D-92).
+    const model = args.modelKey ?? args.model;
+    const given = args.sortBy as { field?: string; direction?: string } | undefined;
+    const by = op !== "findMany" || !(users || invitations) ? undefined : given?.field ? { ...given, field: given.field } : invitations ? { field: "createdAt" } : undefined;
+    // What the merge reads of a row, asked for even when `select` leaves it out, then dropped.
+    const select = Array.isArray(args.select) && args.select.length ? (args.select as string[]) : undefined;
+    const added = select && by ? [...new Set([by.field, "id", ...(invitations ? ["organizationId"] : [])])].filter((f) => !select.includes(f)) : [];
+    const each: OpArgs = { ...args, ...(by ? { sortBy: { ...by, tie: "id" } } : {}), ...(added.length ? { select: [...select!, ...added] } : {}), ...(limit !== undefined ? { limit: limit + offset } : {}), offset: undefined };
     const one = (k: number): Promise<unknown> =>
       k === self
         ? scatterPart(op, each, local, names)
@@ -1383,17 +1390,14 @@ export function createRouter(h: RouterHost) {
     if (lost !== -1) throw authBusy(`the scatter of ${what} needs every Auth shard, and shard ${lost} failed: ${String((parts[lost] as PromiseRejectedResult).reason)}`);
     if (op === "count") return parts.reduce((sum, p) => sum + Number((p as PromiseFulfilledResult<unknown>).value), 0);
     const rows = parts.flatMap((p) => (p as PromiseFulfilledResult<unknown>).value as Record<string, unknown>[]);
-    const by = users ? (args.sortBy as { field: string; direction?: string } | undefined) : undefined;
     if (by) {
       // Better Auth's order, its ties by id (SQLite's at N = 1 is the table's): the shards' rows merged.
-      const [col, id, sign] = [physicalOf(names, "user", by.field), physicalOf(names, "user", "id"), by.direction === "desc" ? -1 : 1];
+      const [col, id, sign] = [physicalOf(names, model, by.field), physicalOf(names, model, "id"), by.direction === "desc" ? -1 : 1];
       rows.sort((a, b) => sign * (sqliteOrder(a[col], b[col]) || sqliteOrder(a[id], b[id])));
     }
-    if (!invitations) return rows.slice(offset, limit === undefined ? undefined : offset + limit);
-    const id = physicalOf(names, "invitation", "id");
-    const c = physicalOf(names, "invitation", "createdAt");
-    rows.sort((a, b) => sqliteOrder(a[c], b[c]) || sqliteOrder(a[id], b[id]));
-    return unjoin(args, names, rows, "organization");
+    const page = rows.slice(offset, limit === undefined ? undefined : offset + limit);
+    for (const f of added) for (const r of page) delete r[physicalOf(names, model, f)];
+    return invitations ? unjoin(args, names, page, "organization") : page;
   }
   /** One shard's part of a scatter: a count, a model's rows, or the invitations with their organizations. */
   function scatterPart(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames): Promise<unknown> {

@@ -5,7 +5,7 @@
 //
 // Pure TypeScript, like `auth-commands.ts`.
 
-import { authCommandRoute, authIdBucket, checkWhere, FIELD_NAME, MODEL_NAME, placedBy } from "./auth-commands.ts";
+import { AUTH_COMMAND_DATA_MAX_BYTES, authCommandRoute, authIdBucket, checkWhere, FIELD_NAME, MODEL_NAME, placedBy, utf8Bytes } from "./auth-commands.ts";
 import type { AuthCommandModelName, AuthCommandOp, AuthCommandOptions, AuthCommandValue, AuthCommandWhere } from "./auth-commands.ts";
 import { EmberError } from "./errors.ts";
 import { sha256Hex } from "./sha256.ts";
@@ -111,6 +111,7 @@ const checkField = (f: unknown, what: string): string => {
 export function prepareAuthRead(source: string, model: string, op: AuthReadOp, where: unknown, opts: AuthAdminFindManyOptions | undefined, shards = 1): { query: AuthReadQuery; target: AuthReadTarget } {
   if (!MODEL_NAME.test(model)) throw bad(`${JSON.stringify(model)} is not a model name`);
   const w = Array.isArray(where) && where.length === 0 && op !== "findOne" ? [] : checkWhere(where, op);
+  if (utf8Bytes(JSON.stringify(w)) > AUTH_COMMAND_DATA_MAX_BYTES) throw bad(`a read's where is at most ${AUTH_COMMAND_DATA_MAX_BYTES} bytes: split its list`);
   const o: unknown = opts ?? {};
   if (typeof o !== "object" || o === null || Array.isArray(o)) throw bad("options must be an object");
   const { select, limit = AUTH_READ_LIMIT, offset = 0, sortBy } = o as Record<string, unknown>;
@@ -137,12 +138,19 @@ export function prepareAuthRead(source: string, model: string, op: AuthReadOp, w
 }
 
 /**
- * The ids of a write made by a job's run (§11): from the job and which write of the run it is, so the job's next run
- * sends the same ids and gets the first run's results. It counts the writes of each model and operation apart: two
- * different ones never take each other's place when a run starts them in another order.
+ * Which write of a job's run this is, but for how many like it came before (§11): the model, the operation and, except for a
+ * create, the `where`, spelled one way. A run that skips what the last one did then never takes another row's result.
  */
-export function authJobIds(source: string, job: string, model: string, op: AuthCommandOp, ordinal: number): { id: string; rowId: string } {
-  const of = JSON.stringify([source, job, model, op, ordinal]);
+export const authJobWrite = (model: string, op: AuthCommandOp, where: readonly AuthCommandWhere[]): string =>
+  JSON.stringify([model, op, ...(op === "create" ? [] : [where.map((w) => [w.field, w.operator ?? "eq", w.connector ?? "AND", w.value])])]);
+
+/**
+ * The ids of a write made by a job's run (§11): from the job, the write (`authJobWrite`) and how many of the same the run
+ * made before it, so the job's next run sends the same ids and gets the first run's results. The Auth shard refuses a
+ * next run whose write of the same id has other content (`CommandKeyReused`).
+ */
+export function authJobIds(source: string, job: string, write: string, ordinal: number): { id: string; rowId: string } {
+  const of = JSON.stringify([source, job, write, ordinal]);
   return { id: sha256Hex(`ember.authAdmin.id\n${of}`).slice(0, 32), rowId: sha256Hex(`ember.authAdmin.rowId\n${of}`).slice(0, 32) };
 }
 

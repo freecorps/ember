@@ -61,7 +61,7 @@ import { AUTH_NOT_ROUTABLE, shardOf } from "./routing.ts";
 import { dirEntry, holds } from "./shards/directory.ts";
 import { unknownUserOf } from "./shards/refs.ts";
 import { AUTH_BUSY, KEY_RETRY_MS, KeyTaken } from "./shards/reservations.ts";
-import { isTooManyNeeds, LOCAL_MODELS } from "./shards/router.ts";
+import { isTooManyNeeds, LOCAL_MODELS, MIRROR } from "./shards/router.ts";
 
 /** One command as the app shard sends it (the runtime's `AuthCommandSend`). */
 export interface AuthCommandIn {
@@ -109,6 +109,10 @@ export const SEEN_RETENTION_MS = 31 * 86_400_000;
 /** Every target refuses a command older than this that it has no `seen` entry for (§5.2: retention minus 7 days). */
 export const COMMAND_CUTOFF_MS = 24 * 86_400_000;
 const OPS = new Set(["create", "update", "delete", "deleteMany"]);
+/** The most one read answers, as JSON (UTF-8): far below the 32 MiB an RPC carries, which would fail it on every try. */
+export const READ_BYTES_MAX = 8 * 1024 * 1024;
+/** What a read fails with whenever it runs again: SQLite's refusal of the statement, or rows larger than an RPC between Auth shards. */
+const READ_REFUSED = /SQLITE_(ERROR|TOOBIG|MISMATCH|RANGE)\b|limited to 32MiB/;
 /**
  * The models a command may write (§7.1, decision 18): an allowlist, so a plugin's table that carries credentials
  * (`account`, `verification`, `twoFactor`, `jwks`, `passkey`, `apikey`, `deviceCode`, one not written yet) is refused
@@ -191,6 +195,11 @@ export const commandsTest: { afterPrepare?: (source: string, id: string) => Prom
 
 type Fields = ReturnType<typeof getAuthTables>[string]["fields"];
 type Result = Extract<AuthCommandOut, { ok: boolean }>;
+/** What the command does, as two digests: of its content, and of the same without its dates (`printOf`). */
+type Print = readonly [exact: string, undated: string];
+type Command = AuthCommandIn & { print: Print };
+const KEY_REUSED =
+  "another command already ran under this id: the same opts.key was given to two different commands, or a job's retry made a different write than its last run did in its place. Nothing was applied by this one. Pass each write a key of its own (a key names one write, with the same content each time)";
 /** What `seen` holds: a result, or at D the redirect a command's key resolved to. */
 type Stored = Result | Extract<AuthCommandOut, { redirect: unknown }>;
 /** Thrown in the command's transaction: this shard does not hold the key the command names (§4.3). */
@@ -309,27 +318,33 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     for (const ddl of SEEN_DDL) sql.exec(ddl);
     ready = true;
   };
-  const seenGet = (source: string, id: string): { stored: Stored; rr: number } | null => {
+  const seenGet = (source: string, id: string): { stored: Stored; rr: number; print?: Print } | null => {
     const r = sql.exec(`SELECT "result", "rr" FROM "_ember_auth_cmd_seen" WHERE "source" = ? AND "id" = ?`, source, id).toArray()[0];
-    return r ? { stored: JSON.parse(String(r.result)) as Stored, rr: Number(r.rr) } : null;
+    if (!r) return null;
+    // (An entry of a version before the prints has none.)
+    const { print, ...stored } = JSON.parse(String(r.result)) as Stored & { print?: Print };
+    return { stored, rr: Number(r.rr), ...(print ? { print } : {}) };
   };
   /**
    * The command's stored answer, if it still stands: a redirect whose own `bid` comes back as `notHeld` does not (§4.3's
-   * compare-and-set), so D resolves the key again. Every check of `seen` goes through this one.
+   * compare-and-set), so D resolves the key again. Another command under the same id (§6.3) gets a refusal, which is not
+   * stored: the entry stays the first one's. Every check of `seen` goes through this one.
    */
-  const answered = (source: string, c: AuthCommandIn): Stored | null => {
-    const s = seenGet(source, c.id)?.stored;
+  const answered = (source: string, c: Command): Stored | null => {
+    const hit = seenGet(source, c.id);
+    if (hit?.print && !hit.print.some((p, i) => p === c.print[i])) return { id: c.id, ok: false, error: { code: "CommandKeyReused", message: KEY_REUSED } };
+    const s = hit?.stored;
     return !s || ("redirect" in s && c.notHeld !== undefined && s.redirect.bid === c.notHeld) ? null : s;
   };
   /**
    * The answer, and the end of the command's hook failures, in the caller's transaction, which found no answer that
    * stands (`answered`): it replaces nothing but a redirect that no longer does.
    */
-  const seenPut = (source: string, r: Stored, rr = 0) => {
+  const seenPut = (source: string, c: Command, r: Stored, rr = 0) => {
     sql.exec(`DELETE FROM "_ember_auth_cmd_hook_fails" WHERE "source" = ? AND "id" = ?`, source, r.id);
     sql.exec(
       `INSERT INTO "_ember_auth_cmd_seen" ("source", "id", "result", "rr", "at") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("source", "id") DO UPDATE SET "result" = excluded."result", "rr" = excluded."rr", "at" = excluded."at"`,
-      source, r.id, JSON.stringify(r), rr, now(),
+      source, r.id, JSON.stringify({ ...r, print: c.print }), rr, now(),
     );
   };
   /** §5.2: `seen` rows older than the retention, a bounded batch per call (every command's entry lives ≥ 31 days). */
@@ -342,12 +357,12 @@ export function createCommandApplier(deps: CommandApplierDeps) {
   const expiredResult = (c: AuthCommandIn): Stored => ({ id: c.id, ok: false, error: { code: "CommandExpired", message: `the command was issued more than 24 days ago and this Auth shard has no result for it: this delivery applied nothing (an earlier one may have)` } });
 
   /** §4.4 step 4: a permanent result, in its own transaction, after `seen` again (and the cutoff: §5.2). */
-  const permanent = (source: string, c: AuthCommandIn, code: string, message: string): Stored =>
+  const permanent = (source: string, c: Command, code: string, message: string): Stored =>
     transactionSync(() => answered(source, c) ?? fail(source, c, code, message));
   /** In the caller's transaction, which found nothing in `seen`. */
-  const fail = (source: string, c: AuthCommandIn, code: string, message: string): Stored => {
+  const fail = (source: string, c: Command, code: string, message: string): Stored => {
     const r: Stored = expired(c) ? expiredResult(c) : { id: c.id, ok: false, error: { code, message } };
-    seenPut(source, r);
+    seenPut(source, c, r);
     return r;
   };
 
@@ -359,7 +374,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
    * the key's holder, `NotFound` when no row has the key, or `retry` while D's entry is about to change (pending, or still
    * the binding the command's last holder gave up: its release is on its way).
    */
-  const resolve = (source: string, c: AuthCommandIn): AuthCommandOut =>
+  const resolve = (source: string, c: Command): AuthCommandOut =>
     transactionSync(() => {
       const again = answered(source, c);
       if (again) return again;
@@ -374,7 +389,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const rr = before ? before.rr + 1 : 0;
       if (rr > KEY_MOVES_MAX) return fail(source, c, "KeyUnstable", `the ${kind} moved more than ${KEY_MOVES_MAX} times while the command was in flight: nothing was applied`);
       const r: Stored = { id: c.id, redirect: { holder: e.home, bid: e.bid } };
-      seenPut(source, r, rr);
+      seenPut(source, c, r, rr);
       return r;
     });
 
@@ -383,7 +398,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
    * reads `seen` first as step 4 does: `HookFailed` never contradicts an effect another call committed. The count is this
    * Auth DO's: a restored app shard sends the command again and goes on from it, a restored Auth DO goes back with `seen`.
    */
-  const hookFailed = (source: string, c: AuthCommandIn, by: string, message: string): AuthCommandOut =>
+  const hookFailed = (source: string, c: Command, by: string, message: string): AuthCommandOut =>
     transactionSync(() => {
       const again = answered(source, c);
       if (again) return again;
@@ -459,6 +474,27 @@ export function createCommandApplier(deps: CommandApplierDeps) {
   const toDb = (options: BetterAuthOptions, model: string, data: Record<string, unknown>): Record<string, unknown> => {
     const fields = fieldsOf(options, model);
     return Object.fromEntries(Object.entries(data).map(([k, x]) => [k, valueToDb(model, k, fieldOf(fields, model, k), x)]));
+  };
+  /**
+   * §6.3: what tells a command sent again, or issued again under its key, from another one under the same id. A command
+   * sent again has the first digest whatever the schema became since. One issued again draws its dates again, so the
+   * second digest has a date field only as set or null. Neither has the row id a create drew: it comes from the key, and its
+   * tag from the number of Auth shards.
+   */
+  const printOf = async (options: BetterAuthOptions, c: AuthCommandIn): Promise<Print> => {
+    const fields = getAuthTables(options)[c.model]?.fields ?? {};
+    const digest = async (dates: boolean) => {
+      const value = (f: string, x: unknown) => (!dates && x !== null && Object.hasOwn(fields, f) && fields[f]!.type === "date" ? "(date)" : x);
+      const content = [
+        c.model,
+        c.op,
+        (c.where as Where[]).map((w) => [w.field, w.operator ?? "eq", w.connector ?? "AND", value(w.field, w.value)]),
+        Object.keys(c.data).filter((f) => f !== "id").sort().map((f) => [f, value(f, c.data[f])]),
+      ];
+      const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(content))));
+      return [...bytes.subarray(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    };
+    return Promise.all([digest(true), digest(false)]);
   };
   const whereToDb = (options: BetterAuthOptions, model: string, where: unknown[]): Where[] => {
     const fields = fieldsOf(options, model);
@@ -617,7 +653,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
   };
 
   /** One command (§4.4). `flush`: what is left of the call's `COMMAND_FLUSH_MS`. */
-  const applyOne = async (ctx: CommandContext, source: string, a: CommandAuthority, c: AuthCommandIn, flush: { left: number }): Promise<AuthCommandOut> => {
+  const applyOne = async (ctx: CommandContext, source: string, a: CommandAuthority, c: Command, flush: { left: number }): Promise<AuthCommandOut> => {
     // 1. Prepare.
     const hit = answered(source, c);
     if (hit) return hit;
@@ -655,7 +691,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
         const store = als.getStore();
         const result = await (store ? als.run({ ...store, adapter: watchAdapter(store.adapter, run) }, () => effect(ctx, a, c, run)) : effect(ctx, a, c, run));
         const stored: Stored = result === undefined ? { id: c.id, ok: true } : { id: c.id, ok: true, result };
-        seenPut(source, stored);
+        seenPut(source, c, stored);
         return stored;
       } finally {
         left = Math.max(0, run.deadline - Date.now());
@@ -733,13 +769,26 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     const where = [...own, ...asked];
     // `owns` says whose a row is where no column does, and `ownRows` then let through one row, or one team's: the first tells for all.
     if (q.op === "count" && a.as !== "org") return db.count({ model: q.model, where });
-    const first = q.op === "findMany" ? null : await db.findOne<Record<string, unknown>>({ model: q.model, where });
-    if (q.op === "findOne") return first && (await owns(a, db, q.model, first)) ? pick(publicRow(ctx.options, a, c, first), q.select) : none;
+    // Only the columns asked for, and those `owns` reads. The factory transforms a findMany's rows without knowing which
+    // were read, so not where the app's own `transform.output` would get a value that was not.
+    const cols = q.select && [...new Set([...q.select, "id", ...(q.model === "teamMember" ? ["teamId"] : [])])];
+    const select = cols && !Object.entries(fields).some(([f, x]) => x.transform?.output && !cols.includes(f)) ? { select: cols } : {};
+    const first = q.op === "findMany" ? null : await db.findOne<Record<string, unknown>>({ model: q.model, where, ...(q.op === "findOne" ? select : {}) });
+    if (q.op === "findOne") return first && (await owns(a, db, q.model, first)) ? fits(q, [pick(publicRow(ctx.options, a, c, first), q.select)])[0] : none;
     if (q.op === "count") return first && (await owns(a, db, q.model, first)) ? db.count({ model: q.model, where }) : none;
-    const rows = await db.findMany<Record<string, unknown>>({ model: q.model, where, limit: q.limit!, ...(q.offset ? { offset: q.offset } : {}), ...(q.sortBy ? { sortBy: q.sortBy } : {}) });
+    const rows = await db.findMany<Record<string, unknown>>({ model: q.model, where, limit: q.limit!, ...select, ...(q.offset ? { offset: q.offset } : {}), ...(q.sortBy ? { sortBy: q.sortBy } : {}) });
     if (rows[0] && !(await owns(a, db, q.model, rows[0]))) return none;
-    return rows.map((r) => pick(publicRow(ctx.options, a, c, r), q.select));
+    return fits(q, rows.map((r) => pick(publicRow(ctx.options, a, c, r), q.select)));
   };
+  const fits = <R extends object>(q: AuthReadIn, rows: R[]): R[] => {
+    let bytes = 0;
+    for (const r of rows) {
+      bytes += new TextEncoder().encode(JSON.stringify(r)).byteLength;
+      if (bytes > READ_BYTES_MAX) throw new Permanent("ValidationError", tooBig(q));
+    }
+    return rows;
+  };
+  const tooBig = (q: AuthReadIn) => `this ${q.model} ${q.op} answers more than ${READ_BYTES_MAX / 1024 / 1024} MiB: select fewer fields${q.op === "findMany" ? ", or page with a lower limit" : ""}`;
   const pick = (row: Record<string, unknown>, select: readonly string[] | undefined) => (select ? Object.fromEntries(select.filter((f) => Object.hasOwn(row, f)).map((f) => [f, row[f]])) : row);
 
   return {
@@ -754,13 +803,21 @@ export function createCommandApplier(deps: CommandApplierDeps) {
         return { ok: true, value: await (shards ? shards.read(run) : run()) };
       } catch (e) {
         if (e instanceof Permanent) return { ok: false, error: { code: e.code, message: e.message } };
+        const message = messageOf(e);
         if ((e as { name?: unknown } | null | undefined)?.name === AUTH_NOT_ROUTABLE) {
           const model = q!.model!;
           const hidden = hiddenFieldsOf(model, getAuthTables(ctx.options)[model]?.fields ?? {}, deps.hiddenUserFields);
           const by = shards!.namedBy(model).filter((k) => !k.split(" + ").some((f) => hidden.has(f)));
-          return { ok: false, error: { code: "CommandNotRoutable", message: `with more than one Auth shard this ${model} ${q!.op} names no shard: name it by ${by.join(", or by ")} (docs/design/auth-commands.md §11)` } };
+          // Named by its user already: the copy that answers it does not compare as the other clause asks.
+          const mirror = MIRROR.has(model) && (q!.where as Where[]).some((w) => w.field === "userId" && (w.operator ?? "eq") === "eq" && w.connector !== "OR");
+          const why = mirror
+            ? `with more than one Auth shard a ${model} ${q!.op} by userId takes only eq, ne, in and not_in beside it, joined by AND: for another clause add ${by.filter((f) => f !== "userId").join(" or ")}`
+            : `with more than one Auth shard this ${model} ${q!.op} names no shard: name it by ${by.join(", or by ")}`;
+          return { ok: false, error: { code: "CommandNotRoutable", message: `${why} (docs/design/auth-commands.md §11)` } };
         }
-        return { retry: messageOf(e).slice(0, 500) };
+        // The same on every try, so never `retry`.
+        if (READ_REFUSED.test(message)) return { ok: false, error: { code: "ValidationError", message: message.includes("32MiB") ? tooBig(q as AuthReadIn) : `the database refuses this read: ${message.slice(0, 500)}` } };
+        return { retry: message.slice(0, 500) };
       }
     },
     async apply(source: string, batch: unknown): Promise<AuthCommandOut[]> {
@@ -772,7 +829,8 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const ctx = await deps.context();
       const authority = commandAuthority(deps.ember, source, usesNumericIds(ctx.options));
       const flush = { left: COMMAND_FLUSH_MS };
-      for (const c of commands) {
+      for (const x of commands) {
+        const c: Command = { ...x, print: await printOf(ctx.options, x) };
         const answer = await applyOne(ctx, source, authority, c, flush);
         out.push(answer);
         // The batch ends at the first `retry`: the pair is a FIFO.

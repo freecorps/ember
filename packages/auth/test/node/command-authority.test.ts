@@ -6,6 +6,7 @@ import { getAuthTables } from "better-auth/db";
 import { apiKey } from "@better-auth/api-key";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { passkey } from "@better-auth/passkey";
+import { scim } from "@better-auth/scim";
 import { sso } from "@better-auth/sso";
 import { stripe } from "@better-auth/stripe";
 import { deviceAuthorization, jwt, organization, twoFactor } from "better-auth/plugins";
@@ -41,7 +42,7 @@ describe("commandAuthority", () => {
 
   it("integer ids: a key that is not the canonical text of a safe integer is no tenant's", () => {
     const ember = { commands: { userShard: "user", system: ["billing"] } };
-    for (const key of ["5", "0", "-3", "9007199254740991"]) expect([commandAuthority(ember, `org:${key}`, true), commandAuthority(ember, `user:${key}`, true)]).toEqual([org(key), { as: "user", user: key }]);
+    for (const key of ["5", "0", "-3", "9007199254740991"]) expect([commandAuthority(ember, `org:${key}`, true), commandAuthority(ember, `user:${key}`, true)]).toEqual([{ ...org(key), numericIds: true }, { as: "user", user: key }]);
     for (const key of ["05", "5.0", " 5", "5 ", "0x5", "5e0", "+5", "-0", "5.5", "9007199254740993", "1e21", "NaN", "Infinity", "acme"]) for (const kind of ["org", "user"]) expect([key, commandAuthority(ember, `${kind}:${key}`, true)]).toEqual([key, { as: "none" }]);
     expect(commandAuthority(ember, "billing:05", true)).toEqual({ as: "system" });
     // Text ids are compared as they are.
@@ -103,11 +104,22 @@ describe("ctx.authAdmin's reads (§11)", () => {
     expect(n).toBeGreaterThan(10);
   });
 
+  it("a system source's write: every hidden field is refused in where, and nothing else is", () => {
+    for (const [model, t] of Object.entries(tables)) {
+      const hidden = hiddenFieldsOf(model, t.fields);
+      for (const f of ["id", ...Object.keys(t.fields)]) for (const op of ["update", "delete", "deleteMany"]) {
+        const r = refusal({ as: "system" }, "global:main", { model, op, where: [{ field: "id", value: "x" }, { field: f, operator: "gte", value: "x" }], data: { [f]: "x" } }, tables, hidden);
+        expect([model, f, op, r?.code ?? null]).toEqual([model, f, op, hidden.has(f) ? "CommandRefused" : null]);
+      }
+    }
+  });
+
   it("the secret fields of Better Auth and its first-party plugins are the ones contracts.md lists, no more and no less", async () => {
     const all = getAuthTables({
       plugins: [
         organization({ teams: { enabled: true }, dynamicAccessControl: { enabled: true } }), twoFactor(), jwt(), deviceAuthorization(), sso(), passkey(), apiKey(), oauthProvider({ loginPage: "/", consentPage: "/" }),
         stripe({ stripeClient: {} as never, stripeWebhookSecret: "synthetic", subscription: { enabled: true, plans: [] } }),
+        scim({ connections: [], managedConnections: { credentialHashSecret: "synthetic-secret-of-32-characters-or-more" } } as never) as never,
       ],
     });
     const hidden = Object.entries(all).map(([m, t]) => [m, [...hiddenFieldsOf(m, t.fields)].sort()] as const).filter(([, f]) => f.length);

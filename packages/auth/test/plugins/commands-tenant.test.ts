@@ -168,6 +168,8 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       tenantCommands.userShard = "user";
       expect(code(await to(at(X.user), `user:${X.user}`, "session", "delete", probe))).toBe("CommandRefused");
       expect(code(await to(at(X.user), `user:${X.user}`, "user", "update", [{ field: "id", value: X.user }, { field: "vault", operator: "starts_with", value: "a" }], { name: "x" }))).toBe("CommandRefused");
+      // Nor a system source (contracts.md): the answer would tell the value of a field it never gets.
+      for (const op of ["update", "delete"]) expect(code(await to(at(X.user), MAIN, "session", op, probe, op === "update" ? { activeTeamId: null } : {}))).toBe("CommandRefused");
       expect(await rowOf("session", X.session)).toBeDefined();
     });
 
@@ -564,6 +566,14 @@ describe("integer ids (generateId \"serial\"): only the canonical text of one na
     expect(await sql(`SELECT "name" FROM "organization" UNION SELECT "name" FROM "user"`)).toEqual([{ name: "Synthetic" }]);
     expect([await send("org:5", "organization", "5", { name: "Mine" }), await send("org:5", "member", "3", { role: "admin" }), await send("user:7", "user", "7", { name: "Mine" })]).toEqual([true, true, true]);
     expect(await send("org:5", "organization", "6", { name: "x" })).toBe("NotFound");
+  });
+
+  it("org:5 does not write user 5's subscription, nor user:5 organization 5's: referenceId says neither whose it is", async () => {
+    tenantCommands.userShard = "user";
+    await sql(`INSERT INTO "subscription" ("id", "plan", "referenceId", "status") VALUES (2, 'pro', '5', 'active')`);
+    for (const source of ["org:5", "user:5"]) expect([source, await send(source, "subscription", "2", { seats: 9 })]).toEqual([source, "CommandRefused"]);
+    expect(await sql(`SELECT "seats" FROM "subscription" WHERE "id" = 2`)).toEqual([{ seats: null }]);
+    expect(await send(MAIN, "subscription", "2", { seats: 9 })).toBe(true);
   });
 
   it("a session's active organization and team are stored only as the ids of the rows they name", async () => {

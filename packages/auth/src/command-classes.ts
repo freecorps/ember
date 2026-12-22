@@ -26,7 +26,7 @@ interface CommandsRpc<B, O> {
 export const sendCommands = <B, O>(auth: CommandsRpc<B, O>, source: string, batch: B): Promise<O> => (source === "global:main" ? auth.applyCommands(source, batch) : auth.applyTenantCommands(source, batch));
 
 /** What a source may do: its class, and the one organization or user it speaks for. */
-export type CommandAuthority = { as: "system" } | { as: "org"; org: string; memberUsers: boolean } | { as: "user"; user: string } | { as: "none" };
+export type CommandAuthority = { as: "system" } | { as: "org"; org: string; memberUsers: boolean; numericIds?: true } | { as: "user"; user: string } | { as: "none" };
 
 /** A shard kind, as `@freecorps/ember-server` accepts one. */
 const SHARD_KIND = /^[a-z][a-z0-9_-]{0,39}$/i;
@@ -74,7 +74,7 @@ export function commandAuthority(ember: unknown, source: string, numericIds = fa
   if (!kind || !key) return { as: "none" };
   if (c.system.includes(kind)) return { as: "system" };
   if (numericIds && !canonicalInteger(key)) return { as: "none" };
-  if (kind === c.org) return { as: "org", org: key, memberUsers: c.memberUsers };
+  if (kind === c.org) return { as: "org", org: key, memberUsers: c.memberUsers, ...(numericIds ? { numericIds: true as const } : {}) };
   if (kind === c.user) return { as: "user", user: key };
   return { as: "none" };
 }

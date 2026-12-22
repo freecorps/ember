@@ -98,12 +98,13 @@ export function visible(a: CommandAuthority, model: string): readonly string[] |
 
 /**
  * §7.1, §7.3: what the source may not do whatever exists, so the answer says nothing of any row. `hidden`: the model's
- * fields no result carries, which a read does not name either, from any source. A model whose plugin is not installed has no fields: its command ends as a `ValidationError`.
+ * fields no result carries, which no `where` names either, from any source. A model whose plugin is not installed has no fields: its command ends as a `ValidationError`.
  */
 export function refusal(a: CommandAuthority, source: string, c: Command, tables: Tables, hidden: ReadonlySet<string>): Permanent | null {
   const fields = tables[c.model]?.fields ?? {};
   const reads = READ_OPS.has(c.op);
-  const elsewhere = "run the action on global:main, or on a shard of a kind listed in ember.commands.system";
+  const system = "global:main, or on a shard of a kind listed in ember.commands.system";
+  const elsewhere = `run the action on ${system}`;
   if (a.as === "none") {
     const what = `${JSON.stringify(source)} is neither a system shard, an organization's nor a user's (ember.commands)`;
     return refused(reads ? `${what}: ${elsewhere}` : `${what}: it sends no Auth commands`);
@@ -113,15 +114,21 @@ export function refusal(a: CommandAuthority, source: string, c: Command, tables:
     const may = has(MAY[a.as], c.model) && (reads ? c.model !== "session" : MAY[a.as][c.model]!.includes(c.op));
     if (!may) return refused(reads ? `${who} does not read ${c.model} rows: ${elsewhere}` : `${who} does not ${c.op} ${c.model} rows by command`);
     if (a.as === "org" && !has(tables, "member")) return refused("there are no organizations: the organization plugin is not installed");
+    // The one column of the organization tier that holds ids of two models: as integers, a user's and an organization's are the same.
+    if (a.as === "org" && a.numericIds && c.model === "subscription") {
+      return refused(`${who} ${reads ? "reads" : "writes"} no subscription rows with integer ids: their referenceId is a user's id or an organization's, and ${JSON.stringify(a.org)} may be either's: do it on ${system}`);
+    }
     if (a.as === "org" && c.model === "user" && !a.memberUsers) return refused(`an organization's shard ${reads ? "reads" : "writes"} its members' user rows only with ember.commands.orgMemberUsers`);
-  } else if (!reads) return null;
+  }
   const seen = visible(a, c.model);
   for (const f of [...(c.where as Array<{ field?: unknown }>).map((w) => String(w.field)), ...(c.names ?? [])]) {
     // A `where` on a field no result shows would tell its value, one call at a time; so would an order by it.
+    // (An update answers the row or `NotFound`.) So for every source, system included.
     if (hidden.has(f) || (seen && has(fields, f) && !seen.includes(f))) {
-      return refused(reads ? `${who} never answers ${c.model}.${f}: it is not in where, select or sortBy either` : `${who} does not look ${c.model} rows up by ${f}`);
+      return refused(reads ? `${who} never answers ${c.model}.${f}: it is not in where, select or sortBy either` : `${a.as === "system" ? "a command" : who} does not look ${c.model} rows up by ${f}: no result shows it`);
     }
   }
+  if (a.as === "system") return null;
   for (const f of Object.keys(c.data)) {
     if (f === "id") continue;
     if (c.model === "session") {
