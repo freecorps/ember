@@ -131,7 +131,7 @@ One run on 2026-12-22, 11:40-12:14 UTC, account `<ACCOUNT_ID>`, Workers `ember-b
   counted; their stored state is *absent* too. A kill after the transaction, a CPU kill, and a kill without the guard are all answered 503 "the shard could not be
   reached: retry", which does not say whether the batch is there. In the first case it is.
 - **The due batch.** All 60 boots found the same picture: no row delivered, the in-flight marker, and the fallback alarm 2 s after the kill. The
-  engine then delivered 2 rows and 1, as designed. **R24's `on/due/last/cpu/1` did not show again, and stays unexplained.** 60 repeats would miss a fault of 1 in
+  engine then delivered 2 rows and 1, as designed. **R24's `on/due/last/cpu/1` is still unexplained:** its state did not show again here, and nothing in this run says what caused it. 60 repeats would miss a fault of 1 in
   20 with a chance of 4.6%, and a rarer one more often.
 - **The job.** The platform tried 7 times in 6 of 6, the last after 156 to 168 s, and then `getAlarm()` gave `null`. The first request made Ember set an
   alarm. This job no longer killed its shard by then. One that still does is tried 7 more times and is dropped again: no attempt is counted (#505).
@@ -149,8 +149,15 @@ A fix would let a cached boot without an alarm look too, for the reads of one ar
 ### The network
 
 This laptop lost its connection twice. The first time, about 11:43:51, was during the deploy of `late`, before any load: one step tried
-again, and the deploy's own check of that Worker's directory setting was skipped. The second, 12:14:20-12:14:51 (probed every 5 s from
+again, and **the deploy's own check of that Worker's directory setting was skipped**. The second, 12:14:20-12:14:51 (probed every 5 s from
 11:44 on), was after the last repeat and the rules. No repeat was cut.
+
+The skipped check could not have changed `late`'s results. It reads the live version's setting, compares it with the registry and prints a
+warning; it repairs nothing (`verifyDirectory`, `packages/cli/src/deploy/directory.ts`). And the setting was right where the results come from: the
+saved states of all 3 `late` shards hold the layout, the bucket count and the incarnation that the registry had issued (`dir_layout` in
+`_ember_rt_meta`: buckets, 32, the incarnation in the deploy's log), each shard registered under them, and apart from times the directory keys of the 3 `early` shards,
+whose check ran, differ in the incarnation only. The states do not show two things that the check compares too: the `born` mark and the Worker's
+instance id. Neither has a part in rule 3.
 
 ### Cleanup
 
