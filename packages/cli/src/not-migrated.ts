@@ -2,20 +2,34 @@
 // every call. Codegen warns while one is left, and so do `ember dev` and `ember deploy`, which run it. A deploy goes on:
 // unlike a missing auth option (auth-todo.ts), a builder that refuses lets nobody in.
 
-/** The warning over the evaluated modules: how many builders refuse, and the functions behind each. Undefined: none. */
-export function notMigratedWarning(modules: Record<string, unknown>): string | undefined {
-  const functions = new Set<object>();
+type Modules = Record<string, unknown>;
+interface Component {
+  component: { functions?: unknown; children?: readonly Component[] };
+}
+/** The app's modules, then those of its components (`defineApp().use(...)`), theirs included. */
+function* modulesOf(modules: Modules, components: readonly Component[] = []): Iterable<unknown> {
+  yield* Object.values(modules);
+  for (const { component } of components) yield* modulesOf((component.functions ?? {}) as Modules, component.children);
+}
+
+/**
+ * The warning over the evaluated code: how many builders refuse, and the functions behind each. Undefined: none. A
+ * builder no function is built with counts when a module exports it.
+ */
+export function notMigratedWarning(modules: Modules, app?: unknown): string | undefined {
+  const functions = new Set<unknown>();
   // By the refusal itself, one per builder: two modules may have builders of one name.
   const by = new Map<unknown, { name: string; count: number }>();
-  for (const mod of Object.values(modules)) {
-    for (const x of Object.values((mod ?? {}) as Record<string, unknown>)) {
-      const { notMigrated: name, handler } = (typeof x === "object" && x !== null ? x : {}) as { notMigrated?: unknown; handler?: unknown };
-      // A function exported twice is one.
-      if (typeof name !== "string" || functions.has(x as object)) continue;
-      functions.add(x as object);
+  for (const mod of modulesOf(modules, (app as { components?: readonly Component[] } | undefined)?.components)) {
+    for (const x of Object.values((mod ?? {}) as Modules)) {
+      const { notMigrated: name, handler } = (x ?? {}) as { notMigrated?: unknown; handler?: unknown };
+      if (typeof name !== "string") continue;
       const builder = by.get(handler) ?? { name, count: 0 };
-      builder.count++;
       by.set(handler, builder);
+      // A function exported twice is one; the builder itself is none.
+      if (typeof x === "function" || functions.has(x)) continue;
+      functions.add(x);
+      builder.count++;
     }
   }
   if (!by.size) return undefined;

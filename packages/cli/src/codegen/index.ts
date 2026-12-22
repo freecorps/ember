@@ -197,7 +197,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // What ember/auth.config.ts is missing (`todo()`): the types are made from the rest, and a deploy refuses.
   for (const t of loaded.authTodos ?? []) (opts.strict ? errors : warnings).push(authTodoWarning(t));
   // Builders `ember migrate convex` left refusing every call: a warning in strict mode too, since they let nobody in.
-  const refusing = notMigratedWarning(loaded.modules);
+  const refusing = notMigratedWarning(loaded.modules, loaded.app);
   if (refusing) warnings.push(refusing);
   if (auth) manifest.auth = auth;
   // Triggers may watch replica tables too (their changes fire them): checked once those are known.

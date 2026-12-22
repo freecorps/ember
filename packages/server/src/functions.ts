@@ -820,6 +820,8 @@ export function notMigrated<Add extends object = {}>(name: string): (ctx: unknow
   return Object.assign(refuse, { [NOT_MIGRATED]: name });
 }
 
+const refusedName = (refuse: AnyMiddleware["handler"]) => (refuse as unknown as Record<symbol, string>)[NOT_MIGRATED]!;
+
 /** A function of a `notMigrated` builder: registered, and nothing of it runs. Validators of another library (zod) are left out. */
 function refusedFunction(type: FunctionType, visibility: Visibility, chain: readonly AnyMiddleware[], refuse: AnyMiddleware["handler"], d: AnyDef): Record<string | symbol, unknown> {
   const fields: Record<string, unknown> = {};
@@ -829,7 +831,7 @@ function refusedFunction(type: FunctionType, visibility: Visibility, chain: read
     else for (const [k, x] of Object.entries(args ?? {})) if (isValidator(x)) fields[k] = argsShape({ [k]: x }).fields[k];
   }
   const returns = (d.returns as { shape?: unknown } | undefined)?.shape;
-  return { [IS_FUNCTION]: true, type, visibility, args: { kind: "object", fields }, ...(returns ? { returns } : {}), handler: refuse, notMigrated: (refuse as unknown as Record<symbol, string>)[NOT_MIGRATED] };
+  return { [IS_FUNCTION]: true, type, visibility, args: { kind: "object", fields }, ...(returns ? { returns } : {}), handler: refuse, notMigrated: refusedName(refuse) };
 }
 
 function builder(type: FunctionType, visibility: Visibility, chain: readonly AnyMiddleware[] = []): any {
@@ -911,10 +913,12 @@ function builder(type: FunctionType, visibility: Visibility, chain: readonly Any
     const m: AnyMiddleware = typeof mw === "function" ? { handler: mw } : mw;
     if (typeof m?.handler !== "function") throw new Error(`${type}.use(): missing handler`);
     if (m.errors !== undefined && (!Array.isArray(m.errors) || !m.errors.every((e) => isErrorFactory(e)))) throw new Error(`${type}.use(): \`errors\` must be a list of defineErrors() entries`);
-    if (m.args !== undefined) argsShape(m.args);
+    // (Those of a builder that refuses may be another library's: its functions leave them out.)
+    if (m.args !== undefined && !(NOT_MIGRATED in m.handler)) argsShape(m.args);
     return builder(type, visibility, [...chain, Object.freeze(m)]);
   };
-  return build;
+  // As its functions have it: codegen's warning counts one that no function is built with too.
+  return refused ? Object.assign(build, { handler: refused, notMigrated: refusedName(refused) }) : build;
 }
 
 /**

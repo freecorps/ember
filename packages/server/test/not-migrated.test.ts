@@ -38,9 +38,16 @@ describe("notMigrated", () => {
     expect(Object.keys(fields(of({ args: v.object({ n: v.number() }), handler })))).toEqual(["org", "at", "n"]);
     expect(Object.keys(fields(of({ args: { n: v.number(), x: zod }, handler })))).toEqual(["org", "at", "n"]);
     expect(Object.keys(fields(of({ args: zod, handler })))).toEqual(["org", "at"]);
+    // The builder's own too: `{ ...SessionIdArg }` of convex-helpers has validators of Convex.
+    const session = mutationGeneric.use({ args: { sessionId: { kind: "string", isOptional: "required" }, org: v.string() } as never, handler: notMigrated("sessionMutation") });
+    expect(Object.keys(fields((session as unknown as (d: unknown) => Registered)({ args: { n: v.number() }, handler })))).toEqual(["org", "n"]);
     // An argument both declare is an error of a builder that works; here nothing runs.
     expect(Object.keys(fields(of({ args: { org: v.id("orgs") }, handler })))).toEqual(["org", "at"]);
     expect(of({ handler }).notMigrated).toBe("orgMutation");
+    // The builder says it refuses too, with the handler its functions have.
+    const { notMigrated: name, handler: refuse } = build as unknown as Registered;
+    expect([name, refuse]).toEqual(["orgMutation", of({ handler }).handler]);
+    expect(mutationGeneric).not.toHaveProperty("notMigrated");
     expect(() => of({ args: {} })).toThrow(/missing handler/);
   });
 

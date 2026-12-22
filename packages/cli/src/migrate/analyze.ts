@@ -306,9 +306,45 @@ export class Analysis {
   inProject(n: ts.Node): boolean {
     return this.files.has(n.getSourceFile().fileName);
   }
-  /** `{ module, name }` of an imported binding (`import { a as b } from "m"`: b → { m, a }), or of `ns.name`. */
+  /**
+   * `{ module, name }` of an imported binding (`import { a as b } from "m"`: b → { m, a }), or of `ns.name`. One of
+   * convex-helpers is itself also when the app imports it through a module of its own that exports it again.
+   */
   importOf(e: ts.Expression): { module: string; name: string } | undefined {
     e = skipOuter(e);
+    const direct = this.namedImport(e);
+    const outside = direct?.module.startsWith(".") ? this.exportOf(e) : undefined;
+    return outside?.module.startsWith("convex-helpers/") ? outside : direct;
+  }
+  /** The module outside the app, and the name there, that an imported name stands for, through the app's own barrels. */
+  exportOf(e: ts.Expression): { module: string; name: string } | undefined {
+    const from = (spec: ts.Expression, name: string, depth: number): { module: string; name: string } | undefined => {
+      const mod = this.checker.getSymbolAtLocation(spec);
+      const sf = mod?.valueDeclaration;
+      if (!sf || !ts.isSourceFile(sf) || !this.files.has(sf.fileName)) return ts.isStringLiteral(spec) ? { module: spec.text, name } : undefined;
+      if (depth > 8) return undefined;
+      const own = mod.exports?.get(ts.escapeLeadingUnderscores(name))?.declarations;
+      if (own) {
+        const d = own[0]!;
+        if (own.length !== 1 || !ts.isExportSpecifier(d)) return undefined;
+        const inner = d.propertyName ?? d.name;
+        if (d.parent.parent.moduleSpecifier) return from(d.parent.parent.moduleSpecifier, inner.text, depth + 1);
+        const local = this.checker.getExportSpecifierLocalTargetSymbol(d)?.declarations;
+        return local?.length === 1 ? imported(local[0]!, depth + 1) : undefined;
+      }
+      const stars = sf.statements.filter((s): s is ts.ExportDeclaration => ts.isExportDeclaration(s) && !s.exportClause && !!s.moduleSpecifier);
+      return stars.length === 1 ? from(stars[0]!.moduleSpecifier!, name, depth + 1) : undefined;
+    };
+    const imported = (d: ts.Declaration, depth: number) => (ts.isImportSpecifier(d) ? from(d.parent.parent.parent.moduleSpecifier, (d.propertyName ?? d.name).text, depth) : undefined);
+    const x = skipOuter(e);
+    if (ts.isPropertyAccessExpression(x) && ts.isIdentifier(x.expression)) {
+      const ns = this.symbolOf(x.expression)?.declarations;
+      return ns?.length === 1 && ts.isNamespaceImport(ns[0]!) ? from(ns[0]!.parent.parent.moduleSpecifier, x.name.text, 0) : undefined;
+    }
+    const d = ts.isIdentifier(x) ? this.symbolOf(x)?.declarations : undefined;
+    return d?.length === 1 ? imported(d[0]!, 0) : undefined;
+  }
+  private namedImport(e: ts.Expression): { module: string; name: string } | undefined {
     if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
       const ns = this.symbolOf(e.expression)?.declarations?.[0];
       if (ns && ts.isNamespaceImport(ns)) return { module: (ns.parent.parent.moduleSpecifier as ts.StringLiteral).text, name: e.name.text };
@@ -567,6 +603,7 @@ export class Analysis {
       };
       visit(sf);
     }
+    this.addMiddlewares(sources);
     // 2. Helpers: a parameter typed with a ctx type.
     for (const sf of sources) {
       const visit = (n: ts.Node) => {
@@ -613,6 +650,53 @@ export class Analysis {
     for (const c of this.candidates.values()) if (!c.parent) this.bindLocals(c.node);
     this.settle();
     this.planTwins();
+  }
+
+  /** The functions of convex-helpers builders: of queries and mutations (as found), and of actions. */
+  private readonly middlewares: Array<{ fn: FnNode; kind: Candidate["kind"]; name: string }> = [];
+  private readonly actionMiddlewares = new Set<FnNode>();
+  /** Those of a query or mutation builder that action code uses too: they stay async (`addMiddlewares`). */
+  readonly sharedWithActions = new Set<FnNode>();
+  /**
+   * The function of a query or mutation builder becomes synchronous, whatever the type of its ctx: `(ctx: { auth: Auth })`.
+   * Not when action code reaches it: there `ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`,
+   * so a check would pass for everyone. (One typed as a query's or a mutation's ctx is a helper of those: `visitParams`.
+   * The function of an action builder is not followed: builders.ts reads it, and refuses.)
+   */
+  private addMiddlewares(sources: readonly ts.SourceFile[]): void {
+    let reached: Set<ts.Node> | undefined;
+    for (const { fn, kind, name } of this.middlewares) {
+      if (this.declName(fn) && !fn.parameters.some((p) => [...(this.ctxType(p.type)?.kinds ?? ["action"])].every((k) => k !== "action")) && (reached ??= this.actionCode(sources)).has(fn)) {
+        this.sharedWithActions.add(fn);
+        continue;
+      }
+      this.add(fn, kind, "middleware", name);
+      const p = fn.parameters[0];
+      if (p) this.bind(p.name, ["ctx"]);
+    }
+  }
+  /** Every declaration of the app that the handlers of actions, or functions that take an ActionCtx, may use: by name. */
+  private actionCode(sources: readonly ts.SourceFile[]): Set<ts.Node> {
+    const out = new Set<ts.Node>();
+    const visit = (n: ts.Node): void => {
+      if (isFnNode(n)) out.add(n);
+      if (ts.isIdentifier(n)) {
+        const d = this.declOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n);
+        if (d && this.inProject(d) && !out.has(d) && !ts.isParameter(d)) {
+          out.add(d);
+          visit(d);
+        }
+      }
+      ts.forEachChild(n, visit);
+    };
+    for (const h of this.actionHandlers) visit(h);
+    const roots = (n: ts.Node): void => {
+      if (isFnNode(n) && !this.actionMiddlewares.has(n) && fnTakesOnly(n)) visit(n);
+      ts.forEachChild(n, roots);
+    };
+    const fnTakesOnly = (fn: FnNode) => fn.parameters.some((p) => [...(this.ctxType(p.type)?.kinds ?? [])].join() === "action");
+    for (const sf of sources) roots(sf);
+    return out;
   }
 
   /** A function with a parameter typed with an ActionCtx (alone or in a union). */
@@ -767,11 +851,8 @@ export class Analysis {
     if (callee && CUSTOM_BUILDERS.has(callee.name) && n.arguments[0]) {
       const base = this.builderKind(n.arguments[0]);
       const mw = n.arguments[1] && this.middlewareOf(n.arguments[1]);
-      if (mw && (base === "query" || base === "mutation")) {
-        this.add(mw, base, "middleware", this.nameOf(n));
-        const p = mw.parameters[0];
-        if (p) this.bind(p.name, ["ctx"]);
-      }
+      if (mw && (base === "query" || base === "mutation")) this.middlewares.push({ fn: mw, kind: base, name: this.nameOf(n) });
+      else if (mw) this.actionMiddlewares.add(mw);
       return;
     }
     // convex-helpers triggers: <triggers>.register("table", fn)
@@ -909,6 +990,12 @@ export class Analysis {
   hidden(c: Candidate): boolean {
     for (let x: Candidate | undefined = c; x; x = x.parent) if (x.pure && !this.sync.has(x.node)) return true;
     return false;
+  }
+  /** Whether `fn` itself is synchronous in the output: not one that only gets a synchronous copy (`twins`). */
+  becomesSync(fn: FnNode): boolean {
+    if (!this.sync.has(fn)) return false;
+    for (let x = this.candidates.get(fn); x; x = x.parent) if (x.mixed) return false;
+    return true;
   }
   /** Whether the output makes `c` synchronous: in `sync`, and not in a mixed-ctx helper that gets no copy. */
   converts(c: Candidate): boolean {

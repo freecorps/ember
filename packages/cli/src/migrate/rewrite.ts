@@ -5,7 +5,7 @@
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
-import { addedCtxType, functionsBehind, planBuilder } from "./builders.ts";
+import { addedCtxType, freshName, functionsBehind, helperArgs, planBuilder } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
 export interface ErrorSite {
@@ -40,6 +40,9 @@ interface Spec {
   local: string;
   type: boolean;
 }
+
+/** Whether `.use(...)` can follow an expression as it is written. */
+const isPlain = (e: ts.Expression): boolean => ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) || ts.isCallExpression(e) || ts.isParenthesizedExpression(e);
 
 export class FileRewriter {
   readonly e: Edits;
@@ -406,32 +409,44 @@ export class FileRewriter {
   private customBuilder(n: ts.CallExpression, which: string): void {
     const sf = this.sf;
     const plan = planBuilder(this.a, n, which);
-    const base = n.arguments[0]!;
     const isAction = which === "customAction";
-    if (plan.form === "refuse") return this.refusedBuilder(n, which, plan.reasons);
-    this.e.delete(n.getStart(sf), base.getStart(sf));
+    if (plan.form === "refuse") return this.refusedBuilder(n, which, plan.reasons, plan.base);
+    const base = n.arguments[0]!;
+    // A name, a member or a call takes `.use` as it is; the rest needs parentheses.
+    const open = isPlain(base) ? "" : "(";
+    const close = open && ")";
+    this.e.replace(n.getStart(sf), base.getStart(sf), open);
     if (plan.form === "base") {
-      this.e.delete(base.end, n.end);
+      this.e.replace(base.end, n.end, close);
       this.count("customMutation(…, triggers.wrapDB) → builder (triggers are native)");
       return;
     }
+    // The wrapper's own names hide none that the function uses from outside (`ctx` or `args` of a function around it).
+    const moved = plan.form === "ctx" ? [plan.fn] : [plan.input.initializer];
+    const ctx = freshName(this.a, "ctx", moved);
     if (plan.form === "ctx") {
-      this.e.replace(base.end, plan.fn.getStart(sf), isAction ? ".use(async (ctx) => ({ /* added to the incoming ctx */ ctx: await (" : ".use((ctx) => ({ /* added to the incoming ctx */ ctx: (");
-      this.e.replace(plan.fn.end, n.end, ")(ctx) }))");
+      this.e.replace(base.end, plan.fn.getStart(sf), `${close}${isAction ? `.use(async (${ctx}) => ({ /* added to the incoming ctx */ ctx: await (` : `.use((${ctx}) => ({ /* added to the incoming ctx */ ctx: (`}`);
+      this.e.replace(plan.fn.end, n.end, `)(${ctx}) }))`);
       this.count(`${which}(customCtx) → .use()`);
       this.find(n, "review", "custom-ctx", `${which}(…, customCtx(fn)) became \`.use((ctx) => ({ ctx: fn(ctx) }))\` (docs/design/dx.md §3.8): \`.use()\` adds the returned \`ctx\` fields to the incoming ctx (\`{ ...ctx, ...added }\`, like customCtx), so \`ctx.db\`/\`ctx.auth\` stay; check that \`fn\` does not rely on anything else of convex-helpers`);
       return;
     }
-    const { object: m, input } = plan;
-    this.e.replace(base.end, m.getStart(sf), ".use(");
-    this.e.replace(input.getStart(sf), input.initializer.getStart(sf), isAction ? "handler: async (ctx, args) => ({ ctx: (await (" : "handler: (ctx, args) => ({ ctx: (");
-    this.e.insert(input.initializer.end, isAction ? ")(ctx, args)).ctx })" : ")(ctx, args).ctx })");
+    const { object: m, input, only } = plan;
+    const args = freshName(this.a, "args", moved, typeof only === "string" ? [only] : []);
+    // Those it declares, as convex-helpers picks them: the others are the function's own, which a caller chooses.
+    const k = only === "k" ? "name" : "k";
+    const declares = typeof only === "string" ? `Object.hasOwn(${only}, ${k})` : `${JSON.stringify(only)}.includes(k)`;
+    const given = !only ? args : only.length === 0 ? `{} as typeof ${args}` : `Object.fromEntries(Object.entries(${args}).filter(([${k}]) => ${declares})) as typeof ${args}`;
+    for (const p of m.properties) if (ts.isPropertyAssignment(p) && p !== input) this.writeOutArgs(p.initializer);
+    this.e.replace(base.end, m.getStart(sf), `${close}.use(`);
+    this.e.replace(input.getStart(sf), input.initializer.getStart(sf), isAction ? `handler: async (${ctx}, ${args}) => ({ ctx: (await (` : `handler: (${ctx}, ${args}) => ({ ctx: (`);
+    this.e.insert(input.initializer.end, isAction ? `)(${ctx}, ${given})).ctx })` : `)(${ctx}, ${given}).ctx })`);
     this.count(`${which}({ args, input }) → .use({ args, handler })`);
-    this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the handler gets every argument, also the middleware's`);
+    this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
   }
 
   /** The builder that refuses, in place of `n`, with its arguments and what it added to `ctx`; the original in a comment. */
-  private refusedBuilder(n: ts.CallExpression, which: string, reasons: string[]): void {
+  private refusedBuilder(n: ts.CallExpression, which: string, reasons: string[], onConvex: boolean): void {
     const sf = this.sf;
     const base = n.arguments[0];
     const name = this.a.nameOf(n);
@@ -443,27 +458,42 @@ export class FileRewriter {
     this.find(n, "manual", "custom-builder", `${builder} (${which}) was not converted, and refuses every call until you port it to a \`.use()\` middleware (docs/design/dx.md §3.8): ${why}.${list}`);
     this.st.refused.push({ builder, file: this.rel, line: this.a.line(n), functions: behind });
     this.count("custom builders not converted (they refuse every call)");
-    if (!base || ts.isSpreadElement(base)) return; // not a call convex-helpers takes either
-
     const mod = n.arguments[1] && skipOuter(n.arguments[1]);
     const inline = mod && ts.isObjectLiteralExpression(mod) ? mod.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "args") : undefined;
     const args = inline && !(ts.isObjectLiteralExpression(skipOuter(inline.initializer)) && !(skipOuter(inline.initializer) as ts.ObjectLiteralExpression).properties.length) ? inline.initializer : undefined;
+    if (args) this.writeOutArgs(args);
     const added = addedCtxType(this.a, n);
     const refuse = this.serverName("notMigrated");
     for (const t of ["Doc", "Id"]) {
       if (added && new RegExp(`\\b${t}\\b`).test(added.replace(/"[^"]*"/g, "")) && !this.importsName(t)) this.addImport(`${this.prefix}_generated/dataModel`, t, true);
     }
     if (mod) this.dropped.set(mod, args);
+    // On a base that is not known to be a builder of Convex, on one of Ember's own: `.use` must be there to refuse.
+    const keep = base && onConvex;
+    if (base && !keep) this.dropped.set(base, undefined);
+    for (const x of n.arguments.slice(2)) this.dropped.set(x, undefined);
+    const own = keep ? "" : this.serverName(/Query$/.test(which) ? "queryGeneric" : /Action$/.test(which) ? "actionGeneric" : "mutationGeneric");
     const call = `${refuse}${added ? `<${added}>` : ""}(${JSON.stringify(builder)})`;
-    const at: readonly [number, number] = [base.getStart(sf), base.end];
-    this.e.rearrange(n.getStart(sf), n.end, args ? [at, ".use({ args: ", [args.getStart(sf), args.end], `, handler: ${call} })`] : [at, `.use(${call})`]);
+    const at = keep ? (isPlain(base) ? [[base.getStart(sf), base.end] as const] : ["(", [base.getStart(sf), base.end] as const, ")"]) : [own];
+    this.e.rearrange(n.getStart(sf), n.end, args ? [...at, ".use({ args: ", [args.getStart(sf), args.end], `, handler: ${call} })`] : [...at, `.use(${call})`]);
 
     let stmt: ts.Node = n;
     while (stmt.parent && !ts.isSourceFile(stmt.parent) && !ts.isBlock(stmt.parent)) stmt = stmt.parent;
     const start = stmt.getStart(sf);
     const indent = /[ \t]*$/.exec(sf.text.slice(0, start))![0];
-    const original = this.text(n).split(/\r?\n/).map((l) => `${indent}//   ${l}`.trimEnd()).join("\n");
+    const original = this.text(n).split(/\r\n|[\n\r\u2028\u2029]/).map((l) => `${indent}//   ${l}`.trimEnd()).join("\n");
     this.e.insert(start, `// TODO(ember-migrate): ${builder} refuses every call until it is ported: ${why}. It was:\n${original}\n${indent}`);
+  }
+  /** `args: SessionIdArg` of convex-helpers → `args: { sessionId: v.string() }`. */
+  private writeOutArgs(e: ts.Expression): void {
+    const text = helperArgs(this.a, e);
+    if (!text) return;
+    let v: string | undefined;
+    for (const s of this.sf.statements) {
+      const names = ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "convex/values" ? s.importClause?.namedBindings : undefined;
+      if (names && ts.isNamedImports(names)) v ??= names.elements.find((x) => (x.propertyName ?? x.name).text === "v" && !x.isTypeOnly)?.name.text;
+    }
+    this.e.replace(e.getStart(this.sf), e.end, text(v ?? this.serverName("v")));
   }
   /** The customizations of refused builders, now in a comment: nothing in them is rewritten but the arguments kept. */
   readonly dropped = new Map<ts.Node, ts.Node | undefined>();

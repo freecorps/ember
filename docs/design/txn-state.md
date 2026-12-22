@@ -35,8 +35,8 @@ for the conversions. D is three names: `IndexRange` joins `SAME_NAME`; `Expressi
 
 ### The rule (A1)
 
-**A builder converts completely or not at all.** If any part of it is not in the "converts" rows below, the codemod emits a builder
-that refuses:
+**A builder converts completely or not at all.** It converts when every part of it is in the forms listed under "What A1 converts". For anything else the
+codemod emits a builder that refuses:
 
 ```ts
 // TODO(ember-migrate): orgMutation refuses every call until it is ported: `input` returns `onSuccess`: return it from the middleware. It was:
@@ -53,16 +53,40 @@ export const orgMutation = mutation.use({ args: { org: v.id("orgs") }, handler: 
 - The builder's ctx additions keep their types where the codemod can print them, else `unknown`. A stub adds type errors only where a
   handler used those fields.
 - **It is not silent.** `ember codegen`, `ember dev` and `ember deploy` print one warning with the number of refusing builders and of the functions
-  behind them. The report has a row for them, and `--check` prints it. The deploy goes on: a missing auth option (`todo()`, #238) can let
+  behind them, those of the app's components too. The report has a row for them, and `--check` prints it. The deploy goes on: a missing auth option (`todo()`, #238) can let
   someone in, a stub cannot. A `--prebuilt` deploy runs no codegen, so it does not print it.
 
-A builder is also a stub when what it adds to `ctx` cannot be read: a type that may hide a `db` (`any`, `object`, a `Record`), or an `input` that
-changes the `ctx` object it was given, directly or through a function it calls.
+### What A1 converts
 
-The tests run every shape of this section and call the output, signed in and not: each function either behaves as the original or
-refuses. A property test does the same over 160 random builders (form, place of the check, `args`, `onSuccess`, way of returning, stacking).
+The rule lists what converts, never what does not: a part that is in no form below refuses by itself. A static type never shows that a
+key is absent: a cast, an annotation or an overload can hide a `db`.
 
-### What converts (A2)
+| Part | Forms |
+| --- | --- |
+| Names | `customQuery`/`customMutation`/`customAction`, `customCtx`, `Triggers`: convex-helpers' own, by symbol and module, through the app's barrels. The app's own function of one of these names refuses |
+| Base | A builder of Convex, a `const` that is one, or one made from it by another builder |
+| Customization | `customCtx(fn)`, or `{ args, input: fn }` written inline |
+| The function, and those it calls with `ctx` | One visible declaration: a function expression, a `const` or a `function` with one signature, never reassigned. No rest or default parameter, no `arguments`, and no parameter that would get `extra` |
+| `ctx` | The function's own parameter, used only for `ctx.db.get`/`query`/`normalizeId`, `ctx.auth.getUserIdentity`, `ctx.storage.getUrl`/`getMetadata`, `ctx.runQuery` (and an action's `runMutation`/`runAction`), to read a field that an earlier builder added (`ctx.user.role`), or as an argument of a function of the app held to the same rule |
+| What it returns | An object literal (for `input`, `{ ctx: {...}, args: {} }`), or a `const` that is one and is used nowhere else. Every key is written out, or comes from a spread of another such literal or of `ctx` itself. None is a member of Convex's `ctx` (`db`, `auth`, `storage`, ...) |
+| Promises | In a query or a mutation, awaited where they are made, or returned by the function that makes them. In an action, no function it reaches became synchronous: `getUserIdentity()` without its `await` is always truthy. For the same reason the function of a query or mutation builder stays async when plain actions use it too, and the builder refuses. (A helper typed with `QueryCtx` or `MutationCtx` is taken as one of those: an action that calls it through a cast is not seen) |
+| `args` | `{ name: validator }`, a `const` that is one, or `SessionIdArg` (written out as `v.string()`) |
+| The handlers, when `args` is not empty | convex-helpers takes a builder's arguments away before the handler; in Ember they stay. So every function built with it is in sight, declares none of them, and reads its arguments by name, those not among them |
+| `customCtx(triggers.wrapDB)` | Convex's own `mutation`, when each use of that `Triggers` is `wrapDB` or a top-level `register("table", (ctx, change) => ...)` whose function converts and has no `innerDb` |
+
+`input` gets only the arguments its customization declares in convex-helpers, and every argument of the call in Ember. When it uses them as a whole, or
+reads one it does not declare, the converted middleware picks the declared ones for it. The names the middleware introduces (`ctx`, `args`) are ones the
+function does not use from outside, and a base that is not a name, a member or a call is put in parentheses.
+
+**Tests** (`packages/cli/test/migrate-builders.test.ts`). Each app runs twice, for nobody and for someone signed in: as written, under the real
+`convex-helpers` over a small asynchronous `ctx`, and converted, in Ember's engine. A refusal is always right; any other difference in an answer or in what
+was written fails. The shapes include every input of the review of #521. 400 random builders are made from parts of which most are in no form above
+(aliases, reassignment, casts, overloads, wrappers, member writes, indirect calls), and what replaces `ctx.db` is convex-helpers' own `wrapDatabaseReader`,
+in a package the codemod does not convert. This is evidence, not a proof: a hole in a form that neither the shapes nor the generator has would not show.
+
+### What A2 converts
+
+This is not in A1: until then each row refuses, unless A1's table has it.
 
 Inline object or named `const`, in the same file or imported from another converted one; arrow, function or method `input`.
 
@@ -80,12 +104,8 @@ Inline object or named `const`, in the same file or imported from another conver
 | `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below. With B, which has the engine side |
 | `returns` | Unchanged |
 
-Differences that remain, each a `review` item on the builder that has it:
-
-- **Consumed args.** convex-helpers takes the customization's args away from the handler; Ember leaves them. Listed only when the
-  handler or `onSuccess` uses the whole `args` object (spreads it, or passes it on).
-- **An arg declared by both.** convex-helpers intersects the validators, Ember throws at definition. If the two are textually equal,
-  the function's is removed; else the builder is a stub.
+The arguments keep A1's rule: a builder is a stub when a handler (or `onSuccess`) uses its whole `args`, or when it and a function built with it declare
+the same argument.
 
 ### What stays manual (a stub)
 
@@ -98,7 +118,8 @@ Differences that remain, each a `review` item on the builder that has it:
 | A customization built at run time (a call, a condition, a spread of an unknown value) | It cannot be read | `.use()` by hand |
 | `input` that awaits something other than `ctx.db`, `ctx.auth` or a converted helper | A mutation's middleware is synchronous | An action that calls the mutation |
 
-`input` may write. Ember's middleware has the same `ctx.db` in the same transaction, so writes convert as they are.
+`input` may write: Ember's middleware has the same `ctx.db` in the same transaction. It stays a stub when the app has `Triggers` on a table it may write
+to: in convex-helpers a write through the plain `ctx.db` fires none, in Ember every write does.
 
 ### Timing, compared (checked in both sources)
 
