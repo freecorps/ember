@@ -162,6 +162,8 @@ function deployVersionId(env: EmberEnv): string | null {
 }
 
 const HOUR = 3_600_000;
+/** An alarm this old has no retry left: the platform makes 6, the last under 3 minutes after the first try (R20). */
+const ALARM_RETRIES_MS = 5 * 60_000;
 /** The pull layout deletes the old push targets in pages of this many rows, one per alarm turn (§7.2). */
 const PUSH_ROWS_PAGE = 10_000;
 /**
@@ -1113,6 +1115,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `armAlarm` stays synchronous when it must not lose an alarm an earlier instance set (#482).
    */
   private storedAlarm: number | null = null;
+  /** An uncached boot found stored state and no alarm: `armUnarmed` looks for work once, at the first request. */
+  private unarmed = false;
+  /** The alarm as it was before the arm inside the transaction now running (`armInside`). */
+  private armedInside: { stored: number | null } | null = null;
   /** Last commit with changes (shard catalog `lastWrite`; persisted at report time). */
   private lastWrite: number | null = null;
   private readonly stats = { batches: 0, batchSizes: [] as number[], booted: 0, migrated: 0, rebuiltSubs: 0, backfillSteps: 0, reruns: 0, debouncedReruns: 0, filesCollected: 0, outboxSent: 0, outboxFailed: 0, identityRuns: 0, splits: 0, gateRuns: 0, warmed: 0, nestedReused: 0, authRenewals: 0, volatileOutcomes: 0, prefetchHits: 0, changeLogOversized: 0, zframes: 0, zframeBytesIn: 0, zframeBytesOut: 0 };
@@ -1239,6 +1245,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // not only uncached ones.
     this.readOnlyStop = null;
     this.driver.readOnly = null;
+    this.unarmed = false;
     // `_ember_rt_meta` in one read for the whole boot (`getMeta` answers from it until the boot ends).
     const stored = allStoredMeta(this.ctx.storage.sql, this.driver);
     // The shard catalog's directory roles (catalog §2.1), before anything else: a bucket or the root never runs the app
@@ -1378,7 +1385,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null): Promise<void> {
     // PITR (restore.ts): the first boot under a new Worker version records the state the previous code left behind,
     // before the migration and before any request of the new code runs. The bookmark is taken here, before the
-    // runtime tables are created or upgraded (its row is written below, once the table exists): restoring
+    // runtime tables are created or upgraded (its row is written with them, below): restoring
     // `deploy:<v>` must bring back runtime tables the previous runtime understands (what restoring a shard refused with
     // RuntimeSchemaTooNew from the older runtime relies on: `restorePrepare` with `discardNewer`). A brand-new shard records it too (its state "before" is
     // empty): `--to deploy:<v>` must roll back what it wrote under v. If the bookmark cannot be taken, a
@@ -1402,15 +1409,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     // Runtime tables already at RUNTIME_SCHEMA exist (with `_files`; its newer indexes come with the engine's
     // migrate, which checks FILES_DDL against sqlite_master): no DDL on such a wake.
-    if (!cached && storedRt !== String(RUNTIME_SCHEMA)) {
-      const rt = Number(storedRt ?? "0");
-      // One transaction: an upgrade cut between its `DROP TABLE _jobs` and the rename would lose every job.
+    const upgrade = !cached && storedRt !== String(RUNTIME_SCHEMA);
+    const deploy = deployId !== null && deployMark !== undefined ? { id: deployId, mark: deployMark, inbox: deployInbox } : null;
+    // One transaction (docs/design/partial-writes.md §2): an upgrade cut between its `DROP TABLE _jobs` and the rename
+    // would lose every job, and one kept without the bookmark taken before it would have the next boot record a
+    // `deploy:` bookmark of tables the previous runtime refuses.
+    if (upgrade || deploy) {
       this.driver.transaction(() => {
-        this.driver.exec(RUNTIME_DDL);
-        for (const sql of FILES_DDL) this.driver.exec(sql);
-        if (rt < RUNTIME_SCHEMA) {
-          upgradeRuntimeTables(this.driver, rt, ringSize(this.cfg));
-          this.setMeta("rt_schema", this.catalogMoved ? `${RUNTIME_SCHEMA}+catalog` : String(RUNTIME_SCHEMA));
+        if (upgrade) {
+          const rt = Number(storedRt ?? "0");
+          this.driver.exec(RUNTIME_DDL);
+          for (const sql of FILES_DDL) this.driver.exec(sql);
+          if (rt < RUNTIME_SCHEMA) {
+            upgradeRuntimeTables(this.driver, rt, ringSize(this.cfg));
+            this.setMeta("rt_schema", this.catalogMoved ? `${RUNTIME_SCHEMA}+catalog` : String(RUNTIME_SCHEMA));
+          }
+        }
+        if (deploy) {
+          const at = Date.now();
+          this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", at, deploy.mark ?? "", deploy.mark ? `deploy:${deploy.id}` : `deploy-missed:${deploy.id}`);
+          if (deploy.mark && deploy.inbox) inboxNoteBookmark(this.driver, deploy.mark, at, deploy.inbox);
+          this.setMeta("deploy_version", deploy.id);
         }
       });
     }
@@ -1438,14 +1457,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.due = this.openDue();
     this.refused = null;
 
-    if (deployId && deployMark !== undefined) {
-      const at = Date.now();
-      this.driver.transaction(() => {
-        this.driver.exec("INSERT INTO _ember_bookmarks(at, bookmark, reason) VALUES (?, ?, ?)", at, deployMark ?? "", deployMark ? `deploy:${deployId}` : `deploy-missed:${deployId}`);
-        if (deployMark && deployInbox) inboxNoteBookmark(this.driver, deployMark, at, deployInbox);
-        this.setMeta("deploy_version", deployId);
-      });
-    }
     // Known before the migration: a `.replicated()` table is the source's own data in global:main and a copy elsewhere
     // (migrate.ts); a brand-new shard learns its name with its first request, and has nothing to migrate yet.
     this.shardName = this.getMeta("shard");
@@ -1467,6 +1478,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             // rollback left unmaintained (§5.1). With the migration: the next boot sees none, and would not do it.
             this.due.resetStore();
             this.due.migrated(from, schemaVersion, Date.now(), [...(this.metaCache?.keys() ?? [])]);
+            // The bucket's report (catalog §7.1, F11): due once after each migration, at `migrated_at + hash(name) mod
+            // 1 h`, and with it: nothing would report this schema after a cut between them. A brand-new shard learns its
+            // name with its first request: its report is due at the spread's end, and rides on its first registration
+            // (V15), which sends a due report whatever its time.
+            if (this.shardName !== REPLICATED_SOURCE && this.bucketLayout() !== null) {
+              this.reports.markDue(dirNow() + (this.shardName ? stableHash(`ember-report:${this.shardName}`) % REPORT_SPREAD_MS : REPORT_SPREAD_MS));
+            }
           });
           migrated = true;
           this.stats.migrated++;
@@ -1510,19 +1528,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
     if (migrated) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
-    // The bucket's report (catalog §7.1, F11): due once after each migration, at `migrated_at + hash(name) mod 1 h`. A
-    // brand-new shard learns its name with its first request: its report is due at the spread's end, and rides on its
-    // first registration (V15), which sends a due report whatever its time.
-    if (migrated && !this.refused && this.shardName !== REPLICATED_SOURCE && this.bucketLayout() !== null) {
-      this.reports.markDue(dirNow() + (this.shardName ? stableHash(`ember-report:${this.shardName}`) % REPORT_SPREAD_MS : REPORT_SPREAD_MS));
-    }
     this.rebuildRegistry();
     this.dirBootScan();
     this.catalogBoot();
     // After a migration (possibly fixing an earlier refusal, during which the alarm stood down) re-arm for jobs too.
     // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
     // boot after a crash finds the marker.
-    if (!this.refused && (migrated || this.due.active || this.getMeta("backfill") !== null)) this.armEarlier(migrated || this.getMeta("backfill") !== null);
+    if (this.refused) return;
+    const all = migrated || this.getMeta("backfill") !== null;
+    if (all || this.due.active) this.armEarlier(all);
+    else if (this.spentAlarm()) this.writeAlarm(Date.now());
+    // Uncached only: a cached boot (an eviction, most wakes) reads no row for it.
+    this.unarmed = !cached && stored !== null && this.storedAlarm === null;
   }
 
   /**
@@ -1533,13 +1550,37 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private armEarlier(all: boolean): void {
     const now = Date.now();
+    const stored = this.storedAlarm;
+    if (stored !== null && stored <= now) {
+      // It fires at once, or the platform holds its retry, and its turn arms from every table: a due time here may be a
+      // later one than what it is for (a job). Not written again either: that restarts the platform's count of 6 retries
+      // and its backoff, and at the boot of an alarm that always kills the object, it would fire again within milliseconds.
+      if (this.spentAlarm()) this.writeAlarm(now);
+      return;
+    }
     const candidates = all ? this.alarmCandidates(now) : this.due.candidates(now);
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
-    // A stored time in the past may be spent: after refused commits (turn-guard.ts) the platform can keep it and never fire
-    // it (docs/design/partial-writes.md §9).
-    if (this.storedAlarm === null || this.storedAlarm <= now || this.storedAlarm > target) this.writeAlarm(target);
+    if (stored === null || stored > target) this.writeAlarm(target);
+  }
+
+  /**
+   * The stored alarm is so far in the past that no retry of it is left: after refused commits (turn-guard.ts) the platform
+   * can keep the time of an alarm it dropped (docs/design/partial-writes.md §9).
+   */
+  private spentAlarm(): boolean {
+    return this.storedAlarm !== null && this.storedAlarm <= Date.now() - ALARM_RETRIES_MS;
+  }
+
+  /**
+   * The first request of an instance whose uncached boot found no alarm: one is set if a table needs it (the platform dropped the
+   * alarm after its last retry, or a runtime before the guard was killed between a commit and its arm). Not at boot: an
+   * alarm's own boot might see none, and setting one there would restart its retries.
+   */
+  private armUnarmed(): void {
+    this.unarmed = false;
+    if (this.storedAlarm === null && this.lastArmed === undefined && !this.refused) this.armEarlier(true);
   }
 
   private openDue(): DueIndexes {
@@ -1590,7 +1631,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // The choke point: from here on the driver runs single SELECTs only, so a write no check below foresaw throws this
     // error instead of reaching the tables. The non-SQL writes (alarm) are stopped in `armAlarm`/`alarm`.
     this.driver.readOnly = err;
-    const meta = (k: string) => this.ctx.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = ?", k).toArray()[0]?.v;
+    const known = allStoredMeta(this.ctx.storage.sql, this.driver);
+    // A brand-new shard has no `_ember_rt_meta`, and nothing will create it: `getMeta` answers "none", not "no such table".
+    if (known === null) this.metaCache = new Map();
+    const meta = (k: string) => known?.get(k);
     const from = meta("schema_version");
     this.readOnlyStop = { at: Date.now(), fromVersion: typeof from === "string" ? from : null, toVersion: schemaVersion, code: err.code, message: err.message };
     const name = meta("shard");
@@ -2033,6 +2077,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   private setShardName(name: string | null | undefined): void {
+    if (this.unarmed) this.armUnarmed();
     if (!name || this.shardName === name) return;
     this.shardName = name;
     // A shard that only reads (`readOnlyStop`): not even the name is written.
@@ -2488,15 +2533,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const report = pair && data ? { report: { ...pair, ...data } } : {};
       const r = await (dirStub(this.env, b) as unknown as Shard).dirRegister({ b, p: DIR_PROTOCOL, n: rec.n, incarnation: rec.incarnation, shard: name, ...(gen > 0 ? { gen } : {}), ...(late ? { late: true } : {}), ...(rereg ? { rereg: true } : {}), ...report });
       if (r.ok) {
-        this.persistDirAck(r);
+        // The target a receiving kind's first registration created in `global:main` (catalog §8): owed, in the ack's own
+        // transaction (nothing would ask for it before the next re-registration), and sent in the background, never on the gate's path.
+        this.persistDirAck(r, this.getMeta(BCAST_PENDING) === null && this.getMeta("bcast_announced") === null && kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(name)));
         // An adoption re-sends at once: from here, or, when this registration is `dirReportTurn`'s own after an `unknown`
         // (the call below then joins that turn), from that turn's next pass, which finds the flag due now.
         if (r.report && data && this.reports.answer(r.report as DirReportAnswer, dirNow(), data.dbSize) === "resend") this.ctx.waitUntil(this.sendDirReport());
-        // The target a receiving kind's first registration created in `global:main` (catalog §8): owed, sent in the
-        // background, never on the gate's path.
-        if (this.getMeta(BCAST_PENDING) === null && this.getMeta("bcast_announced") === null && kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(name))) {
-          this.setMeta(BCAST_PENDING, "announce");
-        }
         if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(name));
         return;
       }
@@ -2524,9 +2566,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     answered();
   }
 
-  /** A bucket's (or a forward's) ack (§4.2): the shard persists it, so the layout outlives the secret (§9.5). */
-  private persistDirAck(a: ForwardAck): void {
+  /** A bucket's (or a forward's) ack (§4.2): the shard persists it, so the layout outlives the secret (§9.5). `announce`: with the replica target's owed announcement. */
+  private persistDirAck(a: ForwardAck, announce = false): void {
     this.driver.transaction(() => {
+      if (announce) this.setMeta(BCAST_PENDING, "announce");
       this.setMeta("dir_registered", String(a.registeredAt));
       this.setMeta("dir_layout", stringify({ layout: "buckets", n: a.layout.n, incarnation: a.layout.incarnation }));
       this.setMeta("dir_gen", String(Math.max(a.gen, Number(this.getMeta("dir_gen") ?? "0"))));
@@ -4748,9 +4791,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
 
     let changes: RowChange[] = [];
-    let hasJobs = false;
-    /** The batch wrote something the alarm depends on: jobs, `_files` rows, the outbox, `next_maint` or a due time. */
-    let alarmInputs = false;
     /** Per executed item: rows (the batch's counters split evenly: one transaction) and result size. */
     let perItem: Array<{ rowsRead: number; rowsWritten: number; bytesOut?: () => number; error: { code: string } | null; usage?: Usage | undefined }> = [];
     if (toRun.length) {
@@ -4810,19 +4850,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           if (this.recordCommit(all, jobs, cancelled, inRing) !== v) throw new Error("commit version mismatch");
           if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(items[j]!.args as { table: string; id: string }, r.changes));
           for (const e of inTable) this.spill(e, now);
-          return { v, all, jobs: jobs.length + cancelled.length, files, volatile, cmds };
+          // #235: Auth commands written by the batch: their tables exist now, and their pair is due.
+          if (cmds) this.authCommandsWritten();
+          // Jobs, `_files` rows (uploads, refcounts reaching zero) whose GC the alarm must schedule, the outbox, the hourly
+          // maintenance, a due time. A commit that touched none of them cannot move the alarm (5 SQL reads saved per
+          // commit); the first one after a wake always arms (`lastArmed` unknown). With the rows, and before
+          // `publish` re-runs subscriptions, where a kill would keep a job and lose its alarm.
+          if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.lastArmed === undefined) this.armInside();
+          return { v, all, volatile };
         });
+        this.insideEnded(true);
         this.version = res.v;
         this.applyRing();
         for (const e of res.volatile) this.keepVolatile(e);
         changes = res.all;
         if (changes.length) this.lastWrite = Date.now();
-        hasJobs = res.jobs > 0 || changes.length > 0;
-        // #235: Auth commands written by the batch: their tables exist now, and their pair is due.
-        if (res.cmds) this.authCommandsWritten();
-        alarmInputs = res.jobs > 0 || res.files || this.touchesExternal(changes) || this.maintNew || this.bcastNew || res.cmds > 0 || this.due.needsArm;
         this.maintNew = false;
       } catch (e) {
+        this.insideEnded(false);
         this.ringPending = null;
         this.maintNew = false;
         if (toRun.length > 1 && isCapError(e)) {
@@ -4872,10 +4917,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.publish(this.version, changes, mids);
     if (this.touchesExternal(changes)) this.kickOutbox();
-    // Jobs, `_files` rows (uploads, refcounts reaching zero) whose GC the alarm must schedule, the outbox, the hourly
-    // maintenance. A commit that touched none of them cannot move the alarm (5 SQL reads saved per commit); the first
-    // one after a wake always arms (`lastArmed` unknown).
-    if (alarmInputs || (this.lastArmed === undefined && (hasJobs || toRun.length))) this.armAlarm();
+    // A batch that failed whole rolled its arm back too: the first one after a wake arms all the same.
+    if (this.lastArmed === undefined && toRun.length) this.armAlarm();
     for (let i = 0; i < batch.length; i++) {
       const o = outcomes[i];
       batch[i]!.resolve(o ?? { ok: false, error: { code: "internal", message: "no outcome" } }, o ? encoded[i] : undefined);
@@ -5100,12 +5143,46 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const target = candidates.length ? Math.max(Math.min(Math.min(...candidates), now + MAX_ALARM_AHEAD_MS), floor) : null;
     const stored = this.storedAlarm;
     if (stored !== null && (target === null || target > stored) && this.pullUnknown()) {
-      // A past time may be spent (`armEarlier`): the same alarm, now.
-      if (stored <= now && this.lastArmed !== stored) this.writeAlarm(now);
+      if (this.spentAlarm()) this.writeAlarm(now);
       this.lastArmed = this.storedAlarm;
       return;
     }
     if (this.lastArmed === target) return;
+    this.lastArmed = target;
+    this.writeAlarm(target);
+  }
+
+  /**
+   * `armAlarm` as the last step of the transaction now running, so that a kill cannot keep its rows and lose the alarm they
+   * need (docs/design/partial-writes.md §2). The platform rolls `setAlarm` back with the transaction (measured on workerd);
+   * whoever ran the transaction then calls `insideEnded`.
+   */
+  private armInside(): void {
+    this.armedInside = { stored: this.storedAlarm };
+    this.armAlarm();
+  }
+
+  /** The transaction that may have armed (`armInside`) ended. Rolled back: what the arm noted in memory did not happen. */
+  private insideEnded(committed: boolean): void {
+    const was = this.armedInside;
+    if (!was) return;
+    this.armedInside = null;
+    if (committed) return this.due.settled(Date.now());
+    this.storedAlarm = was.stored;
+    this.lastArmed = undefined;
+    this.bcastReady = false;
+    this.pullFnsMemo = undefined;
+    this.cmdTables = undefined;
+    this.resetAlarmCache();
+  }
+
+  /**
+   * Before a row that needs the alarm at `at`, written in a statement of its own: cut in between, an alarm that finds
+   * nothing to do arms again from the tables, while a row without one waits for the next arm.
+   */
+  private armFirst(at: number): void {
+    const target = Math.min(at, Date.now() + MAX_ALARM_AHEAD_MS);
+    if (this.storedAlarm !== null && this.storedAlarm <= target) return;
     this.lastArmed = target;
     this.writeAlarm(target);
   }
@@ -5414,8 +5491,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * #235: a commit wrote Auth commands (their tables exist, their pair is due): the alarm reads them again. Only after
-   * the commit: set inside a transaction that rolls back, `cmdTables` would name tables that are gone.
+   * #235: a commit wrote Auth commands (their tables exist, their pair is due): the alarm reads them again. Set inside a
+   * transaction, it is unset if that rolls back: `cmdTables` would name tables that are gone.
    */
   private authCommandsWritten(): void {
     this.cmdTables = true;
@@ -6029,6 +6106,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // setAlarm because its target equals the one that just fired, nor keep that one (`storedAlarm`).
     this.lastArmed = undefined;
     this.storedAlarm = null;
+    this.unarmed = false;
     this.resetAlarmCache();
     this.alarmBudget = invocationBudget();
     let ran = 0;
@@ -7290,7 +7368,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async enqueueJob(shard: string, job: JobInput): Promise<{ id: string | null }> {
     this.setShardName(shard);
     if (this.refused) throw Object.assign(new Error(this.refused.message), { code: this.refused.code });
-    const id = this.insertJob(job);
+    const runAt = job.runAt ?? Date.now();
+    this.armFirst(runAt);
+    const id = this.insertJob({ ...job, runAt });
     this.armAlarm(undefined, true);
     return { id };
   }
@@ -8006,16 +8086,25 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `orphans`: the orphan sweep's bookkeeping (`_files` only, no app function), which also runs on a shard whose
    * migration was refused (`_files` is a runtime table, valid there), so the object of a store it refused can go.
-   * Never with RuntimeSchemaTooNew (`_files` is the newer runtime's).
+   * Never with RuntimeSchemaTooNew (`_files` is the newer runtime's). `arm`: whether what it wrote needs the alarm (its GC),
+   * set in the same transaction.
    */
-  private fileOp<T>(shard: string, fn: () => T, orphans = false, readOnly = false): FileResult<T> {
+  private fileOp<T>(shard: string, fn: () => T, orphans = false, readOnly = false, arm?: (out: T) => boolean): FileResult<T> {
     this.setShardName(shard);
     const refused = orphans ? this.readOnlyStop : this.refused;
     if (refused) return { ok: false, code: refused.code, message: refused.message };
     try {
       // A single read needs no transaction.
-      return { ok: true, value: readOnly ? fn() : this.driver.transaction(fn) };
+      if (readOnly) return { ok: true, value: fn() };
+      const value = this.driver.transaction(() => {
+        const out = fn();
+        if (arm?.(out)) this.armInside();
+        return out;
+      });
+      this.insideEnded(true);
+      return { ok: true, value };
     } catch (e) {
+      this.insideEnded(false);
       const { code, message } = errorInfo(e);
       return { ok: false, code, message };
     }
@@ -8026,14 +8115,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async fileReady(shard: string, id: string, info: { size: number; etag: string | null; sha256?: string; key?: string }): Promise<FileResult<FileRow>> {
-    const r = this.fileOp(shard, () => this.files.markReady(id, info, Date.now()));
-    if (r.ok) this.armAlarm();
-    return r;
+    return this.fileOp(shard, () => this.files.markReady(id, info, Date.now()), false, false, () => true);
   }
 
   async fileFail(shard: string, id: string): Promise<void> {
-    this.fileOp(shard, () => this.files.markFailed(id, Date.now()));
-    this.armAlarm();
+    this.fileOp(shard, () => this.files.markFailed(id, Date.now()), false, false, () => true);
   }
 
   async filesByKey(shard: string, key: string): Promise<FileRow[]> {
@@ -8055,15 +8141,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async fileRegister(shard: string, info: { sha256: string; size: number; contentType: string | null; etag: string | null }): Promise<FileResult<string>> {
-    const r = this.fileOp(shard, () => this.files.register(info, Date.now()).id);
-    this.armAlarm();
-    return r;
+    return this.fileOp(shard, () => this.files.register(info, Date.now()).id, false, false, () => true);
   }
 
   async fileGenerateUpload(shard: string, opts: UploadOptions): Promise<FileResult<UploadTicket>> {
-    const r = this.fileOp(shard, () => this.files.generateUploadUrl(opts, Date.now()));
-    this.armAlarm();
-    return r;
+    return this.fileOp(shard, () => this.files.generateUploadUrl(opts, Date.now()), false, false, () => true);
   }
 
   /**
@@ -8074,10 +8156,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   async fileOrphans(shard: string, keys: string[], claim: boolean): Promise<FileResult<Array<{ key: string; id: string | null }>>> {
     if (!Array.isArray(keys) || keys.length > 1000) return { ok: false, code: "ValidationError", message: "fileOrphans: keys must be an array of at most 1000 keys" };
-    const r = this.fileOp(shard, () => this.files.orphans(keys, claim, Date.now()), true);
     // A tombstone the caller never drops is collected by the GC turn (a stale `deleting` row): keep the alarm for it.
-    if (r.ok && r.value.some((o) => o.id !== null)) this.armAlarm();
-    return r;
+    return this.fileOp(shard, () => this.files.orphans(keys, claim, Date.now()), true, false, (out) => out.some((o) => o.id !== null));
   }
 
   /** Rows stuck short of `ready` (admin `files/stuck`): `_files` bookkeeping only, like the orphan sweep. */
@@ -8092,9 +8172,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!Array.isArray(ids) || ids.length > 1000) return { ok: false, code: "ValidationError", message: "fileStuckCollect: ids must be an array of at most 1000 ids" };
     const now = Date.now();
     const graceMs = Number.isSafeInteger(o?.graceMs) && o.graceMs >= 0 ? o.graceMs : ORPHAN_GRACE_MS;
-    const r = this.fileOp(shard, () => this.files.collectStuck(ids.filter((id) => typeof id === "string"), { olderThan: now - graceMs, now }), true);
-    if (r.ok && r.value.queued.length) this.armAlarm();
-    return r;
+    return this.fileOp(shard, () => this.files.collectStuck(ids.filter((id) => typeof id === "string"), { olderThan: now - graceMs, now }), true, false, (out) => out.queued.length > 0);
   }
 
   /** The objects of these tombstones (`fileOrphans` with `claim`) are deleted: the rows go. */
@@ -8107,12 +8185,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   async fileDelete(shard: string, id: string): Promise<FileResult<null>> {
-    const r = this.fileOp(shard, () => {
+    return this.fileOp(shard, () => {
       this.files.delete(id, Date.now());
       return null;
-    });
-    this.armAlarm();
-    return r;
+    }, false, false, () => true);
   }
 }
 

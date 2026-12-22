@@ -481,9 +481,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (code === "internal") return error(500, code, "internal error");
     if (code === "auth_unavailable") return retryLater(code, "the session could not be checked: retry");
     const where = call.shard ?? "the shard";
+    // Over HTTP a mutation carries no id the shard deduplicates: one that failed on the way may have committed. The
+    // reset fails every pending call, one whose own transaction was saved in an earlier turn included.
     const refused = refusedCommit(messageOf(thrown));
-    if (refused) return retryLater(code, `${where} ${refused}`);
-    // Over HTTP a mutation carries no id the shard deduplicates: one that failed on the way may have committed.
+    if (refused) return retryLater(code, call.kind === "mutation" ? `${where} ${refused}; this mutation may have run if it had finished before: retry` : `${where} ${refused}: retry`);
     return retryLater(code, call.kind === "mutation" ? `${where} did not answer; the mutation may have run: retry` : `${where} could not be reached: retry`);
   };
   const componentQueueFor = (name: string, env: EmberEnv): ComposedQueue | undefined => {

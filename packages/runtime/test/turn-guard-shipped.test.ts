@@ -70,6 +70,38 @@ describe("the driver's guard", () => {
     });
   });
 
+  it("each savepoint that rolls back with the opening in it costs one more row and statement", async () => {
+    const out = await withDriver("cost-reopen", (d) => {
+      const guarded = (fn: () => void) => {
+        const at = { ...d.guardRows };
+        d.transaction(fn);
+        return { read: d.guardRows.rowsRead - at.rowsRead, written: d.guardRows.rowsWritten - at.rowsWritten };
+      };
+      const write = () => d.exec("INSERT INTO t VALUES (1)");
+      const failing = () => {
+        try {
+          d.transaction(() => {
+            write();
+            throw new Error("boom");
+          });
+        } catch {
+          // the caller goes on
+        }
+      };
+      guarded(write); // creates the tables
+      return {
+        opensAgain: [0, 1, 2, 3].map((n) => guarded(() => (Array.from({ length: n }, failing), void write()))),
+        openedOutside: guarded(() => (write(), failing(), failing())),
+        nothingKept: guarded(failing),
+      };
+    });
+    expect(out).toEqual({
+      opensAgain: [0, 1, 2, 3].map((n) => ({ read: 4 + 2 * n, written: 2 + n })),
+      openedOutside: { read: 4, written: 2 },
+      nothingKept: { read: 2, written: 1 },
+    });
+  });
+
   it("is open inside the transaction and closed after it; a savepoint that rolls back takes its opening, and its tables, with it", async () => {
     const out = await withDriver("nested", (d, open) => {
       const seen: Record<string, unknown> = {};
@@ -307,6 +339,17 @@ describe("a stored open guard", () => {
   });
 });
 
+it("a brand-new shard whose connection does not check foreign keys says so", async () => {
+  const shard = "guard:fk-new";
+  await inside(shard, async (i, s) => {
+    await s.storage.deleteAll(); // no `_ember_rt_meta` yet
+    forgetVerifiedInIsolate(s.id.toString());
+    s.storage.sql.exec("PRAGMA foreign_keys = OFF");
+    await i.boot();
+  });
+  expect(await shardStub(shard).status(shard)).toMatchObject({ ready: false, migrationError: { code: "TransactionGuardOff" } });
+});
+
 describe("a commit the platform refuses", () => {
   /** The next transaction of the shard is never closed, as if the isolate had been stopped inside it. */
   const breakNext = (shard: string) => inside(shard, (i) => void (i.driver.guard.beforeCommit = () => undefined));
@@ -317,7 +360,7 @@ describe("a commit the platform refuses", () => {
     await breakNext(shard);
     const r = await send(shard, "lost");
     expect(r.status).toBe(503);
-    expect(r.body.error.message).toBe(`${shard} was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved`);
+    expect(r.body.error.message).toBe(`${shard} was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry`);
     expect(await list(shard)).toEqual(["kept"]);
     expect((await send(shard, "again")).body.ok).toBe(true);
     expect(await list(shard)).toEqual(["kept", "again"]);
@@ -330,7 +373,7 @@ describe("a commit the platform refuses", () => {
     const res = await SELF.fetch("http://ember/api/action", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "actions:combo", args: { channel: "g" }, shard }) });
     const body = (await res.json()) as { ok: boolean; error: { message: string } };
     expect(body.ok).toBe(false);
-    expect(body.error.message).toBe("the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved");
+    expect(body.error.message).toBe("the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; the call may have run if it had finished before");
     expect(await list(shard)).toEqual(["kept"]);
   });
 
@@ -356,31 +399,168 @@ describe("a commit the platform refuses", () => {
   });
 });
 
-describe("a stored alarm in the past (a spent one can look set after refused commits)", () => {
-  it("is not trusted by the boot's arm nor by the hold: a new one is set", async () => {
-    const out = await inside("guard:spent", async (i, s) => {
-      await s.storage.deleteAlarm();
-      const armed = { boot: 0 as number | null, hold: 0 as number | null, future: 0 };
-      const past = Date.now() - 60_000;
-      s.storage.sql.exec("INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, created_at, updated_at, job_id) VALUES (?, 'messages:send', '{}', 'mutation', 5, 0, 0, 'later')", Date.now() + 3_600_000);
-      i.resetAlarmCache();
-      i.storedAlarm = past;
-      i.armEarlier(true);
-      armed.boot = i.storedAlarm;
-      // The hold: a puller that may want an earlier turn keeps the stored alarm, unless it is past.
-      i.pullUnknown = () => true;
-      i.storedAlarm = past;
-      i.lastArmed = undefined;
-      i.armAlarm();
-      armed.hold = i.storedAlarm;
-      const kept = (i.storedAlarm = Date.now() + 1_000);
-      i.lastArmed = undefined;
-      i.armAlarm();
-      armed.future = i.storedAlarm - kept;
-      return { ...armed, now: Date.now() };
+describe("a stored alarm in the past", () => {
+  // One the platform still retries is left alone: writing it again restarts the platform's count of retries and its
+  // backoff. One older than any retry was dropped, or never kept, after refused commits: a new one is set.
+  for (const [name, ago, kept] of [["a retry may be pending", 60_000, true], ["no retry of it can be left", 6 * 60_000, false]] as const) {
+    it(`${kept ? "stays while" : "is set to now when"} ${name}: by the boot's arm and by the hold`, async () => {
+      const out = await inside(`guard:past-${ago}`, async (i, s) => {
+        await s.storage.deleteAlarm();
+        const past = Date.now() - ago;
+        // The next job is an hour away: an arm that took its time would lose the overdue turn.
+        s.storage.sql.exec("INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, created_at, updated_at, job_id) VALUES (?, 'messages:send', '{}', 'mutation', 5, 0, 0, 'later')", Date.now() + 3_600_000);
+        const arm = (how: () => void) => {
+          i.resetAlarmCache();
+          i.storedAlarm = past;
+          i.lastArmed = undefined;
+          how();
+          return i.storedAlarm === past ? "kept" : Math.abs(i.storedAlarm! - Date.now()) < 5_000 ? "now" : i.storedAlarm;
+        };
+        const seen = { all: arm(() => i.armEarlier(true)), due: arm(() => i.armEarlier(false)), hold: null as unknown, future: 0 };
+        // The hold: a puller that may want an earlier turn keeps the stored alarm.
+        i.pullUnknown = () => true;
+        seen.hold = arm(() => i.armAlarm());
+        const at = (i.storedAlarm = Date.now() + 1_000);
+        i.lastArmed = undefined;
+        i.armAlarm();
+        return { ...seen, future: i.storedAlarm - at };
+      });
+      expect(out).toEqual(kept ? { all: "kept", due: "kept", hold: "kept", future: 0 } : { all: "now", due: "now", hold: "now", future: 0 });
     });
-    expect(out.boot).toBeGreaterThan(out.now - 5_000);
-    expect(out.hold).toBeGreaterThan(out.now - 5_000);
-    expect(out.future).toBe(0);
+  }
+});
+
+describe("a commit and the alarm it needs", () => {
+  type Armed = Inner & { publish(...a: unknown[]): void; insertJob(j: unknown): string | null; unarmed: boolean };
+  /** The shard idle with no alarm, as if its last turn found nothing left to do. */
+  const idle = (shard: string) =>
+    inside(shard, async (i, s) => {
+      s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'next_maint'");
+      await s.storage.deleteAlarm();
+      i.storedAlarm = null;
+      i.lastArmed = null;
+      i.resetAlarmCache();
+      await s.storage.sync();
+    });
+  /**
+   * Stops the object right after its next transaction: what that turn does after it (publishing, arming) never happens, and
+   * what the transaction kept is on disk. As a kill in `publish`, which re-runs subscriptions, would.
+   */
+  const killAfterNext = (shard: string) =>
+    inside(shard, (i, s) => {
+      const real = i.driver.transaction.bind(i.driver);
+      i.driver.transaction = <T>(fn: () => T): T => {
+        const r = real(fn);
+        if (i.driver.depth === 0) {
+          i.driver.transaction = real;
+          i.armAlarm = () => undefined;
+          (i as Armed).publish = () => undefined;
+          void s.storage.sync().then(() => s.abort("killed after the commit"));
+        }
+        return r;
+      };
+    });
+  const alarmOf = (shard: string) => inside(shard, (_i, s) => s.storage.getAlarm());
+
+  for (const [name, run] of [
+    ["a mutation that creates an upload", (shard: string) => api("mutation", { fn: "files:generate", args: {}, shard })],
+    ["the upload RPC", (shard: string) => shardStub(shard).fileGenerateUpload(shard, {})],
+  ] as const) {
+    it(`${name}: killed right after the transaction, the row keeps the alarm of its collection`, async () => {
+      const shard = `guard:armed-${name.length}`;
+      expect((await send(shard)).body.ok).toBe(true);
+      await idle(shard);
+      await killAfterNext(shard);
+      await Promise.resolve(run(shard)).then(
+        () => undefined,
+        () => undefined,
+      );
+      await sleep(50);
+      const out = await inside(shard, async (_i, s) => ({ files: s.storage.sql.exec("SELECT COUNT(*) AS n FROM _files").toArray()[0]!.n, alarm: await s.storage.getAlarm() }));
+      expect(out).toEqual({ files: 1, alarm: expect.any(Number) as number });
+    });
+  }
+
+  it("a transaction that rolls back after arming leaves neither the alarm nor the memory of it", async () => {
+    const shard = "guard:armed-rollback";
+    expect((await send(shard)).body.ok).toBe(true);
+    await idle(shard);
+    const memory = await inside(shard, (i) => {
+      const real = i.armAlarm.bind(i);
+      i.armAlarm = () => {
+        real();
+        i.armAlarm = real;
+        throw new Error("after the arm");
+      };
+      const r = (i as unknown as Shard).fileGenerateUpload(shard, {});
+      return r.then((x) => ({ ok: x.ok, stored: i.storedAlarm, last: i.lastArmed }));
+    });
+    expect(memory).toEqual({ ok: false, stored: null, last: undefined });
+    expect(await alarmOf(shard)).toBeNull();
+    // The next one arms: nothing in memory says it was done.
+    expect((await shardStub(shard).fileGenerateUpload(shard, {})).ok).toBe(true);
+    expect(await alarmOf(shard)).toEqual(expect.any(Number));
+  });
+
+  it("a commit the platform refuses takes its alarm back", async () => {
+    const shard = "guard:armed-refused";
+    expect((await send(shard)).body.ok).toBe(true);
+    await idle(shard);
+    await inside(shard, (i) => void (i.driver.guard.beforeCommit = () => undefined));
+    await shardStub(shard).fileGenerateUpload(shard, {}).then(
+      () => undefined,
+      () => undefined,
+    );
+    await sleep(50);
+    expect(await alarmOf(shard)).toBeNull();
+  });
+
+  it("enqueueJob, one statement of its own, arms before its row", async () => {
+    const shard = "guard:armed-enqueue";
+    expect((await send(shard)).body.ok).toBe(true);
+    await idle(shard);
+    const runAt = Date.now() + 3_600_000;
+    const seen = await inside(shard, async (i) => {
+      const a = i as Armed;
+      const real = a.insertJob.bind(a);
+      let at: number | null = 0;
+      a.insertJob = (j) => ((at = i.storedAlarm), real(j));
+      await (i as unknown as Shard).enqueueJob(shard, { fn: "messages:send", args: { channel: "g", body: "job" }, runAt });
+      return at;
+    });
+    expect(seen).toBe(runAt);
+    expect(await alarmOf(shard)).toBe(runAt);
+  });
+
+  it("an uncached boot that finds work and no alarm arms at its first request; a cached one does not look", async () => {
+    const shard = "guard:unarmed";
+    expect((await send(shard)).body.ok).toBe(true);
+    const runAt = Date.now() + 3_600_000;
+    await idle(shard);
+    /** What the first request after a wake would look for, and the rows it reads. */
+    const looks = async (cached: boolean) => {
+      const id = await inside(shard, (_i, s) => s.id.toString());
+      if (!cached) forgetVerifiedInIsolate(id);
+      await evictDurableObject(shardStub(shard));
+      return inside(shard, (i) => {
+        const pending = (i as Armed).unarmed;
+        const rows = i.driver.rowsRead;
+        (i as unknown as { setShardName(n: string): void }).setShardName(shard);
+        return { pending, after: (i as Armed).unarmed, read: i.driver.rowsRead > rows };
+      });
+    };
+    expect(await looks(true)).toEqual({ pending: false, after: false, read: false });
+    expect(await looks(false)).toEqual({ pending: true, after: false, read: true });
+    expect(await alarmOf(shard)).toBeNull();
+    // What a runtime before the guard could leave behind: the job without its alarm.
+    await inside(shard, async (_i, s) => {
+      s.storage.sql.exec("INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, created_at, updated_at, job_id) VALUES (?, 'messages:send', '{}', 'mutation', 5, 0, 0, 'lost')", runAt);
+      await s.storage.sync();
+      forgetVerifiedInIsolate(s.id.toString());
+    });
+    await evictDurableObject(shardStub(shard));
+    expect(await alarmOf(shard)).toBeNull(); // the boot itself sets none
+    expect(await list(shard)).toEqual(["x"]);
+    expect(await alarmOf(shard)).toBe(runAt);
   });
 });

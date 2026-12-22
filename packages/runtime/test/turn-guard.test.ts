@@ -23,7 +23,7 @@ type Db = {
   delete(id: string): void;
   query(table: string): { collect(): Array<Record<string, unknown> & { _id: string }> };
 };
-type Ctx = { db: Db; scheduler: { runAfter(ms: number, fn: unknown, args: unknown): string; cancel(id: string): boolean } };
+type Ctx = { db: Db; scheduler: { runAfter(ms: number, fn: unknown, args: unknown): string; cancel(id: string): boolean }; sql: { exec(q: string, ...p: unknown[]): unknown }; storage: { generateUploadUrl(): unknown }; runMutation(fn: unknown, args: unknown): unknown };
 const app = (ctx: unknown) => ctx as Ctx;
 const ref = (name: string) => unsafeRef<"mutation">(name);
 
@@ -63,6 +63,21 @@ const functions = {
         throw new Error("rolled back");
       },
     }),
+    /** Writes no document: no change record comes after it. */
+    private: mutation({ args: { v: v.number() }, handler: (ctx, a) => void app(ctx).sql.exec("INSERT INTO notes (v) VALUES (?)", a.v) }),
+    upload: mutation({ args: {}, handler: (ctx) => app(ctx).storage.generateUploadUrl() as never }),
+    /** A nested mutation that writes, then one that throws and is caught. */
+    nested: mutation({
+      args: {},
+      handler: (ctx) => {
+        app(ctx).runMutation(ref("t:private"), { v: 1 });
+        try {
+          app(ctx).runMutation(ref("t:fail"), {});
+        } catch {
+          // The first one's row stays.
+        }
+      },
+    }),
     job: internalMutation({
       args: { n: v.number(), fail: v.optional(v.boolean()) },
       handler: (ctx, a) => {
@@ -79,7 +94,7 @@ const { crons: _c, triggers: _t, ...base } = config;
 const withTables = (t: Record<string, unknown>): EmberConfig => ({
   ...base,
   app: defineApp({}),
-  schema: defineSchema({ tables: t as never }),
+  schema: defineSchema({ tables: t as never, privateSql: { ddl: ["CREATE TABLE IF NOT EXISTS notes (v INTEGER NOT NULL)"], tables: ["notes"] } }),
   functions,
   files: { gcGraceMs: 0 },
   auth: { ...config.auth!, appSync: { shards: 2, row: async () => null as never, targets: async () => [] as never, audit: async () => ({}) as never } },
@@ -122,6 +137,26 @@ const leasedBy = async (i: Inst, s: DurableObjectState, shard: string, jobId: st
 /** No lease outlives its job. */
 const noOrphanLease = (jobId: string) => (d: string) => !rowsOf(d, "_ember_due").some((r) => r.includes(jobId)) || rowsOf(d, "_jobs").some((r) => r.includes(jobId) && !r.includes("canceled") && !r.includes("success"));
 
+/** Runtime tables two versions old, with a job. */
+const olderTables = (s: DurableObjectState): void => {
+  const { sql } = s.storage;
+  sql.exec("DROP TABLE _jobs");
+  sql.exec(`CREATE TABLE _jobs (id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL, kind TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT UNIQUE,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT) STRICT`);
+  sql.exec("INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, created_at, updated_at, job_id) VALUES (?, 't:job', '{}', 'mutation', 5, 0, 0, 'kept')", Date.now() + later);
+  meta(s, "rt_schema", "2");
+};
+const LAYOUT = { layout: "buckets", n: 16, incarnation: "0123456789abcdef" };
+/** The shard finds itself in the bucketed catalog, whose buckets (and `global:main`) answer `api`, or nothing. */
+const inBuckets = (i: Inst, api: Record<string, () => Promise<unknown>>): void => {
+  (i as unknown as { bucketLayout(): unknown }).bucketLayout = () => LAYOUT;
+  const stub = new Proxy({}, { get: (_t, k) => api[k as string] ?? (() => new Promise(() => undefined)) });
+  // The registration that ends every setup (`cutAt`) is not made here.
+  i.registerInCatalog = async () => undefined;
+  i.env = { ...i.env, SHARD: { idFromName: (name: string) => env.SHARD.idFromName(name), get: () => stub } };
+};
+
 /** A turn, and what is there before it. */
 interface Turn {
   setup?: (i: Inst, s: DurableObjectState, shard: string) => unknown;
@@ -141,6 +176,14 @@ const turns: Record<string, Turn> = {
       expect(job.id).toBeTruthy();
     },
     run: (i, _s, shard) => Promise.all([mutate(i, shard, "t:busy", { cancel: "gone" }), mutate(i, shard, "t:fail"), mutate(i, shard, "t:add", { room: "a", n: 2 })]),
+  },
+  // Nothing writes after the failed one's savepoint: the guard its predecessor opened, in a savepoint of its own, still
+  // has to be closed.
+  "a nested mutation that writes no document, then one that fails": {
+    run: async (i, _s, shard) => expect(await mutate(i, shard, "t:nested")).toMatchObject({ ok: true }),
+  },
+  "a group whose first mutation writes no document and whose last one fails": {
+    run: async (i, _s, shard) => expect(await Promise.all([mutate(i, shard, "t:upload"), mutate(i, shard, "t:fail")])).toMatchObject([{ ok: true }, { ok: false }]),
   },
   "a write to a replicated table in global:main": {
     setup: (i) => mutate(i, "global:main", "t:put", { table: "shared", doc: { v: 1 } }),
@@ -273,17 +316,31 @@ const turns: Record<string, Turn> = {
     pair: (d) => (metaOf(d, "deploy_version") === "next-version") === rowsOf(d, "_ember_bookmarks").some((r) => r.includes("deploy:next-version")),
   },
   "an upgrade of the runtime's own tables": {
-    setup: (_i, s) => {
-      const { sql } = s.storage;
-      sql.exec("DROP TABLE _jobs");
-      sql.exec(`CREATE TABLE _jobs (id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL, kind TEXT NOT NULL,
-        state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT UNIQUE,
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT) STRICT`);
-      sql.exec("INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, created_at, updated_at, job_id) VALUES (?, 't:job', '{}', 'mutation', 5, 0, 0, 'kept')", Date.now() + later);
-      meta(s, "rt_schema", "2");
-    },
+    setup: (_i, s) => olderTables(s),
     run: bootAs(v1),
     pair: (d) => rowsOf(d, "_jobs").some((r) => r.includes("kept")),
+  },
+  "an upgrade of the runtime's own tables and the bookmark taken before it": {
+    setup: (_i, s) => olderTables(s),
+    run: (i, s, shard) => {
+      i.env = { ...i.env, EMBER_VERSION: { id: "next-version" } };
+      return bootAs(v1)(i, s, shard);
+    },
+    // Recorded after an upgrade that is already kept, `deploy:next-version` would name tables the previous runtime refuses.
+    pair: (d) => (metaOf(d, "rt_schema") === "2") === !rowsOf(d, "_ember_bookmarks").some((r) => String(r).includes("next-version")) && (metaOf(d, "deploy_version") === "next-version") === (metaOf(d, "rt_schema") !== "2"),
+  },
+  "a deploy's migration and the report it owes to the shard's bucket": {
+    setup: async (i, _s, shard) => {
+      await mutate(i, shard, "t:add", { room: "a", n: 1 });
+      inBuckets(i, {});
+    },
+    run: bootAs(v2),
+    pair: (d) => (metaOf(d, "schema_version") === v2.schema.manifest.version) === (metaOf(d, "dir_report_due") !== null),
+  },
+  "a registration's ack and the announcement it owes": {
+    setup: (i) => inBuckets(i, { dirRegister: async () => ({ ok: true, registeredAt: 1, gen: 0, layout: LAYOUT }) }),
+    run: (i, _s, shard) => (i as unknown as { registerOnce(name: string): Promise<void> }).registerOnce(shard),
+    pair: (d) => (metaOf(d, "dir_registered") !== null) === (metaOf(d, "bcast_pending") !== null),
   },
 };
 

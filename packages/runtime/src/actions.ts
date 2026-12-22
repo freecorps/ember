@@ -151,7 +151,8 @@ export function actionDispatch(config: EmberConfig, fn: string): { dispatch?: "s
 const errInfo = (e: unknown): WireError => {
   const w = errorInfo(e, "Error");
   const refused = refusedCommit(w.message);
-  if (refused) w.message = `the shard ${refused}`;
+  // The reset fails every pending call of the shard, one whose transaction was saved in an earlier turn included.
+  if (refused) w.message = `the shard ${refused}; the call may have run if it had finished before`;
   if (e instanceof ActionCallError && e.kind !== "app" && e.code === "Unavailable" && e.data !== undefined && w.data === undefined) w.data = e.data as WireData;
   return w;
 };

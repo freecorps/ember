@@ -1427,6 +1427,49 @@ describe("lifecycle", () => {
     await until("the delivery", () => count(id!) === 1);
   });
 
+  it("an overdue job keeps its alarm when a request wakes the shard before the platform's retry, with a due row an hour away", async () => {
+    const shard = "due:wake-job";
+    const [id] = await put(shard, "plain", [{ n: 1 }]);
+    await put(shard, "sessions", [{ expiresAt: Date.now() + 3_600_000 }]);
+    // The alarm's first try fails: the platform holds its retry (about 2 s), and the stored time is in the past.
+    let failed = 0;
+    await inside(shard, (inst) => {
+      (inst as unknown as { alarm(): Promise<void> }).alarm = () => {
+        failed++;
+        return Promise.reject(new Error("the first try fails"));
+      };
+    });
+    await call("mutation", shard, "t:later", { ms: 0, id });
+    await until("the first try", () => failed > 0);
+    await wake(shard);
+    const at = await alarmOf(shard);
+    expect(at === null || at <= Date.now()).toBe(true);
+    await until("the job", async () => (await sql(shard, "SELECT 1 FROM _jobs WHERE state = 'pending'")).length === 0);
+  });
+
+  it("a job scheduled by a commit the shard does not survive keeps its alarm", async () => {
+    const shard = "due:killed-publish";
+    const [id] = await put(shard, "plain", [{ n: 1 }]);
+    await noTick(shard);
+    await wake(shard); // nothing in memory remembers the alarm that `noTick` deleted
+    await inside(shard, (inst, s) => {
+      const i = inst as unknown as { publish(): void; armAlarm(): void };
+      // `publish` re-runs subscriptions: a likely place for a kill. What was committed is on disk, the rest of the turn never runs.
+      i.publish = () => {
+        i.armAlarm = () => undefined;
+        void s.storage.sync().then(() => s.abort("killed in publish"));
+      };
+    });
+    const before = Date.now();
+    await call("mutation", shard, "t:later", { ms: 3_600_000, id }).catch(() => undefined);
+    await sleep(50);
+    expect(await sql(shard, "SELECT 1 AS n FROM _jobs WHERE state = 'pending'")).toEqual([{ n: 1 }]);
+    // At the job's time, or before it for the hourly tick the commit also armed.
+    const at = await alarmOf(shard);
+    expect(at).toBeGreaterThan(before);
+    expect(at).toBeLessThan(before + 3_660_000);
+  });
+
   it("the fallback's delays: 2 s doubling, at most 60 s", () => {
     expect([0, 1, 2, 3, 4, 5, 6, 100].map(dueFallbackMs)).toEqual([2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000, 60_000]);
   });
