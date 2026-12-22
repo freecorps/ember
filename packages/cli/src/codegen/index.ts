@@ -16,6 +16,7 @@ import ts from "typescript";
 import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
 import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
+import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { authModeOf, dueRuntimeProblem, loadProjectCode, runtimeDueIndexes, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -191,7 +192,9 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const manifest = buildManifest(loaded);
   const errorCodes = errorsOf(loaded.modules);
   if (errorCodes.length) manifest.errors = errorCodes;
-  const auth = await authManifest(project, loaded, Object.keys(manifest.schema.tables), warnings);
+  const auth = await authManifest(project, loaded, Object.keys(manifest.schema.tables), warnings).catch((e) => explainAuthTodos(loaded.authTodos ?? [], () => { throw e; }));
+  // What ember/auth.config.ts is missing (`todo()`): the types are made from the rest, and a deploy refuses.
+  for (const t of loaded.authTodos ?? []) (opts.strict ? errors : warnings).push(authTodoWarning(t));
   if (auth) manifest.auth = auth;
   // Triggers may watch replica tables too (their changes fire them): checked once those are known.
   const replicaNames = auth?.mode === "local" ? (auth.replicas ?? []).map((r) => r.name) : [];
@@ -237,6 +240,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   let types = onDisk("types.d.ts") ?? typesDts([]);
   let infos = new Map<string, FunctionTypeInfo>();
   let named: NamedType[] = [];
+  let crashes: string[] = [];
   let converged = false;
   for (let i = 0; i < MAX_ITERATIONS; i++) {
     const virtualFiles = new Map<string, string>([
@@ -250,6 +254,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     const r = oracle.infer({ modules: files.modules, wanted, inferReturns, virtualFiles, generatedDir: out, projectDir: project.dir });
     infos = r.functions;
     named = r.named;
+    crashes = r.crashes;
     const nextApi = apiDts(withInferredErrors(manifest, infos, known), infos, known, out, named).text;
     const nextTypes = typesDts(named);
     if (nextApi === api && nextTypes === types) {
@@ -262,6 +267,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // Type errors of the pass that settled (it checked the modules against the final api.d.ts).
   const diagnostics = oracle.diagnostics();
   if (!converged) warnings.push(`return types did not settle after ${MAX_ITERATIONS} passes (functions returning each other's results?): add \`returns:\` validators`);
+  (opts.strict ? errors : warnings).push(...crashes);
   for (const d of diagnostics) warnings.push(d);
 
   // Final errors per function (declared ∪ inferred), with the contract checks.
@@ -281,6 +287,15 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
     } else {
       if (inferred.length) f.errors = inferred;
       if (opts.strict && inferred.length && f.visibility === "public") errors.push(`${f.name} throws ${inferred.join(", ")}${where}: declare them with \`errors: [...]\` (strict mode)`);
+    }
+    // TypeScript's own failure (`isTypeScriptCrash`), on this function only: its type or its errors fall back.
+    if (info.crash?.returns !== undefined) {
+      const msg = `${f.name}: TypeScript itself crashed on its return type (${info.crash.returns})${where}: it is \`unknown\` in the generated types; add a \`returns:\` validator`;
+      (opts.strict ? errors : warnings).push(msg);
+    }
+    if (info.crash?.errors !== undefined) {
+      const msg = `${f.name}: TypeScript itself crashed while its errors were inferred (${info.crash.errors})${where}: only those it declares are listed; declare them with \`errors: [...]\``;
+      (opts.strict ? errors : warnings).push(msg);
     }
     if (info.problem) {
       const msg = `${f.name}: return type ${info.problem}${where}; add a \`returns:\` validator or type the value`;
