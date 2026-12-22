@@ -1,0 +1,406 @@
+{
+ "mode": "local",
+ "startedAt": "2026-12-22T05:00:20.217Z",
+ "worker": "ember-bench-pw-a76fa8",
+ "cpuMs": 2000,
+ "repeatsPerVariant": 1,
+ "invalid": [
+  "bmidle/leave/2/one/request/0: restore not scheduled: Error: This Durable Object's storage back-end does not implement point-in-time recovery.",
+  "bmbusy/leave/2/one/request/0: restore not scheduled: Error: This Durable Object's storage back-end does not implement point-in-time recovery.",
+  "bmbusy/leave/150/one/request/0: restore not scheduled: Error: This Durable Object's storage back-end does not implement point-in-time recovery."
+ ],
+ "cost": {
+  "commits": 20,
+  "shapes": {
+   "none": {
+    "rowsPerCommit": [
+     2
+    ],
+    "msPerRun": [
+     0
+    ],
+    "clean": true
+   },
+   "marker": {
+    "rowsPerCommit": [
+     4
+    ],
+    "msPerRun": [
+     1
+    ],
+    "clean": true
+   },
+   "fkrow": {
+    "rowsPerCommit": [
+     4
+    ],
+    "msPerRun": [
+     1
+    ],
+    "clean": true
+   },
+   "fkring": {
+    "rowsPerCommit": [
+     3
+    ],
+    "msPerRun": [
+     0
+    ],
+    "clean": true
+   },
+   "tx": {
+    "rowsPerCommit": [
+     2
+    ],
+    "msPerRun": [
+     1
+    ],
+    "clean": true
+   }
+  }
+ },
+ "bookmarkMs": {
+  "idle": {
+   "n": 5,
+   "p50": 0,
+   "p95": 0,
+   "max": 0
+  },
+  "busy": {
+   "n": 5,
+   "p50": 0,
+   "p95": 0,
+   "max": 0
+  },
+  "sync": {
+   "n": 5,
+   "p50": 0,
+   "p95": 1,
+   "max": 1
+  }
+ },
+ "table": [
+  {
+   "variant": "order/leave/2/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "backMs": "1 (1-1)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "order/leave/150/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "backMs": "4 (4-4)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "order/leave/2/nested/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "backMs": "1 (1-1)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "order/leave/2/one/alarm",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "alarmKept": 1,
+   "backMs": "2 (2-2)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "tx/leave/2/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "backMs": "1 (1-1)",
+   "fails": 1,
+   "verdict": "FAILS"
+  },
+  {
+   "variant": "tx/leave/150/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "backMs": "2 (2-2)",
+   "fails": 1,
+   "verdict": "FAILS"
+  },
+  {
+   "variant": "tx/leave/2/nested/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "backMs": "2 (2-2)",
+   "fails": 1,
+   "verdict": "FAILS"
+  },
+  {
+   "variant": "tx/leave/2/one/alarm",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "alarmKept": 1,
+   "backMs": "5 (5-5)",
+   "fails": 1,
+   "verdict": "FAILS"
+  },
+  {
+   "variant": "txwait/leave/2/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "prefix": 1
+   },
+   "byKept": 1,
+   "backMs": "3 (3-3)",
+   "fails": 1,
+   "verdict": "FAILS"
+  },
+  {
+   "variant": "fkrow/leave/2/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "nothing": 1
+   },
+   "byKept": 0,
+   "backMs": "1 (1-1)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "fkrow/leave/150/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "nothing": 1
+   },
+   "byKept": 0,
+   "backMs": "1 (1-1)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "fkrow/leave/2/nested/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "nothing": 1
+   },
+   "byKept": 0,
+   "backMs": "1 (1-1)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "fkrow/leave/2/one/alarm",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "nothing": 1
+   },
+   "byKept": 0,
+   "alarmKept": 1,
+   "backMs": "5 (5-5)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "fkring/leave/2/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "nothing": 1
+   },
+   "byKept": 0,
+   "backMs": "2 (2-2)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "fkring/leave/150/one/request",
+   "repeats": 1,
+   "counted": 1,
+   "outcomes": {
+    "unseen": 1
+   },
+   "restarted": 1,
+   "caught": 0,
+   "found": {
+    "nothing": 1
+   },
+   "byKept": 0,
+   "backMs": "1 (1-1)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "bmidle/leave/2/one/request",
+   "repeats": 0,
+   "counted": 0,
+   "outcomes": {},
+   "restarted": 0,
+   "caught": 0,
+   "found": {},
+   "byKept": 0,
+   "backMs": null,
+   "restoredExactly": 0,
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "bmbusy/leave/2/one/request",
+   "repeats": 0,
+   "counted": 0,
+   "outcomes": {},
+   "restarted": 0,
+   "caught": 0,
+   "found": {},
+   "byKept": 0,
+   "backMs": null,
+   "restoredExactly": 0,
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "bmbusy/leave/150/one/request",
+   "repeats": 0,
+   "counted": 0,
+   "outcomes": {},
+   "restarted": 0,
+   "caught": 0,
+   "found": {},
+   "byKept": 0,
+   "backMs": null,
+   "restoredExactly": 0,
+   "fails": 0,
+   "verdict": "too few"
+  }
+ ],
+ "requests": 75,
+ "endedAt": "2026-12-22T05:00:22.798Z",
+ "repeats": [
+  {"variant":"order/leave/2/one/request","n":0,"at":1797915620308,"outcome":"unseen","reached":null,"object":"order/leave/2/one/request/0/0","answer":"Error: r23","backMs":1,"restarted":true,"found":"prefix","state":{"boot":"97d3325d","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/leave/150/one/request","n":0,"at":1797915620313,"outcome":"unseen","reached":null,"object":"order/leave/150/one/request/0/0","answer":"Error: r23","backMs":4,"restarted":true,"found":"prefix","state":{"boot":"d1e75619","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/leave/2/nested/request","n":0,"at":1797915620333,"outcome":"unseen","reached":null,"object":"order/leave/2/nested/request/0/0","answer":"Error: r23","backMs":1,"restarted":true,"found":"prefix","state":{"boot":"4217b738","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/leave/2/one/alarm","n":0,"at":1797915620342,"outcome":"unseen","reached":null,"object":"order/leave/2/one/alarm/0/0","backMs":2,"restarted":true,"found":"prefix","state":{"boot":"17908ee9","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797915740598}},
+  {"variant":"tx/leave/2/one/request","n":0,"at":1797915621099,"outcome":"unseen","reached":null,"object":"tx/leave/2/one/request/0/0","answer":"Error: r23","backMs":1,"restarted":true,"found":"prefix","state":{"boot":"4bedcce5","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"tx/leave/150/one/request","n":0,"at":1797915621104,"outcome":"unseen","reached":null,"object":"tx/leave/150/one/request/0/0","answer":"Error: r23","backMs":2,"restarted":true,"found":"prefix","state":{"boot":"c95268b8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"tx/leave/2/nested/request","n":0,"at":1797915621119,"outcome":"unseen","reached":null,"object":"tx/leave/2/nested/request/0/0","answer":"Error: r23","backMs":2,"restarted":true,"found":"prefix","state":{"boot":"3fecacc3","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"tx/leave/2/one/alarm","n":0,"at":1797915621123,"outcome":"unseen","reached":null,"object":"tx/leave/2/one/alarm/0/0","backMs":5,"restarted":true,"found":"prefix","state":{"boot":"154fdc2f","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797915741378}},
+  {"variant":"txwait/leave/2/one/request","n":0,"at":1797915621886,"outcome":"unseen","reached":null,"object":"txwait/leave/2/one/request/0/0","answer":"Error: r23","backMs":3,"restarted":true,"found":"prefix","state":{"boot":"9b50ba72","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"fkrow/leave/2/one/request","n":0,"at":1797915621952,"outcome":"unseen","reached":null,"object":"fkrow/leave/2/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":1,"restarted":true,"found":"nothing","state":{"boot":"b89a0c41","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/leave/150/one/request","n":0,"at":1797915621959,"outcome":"unseen","reached":null,"object":"fkrow/leave/150/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":1,"restarted":true,"found":"nothing","state":{"boot":"932d92d3","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/leave/2/nested/request","n":0,"at":1797915621968,"outcome":"unseen","reached":null,"object":"fkrow/leave/2/nested/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":1,"restarted":true,"found":"nothing","state":{"boot":"87405788","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/leave/2/one/alarm","n":0,"at":1797915621973,"outcome":"unseen","reached":null,"object":"fkrow/leave/2/one/alarm/0/0","backMs":5,"restarted":true,"found":"nothing","state":{"boot":"2c04d831","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797915742228}},
+  {"variant":"fkring/leave/2/one/request","n":0,"at":1797915622735,"outcome":"unseen","reached":null,"object":"fkring/leave/2/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":2,"restarted":true,"found":"nothing","state":{"boot":"5359e44a","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/leave/150/one/request","n":0,"at":1797915622748,"outcome":"unseen","reached":null,"object":"fkring/leave/150/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":1,"restarted":true,"found":"nothing","state":{"boot":"83ca9356","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/leave/2/one/request","n":0,"at":1797915622760,"outcome":"unseen","reached":null,"object":"bmidle/leave/2/one/request/0/0","answer":"Error: r23","backMs":2,"restarted":true,"found":"prefix","state":{"boot":"7037b639","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"invalid":"restore not scheduled: Error: This Durable Object's storage back-end does not implement point-in-time recovery."},
+  {"variant":"bmbusy/leave/2/one/request","n":0,"at":1797915622765,"outcome":"unseen","reached":null,"object":"bmbusy/leave/2/one/request/0/0","answer":"Error: r23","backMs":1,"restarted":true,"found":"prefix","state":{"boot":"56cb990e","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"invalid":"restore not scheduled: Error: This Durable Object's storage back-end does not implement point-in-time recovery."},
+  {"variant":"bmbusy/leave/150/one/request","n":0,"at":1797915622770,"outcome":"unseen","reached":null,"object":"bmbusy/leave/150/one/request/0/0","answer":"Error: r23","backMs":2,"restarted":true,"found":"prefix","state":{"boot":"72cf0113","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"invalid":"restore not scheduled: Error: This Durable Object's storage back-end does not implement point-in-time recovery."}
+ ]
+}

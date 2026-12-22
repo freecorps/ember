@@ -460,7 +460,6 @@ describe("a reserve that throws (#217 c3a, Mira on #374)", () => {
           stub,
           specs,
           arm: async () => {},
-          genericDuplicates: false,
         }),
       );
     }

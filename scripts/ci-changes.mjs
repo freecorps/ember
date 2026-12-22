@@ -183,7 +183,7 @@ export const CONVEX_CORPUS_PATHS = [
   /^packages\/cli\/src\/codegen\//,
   // Every packages/cli/src file the two directories above import, directly or not (scripts/ci-changes.test.ts
   // walks the imports and fails when one is missing).
-  /^packages\/cli\/src\/(build|config|modules|secure-url|source|worker-bundle)\.ts$/,
+  /^packages\/cli\/src\/(auth-todo|build|config|modules|secure-url|source|worker-bundle)\.ts$/,
   /^packages\/cli\/src\/deploy\/claims\.ts$/,
   /^packages\/cli\/test\/corpus\//,
   /^packages\/cli\/test\/fixtures\/convex-app\//,

@@ -249,6 +249,8 @@ const wake = async (shard: string) => {
 /** Every alarm invocation of the shards (name, `retryCount`, `isRetry`, what it threw), in order. */
 const alarms: Array<{ id: string; at: number; isRetry: boolean; retryCount: number; threw?: string }> = [];
 const fallbacks: number[] = [];
+/** The time each of those alarms was set for. */
+const wakes: number[] = [];
 const alarmsOf = (shard: string) => alarms.filter((a) => a.id === env.SHARD.idFromName(shard).toString());
 const realAlarm = Shard.prototype.alarm;
 
@@ -271,12 +273,12 @@ afterAll(() => {
 });
 beforeEach(() => {
   deploy(dueConfig);
-  calls.length = alarms.length = fallbacks.length = 0;
+  calls.length = alarms.length = fallbacks.length = wakes.length = 0;
   for (const k of Object.keys(on)) delete on[k];
   delete dueTest.skipSync;
   delete dueTest.duringSync;
   delete dueTest.kill;
-  dueTest.onFallback = (t, at) => void fallbacks.push(at - t);
+  dueTest.onFallback = (t, at) => void (fallbacks.push(at - t), wakes.push(at));
 });
 /** Kills the isolate in the first `n` batches of `table`. */
 const killFirst = (table: string, n: number): void => {
@@ -643,8 +645,9 @@ describe("a handler that kills the isolate", () => {
     // Two rows: bisected. One row: charged once, then its next delivery is clean.
     expect(of("solo").map((c) => c.ids)).toEqual([[a, b], [a], [b], [a]]);
     expect(fallbacks).toEqual([2000, 4000, 8000, 2000]);
-    expect(of("solo")[1]!.now - of("solo")[0]!.now).toBeGreaterThanOrEqual(1990);
-    expect(of("solo")[2]!.now - of("solo")[1]!.now).toBeGreaterThanOrEqual(3990);
+    // Each crash waited for its alarm. (Not for 2 s and 4 s after the handler's `now`: the alarm counts from the start of
+    // the turn, and the handler runs only once the disk has confirmed the marker, some ms later on a slow one.)
+    for (const i of [0, 1]) expect(of("solo")[i + 1]!.now).toBeGreaterThanOrEqual(wakes[i]! - 10);
     expect(Date.now() - t0).toBeLessThan(12_000);
     expect(alarmsOf(shard).every((x) => !x.isRetry && x.retryCount === 0)).toBe(true);
     await until("the marker's end", async () => Object.keys(await dueMeta(shard)).length === 0);

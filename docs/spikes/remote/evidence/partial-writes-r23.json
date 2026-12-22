@@ -1,0 +1,1075 @@
+{
+ "mode": "remote",
+ "startedAt": "2026-12-22T05:00:25.992Z",
+ "worker": "ember-bench-pw-6457d4",
+ "cpuMs": 2000,
+ "repeatsPerVariant": 15,
+ "invalid": [],
+ "inventory": [
+  "Worker ember-bench-pw-6457d4",
+  "its Durable Object namespace (class Probe)"
+ ],
+ "cost": {
+  "commits": 200,
+  "shapes": {
+   "none": {
+    "rowsPerCommit": [
+     2
+    ],
+    "msPerRun": [
+     22,
+     21,
+     8,
+     16,
+     19
+    ],
+    "clean": true
+   },
+   "marker": {
+    "rowsPerCommit": [
+     4
+    ],
+    "msPerRun": [
+     3,
+     21,
+     23,
+     23,
+     17
+    ],
+    "clean": true
+   },
+   "fkrow": {
+    "rowsPerCommit": [
+     4
+    ],
+    "msPerRun": [
+     16,
+     17,
+     25,
+     25,
+     16
+    ],
+    "clean": true
+   },
+   "fkring": {
+    "rowsPerCommit": [
+     3
+    ],
+    "msPerRun": [
+     27,
+     26,
+     2,
+     1,
+     1
+    ],
+    "clean": true
+   },
+   "tx": {
+    "rowsPerCommit": [
+     2
+    ],
+    "msPerRun": [
+     74,
+     152,
+     39,
+     44,
+     12
+    ],
+    "clean": true
+   }
+  }
+ },
+ "bookmarkMs": {
+  "idle": {
+   "n": 150,
+   "p50": 0,
+   "p95": 0,
+   "max": 0
+  },
+  "busy": {
+   "n": 150,
+   "p50": 0,
+   "p95": 1,
+   "max": 4
+  },
+  "sync": {
+   "n": 150,
+   "p50": 7,
+   "p95": 18,
+   "max": 21
+  }
+ },
+ "otherDeaths": [
+  {
+   "t": 1797915727020,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915731571,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915732913,
+   "outcome": "exceededMemory"
+  },
+  {
+   "t": 1797915735981,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915817221,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915821611,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915825577,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915876961,
+   "outcome": "exception"
+  },
+  {
+   "t": 1797915886265,
+   "outcome": "exception"
+  },
+  {
+   "t": 1797915906241,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915911573,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915916290,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797915925994,
+   "outcome": "exceededMemory"
+  },
+  {
+   "t": 1797915998442,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916003184,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916007500,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916087494,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916091955,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916096324,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916174162,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916178974,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916183102,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916265105,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916269710,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916274110,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916359511,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916363705,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916368257,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916447578,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916451596,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916456049,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916535860,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916539862,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916544425,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916623476,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916628167,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916632344,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916684796,
+   "outcome": "exception"
+  },
+  {
+   "t": 1797916702510,
+   "outcome": "exception"
+  },
+  {
+   "t": 1797916710787,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916715235,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916720018,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916798566,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916805777,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916810519,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916823271,
+   "outcome": "exceededMemory"
+  },
+  {
+   "t": 1797916881640,
+   "outcome": "exception"
+  },
+  {
+   "t": 1797916888898,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916894010,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916898031,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916974797,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916979049,
+   "outcome": "aborted"
+  },
+  {
+   "t": 1797916984483,
+   "outcome": "aborted"
+  }
+ ],
+ "table": [
+  {
+   "variant": "order/heap/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 15,
+   "backMs": "331 (267-408)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "order/buffer/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 15,
+   "backMs": "328 (294-391)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "order/heap/150/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 15,
+   "backMs": "335 (315-443)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "order/heap/2/nested/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 15,
+   "backMs": "331 (250-399)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "order/heap/2/one/alarm",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 15,
+   "alarmKept": 15,
+   "backMs": "2815 (2276-3600)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "tx/heap/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 15,
+   "backMs": "326 (247-413)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "tx/buffer/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 15,
+   "backMs": "329 (309-364)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "tx/heap/150/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 15,
+   "backMs": "324 (264-392)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "tx/heap/2/nested/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 15,
+   "backMs": "320 (285-353)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "tx/heap/2/one/alarm",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 15,
+   "alarmKept": 15,
+   "backMs": "2397 (2137-3815)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "txwait/heap/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 15,
+   "backMs": "325 (263-406)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "tx/cpu/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededCpu": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 15,
+   "backMs": "326 (243-349)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "fkrow/heap/2/one/request",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "backMs": "326 (312-374)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "fkrow/buffer/2/one/request",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "backMs": "334 (301-415)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "fkrow/heap/150/one/request",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "backMs": "329 (263-453)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "fkrow/heap/2/nested/request",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "backMs": "319 (226-408)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "fkrow/heap/2/one/alarm",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "alarmKept": 15,
+   "backMs": "2273 (1965-2899)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "fkring/heap/2/one/request",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "backMs": "311 (257-446)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "fkring/buffer/2/one/request",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "backMs": "315 (297-346)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "fkring/heap/150/one/request",
+   "repeats": 15,
+   "counted": 0,
+   "outcomes": {
+    "exception": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "nothing": 15
+   },
+   "byKept": 0,
+   "backMs": "314 (190-376)",
+   "fails": 0,
+   "verdict": "too few"
+  },
+  {
+   "variant": "bmidle/heap/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 0,
+   "backMs": "345 (305-379)",
+   "restoredExactly": 15,
+   "restoreMs": "733 (657-1046)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "bmbusy/heap/2/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 15,
+   "backMs": "317 (267-559)",
+   "restoredExactly": 15,
+   "restoreMs": "693 (647-986)",
+   "fails": 0,
+   "verdict": "holds"
+  },
+  {
+   "variant": "bmbusy/heap/150/one/request",
+   "repeats": 15,
+   "counted": 15,
+   "outcomes": {
+    "exceededMemory": 15
+   },
+   "restarted": 15,
+   "caught": 0,
+   "found": {
+    "prefix": 15
+   },
+   "byKept": 15,
+   "backMs": "331 (277-411)",
+   "restoredExactly": 15,
+   "restoreMs": "694 (614-850)",
+   "fails": 0,
+   "verdict": "holds"
+  }
+ ],
+ "requests": 1461,
+ "teardown": {
+  "at": "2026-12-22T05:23:27.519Z",
+  "left": {
+   "scripts": [],
+   "namespaces": []
+  },
+  "gone": true
+ },
+ "endedAt": "2026-12-22T05:23:27.519Z",
+ "repeats": [
+  {"variant":"order/heap/2/one/request","n":0,"at":1797915655404,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":328,"restarted":true,"found":"prefix","state":{"boot":"515d1b29","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":0,"at":1797915659046,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":347,"restarted":true,"found":"prefix","state":{"boot":"fd2aafe5","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":0,"at":1797915660481,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":326,"restarted":true,"found":"prefix","state":{"boot":"d882d582","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":0,"at":1797915664115,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":358,"restarted":true,"found":"prefix","state":{"boot":"55e07a03","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":0,"at":1797915668648,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/0/0","backMs":2508,"restarted":true,"found":"prefix","state":{"boot":"801e8f15","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797915789079}},
+  {"variant":"tx/heap/2/one/request","n":0,"at":1797915672546,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":331,"restarted":true,"found":"nothing","state":{"boot":"5b439b3b","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":0,"at":1797915676364,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":340,"restarted":true,"found":"nothing","state":{"boot":"3912ce7b","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":0,"at":1797915677809,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":312,"restarted":true,"found":"nothing","state":{"boot":"a56b59c2","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":0,"at":1797915681416,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":319,"restarted":true,"found":"nothing","state":{"boot":"26cb2975","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":0,"at":1797915684940,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/0/0","backMs":2212,"restarted":true,"found":"nothing","state":{"boot":"622ab328","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797915805549}},
+  {"variant":"txwait/heap/2/one/request","n":0,"at":1797915688761,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":343,"restarted":true,"found":"nothing","state":{"boot":"9145740e","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":0,"at":1797915692508,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/0/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":349,"restarted":true,"found":"nothing","state":{"boot":"7fd8de64","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":0,"at":1797915698687,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"72d24f0b","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":0,"at":1797915702511,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":306,"restarted":true,"found":"nothing","state":{"boot":"d3fc89fe","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":0,"at":1797915704013,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":328,"restarted":true,"found":"nothing","state":{"boot":"9b9efa32","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":0,"at":1797915707680,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":316,"restarted":true,"found":"nothing","state":{"boot":"193e4399","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":0,"at":1797915711162,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/0/0","backMs":2230,"restarted":true,"found":"nothing","state":{"boot":"8473b1e6","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797915831568}},
+  {"variant":"fkring/heap/2/one/request","n":0,"at":1797915714801,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":293,"restarted":true,"found":"nothing","state":{"boot":"cd44a792","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":0,"at":1797915718323,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":313,"restarted":true,"found":"nothing","state":{"boot":"42eaccd8","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":0,"at":1797915719625,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/0/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":311,"restarted":true,"found":"nothing","state":{"boot":"de1e2365","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":0,"at":1797915723071,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":366,"restarted":true,"found":"prefix","state":{"boot":"f5f66222","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":783,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":0,"at":1797915728314,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":287,"restarted":true,"found":"prefix","state":{"boot":"c32d6b7b","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":718,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":0,"at":1797915732807,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/0/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":303,"restarted":true,"found":"prefix","state":{"boot":"0e8076ee","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":614,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":1,"at":1797915739985,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":388,"restarted":true,"found":"prefix","state":{"boot":"5cb904d1","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":1,"at":1797915746751,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":320,"restarted":true,"found":"prefix","state":{"boot":"a76ecae4","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":1,"at":1797915748283,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":343,"restarted":true,"found":"prefix","state":{"boot":"c5ad2960","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":1,"at":1797915752087,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":331,"restarted":true,"found":"prefix","state":{"boot":"458719a8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":1,"at":1797915757645,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/1/0","backMs":2914,"restarted":true,"found":"prefix","state":{"boot":"f9010345","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797915878045}},
+  {"variant":"tx/heap/2/one/request","n":1,"at":1797915761918,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":341,"restarted":true,"found":"nothing","state":{"boot":"29f4c1bc","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":1,"at":1797915767148,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":321,"restarted":true,"found":"nothing","state":{"boot":"e8fea7d6","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":1,"at":1797915768533,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":264,"restarted":true,"found":"nothing","state":{"boot":"da6941de","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":1,"at":1797915771927,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":323,"restarted":true,"found":"nothing","state":{"boot":"3408e804","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":1,"at":1797915775715,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/1/0","backMs":2400,"restarted":true,"found":"nothing","state":{"boot":"2c03a1a1","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797915896110}},
+  {"variant":"txwait/heap/2/one/request","n":1,"at":1797915779461,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":307,"restarted":true,"found":"nothing","state":{"boot":"7f916b98","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":1,"at":1797915783230,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/1/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":335,"restarted":true,"found":"nothing","state":{"boot":"478302a8","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":1,"at":1797915789124,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/1/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":347,"restarted":true,"found":"nothing","state":{"boot":"c854f47e","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":1,"at":1797915792610,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/1/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":301,"restarted":true,"found":"nothing","state":{"boot":"561caa18","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":1,"at":1797915794090,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/1/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"bfe71594","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":1,"at":1797915797553,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/1/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":311,"restarted":true,"found":"nothing","state":{"boot":"cc75d765","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":1,"at":1797915801690,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/1/0","backMs":2206,"restarted":true,"found":"nothing","state":{"boot":"564e3e5b","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797915922116}},
+  {"variant":"fkring/heap/2/one/request","n":1,"at":1797915805327,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/1/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":308,"restarted":true,"found":"nothing","state":{"boot":"05365892","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":1,"at":1797915808924,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/1/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":317,"restarted":true,"found":"nothing","state":{"boot":"b006097c","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":1,"at":1797915810459,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/1/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":376,"restarted":true,"found":"nothing","state":{"boot":"cafda6f2","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":1,"at":1797915814257,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":305,"restarted":true,"found":"prefix","state":{"boot":"1114fdd4","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":700,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":1,"at":1797915818285,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":312,"restarted":true,"found":"prefix","state":{"boot":"09b46b1e","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":712,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":1,"at":1797915822697,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/1/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":303,"restarted":true,"found":"prefix","state":{"boot":"a43b4a58","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":620,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":2,"at":1797915829729,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":337,"restarted":true,"found":"prefix","state":{"boot":"c16d67dc","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":2,"at":1797915833564,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":335,"restarted":true,"found":"prefix","state":{"boot":"393cef84","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":2,"at":1797915835232,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":335,"restarted":true,"found":"prefix","state":{"boot":"e345cd20","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":2,"at":1797915840094,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":295,"restarted":true,"found":"prefix","state":{"boot":"c51c4cec","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":2,"at":1797915843691,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/2/0","backMs":2491,"restarted":true,"found":"prefix","state":{"boot":"af8c4198","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797915964321}},
+  {"variant":"tx/heap/2/one/request","n":2,"at":1797915847769,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":360,"restarted":true,"found":"nothing","state":{"boot":"91ee8bd2","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":2,"at":1797915852948,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":327,"restarted":true,"found":"nothing","state":{"boot":"8595186e","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":2,"at":1797915854274,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":322,"restarted":true,"found":"nothing","state":{"boot":"81c76e5b","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":2,"at":1797915857919,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"cdbc7f0e","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":2,"at":1797915861322,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/2/0","backMs":3451,"restarted":true,"found":"nothing","state":{"boot":"a896f1fc","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797915981944}},
+  {"variant":"txwait/heap/2/one/request","n":2,"at":1797915866358,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":308,"restarted":true,"found":"nothing","state":{"boot":"053eaf2f","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":2,"at":1797915870690,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/2/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":335,"restarted":true,"found":"nothing","state":{"boot":"fe6e6bf8","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":2,"at":1797915876851,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/2/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":318,"restarted":true,"found":"nothing","state":{"boot":"74af1723","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":2,"at":1797915880667,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/2/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":396,"restarted":true,"found":"nothing","state":{"boot":"cfafa084","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":2,"at":1797915882222,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/2/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":353,"restarted":true,"found":"nothing","state":{"boot":"8d139f01","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":2,"at":1797915886152,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/2/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"9fe09fcc","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":2,"at":1797915889639,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/2/0","backMs":2587,"restarted":true,"found":"nothing","state":{"boot":"7e465b3d","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916010216}},
+  {"variant":"fkring/heap/2/one/request","n":2,"at":1797915893761,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/2/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":311,"restarted":true,"found":"nothing","state":{"boot":"6a532ada","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":2,"at":1797915897952,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/2/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":332,"restarted":true,"found":"nothing","state":{"boot":"b1383b9f","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":2,"at":1797915899324,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/2/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":338,"restarted":true,"found":"nothing","state":{"boot":"9d890070","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":2,"at":1797915903273,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":369,"restarted":true,"found":"prefix","state":{"boot":"07ef2147","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":824,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":2,"at":1797915907612,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":346,"restarted":true,"found":"prefix","state":{"boot":"de3a21ca","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":817,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":2,"at":1797915912756,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/2/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":332,"restarted":true,"found":"prefix","state":{"boot":"c6173eb2","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":696,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":3,"at":1797915920370,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":408,"restarted":true,"found":"prefix","state":{"boot":"f9296dec","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":3,"at":1797915924175,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":328,"restarted":true,"found":"prefix","state":{"boot":"43ce926a","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":3,"at":1797915925875,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":372,"restarted":true,"found":"prefix","state":{"boot":"0687a292","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":3,"at":1797915931633,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":399,"restarted":true,"found":"prefix","state":{"boot":"16042984","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":3,"at":1797915937123,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/3/0","backMs":2425,"restarted":true,"found":"prefix","state":{"boot":"cd9eaf18","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916057724}},
+  {"variant":"tx/heap/2/one/request","n":3,"at":1797915941110,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":335,"restarted":true,"found":"nothing","state":{"boot":"eaa54352","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":3,"at":1797915944725,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":324,"restarted":true,"found":"nothing","state":{"boot":"022786cc","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":3,"at":1797915946073,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":348,"restarted":true,"found":"nothing","state":{"boot":"12789d0a","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":3,"at":1797915949872,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":312,"restarted":true,"found":"nothing","state":{"boot":"2bc11c9e","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":3,"at":1797915953443,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/3/0","backMs":3815,"restarted":true,"found":"nothing","state":{"boot":"19748c90","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916074043}},
+  {"variant":"txwait/heap/2/one/request","n":3,"at":1797915958824,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":312,"restarted":true,"found":"nothing","state":{"boot":"e8981bdf","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":3,"at":1797915962393,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/3/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":338,"restarted":true,"found":"nothing","state":{"boot":"0ddd100d","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":3,"at":1797915968311,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/3/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":312,"restarted":true,"found":"nothing","state":{"boot":"7ef422e9","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":3,"at":1797915972157,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/3/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":335,"restarted":true,"found":"nothing","state":{"boot":"7bdc3812","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":3,"at":1797915973531,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/3/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":329,"restarted":true,"found":"nothing","state":{"boot":"7412be24","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":3,"at":1797915978241,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/3/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":226,"restarted":true,"found":"nothing","state":{"boot":"fb407abc","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":3,"at":1797915981619,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/3/0","backMs":2429,"restarted":true,"found":"nothing","state":{"boot":"d066b7e9","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916102205}},
+  {"variant":"fkring/heap/2/one/request","n":3,"at":1797915985596,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/3/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":299,"restarted":true,"found":"nothing","state":{"boot":"eb234649","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":3,"at":1797915990232,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/3/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":302,"restarted":true,"found":"nothing","state":{"boot":"b650a0e7","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":3,"at":1797915991550,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/3/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":329,"restarted":true,"found":"nothing","state":{"boot":"4111c07e","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":3,"at":1797915995229,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":379,"restarted":true,"found":"prefix","state":{"boot":"1ae8a900","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":686,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":3,"at":1797915999700,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":559,"restarted":true,"found":"prefix","state":{"boot":"4922e119","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":685,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":3,"at":1797916004245,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/3/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":346,"restarted":true,"found":"prefix","state":{"boot":"1ea71df8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":671,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":4,"at":1797916011709,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":408,"restarted":true,"found":"prefix","state":{"boot":"73bd83cf","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":4,"at":1797916016082,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":334,"restarted":true,"found":"prefix","state":{"boot":"2d6ee1af","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":4,"at":1797916017643,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":361,"restarted":true,"found":"prefix","state":{"boot":"ebfb0fe2","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":4,"at":1797916022357,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":353,"restarted":true,"found":"prefix","state":{"boot":"fd837b92","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":4,"at":1797916027247,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/4/0","backMs":3365,"restarted":true,"found":"prefix","state":{"boot":"c0a2f1ae","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916147850}},
+  {"variant":"tx/heap/2/one/request","n":4,"at":1797916032180,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":322,"restarted":true,"found":"nothing","state":{"boot":"625d1417","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":4,"at":1797916036237,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":340,"restarted":true,"found":"nothing","state":{"boot":"04b8251c","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":4,"at":1797916037881,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":324,"restarted":true,"found":"nothing","state":{"boot":"d9476573","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":4,"at":1797916041655,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":329,"restarted":true,"found":"nothing","state":{"boot":"e24c07f4","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":4,"at":1797916045408,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/4/0","backMs":2610,"restarted":true,"found":"nothing","state":{"boot":"24e0b8ba","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916165979}},
+  {"variant":"txwait/heap/2/one/request","n":4,"at":1797916049553,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":340,"restarted":true,"found":"nothing","state":{"boot":"35de1211","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":4,"at":1797916053064,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/4/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":243,"restarted":true,"found":"nothing","state":{"boot":"b4e6bad3","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":4,"at":1797916058960,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/4/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":327,"restarted":true,"found":"nothing","state":{"boot":"673877bd","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":4,"at":1797916062442,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/4/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"307ecd77","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":4,"at":1797916063786,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/4/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":453,"restarted":true,"found":"nothing","state":{"boot":"a9c1f109","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":4,"at":1797916067629,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/4/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":319,"restarted":true,"found":"nothing","state":{"boot":"ba06adba","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":4,"at":1797916071112,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/4/0","backMs":2123,"restarted":true,"found":"nothing","state":{"boot":"3eba49b8","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916191733}},
+  {"variant":"fkring/heap/2/one/request","n":4,"at":1797916074810,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/4/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":337,"restarted":true,"found":"nothing","state":{"boot":"99021f34","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":4,"at":1797916078575,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/4/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":341,"restarted":true,"found":"nothing","state":{"boot":"7a3d4e43","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":4,"at":1797916080136,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/4/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":244,"restarted":true,"found":"nothing","state":{"boot":"36a5d0fd","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":4,"at":1797916083839,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":370,"restarted":true,"found":"prefix","state":{"boot":"532b543e","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":803,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":4,"at":1797916088669,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":267,"restarted":true,"found":"prefix","state":{"boot":"b0a850fb","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":678,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":4,"at":1797916093139,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/4/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":349,"restarted":true,"found":"prefix","state":{"boot":"17997744","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":732,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":5,"at":1797916100445,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":308,"restarted":true,"found":"prefix","state":{"boot":"1ea332c1","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":5,"at":1797916105660,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":321,"restarted":true,"found":"prefix","state":{"boot":"d3c57ac1","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":5,"at":1797916107178,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":357,"restarted":true,"found":"prefix","state":{"boot":"7a2cb8d8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":5,"at":1797916110952,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":303,"restarted":true,"found":"prefix","state":{"boot":"d736f07c","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":5,"at":1797916114481,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/5/0","backMs":2726,"restarted":true,"found":"prefix","state":{"boot":"1eddc44d","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916235042}},
+  {"variant":"tx/heap/2/one/request","n":5,"at":1797916118742,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":323,"restarted":true,"found":"nothing","state":{"boot":"f0270a57","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":5,"at":1797916122364,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":317,"restarted":true,"found":"nothing","state":{"boot":"0ce35af6","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":5,"at":1797916124269,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":292,"restarted":true,"found":"nothing","state":{"boot":"ec413098","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":5,"at":1797916128435,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":328,"restarted":true,"found":"nothing","state":{"boot":"cb30f26c","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":5,"at":1797916132073,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/5/0","backMs":2303,"restarted":true,"found":"nothing","state":{"boot":"ff49ba7f","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916252452}},
+  {"variant":"txwait/heap/2/one/request","n":5,"at":1797916135719,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":336,"restarted":true,"found":"nothing","state":{"boot":"21d5fe27","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":5,"at":1797916139415,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/5/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":310,"restarted":true,"found":"nothing","state":{"boot":"b1434e8a","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":5,"at":1797916145391,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/5/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":316,"restarted":true,"found":"nothing","state":{"boot":"b0e6c88e","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":5,"at":1797916149399,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/5/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":411,"restarted":true,"found":"nothing","state":{"boot":"00083980","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":5,"at":1797916151066,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/5/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":263,"restarted":true,"found":"nothing","state":{"boot":"12daeb83","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":5,"at":1797916154625,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/5/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":408,"restarted":true,"found":"nothing","state":{"boot":"edb9f475","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":5,"at":1797916158400,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/5/0","backMs":2273,"restarted":true,"found":"nothing","state":{"boot":"6a718b9d","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916278856}},
+  {"variant":"fkring/heap/2/one/request","n":5,"at":1797916162119,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/5/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":257,"restarted":true,"found":"nothing","state":{"boot":"3fd2b815","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":5,"at":1797916166285,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/5/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":303,"restarted":true,"found":"nothing","state":{"boot":"88a77b1d","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":5,"at":1797916167742,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/5/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"70746956","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":5,"at":1797916171100,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":326,"restarted":true,"found":"prefix","state":{"boot":"a58c61c0","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":739,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":5,"at":1797916175416,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":297,"restarted":true,"found":"prefix","state":{"boot":"4202f145","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":674,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":5,"at":1797916180037,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/5/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":277,"restarted":true,"found":"prefix","state":{"boot":"deac2e0f","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":712,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":6,"at":1797916187332,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":319,"restarted":true,"found":"prefix","state":{"boot":"c017846c","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":6,"at":1797916191979,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":294,"restarted":true,"found":"prefix","state":{"boot":"022b377d","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":6,"at":1797916193297,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":315,"restarted":true,"found":"prefix","state":{"boot":"a379ce57","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":6,"at":1797916197283,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":321,"restarted":true,"found":"prefix","state":{"boot":"efac0486","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":6,"at":1797916200614,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/6/0","backMs":2506,"restarted":true,"found":"prefix","state":{"boot":"2166d411","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916320986}},
+  {"variant":"tx/heap/2/one/request","n":6,"at":1797916204466,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":324,"restarted":true,"found":"nothing","state":{"boot":"d3a55613","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":6,"at":1797916208513,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":358,"restarted":true,"found":"nothing","state":{"boot":"dc2a5100","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":6,"at":1797916210176,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":310,"restarted":true,"found":"nothing","state":{"boot":"9a7cdbb9","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":6,"at":1797916213709,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":353,"restarted":true,"found":"nothing","state":{"boot":"17554877","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":6,"at":1797916219241,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/6/0","backMs":2172,"restarted":true,"found":"nothing","state":{"boot":"de63e072","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916339647}},
+  {"variant":"txwait/heap/2/one/request","n":6,"at":1797916222785,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":406,"restarted":true,"found":"nothing","state":{"boot":"f2350069","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":6,"at":1797916227745,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/6/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":313,"restarted":true,"found":"nothing","state":{"boot":"1b9e32b9","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":6,"at":1797916233799,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/6/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":326,"restarted":true,"found":"nothing","state":{"boot":"eb32a45e","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":6,"at":1797916237404,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/6/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"2372ede3","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":6,"at":1797916238728,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/6/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":373,"restarted":true,"found":"nothing","state":{"boot":"16afdc1c","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":6,"at":1797916242353,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/6/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":338,"restarted":true,"found":"nothing","state":{"boot":"2177906f","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":6,"at":1797916247607,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/6/0","backMs":1965,"restarted":true,"found":"nothing","state":{"boot":"2d877f6e","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916367980}},
+  {"variant":"fkring/heap/2/one/request","n":6,"at":1797916250933,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/6/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":305,"restarted":true,"found":"nothing","state":{"boot":"3b5b53b8","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":6,"at":1797916254618,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/6/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":328,"restarted":true,"found":"nothing","state":{"boot":"657fbdb8","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":6,"at":1797916256174,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/6/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":190,"restarted":true,"found":"nothing","state":{"boot":"d243f6ca","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":6,"at":1797916259736,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":371,"restarted":true,"found":"prefix","state":{"boot":"72722288","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":1046,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":6,"at":1797916266520,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":317,"restarted":true,"found":"prefix","state":{"boot":"11c210b1","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":685,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":6,"at":1797916270770,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/6/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":323,"restarted":true,"found":"prefix","state":{"boot":"966b1523","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":678,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":7,"at":1797916278321,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":267,"restarted":true,"found":"prefix","state":{"boot":"4ed9c0b9","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":7,"at":1797916282140,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":316,"restarted":true,"found":"prefix","state":{"boot":"4eab0f00","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":7,"at":1797916283831,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":328,"restarted":true,"found":"prefix","state":{"boot":"cf99a0c1","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":7,"at":1797916288560,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":280,"restarted":true,"found":"prefix","state":{"boot":"47991ee8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":7,"at":1797916292645,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/7/0","backMs":3600,"restarted":true,"found":"prefix","state":{"boot":"54cc5495","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916413261}},
+  {"variant":"tx/heap/2/one/request","n":7,"at":1797916297835,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"7feaa68d","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":7,"at":1797916302473,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"5557d75e","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":7,"at":1797916304107,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":316,"restarted":true,"found":"nothing","state":{"boot":"4ef6c8f2","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":7,"at":1797916308639,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":317,"restarted":true,"found":"nothing","state":{"boot":"894e6b79","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":7,"at":1797916314284,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/7/0","backMs":2398,"restarted":true,"found":"nothing","state":{"boot":"f8bd54be","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916434649}},
+  {"variant":"txwait/heap/2/one/request","n":7,"at":1797916318022,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":336,"restarted":true,"found":"nothing","state":{"boot":"6f875183","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":7,"at":1797916321978,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/7/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"29f3d663","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":7,"at":1797916328069,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/7/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":374,"restarted":true,"found":"nothing","state":{"boot":"1cce04be","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":7,"at":1797916332212,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/7/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":328,"restarted":true,"found":"nothing","state":{"boot":"1c0155ce","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":7,"at":1797916333934,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/7/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":330,"restarted":true,"found":"nothing","state":{"boot":"78c9d7d6","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":7,"at":1797916337630,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/7/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":273,"restarted":true,"found":"nothing","state":{"boot":"776751f4","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":7,"at":1797916342446,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/7/0","backMs":2533,"restarted":true,"found":"nothing","state":{"boot":"1ff5d134","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916463058}},
+  {"variant":"fkring/heap/2/one/request","n":7,"at":1797916346556,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/7/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":344,"restarted":true,"found":"nothing","state":{"boot":"1e9eab72","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":7,"at":1797916349918,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/7/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":311,"restarted":true,"found":"nothing","state":{"boot":"a594e0ba","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":7,"at":1797916351465,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/7/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"6f62acdf","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":7,"at":1797916356695,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":318,"restarted":true,"found":"prefix","state":{"boot":"116dea6a","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":681,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":7,"at":1797916360710,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":315,"restarted":true,"found":"prefix","state":{"boot":"670e756b","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":647,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":7,"at":1797916364878,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/7/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":318,"restarted":true,"found":"prefix","state":{"boot":"f514e3cd","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":694,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":8,"at":1797916372329,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":345,"restarted":true,"found":"prefix","state":{"boot":"b1e14ae1","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":8,"at":1797916377392,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":326,"restarted":true,"found":"prefix","state":{"boot":"ad294973","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":8,"at":1797916378733,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":332,"restarted":true,"found":"prefix","state":{"boot":"909f6c61","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":8,"at":1797916382018,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":335,"restarted":true,"found":"prefix","state":{"boot":"81635b8a","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":8,"at":1797916385550,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/8/0","backMs":2496,"restarted":true,"found":"prefix","state":{"boot":"49c5627b","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916506108}},
+  {"variant":"tx/heap/2/one/request","n":8,"at":1797916389562,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":329,"restarted":true,"found":"nothing","state":{"boot":"58d0be6b","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":8,"at":1797916393026,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":339,"restarted":true,"found":"nothing","state":{"boot":"d5da0005","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":8,"at":1797916394730,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":318,"restarted":true,"found":"nothing","state":{"boot":"2e15d743","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":8,"at":1797916398698,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":341,"restarted":true,"found":"nothing","state":{"boot":"b2308bd9","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":8,"at":1797916402323,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/8/0","backMs":2202,"restarted":true,"found":"nothing","state":{"boot":"ea1baf73","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916522876}},
+  {"variant":"txwait/heap/2/one/request","n":8,"at":1797916406059,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":377,"restarted":true,"found":"nothing","state":{"boot":"7a50272b","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":8,"at":1797916410004,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/8/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":330,"restarted":true,"found":"nothing","state":{"boot":"7b38ca39","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":8,"at":1797916415842,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/8/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":347,"restarted":true,"found":"nothing","state":{"boot":"1b65b4c3","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":8,"at":1797916420552,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/8/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":309,"restarted":true,"found":"nothing","state":{"boot":"0dfb134e","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":8,"at":1797916421827,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/8/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":411,"restarted":true,"found":"nothing","state":{"boot":"e7578f9b","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":8,"at":1797916426086,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/8/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":227,"restarted":true,"found":"nothing","state":{"boot":"5e0d3b16","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":8,"at":1797916430771,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/8/0","backMs":2634,"restarted":true,"found":"nothing","state":{"boot":"4f9e6527","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916551146}},
+  {"variant":"fkring/heap/2/one/request","n":8,"at":1797916434756,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/8/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":331,"restarted":true,"found":"nothing","state":{"boot":"336c5bf3","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":8,"at":1797916438246,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/8/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":307,"restarted":true,"found":"nothing","state":{"boot":"6e3e2508","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":8,"at":1797916439566,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/8/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"3101050d","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":8,"at":1797916442753,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":333,"restarted":true,"found":"prefix","state":{"boot":"dc929567","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":733,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":8,"at":1797916448676,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":331,"restarted":true,"found":"prefix","state":{"boot":"461875e5","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":693,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":8,"at":1797916452839,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/8/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":411,"restarted":true,"found":"prefix","state":{"boot":"e6fc5770","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":850,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":9,"at":1797916460300,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":331,"restarted":true,"found":"prefix","state":{"boot":"488096e5","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":9,"at":1797916464964,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":334,"restarted":true,"found":"prefix","state":{"boot":"42a54665","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":9,"at":1797916466297,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":325,"restarted":true,"found":"prefix","state":{"boot":"1e720bb8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":9,"at":1797916470090,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":341,"restarted":true,"found":"prefix","state":{"boot":"d33c48c8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":9,"at":1797916474483,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/9/0","backMs":3308,"restarted":true,"found":"prefix","state":{"boot":"69d7b1e1","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916595049}},
+  {"variant":"tx/heap/2/one/request","n":9,"at":1797916479340,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":326,"restarted":true,"found":"nothing","state":{"boot":"bdd3a5e3","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":9,"at":1797916482707,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":332,"restarted":true,"found":"nothing","state":{"boot":"64feb8e3","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":9,"at":1797916484298,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":391,"restarted":true,"found":"nothing","state":{"boot":"a2723e33","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":9,"at":1797916488381,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":311,"restarted":true,"found":"nothing","state":{"boot":"fbc0a07f","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":9,"at":1797916491624,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/9/0","backMs":2399,"restarted":true,"found":"nothing","state":{"boot":"672a936e","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916612014}},
+  {"variant":"txwait/heap/2/one/request","n":9,"at":1797916495383,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":325,"restarted":true,"found":"nothing","state":{"boot":"a4a51453","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":9,"at":1797916499361,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/9/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":341,"restarted":true,"found":"nothing","state":{"boot":"97ce30fb","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":9,"at":1797916505530,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/9/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":316,"restarted":true,"found":"nothing","state":{"boot":"d654bf41","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":9,"at":1797916508973,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/9/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":349,"restarted":true,"found":"nothing","state":{"boot":"8758c9e3","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":9,"at":1797916510518,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/9/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":404,"restarted":true,"found":"nothing","state":{"boot":"d6e37022","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":9,"at":1797916514932,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/9/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":339,"restarted":true,"found":"nothing","state":{"boot":"90bf0640","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":9,"at":1797916518629,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/9/0","backMs":2112,"restarted":true,"found":"nothing","state":{"boot":"7c6bb886","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916639427}},
+  {"variant":"fkring/heap/2/one/request","n":9,"at":1797916522494,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/9/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"01cb8263","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":9,"at":1797916526954,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/9/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":297,"restarted":true,"found":"nothing","state":{"boot":"92f1b4bd","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":9,"at":1797916528301,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/9/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":312,"restarted":true,"found":"nothing","state":{"boot":"7fc96639","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":9,"at":1797916532873,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":345,"restarted":true,"found":"prefix","state":{"boot":"e50e756f","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":724,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":9,"at":1797916537122,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":275,"restarted":true,"found":"prefix","state":{"boot":"44eb2266","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":670,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":9,"at":1797916541048,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/9/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":331,"restarted":true,"found":"prefix","state":{"boot":"d86bd7a7","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":693,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":10,"at":1797916548499,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":317,"restarted":true,"found":"prefix","state":{"boot":"2ef596fd","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":10,"at":1797916552074,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":326,"restarted":true,"found":"prefix","state":{"boot":"da862cd8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":10,"at":1797916553445,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":340,"restarted":true,"found":"prefix","state":{"boot":"d68ac8e3","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":10,"at":1797916557017,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":333,"restarted":true,"found":"prefix","state":{"boot":"d726e640","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":10,"at":1797916560402,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/10/0","backMs":3561,"restarted":true,"found":"prefix","state":{"boot":"a971298a","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916681079}},
+  {"variant":"tx/heap/2/one/request","n":10,"at":1797916565616,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":247,"restarted":true,"found":"nothing","state":{"boot":"74883aa5","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":10,"at":1797916569322,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":329,"restarted":true,"found":"nothing","state":{"boot":"994d6a37","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":10,"at":1797916570835,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":349,"restarted":true,"found":"nothing","state":{"boot":"ff62b97b","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":10,"at":1797916574825,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":306,"restarted":true,"found":"nothing","state":{"boot":"8a524532","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":10,"at":1797916579923,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/10/0","backMs":2297,"restarted":true,"found":"nothing","state":{"boot":"5042fa27","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916700500}},
+  {"variant":"txwait/heap/2/one/request","n":10,"at":1797916583765,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":313,"restarted":true,"found":"nothing","state":{"boot":"23210c93","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":10,"at":1797916587426,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/10/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":326,"restarted":true,"found":"nothing","state":{"boot":"bdb91803","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":10,"at":1797916593891,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/10/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"cda4c863","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":10,"at":1797916597193,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/10/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":327,"restarted":true,"found":"nothing","state":{"boot":"81fab985","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":10,"at":1797916598752,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/10/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":311,"restarted":true,"found":"nothing","state":{"boot":"8f0028b7","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":10,"at":1797916602310,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/10/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":364,"restarted":true,"found":"nothing","state":{"boot":"7e05521f","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":10,"at":1797916606331,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/10/0","backMs":2100,"restarted":true,"found":"nothing","state":{"boot":"7997eefc","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916726948}},
+  {"variant":"fkring/heap/2/one/request","n":10,"at":1797916610012,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/10/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":322,"restarted":true,"found":"nothing","state":{"boot":"c7904e3a","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":10,"at":1797916613361,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/10/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":337,"restarted":true,"found":"nothing","state":{"boot":"c2990cda","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":10,"at":1797916614900,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/10/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":369,"restarted":true,"found":"nothing","state":{"boot":"7e6306f5","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":10,"at":1797916618919,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":363,"restarted":true,"found":"prefix","state":{"boot":"d7d19a55","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":845,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":10,"at":1797916624887,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":332,"restarted":true,"found":"prefix","state":{"boot":"50f84a63","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":786,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":10,"at":1797916629478,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/10/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":332,"restarted":true,"found":"prefix","state":{"boot":"0035c18a","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":765,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":11,"at":1797916636669,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":342,"restarted":true,"found":"prefix","state":{"boot":"b5b0569a","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":11,"at":1797916640239,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":368,"restarted":true,"found":"prefix","state":{"boot":"256cb78d","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":11,"at":1797916641812,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":323,"restarted":true,"found":"prefix","state":{"boot":"3bf8084d","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":11,"at":1797916646136,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":312,"restarted":true,"found":"prefix","state":{"boot":"e0df6614","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":11,"at":1797916649531,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/11/0","backMs":3132,"restarted":true,"found":"prefix","state":{"boot":"99c80536","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916769951}},
+  {"variant":"tx/heap/2/one/request","n":11,"at":1797916654067,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":330,"restarted":true,"found":"nothing","state":{"boot":"0b8a8f75","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":11,"at":1797916657475,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":309,"restarted":true,"found":"nothing","state":{"boot":"783f6e61","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":11,"at":1797916659035,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":339,"restarted":true,"found":"nothing","state":{"boot":"decff3f8","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":11,"at":1797916662467,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"bdf9cb6a","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":11,"at":1797916666200,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/11/0","backMs":2495,"restarted":true,"found":"nothing","state":{"boot":"74634bf0","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916786624}},
+  {"variant":"txwait/heap/2/one/request","n":11,"at":1797916670107,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":263,"restarted":true,"found":"nothing","state":{"boot":"e4fb422b","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":11,"at":1797916675331,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/11/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":312,"restarted":true,"found":"nothing","state":{"boot":"48d354c7","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":11,"at":1797916681276,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/11/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":334,"restarted":true,"found":"nothing","state":{"boot":"ab327c99","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":11,"at":1797916684650,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/11/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":390,"restarted":true,"found":"nothing","state":{"boot":"9bce1320","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":11,"at":1797916686157,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/11/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":305,"restarted":true,"found":"nothing","state":{"boot":"02e8f988","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":11,"at":1797916690287,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/11/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":263,"restarted":true,"found":"nothing","state":{"boot":"728bd301","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":11,"at":1797916693664,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/11/0","backMs":2899,"restarted":true,"found":"nothing","state":{"boot":"5b2abf68","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916814065}},
+  {"variant":"fkring/heap/2/one/request","n":11,"at":1797916697969,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/11/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":361,"restarted":true,"found":"nothing","state":{"boot":"01a6fd9a","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":11,"at":1797916702394,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/11/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":315,"restarted":true,"found":"nothing","state":{"boot":"76b14634","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":11,"at":1797916703893,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/11/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":298,"restarted":true,"found":"nothing","state":{"boot":"a75bca16","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":11,"at":1797916707549,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":325,"restarted":true,"found":"prefix","state":{"boot":"c41e41ee","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":657,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":11,"at":1797916711967,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":343,"restarted":true,"found":"prefix","state":{"boot":"feab9847","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":986,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":11,"at":1797916716784,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/11/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":390,"restarted":true,"found":"prefix","state":{"boot":"f5dbc77e","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":752,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":12,"at":1797916724293,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":318,"restarted":true,"found":"prefix","state":{"boot":"599b51ff","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":12,"at":1797916727725,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":391,"restarted":true,"found":"prefix","state":{"boot":"98909dac","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":12,"at":1797916729185,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":443,"restarted":true,"found":"prefix","state":{"boot":"b174130d","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":12,"at":1797916732936,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":250,"restarted":true,"found":"prefix","state":{"boot":"6f89f4bc","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":12,"at":1797916736528,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/12/0","backMs":2998,"restarted":true,"found":"prefix","state":{"boot":"0a9b783e","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916856898}},
+  {"variant":"tx/heap/2/one/request","n":12,"at":1797916740860,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":413,"restarted":true,"found":"nothing","state":{"boot":"8b205ad4","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":12,"at":1797916744273,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":364,"restarted":true,"found":"nothing","state":{"boot":"331b2916","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":12,"at":1797916745644,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":328,"restarted":true,"found":"nothing","state":{"boot":"ebe3d8da","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":12,"at":1797916749432,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":285,"restarted":true,"found":"nothing","state":{"boot":"35ed5e78","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":12,"at":1797916752879,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/12/0","backMs":2137,"restarted":true,"found":"nothing","state":{"boot":"301e2f8a","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916873442}},
+  {"variant":"txwait/heap/2/one/request","n":12,"at":1797916756559,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":279,"restarted":true,"found":"nothing","state":{"boot":"1ef175e3","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":12,"at":1797916760457,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/12/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":298,"restarted":true,"found":"nothing","state":{"boot":"eac74050","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":12,"at":1797916766256,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/12/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":338,"restarted":true,"found":"nothing","state":{"boot":"e5096b11","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":12,"at":1797916771005,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/12/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":364,"restarted":true,"found":"nothing","state":{"boot":"8da99143","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":12,"at":1797916772573,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/12/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":329,"restarted":true,"found":"nothing","state":{"boot":"eeb39c8b","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":12,"at":1797916777291,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/12/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":364,"restarted":true,"found":"nothing","state":{"boot":"03f8af28","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":12,"at":1797916781261,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/12/0","backMs":2231,"restarted":true,"found":"nothing","state":{"boot":"afc3f4f8","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916901633}},
+  {"variant":"fkring/heap/2/one/request","n":12,"at":1797916784826,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/12/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":261,"restarted":true,"found":"nothing","state":{"boot":"9af8cbc8","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":12,"at":1797916789321,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/12/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":327,"restarted":true,"found":"nothing","state":{"boot":"88815afe","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":12,"at":1797916790819,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/12/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"9ec03307","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":12,"at":1797916794124,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":346,"restarted":true,"found":"prefix","state":{"boot":"b6a69fd7","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":751,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":12,"at":1797916799836,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":404,"restarted":true,"found":"prefix","state":{"boot":"1c1cff65","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":857,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":12,"at":1797916807002,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/12/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":321,"restarted":true,"found":"prefix","state":{"boot":"cdaa511a","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":679,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":13,"at":1797916814601,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":330,"restarted":true,"found":"prefix","state":{"boot":"938e0f63","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":13,"at":1797916818253,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":350,"restarted":true,"found":"prefix","state":{"boot":"d34a7ba3","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":13,"at":1797916819638,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":361,"restarted":true,"found":"prefix","state":{"boot":"c44b814f","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":13,"at":1797916823168,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":322,"restarted":true,"found":"prefix","state":{"boot":"efb01867","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":13,"at":1797916826804,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/13/0","backMs":2815,"restarted":true,"found":"prefix","state":{"boot":"bc2672a6","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797916947404}},
+  {"variant":"tx/heap/2/one/request","n":13,"at":1797916831176,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":256,"restarted":true,"found":"nothing","state":{"boot":"8c7ff9ab","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":13,"at":1797916834878,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":311,"restarted":true,"found":"nothing","state":{"boot":"b9ae92b4","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":13,"at":1797916836384,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":392,"restarted":true,"found":"nothing","state":{"boot":"5f440d3f","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":13,"at":1797916841960,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":317,"restarted":true,"found":"nothing","state":{"boot":"0f15d373","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":13,"at":1797916845406,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/13/0","backMs":2293,"restarted":true,"found":"nothing","state":{"boot":"bc067e9c","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797916965999}},
+  {"variant":"txwait/heap/2/one/request","n":13,"at":1797916849249,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":315,"restarted":true,"found":"nothing","state":{"boot":"dda2ceb5","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":13,"at":1797916853673,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/13/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":339,"restarted":true,"found":"nothing","state":{"boot":"75bb0af4","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":13,"at":1797916859822,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/13/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":315,"restarted":true,"found":"nothing","state":{"boot":"c74710f3","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":13,"at":1797916863703,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/13/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":334,"restarted":true,"found":"nothing","state":{"boot":"67f38140","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":13,"at":1797916865276,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/13/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":320,"restarted":true,"found":"nothing","state":{"boot":"db218e56","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":13,"at":1797916868947,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/13/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":335,"restarted":true,"found":"nothing","state":{"boot":"3c9c1274","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":13,"at":1797916872284,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/13/0","backMs":2509,"restarted":true,"found":"nothing","state":{"boot":"2d1c25d6","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797916992724}},
+  {"variant":"fkring/heap/2/one/request","n":13,"at":1797916876287,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/13/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":446,"restarted":true,"found":"nothing","state":{"boot":"4d4a9f55","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":13,"at":1797916880121,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/13/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":314,"restarted":true,"found":"nothing","state":{"boot":"24924ae5","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":13,"at":1797916881530,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/13/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":303,"restarted":true,"found":"nothing","state":{"boot":"936bd902","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":13,"at":1797916886015,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":315,"restarted":true,"found":"prefix","state":{"boot":"b02e054f","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":670,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":13,"at":1797916890093,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":328,"restarted":true,"found":"prefix","state":{"boot":"e5eff1bb","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":746,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":13,"at":1797916895127,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/13/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":320,"restarted":true,"found":"prefix","state":{"boot":"723d6f87","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":653,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"order/heap/2/one/request","n":14,"at":1797916902210,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":335,"restarted":true,"found":"prefix","state":{"boot":"de4ea2f8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/buffer/2/one/request","n":14,"at":1797916907399,"outcome":"exceededMemory","reached":true,"object":"order/buffer/2/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":320,"restarted":true,"found":"prefix","state":{"boot":"c715b010","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/150/one/request","n":14,"at":1797916908747,"outcome":"exceededMemory","reached":true,"object":"order/heap/150/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":325,"restarted":true,"found":"prefix","state":{"boot":"a4456834","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":false,"check":0,"digest":"22aa131b2249f8ba","alarm":null}},
+  {"variant":"order/heap/2/nested/request","n":14,"at":1797916912237,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/nested/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":344,"restarted":true,"found":"prefix","state":{"boot":"0a41aac7","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":null}},
+  {"variant":"order/heap/2/one/alarm","n":14,"at":1797916916907,"outcome":"exceededMemory","reached":true,"object":"order/heap/2/one/alarm/14/0","backMs":2276,"restarted":true,"found":"prefix","state":{"boot":"b6d94d0a","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":false,"check":0,"digest":"1f921c1b2b52b633","alarm":1797917037274}},
+  {"variant":"tx/heap/2/one/request","n":14,"at":1797916920518,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":300,"restarted":true,"found":"nothing","state":{"boot":"e2445fe0","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/buffer/2/one/request","n":14,"at":1797916924216,"outcome":"exceededMemory","reached":true,"object":"tx/buffer/2/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":332,"restarted":true,"found":"nothing","state":{"boot":"b403e786","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/150/one/request","n":14,"at":1797916925771,"outcome":"exceededMemory","reached":true,"object":"tx/heap/150/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":327,"restarted":true,"found":"nothing","state":{"boot":"81fc34a3","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/nested/request","n":14,"at":1797916929009,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/nested/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":321,"restarted":true,"found":"nothing","state":{"boot":"1b3ace6d","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/heap/2/one/alarm","n":14,"at":1797916932817,"outcome":"exceededMemory","reached":true,"object":"tx/heap/2/one/alarm/14/0","backMs":2397,"restarted":true,"found":"nothing","state":{"boot":"c64dc123","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":1797917053208}},
+  {"variant":"txwait/heap/2/one/request","n":14,"at":1797916936596,"outcome":"exceededMemory","reached":true,"object":"txwait/heap/2/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":361,"restarted":true,"found":"nothing","state":{"boot":"12d5fc93","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"tx/cpu/2/one/request","n":14,"at":1797916940616,"outcome":"exceededCpu","reached":true,"object":"tx/cpu/2/one/request/14/0","answer":"Error: Durable Object exceeded its CPU time limit and was reset.","backMs":326,"restarted":true,"found":"nothing","state":{"boot":"6c112428","ran":false,"pre":true,"by":true,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"658e3ee3bc04d2c7","alarm":null}},
+  {"variant":"fkrow/heap/2/one/request","n":14,"at":1797916946425,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/request/14/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":334,"restarted":true,"found":"nothing","state":{"boot":"506539d4","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/buffer/2/one/request","n":14,"at":1797916949666,"outcome":"exception","reached":true,"object":"fkrow/buffer/2/one/request/14/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":415,"restarted":true,"found":"nothing","state":{"boot":"091f2f96","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/150/one/request","n":14,"at":1797916951359,"outcome":"exception","reached":true,"object":"fkrow/heap/150/one/request/14/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":332,"restarted":true,"found":"nothing","state":{"boot":"d200a2e8","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/nested/request","n":14,"at":1797916955093,"outcome":"exception","reached":true,"object":"fkrow/heap/2/nested/request/14/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":387,"restarted":true,"found":"nothing","state":{"boot":"fe4ed476","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkrow/heap/2/one/alarm","n":14,"at":1797916959077,"outcome":"exception","reached":true,"object":"fkrow/heap/2/one/alarm/14/0","backMs":2377,"restarted":true,"found":"nothing","state":{"boot":"a06abb8a","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":1797917079458}},
+  {"variant":"fkring/heap/2/one/request","n":14,"at":1797916962795,"outcome":"exception","reached":true,"object":"fkring/heap/2/one/request/14/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":277,"restarted":true,"found":"nothing","state":{"boot":"5b5aead1","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/buffer/2/one/request","n":14,"at":1797916966275,"outcome":"exception","reached":true,"object":"fkring/buffer/2/one/request/14/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":346,"restarted":true,"found":"nothing","state":{"boot":"58d2b21d","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"fkring/heap/150/one/request","n":14,"at":1797916967620,"outcome":"exception","reached":true,"object":"fkring/heap/150/one/request/14/0","answer":"Error: Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_FOREIGNKEY)","backMs":312,"restarted":true,"found":"nothing","state":{"boot":"f1a42049","ran":false,"pre":true,"by":false,"update":false,"caught":null,"first":false,"kept":0,"last":false,"open":0,"turn":false,"check":0,"digest":"39cdb792daae9c83","alarm":null}},
+  {"variant":"bmidle/heap/2/one/request","n":14,"at":1797916971347,"outcome":"exceededMemory","reached":true,"object":"bmidle/heap/2/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":344,"restarted":true,"found":"prefix","state":{"boot":"542ab646","ran":false,"pre":true,"by":false,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"7306a46a7d5cf5eb","alarm":null},"restore":{"exact":true,"ms":668,"by":false,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/2/one/request","n":14,"at":1797916975841,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/2/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":298,"restarted":true,"found":"prefix","state":{"boot":"d6d27946","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":2,"last":false,"open":0,"turn":true,"check":0,"digest":"b5018459e882d836","alarm":null},"restore":{"exact":true,"ms":655,"by":true,"pre":true,"found":"nothing"}},
+  {"variant":"bmbusy/heap/150/one/request","n":14,"at":1797916980238,"outcome":"exceededMemory","reached":true,"object":"bmbusy/heap/150/one/request/14/0","answer":"Error: Durable Object's isolate exceeded its memory limit and was reset.","backMs":356,"restarted":true,"found":"prefix","state":{"boot":"374d97f8","ran":false,"pre":true,"by":true,"update":true,"caught":null,"first":true,"kept":150,"last":false,"open":0,"turn":true,"check":0,"digest":"98ab5a6defb0facd","alarm":null},"restore":{"exact":true,"ms":823,"by":true,"pre":true,"found":"nothing"}}
+ ]
+}
