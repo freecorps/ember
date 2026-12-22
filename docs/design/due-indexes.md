@@ -3,10 +3,10 @@
 > **Status:** approved (§15, all points as recommended; point 3 re-confirmed on 2026-12-21 after R20, knowing that 10,000
 > rows at `batch: 100` drain in ≥ 19 s (the alarm floor) + handler time); revision 4 adds slice 0's measurements (R20),
 > revision 5 its review (the ambiguous-crash rule and the backed-off fallback, §16), revision 6 the reviews of slice 2
-> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled (§16). Slices 1
+> (rollbacks, imports, the boot's arm, the arm walk's record, §16), revision 7 what slice 3 settled, revision 8 what slice 4 settled (§16). Slices 1
 > (schema and codegen, §13), 2 (delivery, the runtime marker, the deploy's arm walk, the testing harness) and 3
-> (operations: `ember due ls|parked|retry`, the dashboard) are implemented; slices 4 (codemod) and 5 (docs and example)
-> are not. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
+> (operations: `ember due ls|parked|retry`, the dashboard) and 4 (the codemod's suggestions) are implemented; slice 5
+> (docs and example) is not. The approval points for the owner are in §15; every decision below names its alternative. The protocol's model is executable: [`packages/runtime/test/due-model/`](../../packages/runtime/test/due-model/) (§9).
 
 **Goal.** A table's own rows wake their shard when they fall due. A sweep that Convex apps run as a global cron over a
 due, TTL or lease index (one `System` wake fanned out to every tenant, ~4.1M wakes/day at 1,000 orgs in the reference
@@ -905,18 +905,18 @@ the codemod's existing call graph) is classified as:
 - **Sweep → `.due`** (`due-index`, severity `manual`). The handler reads `ctx.db.query(T).withIndex(I, q => …)` where the
   range is `lt`/`lte` on the field right after the equality chain, the bound is `Date.now()` (or a local initialized from
   it, optionally minus a constant), and the equality values are literals or absent. With equalities on a tenant field
-  (the field iterated from another table, or the field `ember.json`'s shard mapping keys on), it is still a sweep: the
+  (its value is a row being iterated from another table), it is still a sweep: the
   report suggests an index without that field, since the shard is the tenant. The suggestion: the `.due(...)` line for
   `schema.ts` (literal equalities become `where`, a subtracted constant becomes `after`; a `.filter(q =>
   q.lt(q.field(F), Date.now()))` over a full scan is reported `review`, with "add an index on F"), the handler's new
   signature (`dueArgs`, rescheduling from `now`), a `coalesceMs` equal to the old cron's interval (the latency the app
-  already accepted), and, when the handler does I/O per row (an action, or `runAction`/`fetch` reachable), the lease
+  already accepted; at most 1 h, `.due()`'s limit), and, when the handler does I/O per row (an action, or `runAction`/`fetch` reachable), the lease
   shape of §8.2.
 - **Per-tenant schedule → due row** (`due-schedule`, `manual`). The handler iterates every row of a table (`collect`,
   `paginate`, a `for` over a query) and, per row, schedules or runs a function with that row's id (the fan-out). The
   suggestion: a per-tenant settings row with `next<Name>At`, `.due(...)` on it, and a handler that runs the work and
   sets the next time from the old cron's schedule and time zone (`nextCronMatch(parseCron(schedule), now, tz)` from
-  `packages/server/src/cron-expr.ts`, exported from the package in slice 4).
+  `packages/server/src/cron-expr.ts`, which the package exports).
 - **Global** (everything else): kept on `System` as today (`cronJobs({ shard: "global:main" })`), listed under
   "Crons kept on global:main" with a one-line reason (no index range on `Date.now()`, a `gt` bound, a read across tables
   that is a read model: #249).
@@ -951,7 +951,7 @@ signature.
 | 1. Schema and codegen | `.due` on `.index()`'s return type, the pinned `DueResult` return type, `dueArgs` in `_generated/server` typed by `DataModel`, `DueSpec` in the manifest (outside `IndexSpec`), `defineSchema` checks and the per-table handler type, `composeApp` rewrite for components, codegen's exact args check and handler-exists check, planner ignores `due` | `packages/server/src/due.ts` (new: the types, `resolveDue`, `rewriteComponentDue`), `schema.ts` (`.index()`'s return type, `TableManifest.due`), `canonical-json.ts` (shared with the schema hash), `functions.ts` (the `dueArgs` builder), `components.ts`, `migrate.ts` (test only: no DDL), `packages/cli/src/codegen/index.ts` (`server.d.ts`/`server.js`, the handler checks), `build.ts` (the runtime marker, §6.1), `dev.ts` and `deploy/index.ts` (its refusal); tests `packages/server/test/due-schema.test.ts`, `packages/server/test/due.typecheck.ts`, `packages/cli/test/codegen-due.test.ts`, `packages/cli/test/due-runtime.test.ts` |
 | 2. Runtime | the runtime marker `ember.dueIndexes` in `packages/runtime/package.json` and the arm walk over every binding on the deploy that ships it (§6.1), lazy `_ember_due`, `dueKeys`, the cache and the §3.4 candidate, invalidation on commit / import / restore, the turn (§4) with the marker (`batches`, `crashes`), the backed-off fallback alarm and one `storage.sync()`, the ambiguous-crash rule and its suspects (`due_solo`), `armAlarm`'s candidate at `now` for a non-empty marker, the re-check, post-check, failure record, bisection, pause and cap, leases released by the job's terminal transaction, the gate deferral, halting, deploy cleanup, `inspect` counters; the model kept in step | new `packages/server/src/due-state.ts` (the key range helper and every statement on `_ember_due`, pure SQL over `SqlDriver`, so the testing harness runs the same code), `packages/server/src/engine.ts` (`indexReady`), new `packages/runtime/src/due.ts` (cache, candidates, marker, suspects, deferrals), `shard.ts` hooks (the alarm turn, `gateSettled`, the job terminal paths, commit, import, restore), `sql-driver.ts` (`onRollback`: a rolled-back transaction drops what `due.ts` holds in memory), `admin-api.ts` (`due/arm`), `packages/testing/src/due.ts` (the harness's due turns), `packages/cli/src/due.ts` (the arm walk, `ember due arm`), `deploy/index.ts` and `registry.ts` (`due_armed`); tests `packages/testing/test/due.test.ts`, `packages/cli/test/due-arm.test.ts`, `packages/server/test/due-state.test.ts`, `packages/runtime/test/due-indexes.test.ts` (workerd, the `due` Vitest project, whose build flag `__EMBER_DUE_TEST__` turns the crash seams on), `test/due-model/*`. Two PRs: delivery first, then the marker, `due/arm`, the arm walk and the harness |
 | 3. Operations | admin level 40 (`due`, `due/parked`, `due/retry`: Shard RPCs, §10; an edit of a parked row in `admin-data.ts`), dashboard section and routes, `ember due ls|parked|retry`, `ember dev` lines, `ember deploy` notices, singleton guard scenario | `packages/runtime/src/admin-api.ts`, `admin-data.ts`, `apps/dashboard/src/worker.ts` (`ROUTES`), its Schedules page, `packages/cli/src/due.ts`, `packages/cli/src/deploy/*`, `packages/runtime/test/singleton-guard.test.ts`, `examples/files-auth-jobs/test/dashboard.test.ts`; tests `due-indexes.test.ts` ("operations"), `packages/cli/test/due-ops.test.ts`, `dev-due.test.ts` (the CLI against a real shard), the model's `operator` jobs |
-| 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/analyze.ts`, `report.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
+| 4. Codemod | the §11 classifier and report section | `packages/cli/src/migrate/crons.ts` (new: it reads the handlers on `analyze.ts`'s program), `index.ts`, `report.ts`; test `packages/cli/test/migrate-due.test.ts`; fixture `packages/cli/test/fixtures/migrate-due/` (sweep with literal `where`, tenant equality, through a helper, filter scan, I/O per row, fan-out, global, read model, the negative cases); `docs/migrate-from-convex.md` |
 | 5. Docs and example | PLAN §8 (a "Due indexes" bullet, D10 extended), contracts.md "Due indexes" (manifest, engine, admin rows in "Dashboard"), dx.md example (with the `now` vs `Date.now()` note), AGENTS.md layout line, `examples/files-auth-jobs`: its `retry-stuck-uploads` cron (`files.ts` `sweep`: uploads still `processing` 10 minutes after creation, each re-processed by an action) becomes `.index("by_status", ["status"]).due("_creationTime", internal.files.retry, { where: { status: "processing" }, after: STUCK_AFTER_MS })` with a job-tied lease (§8.2): the example covers the lease path end to end | as named |
 
 Follow-ups (not in #247): retention crons of the audit, sentry and analytics components moved to due indexes; the
@@ -1116,3 +1116,16 @@ Revision 7 (slice 3, operations), what it settled:
   (§6.2); an admin edit gives back the row it names, not what a trigger wrote with it (§5.4); the CLI prints a due time
   past what a Date holds (an app's "never") as its number, and quotes a component's index in the commands it suggests.
 - **The data point does not carry the binding** (§10): it has no free column for it.
+
+Revision 8 (slice 4, the codemod), what it settled (§11):
+- **A sweep must do something to its rows:** the handler writes a row the range returned (by its own `_id`) or hands it to
+  a function it runs or schedules. A handler that only reads the due rows (a report, a mail of what is overdue) stays on
+  `global:main`: as a due handler it would leave them due, and they would park.
+- **The function a fan-out schedules per tenant is followed.** When it is a sweep keyed on the tenant, the cron is a sweep
+  (its index without the tenant), not a per-tenant schedule.
+- **The tenant is recognized by its value** (a row iterated from another table): `ember.json` has no shard mapping.
+- **A write "of the whole app"** is one to another table made once per run and not keyed on a swept row.
+- **A fan-out counts for every row of a table only:** rows an index range, a `.filter()` or a `.take()` selects are as
+  likely a queue, so that cron stays global and its reason names the per-tenant row as the other reading.
+- **A comparison made in code after a scan** is not matched (its direction is not read); the reason names the scan.
+- **The suggestions are code that compiles:** the test puts all of the fixture's together and runs codegen and `tsc`.
