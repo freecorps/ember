@@ -252,7 +252,7 @@ The directory decides them (auth-sharding.md §5.2).
 
 ### 6.3 `opts.key`
 
-A key replaces the random id with `sha256(source ‖ key)`, so an app that issues "the same" command twice (two mutations, a mutation re-run after the app's own restore) gets one effect and the first result. A key reused for a different command is answered with the first command's result.
+A key replaces the random id with `sha256(source ‖ key)`, so an app that issues "the same" command twice (two mutations, a mutation re-run after the app's own restore) gets one effect and the first result. A key names one command. Reused for a different one, it is answered with the first command's result if both go to the same Auth shard (always at N = 1). At N > 1 a different command may go to another shard, which has no `seen` entry for it, and it runs there: the same command always goes to the same shard, so the promise above does not depend on this.
 - **A create's `rowId`** also comes from that hash (its tag's bucket too), so both issues name the same row, and a later command in the second mutation that names `rowId` reaches the row the first one created.
 - **A duplicate still pending.** If the table already holds a row with that id, the insert is a no-op that returns the same `{ id, rowId }`. Once the first row has been answered and deleted, the second insert is a new row with the same id, and the Auth side answers it from `seen`.
 - **The window is 31 days.** The key deduplicates only while the Auth side keeps the first command's result in `seen` (§5.2: 31 days after it was written). A re-issue after that is a new command and runs again: an update applies twice, and a create fails with a conflict if its row is still there. An app that needs "once ever" keeps a row of its own.

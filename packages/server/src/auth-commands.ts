@@ -29,7 +29,7 @@ export interface AuthCommandOptions {
   onComplete?: FunctionReference<"mutation", "internal"> | string;
   /**
    * Replaces the random id with `sha256(source ‖ key)` (§6.3): the app's re-issues of "the same" command get one effect
-   * and the first result. **For 31 days only**: the Auth DO forgets a result 31 days after it wrote it, and a re-issue
+   * and the first result. Never reuse a key for a different command. **For 31 days only**: the Auth DO forgets a result 31 days after it wrote it, and a re-issue
    * after that runs again. For a "once ever", keep your own row. At most 128 characters.
    */
   key?: string;

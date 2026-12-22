@@ -218,6 +218,30 @@ describe("from the app shard, every rule of §4.2", () => {
     expect(calls.filter((c, i) => JSON.stringify(c) !== JSON.stringify(calls[i - 1]))).toEqual([[0, undefined, undefined], [1, bid1, undefined], [0, undefined, bid1], [2, bid2, undefined]]);
   });
 
+  it("opts.key: the same command issued again gets the first result, wherever its row is; its key moving changes nothing", async () => {
+    const a = await userOn(1, 0);
+    const [key, other] = [`k-${rnd()}`, `k-${rnd()}`];
+    let applied = 0;
+    cmdHooks.after = () => void applied++;
+    const root: Command = { model: "organization", op: "create", data: { name: "Synthetic org", slug: `cmds-${rnd()}`, createdAt: Date.now() }, key };
+    const keyed: Command = { model: "user", op: "update", where: by("email", a.email), data: { name: "Keyed" }, key: other };
+    const first = await issue([root, keyed]);
+    const results = await settled(first);
+    expect(results).toMatchObject([{ ok: true, result: { id: first[0]!.rowId } }, { ok: true, result: { id: a.id, name: "Keyed" } }]);
+    expect(applied).toBe(1);
+    // The email moves to another shard's user, then the app issues both again.
+    const b = await userOn(2, 3);
+    expect(await until(1, setEmail(a.id, await keyAt("email", 3)))).toMatchObject({ ok: true });
+    expect(await until(2, setEmail(b.id, a.email))).toMatchObject({ ok: true });
+    await active("email", a.email, 2);
+    applied = 0;
+    expect(await issue([root, keyed])).toEqual(first);
+    await vi.waitFor(async () => expect((await resultsOf(first.map((c) => c.id))).map((r) => r.length)).toEqual([2, 2]), { timeout: 10_000, interval: 25 });
+    expect(await resultsOf(first.map((c) => c.id))).toEqual(results.map((r) => [r, r]));
+    expect(applied).toBe(0);
+    expect(await on(2, `SELECT "name" FROM "user" WHERE "id" = ?`, b.id)).toEqual([{ name: "Synthetic" }]);
+  });
+
   it("the lazy entry's hook answers the same shards and the same D(key), and reaches them", async () => {
     const { commands } = shardsCommandsLazy;
     expect(commands.shards).toBe(N);
