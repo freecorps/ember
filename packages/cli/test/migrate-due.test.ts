@@ -6,7 +6,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { nextCronMatch, parseCron, type GenericShards, type GenericTables, type SchemaDefinition } from "@freecorps/ember-server";
+import { nextCronMatch, parseCron, type GenericId, type GenericShards, type GenericTables, type SchemaDefinition } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
@@ -353,7 +353,7 @@ export const sent = internalMutation({ args: {}, handler: (ctx) => void ctx.db.i
         ctx.db.insert("tasks", { state: "leased", leaseExpiresAt: T0 + 2 * HOUR }),
         ctx.db.insert("tasks", { state: "done", leaseExpiresAt: T0 + 5_000 }),
       ], a);
-      const task = (id: string) => t.run((ctx) => ctx.db.get(id) as { state: string; leaseExpiresAt?: number }, a);
+      const task = (id: GenericId<string>) => t.run((ctx) => ctx.db.get(id) as { state: string; leaseExpiresAt?: number }, a);
       await t.advance(64_999);
       expect((await task(ended!)).state).toBe("leased");
       await t.advance(1);
@@ -363,9 +363,13 @@ export const sent = internalMutation({ args: {}, handler: (ctx) => void ctx.db.i
       expect((await task(done!)).state).toBe("done");
 
       // The sweep with I/O: the rows stay leased to the action the handler scheduled, then are sent.
-      const reminder = await t.run((ctx) => ctx.db.insert("reminders", { sent: false, dueAt: t.now() }), a);
-      await t.advance(120_000);
-      expect(await t.run((ctx) => (ctx.db.get(reminder) as { sent: boolean }).sent, a)).toBe(true);
+      const reminder = await t.run((ctx) => ctx.db.insert("reminders", { sent: false, dueAt: t.now() - 120_000 }), a);
+      const sent = () => t.run((ctx) => (ctx.db.get(reminder) as { sent: boolean }).sent, a);
+      expect(await t.due.run()).toBe(1); // The turn alone: the action has not run.
+      expect(t.due.rows()).toMatchObject([{ id: reminder, state: "leased", attempts: 0 }]);
+      expect(await sent()).toBe(false);
+      await t.finishScheduled();
+      expect(await sent()).toBe(true);
       expect(t.due.rows()).toEqual([]);
 
       // The schedule ("0 9 * * *"): each tenant at 9:00 by its own row, once a day, set again from the handler's `now`.
