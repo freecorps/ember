@@ -9,6 +9,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
+import type { BetterAuthOptions } from "better-auth";
 import { APIError } from "better-auth/api";
 import type { SqlLike, TableSpec } from "../ddl.ts";
 import { notRoutable, place, type PlaceKey } from "../routing.ts";
@@ -80,8 +81,6 @@ export interface DirectoryHost {
   specs: readonly TableSpec[];
   /** Asks for the alarm at `at` (or earlier, if one is set earlier). */
   arm(at: number): Promise<void>;
-  /** Email sign-up hides duplicates (`requireEmailVerification` or `autoSignIn: false`): an email conflict is a 403. */
-  genericDuplicates: boolean;
   /**
    * The re-run (#217 c3b, §4.2): inside a transaction, a key written without the request's grant is recorded as a need
    * (the router's `needReservation`) and the answer is the signal to throw; null outside a transaction. Absent: refused.
@@ -318,11 +317,15 @@ export function createDirectory(h: DirectoryHost) {
   const conflict = (kind: string, key: string): APIError => {
     // D-102: a SIWE sign-in that lost its address's race (the address, or the placeholder email made of it) answers the
     // address's conflict, whatever key met it first.
-    const path = (tryGetCurrentAuthEndpointContext() as { path?: string } | undefined)?.path;
+    const endpoint = tryGetCurrentAuthEndpointContext() as { path?: string; context?: { options?: BetterAuthOptions } } | undefined;
+    const path = endpoint?.path;
     if (kind === "email" && path === "/siwe/verify" && /^0x[0-9a-f]{40}@/i.test(key)) kind = "wallet";
     const [status, code, message] = CONFLICTS[kind] ?? ["UNPROCESSABLE_ENTITY", "KEY_ALREADY_EXISTS", `This ${kind} is already taken`];
-    // Sign-up turns a 403 into its generic duplicate answer (`sign-up.mjs`), which hides that the email exists.
-    return new APIError(kind === "email" && h.genericDuplicates ? "FORBIDDEN" : status, { code, message });
+    // Sign-up turns a 403 into its generic duplicate answer (`sign-up.mjs`), which hides that the email exists. Whether
+    // it hides it is read where and when sign-up reads it: a plugin's `init` may have changed it (#497).
+    const email = endpoint?.context?.options?.emailAndPassword;
+    const hidden = !!email?.requireEmailVerification || email?.autoSignIn === false;
+    return new APIError(kind === "email" && hidden ? "FORBIDDEN" : status, { code, message });
   };
 
   /** The refusal of a key D (or this shard) says another row has: the request's conflict, or a command's by its state. */

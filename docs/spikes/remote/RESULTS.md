@@ -25,6 +25,7 @@ Run on 2026-11-04, between 16:35 and 17:20 UTC, against account `<ACCOUNT_ID>`, 
 | R20 | (2026-12-21, #247) **A failed alarm invocation keeps the alarm it set and made durable**, after a throw, a CPU kill and a memory kill: it fires at its time with `retryCount` 0 and **replaces the platform's retry**. Unsynced, a kill loses it (and the marker). The platform retries a failed invocation that set nothing 6 times (delays doubling from ~2 s after a throw, ~6 s after a kill), then drops the alarm. In an alarm turn, marker + `setAlarm` + `sync()` p50 **78 ms** (from a request: meta-only `sync()` 15 ms, with the `setAlarm` 103 ms; the alarm write is the cost), re-fire after a re-arm at `Date.now()` p50 94 ms: **~190 ms per turn** plus handlers. | [`due-alarm-r20.md`](due-alarm-r20.md), `evidence/due-alarm-r20*` | Due indexes' marker + fallback alarm stand (§4.4); one turn ≈ 190 ms + handlers, 10,000 rows at `batch: 100` ≥ 19 s (the alarm floor) + handler time (§4.3). |
 | R21 | (2026-12-22, #247) Due indexes as shipped, deployed with the CLI. **10,000 rows due at once: each delivered once, 100 turns, 19.8 s** (199 ms per turn). Parking, a CPU kill, a job-tied lease and the deploy's arm walk did what the design says. **A memory kill did not: two healthy rows of the killed batch were never delivered.** Explained by R22, not reproduced inside Ember. | `due-shipped-r21.md`, `evidence/due-shipped-r21*` | Due indexes stand for everything but a memory kill. R22 shows that the platform keeps a killed turn's first writes (#493). |
 | R22 | (2026-12-22, #247) **`transactionSync` is not atomic under a kill by the memory limit: the writes made before the kill stay, without the rest, in 300 of 300.** Under a kill by the CPU limit nothing stays: 0 of 150. The same for one level, nested and no `transactionSync`, in an alarm and in a request, with and without `sync()`. No Ember code. | `memory-kill-r22.md`, `evidence/memory-kill-r22*` | A mutation that runs out of memory can leave some of its writes with no version or change record (#493). It fits the state R21 found after its two lost rows. |
+| R23 | (2026-12-22, #493) **A turn can be made to refuse its own half-written commit.** After a memory kill in `transactionSync`, the first write and all rows are there and the last is not: 75 of 75. With a deferred foreign key violated before the first write and satisfied after the last, nothing is left in 120 of 120, which end as `exception` and so miss the plan's counting rule. The asynchronous `storage.transaction()` leaves nothing either: 90 of 90. A bookmark read before the turn restores exactly the state before it: 45 of 45, 0.7 s. No Ember code. | `partial-writes-r23.md`, `evidence/partial-writes-r23*` | Prevent rather than repair: `docs/design/partial-writes.md`, with its cost per operation. |
 
 ---
 
@@ -260,6 +261,16 @@ Full plan and results: [`memory-kill-r22.md`](memory-kill-r22.md). One Worker wi
 - **A caught `RangeError`** rolls back as any thrown error.
 - The table and its index agreed in all 480 repeats: the database is consistent, the data is half a transaction.
 
+## R23: detecting, undoing and refusing a half-written turn (#493)
+
+Full plan and results: [`partial-writes-r23.md`](partial-writes-r23.md). One Worker without Ember, 23 variants, 15 repeats each:
+
+- **Order:** in 75 of 75 memory kills, the first write and every row were found and the last write was not.
+- **A guard** (a deferred foreign key, violated first and satisfied last) left nothing in 120 of 120. The kill then shows as
+  `exception` with a constraint error, not as `exceededMemory`, so these repeats are "too few" by the plan's counting rule.
+- **`storage.transaction(async)`** left nothing in 90 of 90.
+- **A bookmark** read before the turn gave back exactly that state in 45 of 45, in 0.7 s at the median.
+
 ## Implications to fold into PLAN.md
 
 1. **Deploy (§11, §18 R1/R2).**
@@ -293,7 +304,8 @@ Full plan and results: [`memory-kill-r22.md`](memory-kill-r22.md). One Worker wi
 
 (For the 2026-11-04 run. Later runs list their own: R20's in [`due-alarm-r20.md`](due-alarm-r20.md), one Worker and its
 DO namespace; R21's in [`due-shipped-r21.md`](due-shipped-r21.md), one Worker, its two DO namespaces, a queue and a D1
-database; R22's in [`memory-kill-r22.md`](memory-kill-r22.md), one Worker and its DO namespace; all deleted and verified.)
+database; R22's in [`memory-kill-r22.md`](memory-kill-r22.md) and R23's in
+[`partial-writes-r23.md`](partial-writes-r23.md), one Worker and its DO namespace each; all deleted and verified.)
 
 The cleanup script `scripts/cleanup.mjs` wrote its log to `evidence/cleanup.txt`.
 
