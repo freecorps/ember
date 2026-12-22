@@ -290,17 +290,21 @@ export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
     const answered = new Set<number>();
     let gapless = 0;
     let n = 0;
+    /** The failures that count for the stop: a shard still on the older version is waited for, so it says nothing. */
+    let down = 0;
     const armedAtStart = out.shards;
     await paced(queue, rate, async (shard, i) => {
       await ask(shard);
       n++;
+      const f = failed.get(shard);
+      if (f && !f.old) down++;
       answered.add(i);
       while (answered.delete(gapless)) if (gapless++ < left.length) after = left[gapless - 1]!;
       if (n % (rate * REPORT_S) === 0 && n < queue.length) {
         o.log?.(`  due indexes: ${n} of ${queue.length} shards asked${failed.size ? `, ${failed.size} not armed` : ""}`);
         save();
       }
-      if (n < ALL_FAILED || out.shards > armedAtStart || [...failed.values()].some((f) => f.old)) return true;
+      if (down < ALL_FAILED || out.shards > armedAtStart) return true;
       out.stopped ??= `none of the first ${n} shards asked was armed`;
       return false;
     }, { sleep, now });
@@ -429,6 +433,11 @@ export async function dueArmCommand(o: DueArmCommand): Promise<DueArmReport | nu
   const [row] = await o.exec("SELECT version_id FROM environments WHERE project = ? AND env = ?", o.project, o.env);
   const versionId = typeof row?.version_id === "string" ? row.version_id : null;
   const deployed = (await dueArmShard(o.target, "global:main")).bindings;
+  const r = o.resume ? await armedBefore(o) : null;
+  // The record holds for the version Cloudflare serves, so `global:main` answering without one of its bindings is still
+  // on the version before: what it lists would read as "nothing to resume".
+  const missing = [...(r?.armed ?? []), ...(r?.walk?.bindings ?? [])].filter((b) => !deployed.includes(b));
+  if (missing.length) throw new Error(`global:main still answers from the version before the last deploy (without ${missing.join(", ")}): run the command again in a minute`);
   if (!deployed.length) {
     o.log("  due indexes: the deployed schema has no .due() index");
     return null;
@@ -436,7 +445,6 @@ export async function dueArmCommand(o: DueArmCommand): Promise<DueArmReport | nu
   let had: Pick<DueRecord, "armed" | "walk"> = { armed: [], walk: null };
   let bindings = deployed;
   if (o.resume) {
-    const r = await armedBefore(o);
     if (r) had = keptFor(r, deployed);
     bindings = deployed.filter((b) => !had.armed.includes(b));
     if (!bindings.length) {

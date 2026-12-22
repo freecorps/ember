@@ -345,6 +345,28 @@ describe("ember deploy: the arm walk", () => {
     expect(w.armed()).toEqual([A]);
   });
 
+  it("the stop counts the shards that failed, not those still on the older version, which are asked again", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(1_000));
+    // One shard on the older version does not keep a walk going whose every other shard fails.
+    w.live.others = () => REFUSED;
+    w.live.fail["room:003"] = () => ({ bindings: [] });
+    expect((await w.run(p, [A])).dueArm).toMatchObject({ report: { stopped: expect.stringMatching(/^none of the first 1\d\d shards asked was armed$/) as string } });
+    expect(w.live.asked.length).toBeLessThanOrEqual(1 + 151);
+
+    // A version that takes its time to reach the shards: every one is asked, and again once they have it.
+    const slow = world();
+    const q = repo();
+    await slow.run(q, []);
+    slow.shards(rooms(300));
+    let old = 300;
+    slow.live.others = () => (old-- > 0 ? { bindings: [] } : {});
+    expect((await slow.run(q, [A])).dueArm).toMatchObject({ report: { shards: 301, failed: [] } });
+    expect(slow.armed()).toEqual([A]);
+  });
+
   it("walks after --wait, also when the wait timed out", async () => {
     const w = world();
     const p = repo();
@@ -567,6 +589,23 @@ describe("ember due arm", () => {
     w.outside("elsewhere");
     await w.command({ resume: true });
     expect(w.live.asked).toEqual(["global:main", "global:main", ...rooms(4)]);
+  });
+
+  it("--resume while global:main still answers from the version before says so, instead of nothing to resume", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, [A]);
+    w.shards(rooms(2));
+    w.live.fail["room:001"] = unauthorized;
+    await expect(w.command({ rate: 1 })).rejects.toThrow(/unauthorized/);
+    const before = w.record();
+    w.live.fail = {};
+    w.live.stale = 1;
+    await expect(w.command({ resume: true })).rejects.toThrow(/still answers from the version before the last deploy \(without sessions/);
+    expect(w.live.asked).toEqual(["global:main"]);
+    expect(w.record()).toEqual(before);
+    expect(await w.command({ resume: true })).toMatchObject({ failed: [] });
+    expect(w.armed()).toEqual([A]);
   });
 
   it("gives up when the deployed version never answers", async () => {
