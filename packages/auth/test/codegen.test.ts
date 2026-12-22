@@ -227,7 +227,7 @@ describe("organization replication (PLAN §22 L3)", () => {
     });
     expect(authReplicaSpec(withField)!.tables[0]!.fields.map((f) => f.name)).toContain("plan");
     expect(authReplicaSpec(withField)!.version).not.toBe(spec.version);
-    expect(authReplicaTables(withOrgs())[0]).toEqual({ name: "auth:organization", source: "auth", idType: "string", fields: expect.any(Array), indexes: expect.any(Array) });
+    expect(authReplicaTables(withOrgs())[0]).toEqual({ name: "auth:organization", source: "auth", shardKind: "org", idType: "string", fields: expect.any(Array), indexes: expect.any(Array) });
     expect(() => authReplicaSpec(defineAuth({ ember: { replicate: { organization: true } } }))).toThrow(/organization\(\) plugin/);
     expect(() => authReplicaSpec(withOrgs({ organization: { shard: "global" } }))).toThrow(/shard kind/);
   });

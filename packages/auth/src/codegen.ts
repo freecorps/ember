@@ -406,5 +406,7 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
 }
 
 /** The replica tables alone (`emberTest({ replicas })`, `createEmberWorker({ replicas })`). */
-export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) =>
-  (authReplicaSpec(config, o)?.tables ?? []).map(({ name, source, idType, fields, indexes }) => ({ name, source, idType, fields, indexes }));
+export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) => {
+  const spec = authReplicaSpec(config, o);
+  return (spec?.tables ?? []).map(({ name, source, idType, fields, indexes }) => ({ name, source, shardKind: spec!.shardKind, idType, fields, indexes }));
+};

@@ -649,6 +649,7 @@ const MAYBE_LOSSY = /[\u0000\ufffd]/;
 
 class EngineImpl implements Engine {
   readonly manifest: SchemaManifest;
+  private readonly replicaKinds: Readonly<Record<string, string>>;
   private readonly privateSql: PrivateSql | undefined;
   private readonly kinds: ReadonlyMap<string, IndexKind>;
   private readonly driver: SqlDriver;
@@ -715,6 +716,7 @@ class EngineImpl implements Engine {
 
   constructor(o: CreateEngineOptions) {
     this.manifest = o.schema.manifest;
+    this.replicaKinds = o.schema.replicaKinds ?? {};
     this.privateSql = o.schema.privateSql;
     this.kinds = o.schema.indexKinds;
     this.driver = o.driver;
@@ -1834,8 +1836,9 @@ class EngineImpl implements Engine {
     if (user || db.replicaStatus(AUTH_USER_TABLE).state === "ready") return user;
     // No row, and no complete copy: "not a member" and "not here yet" would look the same.
     const me = this.shardName();
-    if (me === undefined || me === REPLICATED_SOURCE) {
-      throw new EmberError("WrongShard", `ctx.auth.user() reads the copy of Better Auth's users that an organization's shard has, and ${me ?? "this shard"} has none: run the function there (shard: { org: fromAuth("org") }), or use ctx.auth.getUserIdentity()`);
+    const kind = this.replicaKinds[AUTH_USER_TABLE];
+    if (me === undefined || me === null || me === REPLICATED_SOURCE || (kind !== undefined && shardKindOf(me) !== kind)) {
+      throw new EmberError("WrongShard", `ctx.auth.user() reads the copy of Better Auth's users that an organization's shard has, and ${me ?? "this shard"} has none: run the function there (shard: { ${kind ?? "org"}: fromAuth("org") }), or use ctx.auth.getUserIdentity()`);
     }
     throw new EmberError("Unavailable", `ctx.auth.user(): the copy of Better Auth's users has not reached ${me} yet (only an organization's shard gets one): try again`);
   }

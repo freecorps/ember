@@ -382,6 +382,22 @@ describe("ctx.auth.user()", () => {
     expect(code(() => plain.runQuery("t:me", {}, as("u1")))).toBe("InvalidFunction");
   });
 
+  test("a shard of a kind that never gets the copy is the wrong shard; one that does, before the first copy, is not ready yet", () => {
+    const at = (shard: string, shardKind: string | undefined) => {
+      const e = createEngine({ schema: withReplicas(base, [{ ...member, shardKind }, { ...user, shardKind }]), functions: app, driver: createNodeSqliteDriver(), shardName: () => shard });
+      e.migrate();
+      return code(() => e.runQuery("t:me", {}, as("u1")));
+    };
+    expect(at("user:u1", "org")).toBe("WrongShard");
+    expect(at("org:acme", "org")).toBe("Unavailable");
+    expect(at("org:acme", "workspace")).toBe("WrongShard");
+    expect(at("workspace:acme", "workspace")).toBe("Unavailable");
+    // A Worker built by an older ember-auth does not say the kind.
+    expect(at("user:u1", undefined)).toBe("Unavailable");
+    // The kind is not part of the schema: naming it changes no deployed app's version.
+    expect(withReplicas(base, [{ ...user, shardKind: "org" }]).manifest).toEqual(withReplicas(base, [user]).manifest);
+  });
+
   test("refuses a component's function, which has no table of the app's", () => {
     const c = defineComponent({ name: "c", schema: defineSchema({ tables: { rows: defineTable({ n: v.number() }) } }), functions: { lib: { me } } });
     const { schema: all, functions } = composeApp({ schema, functions: { t: { me } }, app: defineApp().use(c) });

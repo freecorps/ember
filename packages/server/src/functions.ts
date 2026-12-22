@@ -147,7 +147,7 @@ export interface Auth<Claims = AnyClaims, User = Record<string, unknown>> {
    * The caller's Better Auth user, from this shard's copy (`auth:user`, `ember.replicate.organization` in
    * ember/auth.config.ts): the row `ctx.db.query("auth:user")` has, by its `id`. Null when nobody is signed in, or when
    * the caller is not in the organization this shard belongs to. Throws where there is no copy to answer from: in
-   * `global:main` (`WrongShard`), in a shard its first copy has not reached (`Unavailable`), in an app that copies none.
+   * `global:main` and any kind that gets none (`WrongShard`), in a shard its first copy has not reached (`Unavailable`), in an app that copies none.
    */
   user(): User | null;
 }
