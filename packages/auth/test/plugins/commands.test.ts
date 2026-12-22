@@ -660,7 +660,8 @@ describe("what no source may do, checked in the Auth DO itself (whose rows a sou
       set({ token: "t" }),
       set({ userId: "other" }),
     ]);
-    expect(out.map(codeOf)).toEqual(out.map(() => "CommandRefused"));
+    // Teams are off in this config, so `activeTeamId` is no field (with teams: commands-tenant.test.ts).
+    expect(out.map(codeOf)).toEqual(["CommandRefused", "CommandRefused", "ValidationError", "ValidationError", "CommandRefused", "CommandRefused"]);
     expect(await onAuth(`SELECT * FROM "session" WHERE "userId" = ?`, user.id)).toEqual([s]);
     expect(await apply([set({ activeOrganizationId: null }), wire({ model: "session", op: "delete", where })])).toMatchObject([{ ok: true }, { ok: true }]);
     expect(await onAuth(`SELECT * FROM "session" WHERE "userId" = ?`, user.id)).toEqual([]);
