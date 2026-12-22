@@ -265,6 +265,7 @@ export class Analysis {
   readonly findings: Finding[] = [];
   /** The finding `reportBlocked` made for each candidate that stays async (for the root-cause report). */
   readonly findingOf = new Map<Candidate, Finding>();
+  private readonly nodeOf = new WeakMap<Finding, ts.Node>();
   /**
    * Report only (roots.ts): classify without asking the checker for the type of an expression, which would type-check
    * function bodies the fixed point never needed (memory). `byDeclaration` reads the declared annotation instead.
@@ -540,7 +541,19 @@ export class Analysis {
     return `${this.rel(n.getSourceFile().fileName)}:${this.line(n)}`;
   }
   find(n: ts.Node, severity: Severity, code: string, message: string): void {
-    this.findings.push({ file: this.rel(n.getSourceFile().fileName), line: this.line(n), severity, code, message });
+    const f: Finding = { file: this.rel(n.getSourceFile().fileName), line: this.line(n), severity, code, message };
+    this.findings.push(f);
+    this.nodeOf.set(f, n);
+  }
+  /** Drops the findings about code the output only has in a comment: inside a key of `gone` and outside its value. */
+  forget(gone: ReadonlyMap<ts.Node, ts.Node | undefined>): void {
+    if (!gone.size) return;
+    const inside = (n: ts.Node, of: ts.Node) => n.getSourceFile() === of.getSourceFile() && n.pos >= of.pos && n.end <= of.end;
+    const stays = (f: Finding) => {
+      const n = this.nodeOf.get(f);
+      return !n || ![...gone].some(([node, kept]) => inside(n, node) && !(kept && inside(n, kept)));
+    };
+    this.findings.splice(0, this.findings.length, ...this.findings.filter(stays));
   }
 
   /** Finds every candidate, binds ctx roots and settles the fixed point. */

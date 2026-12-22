@@ -17,6 +17,7 @@ import type { ObjectShape, Shape } from "@freecorps/ember-values";
 import type { AuthTableDescriptor } from "@freecorps/ember-auth";
 import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
+import { notMigratedWarning } from "../not-migrated.ts";
 import { authModeOf, dueRuntimeProblem, loadProjectCode, runtimeDueIndexes, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
@@ -195,6 +196,9 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const auth = await authManifest(project, loaded, Object.keys(manifest.schema.tables), warnings).catch((e) => explainAuthTodos(loaded.authTodos ?? [], () => { throw e; }));
   // What ember/auth.config.ts is missing (`todo()`): the types are made from the rest, and a deploy refuses.
   for (const t of loaded.authTodos ?? []) (opts.strict ? errors : warnings).push(authTodoWarning(t));
+  // Builders `ember migrate convex` left refusing every call: a warning in strict mode too, since they let nobody in.
+  const refusing = notMigratedWarning(loaded.modules);
+  if (refusing) warnings.push(refusing);
   if (auth) manifest.auth = auth;
   // Triggers may watch replica tables too (their changes fire them): checked once those are known.
   const replicaNames = auth?.mode === "local" ? (auth.replicas ?? []).map((r) => r.name) : [];

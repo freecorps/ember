@@ -14,7 +14,7 @@ import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvex
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { renderReport } from "./report.ts";
 import { rootReport, type RootReport } from "./roots.ts";
-import { FileRewriter, type ErrorSite, type MigrationState } from "./rewrite.ts";
+import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
 export type { CronClass, CronReport, CronSuggestion } from "./crons.ts";
@@ -55,6 +55,8 @@ export interface MigrateResult {
   findings: Finding[];
   errors: ErrorSite[];
   triggers: Array<{ module: string; name: string; table: string }>;
+  /** The convex-helpers builders not converted, each refusing every call, with the functions behind it (builders.ts). */
+  refused: RefusedBuilder[];
   /** Functions made synchronous / that stay async, by role. */
   sync: { converted: number; handlers: number; helpers: number; blocked: number };
   /** Files written (absolute), empty on a dry run. */
@@ -159,8 +161,9 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
 
   const taken = new Set(all.map((f) => f.replace(CODE, "")));
   const errorsModule = taken.has("errors") ? (taken.has("emberErrors") ? "_emberErrors" : "emberErrors") : "errors";
-  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [] };
+  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [] };
   const outputs = new Map<string, string>();
+  const dropped: Map<ts.Node, ts.Node | undefined> = new Map();
 
   for (const [file, f] of abs) {
     const sf = program.getSourceFile(file);
@@ -180,8 +183,10 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     }
     files.push({ file: f, status: text === null ? "unchanged" : "converted", changes: Object.fromEntries(rw.counts) });
     if (text !== null) outputs.set(f, text);
+    for (const [node, kept] of rw.dropped) dropped.set(node, kept);
   }
   a.reportBlocked();
+  a.forget(dropped);
   if (options.inPlace && existsSync(join(src, "_generated"))) {
     a.findings.push({ file: "_generated", line: 1, severity: "review", code: "generated-dir", message: "the Convex _generated/ folder is still here: delete it before `ember codegen` (Ember writes its own)" });
   }
@@ -259,6 +264,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     findings,
     errors,
     triggers: st.triggers,
+    refused: st.refused,
     sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
     written,
     outputs: Object.fromEntries([...outputs].sort(([x], [y]) => x.localeCompare(y))),

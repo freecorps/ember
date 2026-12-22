@@ -1,6 +1,6 @@
 # Transaction state, converted builders and merged streams (#240)
 
-Status: **proposed.** Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
+Status: **accepted**, with the answers in §5. A1 is implemented; A2, B and C are not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
 (`c556b7ab`) or read in convex-helpers' source.
 
 Many Convex apps build their own `mutation` with convex-helpers: `customMutation` for the permission check, `Triggers.wrapDB` for
@@ -22,9 +22,9 @@ for the conversions. D is three names: `IndexRange` joins `SAME_NAME`; `Expressi
 
 ## 2. A: the builders
 
-### What happens today (checked by running the codemod)
+### What happened before A1 (checked by running the codemod)
 
-| Source | Today | Effect |
+| Source | Output | Effect |
 | --- | --- | --- |
 | Inline `{ args, input }` whose `input` returns `onSuccess` | `.use()` without `onSuccess`; the review item does not say so | The hook never runs |
 | `input: (ctx, args, extra = {})` that checks `extra.role` | `extra` is never passed; the call's `role: "admin"` is ignored | **The check is skipped: fails open** |
@@ -38,22 +38,28 @@ for the conversions. D is three names: `IndexRange` joins `SAME_NAME`; `Expressi
 that refuses:
 
 ```ts
-// TODO(ember-migrate): custom-builder: `input` returns `args` (see report.md)
-export const orgMutation = mutation.use(() => {
-  throw new Error("orgMutation is not migrated: see ember-migrate's report");
-});
+// TODO(ember-migrate): orgMutation refuses every call until it is ported: `input` returns `onSuccess`: return it from the middleware. It was:
+//   customMutation(mutation, { args: { org: v.id("orgs") }, input: async (ctx, { org }) => ... })
+export const orgMutation = mutation.use({ args: { org: v.id("orgs") }, handler: notMigrated<{ member: Doc<"members"> }>("orgMutation") });
 ```
 
-- Its functions still register, so codegen goes on, but every call throws before the handler. No public function loses its check.
-- The original source stays in a comment above it. The item is `manual`, names each part that stopped the conversion, what
-  replaces it, and the functions built with it.
-- `.use()` runs after argument validation, so a caller may see `ValidationError` before the refusal. No app code has run.
-- The builder's ctx additions keep their declared types where the codemod can print them, else `unknown`. A stub adds type errors
-  only where a handler used those fields.
-- `--check` prints the number of refusing builders and of the functions behind them.
+- `notMigrated` is part of `@freecorps/ember-server`. The engine sees it in the chain when a function is defined: the function is registered, and every
+  call throws `InvalidFunction` after argument validation. No other middleware, `authorize` or handler of it runs, whatever its place in the chain.
+- Its functions still register, so codegen goes on. The builder's inline `args` stay, and so do the function's. An argument whose validator is not
+  one of Ember's (zod) is left out.
+- The original source stays in the comment. The item is `manual`, names each part that stopped the conversion, what replaces it, and
+  the functions built with it. Nothing else is reported about code that is only in the comment.
+- The builder's ctx additions keep their types where the codemod can print them, else `unknown`. A stub adds type errors only where a
+  handler used those fields.
+- **It is not silent.** `ember codegen`, `ember dev` and `ember deploy` print one warning with the number of refusing builders and of the functions
+  behind them. The report has a row for them, and `--check` prints it. The deploy goes on: a missing auth option (`todo()`, #238) can let
+  someone in, a stub cannot. A `--prebuilt` deploy runs no codegen, so it does not print it.
 
-An acceptance test runs every shape of this section and calls the output: each function either behaves as the original or
-throws. A property test removes or alters one part of a builder at random and asserts the same.
+A builder is also a stub when what it adds to `ctx` cannot be read: a type that may hide a `db` (`any`, `object`, a `Record`), or an `input` that
+changes the `ctx` object it was given, directly or through a function it calls.
+
+The tests run every shape of this section and call the output, signed in and not: each function either behaves as the original or
+refuses. A property test does the same over 160 random builders (form, place of the check, `args`, `onSuccess`, way of returning, stacking).
 
 ### What converts (A2)
 
@@ -69,7 +75,7 @@ Inline object or named `const`, in the same file or imported from another conver
 | `customMutation(customA, B)`: a wrapper on a wrapper | `a.use(B)`. Order is the same: A's `input`, then B's |
 | `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Other fields added in the same place stay |
 | `ctx.innerDb` reads | `ctx.db`, synchronous. `innerDb` joins the names the codemod knows as the database |
-| `ctx.innerDb` writes | See "`innerDb` writes" below |
+| `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below. With B, which has the engine side |
 | `returns` | Unchanged |
 
 Differences that remain, each a `review` item on the builder that has it:
@@ -83,7 +89,7 @@ Differences that remain, each a `review` item on the builder that has it:
 
 | Shape | Why | What the item names |
 | --- | --- | --- |
-| Non-empty returned `args` | Ember has no way to change the handler's args | Return them in `ctx`. Decision 1 |
+| Non-empty returned `args` | Ember has no way to change the handler's args | Return them in `ctx` |
 | Two or more `onSuccess` in one chain | convex-helpers runs the last wrapper's first, Ember the first's | One `onSuccess`, or a slot with `order` (B) |
 | Any other `db` override (`wrapDatabaseReader`, `wrapDatabaseWriter`, own code) | Async wrapper over a synchronous `db`; dropping it drops row-level rules | `authorize`, or checks in `.use()` |
 | `zCustom*`, `skipConvexValidation` | Zod parses, and may be the only validation | `v` validators with refinements |
@@ -108,10 +114,35 @@ read `undefined`, until it is rewritten. With B, the builder puts the value in a
 
 ### `innerDb` writes
 
-In convex-helpers these writes skip the triggers. **I recommend no API for that.** Ember's rule is that every write fires them, and the
-audit component's log depends on it. So: when the target table has no trigger, the write becomes `ctx.db`, with the same behaviour.
-When it has one, or the table is not known, the code is replaced by a `throw` and a manual item naming the trigger. The usual fix is
-for the trigger to return early when the fields it cares about did not change.
+In convex-helpers a trigger's ctx has two databases: `ctx.db` fires triggers, `ctx.innerDb` does not. In Ember the choice belongs to **the
+trigger, not the write**, so no write can hide from the audit log:
+
+```ts
+export default defineTriggers({
+  items: [trigger(refreshTotals, { nested: false }), auditTriggers.items],   // refreshTotals does not run for writes made by triggers
+});
+```
+
+A trigger with `nested: false` is not queued for a write that a trigger makes through its own ctx. Every other trigger of the table is,
+`auditTriggers` included. This is an engine change and ships with B.
+
+| Checked | Result |
+| --- | --- |
+| Several triggers on one table | Holds. The queue has one entry per trigger and change, so each is skipped alone |
+| Order | Holds. Both queues are FIFO. A skipped trigger never enters, and in convex-helpers an `innerDb` write never enters either |
+| Nested `ctx.runMutation` from a trigger | **Does not hold if the engine asks "is the queue draining?"** The nested mutation runs while it drains, and in convex-helpers its writes do fire triggers. So the mark is on the trigger ctx's own writer: the nested mutation has another one, and fires them |
+| A helper that takes the database, `refresh({ db: ctx.innerDb, scheduler: ctx.scheduler }, id)` | Holds. It writes through the trigger's writer; called from a handler, it writes through the handler's |
+| A flush (§3), a job a trigger scheduled | Not writes by a trigger: they fire everything |
+
+The codemod decides per table, over the writes the app's triggers make, those in helpers they call included:
+
+| The triggers' writes to table `t` | Becomes |
+| --- | --- |
+| All through `innerDb` | `ctx.db`, and `nested: false` on each of the app's triggers of `t` |
+| All through the wrapped `ctx.db`, or `t` has no trigger | `ctx.db`, no flag |
+| Some of each | Manual item naming the calls |
+| Table not known | Counts as a write to every table with triggers |
+| `innerDb` in a flush or a handler, on a table with triggers | Manual item naming the call |
 
 ## 3. B: `defineTxnState`
 
@@ -156,8 +187,8 @@ flush by `order`, then by name.
   touched inside it may now describe writes that did not happen, and the engine cannot undo changes to an arbitrary object. The next
   `get` or flush of that slot throws `TxnStateRolledBack`. A slot not touched inside it is unaffected.
 - **A flush that touches its own slot, or one of a later order**, is allowed. Its own slot starts a new round with a new `create()`.
-- **A flush that touches a slot already flushed** (an earlier order) throws `TxnStateFlushed`, naming both. #240 asks for this in dev only.
-  I recommend always: in production the alternative is a silently lost index update.
+- **A flush that touches a slot already flushed** (an earlier order) throws `TxnStateFlushed`, naming both, in production too: the alternative there is a
+  silently lost index update.
 
 ### Codemod mapping
 
@@ -165,6 +196,19 @@ An object made in the builder's `input`, put on `ctx`, filled by triggers and wr
 creation needs nothing from `ctx` and `onSuccess` calls one function on it. Several become slots with `order` 1, 2, 3 in the order
 `onSuccess` flushes them. Reads of `ctx.<name>` become `ctx.txn.get(<name>)`. A condition between flushes, or a flush that uses the
 mutation's `args` or `result`, is manual. The builder is then a stub, by A1's rule.
+
+The accumulators may also be one literal record, with a loop over it:
+
+```ts
+const RUNS = { search: accumulator({ create, flush, pending }), totals: accumulator({ create, flush, pending }) };   // accumulator: identity
+const start = () => Object.fromEntries(Object.keys(RUNS).map((k) => [k, RUNS[k].create()]));
+// input: ctx = triggers.wrapDB({ ...ctx, ...start() }); onSuccess: a helper that flushes RUNS[k] for each key, in the record's order
+```
+
+Each key becomes a slot, with `order` its place in the record. The codemod recognizes the record of `{ create, flush }` (through an identity helper or
+not), the function that creates one of each, spread into the ctx given to `wrapDB`, and the loop in `onSuccess`. The app's own "gained work after its
+flush" check goes away: `TxnStateFlushed` is that check. Triggers that read `ctx.search` and hand it to a helper read `ctx.txn.get(search)`.
+If the loop cannot be proven to flush each key once and in order, the builder is a stub and its item says to write the slots by hand.
 
 ## 4. C: `mergeStreams`
 
@@ -193,19 +237,15 @@ const page = mergeStreams([
 Acceptance: 3 ranges paginated under random concurrent inserts and deletes against an oracle, with no gap and no duplicate; the same
 under pinned `endCursor`; one reactive test over a WebSocket; the rows-read bound asserted from the usage counters.
 
-## 5. Decisions needed
+## 5. Decisions
 
-1. **Non-empty returned `args`.** The public corpus has none. *Recommend manual.* If the reference app has them, a later
-   `args` in the middleware's result is about 40 lines and typed. Does it?
-2. **A1 as its own PR, with an independent review.** *Recommend yes.*
-3. **Unconverted builders refuse at run time and codegen goes on**, instead of failing codegen. *Recommend this*: the app can be typed and
-   tested in part, and no call gets past a stub. The report and `--check` give their number; the deploy does not look for them. If you
-   want it to refuse them, as it refuses an auth option left as `todo()` (#238), it is the same marker technique.
-4. **`innerDb` writes: no way to skip triggers.** *Recommend yes*, for the audit log.
-5. **`TxnStateFlushed` in production too.** *Recommend yes.*
-6. **Slots for components: not in v1.** *Recommend yes.* Nothing in the corpus needs them.
-7. **Order of slices after A: B, then C.** *Recommend B first*: the builder's accumulators gate about 150 files, the streams 2 modules.
-8. **A bug found on the way, outside #240.** A mutation handler that returns a Promise is refused with `AsyncHandler` and rolled back, but
-   what follows its first `await` still runs, and `ctx.db.insert` there **is kept**: outside the transaction, with no version and no change
-   record (checked on the engine over Node's SQLite, not on workerd). Half-migrated handlers are the ones that do this. *Recommend its
-   own issue and a small fix before A2*: the ctx's writers refuse once the mutation has ended.
+| # | Question | Answer |
+| --- | --- | --- |
+| 1 | Non-empty returned `args` | Manual. The reference app always returns a literal `{}` |
+| 2 | A1 as its own PR, with an independent review | Yes |
+| 3 | Unconverted builders refuse at run time and codegen goes on | Yes, with one warning in codegen and in the deploy |
+| 4 | `innerDb` writes | The trigger's choice, `nested: false` (§2). No write skips the triggers of others |
+| 5 | `TxnStateFlushed` in production too | Yes, always |
+| 6 | Slots for components | Not in v1 |
+| 7 | Order of slices after A | B, then C |
+| 8 | A mutation handler that returned a Promise kept writing after its transaction | Fixed on its own (#518) |
