@@ -382,7 +382,30 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(40); // level 40: `due`, `due/parked`, `due/retry` (#247)
+    expect(caps.level).toBe(41); // level 41: `partial-write/accept` (#493)
     expect(caps.features).toContain("replicas/publish");
   });
+});
+
+it("a half-saved transaction of global:main accepted by an operator starts a new lineage, so every target reloads (#493)", async () => {
+  expect((await write("t:putRate", { base: "EUR" })).ok).toBe(true);
+  await settled();
+  const before = await head();
+  await runInDurableObject(gm(), async (_i: Shard, s) => {
+    // A row the log never told anyone about, and the mark of the transaction it came from.
+    s.storage.sql.exec("DELETE FROM rates");
+    s.storage.sql.exec("INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1");
+    s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
+    await s.storage.sync();
+  });
+  await evictDurableObject(gm());
+  expect((await gm().status("global:main")).migrationError).toMatchObject({ code: "PartialWrite" });
+  expect(await gm().acceptPartialWrite("global:main", "ada")).toMatchObject({ ok: true });
+  await gm().restoreAbort().catch(() => undefined);
+  source = env.SHARD.get(gm().id); // the abort breaks the stub that saw it
+  await expect.poll(() => gm().status("global:main").then((s) => s.migrationError, () => "restarting")).toBeNull();
+  await settled();
+  const after = await head();
+  expect(after.tl[0]).toBeGreaterThan(before.tl[0]);
+  expect(Object.values(after.groups).map((g) => g.snap.rows)).toEqual([0]);
 });

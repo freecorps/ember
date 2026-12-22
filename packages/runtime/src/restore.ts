@@ -39,6 +39,7 @@
 // completes it (finish, abort again if needed) if the Worker request dies between prepare and finish. A restore is
 // never reported as done before finish confirmed it applied.
 
+import { isAcceptedBy, type AcceptAnswer, type AcceptResult } from "./accept.ts";
 import type { InboxMarks } from "./auth-inbox.ts";
 import { stringify } from "./wire.ts";
 import { READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
@@ -159,6 +160,16 @@ export interface RestoreRpc {
   restorePrepare(shard: string, bookmark: string, label: string, opts?: { discardNewer?: boolean }): Promise<RestorePrepared>;
   restoreAbort(): Promise<void>;
   restoreFinish(shard: string, info: RestoreFinishInfo): Promise<{ version: number; epoch: string; schemaVersion: string | null }>;
+  acceptPartialWrite(shard: string, by: string): Promise<AcceptAnswer>;
+  status(shard: string): Promise<{ ready: boolean; migrationError: { code: string; message: string } | null }>;
+}
+
+/** `POST /api/_ember/partial-write/accept`. */
+export interface AcceptResponse extends AcceptResult {
+  ok: true;
+  shard: string;
+  /** Why the restarted shard still refuses work, if it does: the deployed schema, or another state of its storage. */
+  refused: { code: string; message: string } | null;
 }
 
 /** The System DO's restore journal, as the Worker uses it. */
@@ -168,6 +179,35 @@ export interface RestoreJournal {
 
 const reply = (body: unknown, status = 200) => new Response(stringify(body), { status, headers: { "content-type": "application/json" } });
 const fail = (status: number, code: string, message: string) => reply({ ok: false, error: { code, message } }, status);
+
+/**
+ * `POST /api/_ember/partial-write/accept { shard, by }`: the data a half-saved transaction left stays as it is (accept.ts).
+ * 409 on a shard that is not stopped by one, or that only a restore can bring back.
+ */
+async function handleAccept(request: Request, stub: (shard: string) => RestoreRpc, validShard: (s: string) => boolean): Promise<Response> {
+  if (request.method !== "POST") return fail(405, "method_not_allowed", "use POST");
+  const body = (await request.json().catch(() => null)) as { shard?: unknown; by?: unknown } | null;
+  const shard = typeof body?.shard === "string" ? body.shard : "";
+  if (!validShard(shard)) return fail(400, "bad_shard", `invalid shard ${JSON.stringify(body?.shard)}`);
+  if (!isAcceptedBy(body?.by)) return fail(400, "bad_request", "by must say who accepts the data: 1 to 200 characters on one line");
+  const r = await stub(shard).acceptPartialWrite(shard, body.by.trim());
+  if (!r.ok) return fail(409, r.code, r.message);
+  // Accepted and durable. The object restarts to run again (the call fails by design); its first calls may still meet the
+  // instance that is going away.
+  await stub(shard).restoreAbort().catch(() => undefined);
+  let last: unknown;
+  for (let i = 0; i < 6; i++) {
+    try {
+      const { migrationError } = await stub(shard).status(shard);
+      const refused = migrationError && { code: migrationError.code, message: migrationError.message };
+      return reply({ ok: true, shard, ...r.value, refused } satisfies AcceptResponse);
+    } catch (e) {
+      last = e;
+      await new Promise((done) => setTimeout(done, 100 * 2 ** i));
+    }
+  }
+  return fail(500, "restart_unconfirmed", `the data of ${shard} was accepted, but the shard did not answer after its restart (${(last as Error)?.message ?? String(last)}): look at GET /api/_ember/status`);
+}
 
 /**
  * `GET /api/_ember/bookmarks?shard=` (list), `POST /api/_ember/bookmark {shard, label?}` (record now) and
@@ -189,6 +229,7 @@ export async function handleRestoreRequest(
     if (!validShard(shard)) return fail(400, "bad_shard", `invalid shard ${JSON.stringify(shard)}`);
     return reply({ ok: true, shard, now: Date.now(), retentionMs: PITR_RETENTION_MS, bookmarks: await stub(shard).bookmarks(shard) });
   }
+  if (path === "/api/_ember/partial-write/accept") return handleAccept(request, stub, validShard);
   if (path !== "/api/_ember/bookmark" && path !== "/api/_ember/restore") return null;
   if (request.method !== "POST") return fail(405, "method_not_allowed", "use POST");
   let body: { shard?: unknown; bookmark?: unknown; label?: unknown; discardNewer?: unknown };

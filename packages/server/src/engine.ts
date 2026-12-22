@@ -7,7 +7,7 @@ import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggre
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
-import { STORAGE_FORMAT_CONVERTED, STORAGE_FORMAT_SUPPORTED, storageConverted } from "./storage.ts";
+import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { EmberError, errorInfo, type WireError } from "./errors.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
@@ -511,26 +511,6 @@ function storageFromSnapshot(snap: BootSnapshot, table: string): TableStorage {
   const t = snap.objects.get(table);
   if (!t || t.type !== "table") return CLASSIC_STORAGE;
   return storageOfSql(t.sql, snap.objects.get(legacyIdIndex(table))?.type === "index");
-}
-
-/**
- * The storage marker was written by a newer runtime (a format greater than STORAGE_FORMAT_SUPPORTED, or one this
- * runtime cannot read as a number): this runtime may misread the data, and converting would overwrite the marker.
- * Compared as numbers.
- */
-function storageAhead(stored: string | undefined): boolean {
-  if (stored === undefined) return false;
-  const n = /^\d+$/.test(stored) ? Number(stored) : NaN;
-  return !(n <= Number(STORAGE_FORMAT_SUPPORTED));
-}
-
-function storageTooNew(stored: string): EmberError {
-  return new EmberError(
-    "StorageFormatTooNew",
-    `This shard was written by a newer Ember runtime (storage format ${stored}; this runtime understands up to ${STORAGE_FORMAT_SUPPORTED}). ` +
-      `Nothing was changed: deploy the newer runtime again, or restore the shard to before that deploy (ember restore --to deploy:<version>).`,
-    { stored, supported: STORAGE_FORMAT_SUPPORTED },
-  );
 }
 
 /** An item of a group-committed batch failed: its first pass is rolled back (runMutationBatch, commitMutationBatch). */

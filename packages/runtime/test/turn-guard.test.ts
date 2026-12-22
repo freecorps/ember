@@ -468,3 +468,105 @@ it("a file operation of global:main that fails after its arm keeps the broadcast
   });
   expect(out).toEqual(["after the arm", true]);
 });
+
+describe("the data a half-saved transaction left is accepted (src/accept.ts)", () => {
+  const OPEN = "INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1";
+  /** The guard failed to stop a commit: the mark is stored. */
+  const stop = async (shard: string) => {
+    await inside(shard, async (_i, s) => {
+      s.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_never (id INTEGER PRIMARY KEY)");
+      s.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)");
+      s.storage.sql.exec(OPEN);
+      s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
+      await s.storage.sync();
+    });
+    await evictDurableObject(shardStub(shard));
+  };
+  const code = async (shard: string) => (await shardStub(shard).status(shard)).migrationError?.code ?? null;
+  const accept = async (shard: string) => {
+    const r = await shardStub(shard).acceptPartialWrite(shard, "ada");
+    await shardStub(shard).restoreAbort().catch(() => undefined);
+    if (r.ok) await expect.poll(() => code(shard).catch(() => "restarting")).toBeNull();
+    return r;
+  };
+  const filled = async (shard: string) => {
+    for (let n = 0; n < 50 && (await shardStub(shard).status(shard)).staged.length; n++) await inside(shard, (i) => i.alarm());
+    expect(await shardStub(shard).status(shard)).toMatchObject({ staged: [], ready: true });
+  };
+  /** The documents, and what the shard says of them through each thing it computes from them. */
+  const agree = (shard: string) =>
+    inside(shard, (_i, s) => {
+      const all = (q: string) => s.storage.sql.exec(q).toArray();
+      const docs = all("SELECT _rowid AS r, body, room FROM docs ORDER BY _rowid");
+      const rooms = new Map<string, number>();
+      for (const d of docs) rooms.set(String(d.room), (rooms.get(String(d.room)) ?? 0) + 1);
+      const counted = all("SELECT count(*) AS groups, coalesce(sum(\"count\"), 0) AS n FROM docs__rooms WHERE \"count\" > 0")[0];
+      const found = all("SELECT rowid AS r FROM docs__search WHERE docs__search MATCH 'text OR busy OR second OR never' ORDER BY rowid").map((x) => x.r);
+      return { docs: docs.length, wanted: { counted: { groups: rooms.size, n: docs.length }, found: docs.map((d) => d.r) }, got: { counted, found } };
+    });
+
+  it("after a group of mutations stopped at any of its writes, everything computed from the documents agrees with them again", async () => {
+    const t = turns["a group of mutations"]!;
+    let apart = 0;
+    for (let k = 0; ; k++) {
+      const c = await cutAt(t, k, true);
+      cutTest.unguarded = false; // the runtime that accepts has its guard
+      if (!c.cut) break;
+      if (!c.inside) continue;
+      const before = await agree(c.shard);
+      if (JSON.stringify(before.wanted) !== JSON.stringify(before.got)) apart++;
+      const documents = await inside(c.shard, (_i, s) => s.storage.sql.exec("SELECT * FROM docs").toArray());
+      await stop(c.shard);
+      expect(await code(c.shard)).toBe("PartialWrite");
+      expect(await accept(c.shard)).toMatchObject({ ok: true });
+      await filled(c.shard);
+      const after = await agree(c.shard);
+      expect(after.got, `stopped at write ${k}`).toEqual(after.wanted);
+      expect(await inside(c.shard, (_i, s) => s.storage.sql.exec("SELECT * FROM docs").toArray())).toEqual(documents);
+    }
+    expect(apart, "some cut leaves an aggregate that does not agree").toBeGreaterThan(0);
+  }, 120_000);
+
+  it("stopped at any of its own writes, the shard stays stopped with its documents, and accepting again ends the same", async () => {
+    const turn: Turn = {
+      setup: async (i, s, shard) => {
+        for (const n of [1, 2]) await mutate(i, shard, "t:add", { room: "a", n });
+        await mutate(i, shard, "t:put", { table: "vecs", doc: { vec: VEC } });
+        s.storage.sql.exec(OPEN);
+        s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
+        await s.storage.sync();
+        await i.boot();
+      },
+      run: (i, _s, shard) => (i as unknown as Shard).acceptPartialWrite(shard, "ada"),
+    };
+    let cuts = 0;
+    for (let k = 0; ; k++) {
+      const c = await cutAt(turn, k);
+      if (!c.cut) break;
+      cuts++;
+      expect(await code(c.shard), `stopped at write ${k}`).toBe("PartialWrite");
+      expect(rowsOf(c.found, "docs")).toEqual(rowsOf(c.before, "docs"));
+      expect(await accept(c.shard)).toMatchObject({ ok: true, value: { staged: [{ table: "docs", index: "search" }, { table: "docs", index: "rooms" }, { table: "vecs", index: "by_vec" }].map((x) => expect.objectContaining(x) as object) } });
+      await filled(c.shard);
+      const after = await agree(c.shard);
+      expect(after.got).toEqual(after.wanted);
+      expect(after.docs).toBe(2);
+    }
+    expect(cuts).toBeGreaterThan(10);
+  }, 120_000);
+
+  it("in global:main, every shard that copies its replicated tables is sent them again", async () => {
+    await inside("global:main", (i) => mutate(i, "global:main", "t:put", { table: "shared", doc: { v: 1 } }));
+    const target = fresh("copy");
+    await inside(target, (i) => mutate(i, target, "t:nothing").then(() => i.registerInCatalog(true)));
+    const snapshots = () => inside("global:main", (_i, s) => s.storage.sql.exec("SELECT target, snapshot FROM _ember_bcast_targets").toArray());
+    await expect.poll(async () => (await snapshots()).some((r) => r.target === target)).toBe(true);
+    await inside("global:main", (_i, s) => void s.storage.sql.exec("UPDATE _ember_bcast_targets SET snapshot = 0, dead = 1"));
+    await stop("global:main");
+    const r = await shardStub("global:main").acceptPartialWrite("global:main", "ada");
+    expect(r).toMatchObject({ ok: true });
+    expect((await snapshots()).find((x) => x.target === target)).toMatchObject({ snapshot: 1 });
+    await accept("global:main");
+    expect(await code("global:main")).toBeNull();
+  });
+});

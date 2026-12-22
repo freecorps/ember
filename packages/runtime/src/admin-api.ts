@@ -26,7 +26,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 40;
+export const ADMIN_API_LEVEL = 41;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -221,6 +221,9 @@ export const ADMIN_FEATURES = [
   "due",
   "due/parked",
   "due/retry",
+  // level 41 (#493 slice 4): `POST partial-write/accept { shard, by }` brings back a shard stopped by `PartialWrite` with
+  // its data as it is (restore.ts `handleAccept`); `status` answers `accepted`, who did it and when (partial-writes.md §5)
+  "partial-write/accept",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */

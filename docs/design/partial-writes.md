@@ -245,8 +245,18 @@ shards cannot register.
 
 - **Restore** to a bookmark, through the route that already restores a shard without writing to it (`restorePrepareAhead`).
   Bookmarks are hourly, so later acknowledged writes are lost.
-- **Accept the data.** One transaction sets a new epoch, stages aggregates and search indexes for a rebuild, records who accepted, and
-  closes the guard last. Documents stay as they are.
+- **Accept the data** (`ember shards accept`, `packages/runtime/src/accept.ts`). One transaction, then a restart. Documents, jobs and
+  files stay as they are. The transaction:
+  - stages every aggregate, search and external index of the schema the shard stores (not the deployed one, which it may not have
+    migrated to), and has the next boot check each table's indexes against the schema: a migration may be what was cut;
+  - counts the file references again. They are statements of their own, and one too low has the GC delete a file a document names;
+  - sets a new epoch, so that no client resumes; in `global:main` it also has every shard load the replicated tables again;
+  - records who accepted and when, with the bookmark of the stopped shard, and closes the guard last.
+
+  It is refused when a table was being replaced and is gone: only a restore brings those documents back. The stored mark already
+  violates the key, so the guard cannot protect this transaction as it does others: a kill inside it may keep a part. That part is only
+  ever derived data, the mark is still there, and accepting again ends the same (swept at every write). A client that was never told
+  its mutation had run sends it again, over what was half saved.
 
 Automatic repair was rejected. Restoring to a bookmark taken before each turn works (45 of 45 exact, 0.7 s), but needs an `await`
 before every write turn and 2 rows to keep the bookmark. An undo record repeats what the transaction already is. Bumping the version
@@ -302,7 +312,8 @@ out; the counters of §1; no reopened guard on the commit path.
    slice 1.
 3. **Cloudflare.** Real memory kills in an Ember mutation, a nested one, a scheduled job, a due batch (R21's failed case) and an
    import. The change-record form was never killed in an alarm or nested in R23, so both are here. Then the public text.
-4. **Accept the data,** with the CLI for both ways out.
+4. **Accept the data** (§5), with the CLI for both ways out: `ember restore`, which already reached a stopped shard, and
+   `ember shards accept`.
 5. **The objects with their own `transactionSync`;** the lint's list becomes empty.
 6. **The group limit** and the yield.
 

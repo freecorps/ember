@@ -136,7 +136,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
-import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
+import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
@@ -150,6 +150,7 @@ import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemer
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
 import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { acceptedOf, acceptHalfSaved, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
@@ -633,6 +634,8 @@ export interface ShardStatus {
   lastMigrationError: MigrationErrorInfo | null;
   version: number;
   databaseSize: number;
+  /** Half-saved transactions whose data an operator accepted (accept.ts), oldest first; the last 20. */
+  accepted?: PartialWriteAccepted[];
   /**
    * #235 (docs/design/auth-commands.md §4.3, §6.1): this shard's Auth commands, once it wrote one. `stuckAuthCommands`:
    * each pair whose head has failed for 10 minutes or more; `failed`: failures without an `onComplete` (logged as
@@ -1108,6 +1111,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly instance = crypto.randomUUID();
   /** Nonce of the restore scheduled by this instance (it applies when the object restarts). */
   private restoring: string | null = null;
+  /** The data was accepted (accept.ts); this instance stays stopped until it restarts. */
+  private accepting: AcceptResult | null = null;
 
   private pending: Pending[] = [];
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1341,7 +1346,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const create = this.cfg.createEngine ?? DEFAULT_CREATE_ENGINE;
     const schemaVersion = this.cfg.schema.manifest.version;
     const idKey = this.ctx.id.toString();
-    const cached = verifiedInIsolate.get(idKey) === schemaVersion;
+    const verify = stored?.has(VERIFY_SCHEMA) === true;
+    const cached = !verify && verifiedInIsolate.get(idKey) === schemaVersion;
     // Before any write (docs/design/partial-writes.md §5), on every boot: a stored open guard.
     const guard = guardAtBoot(this.ctx.storage.sql, idKey);
     this.driver.counters.select[0] += guard.statements - 1;
@@ -1361,7 +1367,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (runtimeSchemaAhead(storedRt)) return this.refuseReadOnly(runtimeSchemaTooNew(storedRt!), create, schemaVersion);
     this.metaCache = stored ?? new Map();
     try {
-      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt, guard.newest);
+      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt, guard.newest, verify);
     } finally {
       this.metaCache = null;
     }
@@ -1386,7 +1392,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm();
   }
 
-  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined): Promise<void> {
+  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined, verify: boolean): Promise<void> {
     // PITR (restore.ts): the first boot under a new Worker version records the state the previous code left behind,
     // before the migration and before any request of the new code runs. The bookmark is taken here, before the
     // runtime tables are created or upgraded (its row is written with them, below): restoring
@@ -1470,9 +1476,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const from = this.getMeta("schema_version");
     if (!cached) {
       // A runtime upgrade may have storage work for an unchanged schema (classic tables -> compact storage).
-      if (from !== schemaVersion || this.engine.storageBehind()) {
+      if (from !== schemaVersion || verify || this.engine.storageBehind()) {
         try {
           this.driver.transaction(() => {
+            if (verify) this.deleteMeta(VERIFY_SCHEMA);
             const report = this.engine.migrate();
             if (report.staged.length) this.setMeta("backfill", "1");
             this.setMeta("schema_version", schemaVersion);
@@ -6159,9 +6166,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let commands: Promise<void> | undefined;
     try {
       if (this.refused) {
+        // An acceptance whose caller died before the restart: this one, retried on the new instance, starts the backfill.
         // A shard that only reads (`readOnlyStop`): the alarm that fired was theirs (jobs, leases, maintenance). It is armed
         // again, a little later, without reading anything: after a roll-forward that runtime's alarm turn runs and
         // arms itself from its tables; after a restore, `restoreFinish` arms it.
+        if (this.accepting) return void this.ctx.abort("ember accept");
         if (this.readOnlyStop) this.writeAlarm(Date.now() + REFUSED_ALARM_MS);
         // A refused migration: the runtime tables are this runtime's, so the alarm follows them (due jobs, leases,
         // maintenance), never sooner than REFUSED_ALARM_MS. Without it, a fixed deploy that does not migrate (back to the
@@ -7509,6 +7518,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         : null;
     // A shard that only reads (`readOnlyStop`): nothing was recorded in `_ember_migrations` (nor is it read: its shape is theirs).
     const ahead = this.readOnlyStop;
+    const accepted = acceptedOf(this.getMeta("accepted"));
     const last = ahead ? undefined : this.driver.exec("SELECT * FROM _ember_migrations WHERE to_version = ? ORDER BY id DESC LIMIT 1", expectedVersion).rows[0];
     const lastError = ahead ? undefined : this.driver.exec("SELECT * FROM _ember_migrations WHERE ok = 0 ORDER BY id DESC LIMIT 1").rows[0];
     return {
@@ -7521,6 +7531,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       lastMigrationError: ahead ?? toInfo(lastError),
       version: this.version,
       databaseSize: this.ctx.storage.sql.databaseSize,
+      ...(accepted.length ? { accepted } : {}),
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
       ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
     };
@@ -7775,6 +7786,75 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async restoreAbort(): Promise<void> {
     verifiedInIsolate.delete(this.ctx.id.toString());
     this.ctx.abort("ember restore");
+  }
+
+  /**
+   * The operator accepts the data a half-saved transaction left (accept.ts). Only on a shard stopped by `PartialWrite`.
+   * The caller then restarts the object (`restoreAbort`), as after `restorePrepare`: the next boot finds no open guard.
+   */
+  async acceptPartialWrite(shard: string, by: string): Promise<AcceptAnswer> {
+    this.setShardName(shard);
+    if (this.accepting) return { ok: true, value: this.accepting };
+    const stop = this.readOnlyStop;
+    if (stop?.code !== "PartialWrite") {
+      return { ok: false, code: stop?.code ?? "not_stopped", message: stop?.message ?? `${shard} is not stopped by a half-saved transaction (PartialWrite): there is nothing to accept` };
+    }
+    // A shard both half-saved and rolled back under a newer runtime: its tables are not this runtime's to write.
+    const rt = this.getMeta("rt_schema");
+    const storedRt = catalogMarker(rt, this.shardName) ?? rt;
+    if (runtimeSchemaAhead(storedRt)) {
+      const e = runtimeSchemaTooNew(storedRt!);
+      return { ok: false, code: e.code, message: e.message };
+    }
+    if (this.restoring) return { ok: false, code: "restore_in_progress", message: `a restore of ${shard} is already scheduled; it applies when the object restarts` };
+    this.restoring = RESTORE_RESERVED;
+    const locked = this.driver.readOnly;
+    try {
+      let undo: string | null = null;
+      try {
+        undo = await this.ctx.storage.getCurrentBookmark();
+      } catch {
+        // No PITR here (as in recordBookmark).
+      }
+      const accepted: PartialWriteAccepted = { at: Date.now(), by, undo };
+      this.driver.readOnly = null;
+      const rebuilt = this.driver.transaction(() =>
+        acceptHalfSaved(
+          {
+            driver: this.driver,
+            kinds: this.cfg.schema.indexKinds,
+            ring: this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_changes') WHERE name = 'open'").rows.length > 0,
+            getMeta: (k) => this.getMeta(k),
+            setMeta: (k, v) => this.setMeta(k, v),
+            also: () => {
+              // Other shards were told of the changes the log kept, which may not be all of them. A target needs nothing: it
+              // applies its rows before its mark, so they are delivered again.
+              if (this.isReplicatedSource && this.replicated.size) {
+                forgetLineage(this.driver);
+                if (!this.pullLayout) resyncAllTargets(this.driver, this.cfg.schema.manifest);
+              }
+              this.writeAlarm(Date.now() + 1_000);
+            },
+          },
+          accepted,
+        ),
+      );
+      this.driver.readOnly = locked;
+      const value: AcceptResult = { accepted, ...rebuilt };
+      this.accepting = value;
+      verifiedInIsolate.delete(this.ctx.id.toString());
+      // The restart drops what is not durable yet.
+      await this.ctx.storage.sync();
+      for (const ws of this.ctx.getWebSockets()) this.closeNow(ws, 1012, "ember accept");
+      console.warn(`ember: ${shard}: the data of a half-saved transaction was accepted by ${by}; undo ${undo ?? "none"}`);
+      return { ok: true, value };
+    } catch (e) {
+      const { code, message } = errorInfo(e);
+      return { ok: false, code, message };
+    } finally {
+      this.driver.readOnly = locked;
+      this.restoring = null;
+    }
   }
 
   /** Outcome of restore `nonce` on this shard (meta `restore:<nonce>`; null: none recorded). */
@@ -8320,6 +8400,7 @@ export const SHARD_ENTRY_POINTS = [
   "restorePrepare",
   "restoreAbort",
   "restoreFinish",
+  "acceptPartialWrite",
   "importBegin",
   "importBatch",
   "importFiles",
