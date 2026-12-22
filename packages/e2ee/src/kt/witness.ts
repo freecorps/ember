@@ -89,6 +89,7 @@
  * with another's) is `KtSplitViewDetected` at once; honest witnesses one or two epochs apart are reconciled by
  * consistency proofs from the log (`getConsistency`).
  */
+import { guarded } from "@freecorps/ember-server/turn-guard";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
 import { idFits } from "../codec.ts";
 import { constantTimeEqual, hex, utf8, type Bytes } from "../crypto/bytes.ts";
@@ -286,7 +287,8 @@ export interface WitnessSql {
  * Six tables (`kt_w_*`, `kt_w_meta` holding the policy's revision), created on first use; the commit runs in one synchronous transaction (a Durable Object runs
  * one at a time, so the reads it compares against are the current rows).
  */
-export function sqlWitnessStorage(sql: WitnessSql, transactionSync: <T>(fn: () => T) => T): WitnessStorage {
+export function sqlWitnessStorage(storage: WitnessSql, tx: <T>(fn: () => T) => T): WitnessStorage {
+  const { sql, transaction } = guarded({ sql: storage, transactionSync: tx }, "the Key Transparency witness");
   sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_logs (log_id TEXT PRIMARY KEY, tree_size INTEGER NOT NULL, json TEXT NOT NULL)`);
   sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_entities (k TEXT PRIMARY KEY, json TEXT NOT NULL)`);
   sql.exec(`CREATE TABLE IF NOT EXISTS kt_w_jtis (k TEXT PRIMARY KEY, exp INTEGER NOT NULL)`);
@@ -304,13 +306,13 @@ export function sqlWitnessStorage(sql: WitnessSql, transactionSync: <T>(fn: () =
     userKeyHeld: async (u, k) => one(`SELECT 1 AS x FROM kt_w_user_keys WHERE user_id = ? AND key_id = ?`, u, hex(k)) !== undefined,
     root: async (id, n) => json<WitnessRoot>(one(`SELECT json FROM kt_w_roots WHERE log_id = ? AND tree_size = ?`, id, n)),
     policyRevision: async (hash, now) =>
-      transactionSync(() => {
+      transaction(() => {
         const m = nextMeta(json<PolicyMeta>(one(`SELECT json FROM kt_w_meta WHERE k = 'policy'`)), hash, now);
         sql.exec(`INSERT INTO kt_w_meta (k, json) VALUES ('policy', ?) ON CONFLICT(k) DO UPDATE SET json = excluded.json`, encodeJson(m));
         return { revision: m.revision, issuedAt: m.issuedAt };
       }),
     commit: async (c) =>
-      transactionSync(() => {
+      transaction(() => {
         const cur = one(`SELECT tree_size FROM kt_w_logs WHERE log_id = ?`, c.logId);
         if (((cur?.tree_size as number | undefined) ?? 0) !== c.expectedSize) return false;
         for (const r of c.entitiesRead) if (entityVersion(entity(r.chain, r.entity)) !== r.version) return false;

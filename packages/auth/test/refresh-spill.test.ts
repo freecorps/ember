@@ -7,6 +7,7 @@
  * once the spill drains).
  */
 import { evictDurableObject } from "cloudflare:test";
+import { GUARD_CLOSE, GUARD_OPEN } from "@freecorps/ember-server/turn-guard";
 import { afterEach, describe, expect, it } from "vitest";
 import { FEED_TABLE, FOLDED_TABLE, MAX_PAGES, PAGE_SIZE, PRUNE_FOLDED_PER_CALL, pageMacInput, SPILL_CAP_PAGES, SPILL_TABLE, WINDOW_PAGES, type AuthFeedPage, type AuthFeedSpill } from "../src/refresh/feed.ts";
 import { grantSubkeys } from "../src/refresh/mint.ts";
@@ -250,10 +251,13 @@ describe("the bounded prune (§3.3)", () => {
       // Exactly 16 folded pages and their rows (65,536) per call.
       expect(await count(stub, FOLDED_TABLE)).toBe(folded - PRUNE_FOLDED_PER_CALL);
       expect(rows - (await count(stub, SPILL_TABLE))).toBe(PRUNE_FOLDED_PER_CALL * PAGE_SIZE);
-      // Its only writes: one DELETE of the 16 folded pages, one DELETE of their spill rows.
+      // Its only writes: one DELETE of the 16 folded pages, one DELETE of their spill rows, and the guard's two rows around
+      // them (docs/design/partial-writes.md §4).
       expect(prune.statements.filter((x) => x.written > 0).map((x) => [x.sql.split(" WHERE")[0], x.written])).toEqual([
+        [GUARD_OPEN, 1],
         [`DELETE FROM "${FOLDED_TABLE}"`, PRUNE_FOLDED_PER_CALL],
         [`DELETE FROM "${SPILL_TABLE}"`, PRUNE_FOLDED_PER_CALL * PAGE_SIZE],
+        [GUARD_CLOSE.split(" WHERE")[0], 1],
       ]);
       // The spill rows go as one range of the `seq` primary key: the one statement on the spill, reading no row past
       // the range's end; every other statement reads at most the 17 folded pages the prune looks at.

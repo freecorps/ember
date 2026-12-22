@@ -87,6 +87,42 @@ describe("the witness's own storage (SQLite): policy revision and cosignatures s
     expect(rec!.cosig).toEqual(r.cosig);
     expect(verifyWitnessCosig(rec!.sth, rec!.cosig, pub(wk), { witnessId: "w1" })).toBe(true);
   });
+
+  it("a commit stopped at any of its writes keeps nothing (#493)", async () => {
+    const wk = generateSigningKeyPair("classic");
+    const ana = ktUser("ana");
+    const log = newLog("users").setLinks("user", "ana", 1, ana.chain);
+    log.publish([{ chain: "user", entity: "ana" }], T0);
+    let cuts = 0;
+    for (let at = 1; ; at++) {
+      const { sql, tx } = sqlite();
+      let left = Infinity;
+      const cutting: WitnessSql = {
+        exec(q, ...p) {
+          if (!/^\s*SELECT\b/.test(q) && --left === 0) {
+            // The platform commits what a killed transaction had written.
+            expect(() => sql.exec("COMMIT")).toThrow("FOREIGN KEY constraint failed");
+            throw new Error("killed");
+          }
+          return sql.exec(q, ...p);
+        },
+      };
+      const storage = sqlWitnessStorage(cutting, tx);
+      const w = createReferenceWitness({ storage, now: () => T0, idpKeys, witnessId: "w1", witnessKey: signer(wk) });
+      await w.policy!();
+      // The first three are the guard's.
+      left = at + 3;
+      const done = await w.submitCosigned!(log.submission(0)!).then(
+        () => true,
+        (e: Error) => (expect(e.message).toBe("killed"), false),
+      );
+      left = Infinity;
+      expect((await storage.log("users")) !== null).toBe(done);
+      if (done) break;
+      cuts++;
+    }
+    expect(cuts).toBeGreaterThan(3);
+  });
 });
 
 describe("kt.relayed orders a witness's policies by revision, never by arrival (#195)", () => {

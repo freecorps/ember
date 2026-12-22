@@ -4,8 +4,8 @@
 //     the first pragma set to OFF disables the guard, the second forgets that it is open, and a transaction that was
 //     cut then commits;
 //   - `transactionSync` (called, read as a value or destructured) in a file that RAW_TRANSACTIONS does not list, or more
-//     often than it lists there: a shard's writes go through `DoSqlDriver.transaction`, which opens and closes the guard.
-//     The counts only go down (slice 5 of the design moves those objects to the guard);
+//     often than it lists there: a shard's writes go through `DoSqlDriver.transaction`, every other object's through
+//     `guarded` (packages/server/src/turn-guard.ts), which open and close the guard;
 //   - a write through a storage's `.sql.exec` outside those files: a write that goes around the driver neither opens the
 //     guard nor is counted. Only one literal `SELECT` passes, and the `SqlStorage` itself is handed to the readers of
 //     SQL_READERS alone (an alias or a parameter would hide what runs on it).
@@ -24,13 +24,8 @@ const GUARD_FILE = "packages/runtime/src/turn-guard.ts";
 export const RAW_TRANSACTIONS: Record<string, { uses: number; why: string }> = {
   "packages/runtime/src/sql-driver.ts": { uses: 1, why: "DoSqlDriver.transaction: the guarded one" },
   "packages/runtime/src/admin-sql.ts": { uses: 1, why: "a read that always rolls back" },
-  "packages/runtime/src/directory.ts": { uses: 34, why: "the shard catalog's buckets and root (slice 5)" },
-  "packages/runtime/src/auth-outbox.ts": { uses: 9, why: "the Auth shards' outbox to the app shards (slice 5)" },
-  "packages/runtime/src/replication.ts": { uses: 3, why: "the outbox of a replication source with its own storage (slice 5)" },
-  "packages/runtime/src/system.ts": { uses: 1, why: "the System object (slice 5)" },
-  "packages/auth/src/commands.ts": { uses: 5, why: "the Auth object's commands (slice 5)" },
-  "packages/auth/src/worker.ts": { uses: 21, why: "the Auth object (slice 5)" },
-  "packages/e2ee/src/kt/witness.ts": { uses: 3, why: "the KT witness's own object: the caller passes its transactionSync (slice 5)" },
+  "packages/server/src/turn-guard.ts": { uses: 2, why: "`guarded`: the guarded one of every object that is not an app shard" },
+  "packages/e2ee/src/kt/witness.ts": { uses: 1, why: "the caller's own, handed to `guarded`" },
 };
 
 /** The functions that may take a shard's `SqlStorage`: they read (`guardAtBoot`, before the driver may write; `dumpTables`, tests only). */
@@ -98,14 +93,14 @@ export function scanFile(path: string, text: string): { raw: number[]; direct: A
 /** The violations of one file, against the count it is allowed. */
 export function checkFile(path: string, text: string, allowed: Record<string, { uses: number }> = RAW_TRANSACTIONS): Violation[] {
   const { raw, direct, violations } = scanFile(path, text);
-  if (!allowed[path]) for (const d of direct) violations.push({ file: path, line: d.line, message: `${d.what}: a write there goes around the guard. Use the DoSqlDriver, or a literal SELECT` });
+  if (!allowed[path]) for (const d of direct) violations.push({ file: path, line: d.line, message: `${d.what}: a write there goes around the guard. Use the DoSqlDriver, or guarded (@freecorps/ember-server/turn-guard) in another object, or a literal SELECT` });
   const max = allowed[path]?.uses ?? 0;
   if (raw.length > max) {
     for (const line of max ? raw.slice(-1) : raw) {
       violations.push({
         file: path,
         line,
-        message: `names transactionSync${max ? ` ${raw.length} times, ${max} are listed` : ""}: a raw transaction can be saved halfway when the memory limit stops it. Use DoSqlDriver.transaction, which guards it`,
+        message: `names transactionSync${max ? ` ${raw.length} times, ${max} are listed` : ""}: a raw transaction can be saved halfway when the memory limit stops it. Use DoSqlDriver.transaction, or guarded (@freecorps/ember-server/turn-guard) in another object`,
       });
     }
   } else if (raw.length < max) violations.push({ file: path, line: 1, message: `names transactionSync ${raw.length} times and ${max} are listed: lower its count in scripts/check-turn-guard.ts` });

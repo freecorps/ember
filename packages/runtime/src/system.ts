@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { getEmberConfig, resolvedCrons, type EmberEnv, type ResolvedCron } from "./config.ts";
 import { CRON_CATCH_UP_MINUTES, cronMatches, parseCron, type CronExpr } from "./cron.ts";
 import { NOT_APPLIED, NOT_SCHEDULED, type BookmarkRow, type RestoreFinishInfo } from "./restore.ts";
@@ -58,16 +59,19 @@ export interface CronTickResult {
 export class System extends DurableObject<EmberEnv> {
   private readonly parsed = new Map<string, CronExpr>();
   private lock: Promise<unknown> = Promise.resolve();
+  /** A transaction of it is saved whole or not at all (docs/design/partial-writes.md §4). */
+  private readonly db: GuardedStorage<SqlStorage>;
 
   constructor(ctx: DurableObjectState, env: EmberEnv) {
     super(ctx, env);
-    ctx.storage.sql.exec(
+    this.db = guarded(ctx.storage, "the System object");
+    this.db.sql.exec(
       "CREATE TABLE IF NOT EXISTS _ember_crons (name TEXT PRIMARY KEY, last_minute INTEGER NOT NULL, last_dispatch INTEGER, last_error TEXT) STRICT",
     );
     // The minute every cron without an error has been evaluated through (one row): an idle minute writes only this,
     // not a row per cron. A cron's own row moves when it is first seen, dispatches, or fails.
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_cron_tick (k INTEGER PRIMARY KEY CHECK (k = 0), minute INTEGER NOT NULL) STRICT");
-    ctx.storage.sql.exec(
+    this.db.sql.exec("CREATE TABLE IF NOT EXISTS _ember_cron_tick (k INTEGER PRIMARY KEY CHECK (k = 0), minute INTEGER NOT NULL) STRICT");
+    this.db.sql.exec(
       `CREATE TABLE IF NOT EXISTS _ember_restores (nonce TEXT PRIMARY KEY, shard TEXT NOT NULL, label TEXT NOT NULL, bookmark TEXT NOT NULL,
          undo TEXT, rows TEXT NOT NULL, instance TEXT NOT NULL, at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
          next_at INTEGER NOT NULL, last_error TEXT) STRICT`,
@@ -81,7 +85,7 @@ export class System extends DurableObject<EmberEnv> {
 
   async restoreBegin(e: RestoreJournalEntry): Promise<void> {
     const now = Date.now();
-    this.ctx.storage.sql.exec(
+    this.db.sql.exec(
       "INSERT OR REPLACE INTO _ember_restores(nonce, shard, label, bookmark, undo, rows, instance, at, attempts, next_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)",
       e.nonce, e.shard, e.label, e.bookmark, JSON.stringify(e.rows), e.instance, now, now + RESTORE_GRACE_MS,
     );
@@ -89,18 +93,18 @@ export class System extends DurableObject<EmberEnv> {
   }
 
   async restoreScheduled(nonce: string, undo: string): Promise<void> {
-    this.ctx.storage.sql.exec("UPDATE _ember_restores SET undo = ? WHERE nonce = ?", undo, nonce);
+    this.db.sql.exec("UPDATE _ember_restores SET undo = ? WHERE nonce = ?", undo, nonce);
   }
 
   async restoreSettle(nonce: string): Promise<void> {
-    this.ctx.storage.sql.exec("DELETE FROM _ember_restores WHERE nonce = ?", nonce);
+    this.db.sql.exec("DELETE FROM _ember_restores WHERE nonce = ?", nonce);
     // Nothing left to complete (and no cron to retry): no alarm should fire for it.
     await this.arm();
   }
 
   /** Restores scheduled but not confirmed yet. */
   async restores(): Promise<RestoreJournalRow[]> {
-    return this.ctx.storage.sql
+    return this.db.sql
       .exec<RestoreJournalRow & Record<string, SqlStorageValue>>("SELECT nonce, shard, label, bookmark, undo, at, attempts, next_at, last_error FROM _ember_restores ORDER BY at")
       .toArray();
   }
@@ -110,7 +114,7 @@ export class System extends DurableObject<EmberEnv> {
    * minute out, like the per-minute tick that used to retry them). Nothing pending: no alarm.
    */
   private async arm(): Promise<void> {
-    const restore = this.ctx.storage.sql.exec<{ t: number | null }>("SELECT MIN(next_at) AS t FROM _ember_restores").toArray()[0]?.t ?? null;
+    const restore = this.db.sql.exec<{ t: number | null }>("SELECT MIN(next_at) AS t FROM _ember_restores").toArray()[0]?.t ?? null;
     const retry = this.cronRetryPending() ? Date.now() + CRON_RETRY_MS : null;
     const next = restore === null ? retry : retry === null ? restore : Math.min(restore, retry);
     const cur = await this.ctx.storage.getAlarm();
@@ -129,7 +133,7 @@ export class System extends DurableObject<EmberEnv> {
    * zone does not parse is not retried here (its error stays recorded; heartbeats look at it again).
    */
   private cronRetryPending(now = Date.now()): boolean {
-    const failed = this.ctx.storage.sql
+    const failed = this.db.sql
       .exec<{ name: string; last_minute: number }>("SELECT name, last_minute FROM _ember_crons WHERE last_error IS NOT NULL")
       .toArray();
     if (!failed.length) return false;
@@ -165,7 +169,7 @@ export class System extends DurableObject<EmberEnv> {
   /** Completes due journaled restores (finish; abort again while the shard has not restarted) and retries failed crons. */
   override async alarm(): Promise<void> {
     const now = Date.now();
-    const due = this.ctx.storage.sql
+    const due = this.db.sql
       .exec<{ nonce: string; shard: string; label: string; bookmark: string; undo: string | null; rows: string; instance: string; attempts: number }>(
         "SELECT nonce, shard, label, bookmark, undo, rows, instance, attempts FROM _ember_restores WHERE next_at <= ?",
         now,
@@ -189,7 +193,7 @@ export class System extends DurableObject<EmberEnv> {
         }
         if (NOT_APPLIED.test(msg)) await shard.restoreAbort().catch(() => undefined);
         const backoff = Math.min(RESTORE_GRACE_MS * 2 ** r.attempts, RESTORE_MAX_BACKOFF_MS);
-        this.ctx.storage.sql.exec("UPDATE _ember_restores SET attempts = attempts + 1, next_at = ?, last_error = ? WHERE nonce = ?", Date.now() + backoff, msg.slice(0, 500), r.nonce);
+        this.db.sql.exec("UPDATE _ember_restores SET attempts = attempts + 1, next_at = ?, last_error = ? WHERE nonce = ?", Date.now() + backoff, msg.slice(0, 500), r.nonce);
       }
     }
     // A cron that failed to dispatch: the tick that used to come every minute retried it; now this alarm does.
@@ -213,7 +217,7 @@ export class System extends DurableObject<EmberEnv> {
     const crons = resolvedCrons(getEmberConfig());
     const minute = Math.floor(scheduledTime / MINUTE);
     const result: CronTickResult = { minute, dispatched: [], errors: [] };
-    const sql = this.ctx.storage.sql;
+    const sql = this.db.sql;
     const mark = this.tickMark();
     // A late tick for a minute the mark has passed: every cron without an error was evaluated through it already, and
     // one with an error must keep its retry minute (clearing the error here would move it past the failed minute).
@@ -251,7 +255,7 @@ export class System extends DurableObject<EmberEnv> {
     // The crons due this minute are dispatched together (each to its own shard).
     const outcomes = (await Promise.allSettled(work)).map((o) => (o.status === "fulfilled" ? o.value : null)).filter((o): o is Outcome => o !== null);
     const byName = new Map(crons.map((c) => [c.name, c]));
-    this.ctx.storage.transactionSync(() => {
+    this.db.transaction(() => {
       for (const o of outcomes) {
         if (o.error !== undefined) {
           // last_minute is not advanced: the next tick retries (dedup key keeps it exactly-once per minute).
@@ -283,14 +287,14 @@ export class System extends DurableObject<EmberEnv> {
 
   /** The minute the last tick evaluated every cron through (-Infinity before the first). */
   private tickMark(): number {
-    const m = this.ctx.storage.sql.exec<{ minute: number }>("SELECT minute FROM _ember_cron_tick WHERE k = 0").toArray()[0]?.minute;
+    const m = this.db.sql.exec<{ minute: number }>("SELECT minute FROM _ember_cron_tick WHERE k = 0").toArray()[0]?.minute;
     return m === undefined ? -Infinity : m;
   }
 
   async state(): Promise<CronState[]> {
     // A cron without an error has been evaluated through the tick mark (its row only moves when it dispatches).
     const mark = this.tickMark();
-    return this.ctx.storage.sql
+    return this.db.sql
       .exec<CronState & Record<string, SqlStorageValue>>("SELECT name, last_minute, last_dispatch, last_error FROM _ember_crons ORDER BY name")
       .toArray()
       .map((r) => (r.last_error === null && mark > r.last_minute ? { ...r, last_minute: mark } : r));

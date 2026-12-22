@@ -1,6 +1,6 @@
 # Half-written turns after a memory kill (#493)
 
-Status: **accepted; slices 1, 2, 4 and 6 implemented** (`packages/runtime/src/turn-guard.ts`, `accept.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
+Status: **accepted; slices 1, 2, 4, 5 and 6 implemented** (`packages/runtime/src/turn-guard.ts`, `accept.ts`, `packages/server/src/turn-guard.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
 ([`partial-writes-r23.md`](../spikes/remote/partial-writes-r23.md)), both on Cloudflare without Ember, trials in Ember with
 patches that are not in the repository, R24 ([`turn-guard-r24.md`](../spikes/remote/turn-guard-r24.md)), and R25
 ([`turn-guard-r25.md`](../spikes/remote/turn-guard-r25.md)), slice 3's runs of Ember on Cloudflare. What slice 3 leaves open is in §9.
@@ -171,8 +171,9 @@ could. The next commit of an instance arms from every table, and on a shard with
 | Bookmarks `hourly`, `migrate`, `pre-restore`, after what they mark | Accepted: best effort, the next one is an hour away at most |
 | Catalog row in D1 after a migration | Accepted: stale until the next hourly tick with writes |
 | Metric points; the local index of `ember dev` | Accepted: lost points, development only |
-| Auth outbox `onUserChange`: the row, then its alarm | **Open, slice 5:** the row waits for the next change; the boot arms only for journal rows |
-| Catalog root `adopt`, `lossOwed`: `id_owed`, then its alarm | **Open, slice 5:** the root's boot arms nothing |
+| Auth outbox `onUserChange`: the row, then its alarm; `appSyncAudit`: its rows, then their alarm | **One transaction** (slice 5): the boot arms only for journal rows |
+| Catalog root: what it owes (`id_owed`, `sentinels_owed`, `rebuild_owed`), then its alarm | **One transaction** (slice 5), in `adopt`, a bucket's first contact, a recorded loss, `ack`, `abort` and every decision that leaves a debt: the root's boot arms nothing |
+| Auth shard: a reservation or a queued message, then its alarm | Repaired by the boot, which arms at once |
 
 ## 3. Coverage
 
@@ -180,7 +181,7 @@ could. The next commit of an instance arms from every table, and on a shard with
 |---|---|
 | Mutations (group commit), admin edits, scheduled mutations, due batches, Auth inbox and commands, file GC, maintenance, index outbox, action dispatch, replica appliers, replicated log and publisher, imports, migrations, backfill | the driver, `DoSqlDriver.transaction` (slice 1) |
 | The runtime-table upgrade | the same helper, called directly (slice 1) |
-| Shard catalog (`directory.ts`), Auth outbox, `replication.ts`, System, Auth DO, KT witness: their own `storage.transactionSync` | the helper (slice 5) |
+| Shard catalog (`directory.ts`), Auth outbox, `replication.ts`, System, Auth DO, KT witness: their own `storage.transactionSync` | `guarded(storage)` of `@freecorps/ember-server/turn-guard` (slice 5) |
 | Better Auth's adapter: `storage.transaction(async)` | not needed: it left nothing in 90 of 90 (R23) |
 
 Detection alone was considered. A marker row costs the same and only detects. Reordering existing writes is not possible: the
@@ -231,10 +232,21 @@ its change record, which is written there anyway, clears the mark.
 Trials: the full runtime suite passed with the guard row but for 6 tests that assert row or statement counts. Creating, copying,
 dropping and renaming tables, FTS5, cascades and nested rollbacks work under an open guard.
 
+**The other objects (slice 5)** have no `DoSqlDriver`. `guarded(ctx.storage, who)` gives them `sql` and `transaction` over the same two
+tables, by the same rules: opened before the first write, closed as the last statement, a savepoint's opening gone with its rollback.
+2 rows per transaction that writes, none for one that reads or for a write outside a transaction. A transaction that turned out to be
+one write lost its transaction instead. It creates its tables when the opening finds them missing and does not remember it, because Better
+Auth's own transaction can roll them back; the Auth object also creates them when it starts, so a hook runs no DDL.
+
+**These objects do not stop when they find a stored guard; they log it and go on.** §5 stops a shard because its operator has two ways
+out. Here there is none: `ember restore` reaches app shards only, and a stopped Auth object, catalog or System locks out everybody.
+What they hold is mostly rebuilt or asked for again by their own repair paths (above). The log line is the only trace, since the next
+guarded transaction closes the stored guard.
+
 **What can switch it off.** `PRAGMA foreign_keys = OFF`, and `PRAGMA defer_foreign_keys = OFF`, which clears an open violation: a
 cut transaction then commits (checked on Miniflare). No package uses either today. The boot refuses to serve if `foreign_keys`
-reads 0, and a lint like `lint:singletons` rejects both pragmas and any raw `transactionSync` outside the helper, with today's
-callers listed until slice 5.
+reads 0, and a lint like `lint:singletons` rejects both pragmas and any raw `transactionSync` outside the helpers. Its list holds
+only the helpers' own calls and the witness's, whose caller brings its own SQLite.
 
 **What the developer sees.** Nothing of the mutation is saved and the shard restarts. HTTP and RPC callers get an error. A WebSocket
 client gets none: it reconnects and sends the mutation again, so one that always exceeds the limit fails again each time. The
@@ -408,6 +420,10 @@ Not swept: a change of a union table's variants and the `.e2ee()` toggle, which 
 pull layout in `global:main`, whose half-made tables have a test of their own (`replicated-publish-shard.test.ts`); and the fetch from
 R2 before a pull, which writes nothing.
 
+**The other objects are swept on their real storage** (`packages/runtime/test/cut-objects.ts`), which the hook takes over from outside:
+the catalog's bucket and root, System's tick, the profile outbox and the replication (`turn-guard-objects.test.ts`), and the Auth object's
+boots, keys, directory and commands (`packages/auth/test/cut`). After every cut, whatever the catalog root owes has its alarm.
+
 Also: a stored open guard stops the shard at boot, cached or not, and is still there after requests, an alarm and a socket; both ways
 out; the counters of §1; no reopened guard on the commit path.
 
@@ -425,7 +441,7 @@ out; the counters of §1; no reopened guard on the commit path.
    fixed since. **Open:** the one CPU state of R24 that nobody could explain, and the public text, which waits for #505.
 4. **Accept the data** (§5), with the trial start and the sweep of §8, and the CLI for both ways out: `ember restore`, which already
    reached a stopped shard, and `ember shards accept`.
-5. **The objects with their own `transactionSync`;** the lint's list becomes empty.
+5. **The objects with their own `transactionSync`,** and the two pairs of §2 that were left; the lint's list holds the helpers alone.
 6. **The group limit** and the yield.
 
 **A separate problem: a job that is always killed (#505).** The kill leaves no attempt counted, so the job stays first in line, and

@@ -10,6 +10,7 @@
 // refusal of catalog §4.1 (W13): a caller that cannot recover maps it to `Unavailable` with `reason: "protocol"`.
 
 import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirGen, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirGen, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
+import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { isValidShardName } from "./config.ts";
 import { Admission, shedRecord, watchFire, watchStart, watchTouch, WATCH_PERIOD_MS, type AdmitClass, type ShedRow } from "./directory-recovery.ts";
 
@@ -277,21 +278,30 @@ type Row = Record<string, SqlStorageValue>;
 
 /** The SQLite of a directory DO, with its `_ember_rt_meta`. */
 abstract class DirectoryObject {
+  /** A transaction of it is saved whole or not at all (docs/design/partial-writes.md §4). */
+  protected readonly db: GuardedStorage<SqlStorage>;
   constructor(
-    protected readonly storage: DurableObjectStorage,
+    private readonly storage: DurableObjectStorage,
     readonly role: DirRole,
     protected persisted: boolean,
-  ) {}
+  ) {
+    this.db = guarded(storage, `the shard catalog's ${role.kind === "root" ? "directory root" : `bucket ${role.b}`}`);
+  }
+
+  /** The alarm at once, in the transaction that makes its work: neither is saved without the other. */
+  protected arm(): void {
+    void this.storage.setAlarm(Date.now());
+  }
 
   protected rows(sql: string, ...args: SqlStorageValue[]): Row[] {
-    return this.storage.sql.exec(sql, ...args).toArray();
+    return this.db.sql.exec(sql, ...args).toArray();
   }
   protected meta(k: string): string | null {
     const v = this.rows("SELECT v FROM _ember_rt_meta WHERE k = ?", k)[0]?.v;
     return typeof v === "string" ? v : null;
   }
   protected setMeta(k: string, v: string): void {
-    this.storage.sql.exec("INSERT INTO _ember_rt_meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", k, v);
+    this.db.sql.exec("INSERT INTO _ember_rt_meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", k, v);
   }
   protected record(): DirLayoutRecord | null {
     const v = this.meta("dir_layout");
@@ -301,11 +311,11 @@ abstract class DirectoryObject {
   /** The first transaction (§2.1): the marker, `dir_role`, then the role's tables (and `extra`, the root's identity). */
   protected firstTransaction(ddl: readonly string[], extra?: () => void): void {
     if (this.persisted) return;
-    this.storage.transactionSync(() => {
-      this.storage.sql.exec(META_DDL);
+    this.db.transaction(() => {
+      this.db.sql.exec(META_DDL);
       this.setMeta("rt_schema", DIR_MARKER);
       this.setMeta("dir_role", roleText(this.role));
-      for (const s of ddl) this.storage.sql.exec(s);
+      for (const s of ddl) this.db.sql.exec(s);
       extra?.();
     });
     this.persisted = true;
@@ -516,7 +526,7 @@ export class DirBucket extends DirectoryObject {
     super(storage, role, persisted);
     // A bucket is persisted before anything else runs (§2.1): its first transaction runs at boot.
     this.firstTransaction(BUCKET_DDL);
-    this.storage.sql.exec(SHED_DDL);
+    this.db.sql.exec(SHED_DDL);
   }
 
   /** Admission (V16) of a call that is neither a registration nor an import: reads and fences are counted, never shed. */
@@ -538,7 +548,7 @@ export class DirBucket extends DirectoryObject {
   }
 
   private putShed(r: ShedRow): void {
-    this.storage.sql.exec(
+    this.db.sql.exec(
       "INSERT INTO _ember_dir_shed (gen, n, last_at, watch, watch_at, started_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (gen) DO UPDATE SET n = excluded.n, last_at = excluded.last_at, watch = excluded.watch, watch_at = excluded.watch_at, started_at = excluded.started_at",
       r.gen, r.n, r.lastAt, r.watch, r.watchAt, r.startedAt,
     );
@@ -557,7 +567,7 @@ export class DirBucket extends DirectoryObject {
     return this.rows("SELECT 1 FROM _ember_dir_shed WHERE watch = 'running' LIMIT 1").length ? now + WATCH_PERIOD_MS : null;
   }
 
-  /** A shed, `late` or failed re-registration of `gen` (m10, CR3, DD9): the record, in its own transaction unless inside one. */
+  /** A shed, `late` or failed re-registration of `gen` (m10, CR3, DD9): the record, one write. */
   private recordShed(gen: number, now: number): void {
     this.putShed(shedRecord(this.shedRows("WHERE gen = ?", gen)[0] ?? null, gen, now));
   }
@@ -571,7 +581,7 @@ export class DirBucket extends DirectoryObject {
   bootWatch(need: number, now: number): number | null {
     const prev = Number(this.meta("dir_boot_gen") ?? "0");
     if (need < 1 && prev < 1 && !this.rows("SELECT 1 FROM _ember_dir_shed LIMIT 1").length) return null;
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       this.touchWatches(now);
       const r = need >= 1 ? (this.shedRows("WHERE gen = ?", need)[0] ?? null) : null;
       if (need >= 1 && (r === null || prev < need)) this.putShed(watchStart(r, need, now));
@@ -582,7 +592,7 @@ export class DirBucket extends DirectoryObject {
 
   /** The watch's alarm firing (DD1, EE10): each running watch's gap check, then its stop check. Returns the next firing. */
   fireWatch(now: number, wMs: number): number | null {
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       for (const r of this.shedRows("WHERE watch = 'running'")) this.putShed(watchFire(r, now, wMs));
     });
     return this.watchAlarmAt(now);
@@ -595,7 +605,7 @@ export class DirBucket extends DirectoryObject {
    * bucket's secret carries. Returns the status and when the watch's alarm should fire.
    */
   status(a: { gens: readonly number[]; t0: number | null; need: number }, now: number): { status: DirBucketStatus; alarmAt: number | null } {
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       this.touchWatches(now);
       for (const g of a.gens) {
         const r = this.shedRows("WHERE gen = ?", g)[0] ?? null;
@@ -609,7 +619,7 @@ export class DirBucket extends DirectoryObject {
         rows: count("SELECT COALESCE(SUM(n), 0) AS n FROM _ember_dir_origin_counts"),
         atGen: { gen: a.need, rows: count("SELECT COALESCE(SUM(n), 0) AS n FROM _ember_dir_gen_counts WHERE gen >= ?", a.need) },
         legacy: count("SELECT COALESCE(SUM(n), 0) AS n FROM _ember_dir_origin_counts WHERE origin = 'legacy'"),
-        bytes: this.storage.sql.databaseSize,
+        bytes: this.db.sql.databaseSize,
         shed: this.shedRows(),
       },
       alarmAt: this.watchAlarmAt(now),
@@ -717,7 +727,7 @@ export class DirBucket extends DirectoryObject {
     if (state === "closed") {
       this.closedAt = Date.now();
       if (this.meta("dir_state") !== "closed") this.setMeta("dir_state", "closed");
-    } else if (this.meta("dir_state") !== null) this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+    } else if (this.meta("dir_state") !== null) this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
   }
 
   /**
@@ -728,7 +738,7 @@ export class DirBucket extends DirectoryObject {
    */
   private async closedRefusal(acks: readonly Occupied[], a: DirLayoutArgs, count = true): Promise<DirRefusal | null> {
     let closed = acks.some((x) => x.state === "closed");
-    if (closed) this.storage.transactionSync(() => this.noteState("closed"));
+    if (closed) this.db.transaction(() => this.noteState("closed"));
     else if (!acks.length && this.meta("dir_state") === "closed") {
       closed = true;
       if (Date.now() - this.closedAt >= DIR_CLOSED_REASK_MS) {
@@ -738,7 +748,7 @@ export class DirBucket extends DirectoryObject {
         const ans = await this.callRoot({ p: DIR_PROTOCOL, b: this.b, pairs: [], layout: { n: a.n, incarnation: a.incarnation } }).catch(() => null);
         if (ans?.ok && ans.adopted && sameDirLayout(ans.record, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
           closed = ans.state === "closed";
-          this.storage.transactionSync(() => this.noteState(closed ? "closed" : "open"));
+          this.db.transaction(() => this.noteState(closed ? "closed" : "open"));
         }
       }
     }
@@ -750,7 +760,7 @@ export class DirBucket extends DirectoryObject {
    * during the pause, §9.1 step 8); a report fence is not (review A m7: rule 2a repairs it after the pause).
    */
   private held(count = true): DirRefusal {
-    if (count) this.storage.transactionSync(() => this.setMeta("dir_held", String(Number(this.meta("dir_held") ?? "0") + 1)));
+    if (count) this.setMeta("dir_held", String(Number(this.meta("dir_held") ?? "0") + 1));
     return refuse("DirectoryClosed", "closed", `bucket ${this.b}: the shard catalog is migrating (registrations are paused until \`ember shards directory migrate\` opens them); retry`);
   }
 
@@ -765,9 +775,9 @@ export class DirBucket extends DirectoryObject {
     if (!ans?.ok || ans.adopted) return refuse("DirectoryMismatch", "adopted", `bucket ${this.b}: the directory root ${ans?.ok ? "holds a layout" : "could not be read"}: abort the root first`);
     if (Number(this.rows("SELECT n FROM _ember_dir_origin_counts WHERE origin = 'shard'")[0]?.n ?? 0) > 0) return refuse("DirectoryMismatch", "registered", `bucket ${this.b} holds registered shards: it is not an aborted migration's`);
     const wiped = Number(this.rows("SELECT COUNT(*) AS n FROM _ember_dir_shards")[0]?.n ?? 0);
-    this.storage.transactionSync(() => {
-      for (const t of ["_ember_dir_shards", "_ember_dir_schemas", "_ember_dir_stats", "_ember_dir_schema_counts", "_ember_dir_gen_counts", "_ember_dir_origin_counts", "_ember_dir_kinds"]) this.storage.sql.exec(`DELETE FROM ${t}`);
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held', 'agg_due', 'agg_dirty')");
+    this.db.transaction(() => {
+      for (const t of ["_ember_dir_shards", "_ember_dir_schemas", "_ember_dir_stats", "_ember_dir_schema_counts", "_ember_dir_gen_counts", "_ember_dir_origin_counts", "_ember_dir_kinds"]) this.db.sql.exec(`DELETE FROM ${t}`);
+      this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'root_do_id', 'dir_held', 'agg_due', 'agg_dirty')");
     });
     this.occupying.clear();
     this.closedAt = 0;
@@ -776,8 +786,8 @@ export class DirBucket extends DirectoryObject {
 
   /** `count(table, key) += d`, the row deleted when it reaches 0 (the counters hold only values some row has). */
   private bump(table: "_ember_dir_gen_counts" | "_ember_dir_origin_counts", col: "gen" | "origin", v: SqlStorageValue, d: number): void {
-    this.storage.sql.exec(`INSERT INTO ${table} (${col}, n) VALUES (?, ?) ON CONFLICT (${col}) DO UPDATE SET n = n + excluded.n`, v, d);
-    if (d < 0) this.storage.sql.exec(`DELETE FROM ${table} WHERE ${col} = ? AND n <= 0`, v);
+    this.db.sql.exec(`INSERT INTO ${table} (${col}, n) VALUES (?, ?) ON CONFLICT (${col}) DO UPDATE SET n = n + excluded.n`, v, d);
+    if (d < 0) this.db.sql.exec(`DELETE FROM ${table} WHERE ${col} = ? AND n <= 0`, v);
   }
 
   /**
@@ -790,8 +800,8 @@ export class DirBucket extends DirectoryObject {
     const malformed = wellFormed(shard) === shard ? 0 : 1;
     const old = this.rows("SELECT registered_at, gen, origin, malformed FROM _ember_dir_shards WHERE kind = ? AND key = ?", kind, key)[0];
     if (!old) {
-      this.storage.sql.exec("INSERT INTO _ember_dir_shards (kind, key, registered_at, gen, origin, malformed) VALUES (?, ?, ?, ?, ?, ?)", kind, key, at, gen, origin, malformed);
-      this.storage.sql.exec(
+      this.db.sql.exec("INSERT INTO _ember_dir_shards (kind, key, registered_at, gen, origin, malformed) VALUES (?, ?, ?, ?, ?, ?)", kind, key, at, gen, origin, malformed);
+      this.db.sql.exec(
         "INSERT INTO _ember_dir_stats (kind, shards, bytes, newest) VALUES (?, 1, 0, ?) ON CONFLICT (kind) DO UPDATE SET shards = shards + 1, newest = MAX(COALESCE(newest, 0), excluded.newest)",
         kind,
         at,
@@ -803,7 +813,7 @@ export class DirBucket extends DirectoryObject {
     const was = { at: Number(old.registered_at), gen: Number(old.gen), origin: String(old.origin), malformed: Number(old.malformed) };
     const next = { at: Math.min(was.at, at), gen: origin === "shard" ? Math.max(was.gen, gen) : was.gen, origin: origin === "shard" ? "shard" : was.origin, malformed: Math.max(was.malformed, malformed) };
     if (next.at !== was.at || next.gen !== was.gen || next.origin !== was.origin || next.malformed !== was.malformed) {
-      this.storage.sql.exec("UPDATE _ember_dir_shards SET registered_at = ?, gen = ?, origin = ?, malformed = ? WHERE kind = ? AND key = ?", next.at, next.gen, next.origin, next.malformed, kind, key);
+      this.db.sql.exec("UPDATE _ember_dir_shards SET registered_at = ?, gen = ?, origin = ?, malformed = ? WHERE kind = ? AND key = ?", next.at, next.gen, next.origin, next.malformed, kind, key);
     }
     if (next.gen !== was.gen) {
       this.bump("_ember_dir_gen_counts", "gen", was.gen, -1);
@@ -817,7 +827,7 @@ export class DirBucket extends DirectoryObject {
   }
 
   private holdKinds(kinds: Iterable<string>, now: number): void {
-    for (const k of new Set(kinds)) this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_kinds (ns, grp, at) VALUES (?, ?, ?)", SHARDS, k, now);
+    for (const k of new Set(kinds)) this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_kinds (ns, grp, at) VALUES (?, ?, ?)", SHARDS, k, now);
   }
 
   /**
@@ -837,10 +847,10 @@ export class DirBucket extends DirectoryObject {
     // bucket lost its row, which is what a bump recovers). Neither: a first registration (the gate's, EE17).
     const rereg = a.rereg === true || this.rows("SELECT 1 FROM _ember_dir_shards WHERE kind = ? AND key = ?", ...canonicalId(a.shard)).length > 0;
     const watched = rereg && gen >= 1;
-    this.storage.transactionSync(() => this.touchWatches(now));
+    this.db.transaction(() => this.touchWatches(now));
     const wait = this.admission.admit(rereg ? "rereg" : "first", now, dirRandom());
     if (wait !== null) {
-      if (watched) this.storage.transactionSync(() => this.recordShed(gen, now));
+      if (watched) this.recordShed(gen, now);
       return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its ${rereg ? "re-registration" : "first-registration"} threshold; retry in ${wait} ms`), retryAfterMs: wait };
     }
     let out: DirAnswer<DirRegistered>;
@@ -854,10 +864,10 @@ export class DirBucket extends DirectoryObject {
     return out;
   }
 
-  /** A failed re-registration that reached this code (DD9): recorded best-effort in its own transaction, a failure ignored. */
+  /** A failed re-registration that reached this code (DD9): recorded best-effort, a failure ignored. */
   private failureSeen(gen: number): void {
     try {
-      this.storage.transactionSync(() => this.recordShed(gen, dirNow()));
+      this.recordShed(gen, dirNow());
     } catch (e) {
       console.error(`ember: bucket ${this.b} could not record a failed re-registration of generation ${gen}`, e);
     }
@@ -873,7 +883,7 @@ export class DirBucket extends DirectoryObject {
     const closed = await this.closedRefusal(acks, a);
     if (closed) return closed;
     const now = dirNow();
-    const r = this.storage.transactionSync(() => {
+    const r = this.db.transaction(() => {
       this.commitOccupied(acks);
       this.holdKinds([kind], now);
       // A late re-registration (CR3) counts exactly like a shed, in the registration's transaction.
@@ -900,7 +910,7 @@ export class DirBucket extends DirectoryObject {
     const now = dirNow();
     const wait = this.admission.admit("report", now, dirRandom());
     if (wait !== null) return { ...refuse("DirectoryBusy", "admission", `bucket ${this.b} is above its report threshold; retry in ${wait} ms`), retryAfterMs: wait };
-    const ans = this.storage.transactionSync(() => this.applyReport(a.shard, a.epoch, a.seq, a.report, now));
+    const ans = this.db.transaction(() => this.applyReport(a.shard, a.epoch, a.seq, a.report, now));
     return { ok: true, ...ans };
   }
 
@@ -923,7 +933,7 @@ export class DirBucket extends DirectoryObject {
     const closed = await this.closedRefusal(acks, a, false);
     if (closed) return closed;
     const now = dirNow();
-    const epoch = this.storage.transactionSync(() => {
+    const epoch = this.db.transaction(() => {
       this.commitOccupied(acks);
       this.holdKinds([kind], now);
       if (this.upsert(a.shard, now, gen, "shard").inserted) this.markAggregates(now);
@@ -935,14 +945,14 @@ export class DirBucket extends DirectoryObject {
 
   /** A schema version's id in `_ember_dir_schemas` (§2), inserted on first use. */
   private schemaId(version: string): number {
-    this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_schemas (version) VALUES (?)", version);
+    this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_schemas (version) VALUES (?)", version);
     return Number(this.rows("SELECT id FROM _ember_dir_schemas WHERE version = ?", version)[0]!.id);
   }
 
   /** `_ember_dir_schema_counts(kind, schema_id) += d`, the row deleted at 0 (CR1, DD11: only schemas some row is on). */
   private schemaCount(kind: string, id: number, d: number): void {
-    this.storage.sql.exec("INSERT INTO _ember_dir_schema_counts (kind, schema_id, n) VALUES (?, ?, ?) ON CONFLICT (kind, schema_id) DO UPDATE SET n = n + excluded.n", kind, id, d);
-    if (d < 0) this.storage.sql.exec("DELETE FROM _ember_dir_schema_counts WHERE kind = ? AND schema_id = ? AND n <= 0", kind, id);
+    this.db.sql.exec("INSERT INTO _ember_dir_schema_counts (kind, schema_id, n) VALUES (?, ?, ?) ON CONFLICT (kind, schema_id) DO UPDATE SET n = n + excluded.n", kind, id, d);
+    if (d < 0) this.db.sql.exec("DELETE FROM _ember_dir_schema_counts WHERE kind = ? AND schema_id = ? AND n <= 0", kind, id);
   }
 
   /**
@@ -959,12 +969,12 @@ export class DirBucket extends DirectoryObject {
     if (!(epoch > have.epoch || (epoch === have.epoch && seq > have.seq))) return { applied: false, ...have };
     const was = old.schema_id === null ? null : Number(old.schema_id);
     const sid = r.schemaVersion === null ? was : this.schemaId(r.schemaVersion);
-    this.storage.sql.exec(
+    this.db.sql.exec(
       "UPDATE _ember_dir_shards SET schema_id = ?, db_size = ?, last_write = COALESCE(?, last_write), reported_at = ?, report_epoch = ?, report_seq = ? WHERE kind = ? AND key = ?",
       sid, r.dbSize, r.lastWrite, now, epoch, seq, kind, key,
     );
     const grew = r.dbSize - Number(old.db_size ?? 0);
-    if (grew !== 0) this.storage.sql.exec("UPDATE _ember_dir_stats SET bytes = bytes + ? WHERE kind = ?", grew, kind);
+    if (grew !== 0) this.db.sql.exec("UPDATE _ember_dir_stats SET bytes = bytes + ? WHERE kind = ?", grew, kind);
     if (sid !== was) {
       if (was !== null) this.schemaCount(kind, was, -1);
       if (sid !== null) this.schemaCount(kind, sid, 1);
@@ -1029,14 +1039,14 @@ export class DirBucket extends DirectoryObject {
     if (due === null || due > now) return due;
     const rec = this.record();
     if (!sink.db || !rec) {
-      this.storage.transactionSync(() => this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('agg_due', 'agg_dirty')"));
+      this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('agg_due', 'agg_dirty')");
       return null;
     }
     let stats = "";
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       this.setMeta("agg_seq", String(Number(this.meta("agg_seq") ?? "0") + 1));
       stats = JSON.stringify(this.stats());
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_dirty'");
+      this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_dirty'");
       this.setMeta("agg_due", String(now + AGG_RETRY_MS));
     });
     const db = sink.db;
@@ -1062,9 +1072,9 @@ export class DirBucket extends DirectoryObject {
     }
     // Written: owed again only for a change made since the snapshot, an hour after this write.
     const done = dirNow();
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       if (this.meta("agg_dirty") !== null) this.setMeta("agg_due", String(done + AGG_DELAY_MS));
-      else this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_due'");
+      else this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'agg_due'");
     });
     return this.aggDue();
   }
@@ -1085,7 +1095,7 @@ export class DirBucket extends DirectoryObject {
     if (!Array.isArray(acks)) return acks;
     const now = Date.now();
     let inserted = 0;
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       this.commitOccupied(acks);
       this.holdKinds(kinds, now);
       for (const r of a.rows) if (this.upsert(r.shard, r.registeredAt, 0, "legacy").inserted) inserted++;
@@ -1150,7 +1160,7 @@ export class DirBucket extends DirectoryObject {
    */
   sum(): DirAnswer<DirSum & { state: DirState }> {
     const h = new DocSetHash();
-    for (const r of this.storage.sql.exec("SELECT kind, key, registered_at FROM _ember_dir_shards")) h.add({ shard: `${String(r.kind)}:${String(r.key)}`, registeredAt: Number(r.registered_at) });
+    for (const r of this.db.sql.exec("SELECT kind, key, registered_at FROM _ember_dir_shards")) h.add({ shard: `${String(r.kind)}:${String(r.key)}`, registeredAt: Number(r.registered_at) });
     const kinds = this.rows("SELECT grp FROM _ember_dir_kinds WHERE ns = ? ORDER BY grp", SHARDS).map((r) => String(r.grp));
     return { ok: true, count: h.count, sum: h.sum, held: Number(this.meta("dir_held") ?? "0"), kinds, state: this.meta("dir_state") === "closed" ? "closed" : "open" };
   }
@@ -1186,7 +1196,7 @@ export class DirBucket extends DirectoryObject {
       return "refused";
     }
     if (!sameDirLayout(ans.record, rec)) return "refused";
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       if (this.meta("root_do_id") !== ans.dirDoId) this.setMeta("root_do_id", ans.dirDoId);
     });
     return "ok";
@@ -1472,9 +1482,10 @@ export class DirRoot extends DirectoryObject {
       // is not re-run on every call; the first bucket that proves a layout re-adopts it (m2). If even that fails, the
       // check stays pending (nothing committed) and `ready` refuses the call.
       console.error("ember: the directory root could not commit its decision: rule 4 without a layout", e);
-      this.storage.transactionSync(() => {
-        this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
+      this.db.transaction(() => {
+        this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
         this.setMeta("boot_check", "done");
+        this.armOwed();
       });
     }
     this.afterDecision();
@@ -1482,12 +1493,12 @@ export class DirRoot extends DirectoryObject {
 
   /** The decision's one transaction (M4): a mismatch alone, or the adoption, the reset's records and `boot_check = done`. */
   private commitDecision(verdict: "new" | "reset" | "conservative", take: DirLayoutRecord | null, off: DirLayoutRecord | null, reg: RegistryRead, own: string): void {
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       if (off && take) {
         this.setMeta("dir_mismatch", JSON.stringify({ message: this.mismatchMessage(take, off), reg }));
         return;
       }
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
+      this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
       if (take) this.adoptOpen(take);
       if (verdict !== "new" && take) {
         this.saveReset({ cause: `root-reset:${own}`, conservative: verdict === "conservative", refined: null, loss: null });
@@ -1496,6 +1507,7 @@ export class DirRoot extends DirectoryObject {
       // A conservative reset without a layout (Y1) sets nothing: only `global:main` writes restore records, and its
       // next call carries the older identity if a root existed (m2).
       this.setMeta("boot_check", "done");
+      this.armOwed();
     });
   }
 
@@ -1515,18 +1527,17 @@ export class DirRoot extends DirectoryObject {
   /** Adopts `rec` in state `open` (a reset during `migrate` loses `closed`, which `migrate` detects, H8) and owes the identity's record. */
   private adoptOpen(rec: DirLayoutRecord): void {
     this.setMeta("dir_layout", JSON.stringify(rec));
-    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+    this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
     this.setMeta("id_owed", "1");
   }
 
-  /** Decided and committed: the owed losses, or the alarm that allocates them. */
+  /** Decided and committed: the owed losses. */
   private afterDecision(): void {
     try {
       this.lossOwed();
     } catch (e) {
-      // The alarm allocates what is owed.
+      // The alarm, armed with the decision, allocates what is owed.
       console.error("ember: the directory root could not record its owed loss after deciding (the alarm retries)", e);
-      void this.storage.setAlarm(Date.now());
     }
   }
 
@@ -1605,12 +1616,12 @@ export class DirRoot extends DirectoryObject {
       if (r !== "taken") return r;
     }
     const rec = this.record();
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       if (this.meta("restores_lost") !== "1") this.setMeta("restores_lost", "1");
-      if (!rec) return;
       const r = this.resetFacts();
-      if (!r) this.saveReset({ cause: `root-reset:${this.dirDoId}`, conservative: false, refined: null, loss: null });
-      else if (r.conservative && r.refined !== "reset") this.markReset(r);
+      if (rec && !r) this.saveReset({ cause: `root-reset:${this.dirDoId}`, conservative: false, refined: null, loss: null });
+      else if (rec && r!.conservative && r!.refined !== "reset") this.markReset(r!);
+      this.armOwed();
     });
     this.afterDecision();
     return null;
@@ -1643,7 +1654,7 @@ export class DirRoot extends DirectoryObject {
     if (this.record()) return "taken";
     if (this.barred(take, secret, reg)) return null;
     const off = this.disagreeing(take, [secret, this.registryRecord(reg)]);
-    this.storage.transactionSync(() => {
+    this.db.transaction(() => {
       if (off) {
         this.setMeta("dir_mismatch", JSON.stringify({ message: this.mismatchMessage(take, off), reg }));
         this.setMeta("boot_check", "pending");
@@ -1652,6 +1663,7 @@ export class DirRoot extends DirectoryObject {
       this.adoptOpen(take);
       this.setMeta("restores_lost", "1");
       if (!this.resetFacts()) this.saveReset({ cause: `root-reset:${this.dirDoId}`, conservative: !proof, refined: null, loss: null });
+      this.armOwed();
     });
     if (off) return this.undecided();
     this.afterDecision();
@@ -1699,8 +1711,7 @@ export class DirRoot extends DirectoryObject {
 
   /**
    * After a decision or new evidence: without `EMBER_REGISTRY` the root is the allocator and records the owed losses
-   * at once (§4.4); with it the alarm has the registry allocate them. The alarm also runs the rebuild, the refinement
-   * and the identity's record. Nothing here waits on D1 or `global:main`.
+   * at once (§4.4); with it the alarm has the registry allocate them. Nothing here waits on D1 or `global:main`.
    */
   private lossOwed(): void {
     if (!this.host.registry) {
@@ -1709,7 +1720,14 @@ export class DirRoot extends DirectoryObject {
         if (!a.ok) console.error(`ember: the directory root could not record its loss ${o.cause}: ${a.message}`);
       }
     }
-    if (this.owed().length || this.meta("id_owed") !== null || this.meta("reset_loss") !== null) void this.storage.setAlarm(Date.now());
+  }
+
+  /**
+   * In the transaction of a decision or new evidence: the alarm (`duties`), which allocates the losses, runs the rebuild
+   * and the refinement and records the identity.
+   */
+  private armOwed(): void {
+    if (this.owed().length || this.meta("id_owed") !== null || this.meta("reset_loss") !== null) this.arm();
   }
 
   /**
@@ -1796,7 +1814,11 @@ export class DirRoot extends DirectoryObject {
     if (!r || r.refined !== null) return null;
     if (!reset && r.ev === "unknown") return null;
     if (r.ev === "reset") reset = true;
-    this.storage.transactionSync(() => (reset ? this.markReset(r) : this.saveReset({ ...r, refined: "new" })));
+    this.db.transaction(() => {
+      if (reset) this.markReset(r);
+      else this.saveReset({ ...r, refined: "new" });
+      this.armOwed();
+    });
     this.lossOwed();
     return reset ? Date.now() : null;
   }
@@ -1822,7 +1844,7 @@ export class DirRoot extends DirectoryObject {
         }
       }
     }
-    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'id_owed'");
+    this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'id_owed'");
     return true;
   }
 
@@ -1946,8 +1968,8 @@ export class DirRoot extends DirectoryObject {
       const { loss, fast } = a.ack;
       if (!int(loss, 1) || (fast !== undefined && typeof fast !== "boolean")) return bad("ack takes { loss: L ≥ 1, fast?: boolean }");
       let owes = false;
-      const out = this.storage.transactionSync(() => {
-        this.storage.sql.exec(LOSSES_DDL);
+      const out = this.db.transaction(() => {
+        this.db.sql.exec(LOSSES_DDL);
         if (!registry) {
           if (acked() >= loss) return { ok: true as const, since: since(), acked: acked() };
           if (since() !== loss) return refuse("DirectoryMismatch", "loss_newer", since() > loss ? `loss ${since()} exists; acknowledge that one` : `no loss ${loss} is recorded (the newest is ${since()})`);
@@ -1959,12 +1981,13 @@ export class DirRoot extends DirectoryObject {
           // The flag is kept in the meta too: an ack re-sent before its record reached the root lands on the row when
           // the record arrives (BB5: re-sent as stored, never recomputed).
           this.setMeta("loss_ack_fast", fast === true ? "1" : "0");
-          this.storage.sql.exec("UPDATE _ember_dir_losses SET ack_fast = ? WHERE loss = ?", fast === true ? 1 : 0, loss);
+          this.db.sql.exec("UPDATE _ember_dir_losses SET ack_fast = ? WHERE loss = ?", fast === true ? 1 : 0, loss);
         }
         // AA5: the ack skipped the wait because the loss was refined `new`; refined `reset` meanwhile, it owes the evidence loss.
         const r = this.resetFacts();
         if (fast === true && r?.conservative && r.refined === "reset" && r.loss !== null && was < r.loss && acked() >= r.loss) {
           this.oweEvidence();
+          this.armOwed();
           owes = true;
         }
         return { ok: true as const, since: since(), acked: acked() };
@@ -1984,24 +2007,24 @@ export class DirRoot extends DirectoryObject {
     if ((r.at !== undefined && !int(r.at, 0)) || (r.deployedAt !== undefined && r.deployedAt !== null && !int(r.deployedAt, 0))) return bad("at and deployedAt are ms");
     if (r.loss !== undefined && !int(r.loss, 1)) return bad("loss is an integer ≥ 1");
     if (r.loss === undefined && registry) return refuse("DirectoryMismatch", "registry_allocates", "EMBER_REGISTRY is bound: the registry allocates loss numbers, the runtime never does (send the registry's number)");
-    return this.storage.transactionSync(() => {
-      this.storage.sql.exec(LOSSES_DDL);
+    return this.db.transaction(() => {
+      this.db.sql.exec(LOSSES_DDL);
       const byCause = this.rows("SELECT loss FROM _ember_dir_losses WHERE cause = ?", r.cause)[0];
       if (byCause && r.loss !== undefined && Number(byCause.loss) !== r.loss) return refuse("DirectoryMismatch", "loss_conflict", `cause ${r.cause} is loss ${String(byCause.loss)} here, not ${r.loss}`);
       const loss = byCause ? Number(byCause.loss) : (r.loss ?? Math.max(since(), acked()) + 1);
       // A re-sent record carrying the bump's deployment (`reregister` step 4, slice 6a′) completes the row.
-      if (byCause && typeof r.deployedAt === "number") this.storage.sql.exec("UPDATE _ember_dir_losses SET deployed_at = ? WHERE loss = ? AND deployed_at IS NULL", r.deployedAt, loss);
+      if (byCause && typeof r.deployedAt === "number") this.db.sql.exec("UPDATE _ember_dir_losses SET deployed_at = ? WHERE loss = ? AND deployed_at IS NULL", r.deployedAt, loss);
       if (!byCause) {
         const taken = this.rows("SELECT cause FROM _ember_dir_losses WHERE loss = ?", loss)[0];
         if (taken) return refuse("DirectoryMismatch", "loss_conflict", `loss ${loss} is ${String(taken.cause)} here, not ${r.cause}`);
         const fast = loss === acked() && this.meta("loss_ack_fast") === "1" ? 1 : 0;
-        this.storage.sql.exec("INSERT INTO _ember_dir_losses (loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", loss, r.cause, kind, scope, gen, r.at ?? Date.now(), r.deployedAt ?? null, fast);
+        this.db.sql.exec("INSERT INTO _ember_dir_losses (loss, cause, kind, scope, gen, at, deployed_at, ack_fast) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", loss, r.cause, kind, scope, gen, r.at ?? Date.now(), r.deployedAt ?? null, fast);
         // Recording a `bump` loss starts the occupancy rebuild over its scope (§4.3 step 3, §4.5), from the alarm.
         if (kind === "bump") {
-          this.storage.sql.exec(REBUILDS_DDL);
-          this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_rebuilds (loss, scope) VALUES (?, ?)", loss, scope);
+          this.db.sql.exec(REBUILDS_DDL);
+          this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_rebuilds (loss, scope) VALUES (?, ?)", loss, scope);
           this.setMeta("rebuild_owed", "1");
-          void this.storage.setAlarm(Date.now());
+          this.arm();
         }
       }
       // The root's own reference of this cause, numbered by whichever allocator recorded it.
@@ -2036,13 +2059,13 @@ export class DirRoot extends DirectoryObject {
     const mine = this.record();
     if (mine && !sameDirLayout(mine, rec)) return refuse("DirectoryMismatch", "layout", `the root holds n = ${mine.n}, incarnation ${mine.incarnation}: a layout never changes`);
     if (!mine) {
-      this.storage.transactionSync(() => {
+      this.db.transaction(() => {
         this.setMeta("dir_layout", JSON.stringify(record));
         if (a.closed === true) this.setMeta("dir_state", "closed");
         this.setMeta("id_owed", "1");
-        this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_aborted'");
+        this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_aborted'");
+        this.arm();
       });
-      void this.storage.setAlarm(Date.now());
     }
     return { ok: true, record, dirDoId: this.dirDoId, state: this.state() };
   }
@@ -2056,7 +2079,7 @@ export class DirRoot extends DirectoryObject {
     if (no) return no;
     const mine = this.record();
     if (!mine || mine.incarnation !== a?.incarnation) return refuse("DirectoryMismatch", "layout", `the root holds ${mine ? `incarnation ${mine.incarnation}` : "no layout"}, not ${String(a?.incarnation)}`);
-    if (this.state() === "closed") this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
+    if (this.state() === "closed") this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_state'");
     return { ok: true, record: mine, dirDoId: this.dirDoId };
   }
 
@@ -2073,24 +2096,24 @@ export class DirRoot extends DirectoryObject {
     const mine = this.record();
     if (!mine) {
       // Aborted already, or this root's storage was lost meanwhile: the tombstone again, so nothing re-adopts it.
-      if (isDirIncarnation(a?.incarnation) && this.meta("dir_aborted") === null) this.storage.transactionSync(() => this.setMeta("dir_aborted", a.incarnation));
+      if (isDirIncarnation(a?.incarnation) && this.meta("dir_aborted") === null) this.setMeta("dir_aborted", a.incarnation);
       return { ok: true, aborted: true, dirDoId: this.dirDoId };
     }
     if (mine.incarnation !== a?.incarnation) return refuse("DirectoryMismatch", "layout", `the root holds incarnation ${mine.incarnation}, not ${String(a?.incarnation)}`);
     if (this.state() !== "closed") return refuse("DirectoryMismatch", "open", "the migration is open: there is no rollback to the global layout after open");
     await this.sentinelWrite;
-    this.storage.transactionSync(() => {
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'id_owed')");
+    this.db.transaction(() => {
+      this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('dir_layout', 'dir_state', 'id_owed')");
       // The tombstone (Gitar on #379): no bucket's call re-adopts the dropped layout; only `adopt` clears it.
       this.setMeta("dir_aborted", mine.incarnation);
-      this.storage.sql.exec("DELETE FROM _ember_dir_occupancy");
-      this.storage.sql.exec(SENTINELS_DDL);
-      this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
+      this.db.sql.exec("DELETE FROM _ember_dir_occupancy");
+      this.db.sql.exec(SENTINELS_DDL);
+      this.db.sql.exec("DELETE FROM _ember_dir_sentinels");
+      this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
       // A `flip:` loss the CLI recorded before `open` (catalog §9.1 step 7): the catalog never opened, nothing was lost.
-      this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('loss_since', 'loss_acked', 'loss_ack_fast')");
-      this.storage.sql.exec(LOSSES_DDL);
-      this.storage.sql.exec("DELETE FROM _ember_dir_losses");
+      this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k IN ('loss_since', 'loss_acked', 'loss_ack_fast')");
+      this.db.sql.exec(LOSSES_DDL);
+      this.db.sql.exec("DELETE FROM _ember_dir_losses");
     });
     return { ok: true, aborted: true, dirDoId: this.dirDoId };
   }
@@ -2107,10 +2130,10 @@ export class DirRoot extends DirectoryObject {
     // `sentinels_owed` (meta) says the table exists and holds rows: a root that never owed one reads nothing else.
     if (!this.persisted || this.meta("sentinels_owed") === null) return null;
     const owed = this.rows("SELECT kind, tries FROM _ember_dir_sentinels ORDER BY kind LIMIT 40");
-    const done = () => this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
+    const done = () => this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'sentinels_owed'");
     if (!owed.length) {
-      this.storage.transactionSync(() => {
-        this.storage.sql.exec("DELETE FROM _ember_dir_sentinels");
+      this.db.transaction(() => {
+        this.db.sql.exec("DELETE FROM _ember_dir_sentinels");
         done();
       });
       return null;
@@ -2126,11 +2149,11 @@ export class DirRoot extends DirectoryObject {
             .prepare("INSERT INTO shards (project, env, shard, kind, key, reported_at) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (project, env, shard) DO NOTHING")
             .bind(sink.project, sink.env, `${kind}:${SENTINEL_KEY}`, kind, SENTINEL_KEY)
             .run();
-          this.storage.sql.exec("DELETE FROM _ember_dir_sentinels WHERE kind = ?", kind);
+          this.db.sql.exec("DELETE FROM _ember_dir_sentinels WHERE kind = ?", kind);
         } catch (e) {
           console.error(`ember: the directory root could not write the registry sentinel of kind ${kind} (retrying)`, e);
           const tries = Number(r.tries) + 1;
-          this.storage.sql.exec("UPDATE _ember_dir_sentinels SET tries = ? WHERE kind = ?", tries, kind);
+          this.db.sql.exec("UPDATE _ember_dir_sentinels SET tries = ? WHERE kind = ?", tries, kind);
           retry = Math.max(retry, Math.min(3_600_000, 60_000 * 2 ** (tries - 1)));
         }
       }
@@ -2174,8 +2197,8 @@ export class DirRoot extends DirectoryObject {
     if (no) return no;
     // §4.6, F6: no restore of `global:main` rolls the legacy table back under a running copy; finish or abort first.
     if (this.record() && this.state() === "closed") return refuse("DirectoryMismatch", "closed", "the shard catalog is migrating (the directory root says closed): finish `ember shards directory migrate` or abort it first");
-    return this.storage.transactionSync(() => {
-      this.storage.sql.exec("CREATE TABLE IF NOT EXISTS _ember_dir_restores (nonce TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID");
+    return this.db.transaction(() => {
+      this.db.sql.exec("CREATE TABLE IF NOT EXISTS _ember_dir_restores (nonce TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID");
       const inserted = this.rows("INSERT OR IGNORE INTO _ember_dir_restores (nonce, at) VALUES (?, ?) RETURNING nonce", a.nonce, a.at).length > 0;
       const floor = Math.max(Number(this.meta("bcast_floor") ?? "0"), epoch + 1);
       if (String(floor) !== this.meta("bcast_floor")) this.setMeta("bcast_floor", String(floor));
@@ -2204,10 +2227,9 @@ export class DirRoot extends DirectoryObject {
           return null;
         });
         if (!ans?.ok) return Date.now() + REBUILD_RETRY_MS;
-        let owed = false;
-        this.storage.transactionSync(() => {
-          for (const [ns, grp] of ans.pairs) if (DIR_NAMESPACES.has(ns) && typeof grp === "string" && grp) owed = this.insertPair(ns, grp, b) || owed;
-          this.storage.sql.exec("UPDATE _ember_dir_rebuilds SET next = ?, done = ? WHERE loss = ?", i + 1, i + 1 >= scope.length ? 1 : 0, Number(r.loss));
+        this.db.transaction(() => {
+          for (const [ns, grp] of ans.pairs) if (DIR_NAMESPACES.has(ns) && typeof grp === "string" && grp) this.insertPair(ns, grp, b);
+          this.db.sql.exec("UPDATE _ember_dir_rebuilds SET next = ?, done = ? WHERE loss = ?", i + 1, i + 1 >= scope.length ? 1 : 0, Number(r.loss));
           const reset = this.resetFacts();
           if (reset?.conservative && reset.refined === null && reset.loss === Number(r.loss) && reset.ev !== "reset") {
             const id = typeof ans.rootDoId === "string" && ans.rootDoId ? ans.rootDoId : null;
@@ -2215,26 +2237,25 @@ export class DirRoot extends DirectoryObject {
             if (ev) this.saveReset({ ...reset, ev });
           }
         });
-        if (owed) void this.storage.setAlarm(Date.now());
       }
-      if (scope.length === 0) this.storage.sql.exec("UPDATE _ember_dir_rebuilds SET done = 1 WHERE loss = ?", Number(r.loss));
+      if (scope.length === 0) this.db.sql.exec("UPDATE _ember_dir_rebuilds SET done = 1 WHERE loss = ?", Number(r.loss));
     }
     // A loss recorded while a bucket call was in flight (the input gate opens on the RPC) queued a rebuild this pass
     // never read: the marker stays and the next invocation runs it (Gitar r4851941469).
     if (this.rows("SELECT 1 FROM _ember_dir_rebuilds WHERE done = 0 LIMIT 1").length) return Date.now();
-    this.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'rebuild_owed'");
+    this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'rebuild_owed'");
     return null;
   }
 
-  /** Inserts one occupancy triple (insert-only); true when it is a kind's first, whose registry sentinel is now owed (K12). */
-  private insertPair(ns: string, grp: string, b: number): boolean {
+  /** Inserts one occupancy triple (insert-only), inside the caller's transaction. A kind's first owes its registry sentinel (K12), written by the alarm. */
+  private insertPair(ns: string, grp: string, b: number): void {
     const first = ns === SHARDS && !this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? LIMIT 1", ns, grp).length;
-    this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, b);
-    if (!first) return false;
-    this.storage.sql.exec(SENTINELS_DDL);
-    this.storage.sql.exec("INSERT OR IGNORE INTO _ember_dir_sentinels (kind) VALUES (?)", grp);
+    this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, b);
+    if (!first) return;
+    this.db.sql.exec(SENTINELS_DDL);
+    this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_sentinels (kind) VALUES (?)", grp);
     this.setMeta("sentinels_owed", "1");
-    return true;
+    this.arm();
   }
 
   // ---------------------------------------------------------------- the buckets' and the readers' calls (§4.5, §6.1)
@@ -2258,12 +2279,9 @@ export class DirRoot extends DirectoryObject {
     if (a.layout !== undefined && !sameDirLayout(rec, { layout: "buckets", n: a.layout?.n, incarnation: a.layout?.incarnation })) {
       return refuse("DirectoryMismatch", "layout", `the root holds n = ${rec.n}, incarnation ${rec.incarnation}; the bucket's caller sent n = ${String(a.layout?.n)}, incarnation ${String(a.layout?.incarnation)}`);
     }
-    let owed = false;
-    this.storage.transactionSync(() => {
-      // A kind no bucket held before: its registry sentinel is owed (K12), written by the alarm, never on this path.
-      for (const [ns, grp] of a.pairs) owed = this.insertPair(ns, grp, a.b) || owed;
+    this.db.transaction(() => {
+      for (const [ns, grp] of a.pairs) this.insertPair(ns, grp, a.b);
     });
-    if (owed) void this.storage.setAlarm(Date.now());
     return { ok: true, adopted: true, p: DIR_PROTOCOL, record: rec, dirDoId: this.dirDoId, state: this.state() };
   }
 
@@ -2302,19 +2320,17 @@ export class DirRoot extends DirectoryObject {
     const ok = Array.isArray(items) && items.every((x) => Number.isInteger(x?.b) && x.b >= 0 && x.b < rec.n && Array.isArray(x?.pairs) && x.pairs.every((p) => Array.isArray(p) && DIR_NAMESPACES.has(p[0]) && typeof p[1] === "string" && p[1].length > 0));
     if (!ok) return refuse("DirectoryMismatch", "pairs", `the cross-check takes { b < ${rec.n}, pairs: [namespace, group][] } per bucket`);
     // The answer is the committed transaction's own (a rollback throws out of here, and reports nothing).
-    const { missing, owed } = this.storage.transactionSync(() => {
+    const missing = this.db.transaction(() => {
       const found: Array<[string, string, number]> = [];
-      let first = false;
       for (const { b, pairs } of items) {
         for (const [ns, grp] of pairs) {
           if (this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? AND bucket = ?", ns, grp, b).length) continue;
           found.push([ns, grp, b]);
-          first = this.insertPair(ns, grp, b) || first;
+          this.insertPair(ns, grp, b);
         }
       }
-      return { missing: found, owed: first };
+      return found;
     });
-    if (owed) void this.storage.setAlarm(Date.now());
     return { ok: true, missing };
   }
 }

@@ -1,0 +1,62 @@
+// The Auth object's own transactions have the guard against half-saved ones (docs/design/partial-writes.md §3, #493): its
+// boot, its keys, the directory of an Auth shard, and the commands, each stopped at every one of its
+// writes as a kill by the memory limit would. The same sweep without the guard must fail. (Better Auth's own writes run in
+// `storage.transaction`, which needs no guard; the objects of the runtime: packages/runtime/test/turn-guard-objects.test.ts.)
+import { env } from "cloudflare:test";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { freshOf, sweepObject, type OwnTurn } from "../../../runtime/test/cut-objects.ts";
+import type { DeferredAuthClass } from "../../src/worker.ts";
+import { importPlaceKey, place } from "../../src/routing.ts";
+import { auth, refreshAuth, shardsAuth, SHARDS_PLACE_KEY } from "../worker.ts";
+
+const box = () => freshOf(env.SQLBOX as never);
+const bindings = env as unknown as Record<string, unknown>;
+/** An Auth object over another object's storage, which arms no alarm of its own. */
+const authOn = (a: { Auth: unknown }, s: DurableObjectState, e: Record<string, unknown> = bindings) => new (a.Auth as DeferredAuthClass)(s, e as never, { deferBoot: true });
+/** Auth shard `k` of 4: the namespace says that this object is. */
+const shardOn = (s: DurableObjectState, k = 1) => {
+  const ns = env.AUTH_SHARDS;
+  const name = k ? `auth:${k}` : "auth";
+  return authOn(shardsAuth, s, { ...bindings, AUTH_SHARDS: { idFromName: (n: string) => (n === name ? s.id : ns.idFromName(n)), get: (id: DurableObjectId) => ns.get(id) } });
+};
+const booted = async <A extends { boot(): Promise<void> }>(a: A): Promise<A> => (await a.boot(), a);
+/** An email whose directory shard is 1. */
+const emailAt1 = async () => {
+  const key = await importPlaceKey(SHARDS_PLACE_KEY);
+  for (let i = 0; ; i++) if ((await place(key, `email:${i}@cut.test`)) % 4 === 1) return `${i}@cut.test`;
+};
+
+const turns: Record<string, OwnTurn> = {
+  "the first boot": { stub: box, run: (_i, s) => booted(authOn(auth, s)) },
+  "the first boot, with the feed": { stub: box, run: (_i, s) => booted(authOn(refreshAuth, s)) },
+  "an Auth shard's first boot": { stub: box, run: (_i, s) => booted(shardOn(s)) },
+  "a key rotation": {
+    stub: box,
+    setup: async (_i, s) => void (await (await booted(authOn(refreshAuth, s))).rotateJwks()),
+    run: async (_i, s) => void (await (await booted(authOn(refreshAuth, s))).rotateJwks({ emergency: true })),
+  },
+  "a directory reservation": {
+    stub: box,
+    setup: (_i, s) => booted(shardOn(s)),
+    run: async (_i, s) => expect(await (await booted(shardOn(s))).reserve({ kind: "email", key: await emailAt1(), home: 2, r: "r1", owner: null, sentAt: Date.now() })).toBe("grant"),
+  },
+  "a command that can never run": {
+    stub: box,
+    setup: (_i, s) => booted(authOn(auth, s)),
+    run: async (_i, s) => expect(await (await booted(authOn(auth, s))).applyCommands("org:a", [{ id: "c1", model: "nope", op: "create", where: [], data: {}, createdAt: Date.now() }])).toMatchObject([{ ok: false }]),
+  },
+};
+
+describe("a turn of the Auth object, stopped at every one of its writes", () => {
+  const quiet = [vi.spyOn(console, "error"), vi.spyOn(console, "warn")].map((m) => m.mockImplementation(() => undefined));
+  afterAll(() => quiet.forEach((m) => m.mockRestore()));
+  for (const [name, t] of Object.entries(turns)) {
+    it(name, async () => {
+      const guarded = await sweepObject(t);
+      expect(guarded).toMatchObject({ torn: [], apart: [] });
+      expect(guarded.inside, "it has a transaction of several writes").toBeGreaterThan(0);
+      const without = await sweepObject(t, true);
+      expect(without.torn.length, "the sweep sees a half-saved transaction").toBeGreaterThan(0);
+    });
+  }
+});
