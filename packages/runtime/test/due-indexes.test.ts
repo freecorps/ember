@@ -1463,14 +1463,12 @@ describe("lifecycle", () => {
         void s.storage.sync().then(() => s.abort("killed in publish"));
       };
     });
-    const before = Date.now();
-    await call("mutation", shard, "t:later", { ms: 3_600_000, id }).catch(() => undefined);
+    // Sooner than the hourly tick, which the same commit may arm: only the job explains this alarm.
+    await call("mutation", shard, "t:later", { ms: 60_000, id }).catch(() => undefined);
     await sleep(50);
-    expect(await sql(shard, "SELECT 1 AS n FROM _jobs WHERE state = 'pending'")).toEqual([{ n: 1 }]);
-    // At the job's time, or before it for the hourly tick the commit also armed.
-    const at = await alarmOf(shard);
-    expect(at).toBeGreaterThan(before);
-    expect(at).toBeLessThan(before + 3_660_000);
+    const jobs = await sql<{ run_at: number }>(shard, "SELECT run_at FROM _jobs WHERE state = 'pending'");
+    expect(jobs).toEqual([{ run_at: expect.any(Number) as number }]);
+    expect(await alarmOf(shard)).toBe(jobs[0]!.run_at);
   });
 
   it("the fallback's delays: 2 s doubling, at most 60 s", () => {

@@ -4821,8 +4821,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const items: MutationBatchItem[] = toRun.map((i) => ({ name: batch[i]!.fn, args: batch[i]!.args, ctx: batch[i]!.ctx }));
         const r0 = this.driver.rowsRead;
         const w0 = this.driver.rowsWritten;
-        // Before the transaction, whose arm reads them: one that only keeps an outcome may write nothing else (`loneWrite`).
-        if (this.pushArms()) this.readyBroadcast();
+        this.beforeArmInside();
         // One transaction for the items and the commit's rows, no savepoint unless an item fails (engine.ts).
         const res = this.committing(() => this.engine.commitMutationBatch(items, (results) => {
           if (results.length !== items.length) throw new Error("engine returned a result count different from the batch size");
@@ -4869,11 +4868,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
               else volatile.push(e);
             } else (all.length ? inRing : inTable).push(e);
           });
-          // Only an outcome to keep (nothing written, or an error): one write needs no guard.
-          if (!all.length && !jobs.length && !cancelled.length && inTable.length === 1) this.driver.guard.loneWrite();
           const rest = () => {
             if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(items[j]!.args as { table: string; id: string }, r.changes));
-            for (const e of inTable) this.spill(e, now);
             // #235: Auth commands written by the batch: their tables exist now, and their pair is due.
             if (cmds) this.authCommandsWritten();
             // Jobs, `_files` rows (uploads, refcounts reaching zero) whose GC the alarm must schedule, the outbox, the hourly
@@ -4881,6 +4877,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             // commit); the first one after a wake always arms (`lastArmed` unknown). With the rows, and before
             // `publish` re-runs subscriptions, where a kill would keep a job and lose its alarm.
             if (jobs.length + cancelled.length > 0 || files || this.touchesExternal(all) || this.maintNew || this.bcastNew || cmds > 0 || this.due.needsArm || this.lastArmed === undefined) this.armInside();
+            // Only an outcome to keep (nothing written, or an error): one write needs no guard. After the arm, which may write
+            // (`armInside`): the guard is then open, and this counts for nothing.
+            if (!all.length && !jobs.length && !cancelled.length && inTable.length === 1) this.driver.guard.loneWrite();
+            for (const e of inTable) this.spill(e, now);
           };
           if (this.recordCommit(all, jobs, cancelled, rest, inRing) !== v) throw new Error("commit version mismatch");
           return { v, all, volatile };
@@ -5181,11 +5181,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `armAlarm` as the last step of the transaction now running, so that a kill cannot keep its rows and lose the alarm they
    * need (docs/design/partial-writes.md §2). The platform rolls `setAlarm` back with the transaction (measured on workerd);
-   * whoever ran the transaction then calls `insideEnded`.
+   * whoever ran the transaction calls `beforeArmInside` before it and `insideEnded` after it. It may write: `pullLive` notes
+   * a function that began to read a replicated table.
    */
   private armInside(): void {
     this.armedInside = { stored: this.storedAlarm };
     this.armAlarm();
+  }
+
+  /** The broadcast log's tables, which the arm reads in `global:main`: made outside the transaction, so that neither its rollback nor `publisherMemo` parts from them. */
+  private beforeArmInside(): void {
+    if (this.pushArms()) this.readyBroadcast();
   }
 
   /** The transaction that may have armed (`armInside`) ended. Rolled back: what the arm noted in memory did not happen. */
@@ -5196,7 +5202,6 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (committed) return this.due.settled(Date.now());
     this.storedAlarm = was.stored;
     this.lastArmed = undefined;
-    this.bcastReady = false;
     this.pullFnsMemo = undefined;
     this.cmdTables = undefined;
     this.resetAlarmCache();
@@ -5302,8 +5307,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** Whether the push layout's broadcast log asks the alarm for a turn. */
   private pushArms(): boolean {
-    if (!this.replicated.size || !this.isReplicatedSource || this.bcastDraining) return false;
+    if (!this.replicated.size || !this.isReplicatedSource) return false;
     const pub = this.publisher;
+    if (this.bcastDraining) return false;
     return !pub || (!pub.committed && pub.isBooted);
   }
 
@@ -6671,6 +6677,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   override async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): Promise<void> {
+    // A hibernated socket's message names no shard (`setShardName`), and may be all this instance ever gets.
+    if (this.unarmed) this.armUnarmed();
     const att = this.attachmentOf(ws);
     this.eph.touch(att.sid);
     // Serialize handling per socket: `hello` may await token verification.
@@ -8131,6 +8139,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     try {
       // A single read needs no transaction.
       if (readOnly) return { ok: true, value: fn() };
+      if (arm) this.beforeArmInside();
       const value = this.driver.transaction(() => {
         const out = fn();
         if (arm?.(out)) this.armInside();

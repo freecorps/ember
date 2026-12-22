@@ -398,6 +398,30 @@ describe("the commit's guard, on the change log", () => {
     expect(out).toEqual({ one: { own: 1, guard: 0, statements: 1 }, next: true, late: 2, rows: [1, 4, 5, 6] });
   });
 
+  it("in the build that ships neither throws: the guard opens late, is closed at the end, and is counted", async () => {
+    const out = await withLog("late", (d, log, cost) => {
+      d.guard.strict = false;
+      const write = (v: number) => d.exec("INSERT INTO t VALUES (?)", v);
+      const seen: Record<string, unknown> = {};
+      const open = () => [d.guard.isOpen, log().some((r) => r.open === 1)];
+      d.guard.commit(1, () => d.transaction(() => write(0))); // adds the column
+      seen.lone = d.guard.commit(1, () => cost(() => (d.guard.loneWrite(), write(1), (seen.first = open()), write(2), (seen.second = open()))));
+      seen.record = d.guard.commit(1, () => cost(() => (write(3), d.execRecord(1, RECORD, 2), (seen.recorded = open()), write(4), (seen.after = open()))));
+      return { ...seen, reopened: d.guard.reopened, end: open(), rows: d.exec("SELECT v FROM t ORDER BY v").rows.map((r) => r.v) };
+    });
+    expect(out).toEqual({
+      first: [false, false],
+      second: [true, true],
+      lone: { own: 2, guard: 2, statements: 4 },
+      recorded: [false, false],
+      after: [true, true],
+      record: { own: 3, guard: 3, statements: 6 },
+      reopened: 2,
+      end: [false, false],
+      rows: [0, 1, 2, 3, 4],
+    });
+  });
+
   it("a commit without changes does not move the shard's version", async () => {
     const shard = "guard:no-changes";
     const later = () => api("mutation", { fn: "jobs:later", args: { label: "x" }, shard });
@@ -700,5 +724,24 @@ describe("a commit and the alarm it needs", () => {
     expect(await alarmOf(shard)).toBeNull(); // the boot itself sets none
     expect(await list(shard)).toEqual(["x"]);
     expect(await alarmOf(shard)).toBe(runAt);
+  });
+
+  it("so does a socket's message: a hibernated client that only subscribes may be all the instance hears", async () => {
+    const shard = "guard:unarmed-ws";
+    expect((await send(shard)).body.ok).toBe(true);
+    const c = await connect(shard);
+    await hello(c);
+    await idle(shard);
+    const runAt = Date.now() + 3_600_000;
+    await inside(shard, async (_i, s) => {
+      s.storage.sql.exec("INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, created_at, updated_at, job_id) VALUES (?, 'messages:send', '{}', 'mutation', 5, 0, 0, 'lost')", runAt);
+      await s.storage.sync();
+      forgetVerifiedInIsolate(s.id.toString());
+    });
+    await evictDurableObject(shardStub(shard));
+    c.send({ t: "sub", qid: 1, fn: "messages:list", args: { channel: "g" } } as never);
+    await c.waitFor((m) => m.t === "snap");
+    expect(await alarmOf(shard)).toBe(runAt);
+    c.close();
   });
 });

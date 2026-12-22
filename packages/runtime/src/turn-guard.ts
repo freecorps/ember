@@ -10,7 +10,7 @@ import { CUT_TEST_FLAG, cutTest, dumpTables } from "./cut-test.ts";
 
 declare const __EMBER_GUARD_TEST__: boolean | undefined;
 
-/** A commit that writes after its change record throws, so the suite fails (a Vitest build-time constant of every runtime project; `false` in `dist/`, where it only counts). */
+/** A write after a commit's change record, or after a `loneWrite`, throws, so the suite fails (a Vitest build-time constant of every runtime project; `false` in `dist/`, where it only counts). */
 const GUARD_TEST_FLAG: boolean = typeof __EMBER_GUARD_TEST__ === "boolean" && __EMBER_GUARD_TEST__;
 
 /**
@@ -49,8 +49,10 @@ export class TurnGuard {
   private recorded = false;
   /** The transaction now running is one write (`loneWrite`): declared, then done. */
   private lone: "no" | "declared" | "done" = "no";
-  /** Transactions that wrote after their change record: safe, at 2 more rows each. A write on the wrong side of `recordCommit`. */
+  /** Writes that came after a change record or a `loneWrite`, where nothing should: the guard opens for them, at 2 more rows each. */
   reopened = 0;
+  /** Such a write throws instead (the runtime's suite; never the build that ships). */
+  strict = GUARD_TEST_FLAG;
 
   /** `run`: executes one statement and counts its rows. */
   constructor(private readonly run: (sql: string, ...params: number[]) => void) {}
@@ -76,8 +78,9 @@ export class TurnGuard {
   }
 
   /**
-   * The next write is the only one of the transaction now running: no guard, since a kill does not split a statement. A
-   * second write throws before it runs. Ignored once something was written.
+   * The next write is the only one of the transaction now running: no guard, since a kill does not split a statement.
+   * Ignored once something was written. A second write opens the guard late: a cut before it leaves the first one whole, as
+   * declared, and from there on nothing commits until the end.
    */
   loneWrite(): void {
     if (!this.open && !this.recorded && this.lone === "no") this.lone = "declared";
@@ -85,14 +88,13 @@ export class TurnGuard {
 
   /** Before a write inside a transaction, while the guard is closed. */
   beforeWrite(depth: number): void {
-    if (this.lone === "done") throw new Error("a transaction declared as a single write (loneWrite) wrote again");
     if (this.lone === "declared") {
       this.lone = "done";
       return;
     }
-    if (this.recorded) {
+    if (this.recorded || this.lone === "done") {
       this.reopened++;
-      if (GUARD_TEST_FLAG) throw new Error("a commit wrote after its change record (recordCommit)");
+      if (this.strict) throw new Error(this.recorded ? "a commit wrote after its change record (recordCommit)" : "a transaction declared as a single write (loneWrite) wrote again");
     }
     const kind = this.slot === null ? "row" : "ring";
     if (this.made[kind] === "no") {

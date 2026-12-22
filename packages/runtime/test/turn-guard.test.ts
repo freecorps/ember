@@ -451,3 +451,20 @@ it("a commit that only keeps an outcome is one write, also as the first of globa
   });
   expect(out).toEqual({ ok: true, guard: 0 });
 });
+
+it("a file operation of global:main that fails after its arm keeps the broadcast log's tables, which the next arm reads", async () => {
+  await inside("global:main", (i) => mutate(i, "global:main", "t:put", { table: "shared", doc: { v: 1 } }));
+  const out = await inside("global:main", async (inst, s) => {
+    const i = inst as unknown as { armAlarm(): void } & Inst;
+    for (const t of ["_ember_bcast_log", "_ember_bcast_targets"]) s.storage.sql.exec(`DROP TABLE IF EXISTS ${t}`);
+    Object.assign(i, { bcastReady: false, publisherMemo: undefined, lastArmed: undefined }); // no arm of this instance made them yet
+    const real = i.armAlarm.bind(i);
+    i.armAlarm = () => {
+      real();
+      i.armAlarm = real;
+      throw new Error("after the arm");
+    };
+    return [await i.fileGenerateUpload("global:main", {}), await i.fileGenerateUpload("global:main", {})].map((r) => r.ok || r.message);
+  });
+  expect(out).toEqual(["after the arm", true]);
+});
