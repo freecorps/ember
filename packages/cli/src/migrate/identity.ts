@@ -14,6 +14,20 @@ export interface IdentityUse {
   tested?: boolean;
 }
 
+/** The claims every token of Ember has (`SessionClaims` of `@freecorps/ember-auth`). */
+const IN_TOKEN = new Set(["sid", "email", "name", "emailVerified"]);
+
+/** How a claim is read in Ember. */
+export const claimRead = (field: string): string => (field === "tokenIdentifier" ? "`${identity.issuer}|${identity.subject}`" : /^[A-Za-z_$][\w$]*$/.test(field) ? `identity.claims?.${field}` : `identity.claims?.[${JSON.stringify(field)}]`);
+
+/** What to do about a claim that decides something. */
+export function claimAdvice(field: string): string {
+  const read = claimRead(field);
+  if (field === "tokenIdentifier") return `use ${read}`;
+  if (IN_TOKEN.has(field)) return `read it as \`${read}\` (Ember's tokens have it already)`;
+  return `add \`${field}\` to what \`ember.claims\` returns in ember/auth.config.ts, then read it as \`${read}\`. Only a JWT has it, not a session cookie or a session token, so refuse when it is missing`;
+}
+
 /** Whether `n` calls `….auth.getUserIdentity()`, or `auth.getUserIdentity()`. */
 export const isIdentityCall = (n: ts.Node): n is ts.CallExpression => ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "getUserIdentity";
 

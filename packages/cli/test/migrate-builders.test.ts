@@ -503,12 +503,19 @@ export const inAction = action({ args: {}, handler: async (ctx) => { const { pla
 export const viaHelper = query({ args: {}, handler: async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (isBanned(who)) throw new Error("denied"); return who?.subject; } });
 const typed = (who: UserIdentity) => (who.role === "admin" ? 1 : 2);
 export const one = query({ args: {}, handler: async (ctx) => { const who = await ctx.auth.getUserIdentity(); const org = who?.org; return org ? 1 : [who!.issuer, who!.nickname]; } });
+export const others = query({ args: {}, handler: async (ctx) => { const identity = (await ctx.auth.getUserIdentity())!; if (!identity.emailVerified || identity["https://a.test/role"] !== "admin" || identity.tokenIdentifier !== "a|b") throw new Error("denied"); return 1; } });
 `,
       { "claims.ts": `export const isBanned = (who: any) => who?.level > 3;\n` },
     );
     const found = a.r.findings.filter((f) => f.code === "identity-field").map((f) => `${f.severity} ${/^`(.*?)`/.exec(f.message)![1]}`);
-    expect(found.sort()).toEqual(["manual plan", "manual who.banned", "manual who.role", "manual who?.level", "manual who?.org", "review who!.nickname", "review who.email"]);
-    expect(a.r.findings.find((f) => f.message.startsWith("`who.banned`"))!.message).toMatch(/use identity\.claims\?\.banned \(it is `undefined` here, and it decides something/);
+    expect(found.sort()).toEqual(["manual identity.emailVerified", "manual identity.tokenIdentifier", `manual identity["https://a.test/role"]`, "manual plan", "manual who.banned", "manual who.role", "manual who?.level", "manual who?.org", "review who!.nickname", "review who.email"]);
+    // Each says which claim to add, and how to read it; those of every token of Ember need no adding.
+    const message = (start: string) => a.r.findings.find((f) => f.message.startsWith(`\`${start}\``))!.message;
+    expect(message("who.banned")).toMatch(/always passes or always fails until this is done: add `banned` to what `ember\.claims` returns in ember\/auth\.config\.ts, then read it as `identity\.claims\?\.banned`.*refuse when it is missing/);
+    expect(message("who.email")).toMatch(/: use identity\.claims\?\.email$/);
+    expect(message("identity.emailVerified")).toMatch(/until this is done: read it as `identity\.claims\?\.emailVerified` \(Ember's tokens have it already\)$/);
+    expect(message(`identity["https://a.test/role"]`)).toContain('read it as `identity.claims?.["https://a.test/role"]`');
+    expect(message("identity.tokenIdentifier")).toMatch(/until this is done: use `\$\{identity\.issuer\}\|\$\{identity\.subject\}`$/);
   }, 60_000);
 
   // Built from parts, most of which are in no list of the codemod: what is not one of its forms has to refuse by itself.
@@ -848,6 +855,75 @@ ${ACTION("checkA", `const { hooks: h } = await import("./hooks"); ${call}`)}`;
       expect(a.text, name).toMatch(/\nfunction direct\(ctx: QueryCtx\)/);
     }
   }, 120_000);
+
+  it("the ctx typed by what it has: `Pick<QueryCtx, \"auth\">`, `QueryCtx[\"auth\"]`, `QueryCtx[\"storage\"]` (#531)", async () => {
+    const a = await app(
+      "reach-pick",
+      `${HEAD}async function requireUser(ctx: Pick<QueryCtx, "auth">) {
+  const me = await ctx.auth.getUserIdentity();
+  if (!me) throw new Error("denied");
+  return me;
+}
+async function byAuth(auth: QueryCtx["auth"]) { const me = await auth.getUserIdentity(); if (!me) throw new Error("denied"); }
+async function inner(ctx: Pick<QueryCtx, "auth">) { ${CHECK} }
+async function outer(ctx: Pick<QueryCtx, "auth">) { return await inner(ctx); }
+async function url(storage: QueryCtx["storage"], id: any) { return await storage.getUrl(id); }
+const both = async (ctx: Pick<QueryCtx, "auth">) => { ${CHECK} };
+${QUERY("userQ", "await requireUser(ctx);")}${ACTION("userA", "await requireUser(ctx);")}
+${QUERY("authQ", "await byAuth(ctx.auth);")}${ACTION("authA", "await byAuth(ctx.auth);")}
+${QUERY("deepQ", "await outer(ctx);")}${ACTION("deepA", "await outer(ctx);")}
+export const urlQ = query({ args: {}, handler: async (ctx) => await url(ctx.storage, "a") });
+export const urlA = action({ args: {}, handler: async (ctx) => await url(ctx.storage, "a") });
+export const bothQ = query({ args: { id: v.id("docs") }, handler: both });
+export const bothA = action({ args: { id: v.id("docs") }, handler: both });
+`,
+    );
+    const names = ["user", "auth", "deep"];
+    const out = await compare(a, [...names.flatMap((n): Call[] => [{ fn: `${n}Q`, kind: "query" }, { fn: `${n}A`, kind: "action" }]), { fn: "bothA", kind: "action" }]);
+    expect(holes(out)).toEqual({});
+    for (const n of names) for (const k of ["Q", "A"]) expect(out[`${n}${k}`]!.converted, `${n}${k}`).toEqual([{ error: "denied" }, { value: "secret" }]);
+    expect(out.bothA!.converted[0]).toEqual({ error: "denied" });
+    for (const f of ["requireUser", "byAuth", "inner", "outer", "url"]) {
+      expect(a.text).toContain(`async function ${f}(`);
+      expect(a.text).toContain(`\nfunction ${f}Sync(`);
+    }
+    // One handler of both kinds has no name for a copy to be made under: the query is for a person.
+    expect(a.r.findings.filter((f) => f.severity === "manual").map((f) => [f.code, /bothQ/.test(f.message)])).toEqual([["async-handler", true]]);
+  }, 60_000);
+
+  // A function called by reference runs with a ctx of its own.
+  it.each(["import type * as", "import * as"])("an action that calls a query by reference is not its caller (`%s` in api.d.ts)", async (star) => {
+    const { r } = await app(
+      `reach-api-${star.includes("type")}`,
+      `${HEAD}import { httpAction } from "./_generated/server";
+import { api, internal } from "./_generated/api";
+${ACTION("run", `await ctx.runQuery(api.jobs.list); await ctx.runQuery(internal["jobs"]["named"]); await ctx.runMutation(internal.jobs.save);
+await ctx.scheduler.runAfter(0, internal.jobs.save); await ctx.scheduler.runAt(1, internal.jobs.save);
+const refs = { list: api.jobs.list }; await ctx.runQuery(refs.list); const { jobs } = internal; await ctx.runMutation(jobs.save);`)}
+export const http = httpAction(async (ctx) => { await ctx.runQuery(api.jobs.list); return new Response("ok"); });
+`,
+      {
+        "_generated/api.d.ts": `${star} jobs from "../jobs.js";
+import type { ApiFromModules, FilterApi, FunctionReference } from "convex/server";
+declare const fullApi: ApiFromModules<{ jobs: typeof jobs }>;
+export declare const api: FilterApi<typeof fullApi, FunctionReference<any, "public">>;
+export declare const internal: FilterApi<typeof fullApi, FunctionReference<any, "internal">>;
+`,
+        "jobs.ts": `import { internalMutation, internalQuery, query, type QueryCtx } from "./_generated/server";
+export async function check(ctx: QueryCtx) { ${CHECK} }
+export const list = query({ args: {}, handler: async (ctx) => { await check(ctx); return await ctx.db.query("docs").collect(); } });
+export const save = internalMutation({ args: {}, handler: async (ctx) => { await check(ctx); await ctx.db.insert("docs", { body: "x" }); } });
+const shared = async (ctx: QueryCtx) => { await check(ctx); return 1; };
+export const named = internalQuery({ args: {}, handler: shared });
+`,
+      },
+      true,
+    );
+    expect(r.findings).toEqual([]);
+    const text = readFileSync(join(root, `reach-api-${star.includes("type")}`, "ember", "jobs.ts"), "utf8");
+    expect(text).not.toMatch(/\basync\b|\bawait\b|Sync\b/);
+    expect(text).toContain("export function check(ctx: QueryCtx)");
+  }, 60_000);
 
   it("one that cannot have a synchronous copy stays async, with a manual item when queries use it", async () => {
     const a = await app(

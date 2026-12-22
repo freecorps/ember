@@ -18,7 +18,7 @@
 import ts from "typescript";
 import { isAsync, isFnNode, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
-import { identityUses, isIdentityCall } from "./identity.ts";
+import { claimAdvice, identityUses, isIdentityCall } from "./identity.ts";
 
 export type BuilderPlan =
   /** `customCtx(triggers.wrapDB)`: Ember fires triggers on every write, so the base builder is the same. */
@@ -73,7 +73,7 @@ const HOW = {
   calls: (what: string) => `it calls \`${what}\`, which cannot be followed`,
   async: "it stays async, and the middleware of a query or a mutation is synchronous",
   shared: (name: string) => `\`${name}\` stays async because not only queries and mutations may call it, and their middleware is synchronous: give these a synchronous copy`,
-  identity: (use: string) => `\`${use}\`: Ember's identity has \`subject\` and \`issuer\`, and the other claims in \`claims\`, so a check on them would let everyone through: read what it needs from \`claims\``,
+  identity: (use: string, field?: string) => `\`${use}\`: Ember's identity has \`subject\` and \`issuer\`, and the other claims in \`claims\`, so a check on them would let everyone through: ${field === undefined ? "read what it needs from `claims`" : claimAdvice(field)}`,
   promise: (what: string) => `\`${what}\` is a Promise that is not awaited there, or an \`await\` of something else than \`ctx\` and the app's functions`,
   sync: (name: string) => `\`${name}\`, which it calls, became synchronous for queries and mutations, and in an action its calls on \`ctx\` are Promises: give the action a copy of its own`,
   unknownArgs: "what its `args` declares cannot be read: name them in an object literal, or in a constant",
@@ -301,7 +301,7 @@ class Reader {
       this.read(fn, 0, ["ctx"]);
     }
     const isRead = (n: ts.Node): boolean => (isFnNode(n) && this.seen.has(n)) || (!!n.parent && isRead(n.parent));
-    for (const call of this.identities) for (const u of identityUses(this.a, call, isRead)) if (!u.field || !IDENTITY.has(u.field)) this.reasons.add(HOW.identity(norm(u.node, 60)));
+    for (const call of this.identities) for (const u of identityUses(this.a, call, isRead)) if (!u.field || !IDENTITY.has(u.field)) this.reasons.add(HOW.identity(norm(u.node, 60), u.field));
   }
 
   /** `{ ctx: { ... }, args: {} }` */

@@ -5,7 +5,7 @@
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
-import { isTested, usesOfIdentities } from "./identity.ts";
+import { claimAdvice, claimRead, isTested, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, freshName, functionsBehind, helperArgs, planBuilder } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -372,9 +372,9 @@ export class FileRewriter {
   }
   private identityField(n: ts.Node, field: string, tested: boolean): void {
     if (IDENTITY_FIELDS.has(field)) return;
-    const hint = field === "tokenIdentifier" ? "`${identity.issuer}|${identity.subject}`" : `identity.claims?.${field}`;
     // A check on it fails open: `if (identity.banned) throw`.
-    this.find(n, tested ? "manual" : "review", "identity-field", `\`${this.text(n)}\`: Ember's Identity is { subject, issuer?, claims? }: use ${hint}${tested ? " (it is `undefined` here, and it decides something: a check that refuses on it would let everyone through)" : ""}`);
+    const what = tested ? `it is \`undefined\` here and it decides something, so the check always passes or always fails until this is done: ${claimAdvice(field)}` : `use ${claimRead(field)}`;
+    this.find(n, tested ? "manual" : "review", "identity-field", `\`${this.text(n)}\`: Ember's Identity is { subject, issuer?, claims? }: ${what}`);
   }
 
   // ------------------------------------------------------------------------------------------------ crons
