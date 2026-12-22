@@ -62,3 +62,56 @@ least 2 h 10 min idle.
 **Local check.** `due-shipped.ts local` runs the same app and rules against `ember dev` (all pass). It checks the driver,
 not the platform: the killer throws instead, the action runs inside the shard's alarm (there is no queue, so no other turn
 to count), and the quiet window is 5 s.
+
+## Results
+
+One run on 2026-12-22, 03:18-03:33 UTC, account `<ACCOUNT_ID>`, Worker `ember-bench-due-7f14e6-run`, from the commit that
+added this plan. **Valid (0 invalid conditions), and one rule failed: question 3, the memory kill.** It was not run again.
+Evidence: [`evidence/due-shipped-r21.json`](evidence/due-shipped-r21.json),
+[`evidence/due-shipped-r21-log.txt`](evidence/due-shipped-r21-log.txt).
+
+| # | Result | Read |
+|---|---|---|
+| 1 | **pass** | 10,000 rows, each delivered once, in 100 batches of 100 with 100 clocks and no request. First batch 60 ms after the due time, last at **19.8 s**; from turn to turn p50 199 ms, p95 212 ms, max 215 ms (R20's prototype: ~190 ms) |
+| 2 | **pass** | delivered at 0.03, 1.1, 3.1, 7.2 and 15.2 s, then parked. Then 300 s without a request: no alarm of any shard, the stored alarm (the hourly tick) unchanged |
+| 3, CPU | **pass** | 4 alarms, all `exceededCpu`. The killer parked after 2 charged attempts, 13.3 s after the due time; its 3 batch-mates delivered once; nothing charged to the other binding |
+| 3, memory | **FAIL** | 5 alarms, all `exceededMemory` (the platform does name it). The killer parked after 2 charged attempts, at 33.5 s, and the other binding was right, but **2 of the 3 healthy batch-mates have no delivery and will get none** (below) |
+| 4 | **pass** | one delivery; 31 other turns during the 33.3 s lease |
+| 5 | **pass**, as far as it ran | the arm walk reached 8 shards, none failed; the idle shard's 5 rows were delivered 27 s after the deploy command started, with no request. The empty shard had no due time, and the alarm it had was its catalog report. **Not run:** the `idle` step (a `null` alarm after two idle hours): a failed check tears the deployment down |
+
+### The memory kill: two rows lost, cause inferred
+
+The kill handler sets `at` to `null` row by row, in batch order (healthy, healthy, killer, healthy), and inserts its
+`calls` row last. All of it is one mutation, in one `transactionSync`. What the shard held afterwards:
+
+- **Two `retry` entries and no next due time** (`retrying: 2`, `next: null`, `ready: true`, read by a fresh object, so from
+  disk). `DueStore.next` leaves a retry entry out only when its row is not in the binding, which here means that `at` is not
+  a number (or the row is gone; nothing in the app deletes one). Only the kill handler changes `at` on those rows.
+- **No `calls` row for those two rows,** which the same mutation writes last.
+
+The likeliest reading is that the mutation's first writes became durable without its last one. It is an inference.
+
+Two more observations agree:
+
+- **The next turn.** After the CPU kill, the next turn of this binding took the first two rows (cap 2) and delivered them.
+  After the memory kill the same turn died as well. That is what happens if the first two rows had already left the index
+  and the batch was the killer and the fourth row. The rest of the timeline (killer alone at 6.2, 14.3 and 31.4 s, the
+  fourth row delivered at 30.5 s) follows from that by the rules of §4.4.
+- **The other binding's batch of the killed turn.** §4.4 expects a kill to take back the batches that the turn had committed
+  before it. The CPU kill did (delivered again at 4.0 s). The memory kill did not: its delivery at +44 ms stayed.
+
+**What is not shown.** The two rows' `at` was not recorded, so this is a deduction from the engine's state and not a
+reading. It is not known whether the cause is in the platform or in how the runtime uses it, whether a request behaves
+like an alarm, or how often it happens (one object, one run). R20's memory case synced before the kill and had no
+transaction open, so it says nothing here. Tests use `ctx.abort()` as the kill, which rolls back.
+
+**What follows.** The cause is not known, so nothing is concluded here about the platform's or Ember's transactions. The
+question is not special to due indexes, since every mutation runs in such a transaction. R22 asks it alone, with a minimal
+Worker without Ember.
+
+### Cleanup
+
+Created: the Worker with its `Shard` and `System` namespaces, the queue `-actions` and the registry database. No bucket was
+created. All were deleted after the failure; listing Workers, queues, buckets, databases and namespaces shows no
+`ember-bench-due-7f14e6-*`. Rows written were not read from the analytics (the `idle` step does it); the local run of the
+same work wrote about 41,500.
