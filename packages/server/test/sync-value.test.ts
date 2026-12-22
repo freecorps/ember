@@ -385,7 +385,8 @@ describe("actionRun, with a scope (setActionScope)", () => {
       },
     };
     expect(await act(async () => ((await R.go(false)) ? "secret" : "denied"))).toBe("secret");
-    // What answers as in Convex, for a value and for a Promise, when the function stays async.
+    // What the codemod writes instead once #534 is in: the function stays async, and it answers as in Convex for a value
+    // and for a Promise.
     const kept = async (x: any) => {
       try {
         return await (async () => x)().then((ok: boolean) => ok);
