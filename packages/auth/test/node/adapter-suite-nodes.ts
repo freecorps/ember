@@ -56,7 +56,6 @@ export function suiteNodes(o: { placed?: boolean } = {}) {
         stub: directoryStub,
         specs,
         arm: async () => {},
-        genericDuplicates: false,
         // The re-run (#217 c3b): a key written without a grant inside a transaction is its need.
         need: (kind, key, owner) => router.needReservation(kind, key, owner),
         inTransaction: () => router.inTransaction(),

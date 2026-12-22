@@ -8,6 +8,7 @@
  */
 import { betterAuth, type BetterAuthPlugin } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
+import { username } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
 import { defineAuth } from "../../src/index.ts";
 import { resolveAuthOptions, type PasswordHooks } from "../../src/options.ts";
@@ -94,6 +95,32 @@ describe("earlyRateLimitCheck parity against Better Auth", () => {
     expect(earlyRetry).toBeGreaterThan(0);
     expect(earlyRetry).toBeLessThanOrEqual(10);
     expect(Math.abs(earlyRetry - baRetry)).toBeLessThanOrEqual(1);
+  });
+
+  // #497, the security review's m1: the rule is read at each request, so the prune must not use the window it had at boot.
+  it.each(["the Auth DO's early check", "Better Auth's handler"])("a rule whose window grows keeps its rows when another key prunes: %s", async (via) => {
+    const rule = { window: 60, max: 1 };
+    const [slow, fast] = ["198.51.100.41", "198.51.100.42"];
+    const w = await makeWorld({ rateLimit: { customRules: { "/sign-in/email": rule, "/sign-in/username": { window: 10, max: 5 } } }, plugins: [username()] });
+    const status = async (ip: string) => {
+      // The other key has its own rule: a limiter learns a longer window from the rule it counts.
+      const request = jsonPost(ip === slow ? "/sign-in/email" : "/sign-in/username", { email: "a@b.test", password: "pw" }, { "cf-connecting-ip": ip, origin: ORIGIN });
+      if (via === "Better Auth's handler") return (await w.auth.handler(request)).status;
+      const r = await earlyRateLimitCheck(request, w.ctx, w.consume);
+      return r === null || r === "memory" ? r : r.status;
+    };
+    const age = (ip: string, seconds: number) => {
+      const row = w.db.rateLimit!.find((r) => String(r.key).includes(ip))!;
+      row.lastRequest = Number(row.lastRequest) - seconds * 1000;
+    };
+    await status(slow);
+    await status(fast);
+    rule.window = 3600;
+    age(slow, 120);
+    age(fast, 60);
+    // The fast key's window is over: it counts again, and prunes.
+    expect(await status(fast)).not.toBe(429);
+    expect(await status(slow)).toBe(429);
   });
 
   it("normalizes IPv6 addresses to the default /64 (same bucket across host bits)", async () => {

@@ -53,6 +53,8 @@ export interface ReplicasMigrateDeps {
   bundleSupports(): boolean;
   /** The bucket, created when missing (`ensureReplicasBucket`): `unavailable` when R2 is not available to the token. */
   bucket(): Promise<"exists" | "created" | { unavailable: string }>;
+  /** Throws when the project's own files would make step 4's deploy refuse; asked before the lock, while it is ahead. */
+  deployable(): Promise<void>;
   /** Step 4: an `ember deploy` under this lock, of the deployed version's bundle, with the layout `migrating`. */
   deploy(o: { holder: string; bundleHash: string }): Promise<void>;
   /** `--abort`: `versionId` deployed to 100% (it binds no bucket: push). */
@@ -129,6 +131,8 @@ export async function replicasMigrateCommand(deps: ReplicasMigrateDeps, o: Repli
     for (const l of replicasMigrateConsequences(env)) log(l);
     throw new ReplicasMigrateError(`re-run with --yes to migrate ${where}${resuming ? " (it resumes from its recorded step)" : ""}`);
   }
+  // Past step 4 nothing is deployed any more, and replicated writes stay paused until the run ends: not a reason to stop.
+  if (!rec || !["deployed", "verified", "resumed"].includes(rec.step)) await deps.deployable();
   const lock = await takeLock(deps, rec);
   try {
     const save = (patch: Partial<ReplicasMigrateRecord>, stamp?: "bookmarkAt" | "pausedAt" | "resumedAt") => saveRecord(deps, lock, (rec = { ...rec!, ...patch }), stamp).then((r) => (rec = r));

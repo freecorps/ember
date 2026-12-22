@@ -304,6 +304,7 @@ describe("the layout floor (§11.2) and the reserved names", () => {
         env: "prod",
         admin: { url: BASE, adminToken: "admin", fetch: rtFetch },
         versions: async () => ({ deployed: lastVersion(), latest: lastVersion() }),
+        deployable: async () => {},
         bundleSupports: () => true,
         bucket: async () => "exists",
         deploy: async ({ holder, bundleHash }) => {

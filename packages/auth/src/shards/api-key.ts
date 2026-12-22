@@ -10,6 +10,7 @@ import { apiKey as betterAuthApiKey } from "@better-auth/api-key";
 import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import type { BetterAuthPlugin } from "better-auth";
 import { generateRandomString } from "better-auth/crypto";
+import { overlay } from "../overlay.ts";
 
 type ApiKeyArgs = Parameters<typeof betterAuthApiKey>;
 type ApiKeyConfig = Exclude<NonNullable<ApiKeyArgs[0]>, readonly unknown[]> & {
@@ -49,9 +50,9 @@ export function rebuildApiKey(plugin: BetterAuthPlugin, suffix: (owner: unknown)
   const [configs, options] = args;
   const wrap = (c: ApiKeyConfig | undefined): ApiKeyConfig => {
     const generate = c?.customKeyGenerator ?? defaultKey;
-    return { ...c, customKeyGenerator: async (o) => (await generate(o)) + suffix(keyOwner()) };
+    return overlay<ApiKeyConfig>(c ?? {}, { customKeyGenerator: async (o) => (await generate(o)) + suffix(keyOwner()) });
   };
   const wrapped = (Array.isArray(configs) ? configs.map((c: ApiKeyConfig) => wrap(c)) : wrap(configs as ApiKeyConfig | undefined)) as ApiKeyArgs[0];
   const rebuilt = betterAuthApiKey(wrapped, options);
-  return { ...plugin, endpoints: rebuilt.endpoints } as BetterAuthPlugin;
+  return overlay(plugin, { endpoints: rebuilt.endpoints } as Partial<BetterAuthPlugin>);
 }
