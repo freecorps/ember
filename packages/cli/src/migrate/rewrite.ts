@@ -142,7 +142,10 @@ export class FileRewriter {
         this.e.delete(a0.getStart(sf), a1.getStart(sf));
         this.count("v.record(keys, values) → v.record(values)");
         const k = this.text(a0).replace(/\s+/g, "");
-        if (!/^v\.string\(\)$/.test(k)) this.find(n, "review", "record-keys", `v.record keys were ${k}: Ember records have string keys (validated values only); check the keys in code`);
+        if (!/^v\.string\(\)$/.test(k)) {
+          const ids = /\bid\(/.test(k) ? "; code that walks validators no longer finds the table of those ids in `.key` (it is always v.string()), so one that erases a tenant's rows must check this record's keys by hand" : "";
+          this.find(n, "review", "record-keys", `v.record keys were ${k}: Ember records have string keys (validated values only); check the keys in code${ids}`);
+        }
       } else if (name === "bigint") {
         this.e.replace(callee.name.getStart(sf), callee.name.end, "int64");
         this.count("v.bigint() → v.int64()");

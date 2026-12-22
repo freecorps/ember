@@ -70,8 +70,13 @@ async function bundle(entry: string) {
  *   `httpWitness`, `quorumWitness`, the gossip client `createKtGossip` and `ktGossipChannel`; the channel's `v.string()`
  *   is ~90 B of it), past 50 KiB: its ceiling is 55 KiB (~9% left). /client 63 571 B (the verifier's bundled
  *   cosignatures), under its 63 KiB ceiling (1.5% left).
+ * #514: every entry reaches `v`, and /custody had 116 B left on CI. Entries that never read the envelope's validator or
+ *   `paginationOptsValidator` now leave them out. The minified bytes are the same on macOS and on CI: only gzip differs,
+ *   up to 1.1% larger there, so elsewhere than on Linux a size counts 1% more against its ceiling.
  */
 const KiB = 1024;
+/** This machine's gzip size as CI would measure it, nearly. */
+const onCi = (gzip: number) => (process.platform === "linux" ? gzip : Math.ceil(gzip * 1.01));
 const CEILINGS = {
   envelope: 6.3 * KiB,
   seal: 38 * KiB,
@@ -111,7 +116,7 @@ describe("bundle size", () => {
     report("@freecorps/ember-e2ee/envelope", b);
     expect(b.inputs.filter((i) => i.includes("@noble"))).toEqual([]);
     expect(b.inputs.filter((i) => i.includes("e2ee/src/crypto") || i.includes("envelope-crypto") || i.includes("e2ee/src/errors"))).toEqual([]);
-    expect(b.gzip).toBeLessThan(CEILINGS.envelope);
+    expect(onCi(b.gzip)).toBeLessThan(CEILINGS.envelope);
   });
 
   it.each([
@@ -138,6 +143,6 @@ describe("bundle size", () => {
   ] as const)("%s stays under its ceiling", async (name, src, ceiling) => {
     const b = await bundle(src);
     report(name, b);
-    expect(b.gzip).toBeLessThan(ceiling);
+    expect(onCi(b.gzip)).toBeLessThan(ceiling);
   });
 });

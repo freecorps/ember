@@ -14,6 +14,7 @@ import type { AuthStaticSettings } from "@freecorps/ember-auth";
 import { authTodoRecorder, authTodosLeft, explainAuthTodos, type AuthTodo, type AuthTodoRecorder } from "./auth-todo.ts";
 import type { RefreshDeployOptions } from "./deploy/claims.ts";
 import { authSettings, SESSION_LOOKUP_SECRET_DEFAULT, type Project } from "./config.ts";
+import { locateEvalError } from "./eval-error.ts";
 import { discover, ident, type ProjectFiles } from "./modules.ts";
 import { CLI_ROOT, SOURCE_CONDITIONS } from "./source.ts";
 import { WORKER_BUILD_OPTIONS } from "./worker-bundle.ts";
@@ -440,6 +441,7 @@ export async function loadProjectCode(project: Project, files = discover(project
     metafile: true as const,
     ...(virtual ? { plugins: [virtualFiles(project.generatedDir, virtual)] } : {}),
   };
+  const defines = { cjs: { "import.meta": "__ember_import_meta", __EMBER_AUTH_TODO__: "__ember_auth_todo" }, esm: { __EMBER_AUTH_TODO__: "__ember_auth_todo" } };
   let authTodos: AuthTodo[] = [];
   let cjs: string | null = null;
   let inputs: string[] = [];
@@ -448,7 +450,7 @@ export async function loadProjectCode(project: Project, files = discover(project
       ...options,
       format: "cjs",
       // The object itself, so `const { url } = import.meta` (or passing it along) sees the bundle's path too.
-      define: { "import.meta": "__ember_import_meta", __EMBER_AUTH_TODO__: "__ember_auth_todo" },
+      define: defines.cjs,
     });
     cjs = result.outputFiles[0]!.text;
     inputs = bundledInputs(result.metafile);
@@ -471,18 +473,44 @@ export async function loadProjectCode(project: Project, files = discover(project
   let mod: EvalExports;
   // The module-level `env` (#245) while the code is evaluated here: the shell's environment, and an unset var reads as
   // "" (module scope often builds clients from secrets this machine does not have: `new Client(env.KEY)`).
-  const done = envPlaceholders();
+  const done = beginEvaluation();
+  const file = join(outDir, "ember-eval.cjs");
+  let evaluated: { format: "cjs" | "esm"; code: string; file: string } = { format: "cjs", code: cjs ?? "", file };
   try {
-    if (cjs !== null) {
-      const code = cjs;
-      mod = explainAuthTodos(authTodos, () => evaluateCjs(code, join(outDir, "ember-eval.cjs"), authTodoRecorder(authTodos)));
-    } else {
-      const esm = await esbuild.build({ ...options, format: "esm", define: { __EMBER_AUTH_TODO__: "__ember_auth_todo" } });
+    if (cjs !== null) mod = evaluateCjs(cjs, file, authTodoRecorder(authTodos));
+    else {
+      const esm = await esbuild.build({ ...options, format: "esm", define: defines.esm });
       inputs = bundledInputs(esm.metafile);
-      const r = await importEsm(outDir, esm.outputFiles[0]!.text);
+      const code = esm.outputFiles[0]!.text;
+      evaluated = { format: "esm", code, file: evalModuleName(code) };
+      const r = await importEsm(outDir, code);
       authTodos = r.authTodos;
-      mod = explainAuthTodos(authTodos, r.exports);
+      mod = r.exports();
     }
+  } catch (e) {
+    // The source map is built only now (the same bundle again, with one): an evaluation that works does not pay for it.
+    const located = await locateEvalError(e, {
+      root: project.root,
+      dir: project.dir,
+      generatedDir: project.generatedDir,
+      file: evaluated.file,
+      code: evaluated.code,
+      bundle: async () => {
+        const r = await esbuild.build({
+          ...options,
+          format: evaluated.format,
+          define: defines[evaluated.format],
+          outfile: file,
+          sourcemap: "external",
+          sourcesContent: false,
+        });
+        const [map, code] = [r.outputFiles.find((f) => f.path.endsWith(".map"))!, r.outputFiles.find((f) => !f.path.endsWith(".map"))!];
+        return { outfile: file, code: code.text, map: map.text, meta: r.metafile };
+      },
+    });
+    mod = explainAuthTodos(authTodos, () => {
+      throw located;
+    });
   } finally {
     done();
   }
@@ -490,15 +518,21 @@ export async function loadProjectCode(project: Project, files = discover(project
 }
 
 let evaluating = 0;
-let outerEnv: EnvSource | undefined;
+let outer: { env: EnvSource; frames: number } | undefined;
 /**
- * The env of the evaluated code: the shell's, an unset var reading as a placeholder. Call the answer when done. Counted,
- * since evaluations overlap (one that waits on top-level await): the last one to end puts the env back.
+ * What the evaluated code runs with: the shell's env, an unset var reading as a placeholder, and stacks deeper than V8's
+ * 10 frames (an error thrown inside a library still has the app's line in its stack). Call the answer when done. Counted,
+ * since evaluations overlap (one that waits on top-level await): the last one to end puts both back.
  */
-function envPlaceholders(): () => void {
-  if (evaluating++ === 0) outerEnv = setEnvSource(() => process.env, { placeholders: true });
+function beginEvaluation(): () => void {
+  if (evaluating++ === 0) {
+    outer = { env: setEnvSource(() => process.env, { placeholders: true }), frames: Error.stackTraceLimit };
+    Error.stackTraceLimit = 100;
+  }
   return () => {
-    if (--evaluating === 0) setEnvSource(outerEnv!.source, { placeholders: outerEnv!.placeholders === true });
+    if (--evaluating > 0) return;
+    setEnvSource(outer!.env.source, { placeholders: outer!.env.placeholders === true });
+    Error.stackTraceLimit = outer!.frames;
   };
 }
 
@@ -518,7 +552,7 @@ function evaluatedAuth(config: unknown, todos: readonly AuthTodo[]): unknown {
     } catch (e) {
       if (!todos.length) throw e;
     }
-    const done = envPlaceholders();
+    const done = beginEvaluation();
     try {
       return explainAuthTodos(todos, call);
     } finally {
@@ -573,10 +607,11 @@ function evaluateCjs(code: string, file: string, authTodo: AuthTodoRecorder): Ev
   return module.exports as EvalExports;
 }
 
+const evalModuleName = (code: string) => `eval-${createHash("sha256").update(code).digest("hex").slice(0, 12)}.mjs`;
+
 /** The fallback for top-level await: an ES module file, imported (and kept by Node for the life of the process). */
 async function importEsm(outDir: string, code: string): Promise<{ authTodos: AuthTodo[]; exports: () => EvalExports }> {
-  const id = createHash("sha256").update(code).digest("hex").slice(0, 12);
-  const out = join(outDir, `eval-${id}.mjs`);
+  const out = join(outDir, evalModuleName(code));
   // The recorder of this file, found by name: a module has no arguments. Node evaluates a file once, so the same code
   // again answers what that evaluation recorded.
   const all = esmTodos();
@@ -585,7 +620,8 @@ async function importEsm(outDir: string, code: string): Promise<{ authTodos: Aut
     const todos: AuthTodo[] = [];
     all.set(out, (mine = { todos, record: authTodoRecorder(todos) }));
   }
-  writeFileSync(out, `const __ember_auth_todo = globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(ESM_TODOS))})].get(${JSON.stringify(out)}).record;\n${code}`);
+  // On the bundle's first line, not one of its own: the lines of a stack stay the bundle's (`locateEvalError`).
+  writeFileSync(out, `const __ember_auth_todo = globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(ESM_TODOS))})].get(${JSON.stringify(out)}).record; ${code}`);
   try {
     const exports = (await import(pathToFileURL(out).href)) as EvalExports;
     return { authTodos: mine.todos, exports: () => exports };
