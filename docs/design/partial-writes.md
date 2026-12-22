@@ -186,7 +186,8 @@ out; the counters of §1; no reopened guard on the commit path.
 ## 9. Slices
 
 1. **The guard, safe to ship alone.** The helper and the driver at 2 + 2, every pair of §2, the boot check with the read-only stop
-   and the restore route, `verifiedInIsolate`, the past alarm below, the error text, the hook with its tests, the lint. It closes the hole for app data in shards.
+   and the restore route, `verifiedInIsolate`, the past alarm below, the error text, the hook with its tests, the lint. It closes
+   the hole for app data in shards.
 2. **The cost.** 1 + 1 on the commit path, the order enforced, the single-statement rule, the table of §1 as tests. Released
    together with slice 1 if possible.
 3. **Cloudflare.** Real memory kills in an Ember mutation, a nested one, a scheduled job, a due batch (R21's failed case) and an
@@ -203,8 +204,8 @@ something else does. This follows from today's code for CPU kills too, and the g
 **The guard can add to it: a spent alarm that looks set.** On Miniflare, when each try of an alarm ended in a refused commit and its
 handler had returned without awaiting `sync()`, `getAlarm()` still gave the first, past time after the last retry (4 of 4), and
 nothing fired. With an awaited `sync()` it gave null (3 of 3), as R20 found for a CPU kill on Cloudflare. `armEarlier`, and the hold
-in `armAlarm`, would trust that time and not arm. Slice 1 makes them treat a past time as no alarm. In the 4 runs a new `setAlarm`
-had not fired after 1.5 s either, so slice 3 checks both on Cloudflare.
+in `armAlarm`, would trust that time and not arm. Slice 1 makes them treat a past time as no alarm. In the 3 runs that
+set a new alarm then, it had not fired after 1.5 s either, so slice 3 checks both on Cloudflare.
 
 If Cloudflare changes the behaviour, the guard is removed in one file. The transactions of §2 stay.
 
