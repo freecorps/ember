@@ -40,7 +40,8 @@ for the kill.
 
 Repeats: with the guard, 8 for each case and cut by memory, and 5 for each case by CPU (`last`). Without it, 3 for each case and
 cut by memory (not `end`, not `after`), and 2 by CPU. `migration` needs a deploy, so it has 3 for each of `first`, `mid` and `last` with
-the guard, 2 without, and 2 by CPU with it.
+the guard, 2 without, and 2 by CPU with it. Such a shard dies at every boot until a fixed time, 4 minutes after its row was
+written; it is asked once, and judged by the first kill and the boot after it.
 
 ### Question 1: is a killed transaction wholly absent or wholly there?
 
@@ -54,8 +55,9 @@ the guard, 2 without, and 2 by CPU with it.
 
 **What is counted.** With the guard the failed commit replaces the platform's outcome, which R23's rule did not foresee. So a
 memory repeat supports the rule only if the tail has the line logged right before the kill, and that invocation ended either as
-`exceededMemory` or as `exception` with the violated foreign key in its message, and the boot that followed is a new instance. A
-CPU repeat needs `exceededCpu`, or the same exception. The two are reported apart. A case passes with at least 75% of its repeats
+`exceededMemory` or as `exception` for the violated foreign key, and the boot that followed is a new instance. The key must be
+named: by the tail's message, or by the caller's answer, whose text the runtime writes for that error only. If the tail gives no
+message at all, the same case and cut without the guard must have ended as `exceededMemory`. A CPU repeat needs `exceededCpu`, or the same exception. The two are reported apart. A case passes with at least 75% of its repeats
 counted and no failure; below that it is *too few*.
 
 **The guard-off control.** Without the guard, each case must be found half-written (the state at the kill, and not a state between
@@ -112,7 +114,7 @@ Under 60,000 rows written are expected; the ceiling is 150,000. All documents ar
 
 | Resource | Name | Deleted by |
 |---|---|---|
-| 3 Workers with their Durable Object namespaces | `ember-bench-tg-<r>-on`, `-off`, `-stale` | `ember destroy`, then by name |
+| 3 Workers with their Durable Object namespaces | `ember-bench-tg-<r>-on-run`, `-off-run`, `-stale-run` | `ember destroy`, then by name |
 | 1 Worker, the probe, with its namespace | `ember-bench-tg-<r>-probe` | the driver, by name |
 | R2 buckets, if a deploy creates any | `ember-bench-tg-<r>-*` | `ember destroy`, then by name |
 | D1 database: this run's own registry | `ember-bench-tg-<r>-registry` | the driver, by id |
@@ -122,4 +124,6 @@ resource exists, writes the list it reads from the account to the evidence befor
 prefix, on success, error or signal, and checks by listing Workers, namespaces, queues, buckets and databases.
 
 **Local check.** `local` runs the same cases, cuts and rules on Miniflare. The kill is a stand-in: the transaction ends at the cut as
-if it had succeeded, and the object is aborted. It must show half-written states without the guard and none with it.
+if it had succeeded, and the object is aborted. It must show half-written states without the guard and none with it. Not for `migration`: a boot that throws is always
+rolled back there, so only its cuts and log lines are checked (the runtime's own cut sweep covers its half state). Questions 2b, 2c
+and 3b's billing need the platform.
