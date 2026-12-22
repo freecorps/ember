@@ -148,6 +148,8 @@ export class AuthConfigWriter {
   private readonly a: Analysis;
   private readonly sf: ts.SourceFile;
   private readonly rel: string;
+  /** The file as a person knows it (`Analysis.name`). */
+  private readonly name: string;
   private readonly files: ReadonlySet<string>;
   private readonly read: (f: string) => string;
   private readonly fn: FnNode | undefined;
@@ -175,6 +177,7 @@ export class AuthConfigWriter {
     this.fn = fn;
     this.sf = sf;
     this.rel = a.rel(sf.fileName);
+    this.name = a.name(sf.fileName);
     this.files = files;
     this.read = read;
     this.e = new Edits(sf.text);
@@ -307,7 +310,7 @@ export class AuthConfigWriter {
     const left = "the `convex()` plugin is left out of ember/auth.config.ts (Ember signs the JWT of `ctx.auth` itself)";
     const arg = call.arguments[0] && skipOuter(call.arguments[0]);
     const refuse = (n: ts.Node, what: string) => {
-      if (!this.ember.some((x) => x.startsWith("claims:"))) this.ember.push(`claims: () => {\n      throw new Error(${JSON.stringify(`TODO(ember): port ${what} (${this.rel}:${this.a.line(n)})`)});\n    }`);
+      if (!this.ember.some((x) => x.startsWith("claims:"))) this.ember.push(`claims: () => {\n      throw new Error(${JSON.stringify(`TODO(ember): port ${what} (${this.name}:${this.a.line(n)})`)});\n    }`);
       this.manual.push({ node: n, message: `${left}, and ${what} with it: return the claims the app reads from \`ember.claims\` of ember/auth.config.ts. Until then it throws there, so nobody gets a token: a check of a claim that is missing could pass` });
     };
     if (!arg) return void this.dropped.push({ node: el, message: left });
@@ -328,7 +331,7 @@ export class AuthConfigWriter {
     if (!ttl) return void this.dropped.push({ node: el, message: `${left}. Its tokens lived 15 minutes; Ember's live 5 (\`ember.jwtTtl\`)` });
     const value = skipOuter(ttl);
     if (!ts.isNumericLiteral(value) && !this.keep(value)) {
-      this.closed.push(`the lifetime of its tokens (${this.rel}:${this.a.line(ttl)})`);
+      this.closed.push(`the lifetime of its tokens (${this.name}:${this.a.line(ttl)})`);
       this.manual.push({ node: ttl, message: `${left}. The lifetime of its tokens, \`${this.short(ttl)}\`, uses what ember/auth.config.ts does not have: set \`ember.jwtTtl\` ("15m") there, which throws until you do` });
       return;
     }
@@ -383,15 +386,19 @@ export class AuthConfigWriter {
       while (!ts.isImportDeclaration(decl)) decl = decl.parent;
       const m = (decl.moduleSpecifier as ts.StringLiteral).text;
       if (BETTER_AUTH_PKG.test(m) || CONVEX.test(m) || m.includes("_generated")) return `\`${id.text}\` (${m})`;
-      if (m.startsWith(".")) {
-        const to = resolveModule(this.files, this.rel, m);
+      // Through an alias of tsconfig.json, a module of the project is one all the same.
+      const file = m.startsWith(".") ? undefined : this.a.checker.getSymbolAtLocation(decl.moduleSpecifier)?.declarations?.[0]?.getSourceFile().fileName;
+      const path = file === undefined || !this.files.has(this.a.rel(file)) ? undefined : posix.relative(posix.dirname(this.rel), this.a.rel(file));
+      const local = m.startsWith(".") ? m : path && (path.startsWith(".") ? path : `./${path}`).replace(/\.\w+$/, "");
+      if (local !== undefined) {
+        const to = resolveModule(this.files, this.rel, local);
         if (!to || !plainModule(this.files, to, this.read, true)) return `\`${id.text}\` (${m})`;
         const value = this.a.declOf(id);
         const change = value && ts.isVariableDeclaration(value) ? this.changed(value) : undefined;
         if (change && change.getSourceFile() !== value!.getSourceFile()) return `\`${id.text}\` (${m}), which ${this.a.where(change)} changes`;
       }
       const spec = ts.isImportSpecifier(d) ? (d.propertyName ? `${d.propertyName.text} as ${d.name.text}` : d.name.text) : ts.isNamespaceImport(d) ? `* as ${d.name.text}` : `default as ${id.text}`;
-      const from = m.startsWith(".") ? this.fromRoot(m) : ts.isImportSpecifier(d) && EMBER_PLUGINS.test(m) ? "@freecorps/ember-auth/plugins" : m;
+      const from = local !== undefined ? this.fromRoot(local) : ts.isImportSpecifier(d) && EMBER_PLUGINS.test(m) ? "@freecorps/ember-auth/plugins" : m;
       need.imports.set(from, (need.imports.get(from) ?? new Set()).add(spec));
       return null;
     }
@@ -458,7 +465,7 @@ export class AuthConfigWriter {
   private leaveOut(n: ts.Node, what: string): void {
     const why = this.blocked(n, { imports: new Map(), decls: new Set() }, new Set());
     const name = ts.isObjectLiteralElementLike(n) ? nameOf(n) : undefined;
-    const where = `${this.rel}:${this.a.line(n)}`;
+    const where = `${this.name}:${this.a.line(n)}`;
     const target = "Better Auth runs in the Auth Durable Object, without a Convex ctx: write it there from what `defineAuth((env) => …)` has (bindings, variables, fetch)";
     const needs = why ? `it needs ${why}` : "what it holds is not known here";
     if (name !== undefined && HARMLESS.has(name) && n.parent && !this.path(n).includes(".")) {
@@ -548,7 +555,7 @@ export class AuthConfigWriter {
   }
   private stub(fn: FnNode, path: string, prefix: string): void {
     const why = this.blocked(fn, { imports: new Map(), decls: new Set() }, new Set());
-    const from = `${this.rel}:${this.a.line(fn)}`;
+    const from = `${this.name}:${this.a.line(fn)}`;
     this.forget(fn, fn.getStart(this.sf), fn.end);
     this.e.replace(fn.getStart(this.sf), fn.end, `${prefix}${isAsync(fn) ? "async " : ""}${this.thrower(fn, `${path} (${from})`)}`);
     this.manual.push({ node: fn, message: `the callback \`${path}\` uses ${why ?? "the Convex ctx"}, which ember/auth.config.ts does not have (Better Auth runs in the Auth Durable Object): it throws there until you port it. Use what \`defineAuth((env) => …)\` has: a provider's HTTP API through fetch, or a binding of \`env\`` });
@@ -567,7 +574,7 @@ export class AuthConfigWriter {
         this.envSeen.add(x);
         if (name === "NODE_ENV" || (name && /^CONVEX_/.test(name))) {
           this.forget(p, p.getStart(this.sf), p.end);
-          this.e.replace(p.getStart(this.sf), p.end, this.notPorted(`process.env.${name} (${this.rel}:${this.a.line(p)})`));
+          this.e.replace(p.getStart(this.sf), p.end, this.notPorted(`process.env.${name} (${this.name}:${this.a.line(p)})`));
           this.manual.push({ node: p, message: `\`process.env.${name}\` is set by Convex on every deployment, and Ember has no such variable, so an option that depends on it would change silently: write its value in ember/auth.config.ts, or read a variable of your own (\`ember env set\`). It throws there until you do` });
           return;
         }
@@ -585,7 +592,7 @@ export class AuthConfigWriter {
 
   private render(options: ts.ObjectLiteralExpression, organization: boolean, indexes: ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>): string {
     const out: string[] = [
-      `// Better Auth's options for this project's Auth Durable Object, from ${this.rel} (\`ember migrate convex\`). Ember adds the`,
+      `// Better Auth's options for this project's Auth Durable Object, from ${this.name} (\`ember migrate convex\`). Ember adds the`,
       "// database, the secret, the URL and the JWT.",
       'import { defineAuth } from "@freecorps/ember-auth";',
     ];

@@ -7,6 +7,7 @@ import { EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAM
 import { isFnNode, keyOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { Edits, skipSpace } from "./edits.ts";
+import type { Routes } from "./routes.ts";
 
 export interface ErrorSite {
   code: string;
@@ -25,6 +26,8 @@ export interface MigrationState {
   triggers: Array<{ module: string; name: string; table: string }>;
   /** The app's Better Auth component, when it uses one. */
   auth?: BetterAuth;
+  /** The routes on paths Ember serves itself. */
+  routes?: Routes;
 }
 
 interface Spec {
@@ -140,6 +143,7 @@ export class FileRewriter {
     this.st.auth?.apply(this);
     const visit = (n: ts.Node) => {
       if (this.st.auth?.owns(n)) return; // its text went to auth.config.ts
+      if (this.st.routes?.has(n)) return;
       if (ts.isCallExpression(n)) this.call(n);
       else if (ts.isNewExpression(n)) this.newExpr(n);
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
@@ -148,6 +152,8 @@ export class FileRewriter {
       ts.forEachChild(n, visit);
     };
     visit(this.sf);
+    const routes = this.st.routes?.apply(this.sf, this.e, (n) => this.deleteLine(n));
+    if (routes) this.count("routes on Ember's own paths left out", routes);
     this.triggerRegistrations();
     this.twins();
     this.imports();
@@ -330,7 +336,7 @@ export class FileRewriter {
     const final = code?.code ?? "AppError";
     const site = this.st.errors.get(final) ?? { code: final, raw: new Set<string>(), sites: [] };
     if (code) site.raw.add(code.raw);
-    site.sites.push(`${this.rel}:${this.a.line(n)}`);
+    site.sites.push(`${this.a.name(this.sf.fileName)}:${this.a.line(n)}`);
     this.st.errors.set(final, site);
     this.addImport(`${this.prefix}${this.st.errorsModule}`, "errors", false, this.errorsLocal);
     if (arg) this.e.replace(n.getStart(sf), arg.getStart(sf), `${this.errorsLocal}.${final}(`);

@@ -292,12 +292,16 @@ export class Analysis {
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
+  /** A file's path in the output, relative to the functions folder. */
   readonly rel: (file: string) => string;
+  /** What a file is called to a person: the original of a copy (outside.ts), else `rel`. */
+  readonly name: (file: string) => string;
 
-  constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string) {
+  constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string, name = rel) {
     this.program = program;
     this.files = files;
     this.rel = rel;
+    this.name = name;
     this.checker = program.getTypeChecker();
   }
 
@@ -555,10 +559,10 @@ export class Analysis {
     return sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   }
   where(n: ts.Node): string {
-    return `${this.rel(n.getSourceFile().fileName)}:${this.line(n)}`;
+    return `${this.name(n.getSourceFile().fileName)}:${this.line(n)}`;
   }
   find(n: ts.Node, severity: Severity, code: string, message: string): void {
-    this.findings.push({ file: this.rel(n.getSourceFile().fileName), line: this.line(n), severity, code, message });
+    this.findings.push({ file: this.name(n.getSourceFile().fileName), line: this.line(n), severity, code, message });
   }
 
   /** Finds every candidate, binds ctx roots and settles the fixed point. */
@@ -1678,7 +1682,7 @@ export class Analysis {
           const st = c.mixed!.stmt;
           const sf = st.getSourceFile();
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
-          const sites = new Set(t.refs.map((r) => `${this.rel(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
+          const sites = new Set(t.refs.map((r) => `${this.name(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
           this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations and of actions (\`${norm(c.mixed!.param.type!, 60)}\`): \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
         } else if (c.pure && this.converts(c) && !c.parent) {
           this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (its WebCrypto calls have synchronous forms, or it awaits only functions that do): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);

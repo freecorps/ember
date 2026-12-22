@@ -188,7 +188,7 @@ export function envReads(a: Analysis, files: Iterable<ts.SourceFile>): EnvRead[]
             const k = a.builderKind(p.expression);
             if (k === "query" || k === "mutation") kind = k;
           }
-          out.push({ name: access.name, file: a.rel(sf.fileName), line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, kind });
+          out.push({ name: access.name, file: a.name(sf.fileName), line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1, kind });
         }
       }
       ts.forEachChild(n, visit);

@@ -8,6 +8,7 @@ import { builtinModules } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { LIBRARIES, type Verdict } from "./libraries.ts";
+import { outsideModules } from "./outside.ts";
 
 export interface LibraryFinding {
   /** The import (`sharp`, `node:fs`) or the dependency name. */
@@ -133,7 +134,7 @@ function findPackageJson(src: string): string | null {
 
 const ORDER: Record<LibraryFinding["verdict"], number> = { no: 0, partial: 1, unknown: 2, works: 3 };
 
-/** Root files migrateConvex does not convert (Convex auth providers, Convex components). */
+/** Root files migrateConvex does not convert (Convex auth providers, Convex components): never part of the output. */
 export const CONVEX_CONFIG = /^(auth|convex)\.config\.(ts|js)$/;
 
 /** Checks the functions folder `src` (`convex/`) and its package.json against libraries.ts. */
@@ -142,9 +143,9 @@ export function checkLibraries(src: string): LibraryCheck {
   // A bad --src: migrateConvex says so.
   if (!existsSync(root) || !statSync(root).isDirectory()) return { packageJson: null, findings: [], blocking: [] };
   const byModule = new Map<string, LibraryFinding>();
-  for (const f of walk(root)) {
-    // The configuration files migrateConvex skips (never part of the converted output).
-    if (CONVEX_CONFIG.test(f)) continue;
+  const files = walk(root).filter((f) => !CONVEX_CONFIG.test(f));
+  // And the server modules outside the folder that are converted with it (outside.ts).
+  for (const f of [...files, ...outsideModules(root, files).copies.values()]) {
     for (const spec of importSpecifiers(readFileSync(join(root, f), "utf8"), f)) {
       if (REWRITTEN.test(spec)) continue;
       const pkg = packageOf(spec);

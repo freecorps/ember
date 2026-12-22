@@ -31,6 +31,7 @@ import type { CompatPart } from "./auth-compat.ts";
 import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, plainModule, resolveModule, type AuthConfigResult } from "./auth-config.ts";
 import { authFields, declaredFields, TENANT_MODELS, type AuthFields } from "./auth-fields.ts";
 import { PROVIDER_TOKEN_TARGET, VERIFICATION_TARGET, type AuthComponent, type LocalComponent } from "./components.ts";
+import { onlyReturns } from "./routes.ts";
 import type { FileRewriter } from "./rewrite.ts";
 
 /** The Better Auth models whose rows Ember copies into the organization shards (`REPLICATED_MODELS` of ember-auth). */
@@ -760,9 +761,19 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   private whole(id: ts.Identifier): ts.Identifier | ts.PropertyAccessExpression {
     return ts.isPropertyAccessExpression(id.parent) && id.parent.name === id ? id.parent : id;
   }
+  /** Code another part of the codemod leaves out (routes.ts). */
+  leftOut: (n: ts.Node) => boolean = () => false;
+  /** `(ctx, request) => createAuth(ctx).handler(request)`: a function that only hands the request to Better Auth. */
+  isHandler(fn: FnNode): boolean {
+    const x = onlyReturns(fn);
+    const callee = x && ts.isCallExpression(x) ? skipOuter(x.expression) : undefined;
+    const arg = x && ts.isCallExpression(x) && x.arguments.length === 1 ? skipOuter(x.arguments[0]!) : undefined;
+    const request = fn.parameters[1]?.name;
+    return !!callee && ts.isPropertyAccessExpression(callee) && callee.name.text === "handler" && this.isInstance(callee.expression) && !!arg && ts.isIdentifier(arg) && !!request && ts.isIdentifier(request) && arg.text === request.text;
+  }
   /** Code that goes with the component: the option builders' own statements. */
   private gone(n: ts.Node): boolean {
-    return this.owns(n) || this.clients.some((c) => c.decl.getSourceFile() === n.getSourceFile() && n.pos >= c.stmt.pos && n.end <= c.stmt.end);
+    return this.owns(n) || this.leftOut(n) || this.clients.some((c) => c.decl.getSourceFile() === n.getSourceFile() && n.pos >= c.stmt.pos && n.end <= c.stmt.end);
   }
 
   // ---------------------------------------------------------------------------------------- authComponent

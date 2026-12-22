@@ -181,7 +181,7 @@ export function componentFindings(a: Analysis, src: string, all: string[], comps
             else if (target.kind.endsWith("query")) message = `${ref} reads \`${fn}\`, a ${target.kind} of the local component \`${comp.name}\` (${file}:${target.line}), which is not converted: move it into an app helper (a synchronous function over ctx.db, with its tables in ember/schema.ts) and call that instead, or port \`${comp.name}\` as an Ember component (defineComponent, ${CONTRACT})`;
             else message = `${ref} calls \`${fn}\`, a ${target.kind} of the local component \`${comp.name}\` (${file}:${target.line}), which is not converted: port \`${comp.name}\` as an Ember component (defineComponent, ${CONTRACT}), or move the function and its tables into the app`;
           }
-          const f: Finding = { file: a.rel(sf.fileName), line: a.line(n), ...kind, message };
+          const f: Finding = { file: a.name(sf.fileName), line: a.line(n), ...kind, message };
           calls.set(comp, [...(calls.get(comp) ?? []), f]);
           return;
         }

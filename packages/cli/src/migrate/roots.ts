@@ -98,7 +98,7 @@ const byPlace = (x: { file: string; line: number }, y: { file: string; line: num
 
 /** Builds the report (see the module comment). `findings` is the result's sorted list. */
 export function rootReport(a: Analysis, findings: readonly Finding[]): RootReport {
-  const place = (n: ts.Node) => ({ file: a.rel(n.getSourceFile().fileName), line: a.line(n) });
+  const place = (n: ts.Node) => ({ file: a.name(n.getSourceFile().fileName), line: a.line(n) });
   const located = (kind: RootKind, label: string, n: ts.Node): RootRef => {
     const at = place(n);
     return { kind, label, key: `${kind}:${label}@${at.file}:${at.line}`, at };
