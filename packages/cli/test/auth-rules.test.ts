@@ -82,7 +82,7 @@ export const ok = query({ handler: (ctx) => ctx.db.query("auth:member").withInde
 export const wrong = query({ handler: (ctx) => ctx.db.query("auth:member").withIndex("by_user_role", (q) => q.eq("role", "owner")).first()?.id ?? null });
 `,
       );
-      const v = await verifyMigration(project.dir, { root: project.root });
+      const v = await verifyMigration(project.dir, { root: project.root, compilerOptions: { customConditions: ["@freecorps/ember-source"], types: ["node"] } });
       expect(v.codegenError).toBeUndefined();
       // Only the line that skips the index's first field.
       expect(v.diagnostics.map((d) => d.split(":").slice(0, 2).join(":"))).toEqual(["members.ts:3"]);
