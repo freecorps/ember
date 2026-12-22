@@ -54,6 +54,8 @@ export type EmberErrorCode =
   | "ReadOnlyTable"
   /** `ctx.authCommands` at more than one Auth shard, with a `where` or `data` that names no single owner (#235). */
   | "CommandNotRoutable"
+  /** `ctx.authCommands` under an `opts.key` whose first command is still pending with other content (#235). */
+  | "CommandKeyReused"
   /** `ctx.db.insert(table, doc, { id })` with an id a document already has (an insert never overwrites). */
   | "DocumentExists"
   /**
@@ -65,7 +67,8 @@ export type EmberErrorCode =
   /**
    * Nothing was written or read; retry later. `data` is an `UnavailableData` when the runtime knows why (the bucketed
    * shard catalog, #218): `reason` names the cause and `retryAfterMs`, when present, when to retry. The `.e2ee()`
-   * catalog gate already returned this code (untyped, without `data`).
+   * catalog gate already returned this code (untyped, without `data`). One exception, `reason: "auth"`: a write of
+   * `ctx.authAdmin` whose answer did not come may have been applied.
    */
   | "Unavailable";
 
@@ -85,7 +88,9 @@ export type UnavailableReason =
    * `ember replicas migrate`'s pause (#220, replicated-snapshots.md §11.3 step 3): a commit in `global:main` that writes a
    * `.replicated()` table is refused until the step resumes (`retryAfterMs`); other writes and every read continue.
    */
-  | "maintenance";
+  | "maintenance"
+  /** `ctx.authAdmin`: the Auth shard did not answer in time, or could not serve the call yet (#235). */
+  | "auth";
 
 /** The `data` of an `Unavailable` error raised by the runtime. */
 export interface UnavailableData {

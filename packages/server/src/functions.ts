@@ -49,6 +49,7 @@ import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import type { AnyClaims, AuthCtx, ClaimName, Identity } from "./types.ts";
 import type { VectorSearchQuery, VectorSearchResult } from "./vector.ts";
 import type { AiSearchQuery, AiSearchResult } from "./aiSearch.ts";
+import type { AuthAdmin } from "./auth-admin.ts";
 import type { AuthCommands } from "./auth-commands.ts";
 
 // ------------------------------------------------------------------------------------------------ db types
@@ -347,6 +348,13 @@ export interface ActionCtx<DM extends GenericDataModel = AnyDataModel, Claims = 
    * `BrowserNotConfigured` without the `EMBER_BROWSER` binding (in `ember dev`: use `ember dev --remote`).
    */
   browser: ActionBrowser;
+  /**
+   * Better Auth's tables, from an action (docs/design/auth-commands.md §11, #235): `await ctx.authAdmin.<model>.findOne/
+   * findMany/count(…)`, and `create/update/delete/deleteMany(…)`, which answer once applied. With the authority of the
+   * action's own shard: `global:main` reads and writes every row, `org:<id>` its organization's. Secret fields are never
+   * answered. Not in component functions (v1).
+   */
+  authAdmin: AuthAdmin;
 }
 
 // ------------------------------------------------------------------------------------------------ functions

@@ -42,6 +42,25 @@ async function pumpQueue(shards: string[], done: () => Promise<boolean>, timeout
 const reset = () => Object.assign(probes, { inFlight: 0, max: 0, started: [] });
 
 describe("workpool in workerd", () => {
+  it("an item that fails after its ctx.authAdmin writes and runs again, in a new job, sends the same commands; another item does not (#235)", async () => {
+    const shard = "org:wp-admin";
+    probes.commands = [];
+    probes.failures = 1;
+    const run = async () => {
+      const id = (await call("mutation", "api:enqueueAdmin", {}, shard)) as string;
+      await pumpQueue([shard], async () => (await call("query", "api:status", { id }, shard))?.state === "finished");
+    };
+    await run();
+    expect(probes.commands).toHaveLength(4);
+    const first = probes.commands.slice(0, 2);
+    expect(probes.commands.slice(2)).toEqual(first);
+    expect(new Set(first.flatMap((c) => [c.id, c.rowId])).size).toBe(4);
+    await run();
+    const ids = new Set(first.flatMap((c) => [c.id, c.rowId]));
+    expect(probes.commands.slice(4).flatMap((c) => [c.id, c.rowId]).filter((x) => ids.has(x))).toEqual([]);
+    expect(probes.commands).toHaveLength(6);
+  });
+
   it("a burst of 20 with maxParallelism 3: never more than 3 at once, FIFO, one onComplete each", async () => {
     reset();
     const shard = "wp:burst";

@@ -3,6 +3,7 @@
 // Durable Object (its own transaction). Internal functions are callable from actions; clients only reach public ones.
 
 import {
+  authAdminCtx,
   checkAccess,
   checkedEnv,
   checkShard,
@@ -33,6 +34,7 @@ import {
   type ShardsApi,
 } from "@freecorps/ember-server";
 import { validate, withDefaults } from "@freecorps/ember-values";
+import { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
 import { appEnv, indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
@@ -161,6 +163,8 @@ export interface RunActionOptions {
   system?: boolean;
   /** `args` already went through `prepare` (defaults applied, validated): not done again. */
   prepared?: boolean;
+  /** The id of the job that runs it (the same on each of the job's runs): `ctx.authAdmin`'s writes derive theirs from it. */
+  job?: string;
 }
 
 /**
@@ -211,7 +215,7 @@ export class ActionRunner {
      * `local`: the shard whose calls are not RPCs (an action job run by its own shard reaches it directly), so they
      * are not counted. `budget`: an invocation's budget shared by several runners (one alarm running several jobs).
      */
-    o: { local?: string; budget?: RpcBudget } = {},
+    private readonly o: { local?: string; budget?: RpcBudget; /** `local` is not the name of the object it runs in. */ misnamed?: boolean } = {},
   ) {
     this.budget = o.budget ?? invocationBudget();
     this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
@@ -244,7 +248,7 @@ export class ActionRunner {
     return this.validate(fn, f.args, ready, "arguments") ? { ok: false } : { ok: true, args: ready };
   }
 
-  async run(fn: string, args: unknown, shard: string, identity: Identity | null, opts: RunActionOptions = {}): Promise<MutationOutcome> {
+  async run(fn: string, args: unknown, shard: string, identity: Identity | null, opts: RunActionOptions & { /** The run of the action that called it. */ run?: AuthAdminRun } = {}): Promise<MutationOutcome> {
     const t = performance.now();
     const out = await this.runInner(fn, args, shard, identity, opts);
     // Rows are counted by the shard calls the action makes (recorded as their own query/mutation points).
@@ -261,7 +265,7 @@ export class ActionRunner {
     return out;
   }
 
-  private async runInner(fn: string, args: unknown, shard: string, identity: Identity | null, opts: RunActionOptions): Promise<MutationOutcome> {
+  private async runInner(fn: string, args: unknown, shard: string, identity: Identity | null, opts: RunActionOptions & { run?: AuthAdminRun }): Promise<MutationOutcome> {
     const denied = this.check(fn, !!opts.internal);
     if (denied) return { ok: false, error: denied };
     const scope = lookup(this.config).scopes.scopeOfFunction(fn);
@@ -287,7 +291,7 @@ export class ActionRunner {
     try {
       const system = !!opts.system && identity === null;
       checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
-      const value = await f.handler({ ...this.ctx(shard, identity, scope, system), fail: failApi(f) }, args);
+      const value = await f.handler({ ...this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() })), fail: failApi(f) }, args);
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");
         if (r) return r;
@@ -381,7 +385,7 @@ export class ActionRunner {
   }
 
   /** `system`: a system run's ctx (no identity): its shard calls check no `fromAuth` claim. */
-  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false): ActionCtx {
+  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun): ActionCtx {
     system &&= identity === null;
     const handle = this.handle(shard, identity, scope, system);
     const storage = actionStorage(this.env, shard, () => this.shardApi(shard));
@@ -398,9 +402,10 @@ export class ActionRunner {
           return identity;
         },
       },
-      runAction: async (ref: unknown, args?: unknown) => {
+      runAction: async (ref: unknown, args?: unknown, o?: { /** `runActionAs`, from a component. */ runKey?: string }) => {
         const { name } = this.resolve(scope, ref, "action");
-        const out = await this.run(name, args ?? {}, shard, identity, { internal: true, ...(system ? { system } : {}) });
+        const of = scope.path.length && o?.runKey !== undefined ? { job: JSON.stringify([...scope.path, o.runKey]), writes: new Map() } : run;
+        const out = await this.run(name, args ?? {}, shard, identity, { internal: true, ...(system ? { system } : {}), ...(of ? { run: of } : {}) });
         if (!out.ok) throw callError(out.error);
         return out.value;
       },
@@ -409,6 +414,12 @@ export class ActionRunner {
         return this.handle(other, identity, scope, system);
       },
       shards: this.shards(identity, scope, system),
+      authAdmin: authAdminCtx(() => {
+        if (scope.path.length) throw new ActionCallError("InvalidFunction", "ctx.authAdmin is not available in component functions (v1, docs/design/auth-commands.md §11)");
+        // Its authority is the shard's name, which the shard learned from its callers (as `sendAuthCommands` checks it).
+        if (this.o.misnamed) throw new ActionCallError("Unavailable", `authAdmin: this shard is not ${shard}, the name it holds`);
+        return authAdminHost({ env: this.env, hook: this.config.auth?.commands, source: shard, run, spend: () => void this.budget.spent++ });
+      }),
       env: checkedEnv(appEnv(this.env as Record<string, unknown>), this.config.app?.env),
       now: Date.now(),
       // External index search (ai-indexes.ts) loads on first use: most actions never search.

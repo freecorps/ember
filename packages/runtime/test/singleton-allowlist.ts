@@ -46,6 +46,12 @@ export const ALLOWED = {
       "a mutation that issued Auth commands (ctx.authCommands): the shard's alarm sends them to the Auth DO, one call per batch of up to 32 per Auth shard, off the mutation's own ack path; a mutation that issues none adds no call. From any shard but `global:main` the same one call is `auth.applyTenantCommands` (slice 3), which examples/files-auth-jobs/test/singletons.test.ts counts on the real Auth DO",
     removedBy: "by design (#235, docs/design/auth-commands.md §11, decision 13); one Auth DO at N = 1, the target's own Auth shard at N > 1 (#235 slice 2)",
   },
+  authAdmin: {
+    expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.readRows"] },
+    reason:
+      "an action that calls ctx.authAdmin: one call per read, and one per write (`auth.applyCommands`, `auth.applyTenantCommands` from any shard but `global:main`), plus one per `retry` or redirect it follows within its 2 s. Only the action's own calls: an action that makes none adds none. The real Auth DO's are counted in examples/files-auth-jobs/test/singletons.test.ts",
+    removedBy: "by design (#235, docs/design/auth-commands.md §11, decision 13); one Auth DO at N = 1, the row's own Auth shard at N > 1",
+  },
   routedToGlobal: {
     expect: { counts: { global: 1, system: 0, auth: 0 }, calls: ["global.query"] },
     reason: "a function explicitly routed to global:main runs there",

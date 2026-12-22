@@ -10,7 +10,8 @@
 /** Fields that never leave the Auth DO even if Better Auth does not flag them `returned: false`. */
 export const HIDDEN_FIELDS: Record<string, readonly string[]> = {
   account: ["password", "accessToken", "refreshToken", "idToken"],
-  verification: ["value"],
+  // Its identifier too: Better Auth puts the token itself in it (`reset-password:<token>`, a magic link's, `delete-account-<token>`).
+  verification: ["value", "identifier"],
   twoFactor: ["secret", "backupCodes"],
   jwks: ["privateKey"],
   apikey: ["key"],
@@ -21,7 +22,8 @@ export const HIDDEN_FIELDS: Record<string, readonly string[]> = {
   // oauthProvider: client secrets (hashed, still a credential) and the tokens it issued.
   oauthClient: ["clientSecret"],
   oauthAccessToken: ["token"],
-  oauthRefreshToken: ["token"],
+  // `rotationReplayResponse`: the last answer to a refresh, tokens included (encrypted).
+  oauthRefreshToken: ["token", "rotationReplayResponse"],
   // deviceAuthorization: the device code is what the device polls with (a session once approved); the user code is
   // what the user types to claim and approve the request.
   deviceCode: ["deviceCode", "userCode"],

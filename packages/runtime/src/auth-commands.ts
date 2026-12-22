@@ -216,7 +216,7 @@ function isAnswer(a: unknown): a is AuthCommandAnswer {
  * answers a row by key sent to D, naming another of the `shards` Auth shards; a `notHeld` only a row sent under a `bid`,
  * naming that `bid`.
  */
-export function cmdCheckAnswer(sent: readonly CmdRow[], answers: unknown, shards = 1): string | null {
+export function cmdCheckAnswer(sent: ReadonlyArray<Pick<CmdRow, "id" | "key" | "bid" | "target">>, answers: unknown, shards = 1): string | null {
   if (!Array.isArray(answers) || (sent.length > 0 && answers.length === 0)) return "applyCommands answered no result";
   if (answers.length > sent.length) return `applyCommands answered ${answers.length} results for ${sent.length} commands`;
   for (let i = 0; i < answers.length; i++) {

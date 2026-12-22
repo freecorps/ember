@@ -354,6 +354,60 @@ describe("exactly once across crashes (§5.4)", () => {
     expect(runs![1]).toEqual(runs![0]);
     expect(await usersByEmail(c.data!.email)).toHaveLength(1);
   });
+
+  it("opts.key given to another command: that one fails, and the first keeps its result; the same with new dates gets it (§6.3)", async () => {
+    const key = `k-${rnd()}`;
+    const c = { ...createUser({ createdAt: Date.now() }), key };
+    const [a] = await issue([c]);
+    const [first] = await settled([a!.id]);
+    const results = async (n: number) => (await vi.waitFor(async () => {
+      const [r] = await resultsOf([a!.id]);
+      expect(r).toHaveLength(n);
+      return r!;
+    }, { timeout: 5000 })).at(-1);
+    const { email } = c.data as { email: string };
+    await issue([{ model: "user", op: "delete", where: [{ field: "email", value: email }], key }]);
+    expect(await results(2)).toMatchObject({ ok: false, error: { code: "CommandKeyReused", message: expect.stringMatching(/a key of its own/) } });
+    await issue([{ ...c, data: { ...c.data, name: "Another" } }]);
+    expect(await results(3)).toMatchObject({ ok: false, error: { code: "CommandKeyReused" } });
+    await issue([{ ...c, data: { ...c.data, createdAt: Date.now() + 5_000 } }]);
+    expect(await results(4)).toEqual(first);
+    expect(await usersByEmail(email)).toMatchObject([{ name: c.data!.name }]);
+  });
+
+  it("a result kept by a version that stored no content is read as it is; what is kept now never shows in an answer", async () => {
+    const c = wire(createUser());
+    const [first] = await apply([c]);
+    expect(Object.keys(first!).sort()).toEqual(["id", "ok", "result"]);
+    expect(await apply([c])).toEqual([first]);
+    const kept = JSON.parse(String((await seenOf(c.id))[0]!.result)) as Record<string, unknown>;
+    expect(kept.print).toHaveLength(2);
+    const failed = { id: `old-${rnd()}`, ok: false, error: { code: "NotFound", message: "synthetic" } };
+    for (const old of [first!, failed]) {
+      await onAuth(`INSERT OR REPLACE INTO "_ember_auth_cmd_seen" ("source", "id", "result", "rr", "at") VALUES (?, ?, ?, 0, ?)`, SHARD, old.id, JSON.stringify(old), Date.now());
+      expect(await apply([{ ...wire(createUser()), id: old.id }])).toEqual([old]);
+    }
+  });
+
+  it("the same content (§6.3): not the row id a create drew, but whether a date is set or cleared", async () => {
+    const c = wire(createUser());
+    const [first] = await apply([{ ...c, data: { ...c.data, id: `drawn-${rnd()}` } }]);
+    expect(first).toMatchObject({ ok: true });
+    expect(await apply([{ ...c, data: { ...c.data, id: `another-${rnd()}` } }])).toEqual([first]);
+    const { id } = (first as { result: { id: string } }).result;
+    const u = wire({ model: "user", op: "update", where: byId(id), data: { updatedAt: Date.now() } });
+    const [set] = await apply([u]);
+    expect(await apply([{ ...u, data: { updatedAt: Date.now() + 5_000 } }])).toEqual([set]);
+    expect(codeOf((await apply([{ ...u, data: { updatedAt: null } }]))[0])).toBe("CommandKeyReused");
+  });
+
+  it("a command sent again gets its result though a field of its data became a date, or no longer is one", async () => {
+    const c = wire(createUser({ createdAt: Date.now() }));
+    const [first] = await apply([c]);
+    const kept = JSON.parse(String((await seenOf(c.id))[0]!.result)) as { print: string[] };
+    await onAuth(`UPDATE "_ember_auth_cmd_seen" SET "result" = ? WHERE "id" = ?`, JSON.stringify({ ...first, print: [kept.print[0], "of another schema"] }), c.id);
+    expect(await apply([c])).toEqual([first]);
+  });
 });
 
 /** M2 on PR #477: Better Auth runs with the app's own plugin objects, never copies of them. */

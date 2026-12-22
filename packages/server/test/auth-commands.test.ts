@@ -223,6 +223,12 @@ describe("N > 1 Auth shards", () => {
       // Two owners in one where.
       { model: "member", op: "delete", where: [{ field: "id", value: a }, { field: "organizationId", value: b }] },
       { model: "session", op: "delete", where: [{ field: "id", value: a }, { field: "id", value: b, connector: "OR" }] },
+      // Not a schema key: a renamed column, `_id`, an unknown name, whatever id they hold.
+      ...["session_token", "_id", "nope"].flatMap((field) => [
+        { model: "session", op: "delete", where: [{ field, value: a }] },
+        { model: "session", op: "deleteMany", where: [{ field, value: a }] },
+        { model: "user", op: "update", where: [{ field, value: a }], data: { name: "x" } },
+      ]),
     ]) {
       expect(() => call(e, c), JSON.stringify(c)).toThrow(expect.objectContaining({ code: "CommandNotRoutable" }));
     }
@@ -297,6 +303,24 @@ describe("the row (§4.1)", () => {
     const third = e.runMutation("c:invite", { email: "dup@example.test", key: "invite:dup" }).value as { user: { id: string } };
     expect(third.user.id).toBe(first.user.id);
     expect(rows().filter((r) => r.model === "user")).toHaveLength(1);
+  });
+
+  test("a pending key for other content is refused and its mutation rolls back; for the same with its dates drawn again it is not (§6.3)", () => {
+    const { e, rows } = engine();
+    const call = (a: Record<string, unknown>) => e.runMutation("c:call", { opts: { key: "k" }, ...a });
+    const where = [{ field: "id", value: "u" }];
+    const first = call({ model: "user", op: "update", where, data: { name: "Ana", banExpires: 1_800_000_000_000, seenAt: "2026-01-01T00:00:00.000Z" } }).value;
+    expect(call({ model: "user", op: "update", where, data: { seenAt: "2026-01-02T00:00:00.000Z", banExpires: 1_800_000_000_001, name: "Ana" } }).value).toEqual(first);
+    const data = { name: "Ana", banExpires: 1, seenAt: "2026-01-01T00:00:00.000Z" };
+    for (const other of [{ data: { ...data, banExpires: 1_800_000_000_000, name: "Bia" } }, { data: { ...data, banExpires: null } }, { data }, { data: { name: "Ana" } }, { where: [{ field: "id", value: "v" }] }, { op: "delete", data: undefined }, { model: "organization" }]) {
+      const e2 = (() => { try { call({ model: "user", op: "update", where, data: { ...data, banExpires: 1_800_000_000_000 }, ...other }); } catch (x) { return x as { code: string; message: string }; } })();
+      expect([other, e2?.code]).toEqual([other, "CommandKeyReused"]);
+      expect(e2!.message).toContain("its own key");
+    }
+    expect(rows()).toHaveLength(1);
+    // A create draws the same id again.
+    const made = call({ model: "team", op: "create", data: { organizationId: "o", name: "A" }, opts: { key: "t" } }).value;
+    expect(call({ model: "team", op: "create", data: { name: "A", organizationId: "o" }, opts: { key: "t" } }).value).toEqual(made);
   });
 
   test("bid and not_held are TEXT: a 32-digit all-numeric bid reads back as written (§4.1)", () => {
