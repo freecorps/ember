@@ -208,6 +208,12 @@ describe("fields a command would refuse after the commit", () => {
   it("a user's `input: false` fields are a system shard's to write: an action converts", () => {
     converted(inAction(update("user", "{ banned: true }")), 'authUpdateOne(ctx, "user", [{ field: "id", value: args.a }], { banned: true })', plugin("admin"));
   });
+  it("`banned`: a user's converts in an action; an `input: false` field of that name on an organization's row is manual", () => {
+    const admin = plugin("admin");
+    const plugins = admin.plugins.replace("organization()", 'organization({ schema: { member: { additionalFields: { banned: { type: "boolean", input: false } } } } })');
+    for (const wrap of [inAction, inMutation]) left(wrap(update("member", "{ banned: true }")), /it sets `banned`, which Better Auth sets itself \(`input: false`\)/, { ...admin, plugins });
+    converted(inAction(update("user", "{ banned: true }")), 'authUpdateOne(ctx, "user"', { ...admin, plugins });
+  });
   it("a new row without a field it needs; data that is empty or not all in sight", () => {
     left(inMutation(create("member", 'organizationId: args.a, userId: args.b, role: "x"')), /its `data` has no `createdAt`, which a new row needs/);
     left(inMutation(update("member", "{}")), /its `update` has no field/);
@@ -275,6 +281,35 @@ describe("what runs with a write", () => {
   });
   it("a delete says what Better Auth deletes with the row", () => {
     expect(converted(inMutation(`await ${write("deleteOne", `{ model: "organization", ${BY_ID} }`)};`), "authCommands(")).toContain("Better Auth deletes the row's members, invitations, teams and roles with it");
+  });
+  it("a write that takes access away says how long the old access holds", () => {
+    const HOLDS = "Until it is applied the old access still holds, and if it fails for good it stays: pass `onComplete` if the app must know.";
+    const COPIES = "The shards' copies of Better Auth's rows follow a moment later: until then the old access still holds there.";
+    const o = { plugins: TEAMS };
+    const op = (name: string, model: string, more = "") => `await ${write(name, `{ model: "${model}", ${BY_ID}${more} }`)};`;
+    const text = (body: string, wrap = inMutation) => converted(wrap(body), wrap === inMutation ? "authCommands(" : "await auth", o);
+    for (const model of ["user", "session", "organization", "member", "team", "teamMember", "invitation", "organizationRole"]) {
+      expect(text(op("deleteOne", model)), model).toContain(HOLDS);
+      const action = text(op("deleteOne", model), inAction);
+      expect(action, model).not.toContain(HOLDS);
+      // (A session and a role have no copy in the shards.)
+      expect(action.includes(COPIES), model).toBe(model !== "session" && model !== "organizationRole");
+    }
+    expect(converted(inAction(op("deleteOne", "user")), "authDeleteOne(", { plugins: "" })).not.toContain(COPIES); // no organizations, no copies
+    expect(text(`await ${write("deleteMany", '{ model: "session", where: [{ field: "userId", value: args.a }] }', PAGE)};`)).toContain(HOLDS);
+    for (const [model, field, value] of [["member", "role", '"member"'], ["invitation", "status", '"canceled"'], ["invitation", "expiresAt", "1"]] as const) {
+      expect(text(op("updateOne", model, `, update: { ${field}: ${value} }`)), field).toContain(HOLDS);
+      expect(text(op("updateOne", model, `, update: { ${field}: ${value} }`), inAction), field).toContain(COPIES);
+    }
+    for (const wrap of [inMutation, inAction]) for (const what of [HOLDS, COPIES]) expect(text(op("updateOne", "organization", ', update: { name: "x" }'), wrap)).not.toContain(what);
+    expect(text(`await ${write("create", '{ model: "team", data: { name: "x", organizationId: args.a, createdAt: 1 } }')};`)).not.toContain(HOLDS);
+  });
+  it("in a mutation from 0.13.0 on, a ban, a role's permission and a session's end say it too", () => {
+    const files = { "convex.config.ts": CONFIG, "auth.ts": setup({ plugins: `admin(), ${TEAMS}`, more: 'import { admin } from "better-auth/plugins";\n' }), "../bun.lock": '"@convex-dev/better-auth": ["@convex-dev/better-auth@0.13.1", "", {}],\n' };
+    for (const [model, data] of [["user", "banned: true"], ["user", "banExpires: 1"], ["organizationRole", 'permission: "{}"'], ["session", "expiresAt: 1"]] as const) {
+      const r = snippet({ ...files, "a.ts": HEAD + inMutation(`await ${write("updateOne", `{ model: "${model}", ${BY_ID}, update: { ${data} } }`)};`) });
+      expect(r.findings.find((f) => f.code === "auth-write"), data).toMatchObject({ severity: "review", message: expect.stringContaining("Until it is applied the old access still holds, and if it fails for good it stays") });
+    }
   });
   it("an empty where still names the target", () => {
     left(inMutation(`await ${write("deleteMany", '{ model: "session", where: [] }', PAGE)};`), /it has no `where`\. The target is `ctx\.authCommands\.session\.deleteMany\(…\)`/);

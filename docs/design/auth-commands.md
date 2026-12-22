@@ -535,7 +535,7 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
   - a call a trigger of the app reaches: Ember's triggers run for commands too, and it could set itself off again;
   - a call with a read of the same model after it in the transaction (later in the function, in a loop around it, in a function it calls or that calls it, through any reference to one) or in a function the transaction schedules or hands on, before the write too, since that may run before the command is sent, or one that cannot be told (after a delete, a read of any model, since deletes cascade): the read would see the row as it was, so a membership just deleted would still pass a check.
 - The component and its operations are followed through other names (`const ba = components.betterAuth`, `const { updateOne } = …adapter`), as for the reads.
-- A rewritten call loses `await`, since `ctx.authCommands` is synchronous, and gains a `// TODO(ember): onComplete` note. It is also listed under "To review" (`auth-write`): when it is applied, with what authority, what happens when no row matches, what a delete takes with it, and that `deleteMany` deletes every match where Convex deleted a page.
+- A rewritten call loses `await`, since `ctx.authCommands` is synchronous, and gains a `// TODO(ember): onComplete` note. It is also listed under "To review" (`auth-write`): when it is applied, with what authority, what happens when no row matches, what a delete takes with it, how long the old access holds after a write that takes it away, and that `deleteMany` deletes every match where Convex deleted a page.
 
 ## 14. The model (`packages/auth/test/commands-model/`)
 
