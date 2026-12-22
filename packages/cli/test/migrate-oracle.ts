@@ -61,10 +61,10 @@ const answer = async (run: () => unknown): Promise<unknown> => {
   }
 };
 
-/** What `see` of `a.ts` answers on Convex: every call of `ctx` gives a Promise. An error is its message. */
+/** What `see` of `a.ts` answers on Convex: every call of `ctx` gives a Promise, and nobody is signed in. An error is its message. */
 export async function onConvex(files: Files, asked: string[] = []): Promise<unknown> {
   const item = async (id: string) => ({ _id: id, open: true });
-  return answer(() => (load(files, { query: plain, mutation: plain, action: plain }, asked).see as Handler)({ db: { get: item } }, { id: "x", kind: "b", ids: ["x", "y"] }));
+  return answer(() => (load(files, { query: plain, mutation: plain, action: plain }, asked).see as Handler)({ db: { get: item }, auth: { getUserIdentity: async () => null } }, { id: "x", kind: "b", ids: ["x", "y"] }));
 }
 const schema = server.defineSchema({ tables: { items: server.defineTable({ open: server.v.boolean() }) } });
 /** What it answers on Ember's engine; an error is its code (`AsyncHandler`: the run was refused), or its message. */

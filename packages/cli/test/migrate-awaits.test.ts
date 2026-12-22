@@ -252,7 +252,7 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "JSON.parse": `async function parsed(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return JSON.parse("true");\n}\n${unless("await parsed(ctx, id)")}`,
     "a function of a type parameter, given a value": `async function first<T>(ctx: QueryCtx, v: T, id: string) {\n  await ctx.db.get(id as never);\n  return v;\n}\n${unless("await first(ctx, id, id)")}`,
     "a function that returns nothing": `async function touch(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  console.log(id);\n}\n${handler("await touch(ctx, id);\n  await local(ctx, id).then((x) => console.log(x));")}`,
-    "the elements of a `for await`": handler('for await (const ok of ids.map((x) => local(ctx, x))) if (!ok) return "denied";'),
+    "the elements of a `for await`": handler('for await (const ok of [local(ctx, id), ...[1, 2].map(() => local(ctx, id))]) if (!ok) return "denied";'),
     "a generator": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) yield await local(ctx, x);\n  yield* [local(ctx, ids[0]!)];\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
     "a ctx with more in it": unless("await local({ ...ctx, user: id } as QueryCtx, id)"),
     "a ctx with its own db": unless("await local({ ...ctx, db: ctx.db }, id)"),

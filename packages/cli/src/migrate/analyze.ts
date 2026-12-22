@@ -21,6 +21,7 @@ import { Callers } from "./callers.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { ownCtx } from "./own-ctx.ts";
+import { StartedCalls } from "./started.ts";
 import { References } from "./references.ts";
 import { Wrapped } from "./wrapped.ts";
 
@@ -88,7 +89,7 @@ interface Blocker {
  * Where a Promise comes from, for the root-cause report only (roots.ts): the conversion reads `k`, `why` and `io`.
  * `async-function`: an async function that is not a candidate (`decl`); the others are reason classes keyed on `at`.
  */
-export type RootKind = "async-function" | "fetch" | "run-action" | "timer" | "new-promise" | "promise-method" | "promise-all" | "unknown-type" | "promise-type" | "unknown-caller";
+export type RootKind = "async-function" | "fetch" | "run-action" | "timer" | "new-promise" | "promise-method" | "promise-all" | "unknown-type" | "promise-type" | "started-promise" | "unknown-caller";
 export type Klass = {
   k: "value" | "sync" | "promise" | "unknown";
   why?: string;
@@ -205,6 +206,12 @@ function returnedInTry(e: ts.Node): ts.ReturnStatement | undefined {
     if (ts.isTryStatement(t) && t.tryBlock === p && t.catchClause) return r;
   }
   return undefined;
+}
+/** A list that nothing else holds: a literal, or what `.map(f)` gives. */
+function isMadeThere(e: ts.Expression): boolean {
+  const x = skipOuter(e);
+  if (ts.isConditionalExpression(x)) return isMadeThere(x.whenTrue) && isMadeThere(x.whenFalse);
+  return ts.isArrayLiteralExpression(x) || (ts.isCallExpression(x) && ts.isPropertyAccessExpression(skipOuter(x.expression)) && ["map", "flatMap"].includes((skipOuter(x.expression) as ts.PropertyAccessExpression).name.text));
 }
 /** Out of parentheses and casts, which change no value. */
 export function outerOf(n: ts.Node): ts.Node {
@@ -408,8 +415,16 @@ export class Analysis {
   usesOf(d: ts.VariableDeclaration): readonly ts.Identifier[] | null {
     return this.references.exposed(d) ? null : this.references.of(d);
   }
+  /** Whether nothing reads what a call gives: `await Promise.all(list);`. */
+  private isDropped(n: ts.Node): boolean {
+    let x = outerOf(n).parent;
+    if (ts.isAwaitExpression(x)) x = outerOf(x).parent;
+    return ts.isExpressionStatement(x) || ts.isVoidExpression(x);
+  }
   /** What lets an `await` go (awaits.ts), once the functions that are synchronous are known. */
   private awaits!: Awaits;
+  /** The calls that are not awaited where they are made (started.ts). */
+  private readonly started = new StartedCalls(this);
   /** The builders whose handler a function is (`query`, a custom one). */
   private readonly builders = new Map<FnNode, ts.Expression[]>();
   builtOver(f: FnNode): readonly ts.Expression[] {
@@ -1669,15 +1684,18 @@ export class Analysis {
     while (root.parent) root = root.parent;
     const caller = c.role === "helper" || c.role === "transitive" || root.pure ? undefined : this.callers.unseen(c.node);
     if (caller) return [{ node: caller, why: `cannot change, since ${OTHERS} (${this.useWhat(c.node)}): in an action ${ALWAYS_TRUE}`, io: false, unseen: true }];
-    return this.ownBlocks(c.node).map(({ node, klass: r, returned }) => ({ node, why: `${returned ? "returns" : "awaits"} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown", ...(r.via ? { via: r.via } : {}) }));
+    return this.ownBlocks(c.node).map(({ node, klass: r, verb }) => ({ node, why: `${verb} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown", ...(r.via ? { via: r.via } : {}) }));
   }
 
-  /** The awaits and returns of `fn`'s own body that stay a Promise (given the current `sync` set), in source order. */
-  ownBlocks(fn: FnNode): Array<{ node: ts.Node; klass: Klass; returned: boolean }> {
-    const out: Array<{ node: ts.Node; klass: Klass; returned: boolean }> = [];
+  /**
+   * The awaits and returns of `fn`'s own body that stay a Promise (given the current `sync` set), in source order; then
+   * what it does with a Promise that it does not await (started.ts). `verb`: what it does, before `klass.why`.
+   */
+  ownBlocks(fn: FnNode): Array<{ node: ts.Node; klass: Klass; verb: string }> {
+    const out: Array<{ node: ts.Node; klass: Klass; verb: string }> = [];
     const waits = this.waitsOnReturn(fn);
     const add = (n: ts.Node, r: Klass, returned: boolean) => {
-      if (r.k === "promise" || r.k === "unknown") out.push({ node: n, klass: r, returned });
+      if (r.k === "promise" || r.k === "unknown") out.push({ node: n, klass: r, verb: returned ? "returns" : "awaits" });
     };
     const check = (n: ts.Node, e: ts.Expression, returned: boolean) => {
       const r = this.classify(e);
@@ -1694,7 +1712,7 @@ export class Analysis {
       else if (ts.isReturnStatement(n) && n.expression) check(n, n.expression, true);
     });
     if (fn.body && !ts.isBlock(fn.body)) check(fn.body, fn.body, true);
-    return out;
+    return [...out, ...this.started.of(fn)];
   }
 
   /** Whether `fn` waits on what it returns: an async function. (What a handler returns, Ember refuses itself.) */
@@ -1738,6 +1756,8 @@ export class Analysis {
           changed = true;
         }
       }
+      // (Only once the rest is settled: a call that stays a Promise is awaited as it was.)
+      if (!changed) changed = this.started.settle();
     }
   }
 
@@ -1783,11 +1803,11 @@ export class Analysis {
       }
       const checked: ts.Node[] = [];
       /** `syncValue(<the expression>)` in place of `[from, x.end)`, which holds it. */
-      const check = (from: ts.Node, x: ts.Expression, what: "syncValue" | "syncValues" = "syncValue") => {
+      const check = (from: ts.Node, x: ts.Expression) => {
         checked.push(x);
         const bare = ts.isParenthesizedExpression(x) && !(ts.isBinaryExpression(x.expression) && x.expression.operatorToken.kind === ts.SyntaxKind.CommaToken);
-        e.rearrange(from.getStart(sf), x.end, [imp(EMBER_SERVER, what), bare ? "" : "(", [x.getStart(sf), x.end], bare ? "" : ")"]);
-        count(`${what} added`);
+        e.rearrange(from.getStart(sf), x.end, [imp(EMBER_SERVER, "syncValue"), bare ? "" : "(", [x.getStart(sf), x.end], bare ? "" : ")"]);
+        count("syncValue added");
       };
       const waits = this.waitsOnReturn(fn);
       const generator = isAsync(fn) && !!(fn as ts.FunctionDeclaration).asteriskToken;
@@ -1798,7 +1818,7 @@ export class Analysis {
       forEachDirect(fn, (n) => {
         if (ts.isReturnStatement(n) && n.expression) returned(n.expression);
         else if (generator && ts.isYieldExpression(n) && n.expression) {
-          if (!(n.asteriskToken ? this.awaits.plainList(n.expression) : this.awaits.plain(n.expression))) check(n.expression, n.expression, n.asteriskToken ? "syncValues" : "syncValue");
+          if (!n.asteriskToken && !this.awaits.plain(n.expression)) check(n.expression, n.expression);
         }
         if (ts.isAwaitExpression(n)) {
           // `await Promise.reject(e)` as a statement: the `throw` rewrite replaces the await with the rest.
@@ -1811,13 +1831,10 @@ export class Analysis {
             }
           }
           count("await removed");
-        } else if (ts.isReturnStatement(n) && n.expression && returnedInTry(n.expression) && this.classify(n.expression).k === "sync") {
-          this.find(n, "review", "return-in-try", `${c.name}: \`return ${norm(n.expression, 60)}\` inside a \`try\` with a \`catch\`: in Convex the returned Promise's rejection skipped that catch; synchronous, its error now reaches it. Check the catch should handle it`);
         } else if (ts.isForOfStatement(n) && n.awaitModifier) {
           e.delete(n.awaitModifier.getStart(sf), skipSpace(text, n.awaitModifier.end));
-          if (!this.isQueryValue(n.expression)) {
-            if (!this.awaits.plainList(n.expression)) check(n.expression, n.expression, "syncValues");
-          } else {
+          // (Anything but a query is an array written there, or a generator that converted: started.ts.)
+          if (this.isQueryValue(n.expression)) {
             if (!this.awaits.plainQuery(n.expression)) {
               checked.push(n.expression);
               e.insert(n.expression.getStart(sf), `${imp(EMBER_SERVER, "syncValue")}(`);
@@ -1843,8 +1860,10 @@ export class Analysis {
           }
           if (ps === "all" && n.arguments[0] && this.arrayOfSync(n.arguments[0])) {
             if (this.awaits.plainList(n.arguments[0])) {
-              e.delete(n.getStart(sf), n.arguments[0].getStart(sf));
-              e.delete(n.arguments[0].end, n.end);
+              // `Promise.all` gives an array of its own: what is done to the list later, or to the result, is not done to the other.
+              const copy = !this.isDropped(n) && !isMadeThere(n.arguments[0]);
+              e.replace(n.getStart(sf), n.arguments[0].getStart(sf), copy ? "[..." : "");
+              e.replace(n.arguments[0].end, n.end, copy ? "]" : "");
             } else {
               checked.push(n);
               e.replace(n.getStart(sf), n.arguments[0].getStart(sf), `${imp(EMBER_SERVER, "syncValues")}(`);

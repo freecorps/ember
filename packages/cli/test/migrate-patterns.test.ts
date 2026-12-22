@@ -209,21 +209,21 @@ export async function finallyOnly(ctx: QueryCtx) {
     expect(why(10)).toContain("`.then()` returned inside `try` (its rejection skips the `catch`; rewritten, the error would reach it)");
   });
 
-  it("a bare return of a converted call inside try/catch converts, flagged for review (its error now reaches the catch)", () => {
-    const r = snippet({
-      "a.ts": `${HEAD}export async function load(ctx: QueryCtx, id: string) {
+  it("a bare return of a converted call inside try/catch stays async (its error would reach the catch): `return await` converts", () => {
+    const load = (name: string, call: string) => `export async function ${name}(ctx: QueryCtx, id: string) {
   try {
-    return ctx.db.get(id as never);
+    return ${call};
   } catch {
     return null;
   }
 }
-`,
-    });
-    expect(r.outputs["a.ts"]).toContain("export function load(ctx: QueryCtx, id: string) {\n  try {\n    return ctx.db.get(id as never);");
-    const f = r.findings.find((x) => x.code === "return-in-try")!;
-    expect(`${f.line}:${f.severity}`).toBe("5:review");
-    expect(f.message).toContain("load: `return ctx.db.get(id as never)` inside a `try` with a `catch`: in Convex the returned Promise's rejection skipped that catch");
+`;
+    const r = snippet({ "a.ts": `${HEAD}${load("bare", "ctx.db.get(id as never)")}${load("waits", "await ctx.db.get(id as never)")}` });
+    expect(r.outputs["a.ts"]).toContain(load("bare", "ctx.db.get(id as never)"));
+    expect(r.outputs["a.ts"]).toContain(load("waits", "ctx.db.get(id as never)").replace("async ", ""));
+    const items = r.findings.filter((x) => x.severity !== "info");
+    expect(items.map((f) => `${f.line}:${f.code}:${f.severity}`)).toEqual(["3:async-helper:manual"]);
+    expect(items[0]!.message).toContain("bare stays async because it calls `ctx.db.get(id as never)` inside a `try` that does not wait for it: its error skips that `try`, and once synchronous would reach it. Await it there, or call it outside the `try` (line 5)");
   });
 
   it("negative: flatMap over single reads (they would be flattened once synchronous), a callback that is not a function", () => {

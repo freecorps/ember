@@ -2,7 +2,9 @@
 // A helper called with `{ ...ctx, db: guarded }` reads through the app's own object, whose methods may wait. A ctx is
 // own when it is the parameter Ember fills (a handler's, a trigger's), or a parameter that every caller, by symbol,
 // gives its own ctx unchanged, and nothing here puts another member on it. The calls of any other are checked when they
-// run (awaits.ts): so this says yes only to what it follows, and a form it does not know costs a check, not a hole.
+// run (awaits.ts). It says yes to a ctx whose every use it knows; a member that is changed through another name of the same
+// object is not seen (a package that is given `ctx`, `box.ctx["db"] = guarded`, a class that keeps it and writes to it later),
+// and the reads of that ctx get no check. docs/migrate-from-convex.md lists it with the other limits.
 import ts from "typescript";
 import { type Analysis, isFnNode, outerOf, skipOuter, writeOf } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
