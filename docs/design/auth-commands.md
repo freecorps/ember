@@ -175,7 +175,7 @@ Ordering is per (source shard, target Auth shard) (§10.1, kept). Two commands f
 **A user's delete reaches the referencing shards before the answer, when it can** (#404's rule for requests, D-100). After the commit, H sends `userDeleted` to the shards that hold rows naming the users the command deleted, within what is left of the command's 8 s and at most 2 s for all the commands of one call, so a call stays within the sender's 10 s.
 - The result does not depend on it: the delete is committed, and the answer is `ok` either way.
 - What remains when a send fails or the time is up: the message stays in H's queue and its alarm sends it with the usual backoff. Until it arrives, that shard still serves the member rows and the user copy it holds, and still accepts a new row naming the user. The delivery then deletes them all.
-- The membership mirror's messages are left to the alarm, as in slice 2.
+- Only the deletes are flushed. The membership mirror's messages of a command are sent by the alarm, right after it.
 
 **No deferred cross-shard writes.** Inside a transaction, c3b defers a write to another shard until after the local commit, and nothing makes the deferred write durable (§4.2 there). A command never relies on one. A command whose effect, or whose hook, needs a remote write inside its transaction fails with `CommandNotRoutable`, a permanent result, even if the hook swallows the refusal. The router's write-first need (D-77: an `account` linked across shards) cannot come from a command: account creates are refused (§7.3).
 
