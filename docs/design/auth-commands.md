@@ -1,6 +1,6 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO) and 2 (N > 1 Auth shards) are built, and contracts.md's "Auth commands" says what they do.
+Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards) and 3 (tenant checks) are built, and contracts.md's "Auth commands" says what they do.
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
@@ -63,7 +63,7 @@ export const renamed = internalMutation({
 | `authCommandResult` | `@freecorps/ember-server` | `v.*` validator | For `onComplete`'s `args` |
 | `ctx.authAdmin.<model>.findOne/findMany/count/create/update/delete/deleteMany` | actions | async, with the result | §11 |
 | `ember.replicate.events` in `auth.config.ts` | | `{ session?: { to, fn, kinds? }, subscription?: { to?, fn?, replicate?: true } }` | §9, §10 |
-| `ember.commands` in `auth.config.ts` | | `{ system?: string[]; userShard?: string; orgMemberUsers?: boolean }` | §7.1. `global` is always a system kind. `orgMemberUsers` is off by default. |
+| `ember.commands` in `auth.config.ts` | | `{ system?: string[]; userShard?: string; orgMemberUsers?: boolean }` | §7.1. `global:main` is always a system source. `orgMemberUsers` is off by default. |
 | `CommandNotRoutable` | `EmberError` code | thrown at insert | §4.2. Thrown at N > 1. At N = 1 it is a dev-time warning (auth-sharding.md §10.1, Q9) |
 | `CommandRefused` and the other result codes | the `error.code` of a result | — | §6.1. Another tenant's row answers `NotFound`, never `CommandRefused` (§7.2) |
 | `Unavailable` | `EmberError` code from `ctx.authAdmin` | — | §11 |
@@ -296,7 +296,7 @@ The Auth shard derives the source's class from its name and the config:
 
 **The models, for every class.** Auth accepts commands on nine models only, the names of `ctx.authCommands` (`AuthCommandModelName`): `user`, `session`, `organization`, `member`, `invitation`, `team`, `teamMember`, `organizationRole` and `subscription`. It is an allowlist the Auth DO enforces, whatever the source: any other model answers `CommandRefused`. A list of refused models would let through each credential table it did not name (`passkey`, `apikey`, an approved `deviceCode`) and those of plugins not written yet. Decision 18.
 
-**Until slice 3 (as slice 1 ships).** The classes and the checks below are not built yet, so the Auth DO accepts commands from `global:main` only: every other source, whatever its kind, answers `CommandRefused`. From `global:main` it refuses, with the same code, what a system source may never write (any model but the nine, a session create: §7.3) and what needs `set-active`'s checks: a session's `activeOrganizationId` or `activeTeamId` set to a value (clearing them is accepted). It also refuses a session's `token` or `userId`: setting either makes a session for someone, which §7.3 keeps from every source. The Auth DO enforces all of it; the sender checks nothing.
+**As built (slice 3).** A kind has one class: a config that lists the organizations' kind or `userShard` in `system`, or names one kind for both, is an error, as is an option `ember.commands` does not have. Of the kind `global`, only `global:main` is a system source, unless the app lists `global` in `system`. The source's name is what the runtime states, and an app shard learns its name from its callers, so the sender first checks that the name it holds is its own Durable Object's (`isShardId`); when it is not, it sends nothing and the pair shows as stuck. An app whose commands all come from `global:main` sees no change, except that a session's active org or team may now be set, through `set-active`'s checks.
 
 **`ember.commands.orgMemberUsers`** (off by default) gives org authority over the user rows of X's members. Its consequence, which the option's documentation states: org authority may create member rows of X (§8 pattern 10), so with the option on, an org shard can make any user a member of X and then write that user's row. An app turns it on only if it trusts every org shard's code with every user's profile fields. The alternative keeps org authority over member users and refuses member creates from org authority instead: members then come only from invitations the user accepts, or from a system source. That breaks pattern 10 from org shards. Decision 17.
 
@@ -328,6 +328,15 @@ Each check runs on the target, against **authoritative** rows (A11), never again
 
 At N = 1, the same checks run on the one shard, the member read inside the transaction.
 
+**As built (slice 3)**, in `packages/auth/src/command-authority.ts`. What the text above leaves open:
+- **The remote reads use c3b's re-run**, not a separate prepare step: the transaction rolls back at the first read of another shard's row, the row is read outside it, and the transaction runs again with the answer. The guarantee and the residual are the same.
+- **The authority is part of the search.** The source's clause (`organizationId = X`, `userId = U`, …) joins the command's `where`. A check of the first row found would not do at N = 1, where a `where` may match rows of several tenants: another tenant's row, found first, would hide the source's own, and `NotFound` instead of a result would tell that it exists and what it holds. No column of a `teamMember` or a `user` row names the organization, so org authority names those rows by `id`, a team member also by `teamId` and a user by `email`; anything else is `CommandNotRoutable`, at N = 1 too.
+- **`deleteMany`** deletes and counts the source's rows only. For another tenant's owner the count is 0, as for one with no rows.
+- **A `where` names only fields the source can see**: a field no result carries (a session's `token`), or one org authority does not see (next point), answers `CommandRefused`. Otherwise a `starts_with` per command would read it out.
+- **What org authority sees of its members' own rows.** A result carries, of a `user` row, what Better Auth shows an organization of its members and little more (`id`, `name`, `email`, `image`, `emailVerified`, `createdAt`, `updatedAt`); of a `session` row, `id`, `userId`, `activeOrganizationId`, `activeTeamId`, `createdAt`, `updatedAt`, `expiresAt`, so neither the address nor the device; and the fields the command set, unless hidden.
+- **A team belongs to the active organization.** A command that changes `activeOrganizationId` without naming a team clears `activeTeamId`; so does clearing the organization, except from a system source, which clears what it names, as slices 1 and 2 did.
+- **The app's database hooks** run with the app's authority, not the source's, and are not told the source. The checks come before them, so no hook runs for a row the source may not write. A `before` hook may still change any field of the row, but not whose it is: when the written row's organization, team, user or active organization is not what was checked, the command rolls back and answers `CommandRefused`. A system source's row is held to this only when the command sets a session's active org or team. What a hook throws reaches the source's `onComplete`, so a hook must not put another tenant's data in an error message.
+
 ### 7.3 Models and fields (for non-system sources)
 
 | Model | org authority | user authority |
@@ -340,8 +349,8 @@ At N = 1, the same checks run on the one shard, the member read inside the trans
 | account, verification, twoFactor, passkey, apikey, jwks, walletAddress, ssoProvider | — | — |
 
 - **The field filter, for every model.** A non-system source writes only fields Better Auth's schema, plugins included, marks `input !== false`, on every model in the table, not only `user`. Plugin fields that are `input: false` are refused, such as `organization.stripeCustomerId` and `user.stripeCustomerId` (`@better-auth/stripe` 1.7.28, `packages/auth/node_modules/@better-auth/stripe/dist/index.mjs:1760-1768`). `organization.stripeCustomerId` is not a directory key, so without the filter `org:X` could point X at another org's Stripe customer.
-- **Stripe ids are system-only**, whatever their `input` flag: `stripeCustomerId` on user and organization, and the subscription's `stripeCustomerId` and `stripeSubscriptionId`. A Stripe id names a payment account.
-- Never writable from a non-system source: the user's `email`, `emailVerified`, `role`, `banned`, `banReason` and `banExpires`. A `user.create` and an `organization.create` need system authority.
+- **Stripe ids are system-only**, whatever their `input` flag: `stripeCustomerId` on user and organization, and the subscription's `stripeCustomerId`, `stripeSubscriptionId` and `stripeScheduleId`. A Stripe id names a payment account.
+- Never writable from a non-system source: the user's `email`, `emailVerified`, `phoneNumber`, `phoneNumberVerified`, `role`, `banned`, `banReason` and `banExpires`. The phone number was added in slice 3: it signs a user in, as the email does, and its plugin leaves it `input: true`. A `user.create` and an `organization.create` need system authority.
 - **What a system source may not write.** A system source may also create users and organizations. It may never create, update or delete a row outside §7.1's nine models (`account`, `verification`, `twoFactor`, `jwks`, `passkey`, `apikey`, `deviceCode` and any other plugin table), and it may never create sessions. Such rows carry credentials (password hashes, provider tokens, secrets, keys) or the link between a user and a provider identity, and Better Auth's endpoints write them. An `account` written by command would also link an identity to a user outside the link registry #408 plans. Decision 18.
 - Decision 7.
 
@@ -365,7 +374,7 @@ The issue's count, from a large multi-tenant B2B app: `updateOne` ×8, `create` 
 | 10 | `create member` (`organizationId`, `userId`) | O | org, or system; the user must exist (§4.2's wait). With `orgMemberUsers` on, this is how an org shard reaches any user's row (§7.1) | rewritten |
 | 11 | `create invitation` | O | org | rewritten |
 | 12 | `create user` | random home, email reserved from there | system | rewritten |
-| 13 | `create team` or `subscription` (org-referenced) | O | org (a subscription without Stripe ids), or system | rewritten |
+| 13 | `create team` or `subscription` (org-referenced) | O | org for a team; a subscription, system only (§7.3) | rewritten |
 | 14 | `deleteOne member where id` | O | org | rewritten |
 | 15 | `deleteMany session where userId` | H, by the placement field | user; or org, which deletes only sessions whose active org is X (§7.1); or system | rewritten |
 | 16 | `deleteMany invitation where organizationId` | O | org | rewritten |
@@ -587,6 +596,7 @@ The reservation model (`../directory-model/`) checks the protocol itself at larg
 - `org:X` writes an org-tier row only when its organization is X before and after (a team member row's is its team's), sets no system-only field, writes a session only to clear its own org, and writes a user row only under `orgMemberUsers`, with the user in X when the write commits;
 - `user:U` writes only U's rows;
 - from `user:U` or `global:main` alike, a session's new active org has the session's user as a member when the write commits, its new team being of that org with the user in it (`set-active`'s checks bind system sources too);
+- whoever writes it, a session's active team is a team of its active organization;
 - "a member when the write commits" exempts exactly §7.2's residual: a read of O's own rows after the command committed saw the membership, and the removal came after that read.
 
 | Job | Commands | States | Result |
@@ -594,6 +604,8 @@ The reservation model (`../directory-model/`) checks the protocol itself at larg
 | `rows` | X updates mY; X moves mX to Y; X updates mX; X renames X; X sets X's `stripeCustomerId`; `global:main` updates mY and sets X's `stripeCustomerId` | 128 | I-tenant holds: X's own rows applied; Y's row, the reparent and the Stripe id refused |
 | `members` | X creates member(X, W); X updates W; X creates member(Y, W); X adds U to tY | 52 | I-tenant holds: member(X, W) applied; W's row refused (no opt-in); member(Y, W) and U in tY refused |
 | `sessions` | U points sU at X/tX, at Y, at X/tY; X clears sU, clears sW, points sU at Y; `global:main` points sW at X and sU at X/tX; U's removal from X | 35,586 | I-tenant holds: only X/tX applied, from U or `global:main`, and only while U is in X (or within the residual); W's session never pointed at X; X clears only sU |
+| `teams` | U in X and Y, sU at X/tX: U points sU at Y; U and `global:main` set sU's team alone to tX; X clears sU; U's removal from X | 919 | I-tenant holds: tX applied only while sU is active in X, and the team goes with the organization |
+| `hooked` | X updates mX and X creates member(X, W), each moved to Y by a `before` hook of the app | 4 | I-tenant holds: both refused |
 | `optIn` | with `orgMemberUsers`: X updates U; X creates member(X, W); X updates W; U's removal from X | 169 | I-tenant holds; the option's documented consequence is reached: W's row written after member(X, W) |
 
 | Seeded bug | Caught in | By |
@@ -607,6 +619,9 @@ The reservation model (`../directory-model/`) checks the protocol itself at larg
 | a session pointed at any org (B1) | `sessions` | I-tenant (sU active in Y) |
 | a session pointed at any team (B1) | `sessions` | I-tenant (sU's team tY, of Y) |
 | `set-active`'s checks skipped for system sources only | `sessions` | I-tenant (`global:main` points sW at X, W not in X) |
+| a new team checked against an organization the session has left | `teams` | I-tenant (sU active in Y with tX) |
+| a new organization keeps the old one's team | `teams` | I-tenant (the same) |
+| a row a hook moved is written | `hooked` | I-tenant (X's member row, now Y's) |
 | a membership read from the mirror | `sessions`; `optIn` | I-tenant (remove U from X → check: the mirror still says yes) |
 
 ### 14.4 Model E: session events (`sessions.ts`)
@@ -678,7 +693,7 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 - **Model C's key moves between two homes**, under bids that are never reused. A key deleted for good (D answering `NotFound`) is a permanent result, which the model's `fail` covers.
 - **Model C has no Auth-shard restore**, since "at most one effect" holds only without independent Auth restores (§5.5). Its clock is discrete: two ticks of retention, one of cutoff. The backoff's timing is not modeled; the release's arrival at D is a step the completion runs before any re-send, standing for a backoff that outlasts it.
 - **Model U's permanent failure is the conflict.** Model C's `fail` stands for the others (refused, not found), which need the same re-check.
-- **Model T's commands are given.** It checks one system-only field (`stripeCustomerId`) and the opt-in, not the whole of §7.3's field lists. It records a command as applied or refused, not the code a refusal answers (`NotFound` or `CommandRefused`, decision 8).
+- **Model T's commands are given.** It checks one system-only field (`stripeCustomerId`) and the opt-in, not the whole of §7.3's field lists. It records a command as applied or refused, not the code a refusal answers (`NotFound` or `CommandRefused`, decision 8), and each command names one row: neither a `where` that matches several tenants' rows nor what a result shows is modeled. `packages/auth/test/plugins/commands-tenant.test.ts` tests those, at N = 1 and N = 4.
 - **Model E has one target.** Multiple targets are per-target copies of the same machinery, and c5c's tests cover the drain across targets.
 
 ## 15. Slice plan
@@ -732,9 +747,16 @@ Decided by the manager after slice 2's review on PR #485:
 24. **An update never gives a row an owner on another shard** (§4.2): `CommandNotRoutable`, in the mutation or against the stored row.
 25. **More than 8 answers of other shards** count towards `HookFailed` (§4.4). **A user's delete is flushed** to the referencing shards after the commit, best effort (§4.4). **A refused key is tried again** for about a second on D itself too (§6.2).
 
+Made in slice 3, for the manager to confirm on its PR:
+
+26. **What §7 left open** (§7.2 "As built"): the authority as part of the search; the fields a `where` may name and a result shows org authority; the hooks' limit; the active team that goes with its organization; `count: 0` for another tenant's `deleteMany`.
+27. **System-only fields added** (§7.3): `phoneNumber`, `phoneNumberVerified`, `stripeScheduleId`. **A subscription is created by a system source only**: §7.3 said so and §8's row 13 said otherwise.
+28. **The runtime checks the source's name against the shard's own id** before it sends (§7.1).
+
 ## 17. Open risks
 
 - **The authority TOCTOU** (§7.2): one command already admitted can pass a concurrent membership removal when H ≠ O. The same holds for `set-active`'s checks: a session can be pointed at an org the user was removed from after the read, as with Better Auth's own `set-active` at N > 1.
+- **What a source can still learn.** An org source that creates a member learns whether that user id exists (`USER_NOT_FOUND`); ids are random. With `orgMemberUsers`, a command on a user row waits (`retry`) while a shard it asks is down, whoever the user is, and a keyed command can end as `KeyUnstable`, which says that the email had a holder.
 - **`orgMemberUsers` when on** (§7.1): an org shard reaches any user's row through a member create. The option documents it; Ember cannot close it while org authority creates members.
 - **`ctx.authAdmin` without an id** (§11): an action not run by a job, with no key, that gets `Unavailable` after its write committed and calls again writes twice.
 - **`CommandExpired` after 24 days** (§5.2): a command not delivered within 24 days is never applied, and a re-send after its results expired learns only that it may have applied.
