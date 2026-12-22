@@ -321,15 +321,6 @@ export function outsideModules(srcDir: string, files: readonly string[], taken: 
   };
 }
 
-/** The modules a file loads by a relative path, as it is written (a type loads none). */
-export function loadsOf(text: string, file: string): string[] {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true);
-  return importsOf(sf).flatMap(({ literal, node }) => {
-    const type = ts.isImportTypeNode(node) || (ts.isImportDeclaration(node) && !!node.importClause?.isTypeOnly) || (ts.isExportDeclaration(node) && node.isTypeOnly);
-    return literal?.text.startsWith(".") && !type ? [literal.text] : [];
-  });
-}
-
 /** `text` (the module `file` of the folder) with the relative imports that leave the folder as `outDir` has to write them. */
 export function rebased(text: string, file: string, src: string, outDir: string): string {
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ES2022, true);

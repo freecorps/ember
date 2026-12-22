@@ -13,7 +13,7 @@ import { posix } from "node:path";
 import ts from "typescript";
 import type { AuthTodoAdds } from "@freecorps/ember-auth";
 import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
-import { isChange, quiet, type OptionsPath, type PathKind } from "./auth-path.ts";
+import { quiet, type OptionsPath, type Problem, sharedPackage } from "./auth-path.ts";
 import { Edits, reindent } from "./edits.ts";
 
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
@@ -36,6 +36,8 @@ export interface AuthConfigResult {
   unknownPlugins: ts.Node[];
   /** Files of the app it imports. */
   modules: string[];
+  /** The packages its own code imports, but those that keep nothing the app can change (`sharedPackage`). */
+  packages: string[];
   /** The constants and functions of the options' module it has a copy of. */
   copied: ts.Statement[];
   /** What was stubbed or refused, for a person. */
@@ -296,10 +298,10 @@ export class AuthConfigWriter {
   private usesTodo = false;
   /** Inside a plugin that is being fixed. */
   private inPlugin = false;
-  /** What may change a constant after it is made (auth-path.ts looks in every file). */
+  /** What may be carried as it is written (auth-path.ts). */
   private readonly path_: OptionsPath;
-  /** Inside a function of the options: what is read there is used by it, and is no option. */
-  private inFunction = 0;
+  /** Uses of a plugin that only may change it. */
+  private readonly touches = new Set<ts.Node>();
   /** What was left out without closing the file. */
   private readonly open = new Set<ts.Node>();
   private readonly modules = new Set<string>();
@@ -327,6 +329,7 @@ export class AuthConfigWriter {
       roles: this.plugins.roles,
       unknownPlugins: this.plugins.unknown,
       modules: [...this.modules],
+      packages: [...this.need.imports.keys()].filter(sharedPackage),
       copied: [...this.need.decls].filter((d) => ts.isSourceFile(d.parent)),
       dropped: this.dropped,
       review: this.review,
@@ -491,8 +494,9 @@ export class AuthConfigWriter {
       const init = this.a.constInit(x);
       if (!init) return imp ? { changes: [] } : null; // an import that is no call: a plugin another module made
       const m = this.made(init, depth + 1);
-      const change = this.path_.change(init.parent as ts.VariableDeclaration, "plugin");
-      return m && change ? { ...m, changes: [...m.changes, change] } : m;
+      const p = this.path_.problem(init.parent as ts.VariableDeclaration);
+      if (p?.kind === "touch") this.touches.add(p.node);
+      return m && p && p.kind !== "made" ? { ...m, changes: [...m.changes, p.node] } : m;
     }
     if (ts.isConditionalExpression(x)) return this.sometimes(this.oneOf([x.whenTrue, x.whenFalse], depth));
     if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) return this.sometimes(this.made(x.right, depth + 1));
@@ -509,7 +513,7 @@ export class AuthConfigWriter {
     if (fn?.body) {
       const m = this.oneOf(returned(fn), depth);
       // What else the function does may change it, through another name too.
-      const acts = ts.isBlock(fn.body) ? fn.body.statements.filter((st) => !ts.isReturnStatement(st) && !ts.isFunctionDeclaration(st) && !(ts.isVariableStatement(st) && st.declarationList.declarations.every((d) => !d.initializer || this.path_.effectFree(d.initializer)))) : [];
+      const acts = ts.isBlock(fn.body) ? fn.body.statements.filter((st) => !ts.isReturnStatement(st) && !ts.isFunctionDeclaration(st) && !(ts.isVariableStatement(st) && st.declarationList.declarations.every((d) => !d.initializer || this.path_.pure(d.initializer)))) : [];
       return m && { ...m, changes: [...m.changes.filter((c) => !acts.some((st) => c.getSourceFile() === st.getSourceFile() && c.pos >= st.pos && c.end <= st.end)), ...acts] };
     }
     const imp = this.a.importOf(x.expression);
@@ -559,7 +563,7 @@ export class AuthConfigWriter {
         else lost.push(`\`${name}.${key ?? this.short(x)}\` (${line(x)})`);
       }
     }
-    for (const c of changes) lost.push(`\`${this.short(c)}\`, which ${isChange(c) || ts.isStatement(c) ? "changes" : "may change"} it (${line(c)})`);
+    for (const c of changes) lost.push(`\`${this.short(c)}\`, which ${this.touches.has(c) ? "may change" : "changes"} it (${line(c)})`);
     this.jwtTtl ??= ttl ?? { node: el };
     if (!lost.length) return void this.review.push({ node: el, message: `${left}. Whatever verifies its tokens outside the app must read only those claims, and Ember's issuer` });
     const what = lost.join(", ");
@@ -575,7 +579,7 @@ export class AuthConfigWriter {
       this.manual.push({ node: n, message: `${left}, and ${what} with it: return the claims the app reads from \`ember.claims\` of ember/auth.config.ts. Until then a \`todo(…)\` is there: nobody gets a token (a check of a claim that is missing could pass), and \`ember deploy\` refuses` });
     };
     this.convexTtl ??= { node: el };
-    for (const c of changes) refuse(c, `\`${this.short(c)}\`, which ${isChange(c) || ts.isStatement(c) ? "changes" : "may change"} it`);
+    for (const c of changes) refuse(c, `\`${this.short(c)}\`, which ${this.touches.has(c) ? "may change" : "changes"} it`);
     if (!arg) return void this.dropped.push({ node: el, message: left });
     if (!ts.isObjectLiteralExpression(arg) || arg.properties.some((p) => nameOf(p) === undefined)) return refuse(el, "options that are not an inline object");
     let ttl: ts.Expression | undefined;
@@ -618,21 +622,26 @@ export class AuthConfigWriter {
 
   /** Why `n` cannot move to auth.config.ts (null: it can); collects the imports and constants it needs. */
   private blocked(n: ts.Node, need: Need, seen: Set<ts.Node>): string | null {
+    const why = this.names(n, need, seen);
+    const odd = why === null ? this.path_.form(n, (x) => this.out.has(x)) : undefined;
+    return odd ? this.unproven({ node: odd, kind: "made" }) : why;
+  }
+  /** What a part of an option is that the codemod does not carry. */
+  private unproven(p: Problem): string {
+    const at = p.node.getSourceFile() === this.sf ? `line ${this.a.line(p.node)}` : this.a.where(p.node);
+    return p.kind === "made" ? `\`${this.short(p.node)}\` (${at}), code whose value is not known here` : `${p.kind === "change" ? "changes after it is made" : `\`${this.short(p.node)}\` may change`} (${at})`;
+  }
+  private names(n: ts.Node, need: Need, seen: Set<ts.Node>): string | null {
     let why: string | null = null;
     const visit = (x: ts.Node): void => {
       if (why || this.out.has(x)) return;
       if (ts.isMetaProperty(x)) why = `\`${x.getText(this.sf)}\``;
       if (isTypeOnly(x)) return; // types are checked by tsc, and dropped with what holds them
       if (ts.isIdentifier(x) && this.isReference(x)) why = this.refBlocked(x, n, need, seen);
-      if (isFnNode(x)) this.inFunction++;
       ts.forEachChild(x, visit);
-      if (isFnNode(x)) this.inFunction--;
     };
     visit(n);
     return why;
-  }
-  private get kind(): PathKind & ("part" | "used") {
-    return this.inFunction ? "used" : "part";
   }
   private isReference(id: ts.Identifier): boolean {
     const p = id.parent;
@@ -675,11 +684,11 @@ export class AuthConfigWriter {
         const to = resolveModule(this.files, this.rel, local);
         const reads: ModuleReads = { env: new Map() };
         if (!to || !plainModule(this.files, to, this.read, reads)) return `\`${id.text}\` (${m})${reads.why ? `: ${reads.why}` : ""}`;
-        const value = this.a.declOf(id);
-        const change = value && ts.isVariableDeclaration(value) ? this.path_.change(value, this.kind) : undefined;
-        // (What its own module does as it loads goes with the module.)
-        const loads = (n: ts.Node): boolean => ts.isSourceFile(n) || (!isFnNode(n) && !ts.isClassLike(n) && loads(n.parent));
-        if (change && !(change.getSourceFile() === value!.getSourceFile() && loads(change))) return `\`${id.text}\` (${m}), which ${this.a.where(change)} ${isChange(change) ? "changes" : `may change (\`${this.short(change)}\`)`}`;
+        // (`ns.x` is x; the module as a whole could be anything.)
+        const at = ts.isNamespaceImport(d) && ts.isPropertyAccessExpression(id.parent) && id.parent.expression === id ? id.parent.name : id;
+        const value = this.a.declOf(at);
+        const p = value && this.path_.problem(value);
+        if (p) return `\`${id.text}\` (${m}), which ${p.kind === "made" ? `uses ${this.unproven(p)}` : `${this.a.where(p.node)} ${p.kind === "change" ? "changes" : `may change (\`${this.short(p.node)}\`)`}`}`;
       }
       const spec = ts.isImportSpecifier(d) ? (d.propertyName ? `${d.propertyName.text} as ${d.name.text}` : d.name.text) : ts.isNamespaceImport(d) ? `* as ${d.name.text}` : `default as ${id.text}`;
       const from = local !== undefined && !(path !== undefined && this.linked.has(this.a.rel(file!))) ? this.fromRoot(local) : ts.isImportSpecifier(d) && EMBER_PLUGINS.test(m) ? "@freecorps/ember-auth/plugins" : m;
@@ -691,17 +700,14 @@ export class AuthConfigWriter {
     let st: ts.Node = d;
     while (st.parent && !(ts.isStatement(st) && (ts.isSourceFile(st.parent) || (this.fn?.body !== undefined && st.parent === this.fn.body)))) st = st.parent;
     if (!st.parent || !(ts.isVariableStatement(st) || ts.isFunctionDeclaration(st))) return `\`${id.text}\``;
-    for (const v of ts.isVariableStatement(st) ? st.declarationList.declarations : []) {
-      const change = this.fromEnv(v) ? undefined : this.path_.change(v, this.kind);
-      if (change) return `\`${id.text}\`, which ${isChange(change) ? "changes after it is made" : `\`${this.short(change)}\` may change`} (${change.getSourceFile() === this.sf ? `line ${this.a.line(change)}` : this.a.where(change)})`;
-    }
-    // (Asked again when what uses it is an option, after a function's body.)
-    const asked = this.inFunction ? st : st.getChildAt(0, this.sf);
-    if (seen.has(st) && (this.inFunction || seen.has(asked))) return null;
+    const problems = (ts.isVariableStatement(st) ? [...st.declarationList.declarations] : [st]).flatMap((v) => this.path_.problem(ts.isVariableDeclaration(v) && !ts.isIdentifier(v.name) ? d : (v as ts.Declaration)) ?? []);
+    const touched = problems.find((p) => p.kind !== "made");
+    if (touched) return `\`${id.text}\`, which ${this.unproven(touched)}`;
+    if (seen.has(st)) return null;
     seen.add(st);
-    seen.add(asked);
-    const inner = this.blocked(st, need, seen);
+    const inner = this.names(st, need, seen);
     if (inner) return `\`${id.text}\`, which uses ${inner}`;
+    if (problems[0]) return `\`${id.text}\`, which uses ${this.unproven(problems[0])}`;
     need.decls.add(st as ts.Statement);
     return null;
   }
@@ -890,7 +896,7 @@ export class AuthConfigWriter {
       for (const el of x.elements) if (!this.fix(el, path)) this.leaveOut(el, `\`${this.short(el)}\` of \`${path}\``);
       return true;
     }
-    if (ts.isCallExpression(x) && !this.blocked(x.expression, { imports: new Map(), decls: new Set() }, new Set())) {
+    if (ts.isCallExpression(x) && this.path_.ofBetterAuth(x) && !this.blocked(x.expression, { imports: new Map(), decls: new Set() }, new Set())) {
       const callee = this.short(x.expression);
       return x.arguments.every((arg) => this.fix(arg, callee)) && this.keep(x.expression);
     }

@@ -5,7 +5,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkLibraries, migrateConvex, type MigrateOptions, type MigrateResult } from "../src/migrate/index.ts";
-import { CONFIG, project, ROOT } from "./better-auth-app.ts";
+import { CONFIG, HTTP as ROUTES, project, ROOT } from "./better-auth-app.ts";
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
 
@@ -127,6 +127,7 @@ describe("the review of #524", () => {
   const OUT = {
     "convex/convex.config.ts": CONFIG,
     "convex/auth.ts": 'export { createAuth, authComponent } from "../backend/auth";\n',
+    "convex/http.ts": ROUTES,
     "shared/settings.ts": "export const settings = { enabled: true, disableSignUp: false };\nexport const closeSignUp = () => { settings.disableSignUp = true; };\n",
   };
   const outer = (imports: string, statement: string, options: string) => `${AUTH.split("\n").slice(0, 2).join("\n")}\nimport { components } from "../convex/_generated/api";\nimport type { DataModel } from "../convex/_generated/dataModel";\n${imports}export const authComponent = createClient<DataModel>(components.betterAuth);\n${statement}export const createAuth = (ctx: GenericCtx<DataModel>) => betterAuth({ database: authComponent.adapter(ctx), ${options} });\n`;
@@ -138,13 +139,94 @@ describe("the review of #524", () => {
     const hooks = "emailAndPassword: { enabled: true }, databaseHooks: { user: { create: { before: async (user) => { run(user.email); } } } }";
     const imported = convert({ ...OUT, ...RULES, "backend/auth.ts": outer('import "../shared/rules";\nimport { run } from "../shared/checks";\n', "", hooks) });
     expect(closed(imported)).toBe(true);
-    expect(of(imported, "outside-module").map((f) => `${f.severity} ${f.file}:${f.line}`)).toEqual(["review ../backend/auth.ts:1", "manual ../backend/auth.ts:5"]);
-    expect(of(imported, "outside-module").find((f) => f.severity === "manual")!.message).toMatch(/^`import "[^"]+";?` \(line 5\): what this module does as it loads/);
+    expect(of(imported, "outside-module").map((f) => `${f.severity} ${f.file}:${f.line}`)).toEqual(["review ../backend/auth.ts:1", "manual ../shared/rules.ts:2"]);
+    expect(of(imported, "outside-module").find((f) => f.severity === "manual")!.message).toMatch(/^`checks\.push\(.*\(line 2\): what this module does as it loads/);
     expect(of(imported, "outside-module").find((f) => f.severity === "review")!.message).toContain("which nothing in the converted app imports");
     // Something else still loads it: it runs, and the message is as before.
     const used = convert({ ...OUT, "backend/auth.ts": `${outer("", "console.info(\"loading\");\n", "emailAndPassword: { enabled: true }")}export const LIMIT = 3;\n`, "convex/b.ts": 'export { LIMIT } from "../backend/auth";\n' });
     expect(closed(used)).toBe(false);
     expect(of(used, "outside-module").map((f) => f.message)).toEqual([expect.stringContaining("which the converted functions import")]);
+  });
+
+  const RULE = "registry.register((email) => { if (!email.endsWith(\"@a.test\")) throw new ConvexError(\"no\"); });\n";
+  const PACKAGE = 'import { registry } from "acme-rules";\nimport { ConvexError } from "convex/values";\n';
+  const CHECKED = "databaseHooks: { user: { create: { before: async (user) => { registry.check(user.email); } } } }";
+  it("14. what a module that Ember does not load did as it loaded: by any chain of imports, judged as it was written", () => {
+    const lib = AUTH.replaceAll("./_generated", "../_generated").replace("emailAndPassword: { enabled: true }", CHECKED).replace("import { betterAuth", 'import { registry } from "acme-rules";\nimport { betterAuth');
+    const app = (more: Files, auth = lib) => convert({ "convex/convex.config.ts": CONFIG, "convex/http.ts": ROUTES, "convex/auth.ts": 'export { authComponent, createAuth } from "./_lib/auth";\n', "convex/_lib/auth.ts": auth, ...more });
+    const at = (r: MigrateResult) => r.findings.filter((f) => f.severity === "manual" && /as it loads/.test(f.message)).map((f) => `${f.file}:${f.line}`);
+    const rules = { "convex/_lib/rules.ts": `${PACKAGE}${RULE}export const RULES = 1;\n` };
+    // Imported for nothing, for a name, through a module between, and in the module itself.
+    for (const [more, auth, where] of [
+      [rules, `import "./rules";\n${lib}`, "_lib/rules.ts:3"],
+      [rules, `import { RULES } from "./rules";\n${lib}export const n = RULES;\n`, "_lib/rules.ts:3"],
+      [{ ...rules, "convex/_lib/more.ts": 'export { RULES } from "./rules";\n' }, `import { RULES } from "./more";\n${lib}export const n = () => RULES;\n`, "_lib/rules.ts:3"],
+      [{}, `import { ConvexError } from "convex/values";\n${lib}${RULE}`, "_lib/auth.ts:9"],
+      [{ ...rules, "convex/auth.test.ts": 'import "./_lib/rules";\n' }, `import "./rules";\n${lib}`, "_lib/rules.ts:3"],
+    ] as Array<[Files, string, string]>) {
+      const r = app(more, auth);
+      expect([at(r), closed(r)], auth).toEqual([[where], true]);
+    }
+    // What only builds a value, or only logs, is nothing to lose; what tells the package something is.
+    const lost = (text: string) => at(app({ "convex/_lib/rules.ts": text }, `import "./rules";\n${lib}`));
+    const Z = 'import { z } from "zod";\nimport { v } from "convex/values";\nexport const Email = z.string().email().refine((x) => x.length > 3);\nexport const id = v.string();\n';
+    expect(lost(`${Z}console.log("rules");\n`)).toEqual([]);
+    expect(lost(`${Z}z.setErrorMap(() => ({ message: "no" }));\n`)).toEqual(["_lib/rules.ts:5"]);
+    expect(lost(`${Z}export const one = Email.parse("x");\n`)).toEqual(["_lib/rules.ts:5"]);
+    expect(lost(`${Z}if (process.env.OPEN) console.log("rules");\n`)).toEqual(["_lib/rules.ts:5"]);
+    expect(lost(`${Z}console.log(checks.push(1));\ndeclare const checks: number[];\n`)).toEqual(["_lib/rules.ts:5"]);
+    // Loaded all the same: by a function's module, or because its name is one Ember loads.
+    expect(at(app({ ...rules, "convex/list.ts": 'import "./_lib/rules";\nimport { query } from "./_generated/server";\nexport const list = query({ args: {}, handler: async () => 1 });\n' }, `import "./rules";\n${lib}`))).toEqual([]);
+    expect(at(app({ "convex/rules.ts": rules["convex/_lib/rules.ts"] }, `import "../rules";\n${lib}`))).toEqual([]);
+    // A module of actions alone loads when one of them runs, which may be never.
+    expect(at(app({ "convex/rules.ts": `${rules["convex/_lib/rules.ts"]}import { action } from "./_generated/server";\nexport const ping = action({ args: {}, handler: async () => 1 });\n` }, `import "../rules";\n${lib}`))).toEqual(["rules.ts:3"]);
+  });
+  it("14b. the other way round: what a module that only Ember loads does to a package the options use", () => {
+    const lib = AUTH.replace("emailAndPassword: { enabled: true }", CHECKED).replace("import { betterAuth", 'import { registry } from "acme-rules";\nimport { betterAuth');
+    const app = (more: Files) => convert({ "convex/convex.config.ts": CONFIG, "convex/http.ts": ROUTES, "convex/auth.ts": lib, ...more });
+    const at = (r: MigrateResult) => r.findings.filter((f) => f.severity === "manual" && /did not load with Better Auth/.test(f.message)).map((f) => `${f.file}:${f.line}`);
+    const LIST = 'import { query } from "./_generated/server";\nexport const list = query({ args: {}, handler: async () => 1 });\n';
+    const open = 'import { registry } from "acme-rules";\nregistry.clear();\n';
+    const direct = app({ "convex/list.ts": `${open}${LIST}` });
+    expect([at(direct), closed(direct)]).toEqual([["list.ts:2"], true]);
+    // Through a module of the app's that does it for this one.
+    const through = app({ "convex/lib/open.ts": 'import { registry } from "acme-rules";\nexport const open = () => registry.clear();\n', "convex/list.ts": `import { open } from "./lib/open";\nopen();\n${LIST}` });
+    expect([at(through), closed(through)]).toEqual([["list.ts:2"], true]);
+    // Nothing done as it loads, another package, and a module that Convex loaded with http.ts too.
+    for (const more of [
+      { "convex/list.ts": 'import { registry } from "acme-rules";\nimport { query } from "./_generated/server";\nexport const list = query({ args: {}, handler: async () => registry.size });\n' },
+      { "convex/list.ts": `import { start } from "acme-metrics";\nstart();\n${LIST}` },
+      { "convex/list.ts": `${open}${LIST}`, "convex/http.ts": `import "./list";\n${ROUTES}` },
+    ] as Files[]) {
+      const r = app(more);
+      expect([at(r), closed(r)], JSON.stringify(more)).toEqual([[], false]);
+    }
+  });
+  it("15. a route of Better Auth's that the app made only sometimes, or never", () => {
+    const route = (m: string) => `http.route({ pathPrefix: "/api/auth/", method: "${m}", handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n`;
+    const register = "authComponent.registerRoutes(http, createAuth);";
+    const client = 'import { authComponent } from "./auth";\n';
+    // A loop over one method is a part of it, as a route for one method is.
+    const get = routed('for (const method of ["GET"] as const) http.route({ pathPrefix: "/api/auth/", method, handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n');
+    expect([of(get, "auth-routes").some((f) => f.severity === "manual" && /routed only part/.test(f.message)), closed(get)]).toEqual([true, true]);
+    for (const body of [
+      `for (const method of ["GET", "POST"] as const) { if (process.env.OPEN) continue; ${route("POST")} }\n`,
+      `const methods = process.env.OPEN ? (["GET", "POST"] as const) : [];\nfor (const method of methods) http.route({ pathPrefix: "/api/auth/", method, handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n`,
+      `if (process.env.OPEN === "1") {\n${both(route)}}\n`,
+      `try {\n${both(route)}} catch {}\n`,
+      `export const open = () => {\n${both(route)}};\n`,
+      `${client}if (process.env.OPEN) ${register}\n`,
+      `${client}const other = httpRouter();\nauthComponent.registerRoutes(other, createAuth);\n`,
+    ]) {
+      const r = routed(body);
+      expect(of(r, "auth-routes").some((f) => f.severity === "manual" && /not a plain statement of http\.ts/.test(f.message)), body).toBe(true);
+      expect(closed(r), body).toBe(true);
+    }
+    const none = routed("");
+    expect(of(none, "auth-routes").map((f) => f.severity)).toEqual(["manual"]);
+    expect(of(none, "auth-routes")[0]!.message).toMatch(/no route for it was found.*`disabledPaths`/);
+    expect(closed(none)).toBe(true);
+    expect(closed(routed(both(route)))).toBe(false);
   });
 
   it("13. a table with a name of Better Auth's, in a schema that another module has or that a function returns", () => {

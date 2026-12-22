@@ -32,20 +32,23 @@ export function findFile(dir: string, base: string): string | null {
   return null;
 }
 
+/** Whether `discover()` takes a file of the folder (its path, with `/`): any folder and file whose name does not say no. */
+export const isDiscovered = (file: string): boolean => /\.(ts|tsx|js|mjs)$/.test(file) && !file.endsWith(".d.ts") && !/\.(test|spec)\.[a-z]+$/.test(file) && file.split("/").every(isListed);
+const isListed = (name: string): boolean => !(name.startsWith(".") || name.startsWith("_") || name === "node_modules");
+
 export function discover(dir: string): ProjectFiles {
   if (!existsSync(dir)) throw new Error(`Functions directory ${dir} does not exist`);
   const modules: ProjectFiles["modules"] = [];
   const walk = (d: string) => {
     for (const name of readdirSync(d).sort()) {
-      if (name.startsWith(".") || name.startsWith("_") || name === "node_modules") continue;
+      if (!isListed(name)) continue;
       const p = join(d, name);
       if (statSync(p).isDirectory()) {
         walk(p);
         continue;
       }
-      const m = /^(.*)\.(ts|tsx|js|mjs)$/.exec(name);
-      if (!m || name.endsWith(".d.ts") || /\.(test|spec)\.[a-z]+$/.test(name)) continue;
-      const path = relative(dir, join(d, m[1]!)).split(sep).join("/");
+      if (!isDiscovered(name)) continue;
+      const path = relative(dir, p).split(sep).join("/").replace(/\.[a-z]+$/, "");
       if (RESERVED.has(path)) continue;
       if (!MODULE_PATH.test(path)) throw new Error(`Bad module path "${path}": use letters, digits, "_" and "-"`);
       modules.push({ path, file: p });

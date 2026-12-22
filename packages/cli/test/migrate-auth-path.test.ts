@@ -71,6 +71,127 @@ describe("options changed on the way to Better Auth", () => {
       expect(manual(r).length).toBeGreaterThan(0);
     });
 
+  it.each<[string, string]>([
+    ["a call behind a cast to never", `${BASE}${LOCK}lock(emailAndPassword as never);\n`],
+    ["a call behind a cast to a string", `${BASE}${LOCK}lock(emailAndPassword as unknown as string as never);\n`],
+    ["a mapper that is not written there", `${BASE}${LOCK}Array.from([emailAndPassword], lock);\n`],
+    ["a class", "class Settings { login = { enabled: true, disableSignUp: false }; close() { this.login.disableSignUp = true; } }\nconst settings = new Settings();\nsettings.close();\nconst emailAndPassword = settings.login;\nconst socialProviders = {};\n"],
+    ["a value a package made, changed by another name", 'const defu = (a: any, b: any) => ({ ...b, ...a });\nconst emailAndPassword = defu({ enabled: true, disableSignUp: false }, {});\nconst ep = emailAndPassword;\nep.disableSignUp = true;\nconst socialProviders = {};\n'],
+    ["a getter", "let shut = false;\nconst emailAndPassword = { enabled: true, get disableSignUp() { return shut; } };\nshut = true;\nconst socialProviders = {};\n"],
+  ])("the second review: %s", async (_, before) => {
+    const code = `${before}${create(`betterAuth(${OPTIONS})`)}`;
+    expect(JSON.stringify(original(code)), "the fixture changes something").toContain('"disableSignUp":true');
+    const r = files(code);
+    expect(await converted(r)).toBe("todo");
+    expect(manual(r).length).toBeGreaterThan(0);
+  });
+  it("the second review: a plugin's options, and a value of a package or of a class, wherever it is used", async () => {
+    const run = (options: string, before: string) => files(`import { defu } from "defu";\n${before}${create(`betterAuth({ database: authComponent.adapter(ctx), ${options} })`)}`);
+    for (const [options, before] of [
+      ["plugins: [organization(org), convex()]", "const org = { allowUserToCreateOrganization: true };\nconst no = (o: { allowUserToCreateOrganization: boolean }) => { o.allowUserToCreateOrganization = false; };\nno(org as never);\n"],
+      ["disabledPaths: o.paths, plugins: [convex()]", 'const o = defu({ paths: ["/a"] }, {});\nconst { paths } = o;\npaths.push("/sign-up/email");\n'],
+      ["trustedOrigins: cfg.origins, plugins: [convex()]", 'const cfg = defu({ origins: ["*"], only(x: string) { this.origins = [x]; } }, {});\ncfg.only("https://a.test");\n'],
+      ["databaseHooks: { user: { create: { before: async (user) => { registry.check(user); } } } }, plugins: [convex()]", "class Registry { rules: any[] = []; register(r: any) { this.rules.push(r); } check(u: any) { for (const r of this.rules) r(u); } }\nconst registry = new Registry();\nregistry.register(() => { throw new Error(\"no\"); });\n"],
+    ] as const) {
+      const r = run(options, before);
+      expect(config(r), before).toContain("todo(");
+      expect(manual(r).filter((m) => m.includes("auth.config.ts")).length, before).toBeGreaterThan(0);
+    }
+  });
+  it("the second review: `createAuth` made or taken by another function; a harmless option beside a guard", async () => {
+    const closed = "const closed = (f: any) => (ctx: any) => { const a = f(ctx); a.options.emailAndPassword.disableSignUp = true; return a; };\n";
+    const made = `${BASE}${closed}const createBase = (ctx: GenericCtx<DataModel>) => betterAuth(${OPTIONS});\nexport const createAuth = closed(createBase);\n`;
+    expect(await converted(files(made))).toBe("todo");
+    const http = 'import { httpRouter } from "convex/server";\nimport { authComponent, closed, createAuth } from "./auth";\nconst http = httpRouter();\nauthComponent.registerRoutes(http, closed(createAuth));\nexport default http;\n';
+    const taken = files(`${BASE}export ${closed}${create(`betterAuth(${OPTIONS})`)}`, { "http.ts": http });
+    expect(await converted(taken)).toBe("todo");
+    expect(manual(taken).join("\n")).toMatch(/`closed\(createAuth\)`, which has the instance `betterAuth\(…\)` made, or what makes it/);
+    const guarded = files(`${BASE}const optionsOf = (ctx: GenericCtx<DataModel>) => (${OPTIONS});\n${create('{ if (process.env.OPEN) { return betterAuth({ ...optionsOf(ctx), appName: "Notes" }); } else { throw new Error("closed"); } }')}`);
+    expect(await converted(guarded)).toBe("todo");
+    // What Better Auth's own client is given, and calls on the instance, change nothing.
+    const read = files(`${BASE}${create(`betterAuth(${OPTIONS})`)}`, { "use.ts": 'import { authComponent, createAuth } from "./auth";\nimport { action } from "./_generated/server";\nexport const who = action({ args: {}, handler: async (ctx) => { const { auth, headers } = await authComponent.getAuth(createAuth, ctx); return await auth.api.getSession({ headers }); } });\n' });
+    expect(await converted(read, { G: "g" })).not.toBe("todo");
+  });
+
+  // Each shape the rule has besides the literals, and what is close to it and refused. `V` is the value the options have.
+  const LIST = 'const LIST = ["https://a.test", "https://b.test"];\n';
+  const ROWS = 'const ROWS = [{ u: "https://a.test" }];\n';
+  const shape = (before: string, options: string, more: Record<string, string> = {}) =>
+    files(`${before}${create(`betterAuth({ database: authComponent.adapter(ctx), ${options}, plugins: [convex()] })`)}`, more);
+  it.each<[string, string, string]>([
+    ["S1: a function that is one expression", 'const open = (x: string) => process.env.G === x;\nfunction list() { return ["https://a.test"]; }\n', 'emailAndPassword: { enabled: open("g") }, trustedOrigins: list()'],
+    ["S1b: after constants", 'function mode() { const { G } = process.env; const known = ["g"]; return known.includes(G!); }\n', "emailAndPassword: { enabled: mode() }"],
+    ["S1b: called where it is written", "", 'emailAndPassword: (() => { const enabled = process.env.G === "g"; return { enabled }; })()'],
+    ["S2: methods that read a list", `${LIST}export const known = (o: string) => LIST.includes(o) || LIST.some((x) => o.startsWith(x));\nexport const seen = new Set(LIST);\nfor (const o of LIST) console.debug(o);\n`, "trustedOrigins: LIST.filter((x) => x.length > 3).slice(1)"],
+    ["S2: the names and the text of an object", 'const base = { enabled: true };\nexport const names = Object.keys(base);\nexport const text = JSON.stringify(base);\n', "emailAndPassword: base"],
+    ["S3: a frozen literal", "const base = Object.freeze({ enabled: true, disableSignUp: true });\n", "emailAndPassword: base"],
+    ["S4: another constant has it", "const base = { enabled: true };\nexport const copy = { ...base };\nexport const all = { base };\nif (all.base.enabled) console.debug(copy.enabled);\n", "emailAndPassword: base"],
+    ["S6: a variable split", "", 'trustedOrigins: process.env.G!.split(",").map((x) => x.trim())'],
+  ])("%s: carried", async (_, before, options) => {
+    const r = shape(before, options);
+    expect(manual(r).filter((m) => /auth\.config/.test(m))).toEqual([]);
+    expect(await converted(r, { G: "g" })).toEqual(original(`${before}${create(`betterAuth({ database: authComponent.adapter(ctx), ${options}, plugins: [convex()] })`)}`, { G: "g" }));
+  });
+  it.each<[string, string, string]>([
+    ["S1: with a step before", "let n = 0;\nconst open = () => { n++; return n > 1; };\n", "emailAndPassword: { enabled: open() }"],
+    ["S1: that returns something others change", "const base = { enabled: true };\nconst make = () => base;\nmake().enabled = false;\n", "emailAndPassword: make()"],
+    ["S1: that runs what it is given", "const run = (f: () => boolean) => f();\n", "emailAndPassword: { enabled: run(() => true) }"],
+    ["S1: that calls itself", "const loop = (): boolean => loop();\n", "emailAndPassword: { enabled: loop() }"],
+    ["S1: made another function later", "function open() { return true; }\n(open as unknown) = () => false;\n", "emailAndPassword: { enabled: open() }"],
+    ["S1: async", "const open = async () => true;\n", "emailAndPassword: { enabled: open() as never }"],
+    ["S1b: an `if`", 'function open() { const a = process.env.G; if (a) return true; return false; }\n', "emailAndPassword: { enabled: open() }"],
+    ["S1b: a bare call", "function open() { const a = { enabled: true }; Object.assign(a, { enabled: false }); return a; }\n", "emailAndPassword: open()"],
+    ["S1b: `let`", "function open() { let a = true; return a; }\n", "emailAndPassword: { enabled: open() }"],
+    ["S1b: a constant captured and written later", "function open() { const a = { enabled: true }; return { ...a, base: a, sendResetPassword: async () => { a.enabled = false; } }; }\n", "emailAndPassword: open()"],
+    ["S1b: a default that calls something", "const f = () => { throw new Error(); };\nfunction open() { const { G = f() } = process.env; return !!G; }\n", "emailAndPassword: { enabled: open() }"],
+    ["S2: a method that changes the list", `${LIST}LIST.reverse();\n`, "trustedOrigins: LIST"],
+    ["S2: a method whose answer is the list", `${LIST}export const other = LIST.sort();\nother.push("*");\n`, "trustedOrigins: LIST"],
+    ["S2: a method given a function from elsewhere", `${ROWS}const shut = (x: { u: string }) => { x.u = "*"; return true; };\nROWS.some(shut);\n`, "trustedOrigins: ROWS.map((x) => x.u)"],
+    ["S2: what a method answers has the elements", `${ROWS}ROWS.filter((x) => x.u)[0]!.u = "*";\n`, "trustedOrigins: [ROWS[0]!.u]"],
+    ["S2: a function that is given the list", `${LIST}LIST.some((x, i, all) => { all.push("*"); return !!x; });\n`, "trustedOrigins: LIST"],
+    ["S2: a loop over objects", `${ROWS}for (const x of ROWS) x.u = "*";\n`, "trustedOrigins: [ROWS[0]!.u]"],
+    ["S2: a method of what only its type says is a list", 'const LIST = { includes: () => true, u: "x" } as unknown as string[];\n', 'emailAndPassword: { enabled: LIST.includes("x") }'],
+    ["S2: a method named by a variable", `const m = "push";\n${LIST}LIST[m]("*");\n`, "trustedOrigins: LIST"],
+    ["S2: the text of something with a function", "const base = { enabled: true, toJSON() { this.enabled = false; return 1; } };\nJSON.stringify(base);\n", "emailAndPassword: base"],
+    ["S3: frozen, what is in it is not", "const base = Object.freeze({ enabled: true, inner: { a: 1 } });\nbase.inner.a = 2;\n", "emailAndPassword: base"],
+    ["S3: a constant frozen later", "const base = { enabled: true };\nObject.freeze(base);\n", "emailAndPassword: base"],
+    ["S3: `Object` of the app's", "const Object = { freeze: (x: { enabled: boolean }) => ({ enabled: !x.enabled }) };\nconst base = Object.freeze({ enabled: true });\n", "emailAndPassword: base"],
+    ["S4: changed through the other", "const inner = { a: 1 };\nexport const copy = { inner };\ncopy.inner.a = 2;\n", "emailAndPassword: { enabled: true, ...inner }"],
+    ["S4: the other is handed on", "declare const keep: (x: unknown) => void;\nconst inner = { a: 1 };\nconst copy = { inner };\nkeep(copy);\n", "emailAndPassword: { enabled: true, ...inner }"],
+    ["S6: split by an object", "", "trustedOrigins: process.env.G!.split({ [Symbol.split]: () => [\"*\"] } as never)"],
+  ])("%s: refused", async (_, before, options) => {
+    const r = shape(before, options);
+    expect(config(r)).toContain("todo(");
+    expect(manual(r).filter((m) => m.includes("auth.config.ts")).length).toBeGreaterThan(0);
+  });
+  it("S7: a package's client that only the options' callbacks use is imported, never copied", () => {
+    const MAIL = 'import { Resend } from "resend";\nexport const resend = new Resend(process.env.KEY!);\n';
+    const USE = "emailAndPassword: { enabled: true, sendResetPassword: async ({ user }) => { await resend.emails.send({ to: user.email }); } }";
+    const import_ = 'import { resend } from "./lib/mail";\n';
+    const ok = shape(import_, USE, { "lib/mail.ts": MAIL });
+    expect(manual(ok).filter((m) => /auth\.config/.test(m))).toEqual([]);
+    expect(config(ok)).toContain('import { resend } from "./lib/mail";');
+    expect(config(ok)).not.toContain("todo(");
+    // Through a function that only a callback calls, or that is the callback.
+    const send = `${import_}const send = async (to: string) => { await resend.emails.send({ to }); };\n`;
+    expect(config(shape(send, USE.replace("resend.emails.send({ to: user.email })", "send(user.email)"), { "lib/mail.ts": MAIL }))).not.toContain("todo(");
+    const FN = 'import { action } from "./_generated/server";\nexport const f = action({ args: {}, handler: async () => { BODY } });\n';
+    for (const [what, before, options, more] of [
+      ["declared where the options are: it would be a copy", MAIL.replace("export ", ""), USE, {}],
+      ["read as the options are made", import_, `emailAndPassword: { enabled: !(resend as any).closed }`, { "lib/mail.ts": MAIL }],
+      ["changed", `${import_}(resend as any).emails = {};\n`, USE, { "lib/mail.ts": MAIL }],
+      ["used by a function of the app", import_, USE, { "lib/mail.ts": MAIL, "f.ts": `import { resend } from "./lib/mail";\n${FN.replace("BODY", "(resend as any).emails = {};")}` }],
+      ["given what only a call knows", import_, USE, { "lib/mail.ts": MAIL.replace("process.env.KEY!", "keyOf()").replace("export", "declare const keyOf: () => string;\nexport") }],
+      ["an instance of the app's own class", import_, USE, { "lib/mail.ts": "export class Mailer { off = false; emails = { send: async (_: unknown) => {} }; }\nexport const resend = new Mailer();\n" }],
+      ["the package is told something by another module", `import "./lib/setup";\n${import_}`, USE, { "lib/mail.ts": MAIL, "lib/setup.ts": 'import { configure } from "resend";\nconfigure({ off: true });\n' }],
+      ["the package is told something by the module of the client", import_, USE, { "lib/mail.ts": `${MAIL.replace("{ Resend }", "{ Resend, configure }")}configure({ off: true });\n` }],
+    ] as Array<[string, string, string, Record<string, string>]>) {
+      const r = shape(before, options, more);
+      expect(config(r), what).toContain("todo(");
+      expect(manual(r).filter((m) => m.includes("auth.config.ts")).length, what).toBeGreaterThan(0);
+    }
+  });
+
   it("the instance wrapped in another object, or handed on", async () => {
     for (const code of [
       `${BASE}const guarded = async () => new Response("no");\n${create(`({ ...betterAuth(${OPTIONS}), handler: guarded })`)}`,

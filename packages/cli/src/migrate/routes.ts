@@ -5,6 +5,7 @@
 import { assertNotReserved } from "@freecorps/ember-server";
 import ts from "typescript";
 import { isFnNode, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { quiet } from "./auth-path.ts";
 import type { Edits } from "./edits.ts";
 
 interface ReservedRoute {
@@ -38,8 +39,10 @@ export interface AuthRoutes {
   active: boolean;
   /** Where it answers (`basePath`), without the slash at the end. */
   base: string;
-  /** `authComponent.registerRoutes(http, …)`, which routes all of it, is there. */
-  registered: boolean;
+  /** The calls of `authComponent.registerRoutes(http, …)`, which routes all of it. */
+  registered: readonly ts.CallExpression[];
+  /** Better Auth's options, when they were found. */
+  options: ts.Node | undefined;
   /** Whether a function only hands the request to the app's Better Auth. */
   isHandler: (fn: FnNode) => boolean;
 }
@@ -160,22 +163,55 @@ export class Routes {
   /** What ember/auth.config.ts must not load without (its `todo()`s): endpoints Ember would serve and the app did not. */
   readonly closes: string[] = [];
 
-  constructor(a: Analysis, auth: AuthRoutes) {
+  /** `loaded`: whether http.ts, the module of the app's HTTP routes, is this file or imports it as it loads. */
+  constructor(a: Analysis, auth: AuthRoutes, loaded: (sf: ts.SourceFile) => boolean) {
     const held = new Set<ts.VariableDeclaration>();
     const isAuthPath = (path: string): boolean => path === auth.base || path.startsWith(`${auth.base}/`);
     const routes = reservedRoutes(a, isAuthPath);
     const plain = routes.filter((r) => isAuthPath(r.path) && !r.more && r.handler && auth.isHandler(r.handler));
     // Better Auth answers under all of its prefix: that is what the app did only when it routed all of it.
     const covered = (method: string) => plain.some((r) => r.prefix && r.path === `${auth.base}/` && r.methods?.includes(method));
-    const whole = auth.registered || (covered("GET") && covered("POST"));
+    const whole = auth.registered.length > 0 || (covered("GET") && covered("POST"));
     const nameOf = (r: ReservedRoute) => `${r.methods?.join("/") ?? "http.route"} ${r.path}${r.prefix && !r.path.endsWith("/") ? "…" : ""}`;
     const served = `Ember's Worker hands every request under \`${auth.base}/\` to Better Auth`;
+    // It did so whenever http.ts loads only by a plain statement of it: not in an `if`, a function or a `try`.
+    const http = a.program.getSourceFiles().find((sf) => a.files.has(sf.fileName) && /^http\.(ts|tsx|js|mjs)$/.test(a.rel(sf.fileName)));
+    const by = http?.statements.find((st): st is ts.ExportAssignment => ts.isExportAssignment(st) && !st.isExportEquals);
+    /** The router an expression is, through constants and `corsRouter(http)`; the module's is the one http.ts exports. */
+    const routerOf = (e: ts.Expression | undefined, depth = 0): ts.Node | undefined => {
+      const x = e && skipOuter(e);
+      if (!x || depth > 8) return undefined;
+      if (ts.isCallExpression(x)) return a.importOf(x.expression)?.name === "corsRouter" ? routerOf(x.arguments[0], depth + 1) : x;
+      const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
+      return init && routerOf(init, depth + 1);
+    };
+    const router = routerOf(by?.expression);
+    // (Or in a `for (const method of ["GET", "POST"])` over a list written there, whose body has nothing that skips one.)
+    const plainly = (st: ts.Node): boolean => {
+      const body = ts.isBlock(st.parent) ? st.parent : undefined;
+      const loop = (body ?? st).parent;
+      if (ts.isSourceFile(st.parent)) return true;
+      const list = ts.isForOfStatement(loop) && !loop.awaitModifier && loop.statement === (body ?? st) && ts.isSourceFile(loop.parent) ? skipOuter(loop.expression) : undefined;
+      return !!list && ts.isArrayLiteralExpression(list) && list.elements.length > 0 && list.elements.every(ts.isStringLiteralLike) && (!body || body.statements.every((x) => ts.isExpressionStatement(x) || ts.isVariableStatement(x)));
+    };
+    const always = (call: ts.CallExpression) =>
+      ts.isExpressionStatement(call.parent) && plainly(call.parent) && loaded(call.getSourceFile()) && !!router && routerOf(auth.registered.includes(call) ? call.arguments[0] : (skipOuter(call.expression) as ts.PropertyAccessExpression).expression) === router;
+    const sometimes = new Set([...auth.registered, ...plain.map((r) => r.call)].filter((call) => !always(call)));
+    for (const call of sometimes) {
+      this.closes.push(`when the app served Better Auth (${a.where(call)})`);
+      a.find(call, "manual", "auth-routes", `\`${quiet(call)}\` is not a plain statement of http.ts (or of a module it imports) on the router it exports: the app served Better Auth only where the code around it said so, or not at all. ${served}, always. Refuse the same requests in \`hooks.before\` of ember/auth.config.ts, or name the paths in \`disabledPaths\`. A \`todo(…)\` there makes \`ember deploy\` refuse until you do`);
+    }
+    if (auth.options && !auth.registered.length && !routes.some((r) => isAuthPath(r.path))) {
+      this.closes.push("whether to serve Better Auth over HTTP: the app had no route for it");
+      a.find(auth.options, "manual", "auth-routes", `the app has Better Auth's options and no route for it was found in the functions folder, so nobody could call it over HTTP. ${served}: \`/sign-up/email\` with \`emailAndPassword\`, the endpoints of each plugin. Name those the app does not serve in \`disabledPaths\` of ember/auth.config.ts, or decide to serve them. A \`todo(…)\` there makes \`ember deploy\` refuse until you do`);
+    }
     for (const r of routes) {
       const st = ts.isExpressionStatement(r.call.parent) ? r.call.parent : undefined;
       const what = nameOf(r);
       if (plain.includes(r)) {
         this.out.set(st ?? r.call, undefined);
         if (r.held) held.add(r.held);
+        if (sometimes.has(r.call)) continue;
         if (whole) a.find(r.call, "info", "auth-routes", `\`${what}\` removed: it is Better Auth's own handler, and Ember's Worker serves Better Auth's routes itself (\`${auth.base}/*\`${auth.base === "/api/auth" ? ", or the `basePath` of ember/auth.config.ts" : ""})`);
         else if (r === plain[0]) {
           const all = plain.map(nameOf);

@@ -22,9 +22,14 @@ export function project(name: string): string {
 export const verify = (out: string, noUnusedLocals = true) => verifyMigration(out, { compilerOptions: { customConditions: ["@freecorps/ember-source"], types: ["node"], noUnusedLocals } });
 
 let seq = 0;
+/** convex/http.ts as Better Auth's documentation has it. */
+export const HTTP = 'import { httpRouter } from "convex/server";\nimport { authComponent, createAuth } from "./auth";\nconst http = httpRouter();\nauthComponent.registerRoutes(http, createAuth);\nexport default http;\n';
+/** Converts an app; one with an `auth.ts` has its routes too, unless the test writes an `http.ts` of its own (`""`: none). */
 export function snippet(files: Record<string, string>): MigrateResult {
   const dir = join(ROOT, `s${seq++}`, "convex");
-  for (const [f, text] of Object.entries(files)) {
+  const routed = files["auth.ts"] && files["convex.config.ts"] && files["http.ts"] === undefined ? { "http.ts": HTTP } : {};
+  for (const [f, text] of Object.entries({ ...routed, ...files })) {
+    if (!text) continue;
     mkdirSync(join(dir, f, ".."), { recursive: true });
     writeFileSync(join(dir, f), text);
   }

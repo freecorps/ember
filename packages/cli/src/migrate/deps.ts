@@ -211,5 +211,6 @@ export function librarySection(c: LibraryCheck): string[] {
     "|---|---|---|---|",
     ...c.findings.map((f) => `| \`${esc(f.module)}\`${f.version ? ` ${esc(f.version)}` : ""} | ${label[f.verdict]} | ${f.files.length ? f.files.map((x) => `\`${esc(x)}\``).join(", ") : "-"} | ${esc(f.note ?? (f.verdict === "unknown" ? "not in the list: check it under `ember dev`" : ""))} |`),
     "",
+    ...(c.findings.some((f) => f.verdict === "unknown" && f.files.length) ? ["A library marked unknown may wrap Convex: make queries, mutations or actions itself, or build them from the app's own. The functions such a package builds need checking one by one, since what it adds around them (a sign-in check, a filter) was not read.", ""] : []),
   ];
 }
