@@ -3,7 +3,7 @@
 // without its `await`, `if (!(await rule.visible(...)))` is false for a Promise and the check passes for everyone. Each
 // case runs, before and after the conversion, with the function that is not the first: an access check that says no.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
@@ -28,10 +28,15 @@ const gate = (e: string, before = "") => `export const see = query({ handler: as
 `;
 
 let seq = 0;
-function snippet(text: string): MigrateResult {
+type Files = Record<string, string>;
+/** `a.ts`, and the other modules of the case (`rules.ts`, `../shared/rules.ts`). */
+function snippet(text: string, more: Files = {}): MigrateResult {
   const dir = join(TMP, `migrate-reach-${process.pid}-${seq++}`, "convex");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "a.ts"), HEAD + text);
+  for (const [f, code] of Object.entries({ "a.ts": HEAD + text, ...more })) {
+    mkdirSync(dirname(join(dir, f)), { recursive: true });
+    writeFileSync(join(dir, f), code);
+  }
   try {
     return migrateConvex({ src: dir, dryRun: true });
   } finally {
@@ -40,19 +45,56 @@ function snippet(text: string): MigrateResult {
 }
 type Handler = (ctx: unknown, args: unknown) => unknown;
 /** Runs `see` with a database that answers as Convex's (a Promise) or as Ember's, and a service that says no. */
-async function run(source: string, sync: boolean, asked: string[]): Promise<unknown> {
-  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-  const exports: { see?: Handler } = {};
+async function run(source: string, sync: boolean, asked: string[], more: Files = {}): Promise<unknown> {
   const builder = (d: { handler: Handler } | Handler) => (typeof d === "function" ? d : d.handler);
-  new Function("exports", "require", "fetch", js)(exports, () => ({ query: builder, action: builder }), (url: string) => (asked.push(url), Promise.resolve({ ok: false })));
+  const loaded = new Map<string, Record<string, unknown>>();
+  const load = (f: string, code: string): Record<string, unknown> => {
+    const js = ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+    const exports: Record<string, unknown> = {};
+    loaded.set(f, exports);
+    const require = (m: string) => {
+      const at = `${posix.join(posix.dirname(f), m).replace(/\.ts$/, "")}.ts`;
+      return loaded.get(at) ?? (more[at] === undefined ? { query: builder, action: builder } : load(at, more[at]));
+    };
+    new Function("exports", "require", "fetch", js)(exports, require, (url: string) => (asked.push(url), Promise.resolve({ ok: false })));
+    return exports;
+  };
   const get = () => ({ _id: "x", open: true });
-  return await exports.see!({ db: { get: sync ? get : () => Promise.resolve(get()) } }, { id: "x", kind: "b" });
+  return await (load("a.ts", source).see as Handler)({ db: { get: sync ? get : () => Promise.resolve(get()) } }, { id: "x", kind: "b" });
 }
 const handlerFinding = (r: MigrateResult) => r.findings.find((f) => f.severity === "manual" && f.code === "async-handler")?.message ?? "";
 
 describe("a call that may run a function with I/O keeps its await", () => {
   const SEVERAL = /which may run more than one function \(a\.ts:\d+/;
-  const STAYS: Record<string, [code: string, why: RegExp]> = {
+  const BASE = "class Base {\n  async visible(ctx: QueryCtx, id: string): Promise<boolean> { return !!(await item(ctx, id))?.open; }\n}\n";
+  const REMOTE = `${BASE}class Remote extends Base {\n  async visible(_ctx: QueryCtx, id: string): Promise<boolean> { return (await fetch(id)).ok; }\n}\n`;
+  const SEE1 = "async function see1(ctx: QueryCtx, rule: typeof A, id: string) {\n  return await rule.visible(ctx, id);\n}\n";
+  const DB_RULES = 'import type { QueryCtx } from "./_generated/server";\nexport async function visible(ctx: QueryCtx, id: string): Promise<boolean> {\n  return !!(await ctx.db.get(id as never));\n}\n';
+  const IO_RULES = 'import type { QueryCtx } from "./_generated/server";\nexport async function visible(_ctx: QueryCtx, id: string): Promise<boolean> {\n  return (await fetch(id)).ok;\n}\n';
+  const MODULES = { "dbRules.ts": DB_RULES, "ioRules.ts": IO_RULES };
+  const IMPORTS = 'import * as dbRules from "./dbRules";\nimport * as ioRules from "./ioRules";\n';
+  const STAYS: Record<string, [code: string, why: RegExp, more?: Files]> = {
+    "an instance of a subclass, under the type of the base": [`${REMOTE}${gate("rule.visible(ctx, id)", "const rule: Base = new Remote();")}`, SEVERAL],
+    "the same, cast": [`${REMOTE}${gate("(new Remote() as Base).visible(ctx, id)")}`, SEVERAL],
+    "the same, from a helper": [`${REMOTE}function rules(): Base {\n  return new Remote();\n}\n${gate("rules().visible(ctx, id)")}`, SEVERAL],
+    "the same, two classes down": [`${REMOTE}class Far extends Remote {}\n${gate("rule.visible(ctx, id)", "const rule: Base = new Far();")}`, SEVERAL],
+    "a member a spread brings": [`const M = ${DB};\nconst A = { label: "a", ...M };\nconst OV = ${IO};\n${gate('(kind === "a" ? A : { ...A, ...OV }).visible(ctx, id)')}`, SEVERAL],
+    "the same, as an argument": [`const M = ${DB};\nconst A = { label: "a", ...M };\nconst OV = ${IO};\n${SEE1}${gate("see1(ctx, { ...A, ...OV }, id)")}`, SEVERAL],
+    "a module of a record": [`${IMPORTS}const RULES: Record<string, typeof dbRules> = { a: dbRules, b: ioRules };\n${gate("RULES[kind]!.visible(ctx, id)")}`, /may run more than one function \(dbRules\.ts:2, ioRules\.ts:2\)/, MODULES],
+    "a module of a record with no type": [`${IMPORTS}const RULES = { a: dbRules, b: ioRules };\n${gate("RULES[kind].visible(ctx, id)")}`, /may run more than one function \(dbRules\.ts:2, ioRules\.ts:2\)/, MODULES],
+    "a module as an argument": [`${IMPORTS}const A = dbRules;\n${SEE1}${gate("see1(ctx, ioRules, id)")}`, /may run more than one function \(dbRules\.ts:2, ioRules\.ts:2\)/, MODULES],
+    "a module of constants": [`${IMPORTS}const A = dbRules;\n${SEE1}${gate("see1(ctx, ioRules, id)")}`, /may run more than one function/, { "dbRules.ts": DB_RULES.replace("export async function visible(ctx: QueryCtx, id: string): Promise<boolean>", "export const visible = async (ctx: QueryCtx, id: string): Promise<boolean> =>"), "ioRules.ts": IO_RULES }],
+    "an object of a module outside the folder": [`import { other } from "../shared/rules";\nconst A = ${DB};\n${SEE1}${gate("see1(ctx, other, id)")}`, /may run more than one function \(a\.ts:\d+, \.\.\/shared\/rules\.ts:1\)/, { "../shared/rules.ts": 'export const other = { visible: async (_ctx: unknown, id: string): Promise<boolean> => (await fetch("https://rules.example/" + id)).ok };\n' }],
+    "a variable written by a destructuring": [`const B = ${IO};\n${gate("visible(ctx, id)", `let visible = async (ctx: QueryCtx, id: string): Promise<boolean> => !!(await item(ctx, id))?.open;\n  if (kind === "b") ({ visible } = B);`)}`, SEVERAL],
+    "a generic subclass": [
+      "class Base<T> {\n  tag?: T;\n  async visible(ctx: QueryCtx, id: string): Promise<boolean> { return !!(await item(ctx, id))?.open; }\n}\nclass Remote<T> extends Base<T> {\n  async visible(_ctx: QueryCtx, id: string): Promise<boolean> { return (await fetch(id)).ok; }\n}\nasync function see1(ctx: QueryCtx, rule: Base<string>, id: string) {\n  return await rule.visible(ctx, id);\n}\n" + gate("see1(ctx, new Remote<string>(), id)"),
+      SEVERAL,
+    ],
+    "Object.assign in a function of no types": [`const A = ${DB};\nconst B = ${IO};\nfunction install(t: any, o: any) {\n  Object.assign(t, o);\n}\ninstall(A, B);\n${gate("A.visible(ctx, id)")}`, SEVERAL],
+    "the same, through another function and a const": [`const A = ${DB};\nconst B = ${IO};\nconst install = (t: any, o: any) => {\n  const to: any = t;\n  for (const k in o) to[k] = o[k];\n};\nfunction setup(x: object) {\n  install(x, B);\n}\nsetup(A);\n${gate("A.visible(ctx, id)")}`, SEVERAL],
+    "Object.assign on a const of no type": [`const A = ${DB};\nconst B = ${IO};\nconst t: any = A;\nObject.assign(t, B);\n${gate("A.visible(ctx, id)")}`, SEVERAL],
+    "a Proxy": [`const A = ${DB};\nconst P = new Proxy(A, { get: () => async (_ctx: unknown, id: string) => (await fetch(id)).ok });\n${gate("P.visible(ctx, id)")}`, SEVERAL],
+    "a Proxy a function makes": [`const A = ${DB};\nfunction guard<T extends object>(t: T): T {\n  return new Proxy(t, { get: () => async (_ctx: unknown, id: string) => (await fetch(id)).ok });\n}\nconst P = guard(A);\n${gate("P.visible(ctx, id)")}`, SEVERAL],
     "an entry of a record": [`const RULES = { a: ${DB}, b: ${IO} };\n${gate("RULES[kind].visible(ctx, id)")}`, SEVERAL],
     "an entry held in a const": [`const RULES = { a: ${DB}, b: ${IO} };\n${gate("rule.visible(ctx, id)", "const rule = RULES[kind];")}`, SEVERAL],
     "one of two objects": [`const A = ${DB};\nconst B = ${IO};\n${gate("rule.visible(ctx, id)", 'const rule = kind === "a" ? A : B;')}`, SEVERAL],
@@ -78,12 +120,12 @@ describe("a call that may run a function with I/O keeps its await", () => {
     "an interface with two implementations": [`interface Rule { visible(ctx: QueryCtx, id: string): Promise<boolean> }\nconst A: Rule = ${DB};\nconst B: Rule = ${IO};\n${gate('(kind === "a" ? A : B).visible(ctx, id)')}`, /a Promise \(Promise<boolean>\)/],
     "a default parameter": [`async function see1(ctx: QueryCtx, id: string, visible = open) {\n  return await visible(ctx, id);\n}\n${gate("see1(ctx, id, async (_ctx, id) => (await fetch(id)).ok)")}`, /a Promise \(Promise<boolean>\)/],
   };
-  for (const [name, [code, why]] of Object.entries(STAYS))
+  for (const [name, [code, why, more]] of Object.entries(STAYS))
     it(name, async () => {
-      const r = snippet(code);
+      const r = snippet(code, more);
       const [was, is]: [string[], string[]] = [[], []];
-      expect(await run(HEAD + code, false, was)).toBe("denied");
-      expect(await run(r.outputs["a.ts"]!, true, is)).toBe("denied");
+      expect(await run(HEAD + code, false, was, more)).toBe("denied");
+      expect(await run(r.outputs["a.ts"]!, true, is, { ...more, ...r.outputs })).toBe("denied");
       expect(is).toEqual(was);
       expect(is).toHaveLength(1);
       expect(r.outputs["a.ts"]).toMatch(/export const see = query\(\{ handler: async \(/);
@@ -102,9 +144,26 @@ describe("a call that may run a function with I/O keeps its await", () => {
   });
 });
 
+it("a module by its name is that module", async () => {
+  const more = {
+    "dbRules.ts": 'import type { QueryCtx } from "./_generated/server";\nexport async function visible(ctx: QueryCtx, id: string): Promise<boolean> {\n  return !!(await ctx.db.get(id as never));\n}\n',
+    "ioRules.ts": 'import type { QueryCtx } from "./_generated/server";\nexport async function visible(_ctx: QueryCtx, id: string): Promise<boolean> {\n  return (await fetch(id)).ok;\n}\n',
+    "lib.ts": 'export * as rules from "./dbRules";\n',
+  };
+  for (const [head, call] of [['import * as rules from "./dbRules";\n', "rules.visible(ctx, id)"], ['import * as lib from "./lib";\n', "lib.rules.visible(ctx, id)"], ['import * as rules from "./dbRules";\nconst held = rules;\n', "held.visible(ctx, id)"]] as const) {
+    const code = `import * as io from "./ioRules";\nexport const other = io;\n${head}${gate(call)}`;
+    const r = snippet(code, more);
+    expect(r.outputs["a.ts"], call).toContain("export const see = query({ handler: (ctx: QueryCtx");
+    expect(await run(r.outputs["a.ts"]!, true, [], { ...more, ...r.outputs })).toBe("secret");
+  }
+});
+
 describe("a call that certainly runs one function converts, whatever else has the name", () => {
   const OTHER = `export const OTHER = ${IO};\n`;
   const CONVERTS: Record<string, string> = {
+    "an inherited method, not overridden": `${OTHER}class Rule {\n  async visible(ctx: QueryCtx, id: string) { return !!(await item(ctx, id))?.open; }\n}\nclass Named extends Rule {\n  label = "x";\n}\nclass Remote extends Rule {\n  async visible(_ctx: QueryCtx, id: string) { return (await fetch(id)).ok; }\n}\nexport const remote = new Remote();\n${gate("rule.visible(ctx, id)", "const rule = new Named();")}`,
+    "an object that a Proxy is made over": `const A = ${DB};\nexport const P = new Proxy(A, { get: () => async () => (await fetch("x")).ok });\n${gate("A.visible(ctx, id)")}`,
+    "a function that writes to another object": `const A = ${DB};\nfunction install(t: any, o: any) {\n  Object.assign(t, o);\n}\nexport const other = { label: 1 };\ninstall(other, ${IO});\n${gate("A.visible(ctx, id)")}`,
     "a const object": `${OTHER}const A = ${DB};\n${gate("A.visible(ctx, id)")}`,
     "a const of it, frozen": `${OTHER}const A = Object.freeze(${DB});\n${gate("rule.visible(ctx, id)", "const rule = A;")}`,
     "a nested object": `${OTHER}const LIB = { rules: ${DB} };\n${gate("LIB.rules.visible(ctx, id)")}`,
