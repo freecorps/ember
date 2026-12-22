@@ -2,6 +2,7 @@
 // (manual first), "use node" files, generated errors and triggers, then what changed per file and the next steps.
 
 import { relative } from "node:path";
+import type { CronClass, CronReport } from "./crons.ts";
 import { librarySection } from "./deps.ts";
 import type { MigrateOptions, MigrateResult } from "./index.ts";
 
@@ -9,6 +10,31 @@ const esc = (s: string) => s.replace(/\|/g, "\\|");
 /** Root causes listed in the markdown (all of them are in `--json`). */
 export const TOP_ROOTS = 50;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** The "Crons" section: a count per class, then what replaces each cron (crons.ts, docs/design/due-indexes.md §11). */
+function cronSection(crons: CronReport[]): string[] {
+  if (!crons.length) return [];
+  const of = (c: CronClass) => crons.filter((x) => x.class === c);
+  const out = ["## Crons", ""];
+  out.push("Suggestions: nothing here was applied. Convex runs one deployment, so a cron sees every tenant's rows; in Ember a cron on `global:main` sees that shard's alone. `.due()` runs the handler in each shard when its own rows fall due, and costs an idle shard nothing.", "");
+  out.push("| | Crons |", "|---|---|");
+  out.push(`| Sweeps an index up to now: \`.due()\` replaces it | ${of("sweep").length} |`);
+  out.push(`| Scans up to now: \`.due()\` replaces it once there is an index | ${of("scan").length} |`);
+  out.push(`| Runs a function per tenant: a due row per tenant replaces it | ${of("schedule").length} |`);
+  out.push(`| Kept on \`global:main\` | ${of("global").length} |`, "");
+  for (const c of [...of("sweep"), ...of("scan"), ...of("schedule")]) {
+    out.push(`### ${c.name} (\`${c.file}:${c.line}\`, \`${c.fn}\`)`, "", `${c.reason[0]!.toUpperCase()}${c.reason.slice(1)}.`, "");
+    if (!c.suggestions.length) out.push(`The suggestion for an earlier cron of \`${c.fn}\` covers it.`, "");
+    for (const s of c.suggestions) {
+      out.push(`In \`schema.ts\`, ${s.newTable ? "a new table" : `on \`${s.table}\``}:`, "", "```ts", s.schema, "```", "", `In \`${s.module}\`:`, "", "```ts", s.handler, "```", "");
+      if (s.notes.length) out.push(...s.notes.map((n) => `- ${n}`), "");
+    }
+    out.push("Then delete the cron from `crons.ts`.", "");
+  }
+  const kept = of("global");
+  if (kept.length) out.push("### Crons kept on global:main", "", ...kept.map((c) => `- ${c.name} (\`${c.file}:${c.line}\`, \`${c.fn}\`): ${c.reason}`), "");
+  return out;
+}
 
 export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateOptions): string {
   const out: string[] = [];
@@ -55,6 +81,7 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
   out.push(manual.length ? manual.map((f) => item(f, true)).join("\n") : "Nothing: every query and mutation converted.", "");
   if (review.length) out.push("## To review", "", review.map((f) => item(f, false)).join("\n"), "");
   if (useNode.length) out.push('## "use node" files (PLAN §22 L13)', "", "| File | Imports |", "|---|---|", ...useNode.map((f) => `| \`${f.file}\` | ${esc(f.message.replace(/^.*imports: /, ""))} |`), "");
+  out.push(...cronSection(r.crons));
   out.push(...librarySection(r.libraries));
   if (r.errors.length) {
     out.push("## Errors (`errors.ts`)", "", "| Code | From | Sites |", "|---|---|---|");

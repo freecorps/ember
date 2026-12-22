@@ -9,6 +9,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { Analysis, type Finding } from "./analyze.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
+import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { renderReport } from "./report.ts";
@@ -16,6 +17,7 @@ import { rootReport, type RootReport } from "./roots.ts";
 import { FileRewriter, type ErrorSite, type MigrationState } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
+export type { CronClass, CronReport, CronSuggestion } from "./crons.ts";
 export { checkLibraries, libraryLines, type LibraryCheck, type LibraryFinding } from "./deps.ts";
 export { verifyMigration, type VerifyResult } from "./verify.ts";
 export { rootsJson, type BlockerInfo, type ExplainedFinding, type RootCause, type RootCauseKind, type RootItemRef, type RootReport } from "./roots.ts";
@@ -65,6 +67,8 @@ export interface MigrateResult {
   manual: number;
   /** Which libraries run in an Ember action (deps.ts). */
   libraries: LibraryCheck;
+  /** What each cron of crons.ts becomes with due indexes (crons.ts; suggestions only). */
+  crons: CronReport[];
   /** The manual items grouped by root cause (roots.ts; reporting only, what `--json` writes). */
   roots: RootReport;
 }
@@ -196,6 +200,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   }
   for (const [f, note] of inComponent) files.push({ file: f, status: "skipped", changes: {}, note });
   a.findings.push(...componentFindings(a, src, all, components));
+  const crons = classifyCrons(a);
   for (const f of all) if (!abs.has(join(src, f)) && !skipped.has(f) && !inComponent.has(f)) files.push({ file: f, status: "copied", changes: {} });
 
   // Generated: ember/errors.ts (ConvexError codes) and ember/triggers.ts (convex-helpers triggers).
@@ -259,6 +264,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     outputs: Object.fromEntries([...outputs].sort(([x], [y]) => x.localeCompare(y))),
     manual: a.findings.filter((x) => x.severity === "manual").length,
     libraries,
+    crons,
     roots: rootReport(a, findings),
   };
   return { ...result, report: renderReport(result, options) };
