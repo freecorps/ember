@@ -222,7 +222,7 @@ Each example contains a complete `ember/` backend, a Vite + React frontend in `w
 |---|---|
 | [`examples/chat`](examples/chat) | Real-time rooms & messages, `useQuery`, optimistic updates, live pagination, FTS5 search, transactional triggers |
 | [`examples/todo`](examples/todo) | Composite indexes, reactive filtering, offline-first IndexedDB storage, local queries, and offline mutation queue |
-| [`examples/files-auth-jobs`](examples/files-auth-jobs) | Better Auth sign-in & orgs, presigned R2 uploads (`v.file()`), scheduled background jobs, and crons |
+| [`examples/files-auth-jobs`](examples/files-auth-jobs) | Better Auth sign-in & orgs, presigned R2 uploads (`v.file()`), scheduled background jobs, due indexes (`.due()`), and crons |
 | [`examples/e2ee`](examples/e2ee) | End-to-end encrypted org: sigchains, vault unlock/lock, `.e2ee()` docs, `EMBERF2` R2 files, O(1) sharing, zero-access email, hybrid encrypted search, device pairing |
 | [`examples/email-lite`](examples/email-lite) | Minimal app demonstrating `@freecorps/ember-email` |
 | [`apps/example-expo`](apps/example-expo) | Expo / React Native chat app with sign-in, offline queue, and push notifications |
