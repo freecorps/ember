@@ -4,7 +4,8 @@
  * another command of its app shard creates fails only if that create did, whatever outage or backoff holds either.
  *
  * The seeded bugs, each caught by the invariant it breaks: an outage's retry starting the wait (#485's
- * review), the first `unknown` starting it though the create is still waiting on the app shard, and a wait that never starts.
+ * review), the first `unknown` starting it though the create is still waiting on the app shard, a create issued after the member
+ * holding it (the two wait for each other), and a wait that never starts.
  */
 import { describe, expect, it } from "vitest";
 import { explore } from "./checker.ts";
@@ -24,6 +25,11 @@ describe("#235 model R: a member waits for the user another command creates", ()
     expect(r.failing).toBeNull();
     expect({ states: r.states, counts: r.counts }).toEqual({ states: 9_864, counts: { "create:fail": 144, "create:ok": 176, "member:busy": 406, "member:fail": 261, "member:ok": 382, "member:unknown": 386, "outages": 1_346, "restores": 558 } });
   }, 60_000);
+  it("the member issued before the create, ahead of it in one pair: both are answered", () => {
+    const r = run(REFERENCES.behind);
+    expect(r.failing).toBeNull();
+    expect({ states: r.states, counts: r.counts }).toEqual({ states: 17_338, counts: { "create:fail": 786, "create:ok": 786, "member:busy": 251, "member:fail": 1_041, "member:unknown": 413, "outages": 2_376, "restores": 1_461, "timeouts": 207 } });
+  }, 60_000);
 });
 
 describe("#235 model R: seeded bugs, each caught", () => {
@@ -36,6 +42,10 @@ describe("#235 model R: seeded bugs, each caught", () => {
     const r = run(REFERENCES.outage, { createIgnored: true });
     expect(r.failing?.violations).toEqual(["R-fail: the member failed with the user's create not applied yet"]);
     expect(r.failing!.path).toEqual(["send member", "member", "record member", "send member", "tick", "member"]);
+  }, 60_000);
+  it("a create issued after the member holds its wait: the two wait for each other", () => {
+    const r = run(REFERENCES.behind, { orderIgnored: true });
+    expect(r.failing?.violations[0]).toMatch(/^no convergence within/);
   }, 60_000);
   it("nothing starts the wait: a member whose user's create failed is never answered", () => {
     const r = run(REFERENCES.outage, { neverStarts: true });

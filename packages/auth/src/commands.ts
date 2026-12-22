@@ -168,9 +168,10 @@ export interface CommandApplierDeps {
 /**
  * Test seams (not exported from the package): `afterPrepare` runs between a command's prepare and its commit, so a
  * test can land another call carrying the same command in between (§5.4's two calls in flight); `deadlineMs` replaces
- * `COMMAND_DEADLINE_MS`, `referenceWaitMs` `REFERENCE_WAIT_MS`.
+ * `COMMAND_DEADLINE_MS`, `referenceWaitMs` `REFERENCE_WAIT_MS`. `flushing`
+ * sees each budget a flush of deletes is given, and `keyRetry` each wait before a key's next try.
  */
-export const commandsTest: { afterPrepare?: (source: string, id: string) => Promise<void>; deadlineMs?: number; referenceWaitMs?: number } = {};
+export const commandsTest: { afterPrepare?: (source: string, id: string) => Promise<void>; deadlineMs?: number; referenceWaitMs?: number; flushing?: (ms: number) => void; keyRetry?: (ms: number) => void } = {};
 
 type Fields = ReturnType<typeof getAuthTables>[string]["fields"];
 type Result = Extract<AuthCommandOut, { ok: boolean }>;
@@ -609,7 +610,11 @@ export function createCommandApplier(deps: CommandApplierDeps) {
         done = Date.now();
         return r;
       };
-      const r = await s.run(run, () => Math.min(flush.left, begun + COMMAND_DEADLINE_MS - Date.now()));
+      const r = await s.run(run, () => {
+        const ms = Math.min(flush.left, begun + COMMAND_DEADLINE_MS - Date.now());
+        commandsTest.flushing?.(ms);
+        return ms;
+      });
       flush.left -= Date.now() - done;
       return r;
     };
@@ -621,7 +626,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
           // §6.2: this shard is the key's D, and its entry names another home, which may have given the key up a moment
           // ago. The end of that try asked the holder: again, as a reserve sent to another D is, before it is a conflict.
           if (!(e instanceof KeyTaken && e.untried) || i >= KEY_RETRY_MS.length) throw e;
-          await new Promise((go) => setTimeout(go, KEY_RETRY_MS[i]));
+          const ms = KEY_RETRY_MS[i]!;
+          commandsTest.keyRetry?.(ms);
+          await new Promise((go) => setTimeout(go, ms));
         }
       }
     };

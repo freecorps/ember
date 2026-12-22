@@ -53,6 +53,8 @@ export const REFERENCES = {
   outage: { ticks: 3, outages: 2, timeouts: 2 },
   /** The app shard restored to a bookmark anywhere, the home down once. */
   restore: { ticks: 3, outages: 1, restore: true },
+  /** The member issued before the create, ahead of it in one pair. */
+  behind: { ticks: 3, outages: 1, timeouts: 1, restore: true, behind: true },
 } satisfies Record<string, ReferencesOptions>;
 
 /** Model E: session events (auth-sharding.md §10.1's R17–R19, D-89) with #396's lineage. */

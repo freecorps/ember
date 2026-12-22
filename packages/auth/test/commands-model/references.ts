@@ -11,7 +11,9 @@
  * and the create may fail for good (a conflict). While H is down, neither command gets anything from it.
  * **O** answers the member's stored result; `busy` while H is down; `ok` once H has the user; and on `unknown`, a retry
  * that says so, or, WAIT ticks after the `since` the try carried, the permanent failure.
- * **S records** a retry by the rule: only `unknown` starts the wait, and only once S's own create of the user is answered.
+ * **S records** a retry by the rule: only `unknown` starts the wait, and only once S's own create of the user is answered,
+ * if it was issued before the member. With `behind` it was issued after, in the member's own pair, so it is not sent until
+ * the member is answered: the member then fails after the wait, and R-fail and R-final's second half do not apply.
  *
  * Faults, each bounded per job: H goes down (coming back is the system's own step), a call timed out, a clock tick, a
  * bookmark of S and a restore to it, anywhere.
@@ -26,6 +28,8 @@ export type ReferencesSeed = {
   busyStarts?: boolean;
   /** The first `unknown` starts the wait though S's own create is not answered yet. */
   createIgnored?: boolean;
+  /** A create issued after the member holds the wait too. */
+  orderIgnored?: boolean;
   /** Nothing ever starts the wait. */
   neverStarts?: boolean;
 };
@@ -35,6 +39,8 @@ export interface ReferencesOptions {
   outages: number;
   timeouts?: number;
   restore?: boolean;
+  /** The member was issued before the create, both to one shard (O is H): the create waits behind it in the pair. */
+  behind?: boolean;
 }
 
 /** How long O waits from `since` (60 s in the design). */
@@ -71,7 +77,7 @@ export function referencesModel(o: ReferencesOptions, seed: ReferencesSeed = {})
     budget: { ticks: o.ticks, outages: o.outages, timeouts: o.timeouts ?? 0, restore: o.restore ? 1 : 0 },
   });
   const check = (x: State, out: Violation[]) => {
-    if (x.o === "fail" && x.h.create !== "fail") out.push(`R-fail: the member failed with the user's create ${x.h.create === "ok" ? "applied" : "not applied yet"}`);
+    if (!o.behind && x.o === "fail" && x.h.create !== "fail") out.push(`R-fail: the member failed with the user's create ${x.h.create === "ok" ? "applied" : "not applied yet"}`);
   };
   const step = (name: string, run: (x: State, c: Counts) => void, fault = false): Step<State> => ({ name, fault, run: (x, out, c) => (run(x, c), check(x, out)) });
 
@@ -83,7 +89,7 @@ export function referencesModel(o: ReferencesOptions, seed: ReferencesSeed = {})
   const enabled = (st: State, completing = false): Step<State>[] => {
     const steps: Step<State>[] = [];
     for (const of of ["create", "member"] as const) {
-      if (st.s[of] !== null) continue;
+      if (st.s[of] !== null || (o.behind && of === "create" && st.s.member === null)) continue;
       if (![...st.calls.filter((c) => c.live), ...st.answers].some((c) => c.of === of)) {
         steps.push(step(`send ${of}`, (x) => void x.calls.push(of === "create" ? { of, live: true } : { of, since: x.s.since, live: true })));
       } else if (st.budget.timeouts > 0) {
@@ -130,7 +136,7 @@ export function referencesModel(o: ReferencesOptions, seed: ReferencesSeed = {})
           x.s[ans.of] = ans.a;
           return;
         }
-        const starts = seed.neverStarts ? false : ans.a === "busy" ? seed.busyStarts : seed.createIgnored || x.s.create !== null;
+        const starts = seed.neverStarts ? false : ans.a === "busy" ? seed.busyStarts : seed.createIgnored || (o.behind && !seed.orderIgnored) || x.s.create !== null;
         if (starts) x.s.since ??= x.t;
         else if (ans.a === "unknown" && !seed.busyStarts) x.s.since = null;
       }));
@@ -165,7 +171,7 @@ export function referencesModel(o: ReferencesOptions, seed: ReferencesSeed = {})
     const out = complete(model, st, ORDER);
     if (out.length) return out;
     if (st.s.create === null || st.s.member === null) return [`R-final: a command has no answer (create ${st.s.create}, member ${st.s.member})`];
-    return st.s.create === st.s.member ? [] : [`R-final: the create ends ${st.s.create}, the member ${st.s.member}`];
+    return o.behind || st.s.create === st.s.member ? [] : [`R-final: the create ends ${st.s.create}, the member ${st.s.member}`];
   };
   return { initial, enabled: (st) => enabled(st), finish };
 }

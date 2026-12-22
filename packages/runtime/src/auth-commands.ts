@@ -256,9 +256,12 @@ function cmdMove(sql: Sql, row: CmdRow, to: { target: number | null; bid: string
   );
 }
 
-/** Whether this shard still waits for its own command creating the user `id` to be answered (§4.2). */
-const cmdCreatesUser = (sql: Sql, id: string, shards: number): boolean =>
-  sql.exec(`SELECT 1 AS x FROM "_ember_auth_commands" WHERE "target" = ? AND "model" = 'user' AND "op" = 'create' AND json_extract("data", '$.id') = ? LIMIT 1`, authIdBucket(id) % shards, id).rows.length > 0;
+/**
+ * Whether a command of this shard creating the user `id`, issued before the row `seq`, is still unanswered (§4.2). One
+ * behind it (`opts.key` names a row id before its create) does not count: it may be waiting for that very row's pair.
+ */
+const cmdCreatesUser = (sql: Sql, id: string, shards: number, seq: number): boolean =>
+  sql.exec(`SELECT 1 AS x FROM "_ember_auth_commands" WHERE "target" = ? AND "seq" < ? AND "model" = 'user' AND "op" = 'create' AND json_extract("data", '$.id') = ? LIMIT 1`, authIdBucket(id) % shards, seq, id).rows.length > 0;
 
 /**
  * Records a checked answer (`cmdCheckAnswer`) in the caller's transaction (§4.3): the results delete their rows and
@@ -274,9 +277,9 @@ export function cmdRecord(sql: Sql, target: number, sent: readonly CmdRow[], ans
       // A transient failure (§4.4 step 3): the command's own attempt, backed off with its row; its pair waits for it.
       const attempts = row.attempts + 1;
       // §4.2: the wait for a user no home knows starts at the first answer that says so, never at another failure, and
-      // not while this shard's own command creating the user is unanswered: held by an outage, a backoff or its pair's
+      // not while this shard's own earlier command creating the user is unanswered: held by an outage, a backoff or its pair's
       // head for however long, that create still comes.
-      const since = a.unknownUser === undefined ? row.retrySince : cmdCreatesUser(sql, a.unknownUser, host.shards) ? null : (row.retrySince ?? now);
+      const since = a.unknownUser === undefined ? row.retrySince : cmdCreatesUser(sql, a.unknownUser, host.shards, row.seq) ? null : (row.retrySince ?? now);
       sql.exec(`UPDATE "_ember_auth_commands" SET "attempts" = ?, "next_at" = ?, "retry_since" = ? WHERE "seq" = ?`, attempts, now + host.backoff(attempts), since, row.seq);
       if (i > 0) sql.exec(`DELETE FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, target);
       // The head is failing since its first retry (the report's `since`); the call itself answered, so the pair's

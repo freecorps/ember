@@ -6,9 +6,10 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { commandsTest, HOOK_FAILED_MS, HOOK_FAILED_TRIES, KEY_MOVES_MAX, REFERENCE_WAIT_MS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
+import { COMMAND_FLUSH_MS, commandsTest, HOOK_FAILED_MS, HOOK_FAILED_TRIES, KEY_MOVES_MAX, REFERENCE_WAIT_MS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
 import { bucketOfTag, shardOf, taggedRandom } from "../../src/routing.ts";
 import { PENDING_TIMEOUT_MS } from "../../src/shards/directory.ts";
+import { KEY_RETRY_MS } from "../../src/shards/reservations.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ORIGIN } from "./auth.config.ts";
 import { query, rnd, sleep } from "./helpers.ts";
@@ -40,6 +41,9 @@ afterEach(() => {
   cmdHooks.oldDirectory = false;
   cmdHooks.down = undefined;
   cmdHooks.deaf = undefined;
+  cmdHooks.calls = undefined;
+  delete commandsTest.flushing;
+  delete commandsTest.keyRetry;
   delete commandsTest.referenceWaitMs;
   delete commandsTest.afterPrepare;
   delete commandsTest.deadlineMs;
@@ -389,10 +393,13 @@ describe("conflicts and references (§4.2, §6.2)", () => {
       await quiet(1, false);
     }
     const held = await userOn(1, 3);
-    for (const k of [3, 2]) {
-      const start = Date.now();
+    // Three tries on either: on D itself by running the command again after the waits, elsewhere by a reserve each.
+    for (const [k, waits, reserves] of [[3, [...KEY_RETRY_MS], 0], [2, [], 1 + KEY_RETRY_MS.length]] as const) {
+      const waited: number[] = [];
+      commandsTest.keyRetry = (ms) => void waited.push(ms);
+      const calls = (cmdHooks.calls = { deaf: 0, reserves: new Set<string>() });
       expect(codeOf(await send1(k, wire({ model: "user", op: "create", data: newUser(held.email, { id: taggedRandom(k) }) }))), `on shard ${k}`).toBe("USER_ALREADY_EXISTS");
-      expect(Date.now() - start).toBeLessThan(4_000);
+      expect([waited, calls.reserves.size], `on shard ${k}`).toEqual([waits, reserves]);
     }
     expect(await entry("email", held.email)).toMatchObject({ state: 2, home: 1 });
   });
@@ -441,29 +448,32 @@ describe("conflicts and references (§4.2, §6.2)", () => {
     const home = shardOf(u.rowId, N);
     let down = true;
     cmdHooks.down = home;
-    const members: AuthCommandOut[] = [];
+    const members: { at: number; answer: string }[] = [];
     commandGate.on = async (c) => {
       if (c.shard === home && down) throw new Error("test: this Auth shard is down");
       const out = await c.run();
-      if (c.shard === 2) members.push(...out);
+      if (c.shard === 2) members.push(...out.map((a) => ({ at: Date.now(), answer: JSON.stringify(a) })));
       return out;
     };
     do [u] = (await issue([{ model: "user", op: "create", data: newUser(`cmds-${rnd()}@example.test`) }])) as [{ id: string; rowId: string }];
     while (shardOf(u.rowId, N) !== home);
     const [m] = await issue([{ model: "member", op: "create", data: { organizationId: org.id, userId: u.rowId, role: "member", createdAt: Date.now() } }]);
-    const last = () => JSON.stringify(members.at(-1));
+    /** The member's retries of one kind, for longer than the wait, whatever came before them. */
+    const phase = async (unknown: boolean) => {
+      const from = members.length;
+      await vi.waitFor(() => {
+        const of = members.slice(from).filter((m) => m.answer.includes('"retry"') && m.answer.includes("unknownUser") === unknown);
+        expect((of.at(-1)?.at ?? 0) - (of[0]?.at ?? 0), JSON.stringify(members.at(-1))).toBeGreaterThan(400);
+      }, { timeout: 15_000, interval: 25 });
+    };
     // 1. O cannot register: another failure, for longer than the wait.
-    await sleep(600);
-    expect(last()).toContain("retry");
-    expect(last()).not.toContain("unknownUser");
+    await phase(false);
     // 2. The home answers O, and its own pair is still backing off: `unknown`, for longer than the wait.
     cmdHooks.down = undefined;
-    await sleep(600);
-    expect(last()).toContain("unknownUser");
+    await phase(true);
     // 3. Down again for O with the create still unsent, then all of it back.
     cmdHooks.down = home;
-    await sleep(600);
-    expect(last()).not.toContain("unknownUser");
+    await phase(false);
     cmdHooks.down = undefined;
     down = false;
     expect(await settled([u, m!])).toMatchObject([{ ok: true }, { ok: true, result: { userId: u.rowId } }]);
@@ -475,6 +485,23 @@ describe("conflicts and references (§4.2, §6.2)", () => {
     const [u] = await issue([{ model: "user", op: "create", data: newUser(taken.email) }]);
     const [m] = await issue([{ model: "member", op: "create", data: { organizationId: org.id, userId: u!.rowId, role: "member", createdAt: Date.now() } }]);
     expect(await settled([u!, m!])).toMatchObject([{ error: { code: "USER_ALREADY_EXISTS" } }, { error: { code: "USER_NOT_FOUND" } }]);
+  });
+
+  it("a member issued before the create of its user (a rowId known from opts.key), ahead of it in one pair: it ends after the wait, and the create is answered", async () => {
+    commandsTest.referenceWaitMs = 300;
+    const taken = await userOn(1, 0);
+    const create = { model: "user", op: "create", key: `cmds-${rnd()}`, data: newUser(taken.email) };
+    const [first] = await issue([create]);
+    expect(await settled([first!])).toMatchObject([{ error: { code: "USER_ALREADY_EXISTS" } }]);
+    const home = shardOf(first!.rowId, N);
+    const org = await orgOn(home);
+    // The first create is answered and its row gone, so the same command issued again is a new row, behind the member.
+    const [m, again] = await issue([{ model: "member", op: "create", data: { organizationId: org.id, userId: first!.rowId, role: "member", createdAt: Date.now() } }, create]);
+    expect(again).toEqual(first);
+    await settled([m!]);
+    expect((await resultsOf([m!.id]))[0]).toMatchObject([{ error: { code: "USER_NOT_FOUND" } }]);
+    // The same id's second result, from `seen`: the pair went on past the member.
+    await vi.waitFor(async () => expect((await resultsOf([first!.id]))[0]).toHaveLength(2), { timeout: 10_000, interval: 50 });
   });
 
   it("a user's delete reaches the shards with rows naming the user before it answers, within a bound; one that does not answer changes nothing", async () => {
@@ -493,10 +520,17 @@ describe("conflicts and references (§4.2, §6.2)", () => {
       expect(await tombs(2, users[0]!.id)).toBe(1);
       vi.spyOn(console, "warn").mockImplementation(() => {});
       cmdHooks.deaf = 2;
-      const start = Date.now();
+      const calls = (cmdHooks.calls = { deaf: 0, reserves: new Set<string>() });
+      const budgets: number[] = [];
+      commandsTest.flushing = (ms) => void budgets.push(ms);
       expect(await send(1, users.slice(1).map(del))).toMatchObject([{ ok: true }, { ok: true }, { ok: true }]);
       // One bound for the call, not one per command: the app shard waits 10 s for all of it.
-      expect(Date.now() - start).toBeLessThan(4_000);
+      // The first hangs for all it is given, so nothing is left for the others (a timer may fire a few ms early).
+      expect(budgets).toHaveLength(3);
+      expect(budgets[0]).toBeGreaterThan(0);
+      expect(budgets[0]).toBeLessThanOrEqual(COMMAND_FLUSH_MS);
+      for (const ms of budgets.slice(1)) expect(ms).toBeLessThanOrEqual(COMMAND_FLUSH_MS - budgets[0]! + 100);
+      expect(calls.deaf).toBeLessThan(3);
       expect(await tombs(2, users[1]!.id)).toBe(0);
     } finally {
       await runInDurableObject(authShard(1), (_i, state) => void delete (state.storage as unknown as Record<string, unknown>).setAlarm);

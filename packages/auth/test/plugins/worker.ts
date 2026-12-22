@@ -116,7 +116,7 @@ export const ShapesAuth = shapesAuth.Auth;
  */
 export const CMD_SHARDS = 4;
 export const CMD_PLACE_KEY = "3c".repeat(32);
-export const cmdHooks: { on?: ((model: string, op: string, row: Record<string, unknown>, ctx: unknown) => Promise<false | void>) | undefined; after?: ((model: string, op: string) => void) | undefined; /** The other shards run a version that does not know a reserve's `state`, nor says whether a user was deleted. */ oldDirectory?: boolean; /** An Auth shard no other shard can read or register with. */ down?: number | undefined; /** An Auth shard that answers no delivery. */ deaf?: number | undefined } = {};
+export const cmdHooks: { on?: ((model: string, op: string, row: Record<string, unknown>, ctx: unknown) => Promise<false | void>) | undefined; after?: ((model: string, op: string) => void) | undefined; /** The other shards run a version that does not know a reserve's `state`, nor says whether a user was deleted. */ oldDirectory?: boolean; /** An Auth shard no other shard can read or register with. */ down?: number | undefined; /** An Auth shard that answers no delivery. */ deaf?: number | undefined; /** Each call a deaf shard got, and the request id of each reserve. */ calls?: { deaf: number; reserves: Set<string> } | undefined } = {};
 const cmdHooksOf = (model: string) =>
   Object.fromEntries(
     ["create", "update", "delete"].map((op) => [
@@ -140,6 +140,7 @@ export const shardsCommandsLazy = emberAuthLazy(async () => ({ default: shardsCo
 export const cmdShardName = (k: number) => (k === 0 ? "auth" : `auth:${k}`);
 export class ShardsCommandsAuth extends shardsCommands.Auth {
   override reserve({ state, ...m }: Parameters<InstanceType<typeof shardsCommands.Auth>["reserve"]>[0]) {
+    cmdHooks.calls?.reserves.add(m.r);
     return super.reserve(state && !cmdHooks.oldDirectory ? { ...m, state } : m);
   }
   #index(): number {
@@ -152,7 +153,10 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
     return cmdHooks.oldDirectory && "deleted" in a ? { deleted: true as const } : a;
   }
   override async deliver(m: Parameters<InstanceType<typeof shardsCommands.Auth>["deliver"]>[0]) {
-    if (cmdHooks.deaf === this.#index()) await new Promise(() => {});
+    if (cmdHooks.deaf === this.#index()) {
+      if (cmdHooks.calls) cmdHooks.calls.deaf++;
+      await new Promise(() => {});
+    }
     return super.deliver(m);
   }
   override async remote(m: Parameters<InstanceType<typeof shardsCommands.Auth>["remote"]>[0]) {

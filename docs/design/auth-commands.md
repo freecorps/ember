@@ -119,14 +119,15 @@ At N = 1 there is one shard, and the update runs. An app that moves a row create
 
 **Create, then reference** (auth-sharding.md §10.1, kept). A mutation that creates a user, then a member naming its `rowId`, sends two commands to two targets.
 - If the member create arrives first, O does not find the user by its tag on its home. The home says it has no trace of the id (`unknown`), and O keeps no tombstone for it (auth-sharding.md §6.2). O answers `{ retry, unknownUser }`, naming the id.
-- **The wait is 60 s, and the app shard starts it**, by setting the row's `retry_since` in the transaction that records an `unknownUser` answer, then sending it with every later try. It starts only once the app shard holds no command of its own that creates that user: while one is unanswered, the answer leaves `retry_since` NULL. No other `retry` starts it, and one that comes later does not stop it.
+- **The wait is 60 s, and the app shard starts it**, by setting the row's `retry_since` in the transaction that records an `unknownUser` answer, then sending it with every later try. It starts only once the app shard holds no command of its own that creates that user and was issued before this one (a smaller `seq`): while one is unanswered, the answer leaves `retry_since` NULL. No other `retry` starts it, and one that comes later does not stop it.
 - After 60 s the result is `ok: false`, `USER_NOT_FOUND`. A user its home has deleted (`gone`) is not coming back: that is the result at once.
-- **So a member naming a user its own app shard creates fails only if that create failed.** The create may come arbitrarily late: H down, its pair backing off for up to 5 minutes after H is back, or a head before it in the pair. Each simpler clock fails a member whose user is then created:
+- **So a member naming a user its own app shard created before it fails only if that create failed.** The create may come arbitrarily late: H down, its pair backing off for up to 5 minutes after H is back, or a head before it in the pair. Each simpler clock fails a member whose user is then created:
   - from `created_at`, or from the first `retry` of any kind: an outage of H longer than 60 s uses the wait up before the first `unknown` (model R's seed `busyStarts`);
   - from the first `unknown`: H is back and answers O, but the create's own pair is still in its backoff, which can be five times the wait (seed `createIgnored`).
 - **If H goes down after an `unknown`, with the create still unsent**, nothing changes: O's tries answer `retry` for the outage, the create stays on the app shard, and the wait has not started. If the create was answered before that (it failed, or the wait is for a user no command here creates), the wait goes on through the outage: a try after it that still gets `unknown` ends the command.
 - A user created by another app shard, or by a request, is one no command here creates: the wait is 60 s from the first `unknown`.
-- **No two pairs wait on each other for ever.** A create's row never moves, and a row that moves goes behind every row there is. So a command that waits for a create was issued after it, and each create in a cycle of waits would have to be older than itself.
+- **A reference issued before its create** gets the plain 60 s too. An app can do that with `opts.key`, which gives a `rowId` again and again (§6.3): a first create under the key failed, and a later mutation issues the member, then the create again. If that create held the wait, a member ahead of it in the same pair would block it, and itself, until the 24-day cutoff.
+- **No two pairs wait on each other for ever.** A command waits without a limit only for a create with a smaller `seq`. A create's row never moves, so it keeps its `seq`, and a row that moves goes behind every row there is. In a cycle, each waiting row is ahead of the next pair's create, so each create would have to be older than itself.
 - **A mixed deployment.** An H on the version before `gone` and `unknown` answers a bare `{ deleted: true }` for both. For a command, O takes it as not known yet: no tombstone, and the wait above. A request is refused and keeps its tombstone, as before.
 - While O answers `retry`, its pair's later commands wait behind it: the pair is a FIFO. That includes the time the user's create waits on its own pair.
 
@@ -660,11 +661,13 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 |---|---|---|---|
 | `outage` | H down twice; 2 timeouts; 3 ticks | 19,486 | every invariant holds |
 | `restore` | H down once; S restored anywhere; 3 ticks | 9,864 | every invariant holds |
+| `behind` | the member issued before the create, ahead of it in one pair; H down once; a timeout; S restored anywhere; 3 ticks | 17,338 | both commands are answered (the member's failure is then its own) |
 
 | Seeded bug | Caught in | By | Shortest path |
 |---|---|---|---|
 | an outage's retry starts the wait (`busyStarts`) | `outage` | R-fail | H down → the member's `busy` recorded → H up, a tick later: the first `unknown` fails the member |
 | the first `unknown` starts the wait though S's create is unanswered (`createIgnored`) | `outage` | R-fail | the member's `unknown` recorded → a tick → the member fails, the create not sent yet |
+| a create issued after the member holds its wait (`orderIgnored`) | `behind` | the completion does not converge | the member, at the head, waits for the create behind it |
 | nothing starts the wait (`neverStarts`) | `outage` | the completion does not converge | the create fails for good; the member is never answered |
 
 ### 14.6 What the models leave out
@@ -725,7 +728,7 @@ Decided by the manager after the review of the redirect protocol on PR #468:
 
 Decided by the manager after slice 2's review on PR #485:
 
-23. **Create-then-reference's wait** (§4.2) starts at the first `unknown`, never at another `retry`. As built it also does not start while the app shard's own create of that user is unanswered, since that create's backoff can outlast the wait.
+23. **Create-then-reference's wait** (§4.2) starts at the first `unknown`, never at another `retry`. As built, and approved, it also does not start while the app shard's own earlier create of that user is unanswered, since that create's backoff can outlast the wait.
 24. **An update never gives a row an owner on another shard** (§4.2): `CommandNotRoutable`, in the mutation or against the stored row.
 25. **More than 8 answers of other shards** count towards `HookFailed` (§4.4). **A user's delete is flushed** to the referencing shards after the commit, best effort (§4.4). **A refused key is tried again** for about a second on D itself too (§6.2).
 
