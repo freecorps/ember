@@ -25,14 +25,14 @@
     "codegen": "failed"
   },
   "convex-helpers": {
-    "manual": 45,
-    "roots": 45,
+    "manual": 46,
+    "roots": 46,
     "tsc": null,
     "codegen": "failed"
   },
   "fixture": {
-    "manual": 3,
-    "roots": 2,
+    "manual": 4,
+    "roots": 3,
     "tsc": 1,
     "codegen": "ok"
   }

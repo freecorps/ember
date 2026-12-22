@@ -88,8 +88,10 @@ describe("ember migrate convex: the fixture app", () => {
 
   it("reports what needs a decision", () => {
     const manual = r.findings.filter((f) => f.severity === "manual").map((f) => `${f.file}:${f.code}`);
-    expect(manual.sort()).toEqual(["auth.config.ts:auth-config", "lib/notify.ts:mixed-io", "notes.ts:async-handler"]);
-    expect(r.manual).toBe(3);
+    expect(manual.sort()).toEqual(["auth.config.ts:auth-config", "functions.ts:trigger-builder", "lib/notify.ts:mixed-io", "notes.ts:async-handler"]);
+    expect(r.manual).toBe(4);
+    // Three write to `notes` with Convex's own `mutation`: no trigger ran there.
+    expect(r.findings.find((f) => f.code === "trigger-builder")!.message).toContain("`cleanup` (maintenance.ts:3), `settle` (patterns.ts:85), `stamp` (twins.ts:11)");
     const review = r.findings.filter((f) => f.severity === "review").map((f) => `${f.file}:${f.code}`);
     expect(review).toEqual(expect.arrayContaining(["node/hash.ts:use-node", "notes.ts:error-without-code", "files.ts:upload-url", "functions.ts:custom-ctx"]));
     expect(r.report).toContain("## Needs a decision");

@@ -1535,7 +1535,8 @@ export class Analysis {
     return out;
   }
 
-  private inProjectDecl(id: ts.Identifier): boolean {
+  /** Whether a name is one the app declares: `fetch`, `crypto` or `console` that is not is the global. */
+  inProjectDecl(id: ts.Identifier): boolean {
     const d = this.declOf(id);
     return !!d && this.inProject(d);
   }

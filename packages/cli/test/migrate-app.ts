@@ -9,7 +9,7 @@ import { afterAll, expect } from "vitest";
 import { codegen } from "../src/codegen/index.ts";
 import { loadProject } from "../src/config.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
-import { CLAIMS, convexGenerated, oracle } from "./convex-oracle.ts";
+import { CLAIMS, convexGenerated, NAMELESS, oracle } from "./convex-oracle.ts";
 import { TMP } from "./helpers.ts";
 import { missedReferences } from "./references-check.ts";
 
@@ -65,7 +65,7 @@ export async function app(name: string, b: string, files: Record<string, string>
   const t = emberTest({ schema: (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>, modules: { b: b2 }, ...(triggers ? { triggers } : {}) });
   /** Whether a function is of a builder that refuses. */
   const refuses = (fn: string) => typeof (b2[fn] as { notMigrated?: string } | undefined)?.notMigrated === "string";
-  return { r, gen, t, dir, refuses, text: readFileSync(join(dir, "ember", "b.ts"), "utf8") };
+  return { r, gen, t, dir, refuses, text: readFileSync(join(dir, "ember", "b.ts"), "utf8"), lines: b.split("\n") };
 }
 export type App = Awaited<ReturnType<typeof app>>;
 export type Outcome = { value: unknown } | { error: string };
@@ -79,19 +79,21 @@ export const outcome = async (run: () => Promise<unknown>): Promise<Outcome> => 
   }
 };
 
+/** What a call left in the tables. */
+export type Rows = { docs: Array<{ body: string }>; audit: Array<{ by: string }> };
 export interface Call {
   fn: string;
   kind: "query" | "mutation" | "action";
   args?: Record<string, unknown>;
 }
 /** Makes each call on the original and on the converted app, as nobody and as ana: what each answered, and wrote. */
-export async function compare(a: App, calls: readonly Call[]) {
+export async function compare(a: App, calls: readonly Call[], subjects: ReadonlyArray<string | undefined> = [undefined, "ana"]) {
   const original = await oracle(a.dir);
   const strip = (rows: Record<string, Array<Record<string, unknown>>>) => Object.fromEntries(Object.entries(rows).map(([t, xs]) => [t, xs.map(({ _id, _creationTime, ...x }) => x)]));
-  const out: Record<string, { original: Outcome[]; converted: Outcome[]; wrote?: unknown }> = {};
+  const out: Record<string, { original: Outcome[]; converted: Outcome[]; wrote?: { want: Rows; have: Rows } }> = {};
   for (const c of calls) {
     const got = (out[c.fn] = { original: [] as Outcome[], converted: [] as Outcome[] }) as (typeof out)[string];
-    for (const subject of [undefined, "ana"]) {
+    for (const subject of subjects) {
       const was = original.reset();
       // (As ana: a trigger may check who writes.)
       const id = await a.t.withIdentity({ subject: "ana" }).run((ctx) => {
@@ -101,17 +103,17 @@ export async function compare(a: App, calls: readonly Call[]) {
         empty("audit");
         return made;
       });
-      const as = subject ? a.t.withIdentity({ subject, issuer: "https://test", claims: CLAIMS }) : a.t;
-      got.original.push(await outcome(() => original.call(c.fn, { id: was, ...c.args }, subject)));
+      const as = subject ? a.t.withIdentity({ subject, issuer: "https://test", claims: subject === NAMELESS ? { ...CLAIMS, name: null } : CLAIMS }) : a.t;
+      got.original.push(await outcome(() => original.call(c.fn, { id: was, ...structuredClone(c.args) }, subject)));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const converted = await outcome(() => (as[c.kind] as (f: unknown, args: unknown) => Promise<unknown>)((anyApi as any).b[c.fn], { id, ...c.args }));
+      const converted = await outcome(() => (as[c.kind] as (f: unknown, args: unknown) => Promise<unknown>)((anyApi as any).b[c.fn], { id, ...structuredClone(c.args) }));
       // (The arguments a customization declares elsewhere are not the refused builder's: a call with them fails on them.)
       const refused = converted === REFUSED || ("error" in converted && a.refuses(c.fn));
       got.converted.push(refused ? REFUSED : converted);
       if (refused || c.kind !== "mutation") continue;
       const rows = await a.t.run((ctx) => Object.fromEntries(["docs", "audit"].map((table) => [table, ctx.db.query(table as never).collect()])));
       const [want, have] = [strip(original.rows() as never), strip(rows as never)];
-      if (JSON.stringify(want) !== JSON.stringify(have)) got.wrote = { want, have };
+      if (JSON.stringify(want) !== JSON.stringify(have)) got.wrote = { want, have } as never;
     }
   }
   return out;
@@ -121,11 +123,11 @@ export const holes = (out: Awaited<ReturnType<typeof compare>>) =>
   Object.fromEntries(Object.entries(out).filter(([, x]) => x.wrote || x.converted.some((c, i) => c !== REFUSED && JSON.stringify(c) !== JSON.stringify(x.original[i]))));
 
 /** A handler that awaits a call the codemod does not know to be synchronous stays async, with an item: it runs for nobody. */
-export const answered = async (a: App, calls: readonly Call[]) => {
-  const out = await compare(a, calls);
+export const answered = async (a: App, calls: readonly Call[], subjects?: ReadonlyArray<string | undefined>) => {
+  const out = await compare(a, calls, subjects);
   for (const [fn, x] of Object.entries(out))
     if (x.converted.every((c) => "error" in c && /returned a Promise: \w+ handlers must be synchronous/.test(c.error)) && a.r.findings.some((f) => f.code === "async-handler" && f.message.includes(` ${fn} stays async`))) {
-      x.converted = [REFUSED, REFUSED];
+      x.converted = x.converted.map(() => REFUSED);
       delete x.wrote;
     }
   return out;

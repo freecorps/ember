@@ -4,6 +4,7 @@
 
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { argumentAt, isAssigned, isRealAuth, isWritten } from "./real-ctx.ts";
 
 export interface IdentityUse {
   /** Where: the member read, or what the identity is handed to. */
@@ -37,31 +38,54 @@ export function claimAdvice(field: string): string {
   return `add \`${field}\` to what \`ember.claims\` returns in ember/auth.config.ts, then read it as \`${read}\`. Only a JWT has it, not a session cookie or a session token, so refuse when it is missing`;
 }
 
-/** The claims of `SAME_CLAIM` that the `ember.claims` of an `ember/auth.config.ts` may return: in a JWT they are the app's, not the user's row's. */
+/**
+ * The claims of `SAME_CLAIM` that the `ember.claims` of an `ember/auth.config.ts` may return: in a JWT they are the app's, not
+ * the user's row's. All of them, unless what `defineAuth` is given, its `ember` and what `claims` returns are written out there.
+ */
 export function replacedClaims(config: string): string[] {
   const sf = ts.createSourceFile("auth.config.ts", config, ts.ScriptTarget.Latest, true);
   const names = new Set<string>();
-  const read = (value: ts.Node): void => {
-    const body = isFnNode(value) ? value.body : undefined;
-    const answers: ts.Expression[] = [];
+  const keepAll = () => SAME_CLAIM.forEach((c) => names.add(c));
+  /** The members of an object literal by name; undefined: one of them may be any. */
+  const members = (e: ts.Node | undefined): Map<string, ts.ObjectLiteralElementLike> | undefined => {
+    const o = e && ts.isExpression(e) ? skipOuter(e) : undefined;
+    if (!o || !ts.isObjectLiteralExpression(o) || !o.properties.every((p) => p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)))) return undefined;
+    return new Map(o.properties.map((p) => [(p.name as ts.Identifier).text, p]));
+  };
+  /** What a function answers, each time. */
+  const answers = (fn: FnNode): Array<ts.Expression | undefined> => {
+    if (!fn.body || !ts.isBlock(fn.body)) return [fn.body];
+    const out: Array<ts.Expression | undefined> = [];
     const visit = (n: ts.Node): void => {
-      if (ts.isReturnStatement(n) && n.expression) answers.push(n.expression);
+      if (ts.isReturnStatement(n)) out.push(n.expression);
       if (!isFnNode(n)) ts.forEachChild(n, visit);
     };
-    if (body && ts.isBlock(body)) visit(body);
-    else if (body) answers.push(body as ts.Expression);
-    // (What is not written out may be any of them.)
-    const keys = answers.map((e) => {
-      const o = skipOuter(e);
-      return ts.isObjectLiteralExpression(o) ? o.properties.map((x) => (x.name && !ts.isComputedPropertyName(x.name) ? x.name.text : undefined)) : [undefined];
-    });
-    for (const k of body ? keys.flat() : [undefined]) for (const c of k === undefined ? SAME_CLAIM : [k]) names.add(c);
+    visit(fn.body);
+    return out;
   };
+  const read = (options: ts.Expression | undefined): void => {
+    const own = members(options);
+    const ember = own?.get("ember");
+    if (own && !ember) return;
+    const settings = ember && ts.isPropertyAssignment(ember) ? members(ember.initializer) : undefined;
+    const claims = settings?.get("claims");
+    if (settings && !claims) return;
+    const fn = claims && (ts.isMethodDeclaration(claims) ? claims : ts.isPropertyAssignment(claims) ? skipOuter(claims.initializer) : undefined);
+    const returned = fn && isFnNode(fn) ? answers(fn).map(members) : [undefined];
+    for (const r of returned) for (const c of r ? r.keys() : SAME_CLAIM) names.add(c);
+  };
+  let made = false;
   const find = (n: ts.Node): void => {
-    if ((ts.isPropertyAssignment(n) || ts.isMethodDeclaration(n) || ts.isShorthandPropertyAssignment(n)) && n.name.getText(sf) === "claims") read(ts.isPropertyAssignment(n) ? skipOuter(n.initializer) : n);
+    if (ts.isCallExpression(n) && n.expression.getText(sf) === "defineAuth") {
+      made = true;
+      const given = n.arguments[0] && skipOuter(n.arguments[0]);
+      if (given && isFnNode(given)) answers(given).forEach(read);
+      else read(given);
+    }
     ts.forEachChild(n, find);
   };
   find(sf);
+  if (!made) keepAll();
   return SAME_CLAIM.filter((c) => names.has(c));
 }
 
@@ -69,11 +93,8 @@ export function replacedClaims(config: string): string[] {
 function isIdentity(a: Analysis, e: ts.Expression, seen = new Set<ts.Node>()): boolean {
   const x = skipOuter(e);
   if (ts.isAwaitExpression(x)) return isIdentity(a, x.expression, seen);
-  if (isIdentityCall(x)) {
-    // (Not a method of that name of the app's own.)
-    const d = a.declOf((x.expression as ts.PropertyAccessExpression).name);
-    return !d || !a.inProject(d);
-  }
+  // (Not of a `ctx` the app made: `need({ ...ctx, auth: { getUserIdentity: … } })`.)
+  if (isIdentityCall(x)) return isRealAuth(a, (x.expression as ts.PropertyAccessExpression).expression);
   if (x.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(x) && x.text === "undefined") || (ts.isObjectLiteralExpression(x) && !x.properties.length)) return true;
   if (seen.has(x) || seen.size > 40) return false;
   seen.add(x);
@@ -99,50 +120,50 @@ function isIdentityName(a: Analysis, d: ts.Node, seen = new Set<ts.Node>()): boo
   return (
     !!ends.length &&
     ends.every(({ at, call }) => {
-      const c = at.parent;
-      if (!call || !ts.isCallExpression(c) || c.expression !== at || c.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return false;
-      const given = c.arguments[i];
+      const given = call ? argumentAt(at, i) : undefined;
       return !!given && isIdentity(a, given, seen);
     }) &&
     // (A parameter is a variable: `who = other`.)
     (!ts.isIdentifier(d.name) || !isAssigned(a, d.parent, d.name))
   );
 }
-function isAssigned(a: Analysis, fn: FnNode, name: ts.Identifier): boolean {
-  const s = a.symbolOf(name);
-  const visit = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === name.text && n !== name && isWritten(outerOf(n)) && a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === s) || !!ts.forEachChild(n, visit);
-  return visit(fn);
-}
-/** `x = …`, `x++`, `[x] = …`, `({ x } = …)`, `for (x of …)`, `delete x`. */
-function isWritten(x: ts.Node): boolean {
-  const p = x.parent;
-  if (ts.isBinaryExpression(p)) return p.left === x && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
-  if (ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) return p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken;
-  if (ts.isForOfStatement(p) || ts.isForInStatement(p)) return p.initializer === x;
-  if (ts.isDeleteExpression(p)) return true;
-  if (ts.isArrayLiteralExpression(p) || ts.isObjectLiteralExpression(p) || ts.isSpreadElement(p) || ts.isSpreadAssignment(p)) return isWritten(outerOf(p));
-  return (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && isWritten(outerOf(p.parent));
-}
 /**
  * Whether the codemod writes a read of a claim as Ember's: `who.email` → `who.claims?.email`, `const { email } = who` →
- * `const { claims: { email } = {} } = who`. The value is the identity and nothing else, and the claim is the same.
+ * `const { claims: { email } = {} } = who`. The value is the identity and nothing else, the claim is the same, and all that is
+ * done with the identity, under any of its names, is to read a member by name or to ask whether there is one: what is written
+ * to it, or by what it is handed to, would be under the name it had.
  */
 export function movesClaim(a: Analysis, u: IdentityUse): boolean {
   const n = u.node;
   if (u.field === undefined || !SAME_CLAIM.includes(u.field) || a.replacedClaims.has(u.field)) return false;
-  if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return !isWritten(outerOf(n)) && isIdentity(a, n.expression);
+  if (!identitiesOf(a).named.has(n) || tellsNull(a, n)) return false;
+  if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return isIdentity(a, n.expression);
   if (!ts.isBindingElement(n) || (n.initializer && (acts(n.initializer) || isFnNode(skipOuter(n.initializer))))) return false;
   return ts.isObjectBindingPattern(n.parent) && !n.parent.elements.some((x) => (x.propertyName ?? x.name).getText() === "claims") && isIdentityName(a, n.parent.parent);
+}
+
+/** The item about the claims that moved, one for the app. */
+export function claimsItem(a: Analysis): void {
+  const u = [...usesOfIdentities(a).values()].find((x) => movesClaim(a, x));
+  if (u) a.find(u.node, "review", "identity-claims", `\`${u.field}\` of an identity is read as \`${claimRead(u.field!)}\`, and so are \`email\`, \`name\` and \`emailVerified\` wherever the identity is only read: every Ember token has the user's. Do not return one of the three from \`ember.claims\` in ember/auth.config.ts: a JWT would then have the app's value, and a session the user's`);
 }
 
 /** Whether `n` calls `….auth.getUserIdentity()`, or `auth.getUserIdentity()`. */
 export const isIdentityCall = (n: ts.Node): n is ts.CallExpression => ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "getUserIdentity";
 
 /** What is done with the identity a call answers, through constants, parameters and functions of the app that return it (those `within`). */
-export function identityUses(a: Analysis, call: ts.Node, within: (n: ts.Node) => boolean = () => true): IdentityUse[] {
+export const identityUses = (a: Analysis, call: ts.Node, within?: (n: ts.Node) => boolean): IdentityUse[] => followIdentity(a, call, within).uses;
+/** The same, and whether these are all, each a read of a member by its name. */
+function followIdentity(a: Analysis, call: ts.Node, within: (n: ts.Node) => boolean = () => true): { uses: IdentityUse[]; named: boolean } {
   const out = new Map<ts.Node, IdentityUse>();
   const seen = new Set<ts.Node>();
-  const add = (node: ts.Node, field?: string, value?: ts.Node) => void out.set(node, { node, ...(field === undefined ? {} : { field, tested: !!value && isTested(a, value) }) });
+  let all = true;
+  const add = (node: ts.Node, field?: string, value?: ts.Node) => {
+    out.set(node, { node, ...(field === undefined ? {} : { field, tested: !!value && isTested(a, value) }) });
+    const x = outerOf(node);
+    // (Not `who.email = …`, nor a method on it, which has it as `this`.)
+    all &&= field !== undefined && (ts.isBindingElement(node) || ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && !isWritten(x) && !(ts.isCallExpression(x.parent) && x.parent.expression === x)));
+  };
   const pattern = (p: ts.BindingPattern): void => {
     if (ts.isArrayBindingPattern(p)) return add(p);
     for (const x of p.elements) {
@@ -167,40 +188,113 @@ export function identityUses(a: Analysis, call: ts.Node, within: (n: ts.Node) =>
     if (ts.isBinaryExpression(p)) {
       const op = p.operatorToken.kind;
       if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) return op === ts.SyntaxKind.AmpersandAmpersandToken && p.left === x ? undefined : follow(p);
-      if (op === ts.SyntaxKind.EqualsToken && p.right === x && ts.isIdentifier(p.left)) return usesIn(a, p.left).forEach(follow);
+      if (op === ts.SyntaxKind.EqualsToken && p.right === x && ts.isIdentifier(p.left)) {
+        const d = a.symbolOf(p.left)?.declarations?.[0];
+        all &&= !!d && !!enclosing(d);
+        usesIn(a, p.left).forEach(follow);
+        return follow(p);
+      }
     }
     if (ts.isConditionalExpression(p)) return follow(p);
     const fn = ts.isReturnStatement(p) || (isFnNode(p) && p.body === x) ? enclosing(x) : undefined;
     if (fn) {
       const calls = callsOf(a, fn);
       if (!calls) return add(p);
+      all &&= calls.length === a.refsTo(fn)!.length && a.callers.records.ends(fn).every((end) => end.call);
       return calls.filter(within).forEach(follow);
     }
     if (ts.isCallExpression(p) && p.expression !== x) {
+      if (isConsole(a, p.expression)) return;
       const f = a.functionOf(p.expression);
       const i = p.arguments.indexOf(x as ts.Expression);
       const param = f?.parameters[i];
-      if (param && !param.dotDotDotToken && !p.arguments.slice(0, i).some(ts.isSpreadElement)) return named(param.name);
+      if (param && !param.dotDotDotToken && !p.arguments.slice(0, i).some(ts.isSpreadElement)) {
+        all &&= !usesArguments(f);
+        return named(param.name);
+      }
     }
     add(p);
   };
   follow(call);
-  return [...out.values()];
+  return { uses: [...out.values()], named: all };
+}
+/** `console.error(…)`, of the global `console`: it reads what it is given, and writes nothing to it. */
+const isConsole = (a: Analysis, callee: ts.Expression): boolean => {
+  const c = skipOuter(callee);
+  return ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression) && c.expression.text === "console" && !a.inProjectDecl(c.expression);
+};
+function usesArguments(fn: FnNode): boolean {
+  const visit = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === "arguments") || !!ts.forEachChild(n, visit);
+  return !!fn.body && visit(fn.body);
 }
 
-const all = new WeakMap<Analysis, Map<ts.Node, IdentityUse>>();
-/** Those of every call in the app, by where they are. */
-export function usesOfIdentities(a: Analysis): Map<ts.Node, IdentityUse> {
+interface Identities {
+  uses: Map<ts.Node, IdentityUse>;
+  /** The uses of an identity that is only read, by names, in all of them. */
+  named: Set<ts.Node>;
+}
+const all = new WeakMap<Analysis, Identities>();
+function identitiesOf(a: Analysis): Identities {
   let out = all.get(a);
   if (out) return out;
-  all.set(a, (out = new Map()));
-  const found = out;
+  const uses = new Map<ts.Node, IdentityUse>();
+  const named = new Set<ts.Node>();
+  const other = new Set<ts.Node>();
+  all.set(a, (out = { uses, named }));
   const visit = (n: ts.Node): void => {
-    if (isIdentityCall(n)) for (const u of identityUses(a, n)) if (!found.get(u.node)?.tested) found.set(u.node, u);
+    const got = isIdentityCall(n) ? followIdentity(a, n) : undefined;
+    for (const u of got?.uses ?? []) {
+      if (!uses.get(u.node)?.tested) uses.set(u.node, u);
+      (got!.named ? named : other).add(u.node);
+    }
     ts.forEachChild(n, visit);
   };
   for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && sf.text.includes("getUserIdentity")) visit(sf);
+  for (const n of other) named.delete(n);
   return out;
+}
+/** Those of every call in the app, by where they are. */
+export const usesOfIdentities = (a: Analysis): Map<ts.Node, IdentityUse> => identitiesOf(a).uses;
+
+/**
+ * Whether code tells a claim that is `null` from one that is not there: `=== null`, `!== undefined`, `typeof`, a default. A row
+ * without a name is `null` in Ember's JWT and cookie cache, and has no `name` with a session token (or in a token of Convex's).
+ */
+function tellsNull(a: Analysis, value: ts.Node): boolean {
+  const seen = new Set<ts.Node>();
+  const isNothing = (e: ts.Expression): boolean => {
+    const x = skipOuter(e);
+    return x.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(x) && x.text === "undefined") || ts.isVoidExpression(x);
+  };
+  const named = (name: ts.BindingName): boolean => ts.isIdentifier(name) && usesIn(a, name).some(visit);
+  const visit = (n: ts.Node): boolean => {
+    if (seen.has(n)) return false;
+    seen.add(n);
+    if (ts.isBindingElement(n)) return !!n.initializer || named(n.name);
+    const x = outerOf(n);
+    const p = x.parent;
+    if (ts.isTypeOfExpression(p)) return true;
+    if (ts.isBinaryExpression(p)) {
+      const op = p.operatorToken.kind;
+      if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) return isNothing(p.left === x ? p.right : p.left);
+      if (op === ts.SyntaxKind.EqualsToken && p.right === x) return ts.isIdentifier(p.left) && usesIn(a, p.left).some(visit);
+      const passes = p.right === x ? [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.AmpersandAmpersandToken] : [ts.SyntaxKind.AmpersandAmpersandToken];
+      return passes.includes(op) && visit(p);
+    }
+    if (ts.isCaseClause(p) || ts.isSwitchStatement(p)) return true;
+    if (ts.isVariableDeclaration(p) && p.initializer === x) return named(p.name);
+    if (ts.isAwaitExpression(p) || (ts.isConditionalExpression(p) && p.condition !== x)) return visit(p);
+    if (ts.isReturnStatement(p) || (isFnNode(p) && p.body === x)) {
+      const fn = enclosing(x);
+      return !!fn && !!callsOf(a, fn)?.some(visit);
+    }
+    if (ts.isCallExpression(p) && p.expression !== x) {
+      const param = a.functionOf(p.expression)?.parameters[p.arguments.indexOf(x as ts.Expression)];
+      return !!param && (!!param.initializer || named(param.name));
+    }
+    return false;
+  };
+  return visit(value);
 }
 
 /** Only whether there is one: `!who`, `if (who)`, `who === null`, `typeof who`. */

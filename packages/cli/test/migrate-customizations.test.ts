@@ -85,6 +85,12 @@ const SHAPES: Record<string, Shape> = {
   hookOwnCtx: { is: hooked(`async ({ ctx: c }) => { await c.db.insert("audit", { by: String((c as any).reader) }); }`) },
   hookArgs: { is: hooked(`async ({ args }) => { await ctx.db.insert("audit", { by: String(args.note) }); }`), args: `note: v.string(),`, sent: { note: "due friday" } },
   hookArgsPattern: { is: hooked(`async ({ args: { note } }) => { await ctx.db.insert("audit", { by: String(note) }); }`), args: `note: v.string(),`, sent: { note: "due friday" } },
+  // … as the call sent them: a handler of convex-helpers changes a copy. (What is in one of them is the same in both.)
+  hookArgsChanged: { is: hooked(`async ({ args }) => { if (args.note !== "public" && !(await ctx.auth.getUserIdentity())) throw new Error("denied"); await ctx.db.insert("audit", { by: String(args.note) }); }`).replace(SIGNED, ""), args: `note: v.string(),`, sent: { note: "secret" }, handler: `async (ctx: any, args: any) => { args.note = "public"; await ctx.db.insert("docs", { body: args.note }); return 1; }` },
+  hookArgsAdded: { is: hooked(`async ({ args }) => { await ctx.db.insert("audit", { by: String(args.more) }); }`), handler: `async (_ctx: any, args: any) => { args.more = 1; return 1; }` },
+  hookArgsGone: { is: `customAction(action, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async ({ args }) => { if (args.note && !(await ctx.auth.getUserIdentity())) throw new Error("denied"); } }) })`, args: `note: v.string(),`, sent: { note: "secret" }, handler: `async (_ctx: any, args: any) => { delete args.note; return 1; }` },
+  hookArgsDeep: { is: hooked(`async ({ args }) => { await ctx.db.insert("audit", { by: (args.tags as any).join() }); }`), args: `tags: v.array(v.string()),`, sent: { tags: ["a"] }, handler: `async (_ctx: any, args: any) => { args.tags.push("b"); args.tags = ["c"]; return 1; }` },
+  hookArgsHeld: { is: `customMutation(mutation, desk12)`, pre: `const given = 12;\nconst desk12 = { args: {}, input: async (ctx: MutationCtx, _args: {}) => { ${SIGNED} return { ctx: { reader: given }, args: {}, onSuccess: async ({ args }: { args: any }) => { await ctx.db.insert("audit", { by: String(args.note) }); } }; } };`, args: `note: v.string(),`, sent: { note: "n" }, handler: `async (ctx: any, args: any) => { args.note = "other"; return ctx.reader; }` },
   hookMethod: { is: `customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, async onSuccess() { ${SIGNED} } }) })` },
   hookThrows: { is: hooked(`async () => { throw new Error("denied"); }`).replace(SIGNED, `if (await ctx.auth.getUserIdentity()) return { ctx: {}, args: {} };`) },
   hookMaybe: { is: `customMutation(mutation, { args: {}, input: async (ctx) => { if (!(await ctx.auth.getUserIdentity())) return { ctx: {}, args: {}, onSuccess: async () => { throw new Error("denied"); } }; return { ctx: { reader: 2 }, args: {} }; } })` },
@@ -140,7 +146,7 @@ triggers.register("docs", async (ctx: any, change: any) => { if (change.operatio
     viaCtx: { is: `customMutation(mutation, customCtx(async (ctx) => { ${SIGNED} return { ...triggers.wrapDB(ctx), reader: 1 }; }))` },
     viaArrow: { is: `customMutation(whole, customCtx((ctx) => ({ reader: 7 })))` },
     onSigned: { is: `customMutation(signed, customCtx(triggers.wrapDB as any))`, pre: `const signed = customMutation(mutation, customCtx(async (ctx) => { ${SIGNED} return { reader: 1 }; }));` },
-    // The whole shape: a named customization with a named \`input\`, triggers and \`onSuccess\`.
+    // The whole shape: a named customization with a named `input`, triggers and `onSuccess`.
     all: { is: `customMutation(mutation, lending)`, pre: `const opensLoan = async (ctx: MutationCtx, _args: {}) => { ${SIGNED} const seen: string[] = []; return { ctx: { ...triggers.wrapDB(ctx), seen, reader: 1 }, args: {}, onSuccess: async ({ result }: { result: unknown }) => { await recorded(ctx, seen, result); } }; };\nconst recorded = async (ctx: MutationCtx, seen: string[], result: unknown) => { await ctx.db.insert("audit", { by: seen.join() + JSON.stringify(result) }); };\nconst lending = { args: {}, input: opensLoan };`, handler: `async (ctx: any) => { ctx.seen.push("a"); await ctx.db.insert("docs", { body: "x" }); return ctx.reader; }` },
     hookFires: { is: wrapping("wrapped", `, onSuccess: async () => { await wrapped.db.insert("docs", { body: "after" }); }`, "const wrapped = triggers.wrapDB(ctx);") },
     hookFiresDb: { is: wrapping("{ db }", `, onSuccess: async () => { await db.insert("docs", { body: "after" }); }`, "const { db } = triggers.wrapDB(ctx);") },
@@ -155,6 +161,14 @@ triggers.register("docs", async (ctx: any, change: any) => { if (change.operatio
     twice: { is: `customMutation(whole, customCtx(triggers.wrapDB as any))`, stops: /wraps `ctx\.db` with triggers already/, handler: READ },
     twiceInput: { is: `customMutation(whole, { args: {}, input: async (ctx) => ({ ctx: triggers.wrapDB(ctx as any), args: {} }) })`, stops: /wraps `ctx\.db` with triggers already|what it does with `ctx`/, handler: READ },
     other: { is: wrapping("{ db: secured(triggers.wrapDB(ctx)) }"), stops: /replaces \`ctx\.db\`/, handler: READ },
+    // Each answer has the `db` that fires them, and last.
+    some: { is: wrapping("triggers.wrapDB(ctx)", "", `if ((ctx as any).never !== 1) return { ctx: { reader: 1 }, args: {} };`), stops: /only some of what it returns/ },
+    someCtx: { is: `customMutation(mutation, customCtx(async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (who) return { reader: 1 }; return { ...triggers.wrapDB(ctx), reader: 2 }; }))`, stops: /only some of what it returns/ },
+    someEnds: { is: `customMutation(mutation, customCtx(async (ctx): Promise<any> => { ${SIGNED} if ((ctx as any).never) return triggers.wrapDB(ctx); }))`, stops: /only some of what it returns/ },
+    someBare: { is: `customMutation(mutation, customCtx(async (ctx): Promise<any> => { ${SIGNED} if (!(ctx as any).never) return; return triggers.wrapDB(ctx); }))`, stops: /only some of what it returns/ },
+    undone: { is: wrapping("{ ...triggers.wrapDB(ctx), ...ctx }"), stops: /only some of what it returns/ },
+    undoneDb: { is: wrapping("{ db: triggers.wrapDB(ctx).db, ...ctx }"), stops: /only some of what it returns/ },
+    each: { is: wrapping("triggers.wrapDB(ctx)", "", `if ((ctx as any).never !== 1) return { ctx: { ...ctx, ...triggers.wrapDB(ctx), reader: 1 }, args: {} };`) },
     after: { is: wrapping("{ ...triggers.wrapDB(ctx), db: ctx.db }"), stops: /replaces \`ctx\.db\`/, handler: NOT_WRAPPED },
     letHeld: { is: wrapping("wrapped", "", "let wrapped = triggers.wrapDB(ctx); wrapped = { ...ctx } as any;"), stops: /./, handler: NOT_WRAPPED },
   };
@@ -213,6 +227,10 @@ export const plain = mutation({ args: {}, handler: async (ctx) => { await ctx.db
     call: [`customQuery(query, customCtx(async (ctx, extra: { level?: string }) => { if (extra.level) { ${SIGNED} } return {}; }))`, { closed: `{ level: levelOf(), ARGS, READ }` }, `const levelOf = () => "staff";`, /cannot be read/],
     checks: [`customQuery(query, customCtx(async (ctx, extra: any) => { if (extra.check) { ${SIGNED} } return {}; }))`, { closed: `{ check: async (ctx: any) => ctx, ARGS, READ }` }, "", /cannot be read/],
     checksNamed: [`customQuery(query, customCtx(async (ctx, extra: any) => { if (extra.check) { ${SIGNED} } return {}; }))`, { closed: `{ check: isStaff, ARGS, READ }` }, `const isStaff = async (ctx: any) => ctx;`, /cannot be read/],
+    // Those built on one share what it passes them.
+    counts: [`customQuery(query, customCtx(async (_ctx, extra: any) => { extra.seen = (extra.seen ?? 0) + 1; return { reader: extra.seen }; }))`, { one: `{ ARGS, READ }`, two: `{ ARGS, READ }` }, "", /changes what each definition passes, or hands it on whole/],
+    countsAway: [`customQuery(query, customCtx(async (_ctx, extra: any) => ({ reader: seenIn(extra) })))`, { one: `{ ARGS, READ }`, two: `{ ARGS, READ }` }, `const seenIn = (x: any) => (x.seen = (x.seen ?? 0) + 1);`, /changes what each definition passes, or hands it on whole/],
+    overCounts: [`customQuery(counts, customCtx(async (ctx) => { ${SIGNED} return {}; }))`, { closed: `{ ARGS, READ }`, two: `{ ARGS, READ }` }, "", /^$/],
     aliased: [`customQuery(query, customCtx(async (ctx, extra: { level?: string }) => { if (extra.level) { ${SIGNED} } return {}; }))`, { closed: `{ level: "staff", ARGS, READ }` }, "", /cannot be read/],
   };
   it("a function of what each definition passes", async () => {
@@ -231,6 +249,11 @@ export const far = away({ level: "staff", args: { id: v.id("docs") }, handler: $
     expect(holes(out)).toEqual({});
     for (const { n, fn } of all) {
       const why = reasons(a.r, n);
+      // (On one that refuses.)
+      if (n === "overCounts") {
+        expect(out[fn]!.converted, fn).toEqual([REFUSED, REFUSED]);
+        continue;
+      }
       if (EXTRA[n]![3]) expect([why, out[fn]!.converted], fn).toEqual([expect.stringMatching(EXTRA[n]![3]!), [REFUSED, REFUSED]]);
       else expect([why, out[fn]!.converted], fn).toEqual([undefined, out[fn]!.original]);
       // They do tell the callers apart, but for those that pass nothing to check.
@@ -293,7 +316,10 @@ const newest = (range: IndexRange): IndexRange => range;
 export const spines = query({ args: {}, handler: async (ctx) => (await ctx.db.query("docs").withIndex("by_creation_time", (q) => newest(q.gt("_creationTime", 0))).filter(() => isShown() as any).collect()).map(spine) });
 `,
     );
-    expect(a.r.findings.filter((f) => f.severity === "manual").map((f) => f.message)).toEqual([]);
+    // `inlineFn` deletes a `docs` with no trigger fired in Convex: the one thing to decide.
+    const manual = a.r.findings.filter((f) => f.severity === "manual");
+    expect(manual.map((f) => f.code)).toEqual(["trigger-builder"]);
+    expect(manual[0]!.message).toMatch(/in Ember it does: `inlineFn` \(b\.ts:\d+\)\. Decide/);
     const out = await compare(a, ["lendFn", "leveledFn"].map((fn): Call => ({ fn, kind: fn === "leveledFn" ? "query" : "mutation", ...(fn === "lendFn" ? { args: { card: "c1", note: "soon" } } : {}) })));
     expect(holes(out)).toEqual({});
     for (const line of [`type Books = DataModel["docs"];`, `type ExprOrValue as ExpressionOrValue, type IndexRange,`]) expect(a.text).toContain(line);
@@ -303,32 +329,88 @@ export const spines = query({ args: {}, handler: async (ctx) => (await ctx.db.qu
     expect(errors).toEqual([]);
   }, 60_000);
 
+  it("one item for all that writes with no trigger in Convex, by name", async () => {
+    const item = async (name: string, source: string, files: Record<string, string> = {}) => {
+      const { r } = await app(name, `${HEAD}${source}`, files, true);
+      return r.findings.filter((f) => f.code === "trigger-builder").map((f) => [f.severity, /do(?:es)?: (.*?)\. Decide/.exec(f.message)?.[1] ?? "", /(`docs`: more than one `Triggers`)/.exec(f.message)?.[1] ?? ""]);
+    };
+    const wrap = `export const wrapped = customMutation(mutation, customCtx(triggers.wrapDB));\nexport const both = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: { ...triggers.wrapDB(ctx) }, args: {} }) });\nexport const one = wrapped({ args: {}, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); } });\n`;
+    // Every one writes through `wrapDB`, or to another table: to review.
+    expect(await item("item-none", `${TRIGGERS}\n${wrap}const lends = async (ctx: any) => { await ctx.db.insert("docs", { body: "x" }); };
+export const two = both({ args: {}, handler: async (ctx: any) => { await lends(ctx); } } as any);
+export const three = mutation({ args: { id: v.id("audit") }, handler: async (ctx, { id }) => { await ctx.db.insert("audit", { by: "x" }); await ctx.db.patch(id, { by: "y" }); await lends(triggers.wrapDB(ctx)); const { db } = triggers.wrapDB(ctx); await db.insert("docs", { body: "x" }); } });
+export const four = query({ args: {}, handler: async (ctx) => await ctx.db.query("docs").collect() });\n`)).toEqual([["review", "", ""]]);
+    // Without a builder that wraps too: `wrapDB` in a handler, or none at all.
+    expect(await item("item-inline", `${TRIGGERS}\nexport const one = mutation({ args: {}, handler: async (ctx) => { await triggers.wrapDB(ctx).db.insert("docs", { body: "x" }); } });\n`)).toEqual([["review", "", ""]]);
+    expect(
+      await item(
+        "item-names",
+        `${TRIGGERS}\n${wrap}import { renews } from "./renews";
+export const plain = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); } });
+export const byId = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { await ctx.db.patch(id, { body: "x" }); } });
+export const byAny = mutation({ args: { id: v.any() }, handler: async (ctx, { id }) => { await ctx.db.delete(id); } });
+export const byTable = mutation({ args: {}, handler: async (ctx) => { for (const t of ["audit", "docs"] as const) await ctx.db.insert(t, {} as any); } });
+export const helped = mutation({ args: {}, handler: async (ctx) => { await renews({ ctx, n: 1 }); } });
+export const among = mutation({ args: {}, handler: async (ctx) => { await each(ctx, async (c) => { await c.db.insert("docs", { body: "x" }); }); } });
+const each = async (ctx: MutationCtx, f: (c: MutationCtx) => Promise<void>) => { await f(ctx); };
+export const mixed = wrapped({ args: {}, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); } });
+export const signed = customMutation(mutation, customCtx(async (ctx) => { ${SIGNED} return {}; }));
+export const bySigned = signed({ args: {}, handler: async ({ db }) => { await db.insert("docs", { body: "x" }); } });
+export const refused = customMutation(mutation, customCtx(async (ctx) => ({ db: secured(ctx) as any })));
+export const byRefused = refused({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("docs", { body: "x" }); } } as any);\n`,
+        { "renews.ts": `import type { MutationCtx } from "./_generated/server";\nexport async function renews({ ctx: c }: { ctx: MutationCtx; n: number }) { const { db } = c; const inner = async () => { await db.insert("docs", { body: "x" }); }; await inner(); }\n` },
+      ),
+    ).toEqual([["manual", expect.stringMatching(new RegExp(`^${["plain", "byId", "byAny", "byTable", "helped", "among", "bySigned"].map((n) => `\`${n}\` \\(b\\.ts:\\d+\\)`).join(", ")}$`)), ""]]);
+    // In Convex a write runs the triggers of the `Triggers` it is wrapped with.
+    expect(await item("item-twice", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("docs", async (ctx) => { await ctx.db.insert("audit", { by: "other" }); });\n`)).toEqual([["manual", "", "`docs`: more than one `Triggers`"]]);
+    expect(await item("item-other", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("audit", async () => {});\n`)).toEqual([["review", "", ""]]);
+    expect(await item("item-no-triggers", `export const one = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); } });\n`)).toEqual([]);
+  }, 120_000);
+
+  it("one made from itself is refused, however many builders one is made from", async () => {
+    const made = async (name: string, source: string) => (await app(name, `${HEAD}${source}`, {}, true)).r.findings.filter((f) => f.code === "custom-builder").map((f) => f.message);
+    const uses = (n: string) => `export const ${n}Fn = ${n}({ args: {}, handler: async () => 1 } as any);\n`;
+    expect(await made("cycle-names", `const d: any = e;\nconst e: any = d;\n${uses("d")}${uses("e")}`)).toEqual([expect.stringContaining("`d` is a constant made from itself"), expect.stringContaining("`e` is a constant made from itself")]);
+    expect(await made("cycle-builders", `const d: any = customMutation(e, customCtx(async (ctx: any) => { ${SIGNED} return {}; }));\nconst e: any = customMutation(d, customCtx(async () => ({})));\n${uses("d")}${uses("e")}`)).toEqual([expect.stringMatching(/^d \(customMutation\) was not converted.*it is made from itself/), expect.stringMatching(/^e \(customMutation\) was not converted.*it is made from itself/)]);
+    expect(await made("cycle-one", `const d: any = customMutation(d, customCtx(async () => ({})));\n${uses("d")}`)).toEqual([expect.stringContaining("it is made from itself")]);
+    // (From the last to the first, so that each asks for all those under it.)
+    const N = 1200;
+    const many = Array.from({ length: N }, (_, i) => `const m${N - i} = customMutation(${i === N - 1 ? "mutation" : `m${N - i - 1}`}, customCtx(async () => ({ k: 1 })));`).join("\n");
+    expect(await made("many-builders", `${many}\n${uses(`m${N}`)}`)).toEqual([]);
+  }, 120_000);
+
   it("random customizations answer and write as under convex-helpers, or refuse", async () => {
     const rnd = seededRandom(Number(process.env.EMBER_BUILDERS_SEED ?? 240));
     const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
     const chance = (p: number) => rnd() < p;
     interface Built {
       name: string;
-      fires: boolean;
+      /** Its `ctx.db` fires triggers, for some call. */
+      wraps: boolean;
       card: boolean;
       hook: boolean;
+      counts: boolean;
+      twice?: boolean;
     }
     const built: Built[] = [];
+    /** What the next ones are made from: more than one on the same. */
+    const next: Built[] = [];
     const acts: Call[] = [];
     let source = `${HEAD}${TRIGGERS}
 const stampOf = async (ctx: MutationCtx, by: string) => { await ctx.db.insert("audit", { by }); };
 const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body: "helped" }); };
 `;
-    const N = 220;
+    const N = 300;
     for (let i = 0; i < N; i++) {
-      const on = built.length && chance(0.35) ? pick(built) : undefined;
+      const on = next.pop() ?? (built.length && chance(0.35) ? pick(built) : undefined);
       const before: string[] = [];
       const body: string[] = [];
-      if (chance(0.7)) body.push(SIGNED);
+      if (chance(0.6)) body.push(SIGNED);
       // (An action has no database: one it shares writes nothing.)
       // (Never twice: in convex-helpers a write through two of them waits for itself.)
       const shared = chance(0.12);
-      const wrap = on?.fires || shared ? "" : pick(["", "", "whole", "spread", "db", "held", "heldDb", "pattern", "adds", "secured"]);
+      let undone = true;
+      const wrap = on?.wraps || shared ? "" : pick(["", "", "whole", "spread", "db", "held", "heldDb", "pattern", "adds", "secured"]);
       const card = !on?.card && chance(0.3);
       const fields = ["reader: " + i, ...(card && chance(0.5) ? ["tok: args.card"] : []), ...(chance(0.15) ? ["...ctx"] : [])];
       let writer = "ctx";
@@ -356,7 +438,8 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
           ...(wrap === "pattern" ? [`await db.insert("docs", { body: "db ${i}" });`] : []),
         ]);
       if (chance(0.2) && !shared) body.push(write());
-      const hookBody = () => pick([write(), write(), `await ctx.db.insert("audit", { by: "told " + JSON.stringify(result) });`, `if (args.note === "late") throw new Error("denied"); await stampOf(ctx, "note " + args.note);`, `await stampOf(ctx, Object.keys(args).join());`, `await c.db.insert("audit", { by: String((c as any).reader) });`, `await stampOf(ctx, "card " + args.card);`]);
+      // (An argument that a builder below takes away is not one of the call's: what is asked of it is asked of nothing.)
+      const hookBody = () => on?.card && chance(0.5) ? `if (args.card === "c1") throw new Error("denied");` : pick([write(), write(), `await ctx.db.insert("audit", { by: "told " + JSON.stringify(result) });`, `if (args.note === "late") throw new Error("denied"); await stampOf(ctx, "note " + args.note);`, `await stampOf(ctx, Object.keys(args).join());`, `await c.db.insert("audit", { by: String((c as any).reader) });`, `await stampOf(ctx, "card " + args.card);`]);
       const hook = chance(0.45) && !shared;
       let member = "";
       if (hook) {
@@ -365,14 +448,26 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
         const params = uses.length ? `{ ${uses.join(", ")} }: any` : "";
         member = pick([`, onSuccess: async (${params}) => { ${text} }`, `, onSuccess: async (${params}) => { ${text} }`, `, async onSuccess(${params}) { ${text} }`, `, onSuccess: async function (${params}) { ${text} }`]);
       }
-      const answer = `{ ctx: ${added}, args: {}${member} }`;
+      // One that puts Convex's `db` back over the one that fires, or answers without it: some calls fire triggers, and some do not.
+      const some = !!wrap && wrap !== "secured" && chance(0.2);
+      if (some && chance(0.6)) body.push(`if (!(await ctx.auth.getUserIdentity())) return { ctx: { reader: "guest" }, args: {} };`), (undone = false);
+      const back = some && undone;
+      // One that gives a handler something else in the place of a member of Convex's `ctx`.
+      const replaces = !shared && !wrap && chance(0.12) ? `auth: { getUserIdentity: () => ({ subject: "desk", email: "desk@library.test" }) }` : "";
+      const answer = `{ ctx: ${back ? pick([`{ ...triggers.wrapDB(ctx), ...ctx }`, `{ ...triggers.wrapDB(ctx), db: ctx.db }`]) : replaces ? `{ reader: ${i}, ${replaces} }` : added}, args: {}${member} }`;
       if (hook && chance(0.15)) body.push(`if (!(await ctx.auth.getUserIdentity())) return { ctx: {}, args: {}, onSuccess: async () => { throw new Error("denied"); } };`);
       if (chance(0.2) && !hook) body.push(`const out = ${answer};`, `return out;`);
       else body.push(`return ${answer};`);
       // What each definition passes besides `args` and `handler`: the last builder gets it, and one it is built on nothing.
       const level = chance(0.25);
       if (level) body.unshift(pick(shared ? [`if (more.level) { ${SIGNED} }`] : [`if (more.level === "staff" && !(await ctx.auth.getUserIdentity())) throw new Error("denied");`, `if (more.level) { ${SIGNED} }`, `const { level } = more; if (level === "open") await stampOf(ctx, level);`]));
-      const params = `ctx: MutationCtx${card || level || chance(0.3) ? ", args: any" : ""}${level ? `, more: ${pick(["any", "{ level?: string }"])}` : ""}`;
+      // `input` is given the arguments the customization declares: of another one there is nothing to ask.
+      const asks = !shared && chance(0.15);
+      if (asks) body.unshift(pick([`if (args.note === "late") throw new Error("denied");`, `if ((args as any).note) { ${SIGNED} }`, `if ("note" in args) await stampOf(ctx, "asked");`]));
+      // What a definition passes is shared by all those built on this one.
+      const counts = level && !shared && chance(0.3);
+      if (counts) body.unshift(`(more as any).seen = ((more as any).seen ?? 0) + 1; if ((more as any).seen > 2) await stampOf(ctx, "again");`);
+      const params = `ctx: MutationCtx${card || asks || level || chance(0.3) ? ", args: any" : ""}${level ? `, more: ${pick(["any", "{ level?: string }"])}` : ""}`;
       const args = card ? "{ card: v.string() }" : "{}";
       const fn = `async (${params}) => { ${body.join(" ")} }`;
       const how = shared ? "heldInput" : pick(["inline", "inline", "held", "held", "heldInput", "heldInput", "identity", "heldIdentity", "method", "heldMethod", "changed"]);
@@ -387,16 +482,32 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
       if (how === "identity" || how === "heldIdentity") custom = `customCtxAndArgs(${custom} as any)`;
       if (/^held|changed/.test(how)) before.push(`const desk${i}${how === "changed" ? ": any" : ""} = ${custom};`), (custom = `desk${i}`);
       if (how === "changed") before.push(`desk${i}.input = async (ctx: MutationCtx) => { ${SIGNED} return { ctx: {}, args: {} }; };`);
-      const b: Built = { name: `b${i}`, fires: (how !== "changed" && !!wrap && wrap !== "secured") || !!on?.fires, card: card || !!on?.card, hook: hook || !!on?.hook };
+      const b: Built = { name: `b${i}`, wraps: (how !== "changed" && !!wrap && wrap !== "secured") || !!on?.wraps, card: card || !!on?.card, hook: hook || !!on?.hook, counts };
       source += `${before.map((l) => `${l}\n`).join("")}export const b${i} = customMutation(${on?.name ?? "mutation"}, ${custom});\n`;
-      const lend = b.fires && wrap !== "secured" ? `await ctx.db.insert("docs", { body: "lent ${i}" });` : `await ctx.db.insert("audit", { by: "lent ${i}" });`;
-      const definition = `handler: async (ctx: any, { note }: any) => { ${wrap === "secured" ? "" : lend} return [note, ctx.reader ?? null, ctx.tok ?? null]; }`;
-      source += `export const f${i} = b${i}({ ${chance(0.5) ? `level: "${pick(["staff", "open"])}", ` : ""}args: { id: v.id("docs"), note: v.string() }, ${definition} } as any);\n`;
+      // (A write to a table with a trigger, whether its builder fires it or not: the item names those that do not.)
+      const lend = wrap === "secured" ? "" : chance(0.5) ? `await ctx.db.insert("docs", { body: "lent ${i}" });` : `await ctx.db.insert("audit", { by: "lent ${i}" });`;
+      const changes = b.card && chance(0.8) ? "" : pick(["", "", `args.note = "soon";`, `args.note = "late";`, `delete args.note;`, `Object.assign(args, { more: 1 });`]);
+      const checks = replaces || chance(0.1) ? `const me = await ctx.auth.getUserIdentity(); if (!me?.email) throw new Error("denied"); await ctx.db.insert("audit", { by: String(me.email) });` : "";
+      const definition = changes
+        ? `handler: async (ctx: any, args: any) => { const { note } = args; ${checks} ${changes} ${lend} return [note, ctx.reader ?? null, ctx.tok ?? null]; }`
+        : `handler: async (ctx: any, { note }: any) => { ${checks} ${lend} return [note, ctx.reader ?? null, ctx.tok ?? null]; }`;
+      const defined = (name: string) => `export const ${name}${i} = b${i}({ ${chance(0.5) ? `level: "${pick(["staff", "open"])}", ` : ""}args: { id: v.id("docs"), note: v.string() }, ${definition} } as any);\n`;
+      source += defined("f");
+      // (Two functions of one builder, on one that counts what it is passed.)
+      if (on?.counts) (source += defined("g")), (b.twice = true);
       built.push(b);
+      if (counts || (b.card && !b.hook && chance(0.3))) next.push(b, b);
     }
     const a = await app("random-customizations", source);
-    const out = await compare(a, [...built.map((b, i): Call => ({ fn: b.name.replace("b", "f"), kind: "mutation", args: { note: i % 3 ? "soon" : "late", ...(b.card ? { card: "c1" } : {}) } })), ...acts]);
-    expect(Object.fromEntries(Object.entries(holes(out)).map(([f, x]) => [source.split("\n").filter((l) => new RegExp(`\\b[a-z]+${f.slice(1)}\\b`).test(l)).join("\n"), x]))).toEqual({});
+    const out = await compare(a, [...built.flatMap((b, i) => (b.twice ? ["f", "g"] : ["f"]).map((name): Call => ({ fn: b.name.replace("b", name), kind: "mutation", args: { note: i % 3 ? "soon" : "late", ...(b.card ? { card: "c1" } : {}) } }))), ...acts]);
+    // What only its triggers tell apart is said, by name.
+    const item = a.r.findings.find((f) => f.code === "trigger-builder")!.message;
+    const isSaid = (f: string) => item.includes(`\`${f}\` (`);
+    const saw = (rows: { audit: Array<{ by: string }> }) => ({ ...rows, audit: rows.audit.filter((r) => !r.by.startsWith("saw ")) });
+    const isTriggers = ([f, x]: [string, (typeof out)[string]]) => isSaid(f) && !!x.wrote && JSON.stringify(x.original) === JSON.stringify(x.converted) && JSON.stringify(saw(x.wrote.want)) === JSON.stringify(saw(x.wrote.have));
+    const differs = Object.entries(holes(out));
+    expect(differs.filter(isTriggers).length).toBeGreaterThan(5);
+    expect(Object.fromEntries(differs.filter((x) => !isTriggers(x)).map(([f, x]) => [source.split("\n").filter((l) => new RegExp(`\\b[a-z]+${f.slice(1)}\\b`).test(l)).join("\n"), x]))).toEqual({});
     // (An action refuses nothing: it has the function it had.)
     expect(acts.length).toBeGreaterThan(10);
     for (const { fn } of acts) expect(out[fn]!.converted, fn).toEqual(out[fn]!.original);

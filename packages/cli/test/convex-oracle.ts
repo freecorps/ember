@@ -45,7 +45,10 @@ export type Id<T extends TableNamesInDataModel<DataModel>> = GenericId<T>;
 }
 
 /** Claims of the token besides the standard ones: on the identity in Convex, in its `claims` in Ember. */
-export const CLAIMS = { banned: true, plan: "free", email: "ana@library.test", name: "Ana", emailVerified: true };
+export const CLAIMS: Record<string, unknown> = { banned: true, plan: "free", email: "ana@library.test", name: "Ana", emailVerified: true };
+
+/** The one whose row has no name: no claim in Convex, `null` in Ember's JWT. */
+export const NAMELESS = "bo";
 
 const later = () => new Promise<void>((r) => setImmediate(r));
 
@@ -100,7 +103,7 @@ export async function oracle(dir: string): Promise<Oracle> {
     async call(name, args, subject) {
       const fn = mod[name];
       if (!fn) throw new Error(`no function ${name}`);
-      const auth = { getUserIdentity: async () => (await later(), subject ? { subject, issuer: "https://test", tokenIdentifier: `https://test|${subject}`, ...CLAIMS } : null) };
+      const auth = { getUserIdentity: async () => (await later(), subject ? { subject, issuer: "https://test", tokenIdentifier: `https://test|${subject}`, ...CLAIMS, ...(subject === NAMELESS ? { name: undefined } : {}) } : null) };
       const before = structuredClone(tables);
       // An action's `ctx` has no `db`.
       const ctx = fn.isQuery || fn.isMutation ? { db: { ...db }, auth, storage: {}, scheduler: {} } : { auth, storage: {}, scheduler: {} };

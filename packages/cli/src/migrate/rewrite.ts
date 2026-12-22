@@ -6,7 +6,7 @@ import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, extraOf, freshName, functionsBehind, helperArgs, innerReads, isBuilder, isFactory, isHeldCtx, isHeldObject, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
+import { addedCtxType, extraOf, freshName, functionsBehind, helperArgs, innerReads, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
 export interface ErrorSite {
@@ -197,6 +197,7 @@ export class FileRewriter {
     }
     if (imp && CUSTOM_BUILDERS.has(imp.name)) this.customBuilder(n, imp.name);
     else if (isFactory(this.a, n.expression)) this.definition(n);
+    else if (isMadeFromItself(this.a, n.expression)) this.endless(n);
     else this.wrappedBuilder(n);
     this.customHelper(n, imp?.name);
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) this.cronCall(n, callee);
@@ -471,7 +472,6 @@ export class FileRewriter {
       this.e.replace(base.end, n.end, close);
       if (plan.of === "NoOp") return this.count("custom builders with NoOp → builder");
       this.count("customMutation(…, triggers.wrapDB) → builder (triggers are native)");
-      this.find(n, "review", "trigger-builder", "customMutation(…, customCtx(triggers.wrapDB)) became the builder it is made from: Ember fires triggers on the writes of every mutation, also of those built without it, and not on a write that changes nothing (`ctx.db.patch(id, {})`): check that no trigger is there to refuse one of these");
       return;
     }
     // The wrapper's own names hide none that the function uses from outside (`ctx` or `args` of a function around it).
@@ -496,10 +496,12 @@ export class FileRewriter {
     const given = !only ? args : only.length === 0 ? `{} as typeof ${args}` : `Object.fromEntries(Object.entries(${args}).filter(([${k}]) => ${declares})) as typeof ${args}`;
     // `onSuccess` gets the ctx `input` got, and the answer.
     const added = freshName(this.a, "added", moved);
-    const names: Record<string, string> = { ctx: ctx === "ctx" ? "ctx" : `ctx: ${ctx}`, args: args === "args" ? "args" : `args: ${args}`, result: "result" };
+    // (Its `args` are those the call came with: a handler of convex-helpers changes a copy.)
+    const was = takes.hookArgs ? freshName(this.a, "given", moved, [args, added]) : undefined;
+    const names: Record<string, string> = { ctx: ctx === "ctx" ? "ctx" : `ctx: ${ctx}`, args: was ? `args: ${was}` : args === "args" ? "args" : `args: ${args}`, result: "result" };
     const told = takes.onSuccess.length ? `{ ${takes.onSuccess.map((x) => names[x]).join(", ")} }` : "";
     const [before, after] = does.onSuccess
-      ? [`{ const ${added} = ${isAction ? "await " : ""}`, `; return { ctx: ${added}.ctx, onSuccess: (${told.includes("result") ? "_ctx, result" : ""}) => ${added}.onSuccess?.(${told}) }; }`]
+      ? [`{ ${was ? `const ${was} = { ...${args} }; ` : ""}const ${added} = ${isAction ? "await " : ""}`, `; return { ctx: ${added}.ctx, onSuccess: (${told.includes("result") ? "_ctx, result" : ""}) => ${added}.onSuccess?.(${told}) }; }`]
       : isAction ? ["({ ctx: (await ", ").ctx })"] : ["({ ctx: ", ".ctx })"];
     const isAsked = takes.input > 1 || (does.onSuccess && takes.onSuccess.includes("args"));
     const params = isAsked ? `${ctx}, ${args}` : takes.input || takes.onSuccess.includes("ctx") ? ctx : "";
@@ -525,6 +527,13 @@ export class FileRewriter {
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
   }
 
+  /** `const d: any = e; const e: any = d;`, and `d({ … })`: no builder is behind the names. */
+  private endless(n: ts.CallExpression): void {
+    const d = this.a.declOf(skipOuter(n.expression));
+    if (!d || this.st.wrappers.has(d)) return;
+    this.st.wrappers.add(d);
+    this.find(n, "manual", "custom-builder", `\`${this.text(n.expression)}\` is a constant made from itself (${this.a.where(d)}), so nothing says what \`${this.text(n).replace(/\s+/g, " ").slice(0, 60)}\` builds: it was not converted`);
+  }
   /** The type of what a definition passes, as the function says it. */
   private extraType(plan: Extract<BuilderPlan, { form: "ctx" | "object" }>): string {
     const at = plan.takes.input - 1;
