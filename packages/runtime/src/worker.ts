@@ -19,6 +19,7 @@ import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { installModuleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
+import { READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -480,6 +481,8 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (code === "internal") return error(500, code, "internal error");
     if (code === "auth_unavailable") return retryLater(code, "the session could not be checked: retry");
     const where = call.shard ?? "the shard";
+    const refused = refusedCommit(messageOf(thrown));
+    if (refused) return retryLater(code, `${where} ${refused}`);
     // Over HTTP a mutation carries no id the shard deduplicates: one that failed on the way may have committed.
     return retryLater(code, call.kind === "mutation" ? `${where} did not answer; the mutation may have run: retry` : `${where} could not be reached: retry`);
   };
@@ -909,10 +912,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const body: StatusResponse = { ok: true, expectedVersion: manifest.version, shards, restores };
           return json(body);
         } catch (e) {
-          // A shard refused because its runtime tables are newer (RuntimeSchemaTooNew) answers admin RPCs by throwing:
-          // the same 409 the data calls give.
+          // A shard that stopped at boot and only reads answers admin RPCs by throwing: the same 409 the data calls give.
           const code = (e as { code?: unknown } | null)?.code;
-          if (code === "RuntimeSchemaTooNew") return error(409, code, (e as Error).message);
+          if (typeof code === "string" && READ_ONLY_CODES.includes(code)) return error(409, code, (e as Error).message);
           throw e;
         }
       }

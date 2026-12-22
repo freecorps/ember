@@ -18,6 +18,10 @@ export type EmberErrorCode =
   | "StorageFormatTooNew"
   /** The shard's runtime tables (`_ember_rt_meta.rt_schema`) are newer than this runtime's (a runtime rollback). */
   | "RuntimeSchemaTooNew"
+  /** A transaction of the shard was saved halfway: it runs nothing until an operator restores it (#493). */
+  | "PartialWrite"
+  /** The platform does not check foreign keys, which keep a transaction from being saved halfway: the shard runs nothing (#493). */
+  | "TransactionGuardOff"
   | "IndexNotReady"
   | "FunctionNotFound"
   | "InvalidFunction"
