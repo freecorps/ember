@@ -7,8 +7,8 @@
     "codegen": "failed"
   },
   "ai-town": {
-    "manual": 18,
-    "roots": 17,
+    "manual": 17,
+    "roots": 16,
     "tsc": null,
     "codegen": "failed"
   },
