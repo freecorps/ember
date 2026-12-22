@@ -12,8 +12,8 @@ import { PENDING_TIMEOUT_MS } from "../../src/shards/directory.ts";
 import { KEY_RETRY_MS } from "../../src/shards/reservations.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ORIGIN } from "./auth.config.ts";
-import { query, rnd, sleep } from "./helpers.ts";
-import { auth, CMD_SHARDS as N, cmdHooks, cmdShardName, commandGate, COMMANDS, commandsTo, SHARD, shardsCommands, shardsCommandsLazy, type CommandCall } from "./worker.ts";
+import { query, rnd, sendCommandsTo, sleep } from "./helpers.ts";
+import { CMD_SHARDS as N, cmdHooks, cmdShardName, commandGate, COMMANDS, SHARD, shardsCommands, shardsCommandsLazy, type CommandCall } from "./worker.ts";
 
 type Row = Record<string, SqlStorageValue>;
 type Command = { model: string; op: string; where?: unknown[]; data?: Record<string, unknown>; key?: string };
@@ -26,14 +26,9 @@ const on = (k: number, q: string, ...args: SqlStorageValue[]) => sqlOn(authShard
 const others = (k: number) => Array.from({ length: N }, (_, i) => i).filter((i) => i !== k);
 const by = (field: string, value: unknown) => [{ field, value }];
 
-/** The shards take the app shard's commands for this file: a `Shard` instance reads its config once, so a new one. */
-const sendTo = async (to: typeof commandsTo.auth) => {
-  commandsTo.auth = to;
-  await runInDurableObject(appShard(), () => {});
-  await evictDurableObject(appShard());
-};
-beforeAll(() => sendTo(shardsCommands));
-afterAll(() => sendTo(auth));
+/** The shards take the app shard's commands for this file. */
+beforeAll(() => sendCommandsTo(SHARD, shardsCommands));
+afterAll(() => sendCommandsTo(SHARD));
 afterEach(() => {
   commandGate.on = undefined;
   cmdHooks.on = undefined;

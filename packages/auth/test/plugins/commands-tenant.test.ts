@@ -4,7 +4,7 @@
  * applied and one that is refused; what is refused is refused without a trace of the other tenant: the same answer as for
  * a row that does not exist. Then the whole path, from a mutation on the organization's own shard. Synthetic data only.
  */
-import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getOrgAdapter } from "better-auth/plugins/organization";
 import { membershipKey } from "../../src/command-teams.ts";
@@ -12,9 +12,9 @@ import { COMMAND_MODELS, type AuthCommandIn, type AuthCommandOut } from "../../s
 import { randomAlnum, shardOf, taggedRandom } from "../../src/routing.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ORIGIN } from "./auth.config.ts";
-import { rnd } from "./helpers.ts";
+import { rnd, sendCommandsTo } from "./helpers.ts";
 import { by, type Data, MAIN, now, type Row, type Tenant, tenantWorld } from "./tenant-world.ts";
-import { auth, CMD_SHARDS, cmdShardName, commandsTo, tenantCommands, tenantFour, tenantHooks, tenantOne } from "./worker.ts";
+import { CMD_SHARDS, cmdShardName, tenantCommands, tenantFour, tenantHooks, tenantOne, type CommandsHost } from "./worker.ts";
 
 /** One field an organization may set, per model of its tier. */
 const SETS: Record<string, Data> = { organization: { name: "Renamed" }, member: { role: "admin" }, invitation: { status: "canceled" }, team: { name: "Renamed" }, teamMember: { createdAt: 1_000 }, organizationRole: { role: "Renamed" }, subscription: { seats: 7 } };
@@ -513,10 +513,8 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
 
   it("from a mutation on the organization's own shard, end to end", async () => {
     const source = env.SHARD.get(env.SHARD.idFromName(X.from));
-    commandsTo.auth = (N === 1 ? tenantOne : tenantFour) as unknown as typeof commandsTo.auth;
+    await sendCommandsTo(X.from, N === 1 ? tenantOne : tenantFour);
     try {
-      await runInDurableObject(source, () => {});
-      await evictDurableObject(source);
       const commands = [
         { model: "member", op: "update", where: by("id", X.member), data: { role: "admin" } },
         { model: "member", op: "update", where: by("id", Y.member), data: { role: "admin" } },
@@ -532,8 +530,7 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       expect([of(0).includes("admin"), of(1).includes("NotFound"), of(2).includes("count"), of(3).includes("CommandRefused")]).toEqual([true, true, true, true]);
       expect([await rowOf("member", X.member), await rowOf("member", Y.member)]).toMatchObject([{ role: "admin" }, { role: "member" }]);
     } finally {
-      commandsTo.auth = auth;
-      await evictDurableObject(source);
+      await sendCommandsTo(X.from);
     }
   });
 });
@@ -592,7 +589,7 @@ it("an organization's command that meets an Auth DO of the version before waits 
   let old = true;
   const calls: string[] = [];
   const org = `org:skew-${rnd()}`;
-  commandsTo.auth = { commands: { apply: async (e: never, target: number, source: string, batch: AuthCommandIn[]) => (calls.push(old ? "before" : "after"), tenantOne.commands.apply(old ? (before as never) : e, target, source, batch)) } } as unknown as typeof commandsTo.auth;
+  await sendCommandsTo(org, { commands: { apply: async (e: never, target: number, source: string, batch: AuthCommandIn[]) => (calls.push(old ? "before" : "after"), tenantOne.commands.apply(old ? (before as never) : e, target, source, batch)) } } as unknown as CommandsHost);
   const source = env.SHARD.get(env.SHARD.idFromName(org));
   try {
     const res = await SELF.fetch(`${ORIGIN}/api/mutation`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:issue", args: { commands: [{ model: "invitation", op: "deleteMany", where: by("organizationId", org.slice(4)) }] }, shard: org }) });
@@ -607,8 +604,7 @@ it("an organization's command that meets an Auth DO of the version before waits 
     const [main] = await tenantOne.commands.apply(before as never, 0, MAIN, [{ id: "skew", model: "user", op: "delete", where: by("id", "x"), data: {}, createdAt: now() }]);
     expect(main).toMatchObject({ ok: true });
   } finally {
-    commandsTo.auth = auth;
-    await evictDurableObject(source);
+    await sendCommandsTo(org);
   }
 });
 

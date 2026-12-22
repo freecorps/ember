@@ -13,9 +13,9 @@ import { currentFetchTimeoutMs } from "../../src/fetch-timeout.ts";
 import { AUTH_BUSY } from "../../src/shards/reservations.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { ember, ORIGIN } from "./auth.config.ts";
-import { profilesUntil, query, rnd, signedUp, sleep } from "./helpers.ts";
+import { profilesUntil, query, rnd, sendCommandsTo, signedUp, sleep } from "./helpers.ts";
 import { privateState, stateful } from "./shapes.ts";
-import { commandGate, COMMANDS, SHARD, type CommandCall } from "./worker.ts";
+import { commandGate, COMMANDS, SHARD, shardsCommands, type CommandCall } from "./worker.ts";
 
 type Row = Record<string, SqlStorageValue>;
 type Command = { model: string; op: string; where?: unknown[]; data?: Record<string, unknown>; key?: string; silent?: boolean };
@@ -132,6 +132,24 @@ describe("commands apply through Better Auth", () => {
     const [u, d, m] = await settled((await issue([{ model: "user", op: "update", where: byId(id), data: { name: "x" } }, { model: "user", op: "delete", where: byId(id) }, { model: "user", op: "deleteMany", where: byId(id) }])).map((c) => c.id));
     expect([u, d, m].map((r) => r!.error?.code)).toEqual(["CommandRefused", "CommandRefused", "CommandRefused"]);
     expect(await onAuth(`SELECT "name" FROM "user" WHERE "id" = ?`, id)).toEqual([{ name: "Synthetic" }]);
+  });
+
+  it("an app shard that boots while another's commands go to 4 Auth shards keeps its own Auth DO", async () => {
+    const other = `org:other-${rnd()}`;
+    await sendCommandsTo(other, shardsCommands);
+    try {
+      await evictDurableObject(shard());
+      // `deleteMany` of users has no Auth shard to go to at N = 4: the mutation would be refused (CommandNotRoutable).
+      const [mine] = await settled((await issue([{ model: "user", op: "deleteMany", where: byId("no-such-user") }])).map((c) => c.id));
+      expect(mine).toMatchObject({ ok: true, result: { count: 0 } });
+      const res = await SELF.fetch(`${ORIGIN}/api/mutation`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:issue", args: { commands: [{ model: "user", op: "deleteMany", where: byId("no-such-user") }] }, shard: other }) });
+      expect(await res.json()).toMatchObject({ ok: false, error: { code: "CommandNotRoutable" } });
+    } finally {
+      await sendCommandsTo(other);
+    }
+    // Later boots included: nothing of it is left.
+    await evictDurableObject(shard());
+    await settled((await issue([{ model: "user", op: "deleteMany", where: byId("no-such-user") }])).map((c) => c.id));
   });
 
   it("a conflict, an unknown field and a value a field cannot hold are results; the batch goes on", async () => {
