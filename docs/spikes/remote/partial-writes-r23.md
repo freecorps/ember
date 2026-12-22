@@ -64,3 +64,65 @@ Workers and namespaces afterwards.
 aborts the object, which gives the state R22 saw. There, `order` leaves its writes and both guards refuse them ("the
 application left the database in a state where constraints were violated"). `tx` and `txwait` keep theirs, as they must: the
 stand-in commits. Miniflare has no point-in-time recovery, so the restore is first exercised in the real run.
+
+## Results
+
+One run on 2026-12-22, 05:00-05:23 UTC, account `<ACCOUNT_ID>`, Worker `ember-bench-pw-6457d4`, from the commit that added this
+plan. 345 repeats, **0 invalid**. Evidence: [`evidence/partial-writes-r23.json`](evidence/partial-writes-r23.json) (the table and
+every repeat), [`evidence/partial-writes-r23-log.txt`](evidence/partial-writes-r23-log.txt).
+
+**No repeat broke its shape's rule.** All 345 logged the line before the kill, restarted the object, and ran no `catch`.
+
+| Shape | Memory kills | Found afterwards | Tail | By the plan's rule |
+|---|---|---|---|---|
+| `order` (5 variants) | 75 | `first`, the update and every row, no `last`: **75 of 75** | `exceededMemory` 75 | holds |
+| `tx`, `txwait` (6) | 90 | **nothing of the transaction: 90 of 90** | `exceededMemory` 90 | holds |
+| `tx`, CPU kill (1) | 15 by CPU | nothing: 15 of 15 | `exceededCpu` 15 | holds |
+| `fkrow` (5) | 75 | **nothing: 75 of 75**, no violation left | `exception` 75 | **too few** (below) |
+| `fkring` (3) | 45 | **nothing: 45 of 45**, no violation left | `exception` 45 | **too few** (below) |
+| `bmidle` (1) | 15 | as `order`; after the restore, **exactly the state before the turn: 15 of 15** | `exceededMemory` 15 | holds |
+| `bmbusy` (2) | 30 | the same, with the unsynced earlier write: **30 of 30** | `exceededMemory` 30 | holds |
+
+Each variant gave the same count in all of its 15 repeats: requests and alarms, heap and buffers, 2 rows and 2.4 MB, one level
+and nested.
+
+**A deviation: the guard shapes are "too few" by the plan's own rule.** The rule counts a repeat only if the tail says
+`exceededMemory`. With the guard, the failed commit replaces that outcome: the tail says `exception` and the caller gets "Durable
+Object was reset and rolled back to its last known good state because the application left the database in a state where
+constraints were violated: FOREIGN KEY constraint failed". The plan did not foresee this. The rule was not changed, and the
+evidence file keeps its verdict. Our reading is that the guard held in 120 of 120: each repeat logged the line right before the
+same endless allocation that gave `exceededMemory` in the other 210, no `catch` ran, and that message can only come from a commit made
+between the guard's two writes.
+
+- **The earlier transaction of the turn (`by`)** is kept with `order`, `tx` and the bookmarks, and lost with the guards, whose
+  rollback takes everything since the last `sync()`, as a CPU kill does. With `tx` it is kept even after the CPU kill, because
+  starting an asynchronous transaction first commits what came before. What was synced, and the alarm, stayed in all 345.
+- **Time back.** From the kill's answer to the first good read: medians of 311 to 345 ms for requests, the same with and
+  without a guard. In an alarm, 2.3 to 2.8 s, counted from half a second after the alarm's time and including the kill itself.
+- **The restore** took 700 ms at the median (614 to 1,046, 45 restores) from the request to the first good read.
+- **Reading a bookmark:** p50 0 ms, p95 0 ms with nothing pending; p50 0 ms, p95 1 ms, at most 4 ms, right after an unsynced
+  write (150 each). `sync()` after the same write: p50 7 ms, p95 18 ms.
+- **Eight other failed invocations** are in the tail (5 `exception`, 3 `exceededMemory`), dated 0.10 to 0.15 s after a repeat began,
+  which is its preparation call. Every preparation had answered at the first try, and each outcome is that of the repeat's own
+  kill, so we read them as preparation calls still open in the platform when the kill came. No rule depends on them.
+
+**Cost per commit** (200 commits per run, five runs each):
+
+| Shape | Rows written per commit | Milliseconds per 200 commits, up to the final `sync()` |
+|---|---|---|
+| no guard | 2 | 22, 21, 8, 16, 19 |
+| marker row | 4 | 3, 21, 23, 23, 17 |
+| `fkrow` | 4 | 16, 17, 25, 25, 16 |
+| `fkring` | **3** | 27, 26, 2, 1, 1 |
+| `storage.transaction()` | 2 | 74, 152, 39, 44, 12 |
+
+The times are mostly the final `sync()`. They show no cost of the guards at this size, and a higher one for `storage.transaction()`;
+five runs are too few for more.
+
+**What this does not show:** that the reading of the source above is the cause, only that three predictions from it came true;
+other regions, dates, plans or compatibility dates (one Worker, date 2026-10-01, one day); or anything inside Ember.
+
+### Cleanup
+
+Created: the Worker and its Durable Object namespace. Deleted by exact name at the end; listing Workers and namespaces shows
+no `ember-bench-pw-*` left.
