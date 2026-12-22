@@ -14,6 +14,13 @@ export const isTest = (sf: ts.SourceFile): boolean => /\.(test|spec)\.[cm]?[jt]s
 /** The text a declaration is looked up by. A computed name (`["user"]`) has none: `of` would miss its uses. */
 export const textOf = (name: ts.Node | undefined): string | undefined => (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isPrivateIdentifier(name)) ? name.text : undefined);
 
+/** A namespace may go anywhere whole, with all that is in it. */
+export const isInNamespace = (n: ts.Node): boolean => {
+  let p: ts.Node | undefined = n.parent;
+  while (p && !ts.isModuleBlock(p)) p = p.parent;
+  return !!p;
+};
+
 export class References {
   private readonly a: Analysis;
   private readonly checker: ts.TypeChecker;

@@ -6,7 +6,7 @@ import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import { claimAdvice, claimRead, isTested, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, freshName, functionsBehind, helperArgs, planBuilder } from "./builders.ts";
+import { addedCtxType, freshName, functionsBehind, helperArgs, isBuilder, planBuilder } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
 export interface ErrorSite {
@@ -15,6 +15,9 @@ export interface ErrorSite {
   raw: Set<string>;
   sites: string[];
 }
+
+const some = (xs: readonly string[]): string => `${xs.slice(0, 8).join(", ")}${xs.length > 8 ? `, and ${xs.length - 8} more` : ""}`;
+const builtWith = (fns: readonly string[]): string => `${fns.length === 1 ? "function" : `${fns.length} functions`} built with it: ${some(fns)}`;
 
 /** State shared by every file of one run. */
 export interface MigrationState {
@@ -26,6 +29,8 @@ export interface MigrationState {
   triggers: Array<{ module: string; name: string; table: string }>;
   /** The convex-helpers builders not converted: each refuses every call (builders.ts). */
   refused: RefusedBuilder[];
+  /** The app's own wrappers of builders that have their item. */
+  wrappers: Set<ts.Node>;
 }
 
 export interface RefusedBuilder {
@@ -189,6 +194,7 @@ export class FileRewriter {
       this.find(n, "info", "cron-shard", 'crons run in a shard in Ember: they were pinned to "global:main" (change it per cron with { shard })');
     }
     if (imp && CUSTOM_BUILDERS.has(imp.name)) this.customBuilder(n, imp.name);
+    else this.wrappedBuilder(n);
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) this.cronCall(n, callee);
   }
 
@@ -419,7 +425,11 @@ export class FileRewriter {
     const sf = this.sf;
     const plan = planBuilder(this.a, n, which);
     const isAction = which === "customAction";
-    if (plan.form === "refuse") return this.refusedBuilder(n, which, plan.reasons, plan.base);
+    if (plan.form === "refuse") {
+      const [builder, behind] = this.refusedBuilder(n, which, n.arguments[0], plan.base, plan.reasons.join("; "));
+      const list = behind.length ? ` The ${builtWith(behind)}.` : "";
+      return this.find(n, "manual", "custom-builder", `${builder} (${which}) was not converted, and refuses every call until you port it to a \`.use()\` middleware (docs/design/dx.md §3.8): ${plan.reasons.join("; ")}.${list}`);
+    }
     const base = n.arguments[0]!;
     // A name, a member or a call takes `.use` as it is; the rest needs parentheses.
     const open = isPlain(base) ? "" : "(";
@@ -455,24 +465,44 @@ export class FileRewriter {
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
   }
 
-  /** The builder that refuses, in place of `n`, with its arguments and what it added to `ctx`; the original in a comment. */
-  private refusedBuilder(n: ts.CallExpression, which: string, reasons: string[], onConvex: boolean): void {
+  /** `counted(mutation)`, a function of the app that gives a builder back (wrapped.ts) → `mutation.use(notMigrated("name"))`. */
+  private wrappedBuilder(n: ts.CallExpression): void {
+    const kindOf = (e: ts.Expression) => this.a.builderKind(e);
+    const wrapped = this.a.wrapped.baseOf(n, kindOf);
+    if (!wrapped || kindOf(wrapped.base) === "action") return;
+    const { fn, base } = wrapped;
+    const name = this.a.nameOf(fn);
+    this.refusedBuilder(n, name, base, isBuilder(this.a, base, kindOf(base)), `what \`${name}\` (${this.a.where(fn)}) does to its handlers was not converted`);
+    if (this.st.wrappers.has(fn)) return;
+    this.st.wrappers.add(fn);
+    const made = this.a.wrapped.callsTo(fn, kindOf).filter((x) => kindOf(x) !== "action");
+    const behind = [...new Set(made.flatMap((x) => this.behind(x)))];
+    const names = [...new Set(made.map((x) => `${this.a.nameOf(x)} (${this.a.where(x)})`))];
+    this.a.find(fn, "manual", "custom-builder", `${name} gives back the function builder it is given, with every handler wrapped. It was not converted, so what is built with it refuses every call: ${some(names)}. Port what it does before a handler to a \`.use()\` middleware (docs/design/dx.md §3.8), and what it does to the answer to a function the handlers call.${behind.length ? ` The ${builtWith(behind)}.` : ""}`);
+  }
+  /** The functions a builder stands behind: `file:name`. */
+  private behind(n: ts.CallExpression): string[] {
+    this.functionsBehind ??= functionsBehind(this.a);
+    return [...new Set(this.functionsBehind.get(n) ?? [])];
+  }
+
+  /**
+   * The builder that refuses, in place of `n`, with its arguments and what it added to `ctx`; the original in a comment.
+   * Its name, and the functions behind it.
+   */
+  private refusedBuilder(n: ts.CallExpression, which: string, base: ts.Expression | undefined, onConvex: boolean, why: string): [string, string[]] {
     const sf = this.sf;
-    const base = n.arguments[0];
+    const isWrapped = !CUSTOM_BUILDERS.has(which);
     const name = this.a.nameOf(n);
     const builder = name === "<anonymous>" ? which : name;
-    this.functionsBehind ??= functionsBehind(this.a);
-    const behind = [...new Set(this.functionsBehind.get(n) ?? [])];
-    const why = reasons.join("; ");
-    const list = behind.length ? ` The ${behind.length === 1 ? "function" : `${behind.length} functions`} built with it: ${behind.slice(0, 8).join(", ")}${behind.length > 8 ? `, and ${behind.length - 8} more` : ""}.` : "";
-    this.find(n, "manual", "custom-builder", `${builder} (${which}) was not converted, and refuses every call until you port it to a \`.use()\` middleware (docs/design/dx.md §3.8): ${why}.${list}`);
+    const behind = this.behind(n);
     this.st.refused.push({ builder, file: this.rel, line: this.a.line(n), functions: behind });
     this.count("custom builders not converted (they refuse every call)");
-    const mod = n.arguments[1] && skipOuter(n.arguments[1]);
+    const mod = !isWrapped && n.arguments[1] ? skipOuter(n.arguments[1]) : undefined;
     const inline = mod && ts.isObjectLiteralExpression(mod) ? mod.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "args") : undefined;
     const args = inline && !(ts.isObjectLiteralExpression(skipOuter(inline.initializer)) && !(skipOuter(inline.initializer) as ts.ObjectLiteralExpression).properties.length) ? inline.initializer : undefined;
     if (args) this.writeOutArgs(args);
-    const added = addedCtxType(this.a, n);
+    const added = isWrapped ? undefined : addedCtxType(this.a, n);
     const refuse = this.serverName("notMigrated");
     for (const t of ["Doc", "Id"]) {
       if (added && new RegExp(`\\b${t}\\b`).test(added.replace(/"[^"]*"/g, "")) && !this.importsName(t)) this.addImport(`${this.prefix}_generated/dataModel`, t, true);
@@ -481,8 +511,9 @@ export class FileRewriter {
     // On a base that is not known to be a builder of Convex, on one of Ember's own: `.use` must be there to refuse.
     const keep = base && onConvex;
     if (base && !keep) this.dropped.set(base, undefined);
-    for (const x of n.arguments.slice(2)) this.dropped.set(x, undefined);
-    const own = keep ? "" : this.serverName(/Query$/.test(which) ? "queryGeneric" : /Action$/.test(which) ? "actionGeneric" : "mutationGeneric");
+    for (const x of n.arguments) if (x !== base && (isWrapped || x !== n.arguments[1])) this.dropped.set(x, undefined);
+    const kind = isWrapped ? base && this.a.builderKind(base) : /(Query|Action)$/.exec(which)?.[1]?.toLowerCase();
+    const own = keep ? "" : this.serverName(kind === "query" ? "queryGeneric" : kind === "action" ? "actionGeneric" : "mutationGeneric");
     const call = `${refuse}${added ? `<${added}>` : ""}(${JSON.stringify(builder)})`;
     const at = keep ? (isPlain(base) ? [[base.getStart(sf), base.end] as const] : ["(", [base.getStart(sf), base.end] as const, ")"]) : [own];
     this.e.rearrange(n.getStart(sf), n.end, args ? [...at, ".use({ args: ", [args.getStart(sf), args.end], `, handler: ${call} })`] : [...at, `.use(${call})`]);
@@ -493,6 +524,7 @@ export class FileRewriter {
     const indent = /[ \t]*$/.exec(sf.text.slice(0, start))![0];
     const original = this.text(n).split(/\r\n|[\n\r\u2028\u2029]/).map((l) => `${indent}//   ${l}`.trimEnd()).join("\n");
     this.e.insert(start, `// TODO(ember-migrate): ${builder} refuses every call until it is ported: ${why}. It was:\n${original}\n${indent}`);
+    return [builder, behind];
   }
   /** `args: SessionIdArg` of convex-helpers → `args: { sessionId: v.string() }`. */
   private writeOutArgs(e: ts.Expression): void {

@@ -140,13 +140,16 @@ function isConvexBuilder(a: Analysis, e: ts.Expression, kind?: BuilderKind): boo
   return (/(^|\/)_generated\/server(\.js)?$/.test(r.module) || r.module === "convex/server") && (!kind || BUILDERS[r.name] === kind);
 }
 /** A builder of Convex, a call that makes one from it (converted or refused by itself), or a constant that is one. */
-function isBuilder(a: Analysis, e: ts.Expression, kind: BuilderKind | undefined, depth = 0): boolean {
+export function isBuilder(a: Analysis, e: ts.Expression, kind: BuilderKind | undefined, depth = 0): boolean {
   if (depth > 8) return false;
   if (isConvexBuilder(a, e, kind)) return true;
   const x = skipOuter(e);
   if (ts.isCallExpression(x)) {
     const name = a.importOf(x.expression)?.name;
-    return !!name && CUSTOM_BUILDERS.has(name) && (!kind || KIND[name.replace(/^zC/, "c")] === kind);
+    if (name && CUSTOM_BUILDERS.has(name)) return !kind || KIND[name.replace(/^zC/, "c")] === kind;
+    // (One the app wraps refuses by itself.)
+    const wrapped = a.wrapped.baseOf(x, (y) => a.builderKind(y));
+    return !!wrapped && isBuilder(a, wrapped.base, kind, depth + 1);
   }
   const init = ts.isIdentifier(x) ? constantOf(a, x) : undefined;
   return !!init && isBuilder(a, init, kind, depth + 1);
@@ -666,6 +669,8 @@ export function functionsBehind(a: Analysis): Map<ts.CallExpression, string[]> {
     if (ts.isCallExpression(x)) {
       const name = a.importOf(x.expression)?.name;
       if (name && CUSTOM_BUILDERS.has(name)) return [x, ...(x.arguments[0] ? customs(x.arguments[0], depth + 1) : [])];
+      const wrapped = a.wrapped.baseOf(x, (y) => a.builderKind(y));
+      if (wrapped) return [x, ...customs(wrapped.base, depth + 1)];
       // A factory: `withRole("admin")({ ... })`.
       const f = a.functionOf(x.expression);
       return f ? a.returnsOf(f).flatMap((r) => (r ? customs(r, depth + 1) : [])) : [];

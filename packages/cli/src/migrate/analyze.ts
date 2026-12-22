@@ -19,6 +19,8 @@ import ts from "typescript";
 import { Callers } from "./callers.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
+import { References } from "./references.ts";
+import { Wrapped } from "./wrapped.ts";
 
 export type FnNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
 export type Severity = "manual" | "review" | "info";
@@ -71,6 +73,8 @@ type CryptoPlan = { fn: "sha256" | "hmacSha256" | "key"; args: ts.Expression[] }
 
 /** One reason a candidate stays async: `why` is the sentence (`awaits \`loadUser\` (lib/users.ts:4), which ...`). */
 interface Blocker {
+  /** It is only that not all its callers are known. */
+  unseen?: true;
   node: ts.Node;
   why: string;
   io: boolean;
@@ -82,7 +86,7 @@ interface Blocker {
  * Where a Promise comes from, for the root-cause report only (roots.ts): the conversion reads `k`, `why` and `io`.
  * `async-function`: an async function that is not a candidate (`decl`); the others are reason classes keyed on `at`.
  */
-export type RootKind = "async-function" | "fetch" | "run-action" | "timer" | "new-promise" | "promise-method" | "promise-all" | "unknown-type" | "promise-type";
+export type RootKind = "async-function" | "fetch" | "run-action" | "timer" | "new-promise" | "promise-method" | "promise-all" | "unknown-type" | "promise-type" | "unknown-caller";
 export type Klass = {
   k: "value" | "sync" | "promise" | "unknown";
   why?: string;
@@ -167,7 +171,7 @@ function queryBase(e: ts.Expression): { base: ts.Expression; segs: string[] } {
 }
 
 /** How a reference writes its variable: the value of `x = value`, "other" for any other write, undefined for a read. */
-function writeOf(ref: ts.Identifier): ts.Expression | "other" | undefined {
+export function writeOf(ref: ts.Expression): ts.Expression | "other" | undefined {
   let n: ts.Node = ref;
   while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
   const p = n.parent;
@@ -254,6 +258,11 @@ function cryptoWhy(method: string, call: ts.CallExpression): string {
   const what = `\`crypto.subtle.${method}(${call.arguments[0] ? `${norm(call.arguments[0], 30)}, …` : ""})\``;
   return `${what} (WebCrypto is asynchronous: \`sha256\` and \`hmacSha256\` replace only an awaited SHA-256 digest or HMAC-SHA-256 signature of bytes, whose result is read through \`new Uint8Array(…)\`)`;
 }
+/** `check(ctx as any)`, or the use itself: `RULES`. */
+export const useText = (at: ts.Node): string => {
+  const up = outerOf(at).parent;
+  return norm(ts.isCallExpression(up) || ts.isPropertyAccessExpression(up) ? up : at, 40);
+};
 const OTHERS = "not only queries and mutations may call it";
 const ALWAYS_TRUE = "`ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`";
 /** `export default` on a declaration. */
@@ -261,6 +270,8 @@ const isDefaultExport = (n: ts.Node): boolean => !!ts.getModifiers(n as ts.HasMo
 
 export class Analysis {
   readonly checker: ts.TypeChecker;
+  private indexed: References | undefined;
+  private wraps: Wrapped | undefined;
   readonly candidates = new Map<FnNode, Candidate>();
   /** Handlers of actions and httpActions (never touched). */
   readonly actionHandlers = new Set<FnNode>();
@@ -273,6 +284,8 @@ export class Analysis {
   readonly findings: Finding[] = [];
   /** The finding `reportBlocked` made for each candidate that stays async (for the root-cause report). */
   readonly findingOf = new Map<Candidate, Finding>();
+  /** The items of functions that stay async only because of who may call them. */
+  readonly unseenItems = new Map<Finding, FnNode>();
   private readonly nodeOf = new WeakMap<Finding, ts.Node>();
   /**
    * Report only (roots.ts): classify without asking the checker for the type of an expression, which would type-check
@@ -389,6 +402,15 @@ export class Analysis {
 
   // --------------------------------------------------------------------------------------------- builders
 
+  /** The uses of what the app declares. */
+  get references(): References {
+    return (this.indexed ??= new References(this));
+  }
+  /** The app's own functions that take a builder and give one back. */
+  get wrapped(): Wrapped {
+    return (this.wraps ??= new Wrapped(this, this.references));
+  }
+
   /** query / mutation / action when `e` is a function builder (the `_generated/server` ones, generic, or custom). */
   builderKind(e: ts.Expression, depth = 0): BuilderKind | undefined {
     if (depth > 8) return undefined;
@@ -398,6 +420,8 @@ export class Analysis {
     if (ts.isCallExpression(e)) {
       const callee = this.importOf(e.expression)?.name ?? (ts.isIdentifier(e.expression) ? e.expression.text : undefined);
       if (callee && CUSTOM_BUILDERS.has(callee) && e.arguments[0]) return this.builderKind(e.arguments[0], depth + 1);
+      const wrapped = this.wrapped.baseOf(e, (x) => this.builderKind(x, depth + 1));
+      if (wrapped) return this.builderKind(wrapped.base, depth + 1);
       // A function of the app that only returns builders of one kind: `withRole("admin")({ … })`.
       const f = this.functionOf(e.expression);
       const kinds = f ? this.returnsOf(f).map((r) => (r ? this.builderKind(r, depth + 1) : undefined)) : [];
@@ -689,10 +713,10 @@ export class Analysis {
     }
   }
   /** Who may call a function besides queries and mutations: `` `check(ctx as any)`, users.ts:12 ``. */
-  private useWhat(at: ts.Node): string {
-    if (isFnNode(at)) return `what calls it cannot be seen, ${this.where(at)}`;
-    const up = outerOf(at).parent;
-    return `\`${norm(ts.isCallExpression(up) || ts.isPropertyAccessExpression(up) ? up : at, 40)}\`, ${this.where(at)}`;
+  useWhat(fn: FnNode): string {
+    const say = (at: ts.Node): string => (isFnNode(at) ? `what calls it cannot be seen, ${this.where(at)}` : `\`${useText(at)}\`, ${this.where(at)}`);
+    const [at, top] = [this.callers.unseen(fn) ?? fn, this.callers.topOf(fn) ?? fn];
+    return at === top ? say(at) : `${say(at)}; in the end, because of ${isFnNode(top) ? `${this.nameOf(top)}: ` : ""}${say(top)}`;
   }
 
   /** A function with a parameter typed with an ActionCtx (alone or in a union). */
@@ -913,7 +937,10 @@ export class Analysis {
         if (this.insideAction(fn) || this.sharedWithActions.has(fn)) return;
         const twin = this.twinShape(fn, p, false);
         if (typeof twin === "string") {
-          if (this.callers.isUsed(fn)) this.find(p, "manual", "mixed-ctx", `${this.nameOf(fn)} takes a query/mutation ctx, and ${OTHERS} (${this.useWhat(caller)}). In an action ${ALWAYS_TRUE}, so it stays async, and no synchronous copy can be made (${twin}): split it (one sync helper for queries and mutations, one async for actions)`);
+          if (this.callers.isUsed(fn)) {
+            this.find(p, "manual", "mixed-ctx", `${this.nameOf(fn)} takes a query/mutation ctx, and ${OTHERS} (${this.useWhat(fn)}). In an action ${ALWAYS_TRUE}, so it stays async, and no synchronous copy can be made (${twin}): split it (one sync helper for queries and mutations, one async for actions)`);
+            this.unseenItems.set(this.findings.at(-1)!, fn);
+          }
           return;
         }
         this.bind(p.name, t.path);
@@ -1489,18 +1516,25 @@ export class Analysis {
     if (x === b.via) return `${head} because it ${step}, which ${r.why}`;
     return `${head} because it ${step} … \`${x.name}\` (${this.where(x.node)}), which ${r.why}`;
   }
+  /** Whether a function takes an ActionCtx: it is not for queries and mutations. */
+  isActionOnly(f: FnNode): boolean {
+    return f.parameters.some((p) => this.ctxType(p.type)?.kinds.has("action"));
+  }
   /** An async function outside the candidates, named with why it stays so. */
   asyncFnWhat(f: FnNode): string {
-    const action = f.parameters.some((p) => this.ctxType(p.type)?.kinds.has("action"));
+    const action = this.isActionOnly(f);
     const used = this.callers.unseen(f);
-    return `\`${this.nameOf(f)}\` (${this.where(f)}), ${action ? "an action-only function (it takes an ActionCtx)" : used ? `an async function that is not a database helper: ${OTHERS} (${this.useWhat(used)})` : "an async function that is not a database helper"}`;
+    return `\`${this.nameOf(f)}\` (${this.where(f)}), ${action ? "an action-only function (it takes an ActionCtx)" : used ? `an async function that is not a database helper: ${OTHERS} (${this.useWhat(f)})` : "an async function that is not a database helper"}`;
   }
 
   /** Why `c` cannot be synchronous (given the current `sync` set). */
   blockersOf(c: Candidate): Blocker[] {
     if (c.parent && !this.sync.has(c.parent.node)) return [{ node: c.node, why: `inside ${c.parent.name}, which stays async`, io: false, via: c.parent }];
-    const caller = c.role === "helper" || c.role === "transitive" || c.role === "nested" ? undefined : this.callers.unseen(c.node);
-    if (caller) return [{ node: caller, why: `cannot change, since ${OTHERS} (${this.useWhat(caller)}): in an action ${ALWAYS_TRUE}`, io: false }];
+    // (One inside a function without a `ctx`: whoever calls it, there is nothing to check.)
+    let root = c;
+    while (root.parent) root = root.parent;
+    const caller = c.role === "helper" || c.role === "transitive" || root.pure ? undefined : this.callers.unseen(c.node);
+    if (caller) return [{ node: caller, why: `cannot change, since ${OTHERS} (${this.useWhat(c.node)}): in an action ${ALWAYS_TRUE}`, io: false, unseen: true }];
     return this.ownBlocks(c.node).map(({ node, klass: r, returned }) => ({ node, why: `${returned ? "returns" : "awaits"} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown", ...(r.via ? { via: r.via } : {}) }));
   }
 
@@ -1767,7 +1801,7 @@ export class Analysis {
           const sf = st.getSourceFile();
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
           const sites = new Set(t.refs.map((r) => `${this.rel(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
-          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type!, 60)}\`), and ${OTHERS} (${this.useWhat(c.mixed!.caller)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
+          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type!, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
         } else if (c.pure && this.converts(c) && !c.parent) {
           this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (its WebCrypto calls have synchronous forms, or it awaits only functions that do): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
         }
@@ -1776,12 +1810,13 @@ export class Analysis {
       if (this.hidden(c)) continue; // a pure helper that stays async: its callers name it
       const own = c.blockers.filter((b) => !b.why.startsWith("inside "));
       if (!own.length) continue; // reported through its parent
+      if (own.every((b) => b.unseen) && this.followsParent(c)) continue;
       const reasons = own.map((b) => `${b.why} (line ${this.line(b.node)})`).join("; it ");
       const io = own.some((b) => b.io);
       const usesDb = this.usesDb(c.node);
       const before = this.findings.length;
       if (c.mixed) {
-        this.find(c.mixed.param, "manual", "mixed-ctx", `${c.name} takes ${c.mixed.caller ? `a query/mutation ctx, and ${OTHERS} (${this.useWhat(c.mixed.caller)})` : "both a query/mutation ctx and an ActionCtx"}: in Ember the first is synchronous and the second is not, and a synchronous copy for queries and mutations would still be async because it ${reasons}; split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
+        this.find(c.mixed.param, "manual", "mixed-ctx", `${c.name} takes ${c.mixed.caller ? `a query/mutation ctx, and ${OTHERS} (${this.useWhat(c.node)})` : "both a query/mutation ctx and an ActionCtx"}: in Ember the first is synchronous and the second is not, and a synchronous copy for queries and mutations would still be async because it ${reasons}; split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
       } else if (c.role === "handler") {
         this.find(c.node, "manual", "async-handler", `${c.kind} ${c.name} stays async because it ${reasons}. Ember runs queries and mutations synchronously (PLAN D6): ${io ? "move the I/O to an action (ctx.scheduler.runAfter(0, ...) from the mutation, or an action that calls ctx.runMutation)" : "make what it awaits synchronous"}`);
       } else if (c.role === "nested") {
@@ -1793,6 +1828,15 @@ export class Analysis {
       }
       if (this.findings.length > before) this.findingOf.set(c, this.findings[this.findings.length - 1]!);
     }
+  }
+
+  /** Whether a function around `c` stays async for a reason that is not in it: `c` could not change anyway. */
+  private followsParent(c: Candidate): boolean {
+    for (let p = c.parent; p; p = p.parent) {
+      const { pos, end } = p.node;
+      if (!this.sync.has(p.node) && p.blockers.some((b) => !b.via || b.via.node.getSourceFile() !== p!.node.getSourceFile() || b.via.node.pos < pos || b.via.node.end > end)) return true;
+    }
+    return false;
   }
 
   private usesDb(fn: FnNode): boolean {

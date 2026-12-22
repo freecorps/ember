@@ -42,6 +42,10 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
         checked++;
         const index = new Set<ts.Node>([...a.callers.references.of(at.of)]);
         const unseen = a.callers.unseen(n);
+        // (`o.run`, by the type of a parameter that is given the object: found by its value, records.ts.)
+        const followed = (u: ts.Node) => a.callers.records.ends(n).some((e) => e.call && e.at.getSourceFile() === u.getSourceFile() && e.at.pos <= u.pos && u.end <= e.at.end);
+        // (Objects typed by one interface have one `run` there: this one is the other's.)
+        const anothers = (u: ts.Node) => ts.isPropertyAccessExpression(u.parent) && a.callers.records.calledAt(u.parent)?.includes(n) === false;
         for (const s of service.findReferences(at.name.getSourceFile().fileName, at.name.getStart()) ?? [])
           for (const r of s.references) {
             const sf = program.getSourceFile(r.fileName)!;
@@ -50,7 +54,7 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
             // (`{ handler }` declares another member of that name: a use of the variable `handler` only.)
             if (ts.isShorthandPropertyAssignment(u.parent) && !ts.isVariableDeclaration(at.of) && !ts.isFunctionDeclaration(at.of)) continue;
             found++;
-            if (!index.has(u) && !unseen) missed.push(`${at.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
+            if (!index.has(u) && !unseen && !followed(u) && !anothers(u)) missed.push(`${at.name.text}: ${relative(dir, r.fileName)}:${sf.getLineAndCharacterOfPosition(r.textSpan.start).line + 1} \`${u.parent.getText().slice(0, 60)}\``);
           }
       }
       ts.forEachChild(n, visit);
@@ -82,6 +86,8 @@ function tokenAt(sf: ts.SourceFile, pos: number): ts.Node {
 }
 /** Not a type, an import or an export (what they name is followed), nor the name of a declaration. */
 function isUse(n: ts.Node): boolean {
+  // (A type in a comment of a JavaScript file.)
+  if (!n.parent) return false;
   if ((n.parent as ts.VariableDeclaration).name === n && !ts.isPropertyAccessExpression(n.parent) && !ts.isShorthandPropertyAssignment(n.parent)) return false;
   for (let p: ts.Node | undefined = n; p; p = p.parent) {
     if (ts.isImportDeclaration(p) || ts.isExportDeclaration(p) || ts.isImportEqualsDeclaration(p)) return false;

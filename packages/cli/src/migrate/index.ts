@@ -163,7 +163,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
 
   const taken = new Set(all.map((f) => f.replace(CODE, "")));
   const errorsModule = taken.has("errors") ? (taken.has("emberErrors") ? "_emberErrors" : "emberErrors") : "errors";
-  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [] };
+  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set() };
   const outputs = new Map<string, string>();
   const dropped: Map<ts.Node, ts.Node | undefined> = new Map();
 

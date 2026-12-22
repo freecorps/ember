@@ -77,18 +77,32 @@ key is absent: a cast, an annotation or an overload can hide a `db`.
 | What is seen | A `Triggers`, a `const` or a builder in a module that is taken whole (`import()`, `export * as`, a namespace used as a value) refuses. A file outside the functions folder is read when the app imports it |
 
 **Who may call a function** (`callers.ts`, #529). This holds for every function of the app, not only for a builder's. It becomes synchronous only
-when each reference to it is a call (or `ids.map(f)`) in the function of a query, a mutation, their builder or a trigger, or in another function for
-which the same holds. An action, a wrapped handler (`withLog(async (ctx) => ...)`), a table of handlers, an alias, a library or a module taken whole are
+when each place it is called is in the function of a query, a mutation, their builder, a trigger or a callback that an official component runs in one
+(`COMPONENT_CALLBACKS` in `apis.ts`), or in another function for which the same holds. `records.ts` follows it there through constants, records and lists
+of functions, and the functions of the app that are given it or return it. An action, a library, a value that is changed or kept, or a module taken whole are
 callers nobody sees, and no type is asked: `requireUser(ctx as any)` hides nothing. The references are found by symbol in every file of the program that is
 neither a declaration nor a package, through any number of renames and barrels (`references.ts`; the tests hold it to TypeScript's own `findReferences`), and
 the default answer is "unknown": a call in a file outside the functions folder is not in known code, and a module whose namespace leaves (`import()`,
 `export * as`, a namespace used as a value) exposes all it exports, what it exports from other modules included. An import that does not resolve may be of whatever has that name, and a file that is
-not converted (a local component) is read for its calls. A function in an object (`const checks = { user }`) is known only by the members written there: when a
-use of `checks` is not `checks.user`, or `user` is then a member of a type (`const checks: Checks = { … }`) or has a computed name, every function of the
-object is unknown. So is all that is in a `namespace`, or in a class that is only a value (`{ Guard: class { … } }`). Such a helper stays async, and gets a synchronous copy for queries
+not converted (a local component) is read for its calls. A function in an object (`const checks: Checks = { user }`) is followed through the uses of the
+object itself, never through those of its type: `checks.user` is this one whatever `Checks` is. Unknown is all that is in a `namespace`, in a class that is only a value (`{ Guard: class { … } }`), or in one that gives itself out while it
+is defined (a decorator, `this` or its own name in a `static` block or initializer). Such a helper stays async, and gets a synchronous copy for queries
 and mutations when it is a named top-level function with a `QueryCtx` or `MutationCtx`; else it is a manual item that names the caller. Tests are not
 callers: they are not deployed. The function of an action's builder is not one either, since that builder refuses when something it reaches became
-synchronous. Not covered: an action that calls a registered function's own handler (`list._handler(ctx, args)`).
+synchronous. Not covered: an action that calls a registered function's own handler (`list._handler(ctx, args)`), and one that gets an instance of a class that a query
+made and kept in module state.
+
+An option, not built: refuse at run time instead of copying. The engine alone cannot: `if (!who) throw` only asks whether the Promise is truthy. The
+converted code could: a helper with a caller that is not seen would convert in place, each `await` it loses on `ctx.auth`, `ctx.storage` or `ctx.run*`
+replaced by a call that throws when it is given a Promise (`ctx.db` needs none: an action has no `db`). The cost is one such call for each of these
+`await`s, and no engine change. The price is that an action that does call the helper fails when it runs, where a copy keeps it working, so it could only
+replace the copies made for callers that are not seen. Those are few, so a copy is the better trade today.
+
+**A builder that the app wraps** (`wrapped.ts`): `const query = timed(baseQuery)`. A call that is given one builder gives a builder of its kind when the
+function called only calls that parameter, each time with one definition; returns one function of one parameter, whose every `return` is such a call; and
+the definition's handler ends nowhere but there, or in a function that does (`records.ts` follows it). The kind is that call's: one function may wrap a
+query's, a mutation's and an action's. A query's or a mutation's then refuses every call like any builder that did not convert, with `notMigrated` in place
+of the call, so nothing of the wrapper runs. Two wrappers that share a function which wraps handlers are not told apart, and stay unknown.
 
 `input` gets only the arguments its customization declares in convex-helpers, and every argument of the call in Ember. When it uses them as a whole, or
 reads one it does not declare, the converted middleware picks the declared ones for it. The names the middleware introduces (`ctx`, `args`) are ones the
