@@ -362,7 +362,8 @@ export const me = query(async (ctx) => {
       "convex.config.ts": `import { defineApp } from "convex/server";\nexport default defineApp();\n`,
     });
     const codes = r.findings.map((f) => f.code);
-    expect(codes.filter((c) => c === "identity-field")).toHaveLength(2);
+    expect(codes.filter((c) => c === "identity-field")).toHaveLength(1); // `tokenIdentifier`: the e-mail is in every credential of Ember
+    expect(r.outputs["me.ts"]).toContain("email: identity?.claims?.email, tok: identity?.tokenIdentifier");
     expect(codes).toEqual(expect.arrayContaining(["convex-config", "convex-helpers"]));
     expect(r.files.find((f) => f.file === "convex.config.ts")!.status).toBe("skipped");
   });

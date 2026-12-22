@@ -143,9 +143,9 @@ const SHAPES: Record<string, Shape> = {
   },
 
   // M1: `customCtx` hands its function the extra keys too, as a second parameter; `input` gets them as its third.
-  extra: { is: ctxOf(`${byRole("extra")} return {};`, "ctx, extra: { role?: string } = {}"), ...role, stops: /a parameter more/ },
-  extraRest: { is: ctxOf(`${byRole("rest[0]")} return {};`, "ctx, ...rest: any[]"), ...role, stops: /a parameter more/ },
-  extraNamed: { is: `customQuery(query, customCtx(roleOf))`, pre: `const roleOf = async (ctx: QueryCtx, extra?: { role?: string }) => { ${byRole("extra")} return {}; };`, ...role, stops: /a parameter more/ },
+  extra: { is: ctxOf(`${byRole("extra")} return {};`, "ctx, extra: { role?: string } = {}"), ...role },
+  extraRest: { is: ctxOf(`${byRole("rest[0]")} return {};`, "ctx, ...rest: any[]"), ...role, stops: /a rest parameter/ },
+  extraNamed: { is: `customQuery(query, customCtx(roleOf))`, pre: `const roleOf = async (ctx: QueryCtx, extra?: { role?: string }) => { ${byRole("extra")} return {}; };`, ...role },
   extraOverload: {
     is: `customQuery(query, customCtx(roles))`,
     pre: `async function roles(ctx: QueryCtx): Promise<{}>;\nasync function roles(ctx: QueryCtx, extra?: any): Promise<{}> { ${byRole("extra")} return {}; }`,
@@ -156,9 +156,9 @@ const SHAPES: Record<string, Shape> = {
   extraWrapped: { is: `customAction(action, customCtx(wrapped))`, pre: `const wrap = (f: any) => (...a: any[]) => f(...a);\nconst wrapped = wrap(async (ctx: any, extra: any) => { ${byRole("extra")} return {}; });`, ...role, stops: /not one function the codemod can read/ },
   extraLet: { is: `customAction(action, customCtx(changed))`, pre: `let changed = async (_ctx: any) => ({});\nchanged = async (ctx: any, extra?: any) => { ${byRole("extra")} return {}; };`, ...role, stops: /not one function the codemod can read/ },
   extraReassigned: { is: `customAction(action, customCtx(replaced))`, pre: `async function replaced(_ctx: any) { return {}; }\n(replaced as any) = async (ctx: any, extra?: any) => { ${byRole("extra")} return {}; };`, ...role, stops: /not one function the codemod can read/ },
-  extraInput: { is: inputOf(`${byRole("extra")} return { ctx: {}, args: {} };`, "ctx, _args, extra: { role?: string } = {}"), ...role, stops: /a parameter more/ },
-  extraInputRest: { is: inputOf(`${byRole("rest[1]")} return { ctx: {}, args: {} };`, "ctx, ...rest: any[]"), ...role, stops: /a parameter more/ },
-  extraArguments: { is: `customMutation(mutation, { args: {}, input: async function (ctx) { ${byRole("arguments[2]")} return { ctx: {}, args: {} }; } })`, ...role, stops: /a parameter more/ },
+  extraInput: { is: inputOf(`${byRole("extra")} return { ctx: {}, args: {} };`, "ctx, _args, extra: { role?: string } = {}"), ...role },
+  extraInputRest: { is: inputOf(`${byRole("rest[1]")} return { ctx: {}, args: {} };`, "ctx, ...rest: any[]"), ...role, stops: /a rest parameter/ },
+  extraArguments: { is: `customMutation(mutation, { args: {}, input: async function (ctx) { ${byRole("arguments[2]")} return { ctx: {}, args: {} }; } })`, ...role, stops: /a rest parameter/ },
 
   // M2: the app's own functions of these names, which check who calls.
   ownCtx: { is: `customQuery(query, appCtx(async () => ({})))`, pre: `import { customCtx as appCtx, customQuery as appQuery } from "./own";`, stops: /`customCtx` is not known to be convex-helpers' own/ },
@@ -205,13 +205,13 @@ const SHAPES: Record<string, Shape> = {
   },
 
   // The rest: nothing of it is a form that converts.
-  onSuccess: { is: `customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { ${SIGNED} } }) })`, stops: /`onSuccess`/ },
+  onSuccess: { is: `customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { ${SIGNED} } }) })` },
   onSuccessLater: { is: `customMutation(mutation, { args: {}, input: async (ctx) => { const out: any = { ctx: {}, args: {} }; out.onSuccess = async () => { ${SIGNED} }; return out; } })`, stops: /object literal/ },
   moreArgs: { is: inputOf(`${SIGNED} return { ctx: {}, args: { more: 1 } };`), handler: `async (_ctx: any, args: any) => args.more ?? "none"`, stops: /returns arguments/ },
   argsSpread: { is: inputOf(`return { ctx: { ${WHO}, ...args }, args: {} };`, "ctx, args: { org?: string }", `{ org: v.optional(v.string()) }`), ...mallory, stops: /object literal/ },
-  named: { is: `customMutation(mutation, customization)`, pre: `const customization = { args: {}, input: async (ctx: MutationCtx) => { ${SIGNED} return { ctx: {}, args: {} }; } };`, stops: /not `customCtx\(fn\)`/ },
-  method: { is: `customQuery(query, { args: {}, async input(ctx) { ${SIGNED} return { ctx: {}, args: {} }; } })`, stops: /not `customCtx\(fn\)`/ },
-  ctxAndArgs: { is: `customQuery(query, customCtxAndArgs({ args: {}, input: async (ctx) => { ${SIGNED} return { ctx: {}, args: {} }; } }))`, stops: /not `customCtx\(fn\)`/ },
+  named: { is: `customMutation(mutation, customization)`, pre: `const customization = { args: {}, input: async (ctx: MutationCtx) => { ${SIGNED} return { ctx: {}, args: {} }; } };` },
+  method: { is: `customQuery(query, { args: {}, async input(ctx) { ${SIGNED} return { ctx: {}, args: {} }; } })` },
+  ctxAndArgs: { is: `customQuery(query, customCtxAndArgs({ args: {}, input: async (ctx) => { ${SIGNED} return { ctx: {}, args: {} }; } }))` },
   made: { is: `customQuery(query, customCtx(makes(1)))`, pre: `const makes = (_n: number) => async (ctx: QueryCtx) => { ${SIGNED} return {}; };`, stops: /not one function the codemod can read/ },
   waits: { is: ctxOf(`await Promise.resolve(1); ${SIGNED} return {};`), stops: /stays async|a Promise/ },
   unawaited: { is: ctxOf(`const who = ctx.auth.getUserIdentity(); if (!(await who)) throw new Error("denied"); return {};`), stops: /a Promise/ },
@@ -268,7 +268,7 @@ describe("ember migrate convex: builders convert whole or refuse every call", ()
     expect(a.text).toContain("export const argsConstant = query.use({ args: { sessionId: v.string() }, handler: (ctx, args) => ");
     expect((globalThis as { __separator?: true }).__separator).toBeUndefined();
 
-    expect(reasons(a.r, "named")).toContain("The function built with it: b.ts:namedFn.");
+    expect(reasons(a.r, "waits")).toContain("The function built with it: b.ts:waitsFn.");
     expect(reasons(a.r, "db")).toContain("The 2 functions built with it: b.ts:dbFn, b.ts:onRefusedFn.");
     // (`letBase`'s base is one more, and so is the original of `own.ts`.)
     const stopped = a.r.refused.length;
@@ -276,7 +276,7 @@ describe("ember migrate convex: builders convert whole or refuse every call", ()
     const functions = new Set(a.r.refused.flatMap((x) => x.functions)).size;
     expect(a.r.report).toContain(`| **Refuse every call** | ${stopped} function builders not converted, ${functions} functions built with them |`);
     // The original is kept in a comment.
-    expect(a.text).toMatch(/\/\/ TODO\(ember-migrate\): onSuccess refuses every call until it is ported: .*It was:\n\/\/ {3}customMutation\(mutation, /);
+    expect(a.text).toMatch(/\/\/ TODO\(ember-migrate\): moreArgs refuses every call until it is ported: .*It was:\n\/\/ {3}customQuery\(query, /);
     // Codegen goes on, with one warning; with --strict too: a warning, not an error.
     const warned = a.gen.warnings.filter((w) => /not migrated yet/.test(w));
     expect(warned).toEqual([expect.stringMatching(/^\d+ function builders are not migrated yet, so the \d+ functions built with them refuse every call: db \(2\), /)]);
@@ -307,11 +307,25 @@ ${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v
     elsewhere: { source: `const triggers = new Triggers<any>();\nconst add = (t: typeof triggers) => t.register("docs", ${GUARD});\nadd(triggers);`, stops: /not every trigger/ },
     alias: { source: `const triggers = new Triggers<any>();\nconst same = triggers;\nsame.register("docs", ${GUARD});`, stops: /not every trigger/ },
     innerDb: { source: `const triggers = new Triggers<any>();\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await ctx.innerDb.insert("audit", { by: "inner" }); });`, stops: /not every trigger/ },
+    // `innerDb` reads what `db` reads: only a write through it is another thing.
+    ...Object.fromEntries(
+      Object.entries({
+        innerRead: [`ctx: any, change: any`, `(await ctx.innerDb.get(change.id)).body + (await ctx.innerDb.query("docs").collect()).length`],
+        innerPattern: [`{ auth, db, innerDb }: any, change: any`, `(await innerDb.get(change.id)).body`],
+        innerRenamed: [`{ auth, db, innerDb: plain }: any, change: any`, `(await plain.get(change.id)).body`],
+        innerHeld: [`ctx: any, change: any`, `(await plain.get(change.id)).body + (await innerDb.query("docs").collect()).length`, `const plain = ctx.innerDb; const { innerDb } = ctx;`],
+      }).map(([name, [params, by, pre = ""]]) => {
+        const of = params!.startsWith("{") ? "" : "ctx.";
+        return [name, { source: `const triggers = new Triggers<any>();\ntriggers.register("docs", async (${params}) => { ${pre} if (!(await ${of}auth.getUserIdentity())) throw new Error("denied"); if (change.operation === "insert") await ${of}db.insert("audit", { by: ${by} }); });` }];
+      }),
+    ),
+    innerGiven: { source: `const triggers = new Triggers<any>();\nconst first = async (db: any) => (await db.query("docs").first()).body;\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity()) || !(await first(ctx.innerDb))) throw new Error("denied"); });`, stops: /not every trigger/ },
+    innerInHelper: { source: `const triggers = new Triggers<any>();\nconst note = async (ctx: any) => { await ctx.innerDb.insert("audit", { by: "inner" }); };\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await note(ctx); });`, stops: /not every trigger|a trigger reads/ },
     ownClass: { source: `class Triggers { wrapDB = (ctx: any) => ({ ...ctx, db: secured(ctx) }); }\nconst triggers = new Triggers();`, stops: /not every trigger/ },
   };
   it.each(Object.entries(TRIGGERS))("a builder over triggers: %s", async (name, { source, stops }) => {
     const head = name === "ownClass" ? HEAD.replace(/^import \{ Triggers \}.*\n/m, "") : HEAD;
-    const handler = name === "ownClass" ? READ : name === "innerDb" ? `async (ctx: any) => { await ctx.db.insert("audit", { by: "new" }); return 1; }` : `async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return 1; }`;
+    const handler = name === "ownClass" ? READ : source.includes(`register("audit", async (ctx) => { if`) ? `async (ctx: any) => { await ctx.db.insert("audit", { by: "new" }); return 1; }` : `async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return 1; }`;
     const a = await app(`triggers-${name}`, `${head}${source}\nexport const guarded = customMutation(mutation, customCtx(triggers.wrapDB as any));\nexport const add2 = guarded({ args: { id: v.id("docs") }, handler: ${handler} } as any);\n`);
     const out = await compare(a, [{ fn: "add2", kind: "mutation" }]);
     expect(holes(out)).toEqual({});
@@ -343,9 +357,10 @@ export const copiedQueryFn = copiedQuery({ args: { id: v.id("docs") }, handler: 
     expect(holes(out)).toEqual({});
     for (const n of names) {
       expect(out[`${n}Act`]!.converted, n).toEqual([{ error: "denied" }, { value: "secret" }]);
-      expect(out[`${n}QueryFn`]!.converted, n).toEqual([REFUSED, REFUSED]);
     }
-    expect(reasons(a.r, "typedQuery")).toMatch(/`typed` stays async because not only queries and mutations may call it/);
+    // The builder takes a synchronous copy of it, unless none can be made.
+    const refused = names.filter((n) => JSON.stringify(out[`${n}QueryFn`]!.converted) === JSON.stringify([REFUSED, REFUSED]));
+    expect(refused).toEqual([]);
     expect(out.aloneQueryFn!.converted).toEqual(out.aloneQueryFn!.original);
     // (An inline `input` that calls one with both types of ctx gets its synchronous copy.)
     for (const f of ["copiedQueryFn", "copiedAct"]) expect(out[f]!.converted, f).toEqual(out[f]!.original);
@@ -380,9 +395,11 @@ export const copiedQueryFn = copiedQuery({ args: { id: v.id("docs") }, handler: 
     expect(holes(out)).toEqual({});
     for (const n of names) {
       expect(out[`${n}Act`]!.converted, n).toEqual([{ error: "denied" }, { value: "secret" }]);
-      expect(out[`${n}Fn`]!.converted, n).toEqual([REFUSED, REFUSED]);
-      if (n !== "member") expect(reasons(a.r, n), n).toMatch(/stays async/);
     }
+    // The builder takes a synchronous copy of it, unless it is one of an object, or has no name.
+    const refused = names.filter((n) => JSON.stringify(out[`${n}Fn`]!.converted) === JSON.stringify([REFUSED, REFUSED]));
+    expect(refused).toEqual(["defaulted", "member"]);
+    for (const n of refused) if (n !== "member") expect(reasons(a.r, n), n).toMatch(/stays async/);
   }, 60_000);
 
   // N4: registrations, and changes to a constant, that a name in the app's folder does not show.
@@ -447,14 +464,29 @@ export const others = query({ args: {}, handler: async (ctx) => { const identity
       { "claims.ts": `export const isBanned = (who: any) => who?.level > 3;\n` },
     );
     const found = a.r.findings.filter((f) => f.code === "identity-field").map((f) => `${f.severity} ${/^`(.*?)`/.exec(f.message)![1]}`);
-    expect(found.sort()).toEqual(["manual identity.emailVerified", "manual identity.tokenIdentifier", `manual identity["https://a.test/role"]`, "manual plan", "manual who.banned", "manual who.role", "manual who?.level", "manual who?.org", "review who!.nickname", "review who.email"]);
-    // Each says which claim to add, and how to read it; those of every token of Ember need no adding.
+    expect(found.sort()).toEqual(["manual identity.tokenIdentifier", `manual identity["https://a.test/role"]`, "manual plan", "manual who.banned", "manual who.role", "manual who?.level", "manual who?.org", "review who!.nickname"]);
+    // (migrate-claims.test.ts: those that Ember has with the same value are read there.)
+    expect(a.text).toContain("return who.claims?.email;");
+    expect(a.text).toContain("!identity.claims?.emailVerified");
+    // Each says which claim to add, and how to read it.
     const message = (start: string) => a.r.findings.find((f) => f.message.startsWith(`\`${start}\``))!.message;
     expect(message("who.banned")).toMatch(/always passes or always fails until this is done: add `banned` to what `ember\.claims` returns in ember\/auth\.config\.ts, then read it as `identity\.claims\?\.banned`.*refuse when it is missing/);
-    expect(message("who.email")).toMatch(/: use identity\.claims\?\.email$/);
-    expect(message("identity.emailVerified")).toMatch(/until this is done: read it as `identity\.claims\?\.emailVerified` \(Ember's tokens have it already\)$/);
+    expect(message("who!.nickname")).toMatch(/: use identity\.claims\?\.nickname$/);
     expect(message(`identity["https://a.test/role"]`)).toContain('read it as `identity.claims?.["https://a.test/role"]`');
     expect(message("identity.tokenIdentifier")).toMatch(/until this is done: use `\$\{identity\.issuer\}\|\$\{identity\.subject\}`$/);
+  }, 60_000);
+
+  it("a builder on many others is one of the same kind, however many", async () => {
+    const of = (base: string, i: number) => `customQuery(${base}, customCtx(async (ctx: QueryCtx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); return { s${i}: ${i} }; }))`;
+    const steps = Array.from({ length: 12 }, (_, i) => `const on${i} = ${i ? `b${i - 1}` : "query"};
+export const b${i} = ${of(`on${i}`, i)};
+export const f${i} = b${i}({ args: { id: v.id("docs") }, handler: async (ctx: any, args) => { const doc = await ctx.db.get(args.id); return [doc.body, ctx.s0, ctx.s${i}]; } });
+`);
+    const a = await app("stacked", `${HEAD}${steps.join("")}`);
+    const out = await compare(a, steps.map((_, i) => ({ fn: `f${i}`, kind: "query" })));
+    expect(holes(out)).toEqual({});
+    for (const [i] of steps.entries()) expect(out[`f${i}`]!.converted).toEqual([{ error: "denied" }, { value: ["secret", 0, i] }]);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
   }, 60_000);
 
   // Built from parts, most of which are in no list of the codemod: what is not one of its forms has to refuse by itself.
@@ -477,6 +509,7 @@ const twice = (f: any) => (...a: any[]) => f(...a);
 const wrapped = twice(async (ctx: any) => { ${SIGNED} return { role: 1 }; });
 const onlyRole = (ctx: any): { role: number } => ({ role: 1, ...rules(ctx) });
 const same = (ctx: any) => ctx;
+const known = (w: any) => !!w && w.email.includes("@");
 const install = (c: any) => { c.db = secured({ ...c }); };
 const tokenArgs = { token: v.string() };
 `;
@@ -508,7 +541,7 @@ const actionUser_${g} = async (ctx: ActionCtx) => { ${SIGNED} return { role: 1 }
       const x = alias ? "c" : often("ctx", ["(ctx as any)", `(ctx as unknown as ${type})`, "ctx!"], 0.15);
       const helper = () => pick(isAction ? ["actionUser", "actionUser", "actionUser", "requireUser", "holder.act", "changing", "overloaded", "wrapped"] : ["signedIn", "signedIn", "requireUser", "requireUser", "aliased", "holder.check", "holder.user", "changing", "overloaded", "wrapped"]);
       // Who is checked, and how.
-      const guard = pick(["check", "check", "check", "helper", "helper", "helper", "odd", "who", isAction ? "check" : "db", isAction ? "helper" : "db", "extra"] as const);
+      const guard = pick(["check", "check", "check", "helper", "helper", "helper", "odd", "claim", "claim", "who", isAction ? "check" : "db", isAction ? "helper" : "db", "extra"] as const);
       if (guard === "check") body.push(`if (!(await ${x}.auth.getUserIdentity())) throw new Error("denied");`);
       if (guard === "helper") body.push(pick([`await ${helper()}(${x});`, `const u = await ${helper()}(${x}); if (!u) throw new Error("denied");`]));
       if (guard === "odd")
@@ -528,6 +561,22 @@ const actionUser_${g} = async (ctx: ActionCtx) => { ${SIGNED} return { role: 1 }
             `const w = (await ${x}.auth.getUserIdentity()) ?? null; if (w === null) throw new Error("denied");`,
           ]),
         );
+      // What Ember's identity has under `claims`, moved there or refused.
+      const ask = `await ${x}.auth.getUserIdentity()`;
+      if (guard === "claim")
+        body.push(
+          pick([
+            `const w = ${ask}; if (!w?.email) throw new Error("denied");`,
+            `const w = ${ask}; if (!w || w.name !== "Ana") throw new Error("denied");`,
+            `if ((${ask})?.emailVerified !== true) throw new Error("denied");`,
+            `const { email, name: n = "" } = (${ask}) ?? ({} as any); if (!email || !n) throw new Error("denied");`,
+            `const w: any = ${ask}; if (!known(w)) throw new Error("denied");`,
+            `let w: any = ${ask}; w = w ?? { email: "" }; if (!w.email) throw new Error("denied");`,
+            `const w: any = ${ask}; if (!w || Object.keys(w).includes("email") === false) throw new Error("denied");`,
+            `const w: any = (${ask}) ?? null; if (!w?.["email"]) throw new Error("denied");`,
+            `const w: any = ${ask}; if (!w?.phoneNumber) throw new Error("denied");`,
+          ]),
+        );
       const form = pick(["ctx", "ctx", "ctx", "ctxNamed", "inline", "inline", "inline", "inlineNamed", "method", "identity", "appCtx"] as const);
       const viaCtx = form === "ctx" || form === "ctxNamed" || form === "appCtx";
       const extra = guard === "extra";
@@ -537,7 +586,7 @@ const actionUser_${g} = async (ctx: ActionCtx) => { ${SIGNED} return { role: 1 }
       const role = rnd() < 0.5;
       const who = guard === "who" || rnd() < 0.3;
       const secret = guard === "db";
-      const fields = [...(role ? [often("role: 1", [`"role": 1`, `["role"]: 1`], 0.1)] : []), ...(who ? [`who: (await ${x}.auth.getUserIdentity())?.subject`] : []), ...(token && rnd() < 0.5 ? [pick(["tok: args.token", "...args", "tok: whoOf({ who: args })"])] : []), ...(rnd() < 0.15 ? ["...ctx"] : [])];
+      const fields = [...(role ? [often("role: 1", [`"role": 1`, `["role"]: 1`], 0.1)] : []), ...(who ? [`who: (await ${x}.auth.getUserIdentity())?.${often("subject", ["email", "name"], 0.3)}`] : []), ...(token && rnd() < 0.5 ? [pick(["tok: args.token", "...args", "tok: whoOf({ who: args })"])] : []), ...(rnd() < 0.15 ? ["...ctx"] : [])];
       let added = `{ ${fields.join(", ")} }`;
       const later: string[] = [];
       if (secret) {
@@ -893,11 +942,11 @@ export const named = internalQuery({ args: {}, handler: shared });
       expect(a.r.findings.some((f) => f.severity === "manual" && f.code === "async-handler" && f.message.includes("plainQ"))).toBe(true);
     };
     kept(plain, await compare(plain, calls));
-    // The same with a builder: it refuses.
+    // The same with a builder: it takes the copy where there is one it can name, else it refuses. It never lets through.
     const built = await app(`route-built-${name}`, `${source}export const authed = customQuery(query, customCtx(requireUser));\nexport const builtQ = authed({ args: { id: v.id("docs") }, handler: async () => "secret" });\n`, files);
     const again = await compare(built, [...calls, { fn: "builtQ", kind: "query" }]);
     kept(built, again);
-    expect(again.builtQ!.converted).toEqual([REFUSED, REFUSED]);
+    expect(again.builtQ!.converted).toEqual(name === "held" ? [{ error: "denied" }, { value: "secret" }] : [REFUSED, REFUSED]);
   }, 60_000);
 
   it("a trigger registered through a module taken whole, behind a barrel, refuses", async () => {

@@ -5,8 +5,8 @@
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
-import { claimAdvice, claimRead, isTested, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, freshName, functionsBehind, helperArgs, isBuilder, planBuilder } from "./builders.ts";
+import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
+import { addedCtxType, extraOf, freshName, functionsBehind, helperArgs, innerReads, isBuilder, isFactory, isHeldCtx, isHeldObject, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
 export interface ErrorSite {
@@ -133,6 +133,8 @@ export class FileRewriter {
       else if (ts.isNewExpression(n)) this.newExpr(n);
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
+      else if (isFnNode(n)) this.hookType(n);
+      else if (ts.isObjectLiteralExpression(n) && isHeldObject(this.a, n)) for (const p of n.properties) if (ts.isPropertyAssignment(p) && p.name.getText(this.sf) === "args") this.writeOutArgs(p.initializer);
       this.identity(n);
       ts.forEachChild(n, visit);
     };
@@ -194,7 +196,9 @@ export class FileRewriter {
       this.find(n, "info", "cron-shard", 'crons run in a shard in Ember: they were pinned to "global:main" (change it per cron with { shard })');
     }
     if (imp && CUSTOM_BUILDERS.has(imp.name)) this.customBuilder(n, imp.name);
+    else if (isFactory(this.a, n.expression)) this.definition(n);
     else this.wrappedBuilder(n);
+    this.customHelper(n, imp?.name);
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) this.cronCall(n, callee);
   }
 
@@ -346,6 +350,16 @@ export class FileRewriter {
   private typeRef(n: ts.TypeReferenceNode): void {
     const name = n.typeName.getText(this.sf);
     const arg = n.typeArguments?.[0];
+    const table2 = n.typeArguments?.[1];
+    // `NamedTableInfo<DM, "t">` is `DM["t"]` in Convex too.
+    if (arg && table2 && ts.isIdentifier(n.typeName) && this.a.importOf(n.typeName)?.name === "NamedTableInfo" && this.a.importOf(n.typeName)?.module === "convex/server") {
+      const open = ts.isTypeReferenceNode(arg) ? "" : "(";
+      this.e.replace(n.getStart(this.sf), arg.getStart(this.sf), open);
+      this.e.replace(arg.end, table2.getStart(this.sf), `${open && ")"}[`);
+      this.e.replace(table2.end, n.end, "]");
+      this.count("NamedTableInfo<DM, T> → DM[T]");
+      return;
+    }
     if (!arg || !ts.isLiteralTypeNode(arg) || !ts.isStringLiteral(arg.literal)) return;
     const table = arg.literal.text;
     if ((name === "Id" || name === "GenericId") && table === "_storage") {
@@ -367,8 +381,24 @@ export class FileRewriter {
   /** `identity.email` on `ctx.auth.getUserIdentity()`: Ember's Identity keeps profile fields in `claims`. */
   private identity(n: ts.Node): void {
     const u = usesOfIdentities(this.a).get(n);
-    if (u?.field !== undefined) this.identityField(n, u.field, !!u.tested);
+    if (u && movesClaim(this.a, u)) this.moveClaim(n);
+    else if (u?.field !== undefined) this.identityField(n, u.field, !!u.tested);
     else if (ts.isPropertyAccessExpression(n)) this.identityParam(n);
+  }
+  /** `who.email` → `who.claims?.email`; the claims of a pattern move together. */
+  private moveClaim(n: ts.Node): void {
+    this.count("identity claims → identity.claims");
+    if (ts.isPropertyAccessExpression(n)) return this.e.replace(n.expression.end, n.name.getStart(this.sf), `${n.questionDotToken ? "?." : "."}claims?.`);
+    if (ts.isElementAccessExpression(n)) return this.e.replace(n.expression.end, n.argumentExpression.getStart(this.sf), `${n.questionDotToken ? "?." : "."}claims?.[`);
+    const all = (n.parent as ts.ObjectBindingPattern).elements.filter((x) => {
+      const u = usesOfIdentities(this.a).get(x);
+      return !!u && movesClaim(this.a, u);
+    });
+    const [first] = all;
+    if (n === first) return this.e.replace(n.getStart(this.sf), n.end, `claims: { ${all.map((x) => this.text(x)).join(", ")} } = {}`);
+    // (Its comma goes too: one is before it.)
+    const list = (n.parent as ts.ObjectBindingPattern).elements;
+    this.e.replace(list[list.indexOf(n as ts.BindingElement) - 1]!.end, n.end, "");
   }
   /** The same, on a parameter typed `UserIdentity`. */
   private identityParam(n: ts.PropertyAccessExpression): void {
@@ -418,8 +448,8 @@ export class FileRewriter {
   // ---------------------------------------------------------------------------------------- convex-helpers
 
   /**
-   * customQuery(base, customCtx(fn)) → base.use(...); customMutation(base, customCtx(triggers.wrapDB)) → base; one that
-   * does not convert whole → base.use(notMigrated("name")), which refuses every call (builders.ts).
+   * customQuery(base, customCtx(fn)) → base.use(...); customMutation(base, customCtx(triggers.wrapDB)) → base; one held
+   * by a constant is called through it (`X.input(ctx, args)`); one that does not convert whole → base.use(notMigrated("name")), which refuses every call (builders.ts).
    */
   private customBuilder(n: ts.CallExpression, which: string): void {
     const sf = this.sf;
@@ -433,36 +463,125 @@ export class FileRewriter {
     const base = n.arguments[0]!;
     // A name, a member or a call takes `.use` as it is; the rest needs parentheses.
     const open = isPlain(base) ? "" : "(";
-    const close = open && ")";
-    this.e.replace(n.getStart(sf), base.getStart(sf), open);
+    // (One that is a function of what each definition passes gets nothing from what is built on it.)
+    const close = `${open && ")"}${isFactory(this.a, base) ? "({})" : ""}`;
+    const extra = plan.form === "base" || !plan.takes.extra ? undefined : freshName(this.a, "extra", [plan.form === "ctx" ? (plan.name ?? plan.fn) : (plan.custom.name ?? plan.custom.input)]);
+    this.e.replace(n.getStart(sf), base.getStart(sf), `${extra && plan.form !== "base" ? `(${extra}: ${this.extraType(plan)}) => ` : ""}${open}`);
     if (plan.form === "base") {
       this.e.replace(base.end, n.end, close);
+      if (plan.of === "NoOp") return this.count("custom builders with NoOp → builder");
       this.count("customMutation(…, triggers.wrapDB) → builder (triggers are native)");
       this.find(n, "review", "trigger-builder", "customMutation(…, customCtx(triggers.wrapDB)) became the builder it is made from: Ember fires triggers on the writes of every mutation, also of those built without it, and not on a write that changes nothing (`ctx.db.patch(id, {})`): check that no trigger is there to refuse one of these");
       return;
     }
     // The wrapper's own names hide none that the function uses from outside (`ctx` or `args` of a function around it).
-    const moved = plan.form === "ctx" ? [plan.fn] : [plan.input.initializer];
+    const held = plan.form === "ctx" ? plan.name : plan.custom.name;
+    const moved = [held ?? (plan.form === "ctx" ? plan.fn : plan.custom.input)];
     const ctx = freshName(this.a, "ctx", moved);
     if (plan.form === "ctx") {
-      this.e.replace(base.end, plan.fn.getStart(sf), `${close}${isAction ? `.use(async (${ctx}) => ({ /* added to the incoming ctx */ ctx: await (` : `.use((${ctx}) => ({ /* added to the incoming ctx */ ctx: (`}`);
-      this.e.replace(plan.fn.end, n.end, `)(${ctx}) }))`);
+      const fn = held ?? plan.fn;
+      this.e.replace(base.end, fn.getStart(sf), `${close}${isAction ? `.use(async (${ctx}) => ({ /* added to the incoming ctx */ ctx: await (` : `.use((${ctx}) => ({ /* added to the incoming ctx */ ctx: (`}`);
+      this.e.replace(fn.end, n.end, `)(${ctx}${extra ? `, ${extra}` : ""}) }))`);
       this.count(`${which}(customCtx) → .use()`);
       this.find(n, "review", "custom-ctx", `${which}(…, customCtx(fn)) became \`.use((ctx) => ({ ctx: fn(ctx) }))\` (docs/design/dx.md §3.8): \`.use()\` adds the returned \`ctx\` fields to the incoming ctx (\`{ ...ctx, ...added }\`, like customCtx), so \`ctx.db\`/\`ctx.auth\` stay; check that \`fn\` does not rely on anything else of convex-helpers`);
       return;
     }
-    const { object: m, input, only } = plan;
+    const { custom, does, takes } = plan;
+    const { object: m, input } = custom;
+    const only = held && plan.only ? `${this.text(held)}.args` : plan.only;
     const args = freshName(this.a, "args", moved, typeof only === "string" ? [only] : []);
     // Those it declares, as convex-helpers picks them: the others are the function's own, which a caller chooses.
     const k = only === "k" ? "name" : "k";
     const declares = typeof only === "string" ? `Object.hasOwn(${only}, ${k})` : `${JSON.stringify(only)}.includes(k)`;
     const given = !only ? args : only.length === 0 ? `{} as typeof ${args}` : `Object.fromEntries(Object.entries(${args}).filter(([${k}]) => ${declares})) as typeof ${args}`;
-    for (const p of m.properties) if (ts.isPropertyAssignment(p) && p !== input) this.writeOutArgs(p.initializer);
-    this.e.replace(base.end, m.getStart(sf), `${close}.use(`);
-    this.e.replace(input.getStart(sf), input.initializer.getStart(sf), isAction ? `handler: async (${ctx}, ${args}) => ({ ctx: (await (` : `handler: (${ctx}, ${args}) => ({ ctx: (`);
-    this.e.insert(input.initializer.end, isAction ? `)(${ctx}, ${given})).ctx })` : `)(${ctx}, ${given}).ctx })`);
+    // `onSuccess` gets the ctx `input` got, and the answer.
+    const added = freshName(this.a, "added", moved);
+    const names: Record<string, string> = { ctx: ctx === "ctx" ? "ctx" : `ctx: ${ctx}`, args: args === "args" ? "args" : `args: ${args}`, result: "result" };
+    const told = takes.onSuccess.length ? `{ ${takes.onSuccess.map((x) => names[x]).join(", ")} }` : "";
+    const [before, after] = does.onSuccess
+      ? [`{ const ${added} = ${isAction ? "await " : ""}`, `; return { ctx: ${added}.ctx, onSuccess: (${told.includes("result") ? "_ctx, result" : ""}) => ${added}.onSuccess?.(${told}) }; }`]
+      : isAction ? ["({ ctx: (await ", ").ctx })"] : ["({ ctx: ", ".ctx })"];
+    const isAsked = takes.input > 1 || (does.onSuccess && takes.onSuccess.includes("args"));
+    const params = isAsked ? `${ctx}, ${args}` : takes.input || takes.onSuccess.includes("ctx") ? ctx : "";
+    const start = `handler: ${isAction ? "async " : ""}(${params}) => ${before}`;
+    const end = `(${[ctx, given, extra].slice(0, takes.input).join(", ")})${after}`;
+    if (held) {
+      const name = this.text(held);
+      this.e.replace(base.end, held.getStart(sf), `${close}.use({ ${custom.args ? `args: ${name}.args, ` : ""}${start}`);
+      this.e.replace(held.end, n.end, `.input${end} })`);
+    } else {
+      if (custom.args) this.writeOutArgs(custom.args);
+      this.e.replace(base.end, m.getStart(sf), `${close}.use(`);
+      if (ts.isCallExpression(skipOuter(n.arguments[1]!))) this.e.replace(m.end, n.end, ")");
+      if (ts.isPropertyAssignment(input)) {
+        this.e.replace(input.getStart(sf), input.initializer.getStart(sf), `${start}(`);
+        this.e.insert(input.initializer.end, `)${end}`);
+      } else if (ts.isMethodDeclaration(input)) {
+        this.e.insert(input.getStart(sf), `${start}({ `);
+        this.e.insert(input.end, ` }).input${end}`);
+      } else this.e.replace(input.getStart(sf), input.end, `${start}${input.name.text}${end}`);
+    }
     this.count(`${which}({ args, input }) → .use({ args, handler })`);
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
+  }
+
+  /** The type of what a definition passes, as the function says it. */
+  private extraType(plan: Extract<BuilderPlan, { form: "ctx" | "object" }>): string {
+    const at = plan.takes.input - 1;
+    if (plan.form === "ctx" && ts.isIdentifier(skipOuter(plan.fn)) && !plan.name) return `Parameters<typeof ${this.text(skipOuter(plan.fn))}>[${at}]`;
+    if (plan.form === "ctx" && plan.name) return `Parameters<typeof ${this.text(plan.name)}>[${at}]`;
+    if (plan.form === "object" && plan.custom.name) return `Parameters<typeof ${this.text(plan.custom.name)}.input>[${at}]`;
+    const input = plan.form === "object" ? plan.custom.input : undefined;
+    const by = input && (ts.isShorthandPropertyAssignment(input) ? input.name : ts.isPropertyAssignment(input) ? skipOuter(input.initializer) : undefined);
+    if (by && ts.isIdentifier(by)) return `Parameters<typeof ${by.text}>[${at}]`;
+    const { type } = plan.takes.extra!;
+    return type ? this.text(type) : "Record<string, unknown>";
+  }
+  /** `forRole({ role: "admin", args, handler })` → `forRole({ role: "admin" })({ args, handler })`. */
+  private definition(n: ts.CallExpression): void {
+    const moved = extraOf(this.a, n);
+    if (!moved) return;
+    this.e.insert(n.expression.end, moved.length ? `({ ${moved.map((p) => this.text(p)).join(", ")} })` : "({})");
+    this.count("what a definition passes to its builder → builder({ … })");
+    if (!moved.length) return;
+    const all = (skipOuter(n.arguments[0]!) as ts.ObjectLiteralExpression).properties;
+    const isMoved = (p: ts.ObjectLiteralElementLike) => (moved as readonly ts.ObjectLiteralElementLike[]).includes(p);
+    const last = all.findLastIndex((p) => !isMoved(p));
+    all.forEach((p, i) => void (i < last && isMoved(p) && this.e.delete(p.getStart(this.sf), all[i + 1]!.getStart(this.sf))));
+    if (last < all.length - 1) this.e.delete(last < 0 ? all[0]!.getStart(this.sf) : all[last]!.end, all.at(-1)!.end);
+  }
+
+  /** What the app has besides the builders: `const signedIn = customCtx(fn)` → `const signedIn = fn`, `triggers.wrapDB(ctx)` → `ctx`. */
+  private customHelper(n: ts.CallExpression, name: string | undefined): void {
+    const arg = n.arguments[0];
+    if (!arg) return;
+    const isHeld = name === "customCtx" ? isHeldCtx(this.a, n) : name === "customCtxAndArgs" && ts.isObjectLiteralExpression(skipOuter(arg)) && isHeldObject(this.a, skipOuter(arg) as ts.ObjectLiteralExpression);
+    if (!isHeld && !this.a.isWrapDB(n)) return;
+    const open = !isHeld && ts.isObjectLiteralExpression(skipOuter(arg)) ? "(" : "";
+    this.e.replace(n.getStart(this.sf), arg.getStart(this.sf), open);
+    this.e.replace(arg.end, n.end, open && ")");
+    if (!isHeld) return this.count("triggers.wrapDB(ctx) → ctx (triggers are native)");
+    // (Its parameters had their types from the call: they are written out, as loose as convex-helpers' own.)
+    const x = skipOuter(arg);
+    const input = ts.isObjectLiteralExpression(x) ? x.properties.find((p) => p.name?.getText(this.sf) === "input") : x;
+    const fn = input && (ts.isPropertyAssignment(input) ? skipOuter(input.initializer) : input);
+    if (fn && isFnNode(fn)) fn.parameters.forEach((p, i) => void (p.type || p.initializer || this.typed(p, i ? "any" : "Record<string, any>")));
+  }
+  /** `x => …`, `(x) => …` → `(x: type) => …`. */
+  private typed(p: ts.ParameterDeclaration, type: string): void {
+    const fn = p.parent;
+    const bare = ts.isArrowFunction(fn) && fn.parameters.length === 1 && this.sf.text[p.end] !== ")" && !/^\s*,?\s*\)/.test(this.sf.text.slice(p.end));
+    if (bare) this.e.insert(p.getStart(this.sf), "(");
+    this.e.insert(p.end, `: ${type}${bare ? ")" : ""}`);
+  }
+  /** `({ ctx, result }) => …`, an `onSuccess` convex-helpers' types described: they are written out. */
+  private hookType(fn: FnNode): void {
+    const kind = this.a.hookKinds.get(fn);
+    const p = fn.parameters[0];
+    if (!kind || !p || p.type || !ts.isObjectBindingPattern(p.name)) return;
+    const ctx = `${kind[0]!.toUpperCase()}${kind.slice(1)}Ctx`;
+    if (!this.importsName(ctx)) this.addImport(`${this.prefix}_generated/server`, ctx, true);
+    this.e.insert(p.name.end, `: { ctx: ${ctx}; args: Record<string, unknown>; result: unknown }`);
   }
 
   /** `counted(mutation)`, a function of the app that gives a builder back (wrapped.ts) → `mutation.use(notMigrated("name"))`. */
@@ -565,7 +684,8 @@ export class FileRewriter {
     const kind = isWrapped ? base && this.a.builderKind(base) : /(Query|Action)$/.exec(which)?.[1]?.toLowerCase();
     const own = keep ? "" : this.serverName(kind === "query" ? "queryGeneric" : kind === "action" ? "actionGeneric" : "mutationGeneric");
     const call = `${refuse}${added ? `<${added}>` : ""}(${JSON.stringify(builder)})`;
-    const at = keep ? (isPlain(base) ? [[base.getStart(sf), base.end] as const] : ["(", [base.getStart(sf), base.end] as const, ")"]) : [own];
+    const nothing = keep && isFactory(this.a, base) ? ["({})"] : [];
+    const at = keep ? (isPlain(base) ? [[base.getStart(sf), base.end] as const, ...nothing] : ["(", [base.getStart(sf), base.end] as const, ")", ...nothing]) : [own];
     this.e.rearrange(n.getStart(sf), n.end, args ? [...at, ".use({ args: ", [args.getStart(sf), args.end], `, handler: ${call} })`] : [...at, `.use(${call})`]);
 
     let stmt: ts.Node = n;
@@ -623,6 +743,29 @@ export class FileRewriter {
       this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = `);
       this.e.replace(fnExpr.end, stmt.end, ";");
       const fn = fnExpr as FnNode;
+      // In Convex a builder may add to the `ctx` of its triggers. Here they run for every write: what is not there must not pass for `undefined`.
+      const reads = triggerReads(this.a, fn).filter((x) => x !== "ctx");
+      const missing = reads.filter((x) => x !== "innerDb");
+      const inner = innerReads(this.a, fn);
+      const writes = !inner || missing.length !== reads.length;
+      for (const n of inner ?? []) {
+        if (this.e.consumed(n.getStart(sf), n.end)) continue;
+        if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(sf), "db: ");
+        else this.e.replace(n.getStart(sf), n.end, "db");
+      }
+      if (inner?.length) this.count("ctx.innerDb (a read, in a trigger) → ctx.db");
+      if ((missing.length || writes) && fn.body) {
+        const names = missing.map((x) => `ctx.${x}`).join(", ");
+        const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : [])].join(", and ");
+        const refuse = `throw new Error(${JSON.stringify(`the trigger on ${r.table} is not migrated yet: ${why}`)});`;
+        if (ts.isBlock(fn.body)) this.e.insert(fn.body.getStart(sf) + 1, ` ${refuse}`);
+        else {
+          this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
+          this.e.insert(fn.body.end, "; }");
+        }
+        if (writes) this.find(fn, "manual", "trigger", `the trigger on ${r.table} may write through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and check that the triggers this write runs may run`);
+        if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${r.table} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
+      }
       const types = ["TriggerCtx", `Change<${JSON.stringify(r.table)}>`];
       fn.parameters.slice(0, 2).forEach((p, i) => {
         const t = types[i]!;

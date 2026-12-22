@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { Analysis, type Finding } from "./analyze.ts";
+import { replacedClaims } from "./identity.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
@@ -73,6 +74,8 @@ export interface MigrateResult {
   crons: CronReport[];
   /** The manual items grouped by root cause (roots.ts; reporting only, what `--json` writes). */
   roots: RootReport;
+  /** How much of the ceiling for reading who calls what was used (`WORK` in records.ts; past it, callers are unknown). */
+  followed: number;
 }
 
 const CODE = /\.(ts|tsx|mts|js|mjs|jsx)$/;
@@ -159,6 +162,9 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const program = ts.createProgram([...abs.keys(), ...others], compilerOptions(src));
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
   const a = new Analysis(program, new Set(abs.keys()), rel);
+  // (One that is there already: the app was converted before, and its auth ported.)
+  const auth = join(outDir, "auth.config.ts");
+  if (outDir !== src && existsSync(auth)) a.replacedClaims = new Set(replacedClaims(readFileSync(auth, "utf8")));
   a.run();
 
   const taken = new Set(all.map((f) => f.replace(CODE, "")));
@@ -274,6 +280,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     libraries,
     crons,
     roots: rootReport(a, findings),
+    followed: a.followed,
   };
   return { ...result, report: renderReport(result, options) };
 }

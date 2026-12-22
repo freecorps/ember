@@ -28,6 +28,8 @@ export class Callers {
   private readonly guarded: ReadonlySet<FnNode>;
   /** The functions a query or a mutation is registered with, and the calls that do. (An action builder's own: `guarded`.) */
   private readonly registered = new Map<FnNode, Set<ts.Node>>();
+  /** Those that are the function of a customization of convex-helpers. */
+  private readonly inputs = new Set<FnNode>();
   /** The uses of each function, class or object of the app. */
   readonly references: References;
   /** Where each function is called. */
@@ -46,7 +48,9 @@ export class Callers {
     this.references = a.references;
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(sf));
     for (const sf of app) this.register(sf, guarded);
-    this.records = new Records(a, this.references, (call, i, path) => this.runs(call, i, path));
+    // (What an `input` returns as `onSuccess` runs where it does.)
+    const isHook = (fn: FnNode, at: ts.Node, path: readonly unknown[]) => path.length === 1 && path[0] === "onSuccess" && this.inputs.has(fn) && this.registers(at, fn);
+    this.records = new Records(a, this.references, (call, i, path) => this.runs(call, i, path), isHook);
     const visit = (n: ts.Node): void => {
       if (isFnNode(n)) this.units.add(this.unitOf(n) ?? n);
       else if (ts.isClassLike(n)) this.units.add(n);
@@ -124,28 +128,35 @@ export class Callers {
    * The kind of a builder, when it is certain: Convex's own, one of convex-helpers made from one, a `const` that is one,
    * or a function of the app that only returns such. (`let`, a conditional or a table may hold an action's.)
    */
-  private kindOf(e: ts.Expression, depth = 0): BuilderKind | undefined {
-    if (depth > 8) return undefined;
+  private kindOf(e: ts.Expression): BuilderKind | undefined {
+    if (!this.kinds.has(e)) {
+      this.kinds.set(e, undefined);
+      this.kinds.set(e, this.readKind(e));
+    }
+    return this.kinds.get(e);
+  }
+  private readonly kinds = new Map<ts.Expression, BuilderKind | undefined>();
+  private readKind(e: ts.Expression): BuilderKind | undefined {
     const x = skipOuter(e);
     const r = this.a.exportOf(x);
     if (r && isServer(r.module)) return Object.hasOwn(BUILDERS, r.name) ? BUILDERS[r.name] : undefined;
     if (ts.isCallExpression(x)) {
       const callee = skipOuter(x.expression);
       const h = this.a.importOf(callee);
-      if (h && CUSTOM_BUILDERS.has(h.name) && !h.module.startsWith(".")) return x.arguments[0] && this.kindOf(x.arguments[0], depth + 1);
+      if (h && CUSTOM_BUILDERS.has(h.name) && !h.module.startsWith(".")) return x.arguments[0] && this.kindOf(x.arguments[0]);
       // (An app that was converted: `query.use(...)`.)
-      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") return this.kindOf(callee.expression, depth + 1);
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") return this.kindOf(callee.expression);
       const wrapped = this.a.wrapped.baseOf(x, (y) => this.a.builderKind(y));
-      if (wrapped) return this.kindOf(wrapped.base, depth + 1);
+      if (wrapped) return this.kindOf(wrapped.base);
       const f = this.a.functionOf(callee);
-      const kinds = f ? this.a.returnsOf(f).map((y) => y && this.kindOf(y, depth + 1)) : [];
+      const kinds = f ? this.a.returnsOf(f).map((y) => y && this.kindOf(y)) : [];
       return kinds.length && kinds.every((k) => k && k === kinds[0]) ? kinds[0]! : undefined;
     }
     // (In the app's own wrapper: an action's, when one of those it is given is.)
-    const given = this.a.wrapped.given(e)?.map((y) => this.kindOf(y, depth + 1));
+    const given = this.a.wrapped.given(e)?.map((y) => this.kindOf(y));
     if (given?.length) return given.every((k) => k) ? (given.find((k) => k === "action") ?? given[0]) : undefined;
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
-    return init && this.kindOf(init, depth + 1);
+    return init && this.kindOf(init);
   }
   /** Whether a call makes a builder itself: convex-helpers' own, or `.use()`. */
   private isMade(n: ts.CallExpression): boolean {
@@ -165,8 +176,10 @@ export class Callers {
         else if (own && this.isMade(n)) {
           // `customQuery(query, …)`, `query.use(…)` (not a factory of the app: what it does with an argument is its own)
           const mw = n.arguments.at(-1);
-          const fn = mw && (this.a.middlewareOf(mw) ?? this.a.functionOf(mw) ?? this.a.handlerOf(n));
+          const input = mw && this.a.middlewareOf(mw);
+          const fn = input ?? (mw && (this.a.functionOf(mw) ?? this.a.handlerOf(n)));
           if (fn && (own !== "action" || guarded.has(fn))) add(fn, n);
+          if (input) this.inputs.add(input);
         } else {
           if (this.registersTrigger(n)) add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
           // (Ember's own, in an app that was converted: `defineTriggers({ … })`.)
@@ -188,11 +201,7 @@ export class Callers {
   /** `triggers.register(table, fn)` of convex-helpers, wherever it is written: `fn` runs in the mutation that writes. */
   private registersTrigger(call: ts.CallExpression): boolean {
     const callee = skipOuter(call.expression);
-    const on = ts.isPropertyAccessExpression(callee) && callee.name.text === "register" ? skipOuter(callee.expression) : undefined;
-    const init = on && ts.isIdentifier(on) ? this.a.constInit(on) : undefined;
-    const made = init && skipOuter(init);
-    const of = made && ts.isNewExpression(made) ? this.a.exportOf(made.expression) : undefined;
-    return of?.name === "Triggers" && of.module === "convex-helpers/server/triggers";
+    return ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && !!this.a.triggersOf(callee.expression);
   }
   /** Whether what is at `path` in an argument is a function that `call` runs in a query or a mutation. */
   private runs(call: ts.CallExpression, i: number, path: readonly unknown[]): boolean {

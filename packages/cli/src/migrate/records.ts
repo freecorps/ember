@@ -56,10 +56,13 @@ export class Records {
   private readonly ids = new Map<ts.Node, number>();
   private written: ReadonlySet<string> | undefined;
 
-  constructor(a: Analysis, references: References, runs: Records["runs"]) {
+  /** Whether what `fn` returns at a path goes, by its use at `at`, to what runs it in a query or a mutation: `onSuccess`. */
+  readonly isHook: (fn: FnNode, at: ts.Node, path: readonly unknown[]) => boolean;
+  constructor(a: Analysis, references: References, runs: Records["runs"], isHook: Records["isHook"] = () => false) {
     this.a = a;
     this.references = references;
     this.runs = runs;
+    this.isHook = isHook;
   }
 
   idOf(n: ts.Node): number {
@@ -457,6 +460,10 @@ class Walk {
     const callee = skipOuter(call.expression);
     if (i < 0 || call.arguments.slice(0, i).some(ts.isSpreadElement)) return this.lost(x);
     if (this.runs(call, i, path)) return undefined;
+    // (convex-helpers' own: `customCtxAndArgs(x)` is `x`, `customCtx(fn)` calls `fn` in an `input` of its own.)
+    const helper = i === 0 ? this.a.exportOf(callee) : undefined;
+    if (helper?.module === "convex-helpers/server/customFunctions" && helper.name === "customCtxAndArgs") return this.follow(call, path);
+    if (helper?.module === "convex-helpers/server/customFunctions" && helper.name === "customCtx" && !path.length) return this.follow(call, ["input"]);
     const of = objectStatic(call);
     if (of && i === 0) {
       if (of === "keys") return undefined;
@@ -505,7 +512,7 @@ class Walk {
       for (const e of this.r.ends(fn)) {
         const p = e.at.parent;
         if (e.call && ts.isCallExpression(p) && p.expression === e.at) this.follow(p, path);
-        else this.lost(x);
+        else if (e.call || !this.r.isHook(fn, e.at, path)) this.lost(x);
       }
     });
   }

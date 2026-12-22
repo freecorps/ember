@@ -133,6 +133,8 @@ const promiseStatic = (e: ts.Expression): string | undefined => {
   const c = skipOuter(e.expression);
   return ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression) && c.expression.text === "Promise" ? c.name.text : undefined;
 };
+/** Whether `n` is written in `of`. */
+const isInside = (n: ts.Node, of: ts.Node): boolean => n === of || (!!n.parent && isInside(n.parent, of));
 export const promiseReturn = (fn: FnNode) => !!fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText()) && fn.type.typeArguments?.length === 1;
 
 /** Visits the nodes of a function's own code, its body and the defaults of its parameters: nested functions are not entered. */
@@ -303,6 +305,9 @@ export class Analysis {
   readonly files: ReadonlySet<string>;
   readonly rel: (file: string) => string;
 
+  /** The claims of the user's row that the app's own `ember.claims` returns (identity.ts). */
+  replacedClaims: ReadonlySet<string> = new Set();
+
   constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string) {
     this.program = program;
     this.files = files;
@@ -418,24 +423,32 @@ export class Analysis {
   }
 
   /** query / mutation / action when `e` is a function builder (the `_generated/server` ones, generic, or custom). */
-  builderKind(e: ts.Expression, depth = 0): BuilderKind | undefined {
-    if (depth > 8) return undefined;
+  builderKind(e: ts.Expression): BuilderKind | undefined {
     e = skipOuter(e);
+    // (Kept, not bounded by a depth: past a bound, the handlers of a builder on many others would stay as they are, unsaid.)
+    if (!this.kinds.has(e)) {
+      this.kinds.set(e, undefined);
+      this.kinds.set(e, this.readKind(e));
+    }
+    return this.kinds.get(e);
+  }
+  private readonly kinds = new Map<ts.Expression, BuilderKind | undefined>();
+  private readKind(e: ts.Expression): BuilderKind | undefined {
     const imp = this.importOf(e);
     if (imp && (/(^|\/)_generated\/server(\.js)?$/.test(imp.module) || imp.module === "convex/server")) return BUILDERS[imp.name];
     if (ts.isCallExpression(e)) {
       const callee = this.importOf(e.expression)?.name ?? (ts.isIdentifier(e.expression) ? e.expression.text : undefined);
-      if (callee && CUSTOM_BUILDERS.has(callee) && e.arguments[0]) return this.builderKind(e.arguments[0], depth + 1);
-      const wrapped = this.wrapped.baseOf(e, (x) => this.builderKind(x, depth + 1));
-      if (wrapped) return this.builderKind(wrapped.base, depth + 1);
+      if (callee && CUSTOM_BUILDERS.has(callee) && e.arguments[0]) return this.builderKind(e.arguments[0]);
+      const wrapped = this.wrapped.baseOf(e, (x) => this.builderKind(x));
+      if (wrapped) return this.builderKind(wrapped.base);
       // A function of the app that only returns builders of one kind: `withRole("admin")({ … })`.
       const f = this.functionOf(e.expression);
-      const kinds = f ? this.returnsOf(f).map((r) => (r ? this.builderKind(r, depth + 1) : undefined)) : [];
+      const kinds = f ? this.returnsOf(f).map((r) => (r ? this.builderKind(r) : undefined)) : [];
       return kinds.length && kinds.every((k) => k === kinds[0]) ? kinds[0] : undefined;
     }
     if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
       const d = this.declOf(ts.isPropertyAccessExpression(e) ? e.name : e);
-      if (d && ts.isVariableDeclaration(d) && d.initializer && this.inProject(d)) return this.builderKind(d.initializer, depth + 1);
+      if (d && ts.isVariableDeclaration(d) && d.initializer && this.inProject(d)) return this.builderKind(d.initializer);
     }
     return undefined;
   }
@@ -551,9 +564,21 @@ export class Analysis {
         if (el.dotDotDotToken) continue;
         const prop = el.propertyName ?? el.name;
         if (!ts.isIdentifier(prop) && !ts.isStringLiteral(prop)) continue;
-        this.bind(el.name, [...path, prop.text]);
+        this.bind(el.name, this.member(path, prop.text, el));
       }
     }
+  }
+  /**
+   * The path of a member of a ctx. A trigger of convex-helpers has its database twice, `ctx.innerDb` being the one that fires no
+   * triggers: they read the same.
+   */
+  private member(path: string[], name: string, at: ts.Node): string[] {
+    return [...path, name === "innerDb" && path.length === 1 && this.inTrigger(at) ? "db" : name];
+  }
+  /** Whether code is written in a function registered on a `Triggers`. */
+  private inTrigger(n: ts.Node | undefined): boolean {
+    for (; n; n = n.parent) if (isFnNode(n) && this.candidates.get(n)?.role === "trigger") return true;
+    return false;
   }
 
   /** The ctx path an expression stands for (`ctx.db` → ["ctx", "db"]), or undefined. */
@@ -565,17 +590,52 @@ export class Analysis {
     }
     if (ts.isPropertyAccessExpression(e)) {
       const p = this.ctxPath(e.expression);
-      return p ? [...p, e.name.text] : undefined;
+      return p ? this.member(p, e.name.text, e) : undefined;
     }
-    return undefined;
+    // `triggers.wrapDB(ctx)` becomes `ctx`: Ember fires triggers on every write.
+    return ts.isCallExpression(e) && this.isWrapDB(e) ? this.ctxPath(e.arguments[0]!) : undefined;
+  }
+  /** The `Triggers` of convex-helpers a name holds. */
+  triggersOf(e: ts.Expression): ts.VariableDeclaration | undefined {
+    const x = skipOuter(e);
+    const init = ts.isIdentifier(x) ? this.constInit(x) : undefined;
+    const made = init && skipOuter(init);
+    const of = made && ts.isNewExpression(made) ? this.exportOf(made.expression) : undefined;
+    return of?.name === "Triggers" && of.module === "convex-helpers/server/triggers" ? (this.declOf(x) as ts.VariableDeclaration) : undefined;
+  }
+  /** `triggers.wrapDB(ctx)`, of a `Triggers` whose every registration goes to ember/triggers.ts. */
+  isWrapDB(n: ts.CallExpression): boolean {
+    const callee = skipOuter(n.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "wrapDB" || n.arguments.length !== 1 || ts.isSpreadElement(n.arguments[0]!)) return false;
+    const d = this.triggersOf(callee.expression);
+    return !!d && this.registrationsMove(d);
+  }
+  private readonly moving = new Map<ts.VariableDeclaration, boolean>();
+  /** Whether a `Triggers` is only wrapped with, and registered on at the top level of a module, with functions written there. */
+  registrationsMove(d: ts.VariableDeclaration): boolean {
+    const hit = this.moving.get(d);
+    if (hit !== undefined) return hit;
+    const ok =
+      !this.references.exposed(d) &&
+      this.references.of(d).every((r) => {
+        const p = outerOf(r).parent;
+        if (!ts.isPropertyAccessExpression(p) || p.questionDotToken || writeOf(p) !== undefined) return false;
+        if (p.name.text === "wrapDB") return true;
+        const call = p.parent;
+        if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== p || !ts.isExpressionStatement(call.parent) || !ts.isSourceFile(call.parent.parent)) return false;
+        const [table, fn] = call.arguments;
+        return call.arguments.length === 2 && ts.isStringLiteralLike(table!) && isFnNode(skipOuter(fn!));
+      });
+    this.moving.set(d, ok);
+    return ok;
   }
   /** Segments of a call chain on a ctx path: `ctx.db.query("t").withIndex(...).collect()` → ctx, db, query, withIndex, collect. */
   chain(e: ts.Expression): string[] | undefined {
     e = skipOuter(e);
-    if (ts.isCallExpression(e)) return this.chain(e.expression);
+    if (ts.isCallExpression(e)) return this.isWrapDB(e) ? this.ctxPath(e) : this.chain(e.expression);
     if (ts.isPropertyAccessExpression(e)) {
       const s = this.chain(e.expression);
-      return s ? [...s, e.name.text] : undefined;
+      return s ? this.member(s, e.name.text, e) : undefined;
     }
     return this.ctxPath(e);
   }
@@ -711,8 +771,10 @@ export class Analysis {
   }
 
   /** The functions of convex-helpers builders: of queries and mutations (as found), and of actions. */
-  private readonly middlewares: Array<{ fn: FnNode; kind: Candidate["kind"]; name: string }> = [];
+  private readonly middlewares: Array<{ fn: FnNode; kind: Candidate["kind"]; name: string; at?: ts.Identifier }> = [];
   private readonly actionMiddlewares = new Set<FnNode>();
+  /** Each `onSuccess` of a customization, and what it runs in. */
+  readonly hookKinds = new Map<FnNode, BuilderKind>();
   /** Those of a query or mutation builder that action code uses too: they stay async (`addMiddlewares`). */
   readonly sharedWithActions = new Set<FnNode>();
   /** Who may call each function (callers.ts); from the end of step 1. */
@@ -723,14 +785,30 @@ export class Analysis {
    * so a check would pass for everyone. (The function of an action builder is not followed: builders.ts reads it, and refuses.)
    */
   private addMiddlewares(): void {
+    for (const fn of this.actionMiddlewares) for (const hook of this.hooksOf(fn)) this.hookKinds.set(hook, "action");
     for (const { fn, kind, name } of this.middlewares) {
-      if (this.callers.unseen(fn)) {
-        this.sharedWithActions.add(fn);
+      for (const hook of this.hooksOf(fn)) this.hookKinds.set(hook, kind);
+      const caller = this.callers.unseen(fn);
+      if (caller) {
+        // Queries and mutations get a copy of it, or the builder is one that refuses.
+        const p = fn.parameters[0];
+        const copy = p && !this.actionMiddlewares.has(fn) && !this.candidates.has(fn) && !this.insideAction(fn) && this.hooksOf(fn).every((h) => isInside(h, fn)) ? this.twinShape(fn, p, false) : "";
+        if (typeof copy !== "string") {
+          this.add(fn, kind, "helper", this.nameOf(fn)).mixed = { ...copy, caller };
+          this.bind(p!.name, ["ctx"]);
+        } else if (!this.candidates.get(fn)?.mixed) this.sharedWithActions.add(fn);
         continue;
       }
       this.add(fn, kind, "middleware", name);
       const p = fn.parameters[0];
       if (p) this.bind(p.name, ["ctx"]);
+      // `onSuccess: ({ ctx, args, result }) => …`: `ctx` is the one `input` got. (One written there is nested in it.)
+      for (const hook of this.hooksOf(fn)) {
+        if (this.callers.unseen(hook)) continue;
+        const got = hook.parameters[0]?.name;
+        if (got && ts.isObjectBindingPattern(got)) for (const x of got.elements) if (!x.dotDotDotToken && (x.propertyName ?? x.name).getText() === "ctx") this.bind(x.name, ["ctx"]);
+        if (!isInside(hook, fn)) this.add(hook, kind, "middleware", `${name}'s onSuccess`);
+      }
     }
   }
   /** Who may call a function besides queries and mutations: `` `check(ctx as any)`, users.ts:12 ``. */
@@ -900,7 +978,7 @@ export class Analysis {
     if (callee && CUSTOM_BUILDERS.has(callee.name) && n.arguments[0]) {
       const base = this.builderKind(n.arguments[0]);
       const mw = n.arguments[1] && this.middlewareOf(n.arguments[1]);
-      if (mw && (base === "query" || base === "mutation")) this.middlewares.push({ fn: mw, kind: base, name: this.nameOf(n) });
+      if (mw && (base === "query" || base === "mutation")) this.middlewares.push({ fn: mw, kind: base, name: this.nameOf(n), ...this.middlewareName(n.arguments[1]!) });
       else if (mw) this.actionMiddlewares.add(mw);
       return;
     }
@@ -920,19 +998,52 @@ export class Analysis {
     }
   }
 
-  /** The `fn` of `customCtx(fn)` or the `input` of `{ args, input }`. */
-  middlewareOf(e: ts.Expression): FnNode | undefined {
+  /** Where a customization names its function: what is written there may be the name of a copy. */
+  private middlewareName(e: ts.Expression, depth = 0): { at?: ts.Identifier } {
     e = skipOuter(e);
-    if (ts.isCallExpression(e) && this.importOf(e.expression)?.name === "customCtx" && e.arguments[0]) return this.functionOf(e.arguments[0]);
-    if (ts.isObjectLiteralExpression(e)) {
-      for (const p of e.properties) {
-        if (p.name && ts.isIdentifier(p.name) && p.name.text === "input") {
-          if (ts.isMethodDeclaration(p)) return p;
-          if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
-        }
-      }
+    const name = (x: ts.Expression | undefined) => (x && ts.isIdentifier(skipOuter(x)) ? { at: skipOuter(x) as ts.Identifier } : {});
+    if (ts.isCallExpression(e)) return this.importOf(e.expression)?.name === "customCtx" ? name(e.arguments[0]) : e.arguments[0] ? this.middlewareName(e.arguments[0], depth) : {};
+    if (ts.isIdentifier(e)) {
+      const init = depth < 8 ? this.constInit(e) : undefined;
+      return init ? this.middlewareName(init, depth + 1) : {};
     }
-    return undefined;
+    const p = ts.isObjectLiteralExpression(e) ? e.properties.find((x) => x.name?.getText() === "input") : undefined;
+    return p && ts.isPropertyAssignment(p) ? name(p.initializer) : p && ts.isShorthandPropertyAssignment(p) ? { at: p.name } : {};
+  }
+  /** Whether every query and mutation builder made with `fn` takes its synchronous copy. */
+  buildersCopy(fn: FnNode): boolean {
+    const t = this.twins.get(fn);
+    return !!t && this.sync.has(fn) && this.middlewares.every((m) => m.fn !== fn || t.refs.some((r) => r.id === m.at));
+  }
+  /** The `fn` of `customCtx(fn)` or the `input` of `{ args, input }`, written there or held by a constant. */
+  middlewareOf(e: ts.Expression, depth = 0): FnNode | undefined {
+    e = skipOuter(e);
+    if (ts.isCallExpression(e) && e.arguments[0]) {
+      const name = this.importOf(e.expression)?.name;
+      return name === "customCtx" ? this.functionOf(e.arguments[0]) : name === "customCtxAndArgs" ? this.middlewareOf(e.arguments[0], depth) : undefined;
+    }
+    if (ts.isIdentifier(e)) {
+      const init = depth < 8 ? this.constInit(e) : undefined;
+      return init && !isFnNode(skipOuter(init)) ? this.middlewareOf(init, depth + 1) : undefined;
+    }
+    return ts.isObjectLiteralExpression(e) ? this.memberFn(e, "input") : undefined;
+  }
+  /** The function an object literal has as `name`: a method, a value, or a shorthand. */
+  private memberFn(o: ts.ObjectLiteralExpression, name: string): FnNode | undefined {
+    const p = o.properties.find((x) => x.name && ts.isIdentifier(x.name) && x.name.text === name);
+    if (!p || ts.isMethodDeclaration(p)) return p;
+    if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
+    return ts.isShorthandPropertyAssignment(p) ? this.fnOfDecl(this.checker.getShorthandAssignmentValueSymbol(p)?.declarations?.map((d) => (ts.isImportSpecifier(d) ? this.declOf(d.name) : d))[0]) : undefined;
+  }
+  /** The `onSuccess` functions a customization's `input` returns: convex-helpers runs them after the handler. */
+  hooksOf(input: FnNode): FnNode[] {
+    const out = this.returnsOf(input).map((r) => {
+      const x = r && skipOuter(r);
+      const o = x && ts.isIdentifier(x) ? this.constInit(x) : x;
+      const y = o && skipOuter(o);
+      return y && ts.isObjectLiteralExpression(y) ? this.memberFn(y, "onSuccess") : undefined;
+    });
+    return [...new Set(out.filter((f) => f !== undefined))];
   }
 
   private visitParams(fn: FnNode): void {
@@ -1705,7 +1816,8 @@ export class Analysis {
     const sf = t.c.node.getSourceFile();
     const { param, name } = t.c.mixed!;
     t.edits.replace(name.getStart(sf), name.end, t.name);
-    const type = param.type!;
+    const type = param.type;
+    if (!type) return;
     const s = type.getStart(sf);
     if (ts.isUnionTypeNode(type)) {
       const keep = type.types.filter((m) => !this.ctxType(m)?.kinds.has("action"));
@@ -1732,10 +1844,11 @@ export class Analysis {
     const refs = new Map(
       mixed.map((c) => {
         const own = this.refsTo(c.node)!.filter((r) => !inType(r) && syncCode(r));
+        const built = this.refsTo(c.node)!.filter((r) => this.middlewares.some((m) => m.fn === c.node && m.at === r));
         // (Kept, or handed to what may keep it, an action may call it there: `hooks.check = check`.)
         const kept = own.filter((r) => !this.callers.isRunBy(r, c.node));
         for (const r of kept) this.find(r, "manual", "mixed-ctx", `\`${useText(outerOf(r))}\` hands ${this.nameOf(c.node)} on, and ${OTHERS} there: it stays the asynchronous one, so a query or a mutation that calls it from there gets a Promise. Give each its own`);
-        return [c, own.filter((r) => !kept.includes(r))];
+        return [c, [...own.filter((r) => !kept.includes(r)), ...built]];
       }),
     );
     const texts = this.program.getSourceFiles().flatMap((f) => (this.files.has(f.fileName) ? [f.text] : []));
@@ -1837,7 +1950,7 @@ export class Analysis {
           const sf = st.getSourceFile();
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
           const sites = new Set(t.refs.map((r) => `${this.rel(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
-          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type!, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
+          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
         } else if (c.pure && this.converts(c) && !c.parent) {
           this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (its WebCrypto calls have synchronous forms, or it awaits only functions that do): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
         }

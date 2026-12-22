@@ -45,7 +45,7 @@ export type Id<T extends TableNamesInDataModel<DataModel>> = GenericId<T>;
 }
 
 /** Claims of the token besides the standard ones: on the identity in Convex, in its `claims` in Ember. */
-export const CLAIMS = { banned: true, plan: "free" };
+export const CLAIMS = { banned: true, plan: "free", email: "ana@library.test", name: "Ana", emailVerified: true };
 
 const later = () => new Promise<void>((r) => setImmediate(r));
 
