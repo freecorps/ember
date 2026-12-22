@@ -1324,7 +1324,8 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         return y ? (ts.isStringLiteralLike(y) ? y.text : null) : undefined;
       };
       const [operator, connector, mode] = [lit("operator"), lit("connector"), lit("mode")];
-      if (operator === null || connector === null || mode !== undefined) return "a clause of its `where` has an operator that is not a literal";
+      if (operator === null || connector === null) return "a clause of its `where` has an operator that is not a literal";
+      if (mode !== undefined) return "a clause of its `where` has a `mode`, which Ember's `where` does not take (it compares text exactly)";
       out.push({ field, name: field.text === "_id" ? "id" : field.text, value, eq: (operator ?? "eq") === "eq" && connector !== "OR" });
     }
     return out;

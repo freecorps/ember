@@ -157,13 +157,27 @@ export function componentFindings(a: Analysis, src: string, all: string[], comps
           let message: string;
           let kind: Pick<Finding, "severity" | "code"> = { severity: "review", code: "component-call" };
           if (comp === auth?.local) {
-            const fn = segs[segs.length - 1]!;
-            const file = all.find((f) => f === `${comp.dir}/${segs.slice(1, -1).join("/")}.ts` || f === `${comp.dir}/${segs.slice(1, -1).join("/")}.js`);
-            const target = file && segs.length > 2 ? exportOf(src, file, fn) : undefined;
+            // The export it names, or the one it goes through (`auth.auth.api.signUpEmail`).
+            let at = segs.length;
+            let file: string | undefined;
+            let target: ReturnType<typeof exportOf>;
+            while (!target && --at >= 2) {
+              const mod = `${comp.dir}/${segs.slice(1, at).join("/")}`;
+              file = all.find((f) => f === `${mod}.ts` || f === `${mod}.js`);
+              target = file ? exportOf(src, file, segs[at]!) : undefined;
+            }
+            const fn = segs[at]!;
+            const beyond = target ? segs.slice(at + 1) : [];
             const own = file && target ? authKind(src, file, target.line) : undefined;
-            if (own) kind = { severity: "manual", code: own };
-            const what = target ? `${ref} calls \`${fn}\`, a ${target.kind} the app added to Better Auth's component (${file}:${target.line})` : `${ref} reaches into Better Auth's component`;
-            message =
+            const api = !own && segs.slice(target ? at + 1 : 2).includes("api");
+            if (own || api || !target || beyond.length) kind = { severity: "manual", code: own ?? (api ? "auth-api" : "component-call") };
+            const what = !target
+              ? `${ref} reaches into Better Auth's component, at something its folder (${comp.dir}/) does not export by that name`
+              : beyond.length
+                ? `${ref} reaches through \`${fn}\` of Better Auth's component (${file}:${target.line})`
+                : `${ref} calls \`${fn}\`, a ${target.kind} the app added to Better Auth's component (${file}:${target.line})`;
+            if (api) message = `${what}, to Better Auth's server API, which runs in the Auth Durable Object: read and write its rows from an action with \`ctx.authAdmin.<model>\`, or call the endpoint from the client (\`authClient\`)`;
+            else message =
               own === "auth-verification-codes"
                 ? `${what}, which keeps codes in Better Auth's \`verification\` table: ${VERIFICATION_TARGET}`
                 : own === "auth-provider-token"

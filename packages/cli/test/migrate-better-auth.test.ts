@@ -262,7 +262,7 @@ describe("adapter reads", () => {
     [`{ model: "organization", where: [{ field: "slug", value: args.a }] }`, /cannot say that no such row exists/],
     [`{ model: "user", where: [{ field: "email", value: args.a }] }`, /cannot say that no such row exists/],
     [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", operator: args.b }] }`, /not a literal/],
-    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", mode: "insensitive" }] }`, /not a literal/],
+    [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "role", value: "x", mode: "insensitive" }] }`, /has a `mode`, which/],
     [`{ model: ${m}, where: [{ field: "organizationId", value: args.a, ...args }] }`, /not an inline object/],
     [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }, { field: "organizationId", value: args.b }] }`, /names a field twice/],
     [`{ model: ${m}, where: [{ field: "organizationId", value: args.a }], sortBy: { field: "createdAt", direction: "desc" } }`, /`sortBy`/],
@@ -416,6 +416,21 @@ it("the kept trigger handlers fit ember/triggers.ts exactly as the report says",
   expect(await verify(out, false)).toEqual({ diagnostics: [], codegenWarnings: [] });
 }, 60_000);
 
+describe("the generated modules' names", () => {
+  it("never one the app has, however many of them it has", () => {
+    const more = (...names: string[]) => Object.fromEntries(names.map((n) => [n, "export const x = 1;\n"]));
+    const code = `${HEAD}import { TTL } from "@convex-dev/better-auth/nope";\nexport const ttl = TTL;\nexport const me = query({ args: {}, handler: async (ctx) => await authComponent.getAuthUser(ctx) });\n`;
+    const own = more("authCompat.ts", "emberAuthCompat.ts", "notConverted.ts", "emberNotConverted/index.ts", "errors.ts", "emberErrors.ts");
+    const r = snippet({ "convex.config.ts": CONFIG, "auth.ts": setup(), "a.ts": code, ...own });
+    const made = r.files.filter((f) => f.status === "generated").map((f) => f.file);
+    expect(made).toEqual(expect.arrayContaining(["emberEmberAuthCompat.ts", "emberEmberNotConverted.ts", "emberEmberErrors.ts"]));
+    for (const f of Object.keys(own)) expect(made).not.toContain(f);
+    expect(r.outputs["a.ts"]).toContain('from "./emberEmberAuthCompat"');
+    expect(r.outputs["a.ts"]).toContain('from "./emberEmberNotConverted"');
+    expect(r.outputs["emberEmberAuthCompat.ts"]).toContain('from "./emberEmberErrors"');
+  });
+});
+
 describe("a local install's folder", () => {
   const LOCAL = {
     "convex.config.ts": 'import { defineApp } from "convex/server";\nimport betterAuth from "./ba/convex.config";\nconst app = defineApp();\napp.use(betterAuth);\nexport default app;\n',
@@ -458,6 +473,20 @@ export const f = mutation({ args: {}, handler: async (ctx) => {
     const own = r.findings.find((f) => f.code === "local-component")!;
     expect(own.severity).toBe("manual");
     expect(own.message).toContain("put (ba/codes.ts:3), teams (ba/codes.ts:4)");
+  });
+
+  it("negative: a reference deeper than an export, or to none, is a manual item with its target", () => {
+    const at = (path: string) => {
+      const files = { ...LOCAL, "ba/auth.ts": 'import { createAuth } from "../auth";\nexport const auth = createAuth({} as never);\nconst hidden = 1;\n' };
+      const r = snippet({ ...files, "a.ts": `import { mutation } from "./_generated/server";\nimport { components } from "./_generated/api";\nexport const f = mutation({ args: {}, handler: async (ctx) => { await ctx.runMutation(components.betterAuth.${path}, {}); } });\n` });
+      return r.findings.filter((f) => f.file === "a.ts" && f.severity !== "info").map((f) => `${f.severity} ${f.code}: ${f.message}`);
+    };
+    expect(at("auth.auth.api.signUpEmail")).toEqual([expect.stringMatching(/^manual auth-api: .*reaches through `auth` of Better Auth's component \(ba\/auth\.ts:2\), to Better Auth's server API.*`ctx\.authAdmin\.<model>`/)]);
+    expect(at("auth.api.signUpEmail")).toEqual([expect.stringMatching(/^manual auth-api: .*does not export by that name, to Better Auth's server API.*`authClient`/)]);
+    expect(at("codes.put.x")).toEqual([expect.stringMatching(/^manual auth-verification-codes: .*reaches through `put`/)]);
+    for (const path of ["auth.hidden", "nope.f", "codes.teams.x"]) expect(at(path), path).toEqual([expect.stringMatching(/^manual component-call: .*`ctx\.authAdmin\.<model>`/)]);
+    expect(at("codes")).toEqual([expect.stringMatching(/^manual auth-adapter: .*hands the Better Auth component to other code.*`ctx\.authAdmin\.<model>`/)]);
+    expect(at("codes.teams")).toEqual([expect.stringMatching(/^review component-call: .*calls `teams`, a query/)]);
   });
 
   it("an app with leftovers still reaches codegen, and only the reported lines fail tsc", async () => {

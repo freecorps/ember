@@ -170,7 +170,8 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
   const a = new Analysis(program, new Set(abs.keys()), rel);
   const taken = new Set(all.map((f) => f.replace(CODE, "")));
-  const free = (name: string) => (taken.has(name) ? `ember${name[0]!.toUpperCase()}${name.slice(1)}` : name);
+  /** A module name none of the app's has, as a file or as a folder: `authCompat`, `emberAuthCompat`, `emberEmberAuthCompat`… */
+  const free = (name: string): string => (taken.has(name) || all.some((f) => f.startsWith(`${name}/`)) ? free(`ember${name[0]!.toUpperCase()}${name.slice(1)}`) : name);
   const auth = new BetterAuth(a, all, components, authNames, read);
   auth.compatModule = free("authCompat");
   auth.placeholderModule = free("notConverted");
@@ -181,7 +182,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   a.run();
   auth.plan();
 
-  const errorsModule = taken.has("errors") ? (taken.has("emberErrors") ? "_emberErrors" : "emberErrors") : "errors";
+  const errorsModule = free("errors");
   const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], auth };
   if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
