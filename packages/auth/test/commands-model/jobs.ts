@@ -5,6 +5,7 @@
  */
 import type { CommandsOptions } from "./commands.ts";
 import type { ConflictsOptions } from "./conflicts.ts";
+import type { ReferencesOptions } from "./references.ts";
 import type { SessionsOptions } from "./sessions.ts";
 import type { TenantOptions } from "./tenant.ts";
 
@@ -45,6 +46,16 @@ export const CONFLICTS = {
   /** One command alone, two of its tries at once (a resend while the first delivery prepares): M1's re-check. */
   resend: { rival: false, tries: 3, crash: 1, abort: 1, checks: 2, concurrent: 2 },
 } satisfies Record<string, ConflictsOptions>;
+
+/** Model R: a member naming a user another command of the same app shard creates. */
+export const REFERENCES = {
+  /** The user's home down twice, a call of each timed out, three clock ticks (the wait is one). */
+  outage: { ticks: 3, outages: 2, timeouts: 2 },
+  /** The app shard restored to a bookmark anywhere, the home down once. */
+  restore: { ticks: 3, outages: 1, restore: true },
+  /** The member issued before the create, ahead of it in one pair. */
+  behind: { ticks: 3, outages: 1, timeouts: 1, restore: true, behind: true },
+} satisfies Record<string, ReferencesOptions>;
 
 /** Model E: session events (auth-sharding.md §10.1's R17–R19, D-89) with #396's lineage. */
 export const SESSIONS = {

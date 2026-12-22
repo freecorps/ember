@@ -52,6 +52,7 @@ export * from "./functions.ts";
 export {
   authCommandResult,
   authCommandRoute,
+  authIdBucket,
   AUTH_COMMANDS_DDL,
   AUTH_COMMANDS_TABLE,
   AUTH_COMMAND_DATA_MAX_BYTES,

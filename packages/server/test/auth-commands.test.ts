@@ -2,7 +2,7 @@
 // call writes in the mutation's transaction, its routability, its ids and a pending duplicate key.
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { authCommandResult, authCommandRoute, AUTH_COMMAND_DATA_MAX_BYTES, createEngine, defineSchema, defineTable, internalMutationGeneric, internalQueryGeneric, mutationGeneric, v, type MutationCtx } from "../src/index.ts";
-import { authCommandIds, randomCommandId } from "../src/auth-commands.ts";
+import { authCommandIds, authIdBucket, randomCommandId, taggedAuthId } from "../src/auth-commands.ts";
 import { overlayReader, runLocalMutation } from "../src/local-mutation.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 
@@ -49,9 +49,9 @@ const fns = {
   aQuery: internalQueryGeneric({ args: {}, handler: () => null }),
 };
 
-function engine(shardName: () => string | null = () => SHARD) {
+function engine(shardName: () => string | null = () => SHARD, authShards = 1) {
   const driver = createNodeSqliteDriver();
-  const e = createEngine({ schema, driver, functions: { c: fns }, shardName });
+  const e = createEngine({ schema, driver, functions: { c: fns }, shardName, authShards });
   e.migrate();
   const rows = () => {
     try {
@@ -67,12 +67,12 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("routability (§4.2)", () => {
   test("rule 1: a tagged id in where, or a create's placement field (a teamMember's teamId)", () => {
-    expect(authCommandRoute("organization", "update", [{ field: "id", value: "o1" }], null)).toEqual({ rule: "tag", field: "id" });
-    expect(authCommandRoute("member", "delete", [{ field: "id", value: "m1" }, { field: "role", value: "owner", connector: "AND" }], null)).toEqual({ rule: "tag", field: "id" });
-    expect(authCommandRoute("member", "create", [], { organizationId: "o1", userId: "u1" })).toEqual({ rule: "tag", field: "organizationId" });
-    expect(authCommandRoute("subscription", "create", [], { referenceId: "o1" })).toEqual({ rule: "tag", field: "referenceId" });
-    expect(authCommandRoute("session", "create", [], { userId: "u1" })).toEqual({ rule: "tag", field: "userId" });
-    expect(authCommandRoute("teamMember", "create", [], { teamId: "t1", userId: "u1" })).toEqual({ rule: "tag", field: "teamId" });
+    expect(authCommandRoute("organization", "update", [{ field: "id", value: "o1" }], null)).toEqual({ rule: "tag", field: "id", owner: "o1" });
+    expect(authCommandRoute("member", "delete", [{ field: "id", value: "m1" }, { field: "role", value: "owner", connector: "AND" }], null)).toEqual({ rule: "tag", field: "id", owner: "m1" });
+    expect(authCommandRoute("member", "create", [], { organizationId: "o1", userId: "u1" })).toEqual({ rule: "tag", field: "organizationId", owner: "o1" });
+    expect(authCommandRoute("subscription", "create", [], { referenceId: "o1" })).toEqual({ rule: "tag", field: "referenceId", owner: "o1" });
+    expect(authCommandRoute("session", "create", [], { userId: "u1" })).toEqual({ rule: "tag", field: "userId", owner: "u1" });
+    expect(authCommandRoute("teamMember", "create", [], { teamId: "t1", userId: "u1" })).toEqual({ rule: "tag", field: "teamId", owner: "t1" });
     expect(authCommandRoute("teamMember", "create", [], { userId: "u1" }).rule).toBe("none");
   });
 
@@ -82,10 +82,10 @@ describe("routability (§4.2)", () => {
   });
 
   test("rule 3: a directory key in where (email, slug, Stripe ids)", () => {
-    expect(authCommandRoute("user", "update", [{ field: "email", value: "a@example.test" }], null)).toEqual({ rule: "key", kind: "email", key: "a@example.test" });
-    expect(authCommandRoute("user", "update", [{ field: "stripeCustomerId", value: "cus_1" }], null)).toEqual({ rule: "key", kind: "stripeCustomerId", key: "cus_1" });
+    expect(authCommandRoute("user", "update", [{ field: "email", value: "Ana@Example.test" }], null)).toEqual({ rule: "key", kind: "email", key: "ana@example.test" });
+    expect(authCommandRoute("user", "update", [{ field: "stripeCustomerId", value: "cus_1" }], null)).toEqual({ rule: "key", kind: "stripeCustomer", key: "cus_1" });
     expect(authCommandRoute("organization", "delete", [{ field: "slug", value: "acme" }], null)).toEqual({ rule: "key", kind: "slug", key: "acme" });
-    expect(authCommandRoute("subscription", "update", [{ field: "stripeSubscriptionId", value: "sub_1" }], null)).toEqual({ rule: "key", kind: "stripeSubscriptionId", key: "sub_1" });
+    expect(authCommandRoute("subscription", "update", [{ field: "stripeSubscriptionId", value: "sub_1" }], null)).toEqual({ rule: "key", kind: "stripeSubscription", key: "sub_1" });
     // A key of another model is not a directory key.
     expect(authCommandRoute("member", "update", [{ field: "email", value: "a@example.test" }], null).rule).toBe("none");
   });
@@ -96,7 +96,13 @@ describe("routability (§4.2)", () => {
     expect(authCommandRoute("user", "update", [{ field: "id", value: "u1" }, { field: "id", value: "u2", connector: "OR" }], null).rule).toBe("none");
     expect(authCommandRoute("user", "update", [{ field: "id", value: "u1", operator: "ne" }], null).rule).toBe("none");
     // deleteMany: by a placement field only (one owner), never by id alone.
-    expect(authCommandRoute("session", "deleteMany", [{ field: "userId", value: "u1" }], null)).toEqual({ rule: "tag", field: "userId" });
+    expect(authCommandRoute("session", "deleteMany", [{ field: "userId", value: "u1" }], null)).toEqual({ rule: "tag", field: "userId", owner: "u1" });
+    // By the model's own placement field: a member's rows live with their organization, not with their user.
+    expect(authCommandRoute("member", "deleteMany", [{ field: "userId", value: "u1" }, { field: "organizationId", value: "o1" }], null)).toEqual({ rule: "tag", field: "organizationId", owner: "o1" });
+    expect(authCommandRoute("member", "deleteMany", [{ field: "userId", value: "u1" }], null).rule).toBe("none");
+    expect(authCommandRoute("teamMember", "deleteMany", [{ field: "teamId", value: "t1" }], null)).toEqual({ rule: "tag", field: "teamId", owner: "t1" });
+    // An owner alone names no single row for `updateOne` or `deleteOne`.
+    expect(authCommandRoute("member", "update", [{ field: "organizationId", value: "o1" }, { field: "userId", value: "u1" }], null).rule).toBe("none");
     expect(authCommandRoute("member", "deleteMany", [{ field: "id", value: "m1" }], null).rule).toBe("none");
   });
 
@@ -107,6 +113,120 @@ describe("routability (§4.2)", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0]![0])).toMatch(/CommandNotRoutable: authCommands\.member\.update/);
     expect(rows()).toHaveLength(3);
+  });
+});
+
+/** `ember.shards` > 1 (§4.2): the target and the tags, fixed at insert. */
+describe("N > 1 Auth shards", () => {
+  const N = 4;
+  type Ids = { id: string; rowId: string };
+  const call = (e: ReturnType<typeof engine>["e"], a: Record<string, unknown>) => e.runMutation("c:call", a).value as Ids;
+  const hex = "0123456789abcdef0123456789abcdef";
+
+  test("a create goes to its owner's shard under an id in its owner's bucket: a teamMember's team, never its user", () => {
+    const { e, rows } = engine(undefined, N);
+    const [org, team, user] = [taggedAuthId(5, hex), taggedAuthId(4094, hex), taggedAuthId(3, hex)];
+    const cases = [
+      ["member", { organizationId: org, userId: user }, 5],
+      ["invitation", { organizationId: org, inviterId: user }, 5],
+      ["team", { organizationId: org }, 5],
+      ["organizationRole", { organizationId: org }, 5],
+      ["teamMember", { teamId: team, userId: user }, 4094],
+      ["subscription", { referenceId: user }, 3],
+      ["subscription", { referenceId: org }, 5],
+      // A legacy id lives on shard 0.
+      ["member", { organizationId: "legacy-org", userId: user }, 0],
+    ] as const;
+    for (const [i, [model, data, bucket]] of cases.entries()) {
+      const { rowId } = call(e, { model, op: "create", data });
+      expect(rowId).toMatch(/^e[0-9a-z]{3}[0-9a-f]{29}$/);
+      expect(authIdBucket(rowId), model).toBe(bucket);
+      expect(rows()[i], model).toMatchObject({ target: bucket % N, key_kind: null, key: null });
+      expect(JSON.parse(rows()[i]!.data as string).id).toBe(rowId);
+    }
+  });
+
+  test("a root create: a random bucket, its target that bucket's shard; every shard gets some", () => {
+    const { e, rows } = engine(undefined, N);
+    const ids = Array.from({ length: 200 }, (_, i) => call(e, { model: i % 2 ? "user" : "organization", op: "create", data: { name: "x" } }).rowId);
+    expect(rows().map((r) => r.target)).toEqual(ids.map((id) => authIdBucket(id) % N));
+    expect(new Set(rows().map((r) => r.target))).toEqual(new Set([0, 1, 2, 3]));
+    expect(new Set(ids.map((id) => id.slice(4))).size).toBe(200);
+  });
+
+  test("opts.key: a re-issue names the same row, its bucket included (§6.3)", () => {
+    const { e, driver, rows } = engine(undefined, N);
+    const user = { model: "user", op: "create", data: { name: "x" }, opts: { key: "signup:1" } };
+    const member = { model: "member", op: "create", data: { organizationId: taggedAuthId(7, hex) }, opts: { key: "join:1" } };
+    const first = [call(e, user), call(e, member)];
+    const targets = rows().map((r) => r.target);
+    driver.exec(`DELETE FROM "_ember_auth_commands"`);
+    expect([call(e, user), call(e, member)]).toEqual(first);
+    expect(rows().map((r) => r.target)).toEqual(targets);
+    expect(authIdBucket(first[1]!.rowId)).toBe(7);
+  });
+
+  test("an id's tag routes update and delete, the placement field deleteMany", () => {
+    const { e, rows } = engine(undefined, N);
+    const id = taggedAuthId(6, hex);
+    call(e, { model: "user", op: "update", where: [{ field: "id", value: id }], data: { name: "x" } });
+    call(e, { model: "member", op: "delete", where: [{ field: "id", value: id }, { field: "organizationId", value: id }] });
+    call(e, { model: "session", op: "deleteMany", where: [{ field: "userId", value: id }] });
+    call(e, { model: "organization", op: "update", where: [{ field: "id", value: "legacy" }], data: { name: "x" } });
+    expect(rows().map((r) => r.target)).toEqual([2, 2, 2, 0]);
+  });
+
+  test("a directory key has no target yet: the row keeps the key, as the directory names it", () => {
+    const { e, rows } = engine(undefined, N);
+    call(e, { model: "user", op: "update", where: [{ field: "email", value: "Ana@Example.test" }], data: { name: "x" } });
+    call(e, { model: "organization", op: "delete", where: [{ field: "slug", value: "acme" }] });
+    call(e, { model: "subscription", op: "update", where: [{ field: "stripeSubscriptionId", value: "sub_1" }], data: { status: "x" } });
+    call(e, { model: "user", op: "update", where: [{ field: "stripeCustomerId", value: "cus_1" }], data: { name: "x" } });
+    expect(rows().map((r) => [r.target, r.key_kind, r.key])).toEqual([
+      [null, "email", "ana@example.test"],
+      [null, "slug", "acme"],
+      [null, "stripeSubscription", "sub_1"],
+      [null, "stripeCustomer", "cus_1"],
+    ]);
+  });
+
+  test("an update never gives a row an owner on another shard; an owner on the same one is an ordinary field", () => {
+    const { e, rows } = engine(undefined, N);
+    const at = (bucket: number) => taggedAuthId(bucket, hex);
+    const move = (model: string, field: string, owner: unknown) => call(e, { model, op: "update", where: [{ field: "id", value: at(1) }], data: { [field]: owner } });
+    const placed = [["subscription", "referenceId"], ["member", "organizationId"], ["team", "organizationId"], ["invitation", "organizationId"], ["organizationRole", "organizationId"], ["teamMember", "teamId"], ["session", "userId"]] as const;
+    for (const [model, field] of placed) {
+      expect(() => move(model, field, at(2)), model).toThrow(expect.objectContaining({ code: "CommandNotRoutable" }));
+      // A legacy id is shard 0's.
+      expect(() => move(model, field, "legacy"), model).toThrow(expect.objectContaining({ code: "CommandNotRoutable" }));
+    }
+    expect(rows()).toEqual([]);
+    move("subscription", "referenceId", at(1 + N));
+    move("subscription", "referenceId", null);
+    // Not where a member lives.
+    move("member", "userId", at(2));
+    expect(rows().map((r) => r.target)).toEqual([1, 1, 1]);
+    // One Auth DO holds every row.
+    const one = engine();
+    call(one.e, { model: "subscription", op: "update", where: [{ field: "id", value: at(1) }], data: { referenceId: at(2) } });
+    expect(one.rows()).toHaveLength(1);
+  });
+
+  test("rule 4 throws CommandNotRoutable and nothing is written", () => {
+    const { e, rows } = engine(undefined, N);
+    const [a, b] = [taggedAuthId(1, hex), taggedAuthId(2, hex)];
+    for (const c of [
+      { model: "member", op: "update", where: [{ field: "role", value: "admin" }], data: { role: "member" } },
+      { model: "member", op: "deleteMany", where: [{ field: "userId", value: a }] },
+      { model: "member", op: "create", data: { userId: a } },
+      { model: "teamMember", op: "create", data: { userId: a } },
+      // Two owners in one where.
+      { model: "member", op: "delete", where: [{ field: "id", value: a }, { field: "organizationId", value: b }] },
+      { model: "session", op: "delete", where: [{ field: "id", value: a }, { field: "id", value: b, connector: "OR" }] },
+    ]) {
+      expect(() => call(e, c), JSON.stringify(c)).toThrow(expect.objectContaining({ code: "CommandNotRoutable" }));
+    }
+    expect(rows()).toEqual([]);
   });
 });
 

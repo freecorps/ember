@@ -1,14 +1,16 @@
 // Test-only Worker: an Ember app wired the way the generated entry is (functions + the Better Auth Durable Object with
 // the profile outbox), with the plugin config of `auth.config.ts`.
 import { env } from "cloudflare:workers";
+import { stripe } from "@better-auth/stripe";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
+import { organization } from "better-auth/plugins";
 import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
 import { withTestShards } from "../../src/shards/flag.ts";
 import { emberAuthLazy } from "../../src/lazy.ts";
 import { emberAuth, type ProfileSyncHook } from "../../src/worker.ts";
-import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN } from "./auth.config.ts";
+import authConfig, { ember, GENERIC_OAUTH2, GENERIC_OIDC, ORIGIN, PRICE_PRO, stripeClient } from "./auth.config.ts";
 import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./fakes.ts";
 import * as app from "./app.ts";
 import { shapes } from "./shapes.ts";
@@ -31,6 +33,8 @@ export const auth = emberAuth(authConfig, withInternalRefreshForTests({ project:
  * call past its timeout, or abort the Auth DO at a chosen point (`abort`: the object is reset, its storage kept).
  */
 export interface CommandCall {
+  /** The Auth shard it reached (`ShardsCommandsAuth`: one of 4; else 0). */
+  shard: number;
   source: string;
   batch: AuthCommandIn[];
   run(): Promise<AuthCommandOut[]>;
@@ -40,7 +44,7 @@ export const commandGate: { on?: ((call: CommandCall) => Promise<AuthCommandOut[
 export class Auth extends outbox.wrap(auth.Auth) {
   override applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
     const run = () => super.applyCommands(source, batch);
-    return commandGate.on ? commandGate.on({ source, batch, run, abort: () => this.ctx.abort("test: the Auth DO crashes") }) : run();
+    return commandGate.on ? commandGate.on({ shard: 0, source, batch, run, abort: () => this.ctx.abort("test: the Auth DO crashes") }) : run();
   }
 }
 
@@ -105,13 +109,75 @@ export class ShardsHookAuth extends shardsHook.Auth {
 export const shapesAuth = emberAuth({ emailAndPassword: { enabled: true }, baseURL: ORIGIN, trustedOrigins: [ORIGIN], plugins: shapes }, { project: "plug-shapes", binding: "AUTH_SHAPES" });
 export const ShapesAuth = shapesAuth.Auth;
 
+/**
+ * #235 slice 2 (`commands-shards.test.ts`): commands to N = 4 Auth shards, with the models that name one another across
+ * them (organizations with teams, subscriptions). `cmdHooks.on` is the app's database hooks, for every op of `user` and
+ * `member`; the calls go through `commandGate`, with the shard each reached.
+ */
+export const CMD_SHARDS = 4;
+export const CMD_PLACE_KEY = "3c".repeat(32);
+export const cmdHooks: { on?: ((model: string, op: string, row: Record<string, unknown>, ctx: unknown) => Promise<false | void>) | undefined; after?: ((model: string, op: string) => void) | undefined; /** The other shards run a version that does not know a reserve's `state`, nor says whether a user was deleted. */ oldDirectory?: boolean; /** An Auth shard no other shard can read or register with. */ down?: number | undefined; /** An Auth shard that answers no delivery. */ deaf?: number | undefined; /** Each call a deaf shard got, and the request id of each reserve. */ calls?: { deaf: number; reserves: Set<string> } | undefined } = {};
+const cmdHooksOf = (model: string) =>
+  Object.fromEntries(
+    ["create", "update", "delete"].map((op) => [
+      op,
+      { before: async (row: Record<string, unknown>, ctx: unknown) => cmdHooks.on?.(model, op, row, ctx), after: async () => cmdHooks.after?.(model, op) },
+    ]),
+  );
+const shardsCommandsOptions = {
+  emailAndPassword: { enabled: true },
+  baseURL: ORIGIN,
+  trustedOrigins: [ORIGIN],
+  databaseHooks: { user: cmdHooksOf("user"), member: cmdHooksOf("member") },
+  plugins: [
+    organization({ teams: { enabled: true } }),
+    stripe({ stripeClient, stripeWebhookSecret: "whsec_test_ember_commands", subscription: { enabled: true, plans: [{ name: "pro", priceId: PRICE_PRO }] } }),
+  ],
+};
+const shardsCommandsSettings = () => withTestShards({ project: "plug-commands", binding: "AUTH_SHARDS_COMMANDS" }, { shards: CMD_SHARDS, placeKey: CMD_PLACE_KEY });
+export const shardsCommands = emberAuth(shardsCommandsOptions, shardsCommandsSettings());
+export const shardsCommandsLazy = emberAuthLazy(async () => ({ default: shardsCommandsOptions }), shardsCommandsSettings(), () => import("../../src/worker.ts"));
+export const cmdShardName = (k: number) => (k === 0 ? "auth" : `auth:${k}`);
+export class ShardsCommandsAuth extends shardsCommands.Auth {
+  override reserve({ state, ...m }: Parameters<InstanceType<typeof shardsCommands.Auth>["reserve"]>[0]) {
+    cmdHooks.calls?.reserves.add(m.r);
+    return super.reserve(state && !cmdHooks.oldDirectory ? { ...m, state } : m);
+  }
+  #index(): number {
+    const ns = (env as { AUTH_SHARDS_COMMANDS: DurableObjectNamespace }).AUTH_SHARDS_COMMANDS;
+    return Array.from({ length: CMD_SHARDS }, (_, k) => k).findIndex((k) => ns.idFromName(cmdShardName(k)).equals(this.ctx.id));
+  }
+  override async refAdd(m: Parameters<InstanceType<typeof shardsCommands.Auth>["refAdd"]>[0]) {
+    if (cmdHooks.down === this.#index()) throw new Error("test: this Auth shard is down");
+    const a = await super.refAdd(m);
+    return cmdHooks.oldDirectory && "deleted" in a ? { deleted: true as const } : a;
+  }
+  override async deliver(m: Parameters<InstanceType<typeof shardsCommands.Auth>["deliver"]>[0]) {
+    if (cmdHooks.deaf === this.#index()) {
+      if (cmdHooks.calls) cmdHooks.calls.deaf++;
+      await new Promise(() => {});
+    }
+    return super.deliver(m);
+  }
+  override async remote(m: Parameters<InstanceType<typeof shardsCommands.Auth>["remote"]>[0]) {
+    if (cmdHooks.down === this.#index()) throw new Error("test: this Auth shard is down");
+    return super.remote(m);
+  }
+  override applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
+    const run = () => super.applyCommands(source, batch);
+    return commandGate.on ? commandGate.on({ shard: this.#index(), source, batch, run, abort: () => this.ctx.abort("test: the Auth shard crashes") }) : run();
+  }
+}
+/** Whose Auth shards the app shard's commands go to: the Auth DO above, or the 4 shards (a new `Shard` instance reads it). */
+export const commandsTo: { auth: { commands: typeof auth.commands } } = { auth };
+
 /** #235: the commands' sender, with short waits (`commands.test.ts`). */
 export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMaxMs: 100 };
 
 // One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
 // `global:main`'s inbox (#217 c5c), which a deployment's app Worker accepts from its own `emberAuth`'s `appSync`. The
 // N = 1 deliveries are unchanged by it (they never use the inbox).
-const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, createEngine });
+const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync!, get commands() { return commandsTo.auth.commands; } }, authCommands: COMMANDS, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
 export default worker;
