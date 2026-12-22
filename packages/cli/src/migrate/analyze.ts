@@ -407,7 +407,27 @@ export class Analysis {
   functionOf(e: ts.Expression): FnNode | undefined {
     e = skipOuter(e);
     if (isFnNode(e)) return e;
-    return this.made(e);
+    const f = this.made(e);
+    return f && this.candidates.get(f)?.mixed && !this.reachesCopy(e) ? undefined : f;
+  }
+  /**
+   * Whether what `e` names is replaced by the synchronous copy, where `e` is a helper that actions call too: its own name is,
+   * and a use of it inside a function that converts. `R.open` of `const R = { open: check }` is not: `check` there is the
+   * one that actions call, which stays async.
+   */
+  private reachesCopy(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (depth > 8) return false;
+    const name = ts.isPropertyAccessExpression(x) ? x.name : ts.isIdentifier(x) ? x : undefined;
+    const d = name && this.declOf(name);
+    if (this.fnOfDecl(d)) return true;
+    if (ts.isPropertyAccessExpression(x)) return this.reachesCopy(x.expression, depth + 1);
+    if (d) {
+      const v = ts.isBindingElement(d) ? d.parent.parent : d;
+      return ts.isVariableDeclaration(v) && !!v.initializer && this.reachesCopy(v.initializer, depth + 1);
+    }
+    const f = ts.isCallExpression(x) ? this.made(x.expression) : fnOf(x);
+    return !!f && this.sync.has(f);
   }
   /** The function `e` gives: one by name, or one that another returns (`loader(ctx)`, a `const` of it, one of the object it returns). */
   private made(e: ts.Expression, depth = 0): FnNode | undefined {
@@ -441,16 +461,66 @@ export class Analysis {
     const x = skipOuter(e);
     if (depth > 6) return undefined;
     if (ts.isObjectLiteralExpression(x)) {
-      const p = x.properties.some(ts.isSpreadAssignment) ? undefined : x.properties.find((q) => keyOf(q.name) === key);
+      // (A spread, or a name that is computed, may give it another.)
+      const p = x.properties.some((q) => ts.isSpreadAssignment(q) || keyOf(q.name) === undefined) ? undefined : x.properties.filter((q) => keyOf(q.name) === key).pop();
       if (!p) return undefined;
       return ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.made(p.initializer, depth + 1) : ts.isShorthandPropertyAssignment(p) ? this.made(p.name, depth + 1) : undefined;
     }
     if (ts.isIdentifier(x)) {
-      const init = this.constInit(x);
-      return init && this.member(init, key, depth + 1);
+      const d = this.constDecl(x);
+      return d && this.isOnlyRead(d) ? this.member(d.initializer!, key, depth + 1) : undefined;
     }
     const r = ts.isCallExpression(x) ? this.returnedBy(x, depth) : undefined;
     return r && this.member(r, key, depth + 1);
+  }
+  private readonly onlyRead = new Map<ts.Node, boolean>();
+  /**
+   * Whether an object keeps the members it was written with: every use of the name that holds it reads one of them, or gives
+   * the object to a name, or to a function of the project, that does no more. Anything else may put another function there.
+   */
+  private isOnlyRead(d: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): boolean {
+    const hit = this.onlyRead.get(d);
+    if (hit !== undefined) return hit;
+    this.onlyRead.set(d, true); // (given to itself: what its other uses are)
+    const named = (name: ts.BindingName | undefined, to: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement): boolean =>
+      !!name && (ts.isIdentifier(name) ? this.isOnlyRead(to) : ts.isObjectBindingPattern(name) && name.elements.every((b) => !b.dotDotDotToken && ts.isIdentifier(b.name)));
+    /** Handed to a function of the project as one of its arguments, or as a field of one. */
+    const handed = (arg: ts.Expression, key?: string): boolean => {
+      const call = arg.parent;
+      if (!ts.isCallExpression(call) || call.expression === arg) return false;
+      const callee = skipOuter(call.expression);
+      if (key === undefined && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && !this.inProjectDecl(callee.expression)) return ["keys", "values", "entries", "freeze"].includes(callee.name.text);
+      const f = this.made(callee);
+      const p = f?.parameters[call.arguments.indexOf(arg)];
+      if (!p || p.dotDotDotToken || p.initializer || call.arguments.some(ts.isSpreadElement)) return false;
+      if (key === undefined) return named(p.name, p);
+      const b = ts.isObjectBindingPattern(p.name) && !p.name.elements.some((q) => q.dotDotDotToken) ? p.name.elements.filter((q) => keyOf(q.propertyName ?? q.name) === key) : undefined;
+      return !!b && b.every((q) => named(q.name, q));
+    };
+    const read = (e: ts.Expression): boolean => {
+      const x = outer(e);
+      const p = x.parent;
+      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) {
+        const at = outer(p);
+        if (writeOf(at) !== undefined || ts.isDeleteExpression(at.parent)) return false;
+        // (`R.rules.open = other`: an object in it is read as this one is.)
+        const t = this.checker.getTypeAtLocation(p);
+        return t.getCallSignatures().length > 0 || read(p);
+      }
+      if (ts.isVariableDeclaration(p) && p.initializer === x) return named(p.name, p);
+      if (ts.isSpreadAssignment(p) || ts.isTypeOfExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isIfStatement(p) || ts.isExpressionStatement(p)) return true;
+      if (ts.isConditionalExpression(p)) return p.condition === x;
+      if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) {
+        const key = keyOf(p.name);
+        return key !== undefined && handed(outer(p.parent), key);
+      }
+      return ts.isCallExpression(p) && handed(x);
+    };
+    const st = ts.isVariableDeclaration(d) ? d.parent.parent : undefined;
+    const local = this.refsOf(d);
+    const ok = !local.some((n) => ts.isExportAssignment(n.parent)) && (st && ts.isVariableStatement(st) && ts.isSourceFile(st.parent) ? this.everywhere(d) : local).every((n) => read(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : n));
+    this.onlyRead.set(d, ok);
+    return ok;
   }
   private readonly useCache = new Map<FnNode, ts.Expression[] | null>();
   /**
