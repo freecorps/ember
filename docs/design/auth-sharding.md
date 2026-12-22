@@ -885,7 +885,7 @@ A workerd test runs the same rebuild, and the boot between two rebuilt tables, o
      `v` is O's ref counter. H records O in `_ember_auth_refs`, in its own transaction, and answers with one of:
      - U's row and `uver`;
      - `userDeleted`, when U's meta row is a tombstone;
-     - `userDeleted` with `unknown` (#235), when H has no trace of U: neither a meta row nor a user. O refuses the row in the same way but keeps no tombstone, since an Auth command may yet create the user under that id.
+     - `userDeleted` with `gone` (#235) when H deleted U, and with `unknown` when H has no trace of U: neither a meta row nor a user. O refuses the row in the same way but keeps no tombstone, since an Auth command may yet create the user under that id.
 
      This replaces revision 2's outboxed `refAdd`, written with the member row. When H = O, the call is local (RB17).
    - It removes itself with `refDel(U, O, v)` through its queue when the last such row goes. H keeps the newest `v` per (U, O), so a late `refAdd` cannot undo a `refDel`.

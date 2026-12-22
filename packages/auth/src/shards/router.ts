@@ -58,6 +58,9 @@ const DEFERRED_UPDATES: Readonly<Record<string, ReadonlySet<string>>> = { sessio
  * §4.2: a ninth distinct need in one transaction is a bug (`AUTH_BUSY`, logged): K ≤ 8 needs, so at most 9 runs.
  */
 const MAX_NEEDS = 8;
+const tooMany = new WeakSet<object>();
+/** #235: whether `e` is the AUTH_BUSY of a transaction that needed more than `MAX_NEEDS` answers: trying again asks for as many. */
+export const isTooManyNeeds = (e: unknown): boolean => typeof e === "object" && e !== null && tooMany.has(e);
 /** The code of the signal a recorded need throws (§4.2): an `APIError`, so Better Auth's catches rethrow it, with 503. */
 export const AUTH_RERUN = "AUTH_RERUN";
 /**
@@ -375,9 +378,9 @@ export interface RouterHost {
   /**
    * §6.2 (RC2): registers this shard with the user's home before a transaction stores a row referencing the user
    * (`refAdd`, `refs.ts`'s `register`), outside any transaction. Absent: no shard registers, and a recorded `refAdd`
-   * need is refused.
+   * need is refused. `command`: for an Auth command (#235).
    */
-  refAdd?(userId: string): Promise<void>;
+  refAdd?(userId: string, command?: boolean): Promise<void>;
   /**
    * The organization tier's references on this shard (§6.2–§6.3, #217 c5a1, `refs.ts`). Absent: a create is not checked
    * for a registration, and no read is served from a member-user copy.
@@ -1037,6 +1040,17 @@ export function createRouter(h: RouterHost) {
     return a.home === self ? here(op, args, local, false) : value(a.home, { op, args, home: true });
   }
 
+  /**
+   * #235 (auth-commands.md §4.2): a command, or its hook, never gives a row of this shard an owner on another one: the
+   * row would stay here, where nothing that looks for it by its new owner finds it.
+   */
+  function checkPlacement(op: AdapterOp, model: string, args: OpArgs, names: FieldNames): void {
+    if (LOCAL_MODELS.has(model)) return;
+    const field = Object.hasOwn(ROUTE_FIELDS, model) ? ROUTE_FIELDS[model]![0]! : OTHER_FIELDS.find((f) => names.has(model, f));
+    const owner = field === undefined ? undefined : (args.update as Record<string, unknown> | undefined)?.[physicalOf(names, model, field)];
+    if (nonEmpty(owner) && shardOf(owner, n) !== self) throw refuse(`${op} ${model} sets its ${field} to one of Auth shard ${shardOf(owner, n)}: a row never moves to another shard (auth-commands.md §4.2)`);
+  }
+
   /** The routed operation (§4.1): what the router puts in place of the inner adapter's `op`. */
   async function route(op: AdapterOp, args: OpArgs, local: InnerAdapter, names: FieldNames, inTx: boolean): Promise<unknown> {
     const isRead = READS.has(op);
@@ -1047,6 +1061,7 @@ export function createRouter(h: RouterHost) {
     }
     const model = args.modelKey ?? args.model;
     const trace = (to: RouteTrace["to"]) => h.onRoute?.({ op, model, to });
+    if ((op === "update" || op === "updateMany") && getRequest()?.command) checkPlacement(op, model, args, names);
     if (!isRead) {
       const r = getRequest();
       r?.memo?.clear();
@@ -1586,7 +1601,7 @@ export function createRouter(h: RouterHost) {
         return;
       case "refAdd":
         if (!h.refAdd) throw refuse(`a row referencing user ${nd.userId} needs its home's refAdd (§6.2), which this shard does not make`);
-        await h.refAdd(nd.userId);
+        await h.refAdd(nd.userId, r.command);
         (r.refs ??= new Set()).add(nd.userId);
         return;
       case "probe":
@@ -1668,7 +1683,9 @@ export function createRouter(h: RouterHost) {
           const why = fresh.length ? `more than ${MAX_NEEDS} distinct needs` : `a run recorded only needs already satisfied (${t.needs.map((x) => x.kind).join(", ")})`;
           console.error(`ember: auth ${AUTH_BUSY}: a transaction of ${r.flow ?? "a request"} on Auth shard ${self} stopped re-running: ${why} (§4.2: K + 1 runs for K ≤ ${MAX_NEEDS} needs)`);
           keptWrites(r, span, "its transaction stopped re-running", true);
-          throw authBusy(`the transaction could not complete: ${why}`);
+          const busy = authBusy(`the transaction could not complete: ${why}`);
+          if (fresh.length) tooMany.add(busy);
+          throw busy;
         }
         try {
           for (const nd of fresh) await satisfy(r, span, nd);

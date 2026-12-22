@@ -6,7 +6,7 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { getCurrentAdapter } from "@better-auth/core/context";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { commandsTest, KEY_MOVES_MAX, REFERENCE_WAIT_MS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
+import { commandsTest, HOOK_FAILED_MS, HOOK_FAILED_TRIES, KEY_MOVES_MAX, REFERENCE_WAIT_MS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
 import { bucketOfTag, shardOf, taggedRandom } from "../../src/routing.ts";
 import { PENDING_TIMEOUT_MS } from "../../src/shards/directory.ts";
 import type { AuthRpc } from "../../src/worker.ts";
@@ -39,6 +39,8 @@ afterEach(() => {
   cmdHooks.after = undefined;
   cmdHooks.oldDirectory = false;
   cmdHooks.down = undefined;
+  cmdHooks.deaf = undefined;
+  delete commandsTest.referenceWaitMs;
   delete commandsTest.afterPrepare;
   delete commandsTest.deadlineMs;
   vi.restoreAllMocks();
@@ -364,10 +366,47 @@ describe("conflicts and references (§4.2, §6.2)", () => {
     expect(await until(3, waits)).toMatchObject({ ok: true });
   });
 
-  it("a reference to a user another command is still creating waits for it, 60 s from its first retry", async () => {
+  it("a key given up a moment ago is free for a new user, on the key's own D as anywhere else; one really held is not", async () => {
+    // The old holder's alarm never runs, so its release stays in its queue: only D's question to it frees the key.
+    const quiet = (k: number, on: boolean) =>
+      runInDurableObject(authShard(k), async (_i, state) => {
+        const s = state.storage as unknown as Record<string, unknown>;
+        if (!on) return void delete s.setAlarm;
+        s.setAlarm = async () => {};
+        await state.storage.deleteAlarm();
+      });
+    try {
+      for (const k of [3, 2]) {
+        const old = await userOn(1, 3);
+        await quiet(1, true);
+        expect(await send1(1, wire({ model: "user", op: "delete", where: by("id", old.id) }))).toMatchObject({ ok: true });
+        expect(await entry("email", old.email)).toMatchObject({ state: 2, home: 1 });
+        expect(await send1(k, wire({ model: "user", op: "create", data: newUser(old.email, { id: taggedRandom(k) }) })), `on shard ${k}, D is 3`).toMatchObject({ ok: true });
+        await quiet(1, false);
+        await active("email", old.email, k);
+      }
+    } finally {
+      await quiet(1, false);
+    }
+    const held = await userOn(1, 3);
+    for (const k of [3, 2]) {
+      const start = Date.now();
+      expect(codeOf(await send1(k, wire({ model: "user", op: "create", data: newUser(held.email, { id: taggedRandom(k) }) }))), `on shard ${k}`).toBe("USER_ALREADY_EXISTS");
+      expect(Date.now() - start).toBeLessThan(4_000);
+    }
+    expect(await entry("email", held.email)).toMatchObject({ state: 2, home: 1 });
+  });
+
+  it("a key whose plugin is not installed is a ValidationError, as at one Auth DO, not a key no row has", async () => {
+    const username = `cmds-${rnd()}`;
+    const c = wire({ model: "user", op: "update", where: by("username", username), data: { name: "x" } }, { key: { kind: "username", key: username } });
+    expect(codeOf(await send1(await dirOf("username", username), c))).toBe("ValidationError");
+  });
+
+  it("a reference to a user another command is still creating waits for it, 60 s once no command creates it", async () => {
     const [org, id, email] = [await orgOn(2), taggedRandom(1), await keyAt("email", 0)];
     const member = wire({ model: "member", op: "create", data: { id: taggedRandom(2), organizationId: org.id, userId: id, role: "member", createdAt: Date.now() } });
-    for (const o of [{}, { retrySince: Date.now() - REFERENCE_WAIT_MS + 10_000 }]) expect(await send1(2, { ...member, ...o })).toEqual({ id: member.id, retry: "the user it names does not exist (yet)" });
+    for (const o of [{}, { retrySince: Date.now() - REFERENCE_WAIT_MS + 10_000 }]) expect(await send1(2, { ...member, ...o })).toEqual({ id: member.id, retry: "the user it names does not exist (yet)", unknownUser: id });
     const never = { ...member, id: "expired-reference", data: { ...member.data, id: taggedRandom(2) }, retrySince: Date.now() - REFERENCE_WAIT_MS - 1 };
     expect(codeOf(await send1(2, never))).toBe("USER_NOT_FOUND");
     expect(await send1(1, wire({ model: "user", op: "create", data: newUser(email, { id }) }))).toMatchObject({ ok: true });
@@ -378,6 +417,94 @@ describe("conflicts and references (§4.2, §6.2)", () => {
     const gone = await userOn(3, 0);
     expect(await send1(3, wire({ model: "user", op: "delete", where: by("id", gone.id) }))).toMatchObject({ ok: true });
     expect(codeOf(await send1(2, wire({ model: "member", op: "create", data: { ...member.data, id: taggedRandom(2), userId: gone.id } })))).toBe("USER_NOT_FOUND");
+  });
+
+  it("a home on a version that does not say whether the user was deleted is asked again, and leaves no tombstone", async () => {
+    const [org, id] = [await orgOn(2), taggedRandom(1)];
+    const member = wire({ model: "member", op: "create", data: { id: taggedRandom(2), organizationId: org.id, userId: id, role: "member", createdAt: Date.now() } });
+    cmdHooks.oldDirectory = true;
+    expect(await send1(2, member)).toMatchObject({ retry: expect.any(String), unknownUser: id });
+    cmdHooks.oldDirectory = false;
+    expect(await on(2, `SELECT * FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, id)).toEqual([]);
+    expect(await until(1, wire({ model: "user", op: "create", data: newUser(await keyAt("email", 0), { id }) }))).toMatchObject({ ok: true });
+    expect(await send1(2, member)).toMatchObject({ ok: true });
+  });
+
+  it("the user's home goes down for longer than the wait, and its create comes long after the home is back: the member waits for it", async () => {
+    commandsTest.referenceWaitMs = 300;
+    const org = await orgOn(2);
+    let u: { id: string; rowId: string };
+    // A home no shard reaches, for the commands to it and for O's registration.
+    do [u] = (await issue([{ model: "user", op: "create", data: newUser(`cmds-${rnd()}@example.test`) }])) as [{ id: string; rowId: string }];
+    while (shardOf(u.rowId, N) === 2);
+    await settled([u]);
+    const home = shardOf(u.rowId, N);
+    let down = true;
+    cmdHooks.down = home;
+    const members: AuthCommandOut[] = [];
+    commandGate.on = async (c) => {
+      if (c.shard === home && down) throw new Error("test: this Auth shard is down");
+      const out = await c.run();
+      if (c.shard === 2) members.push(...out);
+      return out;
+    };
+    do [u] = (await issue([{ model: "user", op: "create", data: newUser(`cmds-${rnd()}@example.test`) }])) as [{ id: string; rowId: string }];
+    while (shardOf(u.rowId, N) !== home);
+    const [m] = await issue([{ model: "member", op: "create", data: { organizationId: org.id, userId: u.rowId, role: "member", createdAt: Date.now() } }]);
+    const last = () => JSON.stringify(members.at(-1));
+    // 1. O cannot register: another failure, for longer than the wait.
+    await sleep(600);
+    expect(last()).toContain("retry");
+    expect(last()).not.toContain("unknownUser");
+    // 2. The home answers O, and its own pair is still backing off: `unknown`, for longer than the wait.
+    cmdHooks.down = undefined;
+    await sleep(600);
+    expect(last()).toContain("unknownUser");
+    // 3. Down again for O with the create still unsent, then all of it back.
+    cmdHooks.down = home;
+    await sleep(600);
+    expect(last()).not.toContain("unknownUser");
+    cmdHooks.down = undefined;
+    down = false;
+    expect(await settled([u, m!])).toMatchObject([{ ok: true }, { ok: true, result: { userId: u.rowId } }]);
+  });
+
+  it("a user whose create failed for good: the member naming it ends too, once the wait is over", async () => {
+    commandsTest.referenceWaitMs = 300;
+    const [org, taken] = [await orgOn(2), await userOn(1, 0)];
+    const [u] = await issue([{ model: "user", op: "create", data: newUser(taken.email) }]);
+    const [m] = await issue([{ model: "member", op: "create", data: { organizationId: org.id, userId: u!.rowId, role: "member", createdAt: Date.now() } }]);
+    expect(await settled([u!, m!])).toMatchObject([{ error: { code: "USER_ALREADY_EXISTS" } }, { error: { code: "USER_NOT_FOUND" } }]);
+  });
+
+  it("a user's delete reaches the shards with rows naming the user before it answers, within a bound; one that does not answer changes nothing", async () => {
+    const tombs = async (k: number, id: string) => (await on(k, `SELECT "userId" FROM "_ember_auth_ref_tombs" WHERE "userId" = ?`, id)).length;
+    const org = await orgOn(2);
+    const users = [await userOn(1, 0), await userOn(1, 0), await userOn(1, 0), await userOn(1, 0)];
+    for (const u of users) expect(await until(2, wire({ model: "member", op: "create", data: { id: taggedRandom(2), organizationId: org.id, userId: u.id, role: "member", createdAt: Date.now() } }))).toMatchObject({ ok: true });
+    const del = (u: { id: string }) => wire({ model: "user", op: "delete", where: by("id", u.id) });
+    // Home 1's alarm would send it too, a moment later: not during this.
+    await runInDurableObject(authShard(1), async (_i, state) => {
+      (state.storage as unknown as Record<string, unknown>).setAlarm = async () => {};
+      await state.storage.deleteAlarm();
+    });
+    try {
+      expect(await send1(1, del(users[0]!))).toMatchObject({ ok: true });
+      expect(await tombs(2, users[0]!.id)).toBe(1);
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      cmdHooks.deaf = 2;
+      const start = Date.now();
+      expect(await send(1, users.slice(1).map(del))).toMatchObject([{ ok: true }, { ok: true }, { ok: true }]);
+      // One bound for the call, not one per command: the app shard waits 10 s for all of it.
+      expect(Date.now() - start).toBeLessThan(4_000);
+      expect(await tombs(2, users[1]!.id)).toBe(0);
+    } finally {
+      await runInDurableObject(authShard(1), (_i, state) => void delete (state.storage as unknown as Record<string, unknown>).setAlarm);
+      cmdHooks.deaf = undefined;
+    }
+    // Still queued: the next alarm sends them.
+    await runInDurableObject(authShard(1), (_i, state) => state.storage.setAlarm(Date.now()));
+    await vi.waitFor(async () => expect(await Promise.all(users.map((u) => tombs(2, u.id)))).toEqual([1, 1, 1, 1]), { timeout: 15_000, interval: 50 });
   });
 
   it("end to end: one mutation creates a user, an organization elsewhere and the membership between them", async () => {
@@ -403,6 +530,40 @@ describe("a command writes one shard (§4.4, #408)", () => {
     expect(codeOf(await send1(2, c))).toBe("CommandNotRoutable");
     expect(await on(2, `SELECT * FROM "member" WHERE "organizationId" = ?`, org.id)).toEqual([]);
     expect(await on(1, `SELECT "name" FROM "user" WHERE "id" = ?`, user.id)).toEqual([{ name: "Synthetic" }]);
+  });
+
+  it("an update that gives a row an owner on another shard is refused against the stored row: by key, by id, and from a hook", async () => {
+    const [here, near, far, user, sub] = [await orgOn(3), await orgOn(3), await orgOn(2), await userOn(3, 0), await keyAt("stripeSubscription", 1)];
+    const subId = taggedRandom(3);
+    expect(await until(3, wire({ model: "subscription", op: "create", data: { id: subId, plan: "pro", referenceId: here.id, stripeSubscriptionId: sub, status: "active" } }))).toMatchObject({ ok: true });
+    await active("stripeSubscription", sub);
+    const bySub = (referenceId: string) => wire({ model: "subscription", op: "update", where: by("stripeSubscriptionId", sub), data: { referenceId } }, { key: { kind: "stripeSubscription", key: sub } });
+    const viaD = async (c: AuthCommandIn) => {
+      const { holder, bid } = redirectOf(await send1(1, c));
+      return send1(holder, { ...c, bid });
+    };
+    const owner = () => on(3, `SELECT "referenceId" FROM "subscription" WHERE "id" = ?`, subId);
+    expect(codeOf(await viaD(bySub(far.id)))).toBe("CommandNotRoutable");
+    expect(await owner()).toEqual([{ referenceId: here.id }]);
+    // The app shard's mutation refuses this one first.
+    expect(codeOf(await send1(3, wire({ model: "subscription", op: "update", where: by("id", subId), data: { referenceId: far.id } })))).toBe("CommandNotRoutable");
+    expect(await viaD(bySub(near.id))).toMatchObject({ ok: true });
+    expect(await owner()).toEqual([{ referenceId: near.id }]);
+
+    const m = { id: taggedRandom(3), organizationId: here.id, userId: user.id, role: "member", createdAt: Date.now() };
+    const team = { id: taggedRandom(3), organizationId: here.id, name: "Synthetic team", createdAt: Date.now() };
+    expect(await until(3, wire({ model: "member", op: "create", data: m }))).toMatchObject({ ok: true });
+    expect(await send1(3, wire({ model: "team", op: "create", data: team }))).toMatchObject({ ok: true });
+    for (const [model, id] of [["member", m.id], ["team", team.id]] as const) {
+      expect(codeOf(await send1(3, wire({ model, op: "update", where: by("id", id), data: { organizationId: far.id } }))), model).toBe("CommandNotRoutable");
+    }
+    cmdHooks.on = async (model) => {
+      if (model !== "member") return;
+      const db = await getCurrentAdapter(null as never);
+      await db.update({ model: "subscription", where: [{ field: "id", value: subId }], update: { referenceId: far.id } }).catch(() => null);
+    };
+    expect(codeOf(await send1(3, wire({ model: "member", op: "update", where: by("id", m.id), data: { role: "admin" } })))).toBe("CommandNotRoutable");
+    expect(await owner()).toEqual([{ referenceId: near.id }]);
   });
 
   it("a create whose id is another shard's bucket is refused, and one in another bucket than its owner's", async () => {
@@ -460,6 +621,29 @@ describe("hooks across the transaction's re-runs (§4.4)", () => {
     expect(await on(3, `SELECT * FROM "_ember_auth_cmd_hook_fails" WHERE "id" = ?`, c.id)).toEqual([]);
     cmdHooks.down = undefined;
     expect(await send1(3, c)).toMatchObject({ ok: true });
+  });
+
+  it.each([["", false], [", even when the hook swallows it", true]])("a hook that needs more than 8 answers of other shards fails as a hook does, so the command ends%s", async (_what, swallow) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let reads = 8;
+    cmdHooks.on = async () => {
+      const db = await getCurrentAdapter(null as never);
+      for (let i = 0; i < reads; i++) {
+        const read = db.findOne({ model: "user", where: [{ field: "id", value: `e001${String(i).padStart(29, "0")}` }] });
+        await (swallow ? read.catch(() => null) : read);
+      }
+    };
+    const create = async () => wire({ model: "user", op: "create", data: newUser(await keyAt("email", 3), { id: taggedRandom(3) }) });
+    expect(await send1(3, await create())).toMatchObject({ ok: true });
+    reads = 9;
+    const c = await create();
+    const fails = () => on(3, `SELECT "n" FROM "_ember_auth_cmd_hook_fails" WHERE "id" = ?`, c.id);
+    expect(await send1(3, c)).toMatchObject({ retry: expect.stringContaining("more than 8 answers of other Auth shards") });
+    expect(await fails()).toEqual([{ n: 1 }]);
+    await on(3, `UPDATE "_ember_auth_cmd_hook_fails" SET "n" = ?, "since" = "since" - ? WHERE "id" = ?`, HOOK_FAILED_TRIES - 1, HOOK_FAILED_MS, c.id);
+    const out = await send1(3, c);
+    expect(codeOf(out)).toBe("HookFailed");
+    expect(JSON.stringify(out)).toContain("more than 8 answers of other Auth shards");
   });
 
   it("the hooks' deadline is the command's, not each run's", async () => {

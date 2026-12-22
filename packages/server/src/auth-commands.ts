@@ -291,7 +291,8 @@ function placeCommand(route: AuthCommandRoute, shards: number, rowId: string): {
 
 /**
  * Checks one call of `ctx.authCommands.<model>.<op>`, draws its ids and routes it at `shards` Auth shards (§2, §4.1,
- * §4.2). Throws ValidationError, and at N > 1 CommandNotRoutable for a command that names no single owner (rule 4).
+ * §4.2). Throws ValidationError, and at N > 1 CommandNotRoutable for a command that names no single owner (rule 4), or
+ * for an update that gives its row an owner on another shard: a row never moves (the Auth shard checks the others).
  */
 export function prepareAuthCommand(source: string, model: string, op: AuthCommandOp, where: unknown, data: unknown, opts: AuthCommandOptions | undefined, shards = 1): PreparedAuthCommand {
   if (!MODEL_NAME.test(model)) throw new EmberError("ValidationError", `authCommands: ${JSON.stringify(model)} is not a model name`);
@@ -309,6 +310,13 @@ export function prepareAuthCommand(source: string, model: string, op: AuthComman
   if (route.rule === "none" && shards > 1) throw new EmberError("CommandNotRoutable", `authCommands.${model}.${op}: ${route.why} (docs/design/auth-commands.md §4.2)`);
   const drawn = authCommandIds(source, key);
   const { target, rowId } = placeCommand(route, shards, drawn.rowId);
+  if (op === "update" && target !== null) {
+    const field = placedBy(model)[0];
+    const owner = field === undefined ? undefined : d[field];
+    if (typeof owner === "string" && owner !== "" && authIdBucket(owner) % shards !== target) {
+      throw new EmberError("CommandNotRoutable", `authCommands.${model}.update: the new ${field} is on another Auth shard than the row, which cannot move: create a row there and delete this one (docs/design/auth-commands.md §4.2)`);
+    }
+  }
   const ids = { id: drawn.id, rowId };
   const stored = op === "create" ? { ...d, id: ids.rowId } : d;
   const dataJson = JSON.stringify(stored);

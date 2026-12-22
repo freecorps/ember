@@ -2,7 +2,7 @@
 // what one call carries, what a pair costs to look up, and what an Auth DO that hangs or a pair that fails holds up.
 // The real Auth DO is on the other side in packages/auth/test/plugins/commands.test.ts.
 import { env, runInDurableObject } from "cloudflare:test";
-import { internalMutation, mutation, v, type MutationCtx } from "@freecorps/ember-server";
+import { authIdBucket, internalMutation, mutation, v, type MutationCtx } from "@freecorps/ember-server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AUTH_COMMANDS_BATCH_BYTES, AUTH_COMMANDS_STUCK_MS, CMD_KEYS_PAIR, cmdBatch, cmdNextAt, cmdPairs, cmdStuck, type AuthCommandAnswer, type AuthCommandSend } from "../src/auth-commands.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
@@ -38,11 +38,21 @@ const withJob = mutation({
     ctx.scheduler.runAfter(jobInMs, "cmds:tick");
   },
 });
+/** A user, and a member naming it in an organization of the next Auth shard (of 4), in one mutation. */
+const join = mutation({
+  args: {},
+  handler: (ctx: MutationCtx) => {
+    const user = ctx.authCommands.user.create({ name: "x" });
+    const home = authIdBucket(user.rowId) % 4;
+    const org = `e00${(home + 1) % 4}${"0".repeat(29)}`;
+    return { user: user.id, userId: user.rowId, home, member: ctx.authCommands.member.create({ organizationId: org, userId: user.rowId, role: "member" }).id };
+  },
+});
 type Apply = (target: number, batch: AuthCommandSend[]) => Promise<AuthCommandAnswer[]>;
 const ok: Apply = async (_t, batch) => batch.map((c) => ({ id: c.id, ok: true as const }));
 /** The test app with `cmds:issue`, its commands answered by `apply`. */
 function withAuth(apply: Apply, authCommands: EmberConfig["authCommands"] = {}, more: Partial<NonNullable<NonNullable<EmberConfig["auth"]>["commands"]>> = {}): void {
-  setEmberConfig({ ...config, functions: { ...(config.functions as Record<string, unknown>), cmds: { issue, byKey, tick, withJob } }, auth: { ...config.auth!, commands: { ...more, apply: (_env, target, _source, batch) => apply(target, batch) } }, authCommands: { backoffBaseMs: 20, backoffMaxMs: 100, ...authCommands } });
+  setEmberConfig({ ...config, functions: { ...(config.functions as Record<string, unknown>), cmds: { issue, byKey, tick, withJob, join } }, auth: { ...config.auth!, commands: { ...more, apply: (_env, target, _source, batch) => apply(target, batch) } }, authCommands: { backoffBaseMs: 20, backoffMaxMs: 100, ...authCommands } });
 }
 const run = async (shard: string, args: { n: number; pad?: number }) => expect((await api("mutation", { fn: "cmds:issue", args, shard })).body).toMatchObject({ ok: true });
 const pending = (shard: string) => inShard(shard, (d) => Number(d.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_commands"`).rows[0]!.n));
@@ -313,6 +323,52 @@ describe("commands by a directory key at N > 1", () => {
     await expect.poll(() => pending(shard), { timeout: 8000 }).toBe(0);
     const waits = at.slice(1).map((t, i) => t - at[i]!);
     for (const [i, w] of waits.entries()) expect(w, `hop ${i + 1} of ${JSON.stringify(waits)}`).toBeGreaterThanOrEqual(40 * 2 ** i);
+  });
+
+  it("the wait for a user no home knows starts at that answer, once this shard's own create of the user is answered (§4.2)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let member: "busy" | "unknown" | "ok" = "busy";
+    let create: "down" | "failed" = "down";
+    let userId = "";
+    const sent: AuthCommandSend[] = [];
+    sharded(async (_t, batch) => batch.map((c): AuthCommandAnswer => {
+      if (c.model === "user") {
+        if (create === "down") throw new Error("synthetic: the user's home is down");
+        return { id: c.id, ok: false, error: { code: "USER_ALREADY_EXISTS", message: "x" } };
+      }
+      sent.push(c);
+      return member === "ok" ? { id: c.id, ok: true } : { id: c.id, retry: member, ...(member === "unknown" ? { unknownUser: userId } : {}) };
+    }));
+    const shard = newShard();
+    const tries = async (k: number) => expect.poll(() => sent.length, { timeout: 5000 }).toBeGreaterThan(k);
+    const since = async () => (await rowsOf(shard)).find((r) => r.model === "member")!.retry_since;
+    const { body } = await api("mutation", { fn: "cmds:join", args: {}, shard });
+    expect(body).toMatchObject({ ok: true });
+    userId = (body as unknown as { value: { userId: string } }).value.userId;
+    // The home is down for O too: any number of failed tries start no wait.
+    await tries(3);
+    expect(await since()).toBeNull();
+    // It is back, and does not know the user: the create is still waiting here.
+    member = "unknown";
+    await tries(sent.length + 3);
+    expect(await since()).toBeNull();
+    // The create is answered, and made no user: the wait starts at the next such answer.
+    create = "failed";
+    await expect.poll(async () => (await rowsOf(shard)).length, { timeout: 5000 }).toBe(1);
+    const answered = Date.now();
+    await expect.poll(since, { timeout: 5000 }).not.toBeNull();
+    const start = Number(await since());
+    expect(Math.abs(start - answered)).toBeLessThan(3000);
+    // It goes on from there through other failures, and every later try carries it.
+    member = "busy";
+    await tries(sent.length + 2);
+    member = "unknown";
+    await tries(sent.length + 2);
+    expect(await since()).toBe(start);
+    expect(sent.at(-1)!.retrySince).toBe(start);
+    expect(sent[0]).not.toHaveProperty("retrySince");
+    member = "ok";
+    await expect.poll(() => pending(shard), { timeout: 5000 }).toBe(0);
   });
 
   it("an answer that moves a row nowhere valid is refused whole: the rows go again", async () => {

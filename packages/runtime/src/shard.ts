@@ -5454,6 +5454,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.driver.transaction(() =>
       cmdRecord(this.driver, target, rows, answers as AuthCommandAnswer[], Date.now(), {
+        shards: hook?.shards ?? 1,
         backoff: (a) => this.cmdBackoff(a),
         onComplete: (fn, args) => {
           this.insertJob({ fn, args, kind: "mutation", runAt: Date.now() });

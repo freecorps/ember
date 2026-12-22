@@ -16,7 +16,7 @@
 // - **Backoff and report**: a failed call backs the pair off (1 s, doubling, capped at 5 minutes); a pair is never
 //   parked. A pair whose head has failed for 10 minutes is reported (`stuckAuthCommands`).
 
-import type { SqlDriver } from "@freecorps/ember-server";
+import { authIdBucket, type SqlDriver } from "@freecorps/ember-server";
 
 type Sql = Pick<SqlDriver, "exec">;
 
@@ -40,7 +40,7 @@ export interface AuthCommandSend {
   data: Record<string, unknown>;
   /** The issuance time (§5.2): every target refuses a command older than the cutoff that it has no `seen` entry for. */
   createdAt: number;
-  /** When the command first got `retry` (§4.2's create-then-reference wait). */
+  /** Since when it waits for a user nobody is creating here (§4.2's create-then-reference wait). */
   retrySince?: number;
   /** N > 1: the directory key the command names its row by (§4.2 rule 3), so its target is the key's directory shard. */
   key?: { kind: string; key: string };
@@ -58,7 +58,7 @@ export interface AuthCommandSend {
 export type AuthCommandAnswer =
   | { id: string; ok: true; result?: unknown }
   | { id: string; ok: false; error: { code: string; message: string } }
-  | { id: string; retry: string }
+  | { id: string; retry: string; /** §4.2: the user it names, which its home has no trace of. */ unknownUser?: string }
   | { id: string; redirect: { holder: number; bid: string } }
   | { id: string; notHeld: string };
 
@@ -201,7 +201,8 @@ function isAnswer(a: unknown): a is AuthCommandAnswer {
   if (!a || typeof a !== "object") return false;
   const x = a as Record<string, unknown>;
   if (typeof x.id !== "string") return false;
-  if (typeof x.retry === "string" || typeof x.notHeld === "string") return true;
+  if (typeof x.retry === "string") return x.unknownUser === undefined || typeof x.unknownUser === "string";
+  if (typeof x.notHeld === "string") return true;
   if (x.redirect !== undefined) return !!x.redirect && typeof (x.redirect as { bid?: unknown }).bid === "string" && (x.redirect as { bid: string }).bid !== "";
   if (x.ok === true) return true;
   const e = x.error as Record<string, unknown> | undefined;
@@ -234,6 +235,8 @@ export function cmdCheckAnswer(sent: readonly CmdRow[], answers: unknown, shards
 
 /** What recording an answer does besides its own rows (the shard's). */
 export interface CmdRecordHost {
+  /** The number of Auth shards. */
+  shards: number;
   backoff(attempts: number): number;
   /** Schedules the row's `onComplete` with the result, in this transaction (a `_jobs` row due now). */
   onComplete(fn: string, args: { id: string; ok: boolean; result?: unknown; error?: { code: string; message: string } }): void;
@@ -253,6 +256,10 @@ function cmdMove(sql: Sql, row: CmdRow, to: { target: number | null; bid: string
   );
 }
 
+/** Whether this shard still waits for its own command creating the user `id` to be answered (§4.2). */
+const cmdCreatesUser = (sql: Sql, id: string, shards: number): boolean =>
+  sql.exec(`SELECT 1 AS x FROM "_ember_auth_commands" WHERE "target" = ? AND "model" = 'user' AND "op" = 'create' AND json_extract("data", '$.id') = ? LIMIT 1`, authIdBucket(id) % shards, id).rows.length > 0;
+
 /**
  * Records a checked answer (`cmdCheckAnswer`) in the caller's transaction (§4.3): the results delete their rows and
  * schedule their `onComplete`; a `redirect` or a `notHeld` moves its row to another pair; the first `retry` backs its
@@ -266,7 +273,11 @@ export function cmdRecord(sql: Sql, target: number, sent: readonly CmdRow[], ans
     if ("retry" in a) {
       // A transient failure (§4.4 step 3): the command's own attempt, backed off with its row; its pair waits for it.
       const attempts = row.attempts + 1;
-      sql.exec(`UPDATE "_ember_auth_commands" SET "attempts" = ?, "next_at" = ?, "retry_since" = COALESCE("retry_since", ?) WHERE "seq" = ?`, attempts, now + host.backoff(attempts), now, row.seq);
+      // §4.2: the wait for a user no home knows starts at the first answer that says so, never at another failure, and
+      // not while this shard's own command creating the user is unanswered: held by an outage, a backoff or its pair's
+      // head for however long, that create still comes.
+      const since = a.unknownUser === undefined ? row.retrySince : cmdCreatesUser(sql, a.unknownUser, host.shards) ? null : (row.retrySince ?? now);
+      sql.exec(`UPDATE "_ember_auth_commands" SET "attempts" = ?, "next_at" = ?, "retry_since" = ? WHERE "seq" = ?`, attempts, now + host.backoff(attempts), since, row.seq);
       if (i > 0) sql.exec(`DELETE FROM "_ember_auth_cmd_pairs" WHERE "target" = ?`, target);
       // The head is failing since its first retry (the report's `since`); the call itself answered, so the pair's
       // call backoff is over.

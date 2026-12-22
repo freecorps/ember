@@ -32,9 +32,12 @@
  *   it answers `notHeld`, never cached. So the cache passes a holder only once it can never apply the command.
  * - The effect runs through the adapter's router and its re-runs (`shards/router.ts`): a key it sets is reserved before
  *   the run that commits, a user it names is registered with its home. A write to another shard is refused
- *   (`CommandNotRoutable`): nothing would make it durable with the command.
+ *   (`CommandNotRoutable`): nothing would make it durable with the command. So is an update that gives a row an owner
+ *   on another shard: the row would stay on this one.
  * - A key is in conflict only with an **active** entry (`KeyTaken`); a pending one is transient (§6.2). A user its home
- *   has no trace of is waited for 60 s from the command's first `retry`: another command may be creating it (§4.2).
+ *   has no trace of is waited for, since another command may be creating it: 60 s from `retrySince`, which the app shard
+ *   sets by the answer's `unknownUser` once no command of its own creates that user (§4.2).
+ * - A user's delete reaches the shards that hold rows naming the user before the answer, best effort (§4.4).
  *
  * What a command may do, until slice 3's tenant checks (§7): commands from `global:main` (a system source, §7.1) on
  * the models of `COMMAND_MODELS`, so never a row that carries a credential (`account`, `verification`, `passkey`,
@@ -50,8 +53,9 @@ import { hiddenFieldsOf } from "./hidden.ts";
 import type { CapturedHooks, DatabaseHooksEntry } from "./plugin-hooks.ts";
 import { AUTH_NOT_ROUTABLE } from "./routing.ts";
 import { dirEntry, holds } from "./shards/directory.ts";
-import { isUserUnknown } from "./shards/refs.ts";
-import { AUTH_BUSY, KeyTaken } from "./shards/reservations.ts";
+import { unknownUserOf } from "./shards/refs.ts";
+import { AUTH_BUSY, KEY_RETRY_MS, KeyTaken } from "./shards/reservations.ts";
+import { isTooManyNeeds } from "./shards/router.ts";
 
 /** One command as the app shard sends it (the runtime's `AuthCommandSend`). */
 export interface AuthCommandIn {
@@ -61,6 +65,7 @@ export interface AuthCommandIn {
   where: unknown[];
   data: Record<string, unknown>;
   createdAt: number;
+  /** Since when it waits for a user its home does not know (§4.2). */
   retrySince?: number;
   /** The directory key it names its row by (N > 1). */
   key?: { kind: string; key: string };
@@ -74,7 +79,7 @@ export interface AuthCommandIn {
 export type AuthCommandOut =
   | { id: string; ok: true; result?: unknown }
   | { id: string; ok: false; error: { code: string; message: string } }
-  | { id: string; retry: string }
+  | { id: string; retry: string; /** The user it names, which its home has no trace of (§4.2). */ unknownUser?: string }
   | { id: string; redirect: { holder: number; bid: string } }
   | { id: string; notHeld: string };
 
@@ -106,8 +111,10 @@ export const HOOK_FAILED_TRIES = 10;
 export const HOOK_FAILED_MS = 10 * 60_000;
 /** §4.3: how many times D resolves a command's key again, each time to another binding, before `KeyUnstable`. */
 export const KEY_MOVES_MAX = 8;
-/** §4.2: how long a command waits for a user its home does not know, from the command's first `retry`. */
+/** §4.2: how long a command waits for a user its home does not know, once no command of its app shard creates it. */
 export const REFERENCE_WAIT_MS = 60_000;
+/** §4.4: what the flushes of one call's user deletes take at most, all together: the app shard waits 10 s for the call. */
+export const COMMAND_FLUSH_MS = 2_000;
 
 export const SEEN_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_auth_cmd_seen" ("source" TEXT NOT NULL, "id" TEXT NOT NULL, "result" TEXT NOT NULL, "rr" INTEGER NOT NULL DEFAULT 0, "at" INTEGER NOT NULL, PRIMARY KEY ("source", "id")) STRICT`,
@@ -145,8 +152,11 @@ export interface CommandApplierDeps {
   /** N > 1 Auth shards: this one's index and its part in applying a command. */
   shards?: {
     self: number;
-    /** Runs `fn`, one command, in the router's and the directory's request scopes, as a command. */
-    run<T>(fn: () => Promise<T>): Promise<T>;
+    /**
+     * Runs `fn`, one command, in the router's and the directory's request scopes, as a command. The users it deleted
+     * are then sent to the shards that name them, for at most `flushMs()`; a failed send changes nothing here.
+     */
+    run<T>(fn: () => Promise<T>, flushMs: () => number): Promise<T>;
     /** Runs a create that keeps its own row id (`ShardHooks.carrying`). */
     carrying<T>(rowId: string, fn: () => Promise<T>): Promise<T>;
     /** Whether this shard is the key's directory shard. */
@@ -158,9 +168,9 @@ export interface CommandApplierDeps {
 /**
  * Test seams (not exported from the package): `afterPrepare` runs between a command's prepare and its commit, so a
  * test can land another call carrying the same command in between (§5.4's two calls in flight); `deadlineMs` replaces
- * `COMMAND_DEADLINE_MS`.
+ * `COMMAND_DEADLINE_MS`, `referenceWaitMs` `REFERENCE_WAIT_MS`.
  */
-export const commandsTest: { afterPrepare?: (source: string, id: string) => Promise<void>; deadlineMs?: number } = {};
+export const commandsTest: { afterPrepare?: (source: string, id: string) => Promise<void>; deadlineMs?: number; referenceWaitMs?: number } = {};
 
 type Fields = ReturnType<typeof getAuthTables>[string]["fields"];
 type Result = Extract<AuthCommandOut, { ok: boolean }>;
@@ -482,7 +492,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
   };
 
   /** A failure's code and whether it is permanent (§4.4 steps 3, 4). Unknown errors are transient: retried, reported. */
-  const classify = (c: AuthCommandIn, e: unknown, t: Try): { permanent: true; code: string; message: string } | { permanent: false; message: string; hook?: string } => {
+  const classify = (c: AuthCommandIn, e: unknown, t: Try): { permanent: true; code: string; message: string } | { permanent: false; message: string; hook?: string; unknownUser?: string } => {
     if (e instanceof Permanent) return { permanent: true, code: e.code, message: e.message };
     const message = messageOf(e);
     // The router's refusal, whatever ran into it (N > 1): what no shard answers (a write to another shard, a read by no
@@ -490,7 +500,11 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // (`storageFailed`).
     if ((e as { name?: unknown } | null | undefined)?.name === AUTH_NOT_ROUTABLE) return { permanent: true, code: "CommandNotRoutable", message };
     // §4.2: another command may still be creating the user.
-    if (isUserUnknown(e) && (c.retrySince === undefined || now() - c.retrySince < REFERENCE_WAIT_MS)) return { permanent: false, message: "the user it names does not exist (yet)" };
+    const unknownUser = unknownUserOf(e);
+    if (unknownUser !== undefined && (c.retrySince === undefined || now() - c.retrySince < (commandsTest.referenceWaitMs ?? REFERENCE_WAIT_MS))) return { permanent: false, message: "the user it names does not exist (yet)", unknownUser };
+    // A command alone needs at most four answers of other shards (a user's four directory keys): the rest are its hooks',
+    // and they ask for as many on every try.
+    if (isTooManyNeeds(e)) return { permanent: false, message: "the command and its hooks need more than 8 answers of other Auth shards (each row read there, key reserved or user registered is one)", hook: t.hookFailure?.by ?? "a database hook" };
     // An endpoint-style error a database hook threw: its 4xx is the app's answer, a 5xx is a failure to retry.
     if (isAPIError(e) && !((e as { statusCode?: number }).statusCode! >= 500)) {
       const body = (e as { body?: { code?: unknown; message?: unknown } }).body;
@@ -539,8 +553,8 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     });
   };
 
-  /** One command (§4.4). */
-  const applyOne = async (ctx: CommandContext, source: string, c: AuthCommandIn): Promise<AuthCommandOut> => {
+  /** One command (§4.4). `flush`: what is left of the call's `COMMAND_FLUSH_MS`. */
+  const applyOne = async (ctx: CommandContext, source: string, c: AuthCommandIn, flush: { left: number }): Promise<AuthCommandOut> => {
     // 1. Prepare.
     const hit = answered(source, c);
     if (hit) return hit;
@@ -551,6 +565,13 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     const byKey = shards && c.key ? { ...c.key, bid: c.bid } : null;
     const elsewhere = () => byKey !== null && !holds(sql, byKey.kind, byKey.key, byKey.bid);
     if (byKey && byKey.bid === undefined) {
+      // A field this Auth DO does not have (its plugin is not installed) is the error it is at N = 1, not a key no row has.
+      try {
+        whereToDb(ctx.options, c.model, c.where);
+      } catch (e) {
+        if (e instanceof Permanent) return permanent(source, c, e.code, e.message);
+        throw e;
+      }
       if (!(await shards!.isDirOf(byKey.kind, byKey.key))) return permanent(source, c, "CommandNotRoutable", `Auth shard ${shards!.self} is not the directory shard of this ${byKey.kind}`);
       if (elsewhere()) return resolve(source, c);
     }
@@ -580,8 +601,32 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // An `after` hook runs once the command is committed: its failure is logged, never the command's result.
     const onAfterCommitHookError = (e: unknown) => console.error(`ember: auth command ${c.id} (${c.model}.${c.op}): an after hook failed`, e);
     const commit = () => runWithTransaction(ctx.adapter, committed, { onAfterCommitHookError });
+    const begun = Date.now();
+    const inShards = async (s: NonNullable<typeof shards>): Promise<Stored> => {
+      let done = 0;
+      const run = async () => {
+        const r = await (c.op === "create" && typeof c.data.id === "string" ? s.carrying(c.data.id, commit) : commit());
+        done = Date.now();
+        return r;
+      };
+      const r = await s.run(run, () => Math.min(flush.left, begun + COMMAND_DEADLINE_MS - Date.now()));
+      flush.left -= Date.now() - done;
+      return r;
+    };
+    const apply = async (s: NonNullable<typeof shards>): Promise<Stored> => {
+      for (let i = 0; ; i++) {
+        try {
+          return await inShards(s);
+        } catch (e) {
+          // §6.2: this shard is the key's D, and its entry names another home, which may have given the key up a moment
+          // ago. The end of that try asked the holder: again, as a reserve sent to another D is, before it is a conflict.
+          if (!(e instanceof KeyTaken && e.untried) || i >= KEY_RETRY_MS.length) throw e;
+          await new Promise((go) => setTimeout(go, KEY_RETRY_MS[i]));
+        }
+      }
+    };
     try {
-      return await (shards ? shards.run(() => (c.op === "create" && typeof c.data.id === "string" ? shards.carrying(c.data.id, commit) : commit())) : commit());
+      return await (shards ? apply(shards) : commit());
     } catch (e) {
       // Another call committed the command meanwhile: its stored result.
       const after = answered(source, c);
@@ -591,7 +636,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       // 4. Permanent: written after `seen` again, in its own transaction.
       if (k.permanent) return permanent(source, c, k.code, k.message.slice(0, 1000));
       // 3. Transient: `retry`, unless a hook failed once too often.
-      return k.hook ? hookFailed(source, c, k.hook, k.message) : { id: c.id, retry: k.message.slice(0, 500) };
+      return k.hook ? hookFailed(source, c, k.hook, k.message) : { id: c.id, retry: k.message.slice(0, 500), ...(k.unknownUser === undefined ? {} : { unknownUser: k.unknownUser }) };
     }
   };
 
@@ -603,8 +648,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       prune();
       const out: AuthCommandOut[] = [];
       const ctx = await deps.context();
+      const flush = { left: COMMAND_FLUSH_MS };
       for (const c of commands) {
-        const answer = await applyOne(ctx, source, c);
+        const answer = await applyOne(ctx, source, c, flush);
         out.push(answer);
         // The batch ends at the first `retry`: the pair is a FIFO.
         if ("retry" in answer) break;

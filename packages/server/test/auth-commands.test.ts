@@ -190,6 +190,28 @@ describe("N > 1 Auth shards", () => {
     ]);
   });
 
+  test("an update never gives a row an owner on another shard; an owner on the same one is an ordinary field", () => {
+    const { e, rows } = engine(undefined, N);
+    const at = (bucket: number) => taggedAuthId(bucket, hex);
+    const move = (model: string, field: string, owner: unknown) => call(e, { model, op: "update", where: [{ field: "id", value: at(1) }], data: { [field]: owner } });
+    const placed = [["subscription", "referenceId"], ["member", "organizationId"], ["team", "organizationId"], ["invitation", "organizationId"], ["organizationRole", "organizationId"], ["teamMember", "teamId"], ["session", "userId"]] as const;
+    for (const [model, field] of placed) {
+      expect(() => move(model, field, at(2)), model).toThrow(expect.objectContaining({ code: "CommandNotRoutable" }));
+      // A legacy id is shard 0's.
+      expect(() => move(model, field, "legacy"), model).toThrow(expect.objectContaining({ code: "CommandNotRoutable" }));
+    }
+    expect(rows()).toEqual([]);
+    move("subscription", "referenceId", at(1 + N));
+    move("subscription", "referenceId", null);
+    // Not where a member lives.
+    move("member", "userId", at(2));
+    expect(rows().map((r) => r.target)).toEqual([1, 1, 1]);
+    // One Auth DO holds every row.
+    const one = engine();
+    call(one.e, { model: "subscription", op: "update", where: [{ field: "id", value: at(1) }], data: { referenceId: at(2) } });
+    expect(one.rows()).toHaveLength(1);
+  });
+
   test("rule 4 throws CommandNotRoutable and nothing is written", () => {
     const { e, rows } = engine(undefined, N);
     const [a, b] = [taggedAuthId(1, hex), taggedAuthId(2, hex)];

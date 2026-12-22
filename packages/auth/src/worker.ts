@@ -826,7 +826,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               },
               reserve: (wanted, fn, to) => this.#dir().withKeys(wanted, fn, to),
               // §6.2–§6.3 (#217 c5a1): the registration with a user's home, and this shard's references and copy.
-              refAdd: (userId) => this.#ref().register(userId),
+              refAdd: (userId, command) => this.#ref().register(userId, command),
               // #412: Better Auth's own delete, unwrapped: a served `deleteUser` is never routed again.
               deleteUser: async (userId) => ownDeleteUser((await this.auth.$context).internalAdapter)!(userId),
               refs: {
@@ -2715,8 +2715,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         self,
         // A command that failed fails for what the router recorded, whatever a hook made of it (a refusal it swallowed). One
         // that did not is committed: only an after hook's own write to another shard may have failed.
-        run: async (fn) => {
-          const out = await router.inRequest(() => this.#dir().inRequest([], fn, false, true), { flow: "an Auth command", command: true });
+        run: async (fn, flushMs) => {
+          const out = await router.inRequest(() => this.#dir().inRequest([], fn, { deletes: flushMs }, true), { flow: "an Auth command", command: true });
           if ("error" in out) throw out.failure ?? out.error;
           return out.value;
         },

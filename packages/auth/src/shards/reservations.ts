@@ -48,6 +48,8 @@ export class KeyTaken extends Error {
   constructor(
     readonly kind: string,
     key: string,
+    /** Refused here, by this shard's own entry (it is D), without the retries a reserve sent to D gets (`KEY_RETRY_MS`). */
+    readonly untried = false,
   ) {
     super(`the ${kind} ${key} is another row's`);
   }
@@ -111,7 +113,8 @@ export interface DirectoryHost {
 
 /** §4.2: a remote call has a 2 s deadline. §5.2 step 5: two retries with a new id, after 200 and 800 ms. */
 const DEADLINE_MS = 2000;
-const RETRY_MS = [200, 800];
+/** §5.2 step 5: the waits before a refused reserve is sent again, while D asks the key's holder. */
+export const KEY_RETRY_MS: readonly number[] = [200, 800];
 const AUDIT_EVERY_MS = 86_400_000;
 const AUDIT_SAMPLE = 16;
 const AUDIT_META = "dir_audit_at";
@@ -185,9 +188,10 @@ interface Scope {
   queued: number | null;
   /**
    * Whether its end flushes the mirror's pairs (#217 c5b1): a request's own scope all of them; one a write served for
-   * shard k opens, the pair to k only, within half the deadline (k is up, and a third home's 2 s would spend k's).
+   * shard k opens, the pair to k only, within half the deadline (k is up, and a third home's 2 s would spend k's); an
+   * Auth command's (#235) the users it deleted, within what `deletes` answers then (ms).
    */
-  flush: boolean | number;
+  flush: boolean | number | { deletes: () => number };
   /** The queue's sequence ranges `(after, upTo]` its own statements appended (`own`): what its flush sends. */
   own: Array<[number, number]> | null;
   /** #235: an Auth command's scope: a conflict is a result only when the key's entry is active (`KeyTaken`). */
@@ -344,8 +348,8 @@ export function createDirectory(h: DirectoryHost) {
     const k = kk(kind, key);
     let last: ReserveAnswer | "unavailable" = "unavailable";
     try {
-      for (let attempt = 0; attempt <= RETRY_MS.length; attempt++) {
-        if (attempt) await (h.sleep ?? sleep)(RETRY_MS[attempt - 1]!);
+      for (let attempt = 0; attempt <= KEY_RETRY_MS.length; attempt++) {
+        if (attempt) await (h.sleep ?? sleep)(KEY_RETRY_MS[attempt - 1]!);
         const r = newRequestId();
         (s.sent ??= new Map()).set(r, { kind, key, dir });
         last = await send(dir, { kind, key, home: self, r, owner, sentAt: h.now(), ...(s.command ? { state: true } : {}) });
@@ -385,6 +389,10 @@ export function createDirectory(h: DirectoryHost) {
     // §6.4's send before the answer: outside any transaction, each pair bounded by the deadline; a pair that fails
     // backs off and stays armed (the alarm sends it), and the request still answers.
     if (s.flush === false || !s.own?.length) return;
+    if (typeof s.flush === "object") {
+      const ms = Math.min(s.flush.deletes(), DEADLINE_MS);
+      return ms > 0 ? flush(queuedTargets(sql, s.own, ["userDeleted"]), ms) : undefined;
+    }
     const t = h.flushTargets?.(s.own) ?? new Map<number, number>();
     // D-99: a provider's index rows reach every shard before the write that changed them answers, as the mirror's do.
     const add = (m: Map<number, number>, kinds: string[]) => {
@@ -483,7 +491,7 @@ export function createDirectory(h: DirectoryHost) {
      * k, that pair only) the membership mirror's pairs it queued to are sent. Any other scope (an import) never flushes.
      * `command` (#235): `fn` applies one Auth command, whose conflicts read the entry's state (`taken`).
      */
-    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush: boolean | number = false, command = false): Promise<R> {
+    async inRequest<R>(wanted: ReadonlyArray<{ kind: string; key: string; owner?: string | null }>, fn: () => Promise<R>, flush: Scope["flush"] = false, command = false): Promise<R> {
       const s: Scope = { sent: null, got: null, disputes: null, pending: null, queued: null, flush, own: null, command };
       try {
         // A few workers over the list: each reserve's deadline starts when it is sent, not when the request began. Every
@@ -581,7 +589,10 @@ export function createDirectory(h: DirectoryHost) {
           steps.push(() => {
             const r = newRequestId();
             if (!colocate(sql, self, spec.kind, key, owner, r, h.now())) {
-              if (activeElsewhere(sql, self, spec.kind, key) && s) (s.disputes ??= []).push([spec.kind, key]);
+              const elsewhere = activeElsewhere(sql, self, spec.kind, key);
+              if (elsewhere && s) (s.disputes ??= []).push([spec.kind, key]);
+              // Disputed, the holder is asked once this command's try is over: it tries again, as a reserve does.
+              if (elsewhere && s?.command) throw new KeyTaken(spec.kind, key, true);
               throw taken(s, spec.kind, key, dirEntry(sql, spec.kind, key)?.active ? "active" : "pending");
             }
             if (!bind(sql, { self, kind: spec.kind, key, owner, bid: r, dir, now: h.now() })) throw taken(s, spec.kind, key, "active");
