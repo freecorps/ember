@@ -40,7 +40,7 @@ export function authorOf({ db }: { db: QueryCtx["db"] }, note: Doc<"notes">) {
 /** A conditional between a read and a constant, and between two reads. */
 export function maybeAuthor(ctx: QueryCtx, id: Id<"users"> | undefined, fallback: Id<"users">) {
   const direct = (id ? ctx.db.get(id) : null);
-  return direct ?? ((id ? ctx.db.get(id) : ctx.db.get(fallback)));
+  return direct ?? (id ? ctx.db.get(id) : ctx.db.get(fallback));
 }
 
 /** A cached value or a read: `Promise.resolve(x)` is `x` once the read is synchronous. */

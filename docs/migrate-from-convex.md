@@ -53,7 +53,32 @@ An array held in a `const` is judged by everything that gets into it, not by how
 | A write between the call and the await | Manual when it writes a table that a later step of the load reads (or the load's later steps write one used in between), or when the analysis cannot tell. A load of one step, or other tables, converts: Convex had issued the first step at the call. |
 | `Promise.all` of writes in a `try`/`catch` (here or in a caller) that lets the mutation go on | Manual: in Convex the other elements' writes had started and stay; one after another, those past the failure would not run. Catch per element, inside the callback. A `catch` that always rethrows converts, since everything is undone either way. |
 
+The same holds for a `let` that is given Promises (`let p; if (a) p = load(ctx, id)`), whose every assignment is followed.
+
 **Helpers that run a function they are given** (`asyncMap(list, fn)`, `eachRow(ctx, fn)`, a loader passed as a parameter): one without a ctx becomes synchronous for the calls that hand it synchronous functions, in place when that is every call, else as a copy (`<name>Sync`, listed as `sync-twin`) next to the original, which the calls with real I/O keep. One with a query or mutation ctx has no copy: a single call that hands it I/O keeps it, and its callers, async. convex-helpers' `asyncMap(list, fn)` becomes `Array.from(list, fn)`, and its import goes with its last use.
+
+**A cache of Promises** (`const cache = new Map<Id<"users">, Promise<Doc<"users"> | null>>()`, filled as it is asked) becomes a cache of results when every use of it is seen and every load put in it is synchronous. It may be a `const` of the function, live in a factory (`const load = loader(ctx)`, also one of the functions of an object it returns), be handed to project functions or returned by one, or be kept per call in a module-level `WeakMap` keyed by `ctx` (each call of a function has a `ctx` of its own, a nested `ctx.runQuery` and a component's function too). One slot works the same way (`let pending; const get = () => (pending ??= load(ctx))`).
+
+- A cached `null` still counts as cached: `if (!p)` becomes `if (p === undefined)`, `cache.get(key) ?? load(key)` becomes `cache.has(key) ? … : load(key)`, `cache.get(key)!` becomes `cache.get(key) as Doc<"users"> | null` (the `!` would now say that it is not null). A result that is always an object keeps its tests.
+- A cache in a mutation keeps answering what it read first, after a write to the same row too, as in Convex. Read again without the cache where the new row is meant.
+- `Promise.all(cache.values())` becomes `[...cache.values()]`.
+
+What stays as it was, each with one manual item (and one root) for the cache, however many places read it:
+
+| In the app | What to do |
+| --- | --- |
+| **A module-level cache not keyed by `ctx`, of Promises or of plain documents, a field of one or the signed-in identity** (`const cache = new Map<Id<"users">, Doc<"users">>()`, `let settings`) | One isolate serves several shards, so one tenant's rows could answer another's call. Make the cache inside the function, or key a module-level `WeakMap` by `ctx`. The same for what lives as long: a static field, a field of an object made at module level, `globalThis.x`, the cache of a factory called there (`const getUser = memoize(...)`). The functions that touch it stay async, which Ember refuses, so the app cannot run with it by accident. A value computed from its key alone (`cache.set(source, new RegExp(source))`) is left alone |
+| A result that can be `undefined`, or whose type is not known, asked for by its value | Ask `cache.has(key)`, or keep a `loaded` flag next to a slot |
+| `.finally(() => cache.delete(key))` | Remove it: the load would end before it is put in the cache, and the cache lives as long as the call |
+| A factory that is handed the load (`memoize((id) => load(ctx, id))`) | Hand it the `ctx` and call the load there by its name (`const load = loader(ctx)`) |
+| An entry used as a mark while its own load runs (`if (cache.has(id)) return …` in a load that asks for itself) | The entry is there only once the load ends: keep the marks in a `Set` of their own |
+| A failed load that is caught and then found in the cache (`cache.has(id)`, `cache.size`) | The entry of a load that throws is never written: keep the failure yourself |
+| A queue or a lock (`before.then(work)`, `tail = tail.then(work)`) | Run the work directly: a query or a mutation runs alone in its shard |
+| A cache or a Promise in an object or a class | A `const` of the function, or a closure |
+| A load started outside the `try` it is awaited in; a write between the two that a later step of the load reads | As for a held Promise (the table above) |
+| A failed load that the mutation catches and asks for again, when something it reads is written | Convex answers with the same error, and Ember would load again: let the error end the mutation, or keep the failure yourself |
+| `Promise.allSettled` | A `try`/`catch` inside the callback, and `Promise.all` |
+| `Promise.race`, `Promise.any` | Await the one you need, or do it in an action |
 
 **Elements that share a row.** In `Promise.all(ids.map(fn))` Convex starts every element at once, so all of them can read a row before any writes it, and all but one write is lost. In Ember they run one after another, each seeing the one before. When `fn` reads a row that does not come from its element, in a table it also writes, the call converts and is listed for review (`parallel-writes`).
 

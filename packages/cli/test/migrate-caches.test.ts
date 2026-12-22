@@ -1,0 +1,395 @@
+// `ember migrate convex` (#238 item 6) on caches of Promises: a `Map` filled with loads as they are asked for, a single
+// `let` slot, a module-level `WeakMap` keyed by `ctx`. They convert when every use is seen, every load is synchronous,
+// and an entry that holds `null` is still told from one that is missing. Each pattern has its before/after and the case
+// where the function stays as it was, with a manual item that names the replacement. The fixture app
+// (fixtures/convex-app/convex/caches.ts) runs the converted ones on the engine; packages/server/test/ctx-identity.test.ts
+// holds what the `WeakMap` rests on.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
+import { TMP } from "./helpers.ts";
+
+const HEAD = `import { action, query, mutation, type ActionCtx, type QueryCtx, type MutationCtx } from "./_generated/server";
+type Id<T extends string> = string & { __tableName: T };
+type Item = { _id: Id<"items">; _creationTime: number; name: string };
+type ItemId = Id<"items">;
+async function item(ctx: QueryCtx, id: ItemId): Promise<Item | null> {
+  return await ctx.db.get(id);
+}
+async function sure(ctx: QueryCtx, id: ItemId): Promise<Item> {
+  const d = await ctx.db.get(id);
+  if (!d) throw new Error("no item");
+  return d as Item;
+}
+async function twin(ctx: QueryCtx, id: ItemId): Promise<Item | null> {
+  const d = await sure(ctx, id);
+  return await ctx.db.query("items").withIndex("by_name", (q) => q.eq("name", d.name)).first();
+}
+async function nick(ctx: QueryCtx, id: ItemId): Promise<string | undefined> {
+  return (await item(ctx, id))?.name;
+}
+async function size(ctx: QueryCtx, id: ItemId): Promise<number> {
+  return (await sure(ctx, id)).name.length;
+}
+`;
+let seq = 0;
+function run(source: string) {
+  const text = `${HEAD}// --\n${source}`;
+  const dir = join(TMP, `migrate-caches-${process.pid}-${seq++}`, "convex");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "a.ts"), text);
+  let r: MigrateResult;
+  try {
+    r = migrateConvex({ src: dir, dryRun: true });
+  } finally {
+    rmSync(join(dir, ".."), { recursive: true, force: true });
+  }
+  const out = r.outputs["a.ts"] ?? text;
+  const manual = r.findings.filter((x) => x.severity === "manual");
+  return { r, manual, out: out.slice(out.indexOf("// --\n") + 6), why: manual.map((x) => x.message).join("\n") };
+}
+const q = (body: string, args = "{ ids, id }: { ids: ItemId[]; id: ItemId }") => `export const f = query({ handler: async (ctx, ${args}) => {\n${body}\n} });\n`;
+const m = (body: string) => `export const f = mutation({ handler: async (ctx: MutationCtx, { ids, id }: { ids: ItemId[]; id: ItemId }) => {\n${body}\n} });\n`;
+const sync = (s: string) => s.replace("handler: async ", "handler: ");
+const NULLABLE = "  const cache = new Map<ItemId, Promise<Item | null>>();\n";
+const LOAD = (load: string) => `  const load = (key: ItemId) => {
+    let p = cache.get(key);
+    if (!p) {
+      p = ${load}(ctx, key);
+      cache.set(key, p);
+    }
+    return p;
+  };\n`;
+
+describe("a cache that converts", () => {
+  it.each<[string, string, string]>([
+    [
+      "a cached null is still cached: `!p` asks for undefined",
+      q(`${NULLABLE}${LOAD("item")}  return await Promise.all(ids.map((k) => load(k)));`),
+      sync(q(`  const cache = new Map<ItemId, Item | null>();\n${LOAD("item").replace("!p", "p === undefined")}  return ids.map((k) => load(k));`)),
+    ],
+    [
+      "a result that is always an object keeps its tests",
+      q(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  return (await load(id)).name;`),
+      sync(q(`  const cache = new Map<ItemId, Item>();\n${LOAD("sure")}  return load(id).name;`)),
+    ],
+    [
+      "`cache.get(key) ?? load(key)`",
+      q(`${NULLABLE}  const p = cache.get(id) ?? item(ctx, id);\n  cache.set(id, p);\n  return await p;`),
+      sync(q("  const cache = new Map<ItemId, Item | null>();\n  const p = cache.has(id) ? (cache.get(id) as Item | null) : item(ctx, id);\n  cache.set(id, p);\n  return p;")),
+    ],
+    [
+      "`||` over a result that can be 0, and a bare test",
+      q("  const cache = new Map<ItemId, Promise<number>>();\n  const p = cache.get(id) || size(ctx, id);\n  cache.set(id, p);\n  if (!cache.get(id)) return -1;\n  return (await p) + (await (cache.get(id) ?? size(ctx, id)));"),
+      sync(q("  const cache = new Map<ItemId, number>();\n  const p = cache.has(id) ? cache.get(id)! : size(ctx, id);\n  cache.set(id, p);\n  if (!cache.has(id)) return -1;\n  return p + (cache.get(id) ?? size(ctx, id));")),
+    ],
+    [
+      "`has`, and the `!` that would now hide the null",
+      q(`${NULLABLE}  if (!cache.has(id)) cache.set(id, item(ctx, id));\n  return (await cache.get(id)!)?.name;`),
+      sync(q("  const cache = new Map<ItemId, Item | null>();\n  if (!cache.has(id)) cache.set(id, item(ctx, id));\n  return (cache.get(id) as Item | null)?.name;")),
+    ],
+    [
+      "a result that can be undefined, asked with `has`",
+      q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  if (!cache.has(id)) cache.set(id, nick(ctx, id));\n  return await cache.get(id)!;"),
+      sync(q("  const cache = new Map<ItemId, string | undefined>();\n  if (!cache.has(id)) cache.set(id, nick(ctx, id));\n  return cache.get(id);")),
+    ],
+    [
+      "every value of the cache, awaited together",
+      q(`${NULLABLE}  for (const k of ids) if (!cache.has(k)) cache.set(k, item(ctx, k));\n  const a = await Promise.all(cache.values());\n  return [a, await Promise.all([...cache.values()]), await Promise.all(Array.from(cache.values()))];`),
+      sync(q("  const cache = new Map<ItemId, Item | null>();\n  for (const k of ids) if (!cache.has(k)) cache.set(k, item(ctx, k));\n  const a = [...cache.values()];\n  return [a, [...cache.values()], Array.from(cache.values())];")),
+    ],
+    [
+      "an entry put there with `Promise.resolve`",
+      q(`${NULLABLE}  const d = await item(ctx, id);\n  cache.set(id, Promise.resolve(d));\n  return await cache.get(id);`),
+      sync(q("  const cache = new Map<ItemId, Item | null>();\n  const d = item(ctx, id);\n  cache.set(id, d);\n  return cache.get(id);")),
+    ],
+    [
+      "a mutation that writes what is cached: the cache still answers what it read first",
+      m(`${NULLABLE}${LOAD("item")}  const before = await load(id);\n  await ctx.db.patch(id, { name: "new" });\n  return [before, await load(id)];`),
+      sync(m(`  const cache = new Map<ItemId, Item | null>();\n${LOAD("item").replace("!p", "p === undefined")}  const before = load(id);\n  ctx.db.patch(id, { name: "new" });\n  return [before, load(id)];`)),
+    ],
+    [
+      "a `let` slot that a function inside fills",
+      q("  let pending: Promise<Item | null> | null = null;\n  const get = () => (pending ??= item(ctx, id));\n  return [await get(), await get()];"),
+      sync(q("  let pending: Item | null | undefined = undefined;\n  const get = () => (pending !== undefined ? pending : (pending = item(ctx, id)));\n  return [get(), get()];")),
+    ],
+    [
+      "a `let` slot filled in an `if`, and by a statement",
+      q("  let p: Promise<Item | null> | undefined;\n  const get = async () => {\n    if (!p) p = item(ctx, id);\n    return await p;\n  };\n  p ??= item(ctx, id);\n  return await get();"),
+      sync(q("  let p: Item | null | undefined;\n  const get = () => {\n    if (p === undefined) p = item(ctx, id);\n    return p;\n  };\n  if (p === undefined) p = item(ctx, id);\n  return get();")),
+    ],
+    [
+      "a `let` given a Promise in each branch",
+      q("  let p: Promise<Item | null>;\n  if (id) p = item(ctx, id);\n  else p = sure(ctx, ids[0]!);\n  return (await p)?.name;"),
+      sync(q("  let p: Item | null;\n  if (id) p = item(ctx, id);\n  else p = sure(ctx, ids[0]!);\n  return p?.name;")),
+    ],
+  ])("%s", (_, before, after) => {
+    const r = run(before);
+    expect(r.why).toBe("");
+    expect(r.out).toBe(after);
+  });
+
+  it("a factory that returns the loader, alone or in an object, with its type", () => {
+    const r = run(`function loader(ctx: QueryCtx): (id: ItemId) => Promise<Item | null> {
+${NULLABLE}${LOAD("item").replace("const load =", "return").replace(/;\n$/, ";\n")}}
+function loaders(ctx: QueryCtx) {
+${NULLABLE}${LOAD("item")}  return { load };
+}
+${q("  const one = loader(ctx);\n  const { load } = loaders(ctx);\n  const all = loaders(ctx);\n  return [await Promise.all(ids.map(one)), await load(id), await all.load(id)];")}`);
+    expect(r.why).toBe("");
+    expect(r.out).toContain("function loader(ctx: QueryCtx): (id: ItemId) => Item | null {");
+    expect(r.out.match(/if \(p === undefined\)/g)).toHaveLength(2);
+    expect(r.out).toContain(sync(q("  const one = loader(ctx);\n  const { load } = loaders(ctx);\n  const all = loaders(ctx);\n  return [ids.map(one), load(id), all.load(id)];")));
+  });
+
+  it("a cache handed to helpers, generic ones and optional ones too, under a type of its own", () => {
+    const r = run(`type Cache = Map<ItemId, Promise<Item | null>>;
+async function name(ctx: QueryCtx, id: ItemId, cache?: Cache) {
+  const hit = cache?.get(id);
+  if (hit) return (await hit)?.name;
+  const p = item(ctx, id);
+  cache?.set(id, p);
+  return (await p)?.name;
+}
+async function remember<V>(cache: Map<string, Promise<V>>, key: string, make: () => Promise<V>): Promise<V> {
+  let p = cache.get(key);
+  if (!p) cache.set(key, (p = make()));
+  return await p;
+}
+${q("  const cache: Cache = new Map();\n  const other = new Map<string, Promise<Item | null>>();\n  return [await name(ctx, id, cache), await name(ctx, id), await remember(other, id, () => item(ctx, id))];")}`);
+    expect(r.why).toBe("");
+    expect(r.out).toBe(`type Cache = Map<ItemId, Item | null>;
+function name(ctx: QueryCtx, id: ItemId, cache?: Cache) {
+  const hit = cache?.get(id);
+  if (hit !== undefined) return hit?.name;
+  const p = item(ctx, id);
+  cache?.set(id, p);
+  return p?.name;
+}
+function remember<V>(cache: Map<string, V>, key: string, make: () => V): V {
+  let p = cache.get(key);
+  if (p === undefined) cache.set(key, (p = make()));
+  return p;
+}
+${sync(q("  const cache: Cache = new Map();\n  const other = new Map<string, Item | null>();\n  return [name(ctx, id, cache), name(ctx, id), remember(other, id, () => item(ctx, id))];"))}`);
+  });
+
+  it("a module-level WeakMap keyed by ctx: one entry per call, or one cache per call", () => {
+    const r = run(`const first = new WeakMap<QueryCtx, Promise<Item | null>>();
+const caches = new WeakMap<QueryCtx, Map<ItemId, Promise<Item | null>>>();
+function cacheFor(ctx: QueryCtx): Map<ItemId, Promise<Item | null>> {
+  let c = caches.get(ctx);
+  if (!c) {
+    c = new Map();
+    caches.set(ctx, c);
+  }
+  return c;
+}
+async function current(ctx: QueryCtx, id: ItemId) {
+  if (!first.has(ctx)) first.set(ctx, item(ctx, id));
+  const cache = cacheFor(ctx);
+  if (!cache.has(id)) cache.set(id, first.get(ctx)!);
+  return await cache.get(id);
+}
+${q("  return (await current(ctx, id))?.name;")}`);
+    expect(r.why).toBe("");
+    expect(r.out).toBe(`const first = new WeakMap<QueryCtx, Item | null>();
+const caches = new WeakMap<QueryCtx, Map<ItemId, Item | null>>();
+function cacheFor(ctx: QueryCtx): Map<ItemId, Item | null> {
+  let c = caches.get(ctx);
+  if (!c) {
+    c = new Map();
+    caches.set(ctx, c);
+  }
+  return c;
+}
+function current(ctx: QueryCtx, id: ItemId) {
+  if (!first.has(ctx)) first.set(ctx, item(ctx, id));
+  const cache = cacheFor(ctx);
+  if (!cache.has(id)) cache.set(id, first.get(ctx) as Item | null);
+  return cache.get(id);
+}
+${sync(q("  return current(ctx, id)?.name;"))}`);
+  });
+
+  it("a cache filled in a `forEach`", () => {
+    const r = run(q(`${NULLABLE}  ids.forEach((k) => cache.set(k, item(ctx, k)));\n  return await Promise.all(cache.values());`));
+    expect(r.why).toBe("");
+    expect(r.out).toContain("  ids.forEach((k) => cache.set(k, item(ctx, k)));\n  return [...cache.values()];");
+  });
+
+  it("a second run changes nothing", () => {
+    const once = run(q(`${NULLABLE}${LOAD("item")}  let one: Promise<Item | null> | null = null;\n  const get = () => (one ??= load(id));\n  return [await get(), await get()];`));
+    const twice = run(once.out);
+    expect(twice.out).toBe(once.out);
+    expect(twice.manual).toEqual([]);
+  });
+});
+
+describe("a cache that stays as it was", () => {
+  it.each<[string, string, RegExp[]]>([
+    [
+      "a result that can be undefined, asked by its value",
+      q(`  const cache = new Map<ItemId, Promise<string | undefined>>();\n${LOAD("nick")}  return await load(id);`),
+      [/its type includes `undefined`/],
+    ],
+    ["the same through `??`", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  return await (cache.get(id) ?? nick(ctx, id));"), [/the cache `cache` \(a\.ts:25\)/, /a result can be `undefined`/, /Ask `cache\.has\(key\)`/]],
+    ["a result of an unknown type", q("  const cache = new Map<ItemId, Promise<any>>();\n  return await (cache.get(id) ?? item(ctx, id));"), [/what its loads return is not known/, /Ask `cache\.has\(key\)`/]],
+    ["a comparison with null, which a Promise never is", q(`${NULLABLE}  if (cache.get(id) === null) return null;\n  cache.set(id, item(ctx, id));\n  return await cache.get(id)!;`), [/compares it with `null`, which it never was in Convex/]],
+    ["a key that is computed where it is asked for", q(`${NULLABLE}  return await (cache.get(ids.pop()!) ?? item(ctx, id));`), [/a key that is computed there\. Put the key in a `const`/]],
+    ["an entry removed when its load ends", q(`${NULLABLE}  const p = item(ctx, id).finally(() => cache.delete(id));\n  cache.set(id, p);\n  return await p;`), [/the `\.finally` at a\.ts:26 changes it when a load ends/, /remove it, the cache lives as long as the call/]],
+    ["a queue per key", m('  const tails = new Map<string, Promise<unknown>>();\n  const before = tails.get("a") ?? Promise.resolve();\n  const next = before.then(() => ctx.db.patch(id, { name: "x" }));\n  tails.set("a", next);\n  await next;'), [/it is a queue: each entry waits for the one before/, /runs alone in its shard, so nothing has to wait: run the work directly/]],
+    ["a queue in a variable", m('  let tail: Promise<unknown> = Promise.resolve();\n  for (const k of ids) tail = tail.then(() => ctx.db.patch(k, { name: "x" }));\n  await tail;'), [/`tail` \(a\.ts:25\), a queue/, /run the work directly/]],
+    ["a cache in an object", q(`  const env = { cache: new Map<ItemId, Promise<Item | null>>() };\n  if (!env.cache.has(id)) env.cache.set(id, item(ctx, id));\n  return await env.cache.get(id);`), [/from a cache of Promises kept in an object or a class \(a\.ts:25\)/, /Keep it in a `const` of the function that uses it, or in a closure/]],
+    ["a load that is I/O", `async function remote(id: string): Promise<string> { return (await fetch("https://example.com/" + id)).text(); }\n${q("  const cache = new Map<string, Promise<string>>();\n  await item(ctx, id);\n  cache.set(id, remote(id));\n  return await cache.get(id);")}`, [/which holds `remote\(id\)`: `remote` \(a\.ts:24\), an async function/]],
+    ["a cache passed where it is not followed", `import { log } from "./other";\n${q(`${NULLABLE}  log(cache);\n  cache.set(id, item(ctx, id));\n  return await cache.get(id);`)}`, [/`log\(cache\)` \(a\.ts:27\) uses it where the analysis does not look/]],
+    ["`Promise.allSettled` over a cache", q(`${NULLABLE}  cache.set(id, item(ctx, id));\n  return await Promise.allSettled(cache.values());`), [/`Promise\.allSettled` \(no synchronous form: catch each error inside the callback, in a `try`, and use `Promise\.all`\)/]],
+    ["`Promise.race`", q("  return await Promise.race([item(ctx, id), item(ctx, ids[0]!)]);"), [/`Promise\.race` \(no synchronous form: nothing runs at the same time/, /do it in an action/]],
+  ])("%s", (_, source, whys) => {
+    const r = run(source);
+    expect(r.out).toBe(source);
+    for (const w of whys) expect(r.why).toMatch(w);
+  });
+
+  it("in a class: the field is named, not each call", () => {
+    const source = `class Loader {
+  private cache = new Map<ItemId, Promise<Item | null>>();
+  private one?: Promise<Item | null>;
+  constructor(private ctx: QueryCtx) {}
+  load(id: ItemId) {
+    let p = this.cache.get(id);
+    if (!p) this.cache.set(id, (p = item(this.ctx, id)));
+    return p;
+  }
+  first(id: ItemId) {
+    return (this.one ??= item(this.ctx, id));
+  }
+}
+${q("  const l = new Loader(ctx);\n  return [await l.load(id), await l.load(ids[0]!), await l.first(id)];")}`;
+    const r = run(source);
+    expect(r.out).toBe(source);
+    expect(r.why).toMatch(/`l\.load\(id\)`, from a cache of Promises kept in an object or a class \(a\.ts:25\)/);
+    expect((JSON.parse(rootsJson(r.r)) as { roots: Array<{ key: string }> }).roots.map((x) => x.key).sort()).toEqual(["promise-cache:cache@a.ts:25", "promise-cache:one@a.ts:26"]);
+  });
+
+  it("used by a helper that actions call too", () => {
+    const source = `async function both(ctx: QueryCtx | ActionCtx, id: ItemId, get: (id: ItemId) => Promise<Item | null>) {
+${NULLABLE}  if (!cache.has(id)) cache.set(id, get(id));
+  return await cache.get(id);
+}
+${q("  return await both(ctx, id, (k) => item(ctx, k));")}`;
+    const r = run(source);
+    expect(r.out).toBe(source);
+    expect(r.why).toMatch(/`both` \(a\.ts:24\), which also takes an ActionCtx, uses it\. Give queries and mutations a helper of their own/);
+  });
+
+  it("one root for the cache, however many functions and awaits read it", () => {
+    const source = `const cache = new Map<ItemId, Promise<Item | null>>();
+async function load(ctx: QueryCtx, id: ItemId) {
+  if (!cache.has(id)) cache.set(id, item(ctx, id));
+  return await cache.get(id)!;
+}
+${q("  return [await load(ctx, id), await cache.get(ids[0]!), await cache.get(ids[1]!)];")}`;
+    const r = run(source);
+    expect(r.out).toBe(source);
+    const roots = (JSON.parse(rootsJson(r.r)) as { roots: Array<{ key: string; blastRadius: number }> }).roots;
+    expect(roots.map((x) => x.key)).toEqual(["promise-cache:cache@a.ts:24"]);
+    expect(rootsJson(run(source).r)).toEqual(rootsJson(r.r));
+  });
+});
+
+describe("a load whose error or steps would come at another point", () => {
+  it.each<[string, string, RegExp[]]>([
+    ["b. started outside the `try` it is awaited in", q("  const cache = new Map<ItemId, Promise<Item>>();\n  for (const k of ids) cache.set(k, sure(ctx, k));\n  const out = [];\n  for (const k of ids) {\n    try {\n      out.push(await cache.get(k)!);\n    } catch {\n      out.push(null);\n    }\n  }\n  return out;"), [/`cache`, which the call at line 26 starts, with the `try` of line 29 around the await and not the call/]],
+    ["b. in a slot", q("  let p: Promise<Item>;\n  if (id) p = sure(ctx, id);\n  else p = sure(ctx, ids[0]!);\n  try {\n    return (await p).name;\n  } catch {\n    return null;\n  }"), [/`p`, which the call at line 26 starts, with the `try` of line 28/]],
+    ["b. in two functions", q("  const cache = new Map<ItemId, Promise<Item>>();\n  const start = (k: ItemId) => void cache.set(k, sure(ctx, k));\n  const end = async (k: ItemId) => {\n    try {\n      return await cache.get(k)!;\n    } catch {\n      return null;\n    }\n  };\n  start(id);\n  return await end(id);"), [/another function awaits it at line 29, one of them in the `try` of line 28/]],
+    ["c. started, then a write, then awaited", m('  const cache = new Map<ItemId, Promise<Item | null>>();\n  for (const k of ids) cache.set(k, twin(ctx, k));\n  await ctx.db.patch(id, { name: "x" });\n  return await cache.get(id)!;'), [/`cache`, started at line 26 and still running at line 27, where `ctx\.db\.patch/, /writes `items`, which a later step of it reads/]],
+    ["c. started by a call nobody waits for", m(`${NULLABLE}${LOAD("twin")}  void load(id);\n  await ctx.db.patch(id, { name: "x" });\n  return await load(id);`), [/it is awaited later, at line \d+, in a mutation that also writes `items`/]],
+    ["a failed load, caught and asked for again", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  try {\n    await load(id);\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return await load(id);`), [/`sure\(ctx, key\)` \(line 29\), whose failure is caught at a\.ts:34 while the mutation goes on: in Convex `cache` keeps the failed load/, /Let the error end the mutation, or keep the failure yourself/]],
+    ["a failed load, caught and counted", q(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  try {\n    await load(id);\n  } catch {\n    return cache.size;\n  }\n  return -1;`), [/`sure\(ctx, key\)` \(line 29\), whose failure is caught at a\.ts:34: in Convex `cache` keeps the failed load, which line 37 finds/]],
+    ["an entry that marks what was visited", q("  const seen = new Map<ItemId, Promise<void>>();\n  const walk = async (key: ItemId): Promise<void> => {\n    if (seen.has(key)) return;\n    const next = visit(key);\n    seen.set(key, next);\n    await next;\n  };\n  const visit = async (key: ItemId): Promise<void> => {\n    const d = await twin(ctx, key);\n    if (d) await walk(d._id);\n  };\n  await walk(id);\n  return seen.size;"), [/`visit\(key\)` \(line 28\) comes back to the function that starts it, which stops at what line 27 finds/, /Mark what was visited in a `Set` before the load/]],
+    ["the same in a slot", m('  let p: Promise<Item> | undefined;\n  const get = () => (p ??= sure(ctx, id));\n  try {\n    await get();\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return (await get()).name;'), [/in Convex `p` keeps the failed load/]],
+  ])("%s", (_, source, whys) => {
+    const r = run(source);
+    expect(r.out).toBe(source);
+    for (const w of whys) expect(r.why).toMatch(w);
+  });
+
+  it.each<[string, string]>([
+    ["a query that catches a failed load: asked again, it fails the same way", q(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  try {\n    await load(id);\n  } catch {\n    return null;\n  }\n  return await load(id);`)],
+    ["a mutation that lets the error end it", m(`  const cache = new Map<ItemId, Promise<Item>>();\n${LOAD("sure")}  try {\n    await load(id);\n  } catch (e) {\n    throw new Error("no " + e);\n  }\n  await ctx.db.insert("items", { name: "x" });\n  return await load(id);`)],
+    ["a write to another table between the start and the await", m('  const cache = new Map<ItemId, Promise<Item | null>>();\n  for (const k of ids) cache.set(k, twin(ctx, k));\n  await ctx.db.insert("audit", { at: 0 });\n  return await cache.get(id)!;')],
+  ])("converts %s", (_, source) => {
+    const r = run(source);
+    expect(r.why).toBe("");
+    expect(r.out).not.toMatch(/await|handler: async/);
+  });
+});
+
+describe("what a module-level variable keeps of the database", () => {
+  const SHARDS = /one isolate serves several shards, so one tenant's rows could answer another's call\. Make it inside the function, or in a module-level `WeakMap` keyed by `ctx`/;
+  it.each<[string, string, RegExp]>([
+    ["Promises by id", `const cache = new Map<ItemId, Promise<Item | null>>();\n${q("  if (!cache.has(id)) cache.set(id, item(ctx, id));\n  return await cache.get(id)!;")}`, /the cache `cache` \(a\.ts:24\), which stays one of Promises: it is at module level/],
+    ["one Promise", `let pending: Promise<Item | null> | undefined;\n${q("  return await (pending ??= item(ctx, id));")}`, /`pending` \(a\.ts:24\), a Promise kept at module level/],
+    ["a WeakMap keyed by something else", `const cache = new WeakMap<object, Promise<Item | null>>();\n${q("  const d = await sure(ctx, id);\n  cache.set(d, item(ctx, id));\n  return await cache.get(d)!;")}`, /`cache\.set\(d, item\(ctx, id\)\)` keys it by something other than `ctx`/],
+    ["documents by id", `const cache = new Map<ItemId, Item | null>();\n${q("  const hit = cache.get(id);\n  if (hit) return hit;\n  const d = await item(ctx, id);\n  cache.set(id, d);\n  return d;")}`, /uses `cache` \(a\.ts:24\), a module-level variable that keeps what `d` \(a\.ts:29\) read/],
+    ["documents in an object", `const byId: Record<string, Item> = {};\n${q("  return (byId[id] ??= await sure(ctx, id));")}`, /`byId` \(a\.ts:24\), a module-level variable/],
+    ["a field of a row", `let title: string | undefined;\n${q("  if (title === undefined) {\n    const d = await sure(ctx, id);\n    title = d.name;\n  }\n  return title;")}`, /`title` \(a\.ts:24\), a module-level variable/],
+    ["who is signed in", `let me: unknown;\n${q("  me ??= await ctx.auth.getUserIdentity();\n  return me;")}`, /`me` \(a\.ts:24\), a module-level variable/],
+    ["rows, through a plain helper", `const seen: string[] = [];\nfunction keep(names: string[]) { seen.push(...names); }\n${q('  const all = await ctx.db.query("items").collect();\n  keep(all.map((d: Item) => d.name));\n  return all.length;')}`, /`seen` \(a\.ts:24\), a module-level variable/],
+    ["rows, in a cache handed to a helper", `const cache = new Map<string, string>();\nfunction put(to: Map<string, string>, key: string, d: Item) { to.set(key, d.name); }\n${q("  put(cache, id, await sure(ctx, id));\n  return cache.get(id);")}`, /`cache` \(a\.ts:24\), a module-level variable/],
+    ["rows, in a static field", `class Names { static all: string[] = []; }\n${q("  Names.all.push((await sure(ctx, id)).name);\n  return Names.all;")}`, /`all` \(a\.ts:24\), which lives as long as the isolate and keeps/],
+    ["rows, in an instance made at module level", `class Names {\n  private byId = new Map<string, string>();\n  put(key: string, name: string) { this.byId.set(key, name); }\n  of(key: string) { return this.byId.get(key); }\n}\nconst names = new Names();\n${q("  names.put(id, (await sure(ctx, id)).name);\n  return names.of(id);")}`, /`byId` \(a\.ts:25\), which lives as long as the isolate/],
+    ["rows, on globalThis", q("  (globalThis as any).last = await sure(ctx, id);\n  return (globalThis as any).last;"), /`globalThis\.last` \(a\.ts:25\)/],
+    ["a loader made at module level", `function memoize(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>) {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  return (ctx: QueryCtx, id: ItemId) => {\n    if (!cache.has(id)) cache.set(id, load(ctx, id));\n    return cache.get(id)!;\n  };\n}\nconst cached = memoize(item);\n${q("  return await cached(ctx, id);")}`, /the cache `cache` \(a\.ts:25\), which stays one of Promises: it lives as long as the isolate/],
+    ["the same, of documents", `function memoize(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>) {\n  const cache = new Map<ItemId, Item | null>();\n  return async (ctx: QueryCtx, id: ItemId) => {\n    if (!cache.has(id)) cache.set(id, await load(ctx, id));\n    return cache.get(id)!;\n  };\n}\nconst cached = memoize(item);\n${q("  return await cached(ctx, id);")}`, /`cache` \(a\.ts:25\), which lives as long as the isolate and keeps/],
+  ])("%s: the function stays async, so Ember refuses it", (_, source, why) => {
+    const r = run(source);
+    expect(r.out).toBe(source);
+    expect(r.why).toMatch(why);
+    expect(r.why).toMatch(SHARDS);
+  });
+
+  it("a handler that is not async becomes one, so that it is refused too", () => {
+    const source = `const names: string[] = [];
+export const f = query({ handler: (ctx) => {
+  if (names.length) return names;
+  return ctx.db.query("items").collect().then((all: Item[]) => {
+    names.push(...all.map((d) => d.name));
+    return names;
+  });
+} });
+`;
+    const r = run(source);
+    expect(r.why).toMatch(SHARDS);
+    expect(r.out).toBe(source.replace("handler: (ctx)", "handler: async (ctx)"));
+  });
+
+  it.each<[string, string]>([
+    ["what is computed from its key alone", `const cache = new Map<string, RegExp>();\nfunction re(source: string) {\n  let r = cache.get(source);\n  if (!r) cache.set(source, (r = new RegExp(source)));\n  return r;\n}\n${q("  return re((await sure(ctx, id)).name).test(id);")}`],
+    ["what never comes from the database", `let calls = 0;\n${q("  calls++;\n  return await item(ctx, id);")}`],
+    ["a component's client", `import { Counter } from "counter-client";\nconst counter = new Counter({} as never);\n${m('  const d = await sure(ctx, id);\n  counter.add(ctx, d.name, 1);\n  return d.name;')}`],
+    ["what only actions use", `const tokens = new Map<string, string>();\nexport const g = action({ handler: async (ctx) => {\n  tokens.set("a", await ctx.runQuery("a:f" as never, {}));\n} });\n${q("  return await item(ctx, id);")}`],
+  ])("%s is left alone", (_, source) => {
+    const r = run(source);
+    expect(r.why).toBe("");
+    expect(r.out).toMatch(/export const f = (query|mutation)\(\{ handler: \(ctx/);
+  });
+
+  it("the same factory called inside the function stays as it was for a reason of its own", () => {
+    const source = `function memoize(load: (id: ItemId) => Promise<Item | null>) {
+  const cache = new Map<ItemId, Promise<Item | null>>();
+  return (id: ItemId) => {
+    if (!cache.has(id)) cache.set(id, load(id));
+    return cache.get(id)!;
+  };
+}
+${q("  const cached = memoize((k) => item(ctx, k));\n  return await cached(id);")}`;
+    const r = run(source);
+    expect(r.why).not.toMatch(SHARDS);
+    expect(r.why).toMatch(/runs `load`, a function handed to `memoize` \(a\.ts:\d+\).*Hand `memoize` the `ctx` and call the function there by its name/);
+    expect(r.out).toContain("export const f = query({ handler: async (ctx");
+    expect(r.out).toContain("const cache = new Map<ItemId, Promise<Item | null>>();");
+  });
+});

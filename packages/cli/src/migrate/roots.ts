@@ -112,6 +112,8 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;
     if (kind === "promise-all" || kind === "held-promise") return located(kind, norm(ts.isVariableDeclaration(e) ? e.name : e), e);
+    // One root per cache, not one per `await` of what it holds.
+    if (kind === "promise-cache") return located(kind, norm((e as { name?: ts.Node }).name ?? e), e);
     if (kind === "fetch") label = "fetch";
     else if (kind === "new-promise") label = "new Promise";
     else if (kind === "run-action" && ts.isCallExpression(e)) label = `ctx.runAction(${e.arguments[0] ? norm(e.arguments[0]) : ""})`;
@@ -157,7 +159,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     // are read from declarations (Analysis.typeless).
     a.typeless = !!c.parent && c.blockers.length === 1 && c.blockers[0]!.why.startsWith("inside ");
     try {
-      for (const b of a.ownBlocks(c.node)) out.push(...edgesOf(b.node, b.klass, b.returned ? "returns" : "awaits", 0));
+      for (const b of a.ownBlocks(c.node)) out.push(...edgesOf(b.node, b.klass, b.verb, 0));
     } finally {
       a.typeless = false;
     }

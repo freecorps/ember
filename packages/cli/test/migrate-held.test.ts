@@ -62,6 +62,7 @@ describe("a. a held promise tested for whether it was started", () => {
     ["compared with null", '    const p = id ? item(ctx, id) : null;\n    if (p === null || !!p) return 1;\n    return { p: await p };', "    const p = id ? item(ctx, id) : undefined;\n    if (p === undefined || !(p === undefined)) return 1;\n    return { p: (p ?? null) };"],
     ["undefined already, compared with ===", "    const p = id ? item(ctx, id) : undefined;\n    if (p === undefined) return 1;\n    return await p;", "    const p = id ? item(ctx, id) : undefined;\n    if (p === undefined) return 1;\n    return p;"],
     ["undefined already, tested for truth", "    const p = id ? item(ctx, id) : undefined;\n    return p && ids.length ? [await p] : [];", undefined],
+    ["a read of the database, where Convex's types do not resolve", "    const p = id ? ctx.db.get(id) : null;\n    return p ? await p : 0;", "    const p = id ? ctx.db.get(id) : undefined;\n    return p !== undefined ? p : 0;"],
     ["a result that is always an object needs nothing", "    const p = id ? sure(ctx, id) : null;\n    return p ? await p : 0;", "    const p = id ? sure(ctx, id) : null;\n    return p ? p : 0;"],
   ])("%s: a document that is null still counts as started", (_, body, want) => {
     const { manual, handler } = run("query", body);
@@ -71,14 +72,14 @@ describe("a. a held promise tested for whether it was started", () => {
 
   it.each([
     ["the result can be undefined", "    const p = id ? maybe(ctx, id) : null;\n    return p ? await p : 0;", "its type includes `undefined`"],
-    ["the result has no known type", "    const p = id ? ctx.db.get(id) : null;\n    return p ? await p : 0;", "its type is not known"],
+    ["the result has no known type", "    const p = id ? loose(ctx, id) : null;\n    return p ? await p : 0;", "its type is not known"],
     ["it starts as something else", '    const p = id ? item(ctx, id) : "";\n    return p ? await p : 0;', "is not a plain `null` or `undefined`"],
     ["it starts as null and as undefined", "    const p = id ? item(ctx, id) : ids.length ? null : undefined;\n    return p ? await p : 0;", "as `null` in one place and as `undefined` in another"],
     ["it starts as the left side of &&", "    const p = ids.length > 0 && item(ctx, id);\n    return p ? await p : 0;", "is not a plain `null` or `undefined`"],
     ["tested under another name", "    const p = id ? item(ctx, id) : null;\n    const q = p;\n    return q ? await q : 0;", "it has another name"],
     ["a test for the empty value it never holds", "    const p = id ? item(ctx, id) : null;\n    return p === undefined ? 0 : await p;", "an empty value it never holds"],
   ])("negative: %s: manual, naming the replacement", (_, body, why) => {
-    const { why: message, handler } = run("query", body, "async function maybe(ctx: QueryCtx, id: Id<\"items\">): Promise<Item | undefined> {\n  return (await ctx.db.get(id)) ?? undefined;\n}\n");
+    const { why: message, handler } = run("query", body, "async function maybe(ctx: QueryCtx, id: Id<\"items\">): Promise<Item | undefined> {\n  return (await ctx.db.get(id)) ?? undefined;\n}\nasync function loose(ctx: QueryCtx, id: Id<\"items\">): Promise<any> {\n  return await ctx.db.get(id);\n}\n");
     expect(handler).toContain(kept(body));
     expect(message).toContain(why);
     expect(message).toContain("Test what decides whether to load it instead, or start it as `undefined` and compare with `=== undefined`");
