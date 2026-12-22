@@ -616,7 +616,8 @@ export class Analysis {
   memberRefs(d: ts.PropertyDeclaration | ts.ParameterDeclaration | ts.MethodDeclaration): ts.Expression[] {
     return this.everywhere(d).flatMap((r) => (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? [r.parent] : []));
   }
-  typeRefs(d: ts.TypeAliasDeclaration): ts.Identifier[] {
+  /** Every place that names `d`: a type, a field. */
+  named(d: ts.NamedDeclaration): ts.Identifier[] {
     return this.everywhere(d);
   }
   /** Why a function that uses a cache keeps its Promises; undefined when it does not. */
@@ -1345,6 +1346,8 @@ export class Analysis {
     if (ts.isAwaitExpression(e)) return { k: "value" };
     // Per branch: a conditional is what its branches are. `a ?? b` (`||`, `&&`) only when `a` is a plain value: a
     // Promise there is always truthy in Convex and a document or null once synchronous, so the result would change.
+    const field = ts.isPropertyAccessExpression(e) ? this.caches.readBy(e) : undefined;
+    if (field) return this.caches.klass(field, this.home);
     if (ts.isConditionalExpression(e)) return join(this.classify(e.whenTrue, depth + 1), this.classify(e.whenFalse, depth + 1));
     if (ts.isBinaryExpression(e) && LOGICAL.has(e.operatorToken.kind)) {
       const left = this.classify(e.left, depth + 1);
@@ -1850,7 +1853,7 @@ export class Analysis {
     }
     if (ts.isConditionalExpression(e)) return [...this.allBlocks(e.whenTrue, depth + 1), ...this.allBlocks(e.whenFalse, depth + 1)];
     const cache = this.caches.readBy(e); // `[...cache.values()]`
-    if (cache && (skipOuter((e as ts.CallExpression).expression) as ts.PropertyAccessExpression).name.text === "values") {
+    if (cache && ts.isCallExpression(e) && (skipOuter((e as ts.CallExpression).expression) as ts.PropertyAccessExpression).name.text === "values") {
       const k = this.caches.klass(cache, this.home);
       return k.k === "sync" ? [] : [{ label: over, klass: k }];
     }
@@ -2255,9 +2258,7 @@ export class Analysis {
         continue;
       }
       const { node, to } = t;
-      const p = node.parent;
-      const bare = ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p) || ts.isForStatement(p) || ts.isParenthesizedExpression(p) || ts.isConditionalExpression(p) || (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind));
-      e.replace(at(node), node.end, bare ? `${d.name.text} ${to}` : `(${d.name.text} ${to})`);
+      e.replace(at(node), node.end, this.standsAsTest(node) ? `${d.name.text} ${to}` : `(${d.name.text} ${to})`);
     }
     for (const r of plan.present) this.present(r, { nullable: true, maybeUndefined: false }, promiseText(d.type), e);
     for (const r of plan.reads) e.replace(at(r), r.end, ts.isShorthandPropertyAssignment(r.parent) ? `${d.name.text}: ${d.name.text} ?? null` : `(${d.name.text} ?? null)`);
@@ -2302,6 +2303,11 @@ export class Analysis {
     const close = `${assigns ? ")" : ""}${bare ? "" : ")"}`;
     if (close) e.insert(n.end, close);
   }
+  /** Whether a comparison can take the place of `n` without parentheses. */
+  private standsAsTest(n: ts.Expression): boolean {
+    const p = n.parent;
+    return ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p) || ts.isForStatement(p) || ts.isParenthesizedExpression(p) || ts.isConditionalExpression(p) || (ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind));
+  }
   /** Whether any expression can take the place of `n` without parentheses (the `await` around it goes). */
   private standsAlone(n: ts.Expression): boolean {
     const p = n.parent;
@@ -2323,7 +2329,8 @@ export class Analysis {
   }
   /** The caches that hold values now: their types, and what asks whether an entry is there. */
   private cacheEdits(sf: ts.SourceFile, target: (n: ts.Node) => Edits | null, count: (what: string) => void): void {
-    const has = (take: ts.CallExpression) => {
+    const has = (take: ts.Expression) => {
+      if (!ts.isCallExpression(take)) return `${sf.text.slice(take.getStart(sf), take.end)} !== undefined`;
       const name = (skipOuter(take.expression) as ts.PropertyAccessExpression).name;
       return `${sf.text.slice(take.getStart(sf), name.getStart(sf))}has${sf.text.slice(name.end, take.end)}`;
     };
@@ -2334,18 +2341,19 @@ export class Analysis {
         const e = t.getSourceFile() === sf ? target(t) : null;
         if (e) this.unpromise(t, e);
       }
-      for (const take of c.takes) {
+      for (const take of c.asks) {
         const e = take.getSourceFile() === sf ? target(take) : null;
         const r = this.caches.presence(c, take);
         if (!e) continue;
-        const type = this.caches.typeText(take);
+        const type = this.caches.typeText(c, take);
         if (!r && ts.isNonNullExpression(take.parent)) this.present(take.parent, c.value, type, e);
         if (!r || "why" in r) continue;
         if (r.to === "or") {
           const value = sf.text.slice(take.getStart(sf), take.end);
-          this.orEdits(r.node as ts.BinaryExpression, has(take), !c.value!.nullable ? `${value}!` : type ? `(${value} as ${type})` : `(${value} ?? null)`, e);
-        } else e.replace(r.node.getStart(sf), r.node.end, `${r.to === "missing" ? "!" : ""}${has(take)}`);
-        count("cache.get(key) asked for presence → cache.has(key)");
+          this.orEdits(r.node as ts.BinaryExpression, has(take), c.slot ? value : !c.value!.nullable ? `${value}!` : type ? `(${value} as ${type})` : `(${value} ?? null)`, e);
+        } else if (c.slot) e.replace(r.node.getStart(sf), r.node.end, ((test) => (this.standsAsTest(r.node) ? test : `(${test})`))(`${sf.text.slice(take.getStart(sf), take.end)} ${r.to === "missing" ? "===" : "!=="} undefined`));
+        else e.replace(r.node.getStart(sf), r.node.end, `${r.to === "missing" ? "!" : ""}${has(take)}`);
+        count(c.slot ? "presence test of a held Promise → === undefined" : "cache.get(key) asked for presence → cache.has(key)");
       }
     }
   }

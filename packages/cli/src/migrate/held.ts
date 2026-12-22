@@ -112,7 +112,7 @@ export function outer(x: ts.Expression): ts.Expression {
   }
 }
 const isMap = (t: ts.Type) => (t.isUnion() ? t.types : [t]).some((p) => /^(Weak|Readonly)?Map$/.test(p.getSymbol()?.name ?? ""));
-const OR = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
+export const OR = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
 /** `p = x`, `p ??= x`, `p ||= x`. */
 const GIVES = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken]);
 const isLoop = (n: ts.Node) => ts.isIterationStatement(n, false);
@@ -327,7 +327,7 @@ export class Held {
           if (why) return why;
         }
         const alone = this.floats(f) && ends[0] ? this.leftRunning(start, ends[0], c.name) : undefined;
-        const why = alone ?? this.askedAgain(start, c.name, c.sees, fnOf(c.at) ?? c.at) ?? this.missed(start, c.sees, c.name, fnOf(c.at) ?? c.at, this.twinLoads(start, c)) ?? (c.takes.some((t) => fnOf(t) === f) ? undefined : this.marks(start, f, c));
+        const why = alone ?? this.askedAgain(start, c.name, c.sees, c.lives) ?? this.missed(start, c.sees, c.name, c.lives, this.twinLoads(start, c)) ?? (c.takes.some((t) => fnOf(t) === f) ? undefined : this.marks(start, f, c));
         if (why) return why;
       }
     }
@@ -421,9 +421,9 @@ export class Held {
     const said = (e: ts.Expression): string | undefined => {
       const x = skipOuter(e);
       const f = ts.isCallExpression(x) ? this.a.functionOf(x.expression) : undefined;
-      const set = c.starts.find((s) => this.begun(s.e).includes(e))?.set;
+      const set = c.starts.find((s) => this.begun(s.e).includes(e));
       if (!f || !set || !ts.isCallExpression(x)) return undefined;
-      const key = skipOuter(set.arguments[0]!).getText();
+      const key = set.key && skipOuter(set.key).getText();
       const args = x.arguments.map((a) => {
         const y = skipOuter(a);
         const path = this.a.ctxPath(y);
