@@ -83,7 +83,9 @@ callers nobody sees, and no type is asked: `requireUser(ctx as any)` hides nothi
 neither a declaration nor a package, through any number of renames and barrels (`references.ts`; the tests hold it to TypeScript's own `findReferences`), and
 the default answer is "unknown": a call in a file outside the functions folder is not in known code, and a module whose namespace leaves (`import()`,
 `export * as`, a namespace used as a value) exposes all it exports, what it exports from other modules included. An import that does not resolve may be of whatever has that name, and a file that is
-not converted (a local component) is read for its calls. Such a helper stays async, and gets a synchronous copy for queries
+not converted (a local component) is read for its calls. A function in an object (`const checks = { user }`) is known only by the members written there: when a
+use of `checks` is not `checks.user`, or `user` is then a member of a type (`const checks: Checks = { … }`) or has a computed name, every function of the
+object is unknown. So is all that is in a `namespace`, or in a class that is only a value (`{ Guard: class { … } }`). Such a helper stays async, and gets a synchronous copy for queries
 and mutations when it is a named top-level function with a `QueryCtx` or `MutationCtx`; else it is a manual item that names the caller. Tests are not
 callers: they are not deployed. The function of an action's builder is not one either, since that builder refuses when something it reaches became
 synchronous. Not covered: an action that calls a registered function's own handler (`list._handler(ctx, args)`).

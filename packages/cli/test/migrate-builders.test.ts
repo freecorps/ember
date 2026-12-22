@@ -1087,6 +1087,66 @@ ${["locked", "assigned", "several"].map((f) => `${QUERY(`${f}Q`, `await ${f}(ctx
     expect(manual).toEqual([expect.stringMatching(/uses it as an object/), expect.stringMatching(/uses it as an object/), "it has overloads"]);
   }, 60_000);
 
+  // `checks.user` is then a member of the type, or of nothing, not the one written in the literal.
+  const USER = `async user(ctx: QueryCtx) { ${CHECK} }`;
+  const HOLDERS: Record<string, { pre: string; call?: string; query?: string; files?: Record<string, string> }> = {
+    interface: { pre: `interface Checks { user(ctx: { auth: Auth }): Promise<void> }\nconst checks: Checks = { ${USER} };` },
+    typeMethod: { pre: `type Checks = { user(ctx: any): Promise<void> };\nconst checks: Checks = { ${USER} };` },
+    typeArrow: { pre: `type Checks = { user: (ctx: any) => void | Promise<void> };\nconst checks: Checks = { user: async (ctx: QueryCtx) => { ${CHECK} } };` },
+    recordOfOne: { pre: `import { checks } from "./held";`, files: { "held.ts": `import type { QueryCtx } from "./_generated/server";\nexport const checks: Record<"user", (ctx: any) => Promise<void>> = { ${USER} };\n` } },
+    record: { pre: `const checks: Record<string, (ctx: any) => Promise<void>> = { ${USER} };`, call: "await checks.user!(C);" },
+    any: { pre: `const checks: any = { ${USER} };` },
+    asAny: { pre: `const checks = { ${USER} } as any;` },
+    computed: { pre: `const checks = { ["user"]: async (ctx: QueryCtx) => { ${CHECK} } };` },
+    computedName: { pre: `const key = "us" + "er"; const checks: { user?: any } = { [key]: async (ctx: QueryCtx) => { ${CHECK} } };` },
+    onlyAction: { pre: `interface Checks { user(ctx: any): Promise<void> }\nconst checks: Checks = { ${USER} };`, query: "" },
+    self: { pre: `interface Checks { user(ctx: any): Promise<void>; both(ctx: any): Promise<void> }\nconst checks: Checks = { ${USER}, async both(ctx: any) { await this.user(ctx); } };`, call: "await checks.both(C);" },
+    selfAny: { pre: `const checks = { ${USER}, async both(this: any, ctx: any) { await this.user(ctx); } };`, call: "await checks.both(C);" },
+    selfInner: { pre: `const checks = { ${USER}, async both(ctx: any) { const me: any = this; await me.user(ctx); } };`, call: "await checks.both(C);" },
+    computedInClass: { pre: `class Checks { async ["user"](ctx: QueryCtx) { ${CHECK} } }\nconst checks = new Checks();` },
+    classInObject: { pre: `const lib: any = { Guard: class { ${USER} } };`, call: "await new lib.Guard().user(C);" },
+    classMade: { pre: `const make = () => class { ${USER} };\nconst Guard: any = make();`, call: "await new Guard().user(C);" },
+    classTyped: { pre: `interface Checks { user(ctx: any): Promise<void> }\nclass Guard implements Checks { ${USER} }\nconst checks: Checks = new Guard();` },
+    quoted: { pre: `const checks = { "user": async (ctx: QueryCtx) => { ${CHECK} } };` },
+    element: { pre: `const checks = { ${USER} };`, call: `await checks["user"](C);` },
+    elementAny: { pre: `const checks = { ${USER} };`, call: `const key: string = "user"; await (checks as any)[key](C);` },
+    spread: { pre: `const checks = { ${USER} }; const more: any = { ...checks };`, call: "await more.user(C);" },
+    spreadIn: { pre: `const base = { ${USER} }; const checks = { ...base, other: 1 };` },
+    passed: { pre: `const checks = { ${USER} }; const same = (x: any) => x; const more = same(checks);`, call: "await more.user(C);" },
+    taken: { pre: `const checks = { ${USER} };`, call: "const { user } = checks; await user(C);" },
+    defaultCast: { pre: `import user from "./held"; import * as held from "./held";`, call: "await user(C); await held.default(C);", files: { "held.ts": `import type { QueryCtx } from "./_generated/server";\nasync function user(ctx: QueryCtx) { ${CHECK} }\nexport default user as any;\n` } },
+    namespace: { pre: `namespace guards { export const user = async (ctx: QueryCtx) => { ${CHECK} }; }`, call: "await (guards as any).user(C);" },
+    namespaceClass: { pre: `namespace guards { export class Guard { ${USER} } }`, call: "const g: any = guards; await new g.Guard().user(C);" },
+    namespaceMerged: { pre: `function guards() {}\nnamespace guards { export const user = async (ctx: QueryCtx) => { ${CHECK} }; }\nconst g: any = guards;`, call: "await g.user(C);" },
+    // What is known still converts: the literal has the member, and nothing else of it is used.
+    plain: { pre: `const checks = { ${USER} };` },
+    satisfies: { pre: `interface Checks { user(ctx: any): Promise<void> }\nconst checks = { ${USER} } satisfies Checks;` },
+  };
+  it.each(Object.entries(HOLDERS))("an action keeps the check of a function held by an object: %s", async (name, { pre, call = "await checks.user(C);", query: asked, files }) => {
+    const use = (c: string) => call.replaceAll("C)", `${c})`);
+    const a = await app(`holder-${name}`, `${HEAD}${pre}\n${QUERY("heldQ", asked ?? use("ctx"))}${ACTION("heldA", use("ctx as any"))}`, files);
+    const out = await compare(a, [{ fn: "heldA", kind: "action" }, { fn: "heldQ", kind: "query" }]);
+    expect(out.heldA!.converted).toEqual([{ error: "denied" }, { value: "secret" }]);
+    // The query stays async, and an item says so: Ember refuses it.
+    if (asked === "") return expect(holes(out)).toEqual({});
+    expect(out.heldQ!.converted).toEqual([1, 2].map(() => ({ error: expect.stringMatching(/returned a Promise/) })));
+    expect(a.r.findings.some((f) => f.severity === "manual" && f.code === "async-handler" && f.message.includes("heldQ"))).toBe(true);
+  }, 60_000);
+
+  // (Not run: a module with `export =` is no ES module.)
+  it.each([`import held = require("./held");`, `import held from "./held";`, `const held: any = require("./held");`])("a function that is the whole of its module keeps its await: %s", async (from) => {
+    const held = `import type { QueryCtx } from "./_generated/server";\nasync function user(ctx: QueryCtx) { ${CHECK} }\nexport = user;\n`;
+    const a = await app(`holder-whole-${from.length}`, `${HEAD}${from}\n${QUERY("heldQ", "await held(ctx);")}${ACTION("heldA", "await held(ctx as any);")}`, { "held.ts": held }, "static");
+    expect(a.r.outputs["held.ts"] ?? held).toMatch(/async function user[^]*await ctx\.auth/);
+  }, 60_000);
+
+  it("a function held by an object converts when only queries use it, by the name written there", async () => {
+    const of = (name: string) => HOLDERS[name]!.pre.replaceAll("checks", `checks_${name}`).replaceAll("Checks", `Checks_${name}`);
+    const a = await app("holder-known", `${HEAD}${["plain", "satisfies"].map((n) => `${of(n)}\n${QUERY(`${n}Q`, `await checks_${n}.user(ctx);`)}`).join("")}`);
+    const out = await compare(a, [{ fn: "plainQ", kind: "query" }, { fn: "satisfiesQ", kind: "query" }]);
+    for (const x of Object.values(out)) expect(x.converted).toEqual([{ error: "denied" }, { value: "secret" }]);
+  }, 60_000);
+
   it("the fields of a class say nothing about who calls its methods", async () => {
     const guard = (name: string) => `class ${name} { name = "x"; constructor(public id: string) {} async check(ctx: QueryCtx) { ${CHECK} } label() { return this.name + this.id; } again = async (ctx: QueryCtx) => { await this.check(ctx); return this.label(); }; }\n`;
     const use = (name: string) => `const g = new ${name}("a"); await g.check(ctx as any); void g.id;`;

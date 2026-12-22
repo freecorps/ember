@@ -12,7 +12,7 @@
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
-import { isTest, References } from "./references.ts";
+import { isTest, References, textOf } from "./references.ts";
 
 /** Methods of arrays and Promises that call what they are given, there. */
 const CALLS_BACK = new Set(["map", "flatMap", "forEach", "filter", "find", "findIndex", "some", "every", "reduce", "sort", "then", "catch", "finally"]);
@@ -72,7 +72,9 @@ export class Callers {
   /** Whether queries or mutations use it: they lose something when it stays asynchronous. */
   isUsed(fn: FnNode): boolean {
     const d = this.isNamed(fn) ? this.declOf(fn) : undefined;
-    return !d || this.references.of(d).some((r) => this.isKnown(r) || this.registers(r, fn));
+    if (!d) return true;
+    const holder = this.containerOf(d);
+    return [d, ...(holder ? [holder] : [])].some((x) => this.references.of(x).some((r) => this.isKnown(r) || this.registers(r, fn)));
   }
 
   // ------------------------------------------------------------------------------------------ registrations
@@ -173,9 +175,12 @@ export class Callers {
 
   /** The first reference that is not a call in known code. */
   private blame(u: Unit): ts.Node | undefined {
+    // (A namespace may go anywhere whole, with all that is in it.)
+    if (isInNamespace(u)) return u;
     if (ts.isClassLike(u)) {
       const own = ts.isVariableDeclaration(outerOf(u).parent) ? outerOf(u).parent : u;
-      if (own !== u && !isConst(own as ts.VariableDeclaration)) return u;
+      // (`{ Guard: class { … } }`, `() => class { … }`: nothing names it.)
+      if (own === u ? ts.isClassExpression(u) : !isConst(own as ts.VariableDeclaration)) return u;
       const open = this.references.exposed(own);
       if (open) return open;
       const bad = this.references.of(own).find((r) => !(this.isClassUse(r) && this.isKnown(r)));
@@ -183,12 +188,12 @@ export class Callers {
       // (A field that holds no function is only data: `this.engineId`.)
       for (const m of u.members) {
         if (!isFnNode(m) && !(ts.isPropertyDeclaration(m) && m.initializer && isFnNode(skipOuter(m.initializer)))) continue;
-        const at = this.references.of(m).find((r) => !this.isCall(r));
+        const at = m.name && textOf(m.name) === undefined ? m : this.references.of(m).find((r) => !this.isCall(r));
         if (at) return at;
       }
       return undefined;
     }
-    if (this.a.actionHandlers.has(u) || ts.isModuleBlock(u.parent)) return u;
+    if (this.a.actionHandlers.has(u)) return u;
     const d = this.declOf(u);
     // (Written in the call that registers it: nothing else names it.)
     if (!d) return this.registered.has(u) ? undefined : u;
@@ -197,16 +202,27 @@ export class Callers {
     const open = this.references.exposed(holder ?? d);
     if (open) return open;
     if (holder) {
-      const at = this.references.of(holder).find((r) => !(ts.isPropertyAccessExpression(r.parent) && r.parent.expression === r && !isWritten(r.parent)));
+      if (textOf((d as ts.MethodDeclaration).name) === undefined) return u;
+      // `of(d)` has the uses of a member only when each `holder.x` is one written in this literal. With a type of its own
+      // (`const checks: Checks = { … }`) it is a member of the type, or nothing.
+      const literal = d.parent as ts.ObjectLiteralExpression;
+      const isOwn = (x: ts.Node): boolean => ts.isPropertyAccessExpression(x.parent) && x.parent.expression === x && !isWritten(x.parent) && this.isMemberOf(x.parent.name, literal);
+      const at = this.references.of(holder).find((r) => !isOwn(r)) ?? selvesIn(literal).find((x) => !isOwn(x));
       if (at) return at;
     }
     return this.references.of(d).find((r) => !this.registers(r, u) && !this.isCall(r));
+  }
+  /** Whether a name is of a member written in `literal`, and of nothing else. */
+  private isMemberOf(name: ts.Node, literal: ts.ObjectLiteralExpression): boolean {
+    const ds = this.a.symbolOf(name)?.declarations;
+    return ds?.length === 1 && ds[0]!.parent === literal;
   }
   /** Called, or given to what calls it in place, in known code. */
   private isCall(r: ts.Identifier): boolean {
     const x = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
     const p = x.parent;
-    if (ts.isExportAssignment(p)) return true; // (`export default f`: its imports are references.)
+    // (`export default f`: its imports are references. Those of `export default f as any` are not.)
+    if (ts.isExportAssignment(p)) return p.expression === r;
     if (!ts.isCallExpression(p)) return false;
     const inPlace = p.expression === x || (ts.isPropertyAccessExpression(p.expression) && CALLS_BACK.has(p.expression.name.text));
     return inPlace && this.isKnown(r);
@@ -225,7 +241,21 @@ const isStored = (fn: FnNode): boolean => {
   return isWritten(fn, "right") || (ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && ["push", "unshift", "splice", "set", "add"].includes(p.expression.name.text));
 };
 const isConst = (d: ts.VariableDeclaration): boolean => ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const);
-const isNameOf = (n: ts.Identifier, d: ts.Declaration): boolean => (d as ts.FunctionDeclaration).name === n;
+const isInNamespace = (n: ts.Node): boolean => {
+  let p: ts.Node | undefined = n.parent;
+  while (p && !ts.isModuleBlock(p)) p = p.parent;
+  return !!p;
+};
+/** Every `this` in an object's functions (one of a class there is the class's). */
+const selvesIn = (o: ts.ObjectLiteralExpression): ts.Node[] => {
+  const out: ts.Node[] = [];
+  const visit = (n: ts.Node): void => {
+    if (n.kind === ts.SyntaxKind.ThisKeyword) out.push(n);
+    if (!ts.isClassLike(n) && !ts.isTypeNode(n)) ts.forEachChild(n, visit);
+  };
+  visit(o);
+  return out;
+};
 const isWritten = (n: ts.Node, side: "left" | "right" = "left"): boolean => {
   const x = outerOf(n);
   return ts.isBinaryExpression(x.parent) && x.parent[side] === x && x.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && x.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;

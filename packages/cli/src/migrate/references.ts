@@ -11,6 +11,9 @@ import { outerOf, skipOuter, type Analysis } from "./analyze.ts";
 /** A test is not deployed: what it calls is no caller. */
 export const isTest = (sf: ts.SourceFile): boolean => /\.(test|spec)\.[cm]?[jt]sx?$/.test(sf.fileName);
 
+/** The text a declaration is looked up by. A computed name (`["user"]`) has none: `of` would miss its uses. */
+export const textOf = (name: ts.Node | undefined): string | undefined => (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isPrivateIdentifier(name)) ? name.text : undefined);
+
 export class References {
   private readonly a: Analysis;
   private readonly checker: ts.TypeChecker;
@@ -37,8 +40,8 @@ export class References {
   of(d: ts.Node): readonly ts.Identifier[] {
     const hit = this.found.get(d);
     if (hit) return hit;
-    const own = (d as ts.VariableDeclaration).name as ts.Node | undefined;
-    const names = new Set<string>(own && (ts.isIdentifier(own) || ts.isStringLiteralLike(own) || ts.isPrivateIdentifier(own)) ? [own.text] : []);
+    const own = textOf((d as ts.VariableDeclaration).name);
+    const names = new Set<string>(own === undefined ? [] : [own]);
     if (ts.isExportAssignment(d) || ts.getCombinedModifierFlags(d as ts.Declaration) & ts.ModifierFlags.Default) names.add("default");
     for (const n of names) for (const m of this.renamed.get(n) ?? []) names.add(m);
     const out = [...(this.names.get(d) ?? [])];
@@ -133,7 +136,9 @@ export class References {
     const sf = m.valueDeclaration?.getSourceFile();
     if (this.walked.has(m) || !sf || sf.isDeclarationFile) return;
     this.walked.add(m);
-    for (const e of this.checker.getExportsOfModule(m)) {
+    // (`export = f`: what `require` and `import()` answer.)
+    const whole = m.exports?.get(ts.InternalSymbolName.ExportEquals);
+    for (const e of [...this.checker.getExportsOfModule(m), ...(whole ? [whole] : [])]) {
       const s = this.target(e);
       if (s.flags & ts.SymbolFlags.Module) this.expose(s, at);
       for (const d of s.declarations ?? []) if (!this.exposures.has(d)) this.exposures.set(d, at);
