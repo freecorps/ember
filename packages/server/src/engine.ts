@@ -142,8 +142,8 @@ export type QueryResult = { value: unknown; readSet: ReadSet; usage?: Usage };
  * Absent (an engine that does not say) means "maybe".
  */
 /**
- * `maxBytes`: no further item starts once the items that ran have read and written this many bytes together
- * (`Usage.bytesRead` + `bytesWritten`, failed ones included). At least one runs; the results are then those of the first
+ * `maxBytes`: no further item starts once the items that ran have used this many bytes together (`Usage.bytesRead` +
+ * `bytesWritten` + `scheduledFunctionArgsBytes`, failed ones included). At least one runs; the results are then those of the first
  * items only, and the rest did not run: the caller's to run again.
  */
 export type MutationBatchLimit = { maxBytes?: number };
@@ -1951,7 +1951,7 @@ class EngineImpl implements Engine {
     }
   }
 
-  /** Bytes read and written by the mutations of the batch that is running (`upTo`). */
+  /** Bytes read, written and given to scheduled functions by the mutations of the batch that is running (`upTo`). */
   private batchBytes = 0;
 
   /** `run` for each item, in order, until they have used `maxBytes` (`MutationBatchLimit`). */
@@ -2018,7 +2018,8 @@ class EngineImpl implements Engine {
     try {
       value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
     } finally {
-      this.batchBytes += st.tx.usage.bytesRead + st.tx.usage.bytesWritten;
+      const u = st.tx.usage;
+      this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes;
     }
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
     const out = [...st.changes.values()].filter(

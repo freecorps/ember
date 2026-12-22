@@ -192,11 +192,13 @@ const MIN_ACTION_LEASE_MS = 1000;
  * NEXT_JOB_AT_SQL: a column per state, null where there is none. No such job, no row read (`MIN` over a UNION reads one per state).
  */
 const NEXT_JOB_AT_SQL = `SELECT ${["pending", "dispatched", "claimed", "running"].map((st) => `(SELECT run_at FROM _jobs WHERE state = '${st}' ORDER BY run_at LIMIT 1) AS ${st}`).join(", ")}`;
-const nextDueJobsSql = (limit: string) =>
-  `SELECT * FROM (${["pending", "dispatched", "claimed"].map((st) => `SELECT * FROM (SELECT * FROM _jobs WHERE state = '${st}' AND run_at <= ?1 ORDER BY run_at, id LIMIT ${limit})`).join(" UNION ALL ")}) ORDER BY run_at, id LIMIT ${limit}`;
+const nextDueJobsSql = (limit: string, columns = "*") =>
+  `SELECT * FROM (${["pending", "dispatched", "claimed"].map((st) => `SELECT * FROM (SELECT ${columns} FROM _jobs WHERE state = '${st}' AND run_at <= ?1 ORDER BY run_at, id LIMIT ${limit})`).join(" UNION ALL ")}) ORDER BY run_at, id LIMIT ${limit}`;
 const NEXT_DUE_JOB_SQL = nextDueJobsSql("1");
 /** The next due jobs in order (binds: now, limit): a run of mutation jobs commits together, action jobs are sent together. */
 const NEXT_DUE_JOBS_SQL = nextDueJobsSql("?2");
+/** The same jobs, with the size of their arguments in place of the arguments (`Shard.dueRun`). */
+const NEXT_DUE_JOB_SIZES_SQL = nextDueJobsSql("?2", "id, run_at, state, kind, fn, job_id, octet_length(args) AS bytes");
 /** Thrown inside `runMutationJobs`' transaction to undo a batch and commit only its first `size` jobs. */
 class BatchCut extends Error {
   constructor(readonly size: number) {
@@ -979,6 +981,9 @@ function revokeOf(k: string): RevokeMatch | null {
     return null;
   }
 }
+
+/** What a call of a revoked identity is told. `revoked` (#217 b4): the client retries with a fresh token rather than a refresh that may predate the revocation. */
+const revokedError = () => ({ code: "unauthenticated", message: "access revoked: sign in again", revoked: true as const });
 
 const errInfo = (e: unknown, fallback: string): WireError => errorInfo(e, fallback);
 /** A shard registers with global:main's catalog again after this long (replicated.ts). */
@@ -5506,22 +5511,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
-  /** The due jobs from the head of the queue, in order, while `same` holds (the head always does). */
+  /**
+   * The due jobs from the head of the queue, in order, while `same` holds (the head always does), until their arguments
+   * pass `GROUP_BYTES`. The arguments of the others are not read: SQLite would hold them all to sort them.
+   */
   private dueRun(now: number, limit: number, same: (job: Record<string, unknown>) => boolean): Array<Record<string, unknown>> {
-    const out: Array<Record<string, unknown>> = [];
-    for (const j of this.driver.exec(NEXT_DUE_JOBS_SQL, now, limit).rows) {
-      if (!same(j)) break;
-      out.push(j);
+    let n = 0;
+    let bytes = 0;
+    for (const j of this.driver.exec(NEXT_DUE_JOB_SIZES_SQL, now, limit).rows) {
+      if (!same(j) || bytes >= GROUP_BYTES) break;
+      bytes += j.bytes as number;
+      n++;
     }
-    return out;
+    return this.driver.exec(NEXT_DUE_JOBS_SQL, now, n).rows;
   }
 
   /**
    * Several due mutation jobs in one transaction (`runMutationBatch`: a failing one is undone alone), one change-log
    * row and one publish, as a group commit of socket mutations. Each job succeeds or fails on its own. The jobs it has
-   * no room for (`GROUP_BYTES`) stay pending, and the next pass reads them again.
+   * no room for (`GROUP_BYTES`) stay pending, and the next pass reads them again. Returns how many ran.
    */
-  private runMutationJobs(jobs: Array<Record<string, unknown>>): void {
+  private runMutationJobs(jobs: Array<Record<string, unknown>>): number {
     this.warmAll();
     let committed: { v: number; changes: RowChange[] } | null = null;
     const at = Date.now();
@@ -5571,14 +5581,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.ringPending = null;
       points = [];
       if (ran) jobs = jobs.slice(0, ran);
-      if (e instanceof BatchCut) return e.size > 1 ? this.runMutationJobs(jobs.slice(0, e.size)) : this.runMutationJob(jobs[0]!);
+      if (e instanceof BatchCut) return this.runFirstJobs(jobs, e.size);
       // The replicated cap: the batch's first half alone (halved again while it fails, down to the one job past the cap);
       // the rest stay pending and the next pass reads them again, with their current state and order, as after a
       // `BatchCut`. Draining n jobs costs O(n) job runs wherever the one past the cap is.
-      if (jobs.length > 1 && isCapError(e)) {
-        const half = Math.ceil(jobs.length / 2);
-        return half > 1 ? this.runMutationJobs(jobs.slice(0, half)) : this.runMutationJob(jobs[0]!);
-      }
+      if (jobs.length > 1 && isCapError(e)) return this.runFirstJobs(jobs, Math.ceil(jobs.length / 2));
       this.driver.transaction(() => {
         for (const job of jobs) isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"));
       });
@@ -5593,6 +5600,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.publish(committed.v, committed.changes);
       if (this.touchesExternal(committed.changes)) this.kickOutbox();
     }
+    return committed ? ran : jobs.length;
+  }
+
+  /** The first `n` of a group's jobs, again. */
+  private runFirstJobs(jobs: Array<Record<string, unknown>>, n: number): number {
+    if (n > 1) return this.runMutationJobs(jobs.slice(0, n));
+    this.runMutationJob(jobs[0]!);
+    return 1;
   }
 
   private runMutationJob(job: Record<string, unknown>): void {
@@ -6347,9 +6362,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             continue;
           }
           const batch = room > 1 ? this.dueRun(now, Math.min(MUTATION_JOB_GROUP, room), (j) => j.kind !== "action") : [job];
-          ran += batch.length;
-          if (batch.length > 1) this.runMutationJobs(batch);
-          else this.runMutationJob(job);
+          ran += this.runFirstJobs(batch, batch.length);
           mutated = true;
         }
       }
@@ -7050,7 +7063,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive: send {t:"auth"} with a fresh token` };
     let fresh: Identity | null = null;
     try {
-      fresh = (await hook.verify(att.token, { sensitive: true, waitUntil: this.waitUntil })) ?? null;
+      const verified = (async () => hook.verify(att.token!, { sensitive: true, waitUntil: this.waitUntil }))();
+      const revoked = await this.revokedWhile(att.identity, verified);
+      if (revoked) return revoked;
+      fresh = (await verified) ?? null;
     } catch (e) {
       const message = messageOf(e);
       console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
@@ -7450,8 +7466,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
     const pulling = this.pullGate();
-    if (pulling) await pulling;
-    const denied = this.checkCallable(fn, "mutation", internal) ?? this.checkRevoked(identity);
+    const revoked = pulling ? await this.revokedWhile(identity, pulling) : null;
+    const denied = this.checkCallable(fn, "mutation", internal) ?? revoked ?? this.checkRevoked(identity);
     if (denied) return { ok: false, error: denied };
     const dedup = opts.dedupKey ? { dedup: { identity: identityKey(identity), clientId: "\u0000rpc", mid: opts.dedupKey, okOnly: true } } : {};
     return new Promise((resolve) => this.enqueue({ fn, args, ctx: callerCtx(identity, internal && opts.system === true), resolve, at: Date.now(), ...(opts.caller ? { caller: true } : {}), ...(opts.gate ? { gate: true as const } : {}), ...dedup }));
@@ -7465,6 +7481,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * sockets and on HTTP calls, so a client cannot come back with the same unexpired JWT; a token whose `iat` is later
    * (a new sign-in) is not affected. `{ claim: "sid", value }` reaches one session; `{ subject }` every session of a
    * user. A claim the socket's attachment had to drop (over 16 KB) is not matched. Returns the sockets reached.
+   *
+   * No mutation of that identity commits once this returned: those still waiting for a group commit are refused, whatever
+   * `forMs` and the token's `iat` (`refuseWaiting`).
    */
   async revokeSockets(shard: string, match: RevokeMatch, opts: { forMs?: number; close?: boolean } = {}): Promise<{ sockets: number }> {
     this.setShardName(shard);
@@ -7485,6 +7504,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.driver.exec("DELETE FROM _ember_revoked WHERE k = ?", revokeKey(match));
     }
     this.revocations = null;
+    this.refuseWaiting(match, opts.close === true);
     let reached = 0;
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.attachmentOf(ws) as Attachment | null;
@@ -7505,6 +7525,46 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.send(ws, { t: "authExpired", revoked: true });
     }
     return { sockets: reached };
+  }
+
+  /** Calls whose identity is good and that wait for something before they are queued: `refuseWaiting` marks those it reaches. */
+  private readonly arriving = new Set<{ identity: Identity; revoked?: true }>();
+
+  /** Waits for `p`: the refusal when `identity` was revoked meanwhile, whether or not the revocation is remembered. */
+  private async revokedWhile(identity: Identity | null, p: Promise<unknown>): Promise<ReturnType<typeof revokedError> | null> {
+    if (!identity) return p.then(() => null);
+    const call: { identity: Identity; revoked?: true } = { identity };
+    this.arriving.add(call);
+    try {
+      await p;
+    } finally {
+      this.arriving.delete(call);
+    }
+    return call.revoked ? revokedError() : null;
+  }
+
+  /**
+   * The mutations waiting for a group commit that `match` reaches leave the queue and are answered now, before their
+   * sockets are told (or closed, `close`): the backlog runs over several turns, and their identity was checked when
+   * they were queued. The same mutation sent under another identity keeps its place.
+   */
+  private refuseWaiting(match: RevokeMatch, close: boolean): void {
+    for (const call of this.arriving) if (revokeMatches(match, call.identity)) call.revoked = true;
+    const refused = (p: Pending) => p.ctx.identity !== null && revokeMatches(match, p.ctx.identity);
+    const waiting = this.pending.filter(refused);
+    if (!waiting.length) return;
+    this.pending = this.pending.filter((p) => !refused(p));
+    for (const p of waiting) {
+      const ws = close && p.origin ? this.sockets.get(p.origin.sid) : undefined;
+      const now = ws && this.attachmentOf(ws).identity;
+      // The close would drop the answer with the frame still being compressed and all that waits behind it (`closeNow`),
+      // and the client would send the mutation again.
+      if (ws && now && revokeMatches(match, now) && this.zsending.delete(ws)) {
+        this.zclosed.add(ws);
+        this.outbox.delete(ws);
+      }
+      p.resolve({ ok: false, error: revokedError() });
+    }
   }
 
   /** Revocations still remembered (`revokeSockets`), cached until the next one. */
@@ -7546,8 +7606,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** The refusal for a revoked identity on an RPC call (HTTP and actions pass identities the Worker verified). */
   private checkRevoked(identity: Identity | null): { code: string; message: string; revoked?: true } | null {
-    // `revoked` (#217 b4): the client retries with a fresh token rather than a refresh that may predate the revocation.
-    return this.isRevoked(identity) ? { code: "unauthenticated", message: "access revoked: sign in again", revoked: true } : null;
+    return this.isRevoked(identity) ? revokedError() : null;
   }
 
   /** `id`: the job id, or null when its dedup key / id is already taken. */

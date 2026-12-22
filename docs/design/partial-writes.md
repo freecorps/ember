@@ -320,10 +320,20 @@ Per mutation today: 16 MiB of documents read and 16 written (ceiling 64 each), 1
 written, 2 MiB per document. A group had no limit of its own: up to 500 mutations, or 50 scheduled ones, shared a transaction. Two
 changes:
 
-- **A group closes once its mutations have read and written 8 MiB together,** in group commits and job groups. The rest run in the
-  next one, in order; no mutation fails because of it. The mutation that passes the limit still runs, so a group is at most 8 MiB and one mutation.
+- **A group closes once its mutations have used 8 MiB together,** in group commits and job groups: the documents they read and wrote,
+  and the arguments of the jobs they scheduled. The rest run in the next one, in order; no mutation fails because of it. The mutation
+  that passes the limit still runs, so a group is at most 8 MiB and one mutation. A group of due jobs also stops at 8 MiB of its own
+  arguments, and the arguments of the others are not loaded. **Not counted:** the values the mutations return, whose size nobody
+  knows until the commit encodes them.
 - **Each group runs in a turn of its own.** They all ran in one, so a kill in the last one took the others back too. This holds for
-  `drain()` and for the due mutations of an alarm. A due batch keeps its turn: its marker counts on it (due-indexes.md §4).
+  `drain()` and for the due mutations of an alarm. A due batch keeps its turn: its marker counts on it (due-indexes.md §4). One exception: when the replicated tables' cap refuses
+  a group, its mutations commit one by one in one turn, as before.
+
+**What waits between two groups can lose its identity.** The identity is checked when a mutation is queued, so `revokeSockets` also
+takes that identity's mutations out of the queue and refuses them: none of them commits once it has returned. Sign-out over the socket
+(`auth` with another token or none) and a token that expires do not: a mutation runs as whoever sent it, if they were good when it
+arrived, and a `sensitive` one if its session was. That was so before too, for a wait of one turn or `windowMs`; now it holds for as
+long as the backlog takes.
 
 **Why 8 and not 32 MiB,** as first proposed. A group holds its documents, decoded, and its change record until it commits. Measured per counted byte
 on Node's V8 (`scripts/bench-group-memory.ts`; not on Cloudflare):
