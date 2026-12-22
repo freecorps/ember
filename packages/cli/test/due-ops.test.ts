@@ -4,7 +4,8 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { dueIndexArg, type DueListed } from "../src/due.ts";
+import { spawnSync } from "node:child_process";
+import { dueIndexArg, parkedLines, shellWord, type DueListed } from "../src/due.ts";
 import { main } from "../src/main.ts";
 import { TMP } from "./helpers.ts";
 
@@ -47,6 +48,7 @@ beforeEach(() => {
     if (path.startsWith("due") && old) return Response.json({ ok: false, error: { code: "not_found", message: "not found" } }, { status: 404 });
     const body = init?.body ? (JSON.parse(String(init.body)) as { table: string; index: string; ids?: string[] }) : undefined;
     requests.push({ method: init?.method ?? "GET", path, q, ...(body ? { body } : {}) });
+    if (path === "due/arm") return Response.json({ ok: true, shard: "org:a", bindings: ["a.b#0"], armed: Number.MAX_SAFE_INTEGER, refused: null, parked: {} });
     if (path === "due") return Response.json({ ok: true, value: due });
     if (path === "due/parked") {
       const all = (parked[`${q.table}.${q.index}`] ?? []).filter((id) => id > (q.cursor ?? ""));
@@ -82,12 +84,30 @@ describe("ember due ls", () => {
     ];
     expect((await run("ls", "--shard", "org:a")).split("\n")).toEqual([
       "tasks.by_at -> tasks:due: next 2026-12-21T00:00:00.000Z; 3 due now, 1 retrying, 2 leased, 4 parked",
-      expect.stringMatching(/^box\$items\.by_at -> box\$items:due: next never; 10000 or more due now, .*1000 parked; HALTED: .*ember due parked --shard org:a --index box\$items\.by_at/),
+      expect.stringMatching(/^box\$items\.by_at -> box\$items:due: next never; 10000 or more due now, .*1000 parked; HALTED: .*ember due parked --shard org:a --index 'box\$items\.by_at'\)/),
       expect.stringMatching(/^mail\.by_sent -> .*; its index is being built/),
     ]);
     expect(JSON.parse(await run("ls", "--shard", "org:a", "--json"))).toEqual(due);
     due = [];
     expect(await run("ls", "--shard", "org:a")).toBe("org:a: the deployed schema has no .due() index");
+  });
+
+  it("a next time past what a Date holds (an app's never) is printed, not an error; ember due arm --shard too", async () => {
+    due = [listed({ table: "tasks", index: "by_at", next: Number.MAX_SAFE_INTEGER, deferredUntil: Number.MAX_SAFE_INTEGER }), listed({ table: "mail", index: "by_sent", next: -8.64e15 - 1 }), listed({ table: "edge", index: "by_at", next: 8.64e15 })];
+    const [tasks, mail, edge] = (await run("ls", "--shard", "org:a")).split("\n");
+    expect(tasks).toMatch(/next 9007199254740991 \(past any date\); .*; held until 9007199254740991 \(past any date\)$/);
+    expect(mail).toContain("next -8640000000000001 (past any date)");
+    expect(edge).toContain("next +275760-09-13T00:00:00.000Z");
+    expect(JSON.parse(await run("ls", "--shard", "org:a", "--json"))).toEqual(due);
+    expect(await run("arm", "--shard", "org:a")).toBe("org:a: next due 9007199254740991 (past any date)");
+  });
+
+  it("the commands it prints survive a shell: a component's index, a shard with a quote or a space", () => {
+    for (const s of ["box$items.by_at", "room:it's", "a b", "", "*", "=ls", "~", "`id`", 'x"y', "org:acme"]) expect(spawnSync("/bin/sh", ["-c", `printf %s ${shellWord(s)}`]).stdout.toString(), s).toBe(s);
+    expect(shellWord("org:acme")).toBe("org:acme");
+    const [line] = parkedLines([{ binding: "box$items.by_at#0", rows: 1, shards: 1, first: ["room:it's"] }], "prod");
+    const command = line!.slice(line!.indexOf("ember due retry") + "ember ".length);
+    expect(spawnSync("/bin/sh", ["-c", `printf '%s\n' ${command}`]).stdout.toString().trim().split("\n")).toEqual(["due", "retry", "--env", "prod", "--shard", "room:it's", "--index", "box$items.by_at", "--all"]);
   });
 
   it("refuses a shard the catalog does not have, which asking would create, and says an older runtime has no such endpoint", async () => {
@@ -120,6 +140,14 @@ describe("ember due parked", () => {
 });
 
 describe("ember due retry", () => {
+  it("--id is given once per row, as the usage says; a second bare id is refused", async () => {
+    due = [listed({ table: "a", index: "b", parked: 2 })];
+    await fails("retry", "--shard", "org:a", "--index", "a.b", "--id", "x", "y").toThrow(/\(--all \| --id ID \[--id ID \.\.\.\]\)/);
+    out.length = 0;
+    await main(["--help"]);
+    expect(out.join("\n")).toContain("due retry --shard kind:key --index table.index (--all | --id ID [--id ID ...])");
+  });
+
   it("--all sends no ids; --id sends those, in calls of at most 500, and says which were not parked", async () => {
     due = [listed({ table: "box$items", index: "by_at", parked: 3 })];
     parked = { "box$items.by_at": ids(600) };

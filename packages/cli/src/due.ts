@@ -154,6 +154,8 @@ export interface DueArmWalk {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   log?: (line: string) => void;
+  /** Shards whose parked rows the report counts too when this walk does not arm them (it goes on from an earlier one). */
+  countParked?: readonly string[];
 }
 
 export type DueArmReport = {
@@ -167,7 +169,7 @@ export type DueArmReport = {
   stopped?: string;
   /** Why the shard catalog may miss shards. */
   incomplete?: string[];
-  /** Bindings with parked rows in the shards that armed. */
+  /** Bindings with parked rows in the shards that armed and those of `countParked`. */
   parked?: DueParkedCount[];
 };
 
@@ -259,7 +261,14 @@ export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
   const now = o.now ?? Date.now;
   const rate = Math.max(1, Math.floor(o.rate ?? DUE_ARM_RATE));
   const main = await untilLive(o, sleep);
-  if ("error" in main && main.refused) return { shards: 0, armed: 0, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" };
+  const parked = new Map<string, DueParkedCount>();
+  const counted = new Set<string>();
+  /** The rest of `countParked`, each shard once, then the total. */
+  const withParked = async (r: DueArmReport): Promise<DueArmReport> => {
+    await countParked(parked, o.target, (o.countParked ?? []).filter((s) => !counted.has(s)));
+    return parked.size ? { ...r, parked: sortedParked(parked) } : r;
+  };
+  if ("error" in main && main.refused) return withParked({ shards: 0, armed: 0, failed: [{ shard: "global:main", error: main.error }], stopped: "global:main refuses to serve this version, so no other shard was asked" });
 
   const problems = o.problems ?? (async () => []);
   const [listed, incomplete] = await Promise.all([o.catalog(), problems()]);
@@ -267,12 +276,12 @@ export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
   const known = new Set(all);
   const out: DueArmReport = { shards: 0, armed: 0, failed: [] };
   const failed = new Map<string, { error: string; refused?: true; old?: true }>();
-  const parked = new Map<string, DueParkedCount>();
   const settle = (shard: string, r: Outcome) => {
     if ("error" in r) return void failed.set(shard, r);
     failed.delete(shard);
     out.shards++;
     if (r.armed !== null) out.armed++;
+    counted.add(shard);
     addParked(parked, shard, r.parked);
   };
   settle("global:main", main);
@@ -336,14 +345,13 @@ export async function walkDueArm(o: DueArmWalk): Promise<DueArmReport> {
     if (unsaved) o.log?.(`  warning: due indexes: the walk's progress could not be recorded (${(unsaved as Error).message})`);
   }
   if (incomplete.length) out.incomplete = incomplete;
-  if (parked.size) out.parked = sortedParked(parked);
   out.failed = [...failed].map(([shard, f]) => ({ shard, error: f.error })).sort((a, b) => compareCodePoints(a.shard, b.shard));
-  return out;
+  return withParked(out);
 }
 
 // ------------------------------------------------------------------ deploy and `ember due arm`
 
-export interface DueArmRun extends Pick<DueArmWalk, "target" | "rate" | "sleep" | "now"> {
+export interface DueArmRun extends Pick<DueArmWalk, "target" | "rate" | "sleep" | "now" | "countParked"> {
   exec: Exec;
   project: string;
   env: string;
@@ -392,11 +400,14 @@ function addParked(into: Map<string, DueParkedCount>, shard: string, counts: Rec
 }
 const sortedParked = (m: ReadonlyMap<string, DueParkedCount>): DueParkedCount[] => [...m.values()].sort((a, b) => compareCodePoints(a.binding, b.binding));
 
+/** `s` as one word of a printed command, for a POSIX shell: a component's index has a `$` (`box$items.by_at`). */
+export const shellWord = (s: string): string => (/^[\w@%+:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+
 /** What a deploy says of parked rows (§6.2): a fixed handler does not give them back by itself. */
 export function parkedLines(counts: readonly DueParkedCount[], env: string): string[] {
   return counts.map((c) => {
     const index = c.binding.split("#")[0]!;
-    return `  due indexes: ${c.rows} parked row${c.rows === 1 ? "" : "s"} of ${index} in ${c.first.join(", ")}${c.shards > c.first.length ? ` and ${c.shards - c.first.length} more shard${c.shards - c.first.length === 1 ? "" : "s"}` : ""}: ${c.rows === 1 ? "it stays" : "they stay"} undelivered, also after this deploy. If it fixes the handler: ember due retry --env ${env} --shard ${c.first[0]} --index ${index} --all`;
+    return `  due indexes: ${c.rows} parked row${c.rows === 1 ? "" : "s"} of ${index} in ${c.first.join(", ")}${c.shards > c.first.length ? ` and ${c.shards - c.first.length} more shard${c.shards - c.first.length === 1 ? "" : "s"}` : ""}: ${c.rows === 1 ? "it stays" : "they stay"} undelivered, also after this deploy. If it fixes the handler: ember due retry --env ${shellWord(env)} --shard ${shellWord(c.first[0]!)} --index ${shellWord(index)} --all`;
   });
 }
 
@@ -406,13 +417,16 @@ export function parkedLines(counts: readonly DueParkedCount[], env: string): str
  */
 export async function parkedIn(target: AdminTarget, shards: readonly string[]): Promise<DueParkedCount[]> {
   const parked = new Map<string, DueParkedCount>();
+  await countParked(parked, target, shards);
+  return sortedParked(parked);
+}
+async function countParked(into: Map<string, DueParkedCount>, target: AdminTarget, shards: readonly string[]): Promise<void> {
   await Promise.all(
     [...new Set(shards)].map(async (shard) => {
       const due = await dueList({ timeoutMs: PARKED_TIMEOUT_MS, ...target }, shard).catch(() => []);
-      addParked(parked, shard, Object.fromEntries(due.map((d) => [d.binding, d.parked])));
+      addParked(into, shard, Object.fromEntries(due.map((d) => [d.binding, d.parked])));
     }),
   );
-  return sortedParked(parked);
 }
 const PARKED_TIMEOUT_MS = 5_000;
 
@@ -562,17 +576,18 @@ export async function dueLs(o: DueOne): Promise<DueListed[]> {
   return dueList(o.target, o.shard);
 }
 
-const time = (t: number) => new Date(t).toISOString();
+/** A due time as printed: an app's "never" (`Number.MAX_SAFE_INTEGER`) is past what a Date holds. */
+export const dueTime = (t: number): string => (Math.abs(t) <= 8.64e15 ? new Date(t).toISOString() : `${t} (past any date)`);
 export function dueLsLines(shard: string, due: readonly DueListed[]): string[] {
   if (!due.length) return [`${shard}: the deployed schema has no .due() index`];
   return due.map((d) => {
     const count = `${d.dueNow >= 10_000 ? "10000 or more" : d.dueNow} due now, ${d.retrying} retrying, ${d.leased} leased, ${d.parked} parked`;
     const notes = [
-      d.halted ? `HALTED: nothing is delivered until parked rows are retried (ember due parked --shard ${shard} --index ${d.table}.${d.index})` : null,
+      d.halted ? `HALTED: nothing is delivered until parked rows are retried (ember due parked --shard ${shellWord(shard)} --index ${shellWord(`${d.table}.${d.index}`)})` : null,
       d.ready ? null : "its index is being built: nothing is delivered yet",
-      d.deferredUntil !== null && d.deferredUntil > Date.now() ? `held until ${time(d.deferredUntil)}` : null,
+      d.deferredUntil !== null && d.deferredUntil > Date.now() ? `held until ${dueTime(d.deferredUntil)}` : null,
     ].filter((x) => x !== null);
-    return `${d.table}.${d.index} -> ${d.fn}: next ${d.next === null ? "never" : time(d.next)}; ${count}${notes.map((x) => `; ${x}`).join("")}`;
+    return `${d.table}.${d.index} -> ${d.fn}: next ${d.next === null ? "never" : dueTime(d.next)}; ${count}${notes.map((x) => `; ${x}`).join("")}`;
   });
 }
 
@@ -606,7 +621,7 @@ export function dueParkedLines(shard: string, lists: readonly DueParkedList[]): 
   if (!some.length) return [`${shard}: no parked row`];
   return some.flatMap((l) => [
     `${l.table}.${l.index}: ${l.parked} parked`,
-    ...l.rows.map((r) => `  ${r.id}  due ${r.due === null ? "?" : time(r.due)}  ${r.attempts} attempt${r.attempts === 1 ? "" : "s"}  parked ${r.parkedAt === null ? "?" : time(r.parkedAt)}  ${(r.lastError ?? "").split("\n")[0]}`),
+    ...l.rows.map((r) => `  ${r.id}  due ${r.due === null ? "?" : dueTime(r.due)}  ${r.attempts} attempt${r.attempts === 1 ? "" : "s"}  parked ${r.parkedAt === null ? "?" : dueTime(r.parkedAt)}  ${(r.lastError ?? "").split("\n")[0]}`),
     ...(l.parked > l.rows.length ? [`  ... and ${l.parked - l.rows.length} more (--limit)`] : []),
   ]);
 }

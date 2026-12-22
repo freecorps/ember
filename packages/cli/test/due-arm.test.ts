@@ -679,6 +679,26 @@ describe("ember deploy: parked rows (§6.2)", () => {
     expect(w.due()).toContain("16 parked rows of sessions.by_expiresAt");
   });
 
+  it("a deploy that goes on with a walk counts global:main and --wait's shards too, each once", async () => {
+    const w = world();
+    const p = repo();
+    await w.run(p, []);
+    w.shards(rooms(6));
+    // The first walk leaves room:004 alone unarmed, so the next one asks global:main and room:004.
+    w.live.fail["room:004"] = busy;
+    await w.run(p, [A]);
+    expect(w.record()!.walk).toEqual({ bindings: [A], after: "room:005", failed: ["room:004"] });
+    const rows: Record<string, number> = { "global:main": 1, "room:001": 3, "room:002": 9, "room:004": 5 };
+    const asked = parkedOn(w, rows);
+    w.live.fail = Object.fromEntries(Object.entries(rows).map(([s, n]) => [s, () => ({ parked: { [A]: n } })]));
+    w.live.api.status = (url) => ({ ok: true, expectedVersion: "1".repeat(64), shards: url.searchParams.getAll("shard").map((shard) => ({ shard, ready: true, schemaVersion: "1".repeat(64), staged: [], migrationError: null })) });
+    const r = await w.run(p, [A], { wait: { shards: ["room:001", "room:004", "room:001"] } });
+    expect(w.live.asked.sort()).toEqual(["global:main", "room:004"]);
+    expect(asked).toEqual(["room:001"]);
+    expect(r.dueArm).toMatchObject({ report: { shards: 2, parked: [{ binding: A, rows: 9, shards: 3, first: ["global:main", "room:001", "room:004"] }] } });
+    expect(w.due()).toContain("9 parked rows of sessions.by_expiresAt in global:main, room:001, room:004:");
+  });
+
   it("a deploy that walks nothing asks global:main, and the shards --wait names, for theirs; it wakes no other", async () => {
     const w = world();
     const p = repo();

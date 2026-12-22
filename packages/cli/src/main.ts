@@ -9,7 +9,7 @@ import { codegen } from "./codegen/index.ts";
 import { envConfig, findProjectRoot, loadProject, previewEnvName, resolveDirectory, resolveEnv, workerName, type Project } from "./config.ts";
 import { migrateCommand, readMigrateRecord } from "./directory-migrate.ts";
 import { replicasMigrateCommand } from "./replicas-migrate.ts";
-import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, type DueOne } from "./due.ts";
+import { dueArmCommand, dueArmOne, dueLs, dueLsLines, dueParked, dueParkedLines, dueRetry, dueTime, type DueOne } from "./due.ts";
 import { versionDirectoryReader } from "./deploy/directory.ts";
 import { ackLossCommand, activeVersionIds, cloudflareHistory, scrubFacts } from "./directory-losses.ts";
 import { DEFAULT_DASHBOARD_NAME, deployDashboard } from "./dashboard.ts";
@@ -213,7 +213,7 @@ Commands:
   due parked --shard kind:key [--index table.index] [--limit 100] [--json]
                                           The rows no longer delivered (their handler left them due, or threw, on
                                           every attempt), with the last error
-  due retry --shard kind:key --index table.index (--all | --id ID...)
+  due retry --shard kind:key --index table.index (--all | --id ID [--id ID ...])
                                           Deliver parked rows again, with a new set of attempts: after a deploy that
                                           fixes the handler, which does not give them back by itself
   domains add <host> [--env name] [--dry-run]
@@ -1082,7 +1082,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         allowPositionals: true,
         options: { env: { type: "string" }, resume: { type: "boolean" }, rate: { type: "string" }, shard: { type: "string" }, force: { type: "boolean" }, index: { type: "string" }, id: { type: "string", multiple: true }, all: { type: "boolean" }, limit: { type: "string" }, json: { type: "boolean" }, url: { type: "string" }, "admin-token": { type: "string" }, registry: { type: "string" } },
       });
-      const usage = "usage: ember due arm --env name [--resume] [--rate N] | ember due arm --shard kind:key [--env name | --url URL] [--force]\n       ember due ls --shard kind:key [--json] | ember due parked --shard kind:key [--index table.index] [--limit N] [--json]\n       ember due retry --shard kind:key --index table.index (--all | --id ID...)";
+      const usage = "usage: ember due arm --env name [--resume] [--rate N] | ember due arm --shard kind:key [--env name | --url URL] [--force]\n       ember due ls --shard kind:key [--json] | ember due parked --shard kind:key [--index table.index] [--limit N] [--json]\n       ember due retry --shard kind:key --index table.index (--all | --id ID [--id ID ...])";
       const op = positionals[0];
       if (positionals.length !== 1 || (op !== "arm" && op !== "ls" && op !== "parked" && op !== "retry")) throw new Error(usage);
       const only = { arm: ["resume", "rate"], ls: ["json"], parked: ["index", "limit", "json"], retry: ["index", "id", "all"] }[op];
@@ -1118,7 +1118,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           return 0;
         }
         const a = await dueArmOne(one);
-        console.log(`${values.shard}: ${!a.bindings.length ? "the deployed schema has no .due() index" : a.armed === null ? "no row is or will be due" : `next due ${new Date(a.armed).toISOString()}`}`);
+        console.log(`${values.shard}: ${!a.bindings.length ? "the deployed schema has no .due() index" : a.armed === null ? "no row is or will be due" : `next due ${dueTime(a.armed)}`}`);
         return 0;
       }
       if (!env) throw new Error(`ember due arm walks an environment's shards: pass --env\n${usage}`);
