@@ -418,3 +418,31 @@ describe("commands by a directory key at N > 1", () => {
     }
   });
 });
+
+it("a shard that holds another shard's name sends nothing: Auth takes a command's tenant from it (#235 §7.1)", async () => {
+  const sources: string[] = [];
+  let down = true;
+  setEmberConfig({
+    ...config,
+    functions: { ...(config.functions as Record<string, unknown>), cmds: { issue } },
+    auth: { ...config.auth!, commands: { apply: async (_env, target, source, batch) => {
+      if (down) throw new Error("synthetic: down");
+      sources.push(source);
+      return ok(target, batch);
+    } } },
+    authCommands: { backoffBaseMs: 20, backoffMaxMs: 40 },
+  });
+  const shard = newShard();
+  await run(shard, { n: 1 });
+  const failure = () => inShard(shard, (d) => JSON.stringify(d.exec(`SELECT * FROM "_ember_auth_cmd_pairs"`).rows));
+  await expect.poll(failure, { timeout: 5000 }).toContain("synthetic: down");
+  // Its name is what callers told it. Told another's, it keeps the command and says why.
+  const hold = (name: string) => inShard(shard, (_d, i) => void ((i as unknown as { shardName: string }).shardName = name));
+  await hold("org:other");
+  down = false;
+  await expect.poll(failure, { timeout: 5000 }).toContain("this shard is not org:other");
+  expect([sources, await pending(shard)]).toEqual([[], 1]);
+  await hold(shard);
+  await expect.poll(() => pending(shard), { timeout: 5000 }).toBe(0);
+  expect(sources).toEqual([shard]);
+});

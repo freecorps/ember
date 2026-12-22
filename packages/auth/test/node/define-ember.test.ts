@@ -51,6 +51,24 @@ describe("defineAuth: ember.passwordRules", () => {
   });
 });
 
+describe("defineAuth: ember.commands", () => {
+  it("accepts the three options, and a config without them", () => {
+    for (const commands of [undefined, {}, { system: ["billing", "ops"], userShard: "user", orgMemberUsers: true }]) expect(bad({ commands })).not.toThrow();
+  });
+
+  it("refuses anything else: a kind has one class, and a mistyped option is no silent no", () => {
+    expect(bad({ commands: ["billing"] })).toThrow(/defineAuth: ember\.commands must be an object/);
+    expect(bad({ commands: { orgMembersUsers: true } })).toThrow(/ember\.commands\.orgMembersUsers is not an option/);
+    for (const system of ["billing", ["billing:1"], [""], [1]]) expect(bad({ commands: { system } })).toThrow(/\.system must be an array of shard kinds/);
+    for (const userShard of ["", "user:", 1, null, "global"]) expect(bad({ commands: { userShard } })).toThrow(/\.userShard must be a shard kind/);
+    expect(bad({ commands: { orgMemberUsers: "yes" } })).toThrow(/\.orgMemberUsers must be true or false/);
+    expect(bad({ commands: { system: ["org"] } })).toThrow(/\.system lists "org", the kind of the organizations' shards/);
+    expect(bad({ commands: { system: ["team"] }, replicate: { organization: { shard: "team" } } })).toThrow(/\.system lists "team"/);
+    expect(bad({ commands: { system: ["user"], userShard: "user" } })).toThrow(/\.system lists "user"/);
+    expect(bad({ commands: { userShard: "org" } })).toThrow(/\.userShard is "org", the kind of the organizations' shards/);
+  });
+});
+
 describe("defineAuth: ember.hiddenUserFields", () => {
   it("must be an array of names", () => {
     expect(bad({ hiddenUserFields: "vaultSecret" })).toThrow(/ember\.hiddenUserFields must be an array of user field names/);

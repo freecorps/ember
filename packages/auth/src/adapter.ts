@@ -132,7 +132,7 @@ const WHOLE_TABLE_MODELS = ["jwks"];
 /** The physical tables of the `WHOLE_TABLE_MODELS` (`jwks`). */
 const wholeTableNames = (options: BetterAuthOptions) => tableSpecs(options).filter((t) => WHOLE_TABLE_MODELS.includes(t.key)).map((t) => t.name);
 /** The `limit` that reads every row (the SQL gets no `LIMIT`). */
-const ALL_ROWS = Number.MAX_SAFE_INTEGER;
+export const ALL_ROWS = Number.MAX_SAFE_INTEGER;
 
 /**
  * `findMany` on a `WHOLE_TABLE_MODELS` model with no `limit` gets `ALL_ROWS`, before the factory would apply its
@@ -347,10 +347,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
         /** Better Auth semantics (same as kysely adapter): (AND ...) AND (OR ...). */
         const whereSql = (modelKey: string, where: CleanedWhere[] | undefined) => {
           if (!where || where.length === 0) return { sql: "", params: [] as SqlValue[] };
-          const ands: string[] = [];
-          const ors: string[] = [];
-          const params: SqlValue[] = [];
+          // Each group with its own parameters: the SQL has the ANDs first, whatever the clauses' order.
+          const ands: { sql: string[]; params: SqlValue[] } = { sql: [], params: [] };
+          const ors: typeof ands = { sql: [], params: [] };
           for (const w of where) {
+            const group = w.connector === "OR" ? ors : ands;
+            const { params } = group;
             const c = col(modelKey, w.field);
             const value = w.value as unknown;
             const insensitive =
@@ -406,12 +408,12 @@ export const doSqliteAdapter = (executor: SqlExecutor, config: DOSqliteAdapterCo
                   params.push(norm(value));
                 }
             }
-            (w.connector === "OR" ? ors : ands).push(expr);
+            group.sql.push(expr);
           }
           const parts: string[] = [];
-          if (ands.length) parts.push(ands.join(" AND "));
-          if (ors.length) parts.push(`(${ors.join(" OR ")})`);
-          return { sql: ` WHERE ${parts.join(" AND ")}`, params };
+          if (ands.sql.length) parts.push(ands.sql.join(" AND "));
+          if (ors.sql.length) parts.push(`(${ors.sql.join(" OR ")})`);
+          return { sql: ` WHERE ${parts.join(" AND ")}`, params: [...ands.params, ...ors.params] };
         };
 
         const selectList = (modelKey: string, select?: string[]) =>

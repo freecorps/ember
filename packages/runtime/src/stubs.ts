@@ -122,6 +122,11 @@ export function isDirectoryId(env: EmberEnv, id: DurableObjectId, role: DirRole)
   return env.SHARD.idFromName(role.kind === "root" ? DIR_ROOT : dirName(role.b)).equals(id);
 }
 
+/** Whether `id` is the Durable Object of the shard named `shard` (local: no stub, no RPC). */
+export function isShardId(env: EmberEnv, id: DurableObjectId, shard: string): boolean {
+  return env.SHARD.idFromName(shard).equals(id);
+}
+
 /**
  * The scope of the replicated tables' Cache API entries (#220 D-r8): the id of `global:main` in this deployment's Shard
  * namespace, unique to the namespace and computed locally (no stub, no RPC). Two apps whose Durable Objects share a

@@ -39,16 +39,20 @@
  *   sets by the answer's `unknownUser` once no command of its own creates that user (§4.2).
  * - A user's delete reaches the shards that hold rows naming the user before the answer, best effort (§4.4).
  *
- * What a command may do, until slice 3's tenant checks (§7): commands from `global:main` (a system source, §7.1) on
- * the models of `COMMAND_MODELS`, so never a row that carries a credential (`account`, `verification`, `passkey`,
- * `apikey`, `ssoProvider`, …), a session create (or its `token` or `userId` set), or a session's active org or team set to a value
- * (`set-active`'s checks land with slice 3); everything else answers `CommandRefused`.
+ * What a command may do (§7): by its source's authority, system, one organization's or one user's
+ * (`command-classes.ts`), checked against stored rows (`command-authority.ts`). Whatever the source, only the models of
+ * `COMMAND_MODELS`, so never a row that carries a credential (`account`, `verification`, `passkey`, `apikey`,
+ * `ssoProvider`, …), and never a session create, its `token` or its `userId`: `CommandRefused`.
  */
 import type { BetterAuthOptions } from "better-auth";
 import { isAPIError } from "better-auth/api";
 import { getAuthTables, getWithHooks } from "better-auth/db";
 import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransaction } from "@better-auth/core/context";
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
+import { checkActive, checkTeam, ownRows, owns, Permanent, refusal, tenantFields, visible } from "./command-authority.ts";
+import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
+import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
+import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
 import type { CapturedHooks, DatabaseHooksEntry } from "./plugin-hooks.ts";
 import { AUTH_NOT_ROUTABLE } from "./routing.ts";
@@ -87,8 +91,6 @@ export type AuthCommandOut =
 export const SEEN_RETENTION_MS = 31 * 86_400_000;
 /** Every target refuses a command older than this that it has no `seen` entry for (§5.2: retention minus 7 days). */
 export const COMMAND_CUTOFF_MS = 24 * 86_400_000;
-/** The system source of slice 1 (§7.1: `global:main` is always a system source). */
-const SYSTEM_SOURCE = "global:main";
 const OPS = new Set(["create", "update", "delete", "deleteMany"]);
 /**
  * The models a command may write (§7.1, decision 18): an allowlist, so a plugin's table that carries credentials
@@ -124,16 +126,6 @@ export const SEEN_DDL = [
   `CREATE INDEX IF NOT EXISTS "_ember_auth_cmd_hook_fails_at" ON "_ember_auth_cmd_hook_fails" ("at")`,
 ];
 
-/** A permanent result (§4.4 step 4): written to `seen`, the batch goes on. */
-class Permanent extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
 /** What Better Auth's context gives the applier. */
 export interface CommandContext {
   adapter: DBAdapter<BetterAuthOptions>;
@@ -149,6 +141,8 @@ export interface CommandApplierDeps {
   transactionSync: <T>(fn: () => T) => T;
   /** `ember.hiddenUserFields`: with `hidden.ts`'s rule, the fields no result carries (§6.1). */
   hiddenUserFields: readonly string[];
+  /** The config's `ember` block: `ember.commands` and the organizations' shard kind (§7.1). */
+  ember?: unknown;
   /** N > 1 Auth shards: this one's index and its part in applying a command. */
   shards?: {
     self: number;
@@ -335,6 +329,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     return r;
   };
 
+  /** The one message of `NotFound`: a row that is not there, one outside the source's authority, or a key no row has. */
+  const noRow = (c: AuthCommandIn) => `no ${c.model} row matches the command's where`;
+
   /**
    * §4.3, D's answer to a command by a key this shard does not hold, in one transaction with its cache: the redirect to
    * the key's holder, `NotFound` when no row has the key, or `retry` while D's entry is about to change (pending, or still
@@ -347,7 +344,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       if (expired(c)) return fail(source, c, "CommandExpired", "");
       const { kind, key } = c.key!;
       const e = dirEntry(sql, kind, key);
-      if (!e) return fail(source, c, "NotFound", `no row has this ${kind}`);
+      if (!e) return fail(source, c, "NotFound", noRow(c));
       // An entry of this shard's own without its binding does not outlive a transaction, unless the key was bound here
       // since the command looked: the next try applies it.
       if (!e.active || e.home === shards!.self || e.bid === c.notHeld) return { id: c.id, retry: `the ${kind} is changing hands` };
@@ -381,17 +378,19 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       return { id: c.id, retry: `${by} failed (try ${n}): ${message}`.slice(0, 500) };
     });
 
-  /** What is refused before any write, until slice 3's tenant checks (§7's interim, §15 row 3). */
-  const refusal = (options: BetterAuthOptions, source: string, c: AuthCommandIn): Permanent | null => {
-    if (source !== SYSTEM_SOURCE) return new Permanent("CommandRefused", `only ${SYSTEM_SOURCE} sends Auth commands until #235's tenant checks (slice 3)`);
+  /** What is refused before any read: what no source may do, then what this one may not (§7.1, §7.3). */
+  const refusedAtOnce = (options: BetterAuthOptions, source: string, a: CommandAuthority, c: AuthCommandIn): Permanent | null => {
     if (!COMMAND_MODEL_SET.has(c.model)) return new Permanent("CommandRefused", `${c.model} rows are never written by command (only ${COMMAND_MODELS.join(", ")})`);
     if (c.model === "session" && c.op === "create") return new Permanent("CommandRefused", "sessions are never created by command");
-    if (c.model === "session" && c.op === "update" && ["activeOrganizationId", "activeTeamId"].some((f) => c.data[f] !== undefined && c.data[f] !== null)) {
-      return new Permanent("CommandRefused", "a session's active organization or team is set through set-active's checks (#235 slice 3); a command may only clear it");
-    }
     if (c.model === "session" && c.op === "update" && SESSION_IDENTITY.some((f) => c.data[f] !== undefined)) {
       return new Permanent("CommandRefused", "a session's token and userId are never set by command");
     }
+    if (c.model === "teamMember" && c.op === "update" && (c.data.teamId !== undefined || c.data.userId !== undefined)) {
+      return new Permanent("CommandRefused", "a teamMember row is never moved to another team or user: delete it and create the new one");
+    }
+    const tables = getAuthTables(options);
+    const no = refusal(a, source, c, tables, hiddenFieldsOf(c.model, tables[c.model]?.fields ?? {}, deps.hiddenUserFields));
+    if (no) return no;
     if (c.op !== "create" && c.data.id !== undefined) return new Permanent("ValidationError", "a command never changes a row's id");
     if (deps.hooks.missed.length) {
       return new Permanent("CommandUnsupported", `the database hooks of ${deps.hooks.missed.join(", ")} are unknown (a frozen plugin object): a command would skip them`);
@@ -450,45 +449,86 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       return { ...c, value: (list ? (c.value as unknown[]).map(one) : one(c.value)) as Where["value"] };
     });
   };
-  /** §6.1: the row after the command, its public fields only, as JSON (dates as ms). */
-  const publicRow = (options: BetterAuthOptions, model: string, row: object): Record<string, unknown> => {
-    const hidden = hiddenFieldsOf(model, fieldsOf(options, model), deps.hiddenUserFields);
-    const shown = Object.entries(row).filter(([k, x]) => !hidden.has(k) && x !== undefined);
+  /** §6.1: the row after the command, its public fields the source may see (`visible`, and those it set), as JSON (dates as ms). */
+  const publicRow = (options: BetterAuthOptions, a: CommandAuthority, c: AuthCommandIn, row: object): Record<string, unknown> => {
+    const hidden = hiddenFieldsOf(c.model, fieldsOf(options, c.model), deps.hiddenUserFields);
+    const sees = visible(a, c.model);
+    const shown = Object.entries(row).filter(([k, x]) => !hidden.has(k) && x !== undefined && (!sees || sees.includes(k) || Object.hasOwn(c.data, k)));
     return Object.fromEntries(shown.map(([k, x]: [string, unknown]) => [k, x instanceof Date ? x.getTime() : x]));
+  };
+
+  /**
+   * `write()`, at one Auth DO, where a user a row names is a foreign key and SQLite does not say which one broke: when no
+   * row has the user, `USER_NOT_FOUND`, as at N > 1. (No wait for it there: one pair, so an earlier create is applied.)
+   */
+  const userKnown = async <T>(ctx: CommandContext, db: Pick<DBAdapter<BetterAuthOptions>, "findOne">, c: AuthCommandIn, t: Try, write: () => Promise<T>): Promise<T> => {
+    try {
+      return await write();
+    } catch (e) {
+      if (shards || t.hookFailure || !/FOREIGN KEY constraint failed/.test(messageOf(e))) throw e;
+      const tables = getAuthTables(ctx.options);
+      for (const [name, f] of Object.entries(fieldsOf(ctx.options, c.model))) {
+        const id = c.data[name];
+        if (f.references?.model !== tables.user!.modelName || typeof id !== "string") continue;
+        if (!(await db.findOne({ model: "user", where: [{ field: "id", value: id }] }))) throw new Permanent("USER_NOT_FOUND", "User not found");
+      }
+      throw e;
+    }
   };
 
   /**
    * The effect, inside the command's transaction (§4.4 step 2). Throws `Permanent` for a result that is a failure,
    * which rolls back whatever a hook wrote. A `before` hook that returns `false` cancels a write and Better Auth
-   * answers `null`, as for a row that is not there: the row is read first, so the two get their own codes.
+   * answers `null`, as for a row that is not there: the row is read first, so the two get their own codes. The source's
+   * authority is checked before any hook runs, so a hook never sees another tenant's row on its behalf (§7.2).
    */
-  const effect = async (ctx: CommandContext, c: AuthCommandIn, t: Try): Promise<unknown> => {
+  const effect = async (ctx: CommandContext, a: CommandAuthority, c: AuthCommandIn, t: Try): Promise<unknown> => {
     const hooks = getWithHooks(ctx.adapter, { options: ctx.options, hooks: watchHooks(deps.hooks.hooks(), c.model, t) });
     const db = await getCurrentAdapter(ctx.adapter);
     const model = c.model as Parameters<typeof hooks.createWithHooks>[1];
     const refusedBy = (hook: string) => new Permanent("CommandRefused", `a ${c.model} ${hook}.before database hook refused the write`);
+    /** The written row, still the tenant's the checks saw (`before`), whatever the hooks made of the data. */
+    const written = (before: object, after: object) => {
+      const moved = tenantFields(a, c).find((f) => ((before as Record<string, unknown>)[f] ?? null) !== ((after as Record<string, unknown>)[f] ?? null));
+      if (moved !== undefined) throw new Permanent("CommandRefused", `a ${c.model} ${c.op}.before database hook changed ${moved}: a command's row keeps the tenant it was checked for`);
+      return publicRow(ctx.options, a, c, after);
+    };
     if (c.op === "create") {
-      const created: object | null = await hooks.createWithHooks(toDb(ctx.options, c.model, c.data), model);
+      const data = toDb(ctx.options, c.model, c.data);
+      await checkTeam(a, db, c);
+      const created: object | null = await userKnown(ctx, db, c, t, () =>
+        c.model === "teamMember" ? hooks.createWithHooks(data, model, { fn: (d) => createTeamMember(db, d as Record<string, unknown>) }) : hooks.createWithHooks(data, model),
+      );
       if (!created) throw refusedBy("create");
-      return publicRow(ctx.options, c.model, created);
+      return written(data, created);
     }
-    const where = whereToDb(ctx.options, c.model, c.where);
+    const asked = whereToDb(ctx.options, c.model, c.where);
+    const own = await ownRows(a, db, c);
+    // The command's clauses first: at N > 1 the router routes by the placement field, or else by the id, and by the first
+    // clause on that field, which is then the command's own: this shard's.
+    const where = own && [...asked, ...own];
     if (c.op === "deleteMany") {
+      if (!where) return { count: 0 };
+      const teams = c.model === "teamMember" ? await teamsOf(db, where) : [];
       const count: unknown = await hooks.deleteManyWithHooks(where, model);
       if (count === null) throw refusedBy("delete");
+      await countSeats(db, teams);
       return { count: typeof count === "number" ? count : 0 };
     }
-    const row = await db.findOne<{ id: string }>({ model: c.model, where });
-    if (!row) throw new Permanent("NotFound", `no ${c.model} row matches the command's where`);
+    const row = where && (await db.findOne<{ id: string } & Record<string, unknown>>({ model: c.model, where }));
+    if (!row || !(await owns(a, db, c.model, row))) throw new Permanent("NotFound", noRow(c));
     // One row, by its id: a `where` that matches several names the one read here.
     const byId: Where[] = [{ field: "id", value: row.id }];
     if (c.op === "update") {
-      const updated: object | null = await hooks.updateWithHooks(toDb(ctx.options, c.model, c.data), byId, model);
+      const set = toDb(ctx.options, c.model, c.data);
+      const data = c.model === "session" ? await checkActive(a, db, row, set) : set;
+      const updated: object | null = await userKnown(ctx, db, c, t, () => hooks.updateWithHooks(data, byId, model));
       if (!updated) throw refusedBy("update");
-      return publicRow(ctx.options, c.model, updated);
+      return written({ ...row, ...data }, updated);
     }
     await hooks.deleteWithHooks(byId, model);
     if (await db.findOne({ model: c.model, where: byId })) throw refusedBy("delete");
+    if (c.model === "teamMember") await countSeats(db, [row.teamId]);
     return undefined;
   };
 
@@ -555,12 +595,12 @@ export function createCommandApplier(deps: CommandApplierDeps) {
   };
 
   /** One command (§4.4). `flush`: what is left of the call's `COMMAND_FLUSH_MS`. */
-  const applyOne = async (ctx: CommandContext, source: string, c: AuthCommandIn, flush: { left: number }): Promise<AuthCommandOut> => {
+  const applyOne = async (ctx: CommandContext, source: string, a: CommandAuthority, c: AuthCommandIn, flush: { left: number }): Promise<AuthCommandOut> => {
     // 1. Prepare.
     const hit = answered(source, c);
     if (hit) return hit;
     if (expired(c)) return permanent(source, c, "CommandExpired", "");
-    const refused = refusal(ctx.options, source, c);
+    const refused = refusedAtOnce(ctx.options, source, a, c);
     if (refused) return permanent(source, c, refused.code, refused.message);
     // By a directory key: here only if this shard holds it (under the binding a redirect named).
     const byKey = shards && c.key ? { ...c.key, bid: c.bid } : null;
@@ -591,7 +631,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
         if (elsewhere()) throw new KeyElsewhere();
         const als = await getCurrentDBAdapterAsyncLocalStorage();
         const store = als.getStore();
-        const result = await (store ? als.run({ ...store, adapter: watchAdapter(store.adapter, run) }, () => effect(ctx, c, run)) : effect(ctx, c, run));
+        const result = await (store ? als.run({ ...store, adapter: watchAdapter(store.adapter, run) }, () => effect(ctx, a, c, run)) : effect(ctx, a, c, run));
         const stored: Stored = result === undefined ? { id: c.id, ok: true } : { id: c.id, ok: true, result };
         seenPut(source, stored);
         return stored;
@@ -655,9 +695,10 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       prune();
       const out: AuthCommandOut[] = [];
       const ctx = await deps.context();
+      const authority = commandAuthority(deps.ember, source, usesNumericIds(ctx.options));
       const flush = { left: COMMAND_FLUSH_MS };
       for (const c of commands) {
-        const answer = await applyOne(ctx, source, c, flush);
+        const answer = await applyOne(ctx, source, authority, c, flush);
         out.push(answer);
         // The batch ends at the first `retry`: the pair is a FIFO.
         if ("retry" in answer) break;

@@ -54,6 +54,7 @@ export { placeKeyFingerprint } from "./routing.ts";
 export type { AuthRefreshStaticSettings, AuthStaticSettings } from "./settings.ts";
 export type { GetSessionStatic } from "./refresh/get-session-static.ts";
 export type { AuthDuration, RefreshSettings } from "./refresh/options.ts";
+export type { EmberAuthCommands } from "./command-classes.ts";
 export { assertPasswordRules, CREDENTIAL_KEYS, PASSWORD_RULES } from "./password.ts";
 export type { CredentialKey, CredentialLookup, PasswordPlan, PasswordRule } from "./password.ts";
 export { HIDDEN_FIELDS, hiddenFieldsOf } from "./hidden.ts";

@@ -85,4 +85,8 @@ export const TENANT = {
   sessions: { commands: ["U points sU at X/tX", "U points sU at Y", "U points sU at X/tY", "X clears sU", "X clears sW", "X points sU at Y", "main points sW at X", "main points sU at X/tX"], removal: true },
   /** `ember.commands.orgMemberUsers` on: user rows written while a member, against the removal; M3's documented consequence. */
   optIn: { commands: ["X updates U", "X creates member(X, W)", "X updates W"], optIn: true, removal: true },
+  /** A session's organization or team set alone (U in X and Y, sU at X/tX), against each other and U's removal from X. */
+  teams: { commands: ["U points sU at Y", "U sets sU's team to tX", "main sets sU's team to tX", "X clears sU"], both: true, removal: true },
+  /** A `before` hook of the app moves the row the command writes to Y. */
+  hooked: { commands: ["X updates mX, moved to Y by a hook", "X creates member(X, W), moved to Y by a hook"] },
 } satisfies Record<string, TenantOptions>;

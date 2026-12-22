@@ -57,6 +57,23 @@ describe("DO SQLite adapter: statements", () => {
     });
   });
 
+  it("a where that mixes OR and AND binds each value to its own clause, whatever their order (#235)", async () => {
+    await runInDurableObject(fresh(), async (_i, state) => {
+      const sql = state.storage.sql;
+      migrate(sql, options(false), { destructive: true, withReferences: false });
+      const a = doSqliteAdapter(sqlStorageExecutor(sql))(options(false));
+      const now = new Date();
+      for (const i of [1, 2, 3]) await a.create({ model: "user", data: { id: `u${i}`, email: `u${i}@x.test`, name: i === 3 ? "B" : "A", emailVerified: false, createdAt: now, updatedAt: now }, forceAllowId: true });
+      const or = (value: string) => ({ field: "id", value, connector: "OR" as const });
+      const named = { field: "name", value: "A" };
+      for (const where of [[or("u2"), or("u3"), named], [or("u2"), named, or("u3")], [named, or("u2"), or("u3")]]) {
+        expect(((await a.findMany({ model: "user", where })) as { id: string }[]).map((u) => u.id)).toEqual(["u2"]);
+      }
+      // Bound in the clauses' order, this read "name = 'u2' AND …" and matched nothing; so could another row match.
+      expect(await a.deleteMany({ model: "user", where: [{ field: "email", value: "A", connector: "OR" }, { field: "id", value: "x", connector: "OR" }, { field: "name", value: "u1" }] })).toBe(0);
+    });
+  });
+
   it("in / not_in with 150 values bind the list as one parameter, for text, insensitive text, boolean, date and integer values (#307)", async () => {
     await runInDurableObject(fresh(), async (_i, state) => {
       const sql = state.storage.sql;

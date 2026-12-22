@@ -31,6 +31,7 @@
  * their own, compiled and evaluated only when first imported.
  */
 import { DurableObject, env as workerEnv } from "cloudflare:workers";
+import { sendCommands } from "./command-classes.ts";
 import type { AuthEnv } from "./define.ts";
 import { checkRotateOptions, confirmEmergency, type RotatedKeys } from "./refresh/emergency.ts";
 import type { OrderedJwks } from "./refresh/keys.ts";
@@ -400,6 +401,9 @@ export function emberAuthLazy(
     applyCommands(...args: Parameters<AuthRpc["applyCommands"]>) {
       return this.inner.applyCommands(...args);
     }
+    applyTenantCommands(...args: Parameters<AuthRpc["applyTenantCommands"]>) {
+      return this.applyCommands(...args);
+    }
     async reserve(...args: Parameters<AuthRpc["reserve"]>) {
       return this.inner.reserve(...args);
     }
@@ -551,7 +555,7 @@ export function emberAuthLazy(
     },
     commands: {
       ...(routeHost ? { shards: routeHost.n, resolve: async (_env: AuthEnv, kind: string, key: string) => (await place(await routeHost.placeKey(), `${kind}:${key}`)) % routeHost.n } : {}),
-      apply: (env, target, source, batch) => stubOf(env, target).applyCommands(source, batch),
+      apply: (env, target, source, batch) => sendCommands(stubOf(env, target), source, batch),
     },
     workerStats: (): RefreshWorkerStats & { shardPadFailures?: number } => {
       const full = loaded?.workerStats();
