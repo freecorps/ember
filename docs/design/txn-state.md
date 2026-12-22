@@ -28,6 +28,7 @@ for the conversions. D is three names: `IndexRange` joins `SAME_NAME`; `Expressi
 | --- | --- | --- |
 | Inline `{ args, input }` whose `input` returns `onSuccess` | `.use()` without `onSuccess`; the review item does not say so | The hook never runs |
 | `input: (ctx, args, extra = {})` that checks `extra.role` | `extra` is never passed; the call's `role: "admin"` is ignored | **The check is skipped: fails open** |
+| `customCtx(async (ctx, extra) => ...)` that checks `extra.role` | The same: `customCtx` hands its function `extra` too | **Fails open** |
 | `customCtx` returning `db: wrapDatabaseReader(...)` | Converted, with a review item | Its `db` is async, so `ctx.db.get()` is a Promise, always truthy: `if (!doc) throw` passes. **Fails open** |
 | Inline, returning non-empty `args` | Those args are dropped | The handler reads `undefined` |
 | Named constant, `input() {}` method, `customCtxAndArgs`, `zCustom*` | Left as it is, `custom-builder` manual | Does not compile |
@@ -68,6 +69,7 @@ Inline object or named `const`, in the same file or imported from another conver
 | Shape | Becomes |
 | --- | --- |
 | `args`, `input` returning `{ ctx, args: {} }` | `.use({ args, handler })` returning `{ ctx }` |
+| Second parameter of a `customCtx` function (`extra`) | As the third parameter of `input`, below |
 | `onSuccess` in the return | `onSuccess: (_ctx, result) => original({ ctx, args, result })`, over the ctx `input` received |
 | Third parameter (`extra`) | A factory: `withRole({ role: "admin" })({ args, handler })`. Each call site moves its extra keys there |
 | `customCtx(fn)`, `NoOp` | `.use(fn)`; the base builder |

@@ -80,6 +80,10 @@ const SHAPES: Record<string, [source: string, extra: string, stops?: RegExp]> = 
   wrappedDbAlias: [`customQuery(query, customCtx(async (ctx) => { const c = ctx as any; c.db = guarded(ctx); return {}; }))`, "", /changes the `ctx` object/],
   wrappedDbElement: [`customQuery(query, customCtx(async (ctx) => { (ctx as any)["db"] = guarded(ctx); return {}; }))`, "", /changes the `ctx` object/],
   wrappedDbMember: [`customQuery(query, customCtx(async (ctx) => { Object.assign(ctx.db, { get: guarded({ ...ctx, db: { ...ctx.db } } as any).get }); return {}; }))`, "", /changes the `ctx` object/],
+  // `customCtx` hands its function the extra keys too, as its second parameter.
+  ctxExtra: [`customQuery(query, customCtx(async (ctx, extra: { role?: string } = {}) => { if (extra.role === "member") { ${SIGNED} } return {}; }))`, `role: "member",`, /second parameter/],
+  ctxExtraRest: [`customQuery(query, customCtx(async (ctx, ...rest: any[]) => { if (rest[0]?.role === "member") { ${SIGNED} } return {}; }))`, `role: "member",`, /second parameter/],
+  ctxExtraNamed: [`customQuery(query, customCtx(byRole))`, `role: "member",`, /second parameter/],
   extraDefault: [`customMutation(mutation, { args: {}, input: async (ctx, _args, extra: { role?: string } = {}) => { if (extra.role === "member") { ${SIGNED} } return { ctx: {}, args: {} }; } })`, `role: "member",`, /third parameter/],
   extraRest: [`customMutation(mutation, { args: {}, input: async (ctx, ...rest: any[]) => { if (rest[1]?.role === "member") { ${SIGNED} } return { ctx: {}, args: {} }; } })`, `role: "member",`, /third parameter/],
   extraArguments: [`customMutation(mutation, { args: {}, input: async function (ctx) { if (arguments[2]?.role === "member") { ${SIGNED} } return { ctx: {}, args: {} }; } })`, `role: "member",`, /third parameter/],
@@ -101,6 +105,7 @@ const rules = (ctx: QueryCtx) => ({ db: guarded(ctx) });
 const pickDb = (ctx: QueryCtx): Array<{ db: unknown } | { open: true }> => [{ db: guarded(ctx) }];
 const install = (ctx: QueryCtx) => { (ctx as any).db = guarded({ ...ctx } as QueryCtx); };
 const installAny = (_n: number, c: any) => { c.db = guarded({ ...c }); };
+const byRole = async (ctx: QueryCtx, extra?: { role?: string }) => { if (extra?.role === "member") { ${SIGNED} } return {}; };
 const customization = { args: {}, input: async (ctx: QueryCtx) => { ${SIGNED} return { ctx: {}, args: {} }; } };
 `;
 const typeOf = (source: string) => (source.startsWith("customAction") ? "action" : source.startsWith("customMutation") ? "mutation" : "query");
@@ -171,7 +176,7 @@ export const list = zod({ args: { x: z.string(), id: v.id("docs") }, handler: as
     for (let i = 0; i < 160; i++) {
       const kind = pick(["Query", "Mutation"] as const);
       const form = pick(["ctx", "ctx", "inline", "inline", "inline", "named", "method", "ctxAndArgs"] as const);
-      const guard = pick(form === "ctx" ? (["check", "check", "helper", "db"] as const) : (["check", "check", "helper", "db", "extra"] as const));
+      const guard = pick(["check", "check", "helper", "db", "extra"] as const);
       const ret = pick(["literal", "const", "branch"] as const);
       const audit = form !== "ctx" && kind === "Mutation" && rnd() < 0.25;
       const moreArgs = form !== "ctx" && rnd() < 0.2;
@@ -183,7 +188,7 @@ export const list = zod({ args: { x: z.string(), id: v.id("docs") }, handler: as
       const added = `{ ${[...(who ? [`who: (await ctx.auth.getUserIdentity())?.subject`] : []), ...(guard === "db" ? ["db: guarded(ctx)"] : [])].join(", ")} }`;
       const whole = form === "ctx" ? added : `{ ctx: ${added}, args: ${moreArgs ? "{ more: 1 }" : "{}"}${audit ? `, onSuccess: async () => { await ctx.db.insert("audit", { by: "b${i}" }); }` : ""} }`;
       const body = ret === "const" ? `const out = ${whole}; return out;` : ret === "branch" ? `return id0 ? ${whole} : ${whole};` : `return ${whole};`;
-      const params = `ctx: any${form === "ctx" ? "" : `, _args: any${guard === "extra" ? ", extra: { role?: string } = {}" : ""}`}`;
+      const params = `ctx: any${form === "ctx" ? "" : ", _args: any"}${guard === "extra" ? ", extra: { role?: string } = {}" : ""}`;
       const fn = `async (${params}) => { const id0 = 1; ${check} ${body} }`;
       const object = `{ args: {}, input: ${fn} }`;
       const custom = form === "ctx" ? `customCtx(${fn})` : form === "inline" ? object : form === "named" ? `named${i}` : form === "method" ? `{ args: {}, async input(${params}) { const id0 = 1; ${check} ${body} } }` : `customCtxAndArgs(${object})`;

@@ -20,6 +20,7 @@ export type BuilderPlan =
 const OWN_CTX = ["db", "auth", "storage", "scheduler", "runQuery", "runMutation", "runAction", "vectorSearch", "sql", "meta"];
 const HOW = {
   extra: "`input` takes a third parameter, which each function passes in its definition: make the builder a function of it, `withRole({ role })({ args, handler })`",
+  ctxExtra: "its function takes a second parameter, which each function passes in its definition: make the builder a function of it, `withRole({ role })({ args, handler })`",
   onSuccess: "`input` returns `onSuccess`: return it from the middleware",
   args: "`input` returns arguments for the handler: return them in `ctx`",
   zod: "it validates with zod: use `v` validators and their refinements",
@@ -40,6 +41,7 @@ export function planBuilder(a: Analysis, n: ts.CallExpression, which: string): B
     if (ts.isPropertyAccessExpression(fn) && fn.name.text === "wrapDB" && isTriggers(a, fn.expression)) return { form: "base" };
     const node = a.functionOf(fn);
     if (node) {
+      if (readsPast(node, 1)) reasons.add(HOW.ctxExtra);
       if (!isAction && !a.sync.has(node)) reasons.add(HOW.async);
       checkReturns(a, node, reasons, (e) => checkCtx(a, e, reasons));
     } else checkSignature(a, fn, isAction, reasons);
@@ -53,7 +55,7 @@ export function planBuilder(a: Analysis, n: ts.CallExpression, which: string): B
   }
   const fn = a.functionOf(input.initializer);
   if (!fn) return { form: "refuse", reasons: ["its `input` is not a function of this app"] };
-  if (fn.parameters.length > 2 || fn.parameters.some((p) => p.dotDotDotToken) || usesArguments(fn)) reasons.add(HOW.extra);
+  if (readsPast(fn, 2)) reasons.add(HOW.extra);
   if (!isAction && !a.sync.has(fn)) reasons.add(HOW.async);
   const returned = (e: ts.Expression, depth = 0): void => {
     const held = heldIn(a, e, depth);
@@ -221,10 +223,14 @@ function checkType(a: Analysis, t: ts.Type, reasons: Set<string>): void {
 function checkSignature(a: Analysis, fn: ts.Expression, isAction: boolean, reasons: Set<string>): void {
   const sig = a.checker.getTypeAtLocation(fn).getCallSignatures()[0];
   if (!sig) return void reasons.add("its function cannot be read");
+  if (sig.parameters.length > 1) reasons.add(HOW.ctxExtra);
   const ret = sig.getReturnType();
   if (!isAction && ret.getProperty("then")) reasons.add(HOW.async);
   checkType(a, ret, reasons);
 }
+
+/** Whether a function may read an argument after its first `n`. */
+const readsPast = (fn: FnNode, n: number): boolean => fn.parameters.length > n || fn.parameters.some((p) => p.dotDotDotToken) || usesArguments(fn);
 
 function usesArguments(fn: FnNode): boolean {
   let hit = false;
