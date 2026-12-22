@@ -711,12 +711,15 @@ export class DueIndexes {
   }
 
   /**
-   * An admin edit from the Data Browser committed (in its transaction, §5.4): a **parked** row it wrote starts a new
-   * episode whatever field it changed, because the operator fixed what its handler choked on. A retry or a lease stays,
-   * as for any other write (`onChanges` has already applied the write rules).
+   * An admin edit of the row `edited` from the Data Browser committed `changes` (in its transaction, §5.4): that row, if
+   * **parked** and written, starts a new episode whatever field changed, because the operator fixed what its handler
+   * choked on. A row a trigger wrote with it stays parked, and a retry or a lease stays, as for any other write
+   * (`onChanges` has already applied the write rules).
    */
-  operatorWrote(changes: readonly RowChange[]): void {
-    for (const c of changes) for (const st of this.byTable.get(c.table) ?? []) if (this.mayHaveEntries(st) && this.store.unpark(st.b, [c.id]).length) this.touched(st);
+  operatorWrote(edited: { table: string; id: string }, changes: readonly RowChange[]): void {
+    const { table, id } = edited;
+    if (!changes.some((c) => c.table === table && c.id === id)) return;
+    for (const st of this.byTable.get(table) ?? []) if (this.mayHaveEntries(st) && this.store.unpark(st.b, [id]).length) this.touched(st);
   }
 
   /** Parked rows per binding that has any (`due/arm`'s answer): the counts the arm has just read. */

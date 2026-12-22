@@ -4787,7 +4787,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             } else (all.length ? inRing : inTable).push(e);
           });
           if (this.recordCommit(all, jobs, cancelled, inRing) !== v) throw new Error("commit version mismatch");
-          if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(r.changes));
+          if (this.due.active) results.forEach((r, j) => r.ok && r.changes.length && ADMIN_EDITS.has(items[j]!.name) && this.due.operatorWrote(items[j]!.args as { table: string; id: string }, r.changes));
           for (const e of inTable) this.spill(e, now);
           return { v, all, jobs: jobs.length + cancelled.length, files, volatile, cmds };
         });
