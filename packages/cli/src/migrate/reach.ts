@@ -60,8 +60,11 @@ export class Reach {
     return out;
   }
 
-  /** Whether `e` is certainly the object that has `f`: its literal, or an instance made with `new`, through `const`s. */
+  /** Whether `e` is certainly the object that has `f`: its literal, a class by its name, or an instance made with `new`, through `const`s. */
   private isIn(e: ts.Expression, f: FnNode): boolean {
+    const x = skipOuter(e);
+    const c = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.a.declOf(ts.isPropertyAccessExpression(x) ? x.name : x) : undefined;
+    if (c && ts.isClassDeclaration(c)) return true;
     const o = this.origin(e, 0);
     if (!o || ts.isNewExpression(o)) return !!o;
     return f.parent === o || o.properties.some((p) => ts.isPropertyAssignment(p) && skipOuter(p.initializer) === f);
@@ -97,7 +100,8 @@ export class Reach {
         const callee = skipOuter(x.expression);
         if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && callee.name.text === "freeze") return x.arguments[0] && to(x.arguments[0]);
         const g = this.a.functionOf(callee);
-        const [r, ...more] = g ? this.a.returnsOf(g) : [];
+        // (`null` has no such function: what is called there is the other one.)
+        const [r, ...more] = (g ? this.a.returnsOf(g) : []).filter((y) => y && skipOuter(y).kind !== ts.SyntaxKind.NullKeyword && !(ts.isIdentifier(skipOuter(y)) && (skipOuter(y) as ts.Identifier).text === "undefined"));
         return r && !more.length ? to(r) : undefined;
       }
       return undefined;
@@ -119,6 +123,8 @@ export class Reach {
       return !s || fits(m.static ? c.getTypeOfSymbolAtLocation(s, m.of) : c.getDeclaredTypeOfSymbol(s), to);
     }
     const t = c.getWidenedType(this.typeOf(m.of));
+    // `obj[prop] = value` on an `any` (a Proxy's trap) says nothing of which object, or which member: it would be all.
+    if (t.flags & ts.TypeFlags.Any && ts.isExpression(m.node) && !ts.isPropertyAccessExpression(m.node)) return false;
     // (An object that is written to: it may be the one the call reads, under a wider or a narrower type.)
     return fits(t, to) || (ts.isExpression(m.node) && parts(t).some((p) => fits(to, p)));
   }

@@ -329,14 +329,16 @@ export class Analysis {
   }
   /** Which functions a name may stand for (reach.ts). */
   readonly reach = new Reach(this);
-  /** Why a call is not followed, when it may run more than one function; undefined when it is not for that. */
-  private several(callee: ts.Expression): string | undefined {
-    const x = skipOuter(callee);
-    const f = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.fnOfDecl(this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x)) : undefined;
-    const all = f && !this.typeless ? this.reach.others(x, f) : undefined;
-    if (!all) return undefined;
+  /** Why a call that waits is not followed: it may run more than one function, or its declaration has no body. */
+  private unfollowed(e: ts.CallExpression, k: Klass): Klass {
+    const x = skipOuter(e.expression);
+    const d = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x) : undefined;
+    const f = this.fnOfDecl(d);
+    if (!f) return d && this.inProject(d) && isFnNode(d) ? { k: "promise", why: `\`${this.nameOf(d)}\` (${this.where(d)}), whose declaration has no body: what runs is not seen`, root: { kind: "async-function", at: e, decl: d } } : k;
+    const all = this.typeless ? undefined : this.reach.others(x, f);
+    if (!all) return k;
     const at = [...new Set(all.map((n) => this.where(n)))];
-    return `which may run more than one function (${at.slice(0, 3).join(", ")}${at.length > 3 ? ", …" : ""})`;
+    return { ...k, why: `\`${norm(e, 60)}\`, which may run more than one function (${at.slice(0, 3).join(", ")}${at.length > 3 ? ", …" : ""})`, io: false };
   }
   /** The other declarations of a function or a method in the same place: its overloads. */
   private overloads(fn: FnNode): FnNode[] {
@@ -970,8 +972,7 @@ export class Analysis {
         return this.byType(e);
       }
       const k = this.byType(e);
-      const many = k.k === "promise" ? this.several(callee) : undefined;
-      return many ? { ...k, why: `\`${norm(e, 60)}\`, ${many}` } : k;
+      return k.k === "promise" ? this.unfollowed(e, k) : k;
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Promise") return { k: "promise", why: "`new Promise` (only an action can wait on it)", io: true, root: { kind: "new-promise", at: e } };
     if (ts.isIdentifier(e)) {
