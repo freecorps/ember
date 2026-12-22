@@ -162,6 +162,11 @@ export class DueIndexes {
     return this.states.length > 0;
   }
 
+  /** The schema's bindings (`DueSpec.binding`). */
+  get keys(): string[] {
+    return this.states.map((st) => st.b.key);
+  }
+
   /**
    * An import batch of `table` (§3.2, §5.4): whether the write rules need its changes (a binding of it may have entries,
    * or a marker is pending); false: `dropCaches` alone is enough.
@@ -605,9 +610,15 @@ export class DueIndexes {
       this.reset();
     }
     this.dropRemoved(metaKeys);
-    for (const job of this.store.leaseJobs()) if (!this.host.jobLive(job)) this.jobEnded(job, now);
+    this.releaseEnded(now);
     if (this.states.length) this.host.setMeta(SCHEMA, to);
     else if (last !== null) this.host.deleteMeta(SCHEMA);
+  }
+
+  /** Releases the leases whose job ended where nothing told them: a runtime without due rows served the shard meanwhile. */
+  releaseEnded(now: number): void {
+    if (!this.states.length || !this.store.hasTable()) return;
+    for (const job of this.store.leaseJobs()) if (!this.host.jobLive(job)) this.jobEnded(job, now);
   }
 
   /**
@@ -655,16 +666,4 @@ export class DueIndexes {
       };
     });
   }
-}
-
-/**
- * The handler's result as a lease (§8.2, `DueResult`): `{ leaseJob }` naming a job this transaction scheduled, or
- * null (nothing, `null`, or any other value: other fields are ignored). A `leaseJob` that is not such a job throws
- * `DueLeaseInvalid` (the batch fails, like a throw).
- */
-export function leaseOf(value: unknown, scheduled: ReadonlyArray<{ id: string }>): string | null {
-  if (typeof value !== "object" || value === null || !("leaseJob" in value)) return null;
-  const job = (value as { leaseJob: unknown }).leaseJob;
-  if (typeof job === "string" && scheduled.some((j) => j.id === job)) return job;
-  throw Object.assign(new Error(`a due handler returned { leaseJob: ${JSON.stringify(job)} }, which is not a job it scheduled in its transaction`), { code: "DueLeaseInvalid" });
 }

@@ -74,6 +74,13 @@ export async function registryLosses(exec: RegistryExec, project: string, env: s
   return { since, acked: Number(e?.dir_loss_acked ?? 0), rows };
 }
 
+/** A bucketed environment's losses in the registry, with its quarantined names (`PreflightOptions.registryLosses`); null in the `global` layout. */
+export async function directoryLosses(exec: RegistryExec, project: string, env: string): Promise<(LossFacts & { quarantined: string[] }) | null> {
+  const d = await readDirectoryEnv(exec, project, env);
+  if (d?.layout !== "buckets" || d.incarnation === null) return null;
+  return { ...(await registryLosses(exec, project, env, d.incarnation)), quarantined: await registryQuarantine(exec, project, env) };
+}
+
 /** The union of the registry's and the root's facts (§4.4: readers take the maximum of each counter and the union of rows). */
 export function mergeLosses(a: LossFacts, b: LossFacts | null | undefined): LossFacts {
   if (!b) return a;

@@ -24,7 +24,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 38;
+export const ADMIN_API_LEVEL = 39;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -209,6 +209,9 @@ export const ADMIN_FEATURES = [
   // (auth-sharding.md §7.3, §15 row 12). `POST keys/rotate-emergency` takes `{ emergency: true, shards: true }`, and at
   // N shards refuses one without `shards` (400 `cli_outdated`, nothing changed). Answered as before at N = 1
   "keys/rotate-shards",
+  // level 39 (#247 slice 2): `POST due/arm { shard }` boots a shard and arms its alarm for its due rows (due-indexes.md
+  // §6.1): what `ember deploy`'s arm walk calls on every shard
+  "due/arm",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -319,8 +322,17 @@ export interface AdminShardRpc {
   dirVerifyLegacy(a: { after: number }): Promise<VerifyAnswer>;
   sqlQuery(shard: string, input: SqlQueryInput): Promise<SqlQueryOutcome>;
   fileStuck(shard: string, o: { graceMs: number; cursor?: string | null; limit?: number }): Promise<FileResult<StuckPage>>;
+  dueArm(shard: string): Promise<DueArmAnswer>;
   fileStuckCollect(shard: string, ids: string[], o: { graceMs: number }): Promise<FileResult<StuckCollectResult>>;
 }
+
+/**
+ * `POST /api/_ember/due/arm`: one shard's answer (due-indexes.md §6.1). `bindings`: the due bindings the version that
+ * answered has (`DueSpec.binding`), so the walk asks again a shard still on the version before the deploy; `armed`: the
+ * shard's next due time, now when a row is already due (null: none will be); `refused`: it serves nothing, and armed
+ * nothing.
+ */
+export type DueArmAnswer = { bindings: string[]; armed: number | null; refused: { code: string; message: string } | null };
 
 /** `POST /api/_ember/preflight`: one shard's answer (the plan runs in the shard, against its data, and is rolled back). */
 export type ShardPreflight = {
@@ -1440,6 +1452,14 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
     const info = functionListing(deps.config).find((f) => f.name === name);
     if (!info || info.type === "query") return deps.error(404, "FunctionNotFound", `${JSON.stringify(name)} is not a mutation or action of this app`);
     return reply(await deps.stub(shard).mutation(shard, `${ADMIN_MODULE}:jobRun`, { fn: name, args: b.args ?? {} }, null, true));
+  }
+  if (p === "/api/_ember/due/arm") {
+    if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
+    const b = await jsonBody(request);
+    if (!b) return deps.error(400, "bad_request", "body must be a JSON object { shard }");
+    const shard = typeof b.shard === "string" ? b.shard : "";
+    if (!deps.validShard(shard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.shard)}`);
+    return Response.json({ ok: true, shard, ...(await deps.stub(shard).dueArm(shard)) });
   }
   if (p === "/api/_ember/crons/run") {
     if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");

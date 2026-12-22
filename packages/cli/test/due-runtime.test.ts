@@ -1,7 +1,7 @@
 // Due indexes need a runtime that delivers them (#247, docs/design/due-indexes.md §6.1): the bundled
 // @freecorps/ember-runtime's package.json `"ember": { "dueIndexes": n }` (set by the first runtime with due-index
 // support), read by the build; `ember deploy` and `ember dev` refuse a schema with `.due()` without it, codegen warns.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { dueRuntimeProblem, runtimeDueIndexes } from "../src/build.ts";
@@ -28,6 +28,11 @@ describe("the runtime's due-index marker", () => {
     const without = runtimeAt(join(root, "without"), { directoryProtocol: 1 });
     expect(runtimeDueIndexes(withIt, withIt)).toBe(1);
     expect(runtimeDueIndexes(without, without)).toBeNull();
+  });
+
+  it("is set by this repository's runtime, which delivers due rows (slice 2)", () => {
+    const repo = join(import.meta.dirname, "..", "..", "runtime");
+    expect(JSON.parse(readFileSync(join(repo, "package.json"), "utf8"))).toMatchObject({ ember: { dueIndexes: 1 } });
   });
 
   it("is required by a schema with .due(), and only by one", () => {

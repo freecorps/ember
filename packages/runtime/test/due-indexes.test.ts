@@ -180,6 +180,18 @@ async function call<T = unknown>(kind: "query" | "mutation", shard: string, fn: 
   if (res.status !== 200) throw new Error(`${fn}: ${res.status} ${JSON.stringify(body)}`);
   return body.value as T;
 }
+type Armed = { ok: boolean; shard: string; bindings: string[]; armed: number | null; refused: { code: string } | null };
+/** `POST /api/_ember/due/arm`, as the CLI's arm walk sends it. */
+async function arm(body: unknown, method = "POST", token = "admin-secret"): Promise<{ status: number; body: Armed }> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request("http://ember/api/_ember/due/arm", { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, ...(method === "POST" ? { body: JSON.stringify(body) } : {}) }),
+    { ...env, EMBER_ADMIN_TOKEN: "admin-secret" } as never,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return { status: res.status, body: (await res.json()) as Armed };
+}
 const put = (shard: string, table: string, docs: Array<Record<string, unknown>>) => call<string[]>("mutation", shard, "t:put", { table, docs });
 const patch = (shard: string, id: string, fields: Record<string, unknown>) => call("mutation", shard, "t:patch", { id, fields });
 const rows = (shard: string, table: string) => call<Row[]>("query", shard, "t:all", { table });
@@ -1064,6 +1076,70 @@ describe("lifecycle", () => {
     await sleep(100);
     expect(calls).toEqual([]);
     expect(await alarmOf(shard)).toBe(await maintOf(shard));
+  });
+
+  it("the arm walk: `POST due/arm` wakes a shard the deploy left asleep with rows already due, and only arms one with none", async () => {
+    const [shard, quiet] = ["due:walk", "due:walk-quiet"];
+    deploy(withTables({ ...tables, sessions: sessionsTable() }));
+    const ids = await put(shard, "sessions", [{ expiresAt: 1 }, { expiresAt: 2 }]);
+    await put(quiet, "sessions", [{ expiresAt: null }]);
+    for (const s of [shard, quiet]) {
+      await sql(s, "DELETE FROM _ember_rt_meta WHERE k = 'next_maint'");
+      await inside(s, (_i, state) => state.storage.deleteAlarm());
+      await restart(s);
+    }
+    deploy(dueConfig);
+    // Nothing wakes the shard: the rows wait.
+    await sleep(300);
+    expect(calls).toEqual([]);
+    const at = Date.now();
+    const { status, body } = await arm({ shard });
+    expect(status).toBe(200);
+    expect(body).toEqual({ ok: true, shard, bindings: expect.arrayContaining([expect.stringMatching(/^sessions\.by_expiresAt#/)]) as string[], armed: expect.any(Number) as number, refused: null });
+    expect(body.armed).toBeGreaterThanOrEqual(at);
+    await until("the drain", () => ids.every((id) => count(id) === 1));
+
+    expect((await arm({ shard: quiet })).body).toMatchObject({ armed: null, refused: null });
+    // Asked again: the same answer, nothing delivered twice.
+    expect((await arm({ shard })).body).toMatchObject({ armed: null, refused: null });
+    expect(calls).toHaveLength(1);
+
+    // A row due later: its time.
+    const later = Date.now() + 3_600_000;
+    await put(quiet, "sessions", [{ expiresAt: later }]);
+    expect((await arm({ shard: quiet })).body.armed).toBe(later);
+  });
+
+  it("`due/arm` answers a refused shard's error, arms nothing there, and checks its input", async () => {
+    const shard = "due:walk-refused";
+    await put(shard, "plain", [{ n: 1 }]);
+    await put(shard, "sessions", [{ expiresAt: Date.now() + 3_600_000 }]);
+    await restart(shard);
+    deploy(withTables({ ...tables, plain: defineTable({ n: v.string() }) }));
+    expect((await arm({ shard })).body).toMatchObject({ ok: true, armed: null, refused: { code: "MigrationRefused" } });
+    deploy(dueConfig);
+    expect(await arm({ shard: "no shard" })).toMatchObject({ status: 400, body: { error: { code: "bad_shard" } } });
+    expect(await arm({})).toMatchObject({ status: 400, body: { error: { code: "bad_shard" } } });
+    expect(await arm("not an object")).toMatchObject({ status: 400, body: { error: { code: "bad_request" } } });
+    expect((await arm(null, "GET")).status).toBe(405);
+    expect((await arm({ shard }, "POST", "wrong")).status).toBe(401);
+  });
+
+  it("`due/arm` releases a lease whose job is gone (a rollback of the runtime ended it unseen) and arms for its row", async () => {
+    const shard = "due:walk-lease";
+    on.sessions = (ctx, ids) => ({ leaseJob: ctx.scheduler.runAfter(3_600_000, ref("t:work"), { id: ids[0], fields: {} }) });
+    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
+    await until("leased", async () => (await entries(shard))[0]?.state === "leased");
+    // While its job runs there is nothing to arm for, and the lease stays.
+    expect((await arm({ shard })).body).toMatchObject({ armed: null, refused: null });
+    expect(await entries(shard)).toMatchObject([{ id, state: "leased" }]);
+    await sql(shard, "DELETE FROM _jobs WHERE job_id IN (SELECT job_id FROM _ember_due)");
+    delete on.sessions;
+    calls.length = 0;
+    const { body } = await arm({ shard });
+    expect(body.armed).toEqual(expect.any(Number));
+    await until("the delivery", () => count(id!) === 1);
+    expect(await entries(shard)).toEqual([]);
   });
 
   it("a component's own due table is delivered to the component's handler", async () => {

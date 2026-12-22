@@ -7,7 +7,7 @@
 // runtime without `shards-kinds-all` the runtime adds nothing: D1 only, today's read.
 
 import { compareCodePoints } from "@freecorps/ember-server";
-import { directoryShards } from "./deploy/preflight.ts";
+import { directoryShards, LOSSES_FEATURE } from "./deploy/preflight.ts";
 import { adminFetch, type AdminTarget } from "./shards.ts";
 
 /** The admin feature of `GET /api/_ember/shards?kinds=all` (level 23). */
@@ -78,12 +78,13 @@ export async function runtimeCatalog(t: AdminTarget): Promise<string[]> {
  * feature), without duplicates, in shard order. Throws when a source cannot be read: an `--all` command never acts on a
  * partial list. `runtimeFallback` (recovery only: `restore --all --discard-newer`, whose shards may be runtime-ahead
  * after a rollback, so `global:main` refuses the catalog read): a runtime that cannot be read is reported to it and the
- * load goes on with the registry's rows, today's list; the registry must still be readable.
+ * load goes on with the registry's rows, today's list; the registry must still be readable. `onLossy`: a catalog with an
+ * unacknowledged loss (§4.4) is read all the same, and this is told that the list may miss shards.
  */
-export async function wholeCatalog(o: { exec: Exec; project: string; env: string; target: AdminTarget; pageSize?: number; runtimeFallback?: (why: string) => void }): Promise<string[]> {
+export async function wholeCatalog(o: { exec: Exec; project: string; env: string; target: AdminTarget; pageSize?: number; runtimeFallback?: (why: string) => void; onLossy?: () => void }): Promise<string[]> {
   const runtime = async (): Promise<string[]> => {
     const features = await runtimeFeatures(o.target);
-    return features.includes(KINDS_ALL_FEATURE) ? directoryShards({ ...o.target, kindsAll: true }) : [];
+    return features.includes(KINDS_ALL_FEATURE) ? directoryShards({ ...o.target, kindsAll: true, ...(o.onLossy && features.includes(LOSSES_FEATURE) ? { onLossy: o.onLossy } : {}) }) : [];
   };
   const [d1, dir] = await Promise.all([
     registryShards(o.exec, o.project, o.env, o.pageSize ? { pageSize: o.pageSize } : {}),

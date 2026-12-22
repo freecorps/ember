@@ -44,8 +44,8 @@ const ROUTES: Array<[string, string, unknown]> = [
 ];
 
 describe("key operations at N Auth shards (level 38)", () => {
-  it("is a feature at level 38", () => {
-    expect(ADMIN_API_LEVEL).toBe(38);
+  it("is a feature since level 38", () => {
+    expect(ADMIN_API_LEVEL).toBe(39);
     expect(ADMIN_FEATURES).toContain("keys/rotate-shards");
   });
 
