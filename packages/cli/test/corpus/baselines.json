@@ -7,8 +7,8 @@
     "codegen": "failed"
   },
   "ai-town": {
-    "manual": 18,
-    "roots": 17,
+    "manual": 19,
+    "roots": 18,
     "tsc": null,
     "codegen": "failed"
   },
@@ -19,8 +19,8 @@
     "codegen": "failed"
   },
   "chef": {
-    "manual": 12,
-    "roots": 12,
+    "manual": 20,
+    "roots": 20,
     "tsc": null,
     "codegen": "failed"
   },
