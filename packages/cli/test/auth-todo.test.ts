@@ -97,8 +97,19 @@ describe("codegen", () => {
     const after = setEnvSource(null);
     setEnvSource(after.source, { placeholders: after.placeholders === true });
     expect(after).toEqual(before);
-    // The same code again: Node does not evaluate a module twice, and the list is still there.
-    expect((await loadProjectCode(b)).authTodos).toEqual([{ what: "b" }]);
+  }, 60_000);
+
+  it("the same top-level-await config evaluated again still lists its options, though Node runs a module once", async () => {
+    const project = app(`await Promise.resolve();\n(globalThis as Record<string, unknown>).authTodoRuns = ((globalThis as Record<string, number>).authTodoRuns ?? 0) + 1;\n${VALUE}`);
+    await codegen(project);
+    const runs = () => (globalThis as unknown as Record<string, number>).authTodoRuns;
+    const first = await loadProjectCode(project);
+    const before = runs();
+    const again = await loadProjectCode(project);
+    // Not run again, so nothing was recorded again: without the first run's list the config would pass for complete.
+    expect(runs()).toBe(before);
+    expect(first.authTodos?.map((t) => t.what)).toEqual(MISSING);
+    expect(again.authTodos).toEqual(first.authTodos);
   }, 60_000);
 });
 
