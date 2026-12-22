@@ -19,6 +19,7 @@ import ts from "typescript";
 import { Awaits } from "./awaits.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
+import { replacedCtx } from "./own-ctx.ts";
 import { Reach } from "./reach.ts";
 
 export type FnNode = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
@@ -77,6 +78,9 @@ interface Blocker {
   io: boolean;
   /** The candidate it waits on (a cascade), or its parent for a nested function inside one that stays async. */
   via?: Candidate;
+  /** Named by the last check (awaits.ts), with its root when it is no cascade. */
+  last?: boolean;
+  root?: Klass["root"];
 }
 
 /**
@@ -205,7 +209,7 @@ function upParens(n: ts.Node): ts.Node {
 
 /** The reason a cascade names first: an own await or return before `inside X`. */
 const firstBlocker = (c: Candidate): Blocker | undefined => c.blockers.find((b) => !b.why.startsWith("inside ")) ?? c.blockers[0];
-const verbOf = (b: Blocker) => (b.why.startsWith("inside ") ? "is inside" : b.why.slice(0, b.why.indexOf(" ")));
+const verbOf = (b: Blocker) => (b.why.startsWith("inside ") ? "is inside" : b.why.startsWith("may still wait on ") ? "may still wait on" : b.why.slice(0, b.why.indexOf(" ")));
 
 /** The `await` whose operand is `e` (through parentheses). */
 function awaitOf(e: ts.Node): ts.AwaitExpression | undefined {
@@ -327,6 +331,23 @@ export class Analysis {
     if (!ts.isIdentifier(e) && !ts.isPropertyAccessExpression(e)) return undefined;
     const f = this.fnOfDecl(this.declOf(ts.isPropertyAccessExpression(e) ? e.name : e));
     return f && (this.typeless || !this.reach.others(e, f)) ? f : undefined;
+  }
+  /** What a callee may run when it is not certainly one function (empty: nothing is known). */
+  mayRun(callee: ts.Expression): ts.Node[] {
+    const x = skipOuter(callee);
+    const f = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.fnOfDecl(this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x)) : undefined;
+    return (f && this.reach.others(x, f)) || [];
+  }
+  /** The references to a `const` that only this file can name; null when it is exported. */
+  refsOfConst(d: ts.VariableDeclaration): ts.Identifier[] | null {
+    const st = d.parent.parent;
+    if (ts.isVariableStatement(st) && ts.isSourceFile(st.parent)) {
+      if (ts.getModifiers(st)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) return null;
+      const s = this.checker.getSymbolAtLocation(st.parent);
+      const own = this.symbolOf(d.name);
+      if (s && this.checker.getExportsOfModule(s).some((x) => (x.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(x) : x) === own)) return null;
+    }
+    return this.localRefs(d);
   }
   /** Which functions a name may stand for (reach.ts). */
   readonly reach = new Reach(this);
@@ -508,12 +529,15 @@ export class Analysis {
     }
   }
 
-  /** The ctx path an expression stands for (`ctx.db` → ["ctx", "db"]), or undefined. */
+  /** Parameters that may be given a ctx the app made (own-ctx.ts), once the candidates are known. */
+  private replaced: ReadonlySet<ts.Symbol> = new Set();
+  /** The ctx path an expression stands for (`ctx.db` → ["ctx", "db"]), or undefined: also when it may be another ctx. */
   ctxPath(e: ts.Expression): string[] | undefined {
     e = skipOuter(e);
     if (ts.isIdentifier(e)) {
       const s = this.symbolOf(e);
-      return s ? this.roots.get(s) : undefined;
+      const path = s && this.roots.get(s);
+      return path && !this.replaced.has(s) && !(s.valueDeclaration && this.reach.reassigned(s.valueDeclaration)) ? path : undefined;
     }
     if (ts.isPropertyAccessExpression(e)) {
       const p = this.ctxPath(e.expression);
@@ -628,6 +652,7 @@ export class Analysis {
       }
     }
     for (const c of this.candidates.values()) if (!c.parent) this.bindLocals(c.node);
+    this.replaced = replacedCtx(this);
     this.settle();
     this.planTwins();
   }
@@ -1263,7 +1288,7 @@ export class Analysis {
   }
   private readonly assigned = new Map<ts.VariableDeclaration, ts.Expression[] | null>();
   /** Every value a `const`/`let` in the project holds (initializer and plain `=` assignments); null when written otherwise. */
-  private assignedValues(d: ts.VariableDeclaration): ts.Expression[] | null {
+  assignedValues(d: ts.VariableDeclaration): ts.Expression[] | null {
     const hit = this.assigned.get(d);
     if (hit !== undefined) return hit;
     let out: ts.Expression[] | null = null;
@@ -1449,11 +1474,11 @@ export class Analysis {
       }
       if (changed) continue;
       // The rules are done: each function they made synchronous must reach nothing that waits (awaits.ts).
-      this.awaits.removable.clear();
+      this.awaits.reset();
       for (const c of this.candidates.values()) {
         const open = this.sync.has(c.node) ? this.awaits.check(c.node) : undefined;
         if (!open) continue;
-        c.blockers = [{ node: open.at, why: `may still wait on ${open.why}`, io: false }];
+        c.blockers = [{ node: open.at, why: `may still wait on ${open.why}`, io: false, last: true, ...(open.via ? { via: open.via } : {}), ...(open.root ? { root: open.root } : {}) }];
         this.sync.delete(c.node);
         changed = true;
       }
@@ -1504,7 +1529,10 @@ export class Analysis {
         if (ts.isAwaitExpression(n)) {
           // `await Promise.reject(e)` as a statement: the `throw` rewrite replaces the await with the rest.
           const x = n.expression;
-          if (!(ts.isCallExpression(x) && promiseStatic(x) === "reject" && this.rejectAnchor(x))) e.delete(n.getStart(sf), x.getStart(sf));
+          if (!(ts.isCallExpression(x) && promiseStatic(x) === "reject" && this.rejectAnchor(x))) {
+            e.delete(n.getStart(sf), x.getStart(sf));
+            if (this.joins(n)) e.insert(n.getStart(sf), ";");
+          }
           count("await removed");
         } else if (ts.isReturnStatement(n) && n.expression && returnedInTry(n.expression) && this.classify(n.expression).k === "sync") {
           this.find(n, "review", "return-in-try", `${c.name}: \`return ${norm(n.expression, 60)}\` inside a \`try\` with a \`catch\`: in Convex the returned Promise's rejection skipped that catch; synchronous, its error now reaches it. Check the catch should handle it`);
@@ -1544,6 +1572,19 @@ export class Analysis {
         }
       });
     }
+  }
+
+  /** Whether the statement that starts with this `await` would go on the one before it, which has no `;`, without it. */
+  private joins(n: ts.AwaitExpression): boolean {
+    const sf = n.getSourceFile();
+    let st: ts.Node = n;
+    while (st.parent && !ts.isStatement(st) && st.parent.getStart(sf) === n.getStart(sf)) st = st.parent;
+    if (!ts.isExpressionStatement(st) || !(ts.isBlock(st.parent) || ts.isSourceFile(st.parent) || ts.isCaseOrDefaultClause(st.parent) || ts.isModuleBlock(st.parent))) return false;
+    const before = st.parent.statements[st.parent.statements.indexOf(st) - 1];
+    if (!before || sf.text[before.end - 1] === ";") return false;
+    let x: ts.Expression = n.expression;
+    while (ts.isCallExpression(x) && promiseStatic(x) && x.arguments[0]) x = x.arguments[0];
+    return /[([`+\-/<]/.test(sf.text[x.getStart(sf)] ?? "") || isSettle(skipOuter(n.expression));
   }
 
   /** `crypto.subtle.digest("SHA-256", d)` → `sha256(d)`, `sign("HMAC", k, d)` → `hmacSha256(k, d)`, `importKey(..., k, ...)` → `k`. */

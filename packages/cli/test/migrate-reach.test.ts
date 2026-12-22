@@ -2,12 +2,9 @@
 // declaration for `RULES[kind].visible`, a method a subclass overrides or a `let` assigned twice, and another may do I/O:
 // without its `await`, `if (!(await rule.visible(...)))` is false for a Promise and the check passes for everyone. Each
 // case runs, before and after the conversion, with the function that is not the first: an access check that says no.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
-import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
-import { TMP } from "./helpers.ts";
+import type { MigrateResult } from "../src/migrate/index.ts";
+import { type Files, migrateFiles, see } from "./migrate-oracle.ts";
 
 const HEAD = `import { query, action, type QueryCtx, type MutationCtx, type ActionCtx } from "./_generated/server";
 type Doc = { _id: string; open: boolean };
@@ -27,41 +24,8 @@ const gate = (e: string, before = "") => `export const see = query({ handler: as
 } });
 `;
 
-let seq = 0;
-type Files = Record<string, string>;
-/** `a.ts`, and the other modules of the case (`rules.ts`, `../shared/rules.ts`). */
-function snippet(text: string, more: Files = {}): MigrateResult {
-  const dir = join(TMP, `migrate-reach-${process.pid}-${seq++}`, "convex");
-  mkdirSync(dir, { recursive: true });
-  for (const [f, code] of Object.entries({ "a.ts": HEAD + text, ...more })) {
-    mkdirSync(dirname(join(dir, f)), { recursive: true });
-    writeFileSync(join(dir, f), code);
-  }
-  try {
-    return migrateConvex({ src: dir, dryRun: true });
-  } finally {
-    rmSync(join(dir, ".."), { recursive: true, force: true });
-  }
-}
-type Handler = (ctx: unknown, args: unknown) => unknown;
-/** Runs `see` with a database that answers as Convex's (a Promise) or as Ember's, and a service that says no. */
-async function run(source: string, sync: boolean, asked: string[], more: Files = {}): Promise<unknown> {
-  const builder = (d: { handler: Handler } | Handler) => (typeof d === "function" ? d : d.handler);
-  const loaded = new Map<string, Record<string, unknown>>();
-  const load = (f: string, code: string): Record<string, unknown> => {
-    const js = ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
-    const exports: Record<string, unknown> = {};
-    loaded.set(f, exports);
-    const require = (m: string) => {
-      const at = `${posix.join(posix.dirname(f), m).replace(/\.ts$/, "")}.ts`;
-      return loaded.get(at) ?? (more[at] === undefined ? { query: builder, action: builder } : load(at, more[at]));
-    };
-    new Function("exports", "require", "fetch", js)(exports, require, (url: string) => (asked.push(url), Promise.resolve({ ok: false })));
-    return exports;
-  };
-  const get = () => ({ _id: "x", open: true });
-  return await (load("a.ts", source).see as Handler)({ db: { get: sync ? get : () => Promise.resolve(get()) } }, { id: "x", kind: "b" });
-}
+const snippet = (text: string, more: Files = {}) => migrateFiles({ "a.ts": HEAD + text, ...more });
+const run = (source: string, sync: boolean, asked: string[], more: Files = {}) => see({ ...more, "a.ts": source }, sync, asked);
 const handlerFinding = (r: MigrateResult) => r.findings.find((f) => f.severity === "manual" && f.code === "async-handler")?.message ?? "";
 
 describe("a call that may run a function with I/O keeps its await", () => {

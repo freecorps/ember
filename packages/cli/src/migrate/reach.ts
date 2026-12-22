@@ -61,6 +61,14 @@ export class Reach {
     const may = (exact ? all.filter((m) => ts.isExpression(m.node) && !ts.isNewExpression(m.node)) : all).filter((m) => this.related(m, type));
     return may.length ? [f, ...may.map((m) => m.node)] : undefined;
   }
+  /** The object literals of the program with a member of one of these names. */
+  objects(names: readonly string[]): Set<ts.ObjectLiteralExpression> {
+    return new Set(names.flatMap((k) => (this.all().members.get(k) ?? []).flatMap((m) => (!ts.isExpression(m.node) && !ts.isSourceFile(m.of) && ts.isObjectLiteralExpression(m.of) ? [m.of] : []))));
+  }
+  /** What a member of one of these names is written to (`x` of `x.db = ...`). */
+  writtenTo(names: readonly string[]): ts.Expression[] {
+    return names.flatMap((k) => (this.all().members.get(k) ?? []).flatMap((m) => (ts.isPropertyAccessExpression(m.node) ? [m.node.expression] : [])));
+  }
   /** What has a member of this name: written there, or brought by a spread. */
   private named(key: string): Member[] {
     const all = this.all();

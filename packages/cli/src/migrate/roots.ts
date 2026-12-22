@@ -151,6 +151,10 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
   /** Every reason `c` stays async, against the final sync set: its parent, then its own awaits and returns. */
   const explain = (c: Candidate): Edge[] => {
     const out: Edge[] = [];
+    // The last check (awaits.ts) keeps what no rule named: what it found is the reason, and what the rules say now (of
+    // the functions inside, which dropped with it) follows from it.
+    for (const b of c.blockers) if (b.last) out.push({ node: b.node, label: b.why, ...(b.via ? { to: b.via } : { root: rootOf(b.root ?? { kind: "unknown-type", at: b.node }) }) });
+    if (out.length) return out;
     if (c.parent && !a.sync.has(c.parent.node)) out.push({ node: c.node, label: `inside ${c.parent.name} (${a.where(c.parent.node)}), which stays async`, to: c.parent });
     // A nested function that dropped only because its parent did was never scanned by the fixed point: asking the
     // checker for its awaits' types would type-check its body for the report alone (≈1 GB on a large app), so those
