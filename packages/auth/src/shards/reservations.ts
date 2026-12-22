@@ -14,7 +14,7 @@ import { APIError } from "better-auth/api";
 import type { SqlLike, TableSpec } from "../ddl.ts";
 import { notRoutable, place, type PlaceKey } from "../routing.ts";
 import {
-  activeElsewhere, answerQuery, bind, boundTo, colocate, dirAnswer, dirApply, dirDue, dirEntry, dirNextCheck, dirReserve, dirSample, dispute, fence,
+  activeElsewhere, answerQuery, bind, boundTo, colocate, dirAnswer, dirApply, dirDue, dirEntry, dirNextCheck, dirReserve, directoryPruneDue, dirSample, dispute, fence,
   keyOf, keySpecsOf, ownerOf, pruneDirectory, recordGrant, TOMBSTONE_MS, type QueryAnswer, type ReserveAnswer, type ReserveMsg,
 } from "./directory.ts";
 import { drainQueues, enqueue, nextQueueDue, QUEUE_TABLE, queuedTargets, receive, stuckQueues, type QueuedMsg, type QueueMsg } from "./queues.ts";
@@ -93,8 +93,9 @@ export interface DirectoryHost {
    * delivery's transaction; false for a kind it does not know either (the pair then waits, c2-19).
    */
   apply?(msg: QueueMsg): boolean;
-  /** Their retention, in the alarm's transaction with the directory's, and when it next has work (null: none). */
+  /** Their retention, in the alarm's transaction with the directory's, whether it has work now, and when it next has (null: none). */
   prune?(now: number): void;
+  pruneDue?(now: number): boolean;
   nextPrune?(): number | null;
   /**
    * The pairs to send at once when a request ends, each with the last row to see acknowledged, given the queue's
@@ -707,7 +708,7 @@ export function createDirectory(h: DirectoryHost) {
       const last = Number(sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = ?`, AUDIT_META).toArray()[0]?.value ?? 0);
       const auditDue = now - last >= AUDIT_EVERY_MS;
       if (auditDue) {
-        await h.tx(() => sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, AUDIT_META, String(now)));
+        sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES (?, ?)`, AUDIT_META, String(now)); // one statement: no transaction
         for (const e of dirSample(sql, AUDIT_SAMPLE)) {
           if (down.has(e.home)) continue; // already unreachable this round
           try {
@@ -719,10 +720,12 @@ export function createDirectory(h: DirectoryHost) {
           }
         }
       }
-      await h.tx(() => {
-        pruneDirectory(sql, now);
-        h.prune?.(now);
-      });
+      if (directoryPruneDue(sql, now) || h.pruneDue?.(now)) {
+        await h.tx(() => {
+          pruneDirectory(sql, now);
+          h.prune?.(now);
+        });
+      }
       for (const st of stuckQueues(sql, now)) console.warn(`ember: auth stuckQueues: the queue from shard ${self} to shard ${st.target} has failed since ${new Date(st.since).toISOString()} (${st.attempts} attempts): ${st.error}`);
       next = [next, nextQueueDue(sql), dirNextCheck(sql, now), h.nextPrune?.() ?? null, auditDue ? now + AUDIT_EVERY_MS : last + AUDIT_EVERY_MS]
         .filter((x): x is number => x !== null)

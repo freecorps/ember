@@ -255,30 +255,35 @@ export class System extends DurableObject<EmberEnv> {
     // The crons due this minute are dispatched together (each to its own shard).
     const outcomes = (await Promise.allSettled(work)).map((o) => (o.status === "fulfilled" ? o.value : null)).filter((o): o is Outcome => o !== null);
     const byName = new Map(crons.map((c) => [c.name, c]));
-    this.db.transaction(() => {
-      for (const o of outcomes) {
-        if (o.error !== undefined) {
-          // last_minute is not advanced: the next tick retries (dedup key keeps it exactly-once per minute).
-          result.errors.push({ name: o.name, message: o.error });
-          sql.exec(
-            `INSERT INTO _ember_crons(name, last_minute, last_error) VALUES (?, ?, ?)
-             ON CONFLICT(name) DO UPDATE SET last_minute = excluded.last_minute, last_error = excluded.last_error`,
-            o.name, o.last, o.error,
-          );
-          continue;
-        }
-        if (o.due !== null) result.dispatched.push({ name: o.name, shard: byName.get(o.name)!.shard, minute: o.due });
-        // Only a first sighting, a dispatch or the end of an error writes the cron's row; the tick mark covers the rest.
-        if (o.due === null && !o.first) continue;
-        sql.exec(
-          `INSERT INTO _ember_crons(name, last_minute, last_dispatch, last_error) VALUES (?, ?, ?, NULL)
-           ON CONFLICT(name) DO UPDATE SET last_minute = excluded.last_minute,
-             last_dispatch = COALESCE(excluded.last_dispatch, last_dispatch), last_error = NULL`,
-          o.name, minute, o.due,
-        );
+    const writes: Array<[query: string, ...params: Array<string | number | null>]> = [];
+    for (const o of outcomes) {
+      if (o.error !== undefined) {
+        // last_minute is not advanced: the next tick retries (dedup key keeps it exactly-once per minute).
+        result.errors.push({ name: o.name, message: o.error });
+        writes.push([
+          `INSERT INTO _ember_crons(name, last_minute, last_error) VALUES (?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET last_minute = excluded.last_minute, last_error = excluded.last_error`,
+          o.name, o.last, o.error,
+        ]);
+        continue;
       }
-      if (mark < minute && crons.length) sql.exec("INSERT INTO _ember_cron_tick(k, minute) VALUES (0, ?) ON CONFLICT(k) DO UPDATE SET minute = MAX(minute, excluded.minute)", minute);
-    });
+      if (o.due !== null) result.dispatched.push({ name: o.name, shard: byName.get(o.name)!.shard, minute: o.due });
+      // Only a first sighting, a dispatch or the end of an error writes the cron's row; the tick mark covers the rest.
+      if (o.due === null && !o.first) continue;
+      writes.push([
+        `INSERT INTO _ember_crons(name, last_minute, last_dispatch, last_error) VALUES (?, ?, ?, NULL)
+         ON CONFLICT(name) DO UPDATE SET last_minute = excluded.last_minute,
+           last_dispatch = COALESCE(excluded.last_dispatch, last_dispatch), last_error = NULL`,
+        o.name, minute, o.due,
+      ]);
+    }
+    if (mark < minute && crons.length) writes.push(["INSERT INTO _ember_cron_tick(k, minute) VALUES (0, ?) ON CONFLICT(k) DO UPDATE SET minute = MAX(minute, excluded.minute)", minute]);
+    const write = () => {
+      for (const [q, ...params] of writes) sql.exec(q, ...params);
+    };
+    // One write, as in every minute nothing is due, needs no transaction, nor the two rows of its guard.
+    if (writes.length > 1) this.db.transaction(write);
+    else write();
     // A failure is retried by the alarm (the Worker no longer wakes this DO every minute). A row an older runtime left
     // with an error is retried by this tick and, failing again, arms it the same way.
     if (result.errors.length) await this.arm();

@@ -290,7 +290,16 @@ abstract class DirectoryObject {
 
   /** The alarm at once, in the transaction that makes its work: neither is saved without the other. */
   protected arm(): void {
-    void this.storage.setAlarm(Date.now());
+    this.armedAt = Date.now();
+    void this.storage.setAlarm(this.armedAt);
+  }
+  private armedAt: number | null = null;
+
+  /** When `arm` was last called since the last take (null: it was not): the alarm's own end must not postpone it. */
+  takeArmed(): number | null {
+    const at = this.armedAt;
+    this.armedAt = null;
+    return at;
   }
 
   protected rows(sql: string, ...args: SqlStorageValue[]): Row[] {
@@ -594,9 +603,9 @@ export class DirBucket extends DirectoryObject {
 
   /** The watch's alarm firing (DD1, EE10): each running watch's gap check, then its stop check. Returns the next firing. */
   fireWatch(now: number, wMs: number): number | null {
-    this.db.transaction(() => {
-      for (const r of this.shedRows("WHERE watch = 'running'")) this.putShed(watchFire(r, now, wMs));
-    });
+    // No transaction (this runs every minute while a watch does): each generation's row stands alone, and a firing that
+    // stopped between two of them runs again.
+    for (const r of this.shedRows("WHERE watch = 'running'")) this.putShed(watchFire(r, now, wMs));
     return this.watchAlarmAt(now);
   }
 
@@ -830,7 +839,8 @@ export class DirBucket extends DirectoryObject {
   }
 
   private holdKinds(kinds: Iterable<string>, now: number): void {
-    for (const k of new Set(kinds)) this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_kinds (ns, grp, at) VALUES (?, ?, ?)", SHARDS, k, now);
+    // Read first: a registration again, which changes nothing, then issues no write and opens no guard.
+    for (const k of new Set(kinds)) if (!this.rows("SELECT 1 FROM _ember_dir_kinds WHERE ns = ? AND grp = ?", SHARDS, k).length) this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_kinds (ns, grp, at) VALUES (?, ?, ?)", SHARDS, k, now);
   }
 
   /**
@@ -1490,7 +1500,8 @@ export class DirRoot extends DirectoryObject {
       this.db.transaction(() => {
         this.db.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_mismatch'");
         this.setMeta("boot_check", "done");
-        this.armOwed();
+        // Not `armOwed`: it parses what is stored, and a value it cannot read would undo this commit too.
+        this.arm();
       });
     }
     this.afterDecision();
@@ -2258,6 +2269,8 @@ export class DirRoot extends DirectoryObject {
 
   /** Inserts one occupancy triple (insert-only), inside the caller's transaction. A kind's first owes its registry sentinel (K12), written by the alarm. */
   private insertPair(ns: string, grp: string, b: number): void {
+    // Read first: a pair the root has, as in every re-assertion, issues no write and opens no guard.
+    if (this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? AND bucket = ?", ns, grp, b).length) return;
     const first = ns === SHARDS && !this.rows("SELECT 1 FROM _ember_dir_occupancy WHERE ns = ? AND grp = ? LIMIT 1", ns, grp).length;
     this.db.sql.exec("INSERT OR IGNORE INTO _ember_dir_occupancy (ns, grp, bucket) VALUES (?, ?, ?)", ns, grp, b);
     if (!first) return;

@@ -171,8 +171,8 @@ could. The next commit of an instance arms from every table, and on a shard with
 | Bookmarks `hourly`, `migrate`, `pre-restore`, after what they mark | Accepted: best effort, the next one is an hour away at most |
 | Catalog row in D1 after a migration | Accepted: stale until the next hourly tick with writes |
 | Metric points; the local index of `ember dev` | Accepted: lost points, development only |
-| Auth outbox `onUserChange`: the row, then its alarm; `appSyncAudit`: its rows, then their alarm | **One transaction** (slice 5): the boot arms only for journal rows |
-| Catalog root: what it owes (`id_owed`, `sentinels_owed`, `rebuild_owed`), then its alarm | **One transaction** (slice 5), in `adopt`, a bucket's first contact, a recorded loss, `ack`, `abort` and every decision that leaves a debt: the root's boot arms nothing |
+| Auth outbox `onUserChange`: the row, then its alarm; `appSyncAudit`: its rows, then their alarm; a new lineage: its announcement, then its alarm | **One transaction** each (slice 5): the boot arms only for journal rows |
+| Catalog root: what it owes (`id_owed`, `sentinels_owed`, `rebuild_owed`), then its alarm | **One transaction** (slice 5), in `adopt`, a bucket's first contact, a recorded loss, `ack` and every decision that leaves a debt: the root's boot arms nothing |
 | Auth shard: a reservation or a queued message, then its alarm | Repaired by the boot, which arms at once |
 
 ## 3. Coverage
@@ -234,8 +234,20 @@ dropping and renaming tables, FTS5, cascades and nested rollbacks work under an 
 
 **The other objects (slice 5)** have no `DoSqlDriver`. `guarded(ctx.storage, who)` gives them `sql` and `transaction` over the same two
 tables, by the same rules: opened before the first write, closed as the last statement, a savepoint's opening gone with its rollback.
-2 rows per transaction that writes, none for one that reads or for a write outside a transaction. A transaction that turned out to be
-one write lost its transaction instead. It creates its tables when the opening finds them missing and does not remember it, because Better
+2 rows per transaction that issues a write statement, also one that changes nothing (`INSERT OR IGNORE`, a `DELETE` that finds no
+row). None for one that only reads, or for a write outside a transaction. What runs on a schedule:
+
+| Turn | How often | Rows more |
+|---|---|---|
+| System's cron tick | each minute with a cron due | 2; none in a minute with nothing due, which is one write |
+| Auth shard's alarm: the retention | when something is past its time | 2; none when there is nothing to prune, which is asked first |
+| Auth shard's alarm: the daily audit's mark | once a day | none, one write |
+| Catalog bucket: its watch | each minute while one runs | none: each generation's row stands alone, so it has no transaction |
+| Catalog bucket: the aggregates' snapshot | after a change, once per delay | 2 |
+| Auth object with Worker refresh: the feed's prune | each minute with calls, when a page is past its time | 2; none otherwise |
+| Outbox and replication: what was delivered, parked or recovered | each batch with rows | 2 |
+
+A registration that repeats one, and a bucket's pairs told to the root again, read first and write nothing. It creates its tables when the opening finds them missing and does not remember it, because Better
 Auth's own transaction can roll them back; the Auth object also creates them when it starts, so a hook runs no DDL.
 
 **The Auth object, the catalog and System do not stop when they find a stored guard.** §5 stops a shard because its operator has two
@@ -261,8 +273,10 @@ out needs no command: the operator restores that storage or starts another witne
 
 **What can switch it off.** `PRAGMA foreign_keys = OFF`, and `PRAGMA defer_foreign_keys = OFF`, which clears an open violation: a
 cut transaction then commits (checked on Miniflare). No package uses either today. The boot refuses to serve if `foreign_keys`
-reads 0, and a lint like `lint:singletons` rejects both pragmas and any raw `transactionSync` outside the helpers. Its list holds
-only the helpers' own calls and the witness's, whose caller brings its own SQLite.
+reads 0, and a lint like `lint:singletons` rejects both pragmas, any raw `transactionSync` outside the helpers, and a write on
+a storage's own `sql`. Its list holds only the helpers' own calls and the witness's, whose caller brings its own SQLite. It reads names
+and written types, file by file: `storage`, anything typed `DurableObjectStorage`, their aliases, and `sql` taken out of them. It does
+not follow a storage returned by a function, assigned after its declaration, typed by an alias or an interface of another name, or `any`.
 
 **What the developer sees.** Nothing of the mutation is saved and the shard restarts. HTTP and RPC callers get an error. A WebSocket
 client gets none: it reconnects and sends the mutation again, so one that always exceeds the limit fails again each time. The
@@ -438,7 +452,9 @@ R2 before a pull, which writes nothing.
 
 **The other objects are swept on their real storage** (`packages/runtime/test/cut-objects.ts`), which the hook takes over from outside:
 the catalog's bucket and root, System's tick, the profile outbox and the replication (`turn-guard-objects.test.ts`), and the Auth object's
-boots, keys, directory and commands (`packages/auth/test/cut`). After every cut, whatever the catalog root owes has its alarm.
+boots, keys, directory and commands (`packages/auth/test/cut`). They are cut before each alarm they set too, not only before SQL. After
+every cut, whatever the catalog root or the outbox owes has its alarm. Each turn also lists what it saves one after the other, by the
+tables each step changes: a cut between two steps may leave the state between them, so a transaction split in two would otherwise pass.
 
 Also: a stored open guard stops the shard at boot, cached or not, and is still there after requests, an alarm and a socket; both ways
 out; the counters of §1; no reopened guard on the commit path.

@@ -942,6 +942,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // §6.2 (#217 c5a1): the references' queue kinds and their retention.
           apply: (msg) => this.#ref().apply(msg) || (this.#mirror?.apply(msg) ?? false),
           prune: (now) => this.#ref().prune(now),
+          pruneDue: (now) => this.#ref().pruneDue(now),
           nextPrune: () => this.#ref().nextPrune(),
           // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
           flushTargets: (own) => this.#mir().flushTargets(own),

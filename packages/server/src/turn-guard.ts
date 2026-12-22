@@ -44,8 +44,13 @@ export interface GuardedStorage<S extends GuardableSql> {
   readonly savedHalfway: SavedHalfway | null;
 }
 
-/** One per SQLite: a transaction inside another one, through a second call, must see that the guard is open. */
-const guards = new WeakMap<object, unknown>();
+/**
+ * One per SQLite: a transaction inside another one, through a second call, must see that the guard is open. Kept on
+ * `globalThis`, since a bundle may hold this module twice (two versions of the package): two guards over one storage would
+ * close each other's.
+ */
+const GUARDS = Symbol.for("ember.turn-guard.guards");
+const guards = ((globalThis as { [GUARDS]?: WeakMap<object, unknown> })[GUARDS] ??= new WeakMap());
 
 /**
  * The storage of an object that is not an app shard, guarded. A half-saved transaction is looked for here, before anything

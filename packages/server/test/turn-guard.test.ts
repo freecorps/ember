@@ -45,6 +45,13 @@ const made = () => {
   s.db.exec("CREATE TABLE t (x)");
   return s;
 };
+/** A second copy of the module, as a bundle with two versions of the package holds. */
+const secondCopy = async () => {
+  vi.resetModules();
+  const copy = await import("../src/turn-guard.ts");
+  expect(copy.guarded).not.toBe(guarded);
+  return copy;
+};
 const rows = (s: ReturnType<typeof storage>) => s.db.prepare("SELECT x FROM t ORDER BY rowid").all().map((r) => (r as { x: string }).x);
 /** Whether SQLite would commit what the open transaction holds now. */
 const commits = (s: ReturnType<typeof storage>) => {
@@ -131,6 +138,20 @@ describe("guarded", () => {
     const first = of(s);
     expect(of({ ...s, transactionSync: s.transactionSync })).toBe(first);
     expect(guarded({ sql: first.sql, transactionSync: first.transaction } as never, "another")).toBe(first);
+  });
+
+  it("is one guard for two copies of the module: neither closes the other's", async () => {
+    const s = made();
+    const one = of(s);
+    const two = (await secondCopy()).guarded(s as never, "the other copy") as unknown as typeof one;
+    const seen: boolean[] = [];
+    one.transaction(() => {
+      one.sql.exec(A);
+      two.transaction(() => two.sql.exec(B));
+      seen.push(commits(s));
+    });
+    expect(seen).toEqual([false]);
+    expect(rows(s)).toEqual(["a", "b"]);
   });
 
   it("goes on when a transaction around it took its tables away", () => {
