@@ -693,6 +693,11 @@ export async function encoded(secret: string, text: string) {
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["sign", "verify"]), body = enc.encode(text);
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, body));
 }
+export async function wiped(secret: Uint8Array, text: string) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, ["sign"]);
+  secret.fill(0);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)));
+}
 export async function check(secret: string, sig: Uint8Array, text: string) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["verify"]);
@@ -713,7 +718,7 @@ export async function verifyOnly(secret: Uint8Array) {
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, secret));
 }
 `;
-    const NAMES = ["raw", "encoded", "check", "both", "unusable", "verifyOnly"];
+    const NAMES = ["raw", "encoded", "wiped", "check", "both", "unusable", "verifyOnly"];
     const r = snippet({ "a.ts": `${HEAD}${MAC}export const m = mutation(async () => [${NAMES.map((n) => `await ${n}(...([] as never))`).join(", ")}]);\n` });
     type Fn = (...args: unknown[]) => unknown;
     const load = (source: string): Record<string, Fn> => {
@@ -744,6 +749,13 @@ export async function verifyOnly(secret: Uint8Array) {
         expect(is[name]!(some, "body")).toEqual(await was[name]!(some, "body"));
         expect(is[name]!(some, "body")).toHaveLength(32);
       }
+    });
+
+    it("the key is a copy of the bytes, as WebCrypto's, when they may be written after it", async () => {
+      expect(r.outputs["a.ts"]).toContain("  const key = new Uint8Array(secret);\n  if (!key.length)");
+      const mac = await was.wiped!(new Uint8Array([1, 2, 3]), "body");
+      expect(is.wiped!(new Uint8Array([1, 2, 3]), "body")).toEqual(mac);
+      expect(is.raw!(new Uint8Array([1, 2, 3]), "body")).toEqual(mac);
     });
 
     it("verify is not converted, so WebCrypto itself refuses the key", async () => {
