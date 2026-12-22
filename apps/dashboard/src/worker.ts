@@ -111,6 +111,8 @@ const ORPHAN_KEYS_MAX = 100;
 const DUE_NAME = /^[A-Za-z_][A-Za-z0-9_$]{0,199}$/;
 /** Ids per `due/retry` (the runtime's DUE_PARKED_PAGE). */
 const DUE_IDS_MAX = 500;
+/** A due row's id as the runtime takes it: not `DOC_ID`, since a component's has its table's name (`box$items_01...`). */
+const isDueId = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 200;
 /** An R2 object key as the listing shows it (Ember keys are `f/<b64url shard>/<sha256>` and `t/<b64url shard>/<id>`). */
 const OBJECT_KEY = /^[\x21-\x7e]{1,512}$/;
 /** `data/list` arguments of admin API level 16 (`id`, range bounds, `search`): older runtimes would ignore them. */
@@ -870,7 +872,7 @@ export const ROUTES: Route[] = [
       if (!DUE_NAME.test(table) || !DUE_NAME.test(index)) return err(400, "bad_request", "table and index: a due index, as GET /api/due lists it");
       // `ids` left out means every parked row: a malformed one is refused, never read as absent.
       const ids = b.ids === undefined ? null : Array.isArray(b.ids) ? (b.ids as unknown[]) : [];
-      if (ids && (!ids.length || ids.length > DUE_IDS_MAX || !ids.every((i): i is string => typeof i === "string" && DOC_ID.test(i)))) return err(400, "bad_request", `ids: 1 to ${DUE_IDS_MAX} row ids (leave it out for every parked row)`);
+      if (ids && (!ids.length || ids.length > DUE_IDS_MAX || !ids.every(isDueId))) return err(400, "bad_request", `ids: 1 to ${DUE_IDS_MAX} row ids (leave it out for every parked row)`);
       const unique = ids && [...new Set(ids)];
       const at = `${table}.${index}`;
       return {

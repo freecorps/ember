@@ -839,9 +839,14 @@ describe("replication and storage cleanup (admin API level 18)", () => {
       ["due.retry", "sessions.by_expiresAt sessions_1", "org:acme", "ok", { table: "sessions", index: "by_expiresAt", count: 1, ids: ["sessions_1"] }],
       ["due.retry", "sessions.by_expiresAt", "org:acme", "ok", { table: "sessions", index: "by_expiresAt", all: true }],
     ]);
+    // A component's rows have its table's name in their ids; any id the runtime takes goes through.
+    for (const id of ["box$items_01MADH0000000000000000000", "a b", "x".repeat(200)]) {
+      expect([id, (await t.post("/api/due/retry", { ...at, table: "box$items", index: "by_at", ids: [id] })).status]).toEqual([id, 200]);
+      expect(t.project.calls.at(-1)!.body).toEqual({ shard: "org:acme", table: "box$items", index: "by_at", ids: [id] });
+    }
     // Malformed ids never reach the project, where leaving them out means every parked row.
     const sent = t.project.calls.length;
-    for (const ids of [[], null, "sessions_1", ["a b"], [1], Array.from({ length: 501 }, (_, i) => `s_${i}`)]) expect([ids, (await t.post("/api/due/retry", { ...at, ids })).status]).toEqual([ids, 400]);
+    for (const ids of [[], null, "sessions_1", [""], ["x".repeat(201)], [1], Array.from({ length: 501 }, (_, i) => `s_${i}`)]) expect([ids, (await t.post("/api/due/retry", { ...at, ids })).status]).toEqual([ids, 400]);
     for (const bad of [{ table: "" }, { index: "a b" }, { table: "x;y" }]) expect((await t.post("/api/due/retry", { ...at, ...bad })).status).toBe(400);
     expect(t.project.calls).toHaveLength(sent);
   });

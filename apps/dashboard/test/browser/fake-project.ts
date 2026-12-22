@@ -286,7 +286,7 @@ export function fakeProject(o: { legacy?: boolean } = {}) {
           ok: true,
           value: [
             row({ table: "sessions", index: "by_expiresAt", fn: "sessions:sweep", next: now + 60_000, dueNow: 12, retrying: 3, parked: parkedRows.length, halted: parkedRows.length > 50 }),
-            row({ table: "tasks", index: "by_state_at", fn: "tasks:expire", dueNow: 10_000, leased: 2, deferredUntil: now + 3_600_000 }),
+            row({ table: "tasks", index: "by_state_at", fn: "tasks:expire", next: Number.MAX_SAFE_INTEGER, dueNow: 10_000, leased: 2, deferredUntil: now + 3_600_000 }),
           ],
         });
       }

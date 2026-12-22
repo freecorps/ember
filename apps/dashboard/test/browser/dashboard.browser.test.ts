@@ -745,12 +745,20 @@ describe.skipIf(!hasBrowser)("dashboard in Chromium", () => {
     const tasks = due.locator("tr", { hasText: "tasks.by_state_at" });
     expect(await tasks.textContent()).toMatch(/held until/);
     expect(await tasks.textContent()).toContain("10,000+");
+    // An app's "never", past what a Date holds.
+    expect(await tasks.textContent()).toContain("past any date");
     const parked = page.getByRole("table", { name: "Parked rows of sessions.by_expiresAt" });
     await expect.poll(() => parked.locator("tbody tr").count()).toBe(50);
     expect(await parked.locator("tbody tr").first().textContent()).toContain("boom <img");
     expect(await parked.locator("img").count()).toBe(0);
     await shot(page, "due-indexes");
     const section = page.locator('section[aria-labelledby="due"]');
+    await section.getByRole("button", { name: "Next →" }).click();
+    await parked.locator("tr", { hasText: "sessions_p50" }).waitFor();
+    // Refresh starts the parked rows over at their first page.
+    await section.getByRole("button", { name: "Refresh" }).click();
+    await expect.poll(() => parked.locator("tbody tr").count()).toBe(50);
+    await section.getByText("page 1", { exact: true }).waitFor();
     await section.getByRole("button", { name: "Next →" }).click();
     await parked.locator("tr", { hasText: "sessions_p50" }).getByRole("button", { name: "Retry" }).click();
     expect(await page.getByRole("dialog").textContent()).toContain("sessions_p50");
