@@ -287,11 +287,12 @@ again. A shard's clock is frozen inside a synchronous section (on Cloudflare, §
 `max(at + coalesceMs, deferredUntil)` where `deferredUntil` is the binding's durable deferral (§4.1, §4.2) if any. The
 candidate is `now` only through `at`: a binding never asks for `now` merely because a turn ran.
 
-**At boot** the arm only moves the stored alarm earlier: it reads `getAlarm()` and writes only for a candidate that comes
-sooner. Other subsystems' next times are not all known yet (a target's puller is made by the shard's first request, and
+**At boot** the arm only moves the stored alarm earlier: the boot reads `getAlarm()` once, and it writes only for a
+candidate that comes sooner. Other subsystems' next times are not all known yet (a target's puller is made by the shard's first request, and
 the publisher of `global:main` boots in its first turn), so a boot that wrote its own minimum would erase the alarm one of
 them set: a shard with a live subscription to a `.replicated()` table, woken by an admin read, stopped pulling until the
-hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables.
+hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables. **The arms after the boot**
+follow the same rule for as long as a live subscription's pull time is unknown (`replicated-snapshots.md` §6.1, #482).
 
 ## 4. The turn
 
@@ -588,6 +589,16 @@ is the environment's, so a walk that another deploy overtook records nothing. Wh
 outside the CLI *and undone there*, with no deploy in between: **run `ember due arm --env <e>` after any rollback made
 outside the CLI**, which walks every shard whatever the row says. The same goes for a shard created by the version before
 the deploy in the seconds its route takes to change, if the walk that would have found it is interrupted.
+
+**A secret written outside a deploy costs one full walk.** Cloudflare makes a new version of a Worker for every change of
+its secrets, not only of its code, and deploys it at once ([Versions and
+deployments](https://developers.cloudflare.com/workers/versions-and-deployments/),
+[Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)). So after `ember env set` or `ember env rm`
+of a secret, `ember keys rotate`, `ember auth shards restore-place-key`, `wrangler secret put`, or a deploy that itself wrote `EMBER_AUTH_JWKS` after its upload
+(the first with embedded auth), the running version is not the one the row names, and the next deploy of a schema with
+`.due()` arms every shard again. The version alone does not say whether only a secret changed, so the walk is the safe
+answer; it is slow on a large environment (100,000 shards: about 33 minutes at 50/s). Several secrets changed between two
+deploys cost one walk. Plain vars (`ember env set --var`) go up with the deploy and cost none.
 
 **A catalog that may miss shards.** Before the walk and at its end, the CLI checks the shard catalog's completeness by
 the conditions of the `.e2ee()` deploy guard (catalog.md §6.3: a loss not acknowledged, a root not decided, the
