@@ -55,14 +55,20 @@ const retryAfterOf = (lastRequest: number, window: number) => Math.ceil((lastReq
 export function localConsume(ctx: RateLimitContext): (key: string, rule: RateLimitRule) => Promise<ConsumeAnswer> {
   const db = ctx.adapter;
   // `getConfiguredRateLimitWindows`: the base window, the default special rules' (10 s, 60 s), plugins', custom rules'.
-  const windows = [ctx.rateLimit.window, 10, 60, ...(ctx.options.plugins ?? []).flatMap((p) => (p.rateLimit ?? []).map((r) => r.window))];
-  for (const r of Object.values(ctx.rateLimit.customRules ?? {})) if (r && typeof r === "object" && "window" in r) windows.push(Number(r.window));
-  let longest = Math.max(...windows.filter((w) => Number.isFinite(w) && w > 0));
+  // Read at each prune, as the rules are at each request: a window that grew keeps its rows (#497).
+  const configured = () => {
+    const windows = [ctx.rateLimit.window, 10, 60, ...(ctx.options.plugins ?? []).flatMap((p) => (p.rateLimit ?? []).map((r) => r.window))];
+    for (const r of Object.values(ctx.rateLimit.customRules ?? {})) if (r && typeof r === "object" && "window" in r) windows.push(Number(r.window));
+    return Math.max(...windows.filter((w) => Number.isFinite(w) && w > 0));
+  };
+  /** The longest window a rule had when it counted, a function rule's included. */
+  let longest = 0;
   const readRow = async (key: string): Promise<{ count: number; lastRequest: number } | undefined> => {
     const row = (await db.findMany({ model, where: [{ field: "key", value: key }] }))[0] as RateLimitRow | undefined;
     return row ? { count: Number(row.count), lastRequest: Number(row.lastRequest) } : undefined;
   };
   const prune = async (now: number) => {
+    longest = Math.max(longest, configured());
     await ctx.runInBackgroundOrAwait(
       db
         .deleteMany({ model, where: [{ field: "lastRequest", operator: "lt", value: now - longest * 1000 }] })

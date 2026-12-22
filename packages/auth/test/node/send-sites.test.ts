@@ -42,8 +42,8 @@ function distOf(pkg: string): string {
 const SEND = /(?<![\w$])(sendVerificationEmail|sendResetPassword|sendChangeEmailConfirmation|sendDeleteAccountVerification|sendInvitationEmail|sendVerificationOTP|sendOTP|sendPasswordResetOTP|sendMagicLink|canSendVerification|canSendConfirmation)\(/;
 
 /**
- * Every send call site: `wrapped` when `deferSends` wraps the callback it calls (core: `ctx.context.options`'s;
- * organization: the plugin's options), `closure` otherwise; `tx` when a transaction can reach it.
+ * Every send call site: `wrapped` when Ember wraps the callback it calls (core, `deferSends`: `ctx.context.options`'s;
+ * organization, `rebuildOrganization`: the plugin's options), `closure` otherwise; `tx` when a transaction can reach it.
  */
 const SENDS = [
   // core: emailVerification.sendVerificationEmail

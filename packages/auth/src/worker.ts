@@ -923,9 +923,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       });
       jwksTable = jwksNames(this.options);
       if (layout && typeof self === "number") {
-        const username = this.options.plugins?.find((p) => p.id === "username") as { options?: { usernameNormalization?: false | ((u: string) => string) } } | undefined;
-        this.#usernameNormalization = username?.options?.usernameNormalization;
-        const email = this.options.emailAndPassword;
         this.#directory = createDirectory({
           n: layout.n,
           self,
@@ -936,7 +933,6 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
           specs: tableSpecs(this.options),
           arm: (t) => this.#armAt(t),
-          genericDuplicates: !!email?.requireEmailVerification || email?.autoSignIn === false,
           // The re-run (#217 c3b): a key a transaction writes without a grant is its need; no RPC inside a transaction.
           ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
           // §6.2 (#217 c5a1): the references' queue kinds and their retention.
@@ -978,7 +974,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** The bucket of each row created here (§2.2–§2.3), at N > 1. */
     #placement: ShardHooks | null = null;
 
-    #usernameNormalization: false | ((u: string) => string) | undefined;
+    /** Read at each request, as the username plugin reads it (#497). */
+    get #usernameNormalization(): false | ((u: string) => string) | undefined {
+      const username = this.options.plugins?.find((p) => p.id === "username") as { options?: { usernameNormalization?: false | ((u: string) => string) } } | undefined;
+      return username?.options?.usernameNormalization;
+    }
 
     #dir(): Directory {
       if (!this.#directory) throw notRoutable("the uniqueness directory exists only on Auth shards (#217 c2)");
