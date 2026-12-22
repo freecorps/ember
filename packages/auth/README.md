@@ -32,6 +32,8 @@ export default defineAuth({
 });
 ```
 
+`replicate` also takes the app's own indexes on those tables, compound ones included: `replicate: { organization: true, member: { indexes: { by_user_created: ["userId", "createdAt"] } } }` (contracts.md "Indexes of the app's own": the limits, and what a shard answers while it builds one).
+
 ```ts
 // in a function
 const me = ctx.auth.getUserIdentity();   // { subject, ... } or null (in actions: await it)

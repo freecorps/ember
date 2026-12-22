@@ -151,6 +151,59 @@ describe("replica tables", () => {
     expect(engine.runQuery("t:teams").value).toEqual([5]);
   });
 
+  // `ember.replicate.<model>.indexes` (#238) on an environment with data: the shard's own migration is enough. The rows,
+  // their `_id`s and the high-water mark stay, so the source has nothing to send again.
+  test("an index added to a populated replica is backfilled in place, and changed or dropped the same way: no resync", () => {
+    const driver = createNodeSqliteDriver();
+    const n = 1200; // more than two backfill steps of 500
+    const first = setup(schema, driver);
+    first.apply({ source: "auth", prev: 0, rows: Array.from({ length: n }, (_, i) => up(i + 1, `m${i}`, { userId: `u${i % 40}`, role: i % 3 ? "member" : "admin", createdAt: i })) });
+    const before = first.engine.runQuery("t:all").value as Array<{ _id: string; id: string; userId: string; role: string }>;
+    const mark = first.engine.runQuery("t:status").value;
+    expect(mark).toMatchObject({ state: "ready", seq: n });
+
+    const withIndexes = (indexes: NonNullable<ReplicaTableSpec["indexes"]>) => withReplicas(base, [{ ...member, indexes: [...member.indexes!, ...indexes] }, user]);
+    const byPair = queryGeneric({
+      args: { userId: v.string(), role: v.string() },
+      handler: (ctx, a: { userId: string; role: string }) =>
+        (ctx.db as any).query("auth:member").withIndex("by_pair", (q: any) => q.eq("userId", a.userId).eq("role", a.role)).collect().map((m: any) => m.id),
+    });
+    const open = (s: typeof schema) => {
+      const engine = createEngine({ schema: s, functions: { ...fns, "_ember:replicaApply": replicaApplyFunction(() => s.manifest), "t:pair": byPair }, driver, now: () => 1000 });
+      return { engine, report: engine.migrate() };
+    };
+    const want = (rows: typeof before, userId: string, role: string) => rows.filter((m) => m.userId === userId && m.role === role).map((m) => m.id);
+
+    const next = open(withIndexes([{ name: "by_pair", fields: ["userId", "role"] }]));
+    expect(next.report.steps.map((s) => s.op)).toEqual(["createIndex"]);
+    expect(next.report.staged).toEqual([{ table: "auth:member", index: "by_pair", kind: "db" }]);
+    // Until the backfill ends the index is refused, never half read; the rows and the mark are untouched.
+    expect(() => next.engine.runQuery("t:pair", { userId: "u1", role: "member" })).toThrow(/backfilling/);
+    expect(next.engine.runQuery("t:all").value).toEqual(before);
+    expect(next.engine.runQuery("t:status").value).toEqual(mark);
+    next.engine.backfillStep(500);
+    // Deltas keep arriving halfway: a row the backfill has passed, one it has not, a new one, a delete.
+    const deltas = [up(n + 1, "m1", { userId: "u1", role: "owner", createdAt: 1 }), up(n + 2, "m1161", { userId: "u1", role: "owner", createdAt: 1 }), up(n + 3, "new", { userId: "u1", role: "owner", createdAt: 1 }), del(n + 4, "m41")];
+    expect(next.engine.runMutation("_ember:replicaApply", { source: "auth", prev: n, rows: deltas }).value).toEqual({ seq: n + 4, applied: 4, skipped: 0 });
+    while (!next.engine.backfillStep(500).done);
+    const all = next.engine.runQuery("t:all").value as typeof before;
+    for (const role of ["member", "admin", "owner"]) {
+      expect((next.engine.runQuery("t:pair", { userId: "u1", role }).value as string[]).sort()).toEqual(want(all, "u1", role).sort());
+    }
+    expect(want(all, "u1", "owner").sort()).toEqual(["m1", "m1161", "new"]);
+    // Same documents (their shard-local ids too).
+    expect(all.find((m) => m.id === "m2")!._id).toBe(before.find((m) => m.id === "m2")!._id);
+
+    // The same name over other fields, then none: again without losing a row or the mark.
+    const changed = open(withIndexes([{ name: "by_pair", fields: ["role", "userId"] }]));
+    expect(changed.report.steps.map((s) => s.op)).toEqual(["dropIndex", "createIndex"]);
+    while (!changed.engine.backfillStep(500).done);
+    const dropped = open(schema);
+    expect(dropped.report.steps.map((s) => s.op)).toEqual(["dropIndex"]);
+    expect(dropped.engine.runQuery("t:all").value).toEqual(all);
+    expect(dropped.engine.runMutation("_ember:replicaApply", { source: "auth", prev: n + 4, rows: [del(n + 5, "new")] }).value).toEqual({ seq: n + 5, applied: 1, skipped: 0 });
+  });
+
   test("an incompatible schema change empties the replica table (no refusal) and forgets the high-water mark", () => {
     const driver = createNodeSqliteDriver();
     const { apply } = setup(schema, driver);

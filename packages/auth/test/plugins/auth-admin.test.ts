@@ -3,16 +3,16 @@
  * two tenants on different shards: what an action's shard may read and write, that no secret leaves whatever it asks, and
  * that a job run again after a crash writes once. Synthetic data only.
  */
-import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { ActionRunner } from "@freecorps/ember-runtime";
 import { AUTH_READ_LIMIT_MAX, type AuthAdmin, type AuthAdminModel, type AuthCommandWhere } from "@freecorps/ember-server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { READ_LIMIT_MAX } from "../../src/commands.ts";
 import * as app from "./app.ts";
 import { ORIGIN } from "./auth.config.ts";
-import { rnd } from "./helpers.ts";
+import { rnd, sendCommandsTo } from "./helpers.ts";
 import { by as where, type Data, MAIN, now, type Row, type Tenant, tenantWorld } from "./tenant-world.ts";
-import { auth, CMD_SHARDS, commandsTo, tenantCommands, tenantFour, tenantHooks, tenantOne, tenantSerial } from "./worker.ts";
+import { CMD_SHARDS, tenantCommands, tenantFour, tenantHooks, tenantOne, tenantSerial } from "./worker.ts";
 
 /** The fixtures' clause, as the typed api takes it. */
 const by = where as (field: string, value: unknown) => AuthCommandWhere[];
@@ -388,10 +388,8 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
         if (++n === 2) call.abort();
         return answers;
       };
-      commandsTo.auth = hook as unknown as typeof commandsTo.auth;
+      await sendCommandsTo(X.from, hook);
       try {
-        await runInDurableObject(source, () => {});
-        await evictDurableObject(source);
         const mark = `mark-${rnd()}`;
         const res = await SELF.fetch(`${ORIGIN}/api/mutation`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:scheduleAdminWrites", args: { calls: calls(X, user, other), mark }, shard: X.from }) });
         expect(await res.json()).toMatchObject({ ok: true });
@@ -407,8 +405,7 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
         expect(text).toContain("count");
         expect((await on(at(X.id), `SELECT COUNT(*) AS n FROM "_ember_auth_cmd_seen" WHERE "source" = ?`, X.from))[0]!.n).toBe(4);
       } finally {
-        commandsTo.auth = auth;
-        await evictDurableObject(source);
+        await sendCommandsTo(X.from);
       }
     }, 30_000);
 

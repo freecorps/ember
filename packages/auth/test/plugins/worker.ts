@@ -2,7 +2,7 @@
 // the profile outbox), with the plugin config of `auth.config.ts`.
 import { DurableObject, env } from "cloudflare:workers";
 import { stripe } from "@better-auth/stripe";
-import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
+import { authOutbox, createEmberWorker, Shard as EmberShard } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
 import { admin, organization, phoneNumber, username } from "better-auth/plugins";
 import { createAccessControl } from "better-auth/plugins/access";
@@ -16,7 +16,7 @@ import { GOOGLE_APIS, google, IDP, idp, interceptFetch, PWNED, pwned } from "./f
 import * as app from "./app.ts";
 import { shapes } from "./shapes.ts";
 
-export { Shard, System } from "@freecorps/ember-runtime";
+export { System } from "@freecorps/ember-runtime";
 export { OrgStripeFourAuth, OrgStripeOneAuth } from "./org-stripe.ts";
 export { OrgFrozenFourAuth, OrgFrozenOneAuth, OrgGetterFourAuth, OrgGetterOneAuth, OrgInstanceFourAuth, OrgInstanceOneAuth } from "./org-options.ts";
 
@@ -241,8 +241,23 @@ export class TenantFourAuth extends tenantFour.Auth {
   }
 }
 
-/** Whose Auth shards the app shard's commands go to: the Auth DO above, or the 4 shards (a new `Shard` instance reads it). */
-export const commandsTo: { auth: { commands: typeof auth.commands } } = { auth };
+/**
+ * Whose Auth shards an app shard's commands go to, by the app shard's id; one it does not name has the Auth DO above. A
+ * deployment has one answer, fixed when its module loads, and a `Shard` reads the number of Auth shards once, at its boot.
+ * So the answer is each instance's own (`sendCommandsTo`, `helpers.ts`): an answer for the whole isolate would also be
+ * kept by any other shard that happened to boot meanwhile (`global:main`, called to register a new shard).
+ */
+export type CommandsHost = { commands: typeof auth.commands };
+export const commandsTo = new Map<string, CommandsHost>();
+export class Shard extends EmberShard {
+  constructor(ctx: DurableObjectState, e: ConstructorParameters<typeof EmberShard>[1]) {
+    super(ctx, e);
+    const to = commandsTo.get(ctx.id.toString());
+    // The instance's configuration, which it reads from here on: its boot makes the engine after an `await`.
+    const own = this as unknown as { cfg: { auth: object } };
+    if (to) own.cfg = { ...own.cfg, auth: { ...own.cfg.auth, commands: to.commands } };
+  }
+}
 
 /** #235: the commands' sender, with short waits (`commands.test.ts`). */
 export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMaxMs: 100 };
@@ -250,7 +265,7 @@ export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMa
 // One app Worker serves the N = 1 plugin tests and the Auth shards above (N = 2): their profile rows reach
 // `global:main`'s inbox (#217 c5c), which a deployment's app Worker accepts from its own `emberAuth`'s `appSync`. The
 // N = 1 deliveries are unchanged by it (they never use the inbox).
-const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync!, get commands() { return commandsTo.auth.commands; } }, authCommands: COMMANDS, createEngine });
+const worker = createEmberWorker({ schema: app.schema, functions: { app, users: { sync: app.sync } }, auth: { ...auth, appSync: shardsOutboxAuth.appSync! }, authCommands: COMMANDS, createEngine });
 ember.revoke = (match) => worker.revokeSockets(env as never, SHARD, match);
 
 export default worker;
