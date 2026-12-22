@@ -209,8 +209,10 @@ export const stripeApi = {
     if (url.pathname === "/v1/customers/search") return Response.json({ object: "search_result", data: [], has_more: false, url: url.pathname });
     if (url.pathname === "/v1/customers") return list([...stripeApi.customers.values()]);
     if (request.method === "GET" && url.pathname === "/v1/subscriptions") return list([...stripeApi.subscriptions.values()].filter((s) => s.customer === url.searchParams.get("customer")));
-    if (request.method === "GET" && url.pathname.startsWith("/v1/subscriptions/")) {
+    if (url.pathname.startsWith("/v1/subscriptions/")) {
       const s = stripeApi.subscriptions.get(url.pathname.slice("/v1/subscriptions/".length));
+      // An update: the quantity of the first item (a seat sync).
+      if (s && request.method === "POST") (s.items as { data: { quantity: number }[] }).data[0]!.quantity = Number(form.get("items[0][quantity]"));
       return s ? Response.json(s) : Response.json({ error: { type: "invalid_request_error", message: "No such subscription" } }, { status: 404 });
     }
     if (request.method === "POST" && url.pathname === "/v1/checkout/sessions") {
@@ -221,6 +223,8 @@ export const stripeApi = {
     }
     return Response.json({ error: { type: "invalid_request_error", message: `fake stripe: ${request.method} ${url.pathname}` } }, { status: 404 });
   }) as typeof fetch,
+  /** The quantity of a subscription's first item. */
+  quantity: (id: string) => (stripeApi.subscriptions.get(id)?.items as { data: { quantity: number }[] } | undefined)?.data[0]?.quantity,
   /** A Stripe subscription object as the API returns it. */
   subscription(o: { id: string; customer: string; priceId: string; status: string; cancelAtPeriodEnd?: boolean; metadata?: Record<string, string> }) {
     const now = Math.floor(Date.now() / 1000);
