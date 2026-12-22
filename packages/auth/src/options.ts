@@ -472,8 +472,10 @@ function withRefRegistration(p: BetterAuthPlugin, refAdd: NonNullable<ShardHooks
     },
   };
   // Only the endpoints read `organizationHooks` (a closure over the options): the rest of the plugin object is kept, and
-  // the options' own properties as given (Better Auth reads them per request: a getter stays one).
-  const rebuilt = organization(Object.defineProperties({}, { ...Object.getOwnPropertyDescriptors(o), organizationHooks: { value: hooks, enumerable: true } }) as OrganizationOptions) as unknown as BetterAuthPlugin & { options: unknown };
+  // the options' own properties as given (Better Auth reads them per request: a getter stays one). `organizationHooks` is
+  // a plain property: the Stripe plugin's `init` (organization mode) assigns it, each of its hooks run after the one it
+  // finds here (#488); the object is this Auth DO's own, so the app's plugin never gets them.
+  const rebuilt = organization(Object.defineProperties({}, { ...Object.getOwnPropertyDescriptors(o), organizationHooks: { value: hooks, enumerable: true, writable: true, configurable: true } }) as OrganizationOptions) as unknown as BetterAuthPlugin & { options: unknown };
   return { ...p, endpoints: rebuilt.endpoints, options: rebuilt.options } as unknown as BetterAuthPlugin;
 }
 

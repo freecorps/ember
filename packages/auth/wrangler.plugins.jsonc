@@ -17,10 +17,12 @@
       { "name": "AUTH_TENANT_ONE", "class_name": "TenantOneAuth" },
       { "name": "AUTH_TENANT_FOUR", "class_name": "TenantFourAuth" },
       { "name": "AUTH_TENANT_SERIAL", "class_name": "TenantSerialAuth" },
-      { "name": "AUTH_BEFORE_TENANTS", "class_name": "BeforeTenantsAuth" }
+      { "name": "AUTH_BEFORE_TENANTS", "class_name": "BeforeTenantsAuth" },
+      { "name": "AUTH_ORG_STRIPE_ONE", "class_name": "OrgStripeOneAuth" },
+      { "name": "AUTH_ORG_STRIPE_FOUR", "class_name": "OrgStripeFourAuth" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth", "ShardsOutboxLazyAuth", "ShardsHookAuth"] }, { "tag": "v3", "new_sqlite_classes": ["ShapesAuth"] }, { "tag": "v4", "new_sqlite_classes": ["ShardsCommandsAuth"] }, { "tag": "v5", "new_sqlite_classes": ["TenantOneAuth", "TenantFourAuth", "TenantSerialAuth", "BeforeTenantsAuth"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth", "ShardsOutboxLazyAuth", "ShardsHookAuth"] }, { "tag": "v3", "new_sqlite_classes": ["ShapesAuth"] }, { "tag": "v4", "new_sqlite_classes": ["ShardsCommandsAuth"] }, { "tag": "v5", "new_sqlite_classes": ["TenantOneAuth", "TenantFourAuth", "TenantSerialAuth", "BeforeTenantsAuth"] }, { "tag": "v6", "new_sqlite_classes": ["OrgStripeOneAuth", "OrgStripeFourAuth"] }],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",
     "EMBER_AUTH_URL": "http://localhost:8787",
