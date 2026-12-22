@@ -2,8 +2,8 @@
 
 Status: **accepted; slices 1 and 2 implemented** (`packages/runtime/src/turn-guard.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
 ([`partial-writes-r23.md`](../spikes/remote/partial-writes-r23.md)), both on Cloudflare without Ember, trials in Ember with
-patches that are not in the repository, and R24 ([`turn-guard-r24.md`](../spikes/remote/turn-guard-r24.md)), slice 3's run of Ember on
-Cloudflare. Slice 3 is not complete (§9).
+patches that are not in the repository, and R24 ([`turn-guard-r24.md`](../spikes/remote/turn-guard-r24.md)), and R25
+([`turn-guard-r25.md`](../spikes/remote/turn-guard-r25.md)), slice 3's runs of Ember on Cloudflare. What slice 3 leaves open is in §9.
 
 ## 1. The problem, and the decision
 
@@ -22,6 +22,9 @@ the guard is why is read from the constraint error they ended with.
 **In Ember (R24):** 176 memory kills inside a guarded transaction left no half-written state, and 52 of 60 did with the guard off. The
 driver flagged 9 repeats, so four of the eight cases do not pass by the plan's rule. Eight of the nine are whole states when their stored
 database is read, and one CPU kill is unexplained. The control says nothing about a cut after `setAlarm`: there nothing stays, guard or not.
+
+**R25** measured what R24 did not, and passed its 5 rules: an import with documents (nothing left by 24 of 24 memory kills; 9 of 9 half-written without
+the guard) and a due batch under CPU kills (nothing left by 60 of 60). The state that R24 could not explain did not show again.
 
 **The cost,** measured in Ember on Miniflare. Rows written:
 
@@ -121,6 +124,11 @@ retry can explain, is set to `now` (§9).
 **A boot that finds no alarm** looks for work once, at its first request or socket message, if the isolate has not verified this shard before. It
 covers rows left by a runtime from before this design, and an alarm the platform dropped after its last retry. A cached boot reads
 nothing for it. Not at the boot itself: an alarm's own boot may see no alarm, and setting one there restarts its retries.
+On Cloudflare it worked in 6 of 6 (R25): a job killed on all 7 tries ran once, within 0.3 s of the next request.
+
+**A gap: the cached boot.** The rule takes for granted that a kill ends the isolate. After 8 of 60 CPU kills it did not (R25). If that happens at the
+platform's last try and the next request boots in that isolate, nothing arms, and the shard's due jobs wait for its next commit. Shown on
+Miniflare, where a reset never ends the isolate; not seen on Cloudflare. A cached boot that finds no alarm could look as well, for the reads of one arm. Open.
 
 **What stays open:** a stored alarm in the future, later than the tables need. Nothing in this design leaves one, an older runtime
 could. The next commit of an instance arms from every table, and on a shard with writes the hourly tick does.
@@ -302,8 +310,9 @@ out; the counters of §1; no reopened guard on the commit path.
    slice 1.
 3. **Cloudflare.** Real memory kills in an Ember mutation, a nested one, a scheduled job, a due batch (R21's failed case) and an
    import. The change-record form was never killed in an alarm or nested in R23, so both are here. Then the public text.
-   **Run as R24, not complete.** Open: a job that is always killed, in Ember, and an import with documents (neither was measured); and the
-   admin routes, which answer a refused commit with 500 `internal` where they gave 503.
+   **Run as R24 and R25.** R24 did not pass its own rules in four cases, by faults of its driver, and left three things open: an import with documents, a job that
+   is always killed, and the admin routes' 500, fixed since. R25 measured all three, and passed. **Open:** the one CPU state of R24 that nobody could
+   explain, the cached boot of §2, and the public text, which waits for #505.
 4. **Accept the data,** with the CLI for both ways out.
 5. **The objects with their own `transactionSync`;** the lint's list becomes empty.
 6. **The group limit** and the yield.
@@ -322,7 +331,7 @@ slice 3 checks both on Cloudflare, and that `setAlarm` is rolled back with a kil
 
 **On Cloudflare the spent alarm did not show (R24, without Ember):** after the 7th and last try, 151 to 157 s after the first, `getAlarm()` gave
 `null` in 3 of 3, and an alarm set then fired after 0.33 s. So the case there is a boot that finds no alarm (§2). The 5-minute rule stays as a
-precaution. That Ember's shard then arms and runs the job was not measured.
+precaution. Ember's shard then arms and runs the job (R25, 6 of 6: the last try after 156 to 168 s, `null` each time).
 
 If Cloudflare changes the behaviour, the guard is removed in one file. The transactions of §2 stay.
 
@@ -330,6 +339,6 @@ If Cloudflare changes the behaviour, the guard is removed in one file. The trans
 
 - The cause, and whether it differs by region, date or compatibility date. Slice 3's run is worth repeating when workerd issue
   9102 moves.
-- What a CPU kill of one due batch left in R24: its state was not saved.
+- What a CPU kill of one due batch left in R24: its state was not saved. 60 more in R25 did not show it again.
 - How much memory a decoded document takes against its counted bytes.
 - Whether a kill can fall inside the commit itself. No repeat of R22 or R23 showed it, and neither aimed at it.

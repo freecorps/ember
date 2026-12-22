@@ -211,6 +211,7 @@ that were ended by memory got the exact text.
 
 **The last row is a defect that the guard brings.** The platform does not mark the refused commit as retryable, and the admin routes do not go
 through the function that turns it into a 503. `ember import` tries again after any 5xx, so it is not stopped by it, but the message hides the cause.
+(Fixed since, in aea4c39e; [R25](turn-guard-r25.md) measured the 503. It also measured the import with documents and the job of question 2c.)
 
 A shard answered again 0.36 s after a kill, at the median (0.32 to 0.64 s).
 

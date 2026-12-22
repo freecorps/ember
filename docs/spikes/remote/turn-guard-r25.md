@@ -111,3 +111,50 @@ Whether Cloudflare's isolate lives on after a refused commit is what the report 
 
 **The second full local pass, committed with this plan:** 8 of 8 rules, no invalid repeat. All four planted faults were refused. With the isolate's
 memory cleared, the shard armed at the request and ran its job once, 7 ms after it.
+
+## Results
+
+One run on 2026-12-22, 11:40-12:14 UTC, account `<ACCOUNT_ID>`, Workers `ember-bench-tg-108120-*`, harness and plan of 7a1b7041, the runtime of
+4ea08503. **5 of 5 rules passed; none of the 108 repeats is invalid.** Evidence: [`evidence/turn-guard-r25.json`](evidence/turn-guard-r25.json),
+[`-log.txt`](evidence/turn-guard-r25-log.txt), every saved state in `-states.json.gz`, and
+[`-teardown.txt`](evidence/turn-guard-r25-teardown.txt).
+
+| Rule | Result | |
+|---|---|---|
+| 1. `import` | **pass** | 24 of 24 memory kills inside the transaction left nothing of it, and 8 of 8 after it left all of it. 5 of 5 CPU kills left nothing. Sent again, all 37 batches were whole. 35 of 37 counted. Without the guard, 9 of 9 memory kills were half-written |
+| 1b. Its caller | **pass** | 24 of 24 got the 503, `Retry-After: 1`, `unavailable` and the exact text |
+| 2. The due batch, by CPU | **pass** | 60 of 60 left nothing of the batch, and every row was delivered once. 60 of 60 counted |
+| 3. The job, asked after 330 s | **pass** | 3 of 3 ran once, 243 to 280 ms after the request |
+| 3. The job, asked after 100 s | **pass** | 3 of 3 ran once, 198 to 247 ms after the request |
+
+- **`import`.** Of the 24, 22 ended as `exception` with the violated key. For the other two both tails lost the lines, so they are not
+  counted; their stored state is *absent* too. A kill after the transaction, a CPU kill, and a kill without the guard are all answered 503 "the shard could not be
+  reached: retry", which does not say whether the batch is there. In the first case it is.
+- **The due batch.** All 60 boots found the same picture: no row delivered, the in-flight marker, and the fallback alarm 2 s after the kill. The
+  engine then delivered 2 rows and 1, as designed. **R24's `on/due/last/cpu/1` did not show again, and stays unexplained.** 60 repeats would miss a fault of 1 in
+  20 with a chance of 4.6%, and a rarer one more often.
+- **The job.** The platform tried 7 times in 6 of 6, the last after 156 to 168 s, and then `getAlarm()` gave `null`. The first request made Ember set an
+  alarm. This job no longer killed its shard by then. One that still does is tried 7 more times and is dropped again: no attempt is counted (#505).
+
+### Found: an isolate can outlive a CPU kill
+
+Each kill and boot named its isolate. After a memory kill it was a new one, wherever both lines were read (39 of 39 `import` repeats), and so it was after each of
+the 42 tries of the jobs, of which 9 ended by the CPU limit. **After 8 of the 60 CPU kills of a due batch, the object booted in the same isolate.**
+
+So the gap that the first local pass showed can be reached on Cloudflare. Ember looks for work without an alarm only at a boot in
+an isolate that has not verified the shard. If the kill that ends the platform's last try leaves the isolate alive, and the next request boots there, no alarm is set, and a due job waits
+for the shard's next commit. **No repeat here did that:** in all 6 shards the request reached a new isolate. The first local pass did, in its one shard.
+A fix would let a cached boot without an alarm look too, for the reads of one arm. It is not made here.
+
+### The network
+
+This laptop lost its connection twice. The first time, about 11:43:51, was during the deploy of `late`, before any load: one step tried
+again, and the deploy's own check of that Worker's directory setting was skipped. The second, 12:14:20-12:14:51 (probed every 5 s from
+11:44 on), was after the last repeat and the rules. No repeat was cut.
+
+### Cleanup
+
+Created: 4 Workers with 8 Durable Object namespaces, and the registry database; no queue and no bucket. **The run's own teardown failed,** because the
+second outage came while it asked for a token. `destroy 108120`, run right after, deleted everything by 12:16:53, and the listing of Workers,
+namespaces, queues, buckets and databases shows no `ember-bench-tg-108120-*`. Cloudflare had counted 22,005 rows written when it was asked, 1 minute after the
+last repeat; these figures lag.
