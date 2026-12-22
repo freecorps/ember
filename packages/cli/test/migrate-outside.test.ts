@@ -115,6 +115,8 @@ export const purge = mutation({ args: {}, handler: async (ctx) => { for (const n
     expect(r.outputs["_server/backend/jobs/notes.ts"]).toContain('import { titleOf } from "../../../../shared/title";');
     // All it has is in auth.config.ts.
     expect(r.files.find((f) => f.from === "../backend/auth/options.ts")).toMatchObject({ file: "_server/backend/auth/options.ts", status: "skipped" });
+    // …and nothing is written for it, so it counts no change.
+    expect(r.files.filter((f) => f.status === "skipped").map((f) => f.changes)).toEqual(r.files.filter((f) => f.status === "skipped").map(() => ({})));
     for (const text of Object.values(r.outputs)) expect(text).not.toMatch(/["'](\.\.\/)+convex/);
   });
 

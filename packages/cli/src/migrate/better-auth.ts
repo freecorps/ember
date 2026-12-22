@@ -1462,6 +1462,8 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const literal = page && skipOuter(page);
       const of = (name: string) => ((x) => x && skipOuter(x))(literal && ts.isObjectLiteralExpression(literal) ? propOf(literal, name) : undefined);
       const n = of("numItems");
+      const more = literal && ts.isObjectLiteralExpression(literal) ? this.pageExtra(literal) : undefined;
+      if (more) return `it deletes one page of the rows that match, and the page has ${more}, which may make it smaller; Ember's \`deleteMany\` deletes all of them: read the rows, then delete each by its id`;
       if (n && of("cursor")?.kind !== ts.SyntaxKind.NullKeyword) return "it deletes one page of the rows that match, from a cursor, and Ember's `deleteMany` all of them: read the rows, then delete each by its id";
       if (!n || !ts.isNumericLiteral(n) || Number(n.text) < WHOLE_PAGE) return `it deletes one page of the rows that match (\`numItems\` is ${n ? `\`${norm(n, 30)}\`` : "not in sight"}), and Ember's \`deleteMany\` all of them: read the rows, then delete each by its id`;
     }
@@ -1823,6 +1825,11 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     return names.has("id") || UNIQUE[model]?.every((f) => names.has(f)) ? "" : ". When several rows match, the one it answers may be another than Convex's";
   }
 
+  /** What `paginationOpts` has besides `numItems` and `cursor`: another limit, or a spread that may give either. */
+  private pageExtra(page: ts.ObjectLiteralExpression): string | undefined {
+    const p = page.properties.find((x) => !["numItems", "cursor"].includes(keyOf(x.name) ?? ""));
+    return p && `\`${keyOf(p.name) ?? norm(p, 40)}\``;
+  }
   /** A read in an action → `ctx.authAdmin`; the reason when it cannot be shown to be the same. */
   private actionRead(c: AdapterCall, args: ts.ObjectLiteralExpression, model: string): string | undefined {
     if (!Object.hasOwn(AUTH_READ_MODELS, model)) return `\`ctx.authAdmin\` has no model \`${model}\``;
@@ -1840,7 +1847,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       const page = propOf(args, "paginationOpts");
       const o = page && skipOuter(page);
       const cursor = o && ts.isObjectLiteralExpression(o) ? propOf(o, "cursor") : undefined;
-      items = o && ts.isObjectLiteralExpression(o) && o.properties.length === 2 ? propOf(o, "numItems") : undefined;
+      const more = o && ts.isObjectLiteralExpression(o) ? this.pageExtra(o) : undefined;
+      if (more) return `its page has ${more}, which \`ctx.authAdmin\` has no counterpart for: it takes \`limit\`, \`offset\` and \`sortBy\``;
+      items = o && ts.isObjectLiteralExpression(o) ? propOf(o, "numItems") : undefined;
       if (!cursor || skipOuter(cursor).kind !== ts.SyntaxKind.NullKeyword || !items) return "it pages with a cursor, and `ctx.authAdmin` pages with `offset` and `sortBy`";
       const count = skipOuter(items);
       if (ts.isNumericLiteral(count) && Number(count.text) > 999) return `it reads ${count.text} rows at once, and \`ctx.authAdmin\` answers at most 1000: page through them`;

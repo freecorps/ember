@@ -61,7 +61,7 @@ export function findLocalComponents(src: string, all: string[]): LocalComponent[
 }
 
 /** `export const fn = query(...)` (any builder) in a component module: its kind and line. */
-function exportOf(src: string, file: string, fn: string): { kind: string; line: number } | undefined {
+function exportOf(src: string, file: string, fn: string): { kind: string; line: number; text: string } | undefined {
   const sf = parse(src, file);
   for (const st of sf.statements) {
     if (!ts.isVariableStatement(st) || !st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
@@ -71,7 +71,7 @@ function exportOf(src: string, file: string, fn: string): { kind: string; line: 
       const callee = ts.isCallExpression(init) ? init.expression : undefined;
       const builder = callee && ts.isIdentifier(callee) ? callee.text : callee && ts.isPropertyAccessExpression(callee) ? callee.name.text : undefined;
       const kind = (builder && BUILDERS[builder]) ?? "function";
-      return { kind: builder?.startsWith("internal") ? `internal ${kind}` : kind, line: sf.getLineAndCharacterOfPosition(d.getStart(sf)).line + 1 };
+      return { kind: builder?.startsWith("internal") ? `internal ${kind}` : kind, line: sf.getLineAndCharacterOfPosition(d.getStart(sf)).line + 1, text: d.getText(sf) };
     }
   }
   return undefined;
@@ -109,11 +109,8 @@ function ownFunctions(src: string, c: LocalComponent): string[] {
   return out;
 }
 
-/** What a function of a Better Auth local install touches that has a finding of its own kind. */
-function authKind(src: string, file: string, line: number): "auth-verification-codes" | "auth-provider-token" | undefined {
-  const sf = parse(src, file);
-  const st = sf.statements.find((s) => sf.getLineAndCharacterOfPosition(s.getStart(sf)).line + 1 <= line && sf.getLineAndCharacterOfPosition(s.end).line + 1 >= line);
-  const text = st?.getText(sf) ?? "";
+/** What a function of a Better Auth local install (its declaration's `text`) touches that has a finding of its own kind. */
+function authKind(text: string): "auth-verification-codes" | "auth-provider-token" | undefined {
   if (/["'`]verification["'`]/.test(text)) return "auth-verification-codes";
   return /["'`]account["'`]/.test(text) && /\b(accessToken|refreshToken|idToken)\b/.test(text) ? "auth-provider-token" : undefined;
 }
@@ -156,7 +153,7 @@ export function componentFindings(a: Analysis, src: string, all: string[], comps
             }
             const fn = segs[at]!;
             const beyond = target ? segs.slice(at + 1) : [];
-            const own = file && target ? authKind(src, file, target.line) : undefined;
+            const own = target && authKind(target.text);
             const api = !own && segs.slice(target ? at + 1 : 2).includes("api");
             if (own || api || !target || beyond.length) kind = { severity: "manual", code: own ?? (api ? "auth-api" : "component-call") };
             const what = !target

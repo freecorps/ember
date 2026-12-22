@@ -6,6 +6,7 @@
 
 import ts from "typescript";
 import { keyOf, skipOuter, type Analysis, type Finding } from "./analyze.ts";
+import { reindent } from "./edits.ts";
 
 /** What `convex.config.ts`'s `defineApp(...)` declares. */
 export interface ConvexAppConfig {
@@ -156,7 +157,7 @@ export function emberConfigFile(config: ConvexAppConfig, publicEnv: readonly str
 import { defineApp, v } from "@freecorps/ember-server";
 
 export default defineApp({
-  env: ${config.env!.replace(/\n/g, "\n  ")},
+  env: ${reindent(config.env!, 2)},
 ${list}});
 `;
 }

@@ -244,7 +244,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     const empty = text !== null && !text.trim() && auth.edited(sf) && (!options.inPlace || from !== undefined);
     if (from !== undefined) a.findings.push(outside.review(f, !empty));
     if (empty) {
-      files.push({ file: f, status: "skipped", changes: Object.fromEntries(rw.counts), note: "only Better Auth's setup: it is in ember/auth.config.ts now", ...(from ? { from } : {}) });
+      files.push({ file: f, status: "skipped", changes: {}, note: "only Better Auth's setup: it is in ember/auth.config.ts now", ...(from ? { from } : {}) });
       continue;
     }
     // (A copy has to be written, and an import that only changed its path is a change.)

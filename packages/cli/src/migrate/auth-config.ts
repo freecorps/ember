@@ -13,7 +13,7 @@ import { posix } from "node:path";
 import ts from "typescript";
 import type { AuthTodoAdds } from "@freecorps/ember-auth";
 import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
-import { Edits } from "./edits.ts";
+import { Edits, reindent } from "./edits.ts";
 
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
 const CONVEX = /^convex(-helpers|-test)?(\/|$)/;
@@ -864,7 +864,7 @@ export class AuthConfigWriter {
     if (!factory) out.push(`export default defineAuth(${body});`);
     else {
       const env = [...decls, body].some((t) => /(^|[^.\w$])env(?![\w$:])/.test(t)) ? "authEnv" : "env";
-      const pad = (s: string) => s.replace(/\n(?=[^\n])/g, "\n  ");
+      const pad = (s: string) => reindent(s, 2);
       out.push(`export default defineAuth((${this.usesEnv || moduleEnv ? env : ""}) => {`, ...(moduleEnv ? this.populated(env) : []), ...(this.usesEnv ? [`  const ${this.vars} = ${env} as Record<string, string | undefined>;`] : []), ...decls.map((d) => `  ${pad(d)}`), ...closed.map((c) => `  ${c}`), `  return ${pad(body)};`, "});");
     }
     return `${out.join("\n")}\n`;
@@ -893,6 +893,6 @@ export class AuthConfigWriter {
     return /^[ \t]*/.exec(text.slice(line))![0].length;
   }
   private dedent(text: string, by: number): string {
-    return text.includes("`") && /`[^`]*\n[^`]*`/.test(text) ? text : text.replace(new RegExp(`\\n[ \\t]{0,${by}}`, "g"), "\n");
+    return reindent(text, -by);
   }
 }

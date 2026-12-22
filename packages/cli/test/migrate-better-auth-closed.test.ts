@@ -50,6 +50,31 @@ describe("options on the way to betterAuth()", () => {
     }
   });
 
+  it("a value over several lines keeps each one, in the options and in a constant", async () => {
+    const KEY = "-----BEGIN KEY-----\n    four\n\n\ttab\nnone\n-----END KEY-----";
+    const MAIL = "<p>\n  Hi x\n    <b>there</b>\n</p>";
+    const body = (key: string) => `{
+    const mail = (name: string) => \`${MAIL.replace("x", "${[\n      name,\n    ].join()}")}\`;
+    return {
+      database: authComponent.adapter(ctx),
+      appName: \`${KEY}\`,
+      advanced: { cookiePrefix: ${key}, cookies: { a: { name: mail("x") }, b: { name: "b\\
+      b" } } },
+      plugins: [convex()],
+    };
+  }`;
+    const r = factory(body("KEY"), undefined, `const KEY = \`${KEY}\`;\n`);
+    expect(manual(r, "auth-config")).toEqual([]);
+    // Moved into the function, with the code around them (a template's `${…}` too) at its new indentation.
+    expect(config(r)).toContain("\n  const KEY = `-----BEGIN KEY-----\n    four\n");
+    expect(config(r)).toContain("\n    appName: `-----BEGIN KEY-----\n    four\n");
+    const o = await load(config(r));
+    expect(o).toMatchObject({ appName: KEY, advanced: { cookiePrefix: KEY, cookies: { a: { name: MAIL }, b: { name: "b      b" } } } });
+    // Without a function around it (nothing to carry), nothing moves right.
+    const plain = await load(config(app("", { plugins: "", options: `appName: \`${KEY}\`,` })));
+    expect(plain.appName).toBe(KEY);
+  });
+
   it("anything else that may change them closes the config, with a manual item each", async () => {
     const cases: Array<[MigrateResult, RegExp]> = [
       [factory(`{ const options = ${LITERAL.slice(1, -1)}; options.emailAndPassword.disableSignUp = true; return options; }`), /disableSignUp = true/],

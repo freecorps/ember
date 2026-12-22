@@ -287,6 +287,9 @@ describe("what runs with a write", () => {
     left(many(", paginationOpts: { cursor: null, numItems: 5 }"), /one page of the rows that match \(`numItems` is `5`\).*read the rows, then delete each by its id/);
     left(many(", paginationOpts: { cursor: null, numItems: Number(args.b) }"), /one page of the rows/);
     left(many(", paginationOpts: { cursor: args.b, numItems: 100 }"), /one page of the rows that match, from a cursor/);
+    // Another limit, or a spread that may give a smaller `numItems`: not known to be every row.
+    left(many(", paginationOpts: { cursor: null, numItems: 100, maximumRowsRead: 5 }"), /the page has `maximumRowsRead`, which may make it smaller/);
+    left(many(", paginationOpts: { cursor: null, numItems: 100, ...{ numItems: 5 } }"), /the page has `\.\.\.\{ numItems: 5 \}`, which may make it smaller/);
     expect(converted(inMutation(`await ${DROP};`), "authCommands(")).toContain("`NotFound`");
   });
   it("a delete says what Better Auth deletes with the row", () => {
