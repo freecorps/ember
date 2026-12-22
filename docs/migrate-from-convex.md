@@ -112,6 +112,8 @@ An index has one `.due()`, so a second sweep over it gets a copy of the index. C
 
 An app that uses `@convex-dev/better-auth` (#238), packaged (`app.use(betterAuth)`) or as a "local install" (its own component folder with `convex.config.ts`, `schema.ts`, `adapter.ts`, `auth.ts`), is converted to Ember's own Better Auth. Code: `migrate/better-auth.ts` (the rules), `auth-config.ts` (the options), `auth-compat.ts` (the generated helpers); tests: `packages/cli/test/migrate-better-auth.test.ts` over `test/fixtures/convex-better-auth`, and `migrate-better-auth-closed.test.ts`.
 
+The name the component is installed as (`app.use(betterAuth, { name })`) is read from a literal, a constant of `convex.config.ts` or a shorthand. One that is not in that file is a manual item (`convex-config`) and is not guessed: only the `components.<name>` given to `createClient` is converted then.
+
 **The rule for what does not convert.** Something access depends on that the codemod cannot carry over makes the converted app **fail closed**, and is a manual item: never dropped with a note, weakened, or left to a type error, since an app can be deployed past those.
 
 Generated files, yours to edit:

@@ -5,7 +5,7 @@
 // review finding for each: a secret read by a query reaches clients, and belongs in an action.
 
 import ts from "typescript";
-import type { Analysis, Finding } from "./analyze.ts";
+import { keyOf, skipOuter, type Analysis, type Finding } from "./analyze.ts";
 
 /** What `convex.config.ts`'s `defineApp(...)` declares. */
 export interface ConvexAppConfig {
@@ -19,8 +19,8 @@ export interface ConvexAppConfig {
   foreign: string[];
   /** `app.use(...)` calls: Convex components, which still need a person. */
   uses: number;
-  /** Of those, the ones whose argument is imported: the module, and the name they are installed as. */
-  installed: Array<{ module: string; name: string }>;
+  /** Of those, the ones whose argument is imported: the module, and the name given in `use` ("": none; null: one that cannot be read here). */
+  installed: Array<{ module: string; name: string | null; line: number }>;
   /**
    * `defineApp` may declare an `env` this reader cannot carry over (Prunae, #471): `env` given as a variable, a
    * shorthand or a computed value, a spread in its argument, or an argument that is not an object literal. A person
@@ -34,17 +34,23 @@ export function readConvexAppConfig(fileName: string, text: string): ConvexAppCo
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
   const out: ConvexAppConfig = { env: null, names: [], line: 1, foreign: [], uses: 0, installed: [], unreadEnv: false };
   const imports = new Map<string, string>();
-  for (const st of sf.statements) if (ts.isImportDeclaration(st) && st.importClause?.name) imports.set(st.importClause.name.text, (st.moduleSpecifier as ts.StringLiteral).text);
+  for (const st of sf.statements) {
+    if (!ts.isImportDeclaration(st) || !st.importClause) continue;
+    const module = (st.moduleSpecifier as ts.StringLiteral).text;
+    const { name, namedBindings } = st.importClause;
+    if (name) imports.set(name.text, module);
+    if (namedBindings && ts.isNamedImports(namedBindings)) for (const s of namedBindings.elements) if (s.propertyName?.text === "default") imports.set(s.name.text, module);
+  }
+  const line = (n: ts.Node) => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+  const held = constants(sf);
   const visit = (n: ts.Node): void => {
     if (ts.isCallExpression(n)) {
       const callee = n.expression;
       if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") {
         out.uses++;
-        const local = n.arguments[0] && ts.isIdentifier(n.arguments[0]) ? n.arguments[0].text : undefined;
-        const module = local && imports.get(local);
-        const opts = n.arguments[1];
-        const named = opts && ts.isObjectLiteralExpression(opts) ? opts.properties.find((p) => p.name?.getText(sf) === "name") : undefined;
-        if (module) out.installed.push({ module, name: named && ts.isPropertyAssignment(named) && ts.isStringLiteralLike(named.initializer) ? named.initializer.text : "" });
+        const component = n.arguments[0] && held(n.arguments[0]);
+        const module = component && ts.isIdentifier(component) ? imports.get(component.text) : undefined;
+        if (module) out.installed.push({ module, name: installedName(n.arguments[1], held), line: line(n) });
       }
       if (ts.isIdentifier(callee) && callee.text === "defineApp" && out.env === null) {
         const arg = n.arguments[0];
@@ -80,6 +86,52 @@ export function readConvexAppConfig(fileName: string, text: string): ConvexAppCo
   };
   visit(sf);
   return out;
+}
+
+/** What an expression holds, through the file's own constants: the expression itself where it is not one of them. */
+function constants(sf: ts.SourceFile): (e: ts.Expression) => ts.Expression {
+  const made = new Map<string, ts.Expression | null>();
+  /** Names used for more than their value (`opts.name = "x"`, `fill(opts)`): what they hold may change. */
+  const touched = new Set<string>();
+  const visit = (n: ts.Node): void => {
+    if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n)) && ts.isIdentifier(n.name)) {
+      const init = ts.isVariableDeclaration(n) && n.parent.flags & ts.NodeFlags.Const ? n.initializer : undefined;
+      made.set(n.name.text, init && !made.has(n.name.text) ? init : null);
+    } else if (ts.isIdentifier(n)) {
+      const p = n.parent;
+      const given = ts.isCallExpression(p) && p.arguments.includes(n) && ts.isPropertyAccessExpression(p.expression) && p.expression.name.text === "use";
+      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p) || ts.isCallExpression(p)) && !given) touched.add(n.text);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return (e) => {
+    let x = skipOuter(e);
+    for (let i = 0; i < 10 && ts.isIdentifier(x); i++) {
+      const init = made.get(x.text);
+      if (!init) break;
+      const value = skipOuter(init);
+      if (ts.isObjectLiteralExpression(value) && touched.has(x.text)) break;
+      x = value;
+    }
+    return x;
+  };
+}
+
+/** The `name` of `app.use(component, { name })`: "" when there is none, null when it cannot be read. */
+function installedName(options: ts.Expression | undefined, held: (e: ts.Expression) => ts.Expression): string | null {
+  if (!options) return "";
+  const o = held(options);
+  if (!ts.isObjectLiteralExpression(o)) return null;
+  // The last one wins, and a spread or a computed key may be it.
+  for (const p of [...o.properties].reverse()) {
+    const key = keyOf(p.name);
+    if (key === undefined) return null;
+    if (key !== "name") continue;
+    const value = ts.isPropertyAssignment(p) ? held(p.initializer) : ts.isShorthandPropertyAssignment(p) ? held(p.name) : undefined;
+    return value && ts.isStringLiteralLike(value) ? value.text : null;
+  }
+  return "";
 }
 
 /** `ember.config.ts` for the `env` of a Convex `defineApp`; `publicEnv`: the vars queries or mutations read. */

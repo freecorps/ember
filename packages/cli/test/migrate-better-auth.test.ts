@@ -506,3 +506,53 @@ export const g = mutation({ args: {}, handler: async (ctx) => { await ctx.runMut
     for (const d of v.diagnostics) expect(lines[Number(/^a\.ts:(\d+)/.exec(d)?.[1]) - 1] ?? d, d).toMatch(/getAuth|codes\.put/);
   }, 60_000);
 });
+
+describe("the name Better Auth's component is installed as", () => {
+  const use = (args: string, before = "", from = "@convex-dev/better-auth/convex.config") => `import { defineApp } from "convex/server";\nimport betterAuth from "${from}";\n${before}const app = defineApp();\napp.use(${args});\nexport default app;\n`;
+  const code = `import { action } from "./_generated/server";\nimport { components } from "./_generated/api";\nexport const f = action({ args: {}, handler: async (ctx) => await ctx.runQuery(components.login.adapter.findOne, { model: "user", where: [{ field: "email", value: "a" }] }) });\n`;
+  const LOCAL = { "ba/convex.config.ts": 'import { defineComponent } from "convex/server";\nexport default defineComponent("betterAuth");\n', "ba/adapter.ts": 'import { createApi } from "@convex-dev/better-auth";\nexport const x = createApi;\n' };
+  // No `createClient` says it, so convex.config.ts alone does.
+  const run = (config: string, more: Record<string, string> = {}) => snippet({ "convex.config.ts": config, "a.ts": code, ...more });
+  const FORMS: Array<[name: string, args: string, before: string]> = [
+    ["a literal", 'betterAuth, { name: "login" }', ""],
+    ["a quoted key", 'betterAuth, { "name": "login" }', ""],
+    ["a computed literal key", 'betterAuth, { ["name"]: `login` }', ""],
+    ["a constant", "betterAuth, { name: LOGIN }", 'const LOGIN = "login" as const;\n'],
+    ["a shorthand", "betterAuth, { name }", 'const name = "login";\n'],
+    ["constant options", "betterAuth, options", 'const options = { "name": "login" };\n'],
+    ["a constant component", 'auth, { name: "login" }', "const auth = betterAuth;\n"],
+    ["the last of two", 'betterAuth, { ...other, name: "login" }', "const other = {};\n"],
+  ];
+  it.each(FORMS)("%s is read", (_, args, before) => {
+    for (const r of [run(use(args, before)), run(use(args, before, "./ba/convex.config"), LOCAL)]) {
+      expect(r.outputs["a.ts"]).toContain("authFindOne(ctx, \"user\"");
+      expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    }
+  });
+  it.each([
+    ["an imported constant", "betterAuth, { name: LOGIN }", 'import { LOGIN } from "./names";\n'],
+    ["a variable that may change", "betterAuth, { name: login }", 'let login = "login";\n'],
+    ["options that change", "betterAuth, options", 'const options = { name: "betterAuth" };\noptions.name = "login";\n'],
+    ["a call", 'betterAuth, { name: ["lo", "gin"].join("") }', ""],
+    ["a spread after it", 'betterAuth, { name: "betterAuth", ...other }', 'const other = { name: "login" };\n'],
+  ])("negative: %s is a manual item, and no name is guessed", (_, args, before) => {
+    const inConfig = (r: MigrateResult) => r.findings.filter((f) => f.file === "convex.config.ts" && f.severity === "manual" && /is not a literal in this file/.test(f.message));
+    const guess = { "a.ts": code.replace("components.login", "components.betterAuth") };
+    for (const r of [run(use(args, before)), run(use(args, before), guess), run(use(args, before, "./ba/convex.config"), LOCAL), run(use(args, before, "./ba/convex.config"), { ...LOCAL, ...guess })]) {
+      expect(inConfig(r)).toHaveLength(1);
+      expect(r.outputs["a.ts"] ?? "").not.toContain("authFindOne");
+    }
+    // What `createClient` is given still says it.
+    const client = snippet({ "convex.config.ts": use(args, before), "auth.ts": setup().replace("components.betterAuth", "components.login"), "a.ts": code });
+    expect(inConfig(client)).toHaveLength(1);
+    expect(client.outputs["a.ts"]).toContain("authFindOne(ctx, \"user\"");
+  });
+
+  it("other quoted keys: the options' `database`, a binding of `clientApi`, a trigger's model, a handler", () => {
+    const auth = setup({ more: 'export const { "getAuthUser": me } = authComponent.clientApi();\n' }).replace("database:", '"database":');
+    const r = snippet({ "convex.config.ts": CONFIG, "auth.ts": auth, "a.ts": code.replace("login", "betterAuth").replace("handler:", '"handler":').replace('action({ args: {}', 'query({ "args": {}').replace("import { action }", "import { query }").replaceAll("email", "id") });
+    expect(r.outputs["auth.config.ts"]).toContain("emailAndPassword: { enabled: true }");
+    expect(r.outputs["auth.ts"]).toMatch(/export const me = query\(/);
+    expect(r.outputs["a.ts"]).toMatch(/"handler": \(ctx\) => authCopyFindOne\(ctx, "user"/);
+  });
+});

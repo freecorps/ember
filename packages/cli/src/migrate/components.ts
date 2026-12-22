@@ -9,6 +9,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import type { Analysis, Finding } from "./analyze.ts";
 import { BUILDERS } from "./apis.ts";
+import { readConvexAppConfig } from "./env.ts";
 
 export interface LocalComponent {
   /** The folder, relative to the functions directory (`counter`, `components/rate`). */
@@ -17,6 +18,8 @@ export interface LocalComponent {
   config: string;
   /** The name the app reaches it by (`components.<name>`). */
   name: string;
+  /** The root config gives it a name that is not a literal there: `name` is the one it would have without. */
+  unreadName: boolean;
   /** Its files (relative to the functions directory). */
   files: string[];
 }
@@ -37,27 +40,12 @@ export function findLocalComponents(src: string, all: string[]): LocalComponent[
     .sort((a, b) => a.length - b.length);
   const outer = dirs.filter((d, i) => !dirs.slice(0, i).some((o) => d.startsWith(`${o}/`)));
   if (!outer.length) return [];
-  const renamed = new Map<string, string>();
+  const renamed = new Map<string, string | null>();
   const root = all.find((f) => CONFIG.test(f) && !f.includes("/"));
   if (root) {
-    const sf = parse(src, root);
-    const imports = new Map<string, string>();
-    for (const st of sf.statements) {
-      if (ts.isImportDeclaration(st) && st.importClause?.name) imports.set(st.importClause.name.text, (st.moduleSpecifier as ts.StringLiteral).text);
+    for (const c of readConvexAppConfig(root, readFileSync(join(src, root), "utf8")).installed) {
+      if (c.name !== "") renamed.set(c.module.replace(/^\.\//, "").replace(/\/convex\.config(\.(ts|js))?$/, ""), c.name);
     }
-    const visit = (n: ts.Node): void => {
-      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "use" && n.arguments[0] && ts.isIdentifier(n.arguments[0])) {
-        const m = imports.get(n.arguments[0].text)?.replace(/^\.\//, "").replace(/\/convex\.config(\.(ts|js))?$/, "");
-        const opts = n.arguments[1];
-        if (m && opts && ts.isObjectLiteralExpression(opts)) {
-          for (const p of opts.properties) {
-            if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "name" && ts.isStringLiteralLike(p.initializer)) renamed.set(m, p.initializer.text);
-          }
-        }
-      }
-      ts.forEachChild(n, visit);
-    };
-    visit(sf);
   }
   return outer.map((dir) => {
     const config = all.find((f) => CONFIG.test(f) && dirOf(f) === dir)!;
@@ -67,8 +55,8 @@ export function findLocalComponents(src: string, all: string[]): LocalComponent[
       ts.forEachChild(n, visit);
     };
     visit(parse(src, config));
-    const name = renamed.get(dir) ?? declared ?? dir.slice(dir.lastIndexOf("/") + 1);
-    return { dir, config, name, files: all.filter((f) => f.startsWith(`${dir}/`)) };
+    const name = renamed.get(dir) || declared || dir.slice(dir.lastIndexOf("/") + 1);
+    return { dir, config, name, unreadName: renamed.get(dir) === null, files: all.filter((f) => f.startsWith(`${dir}/`)) };
   });
 }
 

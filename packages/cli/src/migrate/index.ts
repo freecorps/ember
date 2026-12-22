@@ -7,7 +7,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
-import { Analysis, type Finding } from "./analyze.ts";
+import { Analysis, keyOf, type Finding } from "./analyze.ts";
 import { compatFile, NOT_CONVERTED_FILE } from "./auth-compat.ts";
 import { BETTER_AUTH_PKG } from "./auth-config.ts";
 import { BetterAuth, promotedFiles } from "./better-auth.ts";
@@ -138,6 +138,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const manualConfig = new Set<string>();
   /** Better Auth's component (better-auth.ts): the names convex.config.ts installs it as. */
   const authNames: string[] = [];
+  const unreadNames: Finding[] = [];
   const authDirs = new Map(components.map((c) => [`./${c.dir}/convex.config`, c]));
   for (const f of all) {
     if (inComponent.has(f)) continue;
@@ -148,7 +149,12 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       const config = readConvexAppConfig(f, readFileSync(join(src, f), "utf8"));
       const isAuth = (m: string) => BETTER_AUTH_PKG.test(m) || !!authDirs.get(m.replace(/\.(ts|js)$/, ""))?.files.some((x) => CODE.test(x) && read(x).includes("@convex-dev/better-auth"));
       const auth = config.installed.filter((c) => isAuth(c.module));
-      for (const c of auth) authNames.push(c.name || (BETTER_AUTH_PKG.test(c.module) ? "betterAuth" : authDirs.get(c.module.replace(/\.(ts|js)$/, ""))!.name));
+      for (const c of config.installed) {
+        const local = authDirs.get(c.module.replace(/\.(ts|js)$/, ""));
+        if (c.name === null && (local || isAuth(c.module))) unreadNames.push({ file: f, line: c.line, severity: "manual", code: "convex-config", message: `the name \`${local ? local.dir : "@convex-dev/better-auth"}\` is installed as is not a literal in this file (\`app.use(…, { name })\`), so which \`components.<name>\` ${local && !isAuth(c.module) ? "is it" : "is Better Auth's component"} is not known here, and ${local && !isAuth(c.module) ? "its uses are not listed" : "only the name given to `createClient` is converted: any other use of it is left as it was"}. Write the name out and run the codemod again` });
+      }
+      // (A name that is not read is not guessed: `createClient(components.x)` may still say it.)
+      for (const c of auth) if (c.name !== null) authNames.push(c.name || (BETTER_AUTH_PKG.test(c.module) ? "betterAuth" : authDirs.get(c.module.replace(/\.(ts|js)$/, ""))!.name));
       const uses = config.uses - auth.length;
       const hasEmberConfig = all.some((x) => /^ember\.config\.(ts|js|mts)$/.test(x));
       if (config.env !== null && !hasEmberConfig && !config.unreadEnv) appEnv = { file: f, config };
@@ -180,6 +186,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     auth.prepare();
   }
   a.run();
+  a.findings.push(...unreadNames);
   auth.plan();
 
   const errorsModule = free("errors");
@@ -317,7 +324,7 @@ function onlyBetterAuth(text: string): boolean {
   const sf = ts.createSourceFile("auth.config.ts", text, ts.ScriptTarget.ES2022, true);
   let list: ts.ArrayLiteralExpression | undefined;
   const visit = (n: ts.Node): void => {
-    if (ts.isPropertyAssignment(n) && n.name.getText(sf) === "providers" && ts.isArrayLiteralExpression(n.initializer)) list ??= n.initializer;
+    if (ts.isPropertyAssignment(n) && keyOf(n.name) === "providers" && ts.isArrayLiteralExpression(n.initializer)) list ??= n.initializer;
     ts.forEachChild(n, visit);
   };
   visit(sf);

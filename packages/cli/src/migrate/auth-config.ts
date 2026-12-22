@@ -10,7 +10,7 @@
 
 import { posix } from "node:path";
 import ts from "typescript";
-import { isAsync, isFnNode, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { Edits } from "./edits.ts";
 
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
@@ -65,7 +65,7 @@ const OWNED: Record<string, string> = {
  */
 export const EMBER_PLUGINS = /^(better-auth\/plugins(\/[a-z-]+)?|@better-auth\/api-key)$/;
 
-export const nameOf = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) ? p.name.text : undefined);
+export const nameOf = (p: ts.ObjectLiteralElementLike): string | undefined => keyOf(p.name);
 
 /** Where an app module's file is: `./lib/x` from `auth.ts` → the file of `files` it names. */
 export function resolveModule(files: ReadonlySet<string>, from: string, spec: string): string | undefined {

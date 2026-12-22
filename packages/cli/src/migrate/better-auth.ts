@@ -24,7 +24,7 @@
 import { posix } from "node:path";
 import type { AuthAdminReadModelName, AuthCommandModelName } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isFnNode, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
+import { isFnNode, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
 import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, plainModule, resolveModule, type AuthConfigResult } from "./auth-config.ts";
 import { PROVIDER_TOKEN_TARGET, VERIFICATION_TARGET, type AuthComponent, type LocalComponent } from "./components.ts";
@@ -139,7 +139,7 @@ export function promotedFiles(components: readonly LocalComponent[], read: (f: s
 
 const propOf = (o: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined => {
   for (const p of o.properties) {
-    if (ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === name) return p.initializer;
+    if (ts.isPropertyAssignment(p) && nameOf(p) === name) return p.initializer;
     if (ts.isShorthandPropertyAssignment(p) && p.name.text === name) return p.name;
   }
   return undefined;
@@ -203,7 +203,8 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     this.app = new Set(this.sources.map((sf) => a.rel(sf.fileName)));
     for (const n of packaged) this.names.add(n);
     this.local = components.find((c) => isBetterAuth(c, read));
-    if (this.local) this.names.add(this.local.name);
+    // (A name that cannot be read has its own finding; `createClient(components.x)` may still say it.)
+    if (this.local && !this.local.unreadName) this.names.add(this.local.name);
     for (const sf of this.sources) if (sf.text.includes("better-auth")) this.detect(sf);
   }
 
@@ -249,7 +250,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     for (const sf of this.sources) {
       if (!sf.text.includes("adapter")) continue;
       const visit = (n: ts.Node): void => {
-        if (ts.isPropertyAssignment(n) && n.name.getText() === "database" && this.clientMethod(skipOuter(n.initializer)) === "adapter") {
+        if (ts.isPropertyAssignment(n) && nameOf(n) === "database" && this.clientMethod(skipOuter(n.initializer)) === "adapter") {
           const fn = this.topFunction(n);
           if (fn) this.own.add(fn);
           if (this.options) this.otherOptions.push(n.parent);
@@ -445,9 +446,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
     const keys: string[] = [];
     let d: ts.Node | undefined = this.a.declOf(x);
     while (d && ts.isBindingElement(d)) {
-      const key = d.propertyName ?? d.name;
-      if (d.dotDotDotToken || d.initializer || !ts.isObjectBindingPattern(d.parent) || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return undefined;
-      keys.unshift(key.text);
+      const key = keyOf(d.propertyName ?? d.name);
+      if (d.dotDotDotToken || d.initializer || !ts.isObjectBindingPattern(d.parent) || key === undefined) return undefined;
+      keys.unshift(key);
       d = d.parent.parent;
     }
     if (!d || !ts.isVariableDeclaration(d) || !d.initializer || !this.a.inProject(d) || !ts.isVariableDeclarationList(d.parent) || !(d.parent.flags & ts.NodeFlags.Const)) return undefined;
@@ -780,7 +781,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       }
       if (call && stmt && ts.isVariableStatement(stmt) && (method === "clientApi" || method === "triggersApi")) {
         const pattern = (call.parent as ts.VariableDeclaration).name;
-        const names = ts.isObjectBindingPattern(pattern) ? pattern.elements.map((el) => ({ from: (el.propertyName ?? el.name).getText(), to: el.name.getText() })) : undefined;
+        const names = ts.isObjectBindingPattern(pattern) ? pattern.elements.map((el) => ({ from: keyOf(el.propertyName ?? el.name), to: el.name.getText() })) : undefined;
         if (names && method === "triggersApi") {
           this.edit(stmt, (rw) => rw.deleteLine(stmt));
           continue;
@@ -867,7 +868,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
       return;
     }
     for (const p of inline.properties) {
-      const model = p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : undefined;
+      const model = nameOf(p);
       if (!model) {
         this.find(p, "manual", "auth-trigger", `\`${norm(p, 40)}\`: the model of these triggers is not a literal name; port them by hand`);
         continue;

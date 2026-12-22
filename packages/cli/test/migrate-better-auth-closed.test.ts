@@ -35,8 +35,12 @@ export const createAuth = (ctx: GenericCtx<DataModel>) => ${create};
 const LITERAL = "({ database: authComponent.adapter(ctx), emailAndPassword: { enabled: true }, plugins: [organization(), convex()] })";
 /** Runs a generated auth.config.ts that imports only ember-auth. */
 let n = 0;
-async function load(text: string, env: Record<string, string> = {}): Promise<EmberAuthConfig> {
+async function load(text: string, env: Record<string, string> = {}, more: Record<string, string> = {}): Promise<EmberAuthConfig> {
   const dir = project(`load${n++}`);
+  for (const [f, content] of Object.entries(more)) {
+    mkdirSync(join(dir, f, ".."), { recursive: true });
+    writeFileSync(join(dir, f), content);
+  }
   writeFileSync(join(dir, "auth.config.ts"), text);
   const mod = (await import(pathToFileURL(join(dir, "auth.config.ts")).href)) as { default: EmberAuthConfig };
   expect(isEmberAuthConfig(mod.default)).toBe(true);
@@ -157,6 +161,23 @@ describe("options on the way to betterAuth()", () => {
     const cookie = factory(LITERAL.replace("plugins:", "session: { expiresIn: 60, cookieCache: { enabled: true, maxAge: 300 } }, plugins:"));
     expect((await load(config(cookie))).session).toEqual({ expiresIn: 60 });
     expect(cookie.findings.find((f) => f.message.includes("session.cookieCache"))!.severity).toBe("info");
+  });
+
+  it("the token's lifetime, and an option, from another module: namespace, default and renamed imports", async () => {
+    const LIB = "export const TTL = 1800;\nexport const origins = [\"https://a.test\"];\nexport default { ttl: 1800, origins };\n";
+    for (const [imports, ttl, origins] of [
+      ['import * as limits from "./lib/limits";\n', "limits.TTL", "limits.origins"],
+      ['import limits from "./lib/limits";\n', "limits.ttl", "limits.origins"],
+      ['import { TTL as seconds, origins as from } from "./lib/limits";\n', "seconds", "from"],
+      // One module, imported in every way at once.
+      ['import limits, { TTL as seconds } from "./lib/limits";\nimport * as all from "./lib/limits";\n', "seconds", "[...limits.origins, ...all.origins].slice(1)"],
+    ] as const) {
+      const options = LITERAL.replace("convex()", `convex({ jwtExpirationSeconds: ${ttl} })`).replace("plugins:", `trustedOrigins: ${origins}, plugins:`);
+      const r = snippet({ "convex.config.ts": CONFIG, "lib/limits.ts": LIB, "auth.ts": setup().replace("export const authComponent", `${imports}export const authComponent`).replace(/betterAuth\(\{[\s\S]*\}\);/, `betterAuth(${options});`) });
+      expect(manual(r, "auth-config"), imports).toEqual([]);
+      const made = await load(config(r), {}, { "lib/limits.ts": r.outputs["lib/limits.ts"] ?? LIB });
+      expect(made, imports).toMatchObject({ ember: { jwtTtl: "1800s" }, trustedOrigins: ["https://a.test"] });
+    }
   });
 
   it("the environment, however it is read; Convex's own variables throw", async () => {

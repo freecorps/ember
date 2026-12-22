@@ -4,7 +4,7 @@
 
 import ts from "typescript";
 import { EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, keyOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -304,12 +304,13 @@ export class FileRewriter {
   }
   /** For `handler: (ctx, { fileId }) =>`, the text of `args: { fileId: v.id("_storage") }`. */
   private argValidatorText(d: ts.BindingElement): string | undefined {
-    const name = (d.propertyName ?? d.name).getText();
+    const name = keyOf(d.propertyName ?? d.name);
+    if (name === undefined) return undefined;
     for (let p: ts.Node | undefined = d; p; p = p.parent) {
       if (ts.isObjectLiteralExpression(p)) {
         for (const prop of p.properties) {
-          if (ts.isPropertyAssignment(prop) && prop.name.getText() === "args" && ts.isObjectLiteralExpression(prop.initializer)) {
-            const f = prop.initializer.properties.find((q) => q.name?.getText() === name);
+          if (ts.isPropertyAssignment(prop) && keyOf(prop.name) === "args" && ts.isObjectLiteralExpression(prop.initializer)) {
+            const f = prop.initializer.properties.find((q) => keyOf(q.name) === name);
             if (f) return f.getText();
           }
         }
@@ -393,8 +394,8 @@ export class FileRewriter {
     if (!sched || !ts.isObjectLiteralExpression(sched)) return;
     const sf = this.sf;
     for (const p of sched.properties) {
-      if (!ts.isPropertyAssignment(p) || !ts.isIdentifier(p.name)) continue;
-      const key = p.name.text;
+      if (!ts.isPropertyAssignment(p)) continue;
+      const key = keyOf(p.name);
       if (key === "hourUTC" || key === "minuteUTC") {
         this.e.replace(p.name.getStart(sf), p.name.end, key === "hourUTC" ? "hour" : "minute");
         this.count(`crons ${key} → ${key.replace("UTC", "")}`);
@@ -439,8 +440,8 @@ export class FileRewriter {
       return;
     }
     if (ts.isObjectLiteralExpression(m)) {
-      const input = m.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "input");
-      if (input && m.properties.every((p) => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && ["args", "input"].includes(p.name.text))) {
+      const input = m.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && keyOf(p.name) === "input");
+      if (input && m.properties.every((p) => ts.isPropertyAssignment(p) && ["args", "input"].includes(keyOf(p.name) ?? ""))) {
         this.e.delete(n.getStart(sf), base.getStart(sf));
         this.e.replace(base.end, m.getStart(sf), ".use(");
         this.e.replace(input.getStart(sf), input.initializer.getStart(sf), isAction ? "handler: async (ctx, args) => ({ ctx: (await (" : "handler: (ctx, args) => ({ ctx: (");
@@ -736,7 +737,7 @@ export function codeOf(arg: ts.Expression): { code: string; raw: string } | unde
   if (ts.isStringLiteralLike(a)) raw = a.text;
   else if (ts.isObjectLiteralExpression(a)) {
     for (const p of a.properties) {
-      if (ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === "code" && ts.isStringLiteralLike(p.initializer)) raw = p.initializer.text;
+      if (ts.isPropertyAssignment(p) && keyOf(p.name) === "code" && ts.isStringLiteralLike(p.initializer)) raw = p.initializer.text;
     }
   }
   if (raw === undefined || !CODE_LIKE.test(raw)) return undefined;

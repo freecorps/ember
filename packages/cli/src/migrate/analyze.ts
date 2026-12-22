@@ -227,7 +227,12 @@ function isAlgo(e: ts.Expression | undefined, name: string): boolean {
   const p = x.properties[0]!;
   return ts.isPropertyAssignment(p) && propName(p) === "name" && ts.isStringLiteralLike(p.initializer) && p.initializer.text.toUpperCase() === name;
 }
-const propName = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : undefined);
+/** What a property (or a binding's key) is called, however it is written: `name`, `"name"` or `["name"]`; undefined when it is computed. */
+export const keyOf = (name: ts.Node | undefined): string | undefined => {
+  if (name && ts.isComputedPropertyName(name)) return ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined;
+  return name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) ? name.text : undefined;
+};
+const propName = (p: ts.ObjectLiteralElementLike): string | undefined => keyOf(p.name);
 /** Inside a type (`typeof f`, an annotation): a reference that names a declaration, never calls it. */
 function inType(n: ts.Node): boolean {
   for (let p: ts.Node | undefined = n.parent; p && !ts.isSourceFile(p); p = p.parent) {
@@ -382,7 +387,7 @@ export class Analysis {
     const arg = skipOuter(a);
     if (!ts.isObjectLiteralExpression(arg)) return this.functionOf(arg);
     for (const p of arg.properties) {
-      if (!p.name || !ts.isIdentifier(p.name) || p.name.text !== "handler") continue;
+      if (propName(p) !== "handler") continue;
       if (ts.isMethodDeclaration(p)) return p;
       if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
       if (ts.isShorthandPropertyAssignment(p)) {
@@ -416,7 +421,7 @@ export class Analysis {
     }
     if (ts.isTypeLiteralNode(t)) {
       for (const m of t.members) {
-        if (ts.isPropertySignature(m) && m.name && ts.isIdentifier(m.name) && m.name.text === "db") {
+        if (ts.isPropertySignature(m) && keyOf(m.name) === "db") {
           const r = this.ctxType(m.type, depth + 1);
           if (r && r.path.join(".") === "ctx.db") return { kinds: r.kinds, path: ["ctx"] };
         }
@@ -485,9 +490,8 @@ export class Analysis {
     if (ts.isObjectBindingPattern(name)) {
       for (const el of name.elements) {
         if (el.dotDotDotToken) continue;
-        const prop = el.propertyName ?? el.name;
-        if (!ts.isIdentifier(prop) && !ts.isStringLiteral(prop)) continue;
-        this.bind(el.name, [...path, prop.text]);
+        const prop = keyOf(el.propertyName ?? el.name);
+        if (prop !== undefined) this.bind(el.name, [...path, prop]);
       }
     }
   }
@@ -804,7 +808,7 @@ export class Analysis {
     if (ts.isCallExpression(e) && this.importOf(e.expression)?.name === "customCtx" && e.arguments[0]) return this.functionOf(e.arguments[0]);
     if (ts.isObjectLiteralExpression(e)) {
       for (const p of e.properties) {
-        if (p.name && ts.isIdentifier(p.name) && p.name.text === "input") {
+        if (propName(p) === "input") {
           if (ts.isMethodDeclaration(p)) return p;
           if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
         }
