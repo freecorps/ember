@@ -23,6 +23,7 @@ import {
   type PropertyValidators,
   type Shape,
   type Validator,
+  type VId,
   hasDefaults,
 } from "@freecorps/ember-values";
 import { aggregateKind } from "./aggregate.ts";
@@ -30,6 +31,7 @@ import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocu
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { layoutOf } from "./layout.ts";
+import { exportTable, storedDocValidator, withSystemFields, type DocValidator, type ExportedTable, type StoredDocValidator } from "./introspect.ts";
 import { isLiteralSet } from "./variants.ts";
 export { writeShapeOf } from "./variants.ts";
 import { searchIndexKind } from "./search.ts";
@@ -174,6 +176,21 @@ export class TableDefinition<
     this.e2eeConfig = config;
     return this as unknown as TableDefinition<V, Indexes, Ext & { e2ee: E2eeTypeInfo<V, C> }>;
   }
+
+  /**
+   * The table as Convex's `export()` describes it: `indexes` (each `{ indexDescriptor, fields }`, without the implicit
+   * `_creationTime`), `searchIndexes`, `vectorIndexes` and `documentType`. What Convex has no word for has a key of its
+   * own: `sparseIndexes` (never in `indexes`: they leave documents out) and `otherIndexes`. A copy: changing it changes
+   * nothing. The validator itself is `validator` (`.kind`, `.fields`, `.members`).
+   */
+  export(): ExportedTable {
+    return exportTable(this.validator.shape, this.dbIndexes, this.pending);
+  }
+
+  /** `export().indexes`, under the name convex-helpers and Convex apps that choose an index at run time read. */
+  " indexes"(): ExportedTable["indexes"] {
+    return this.export().indexes;
+  }
 }
 
 const DUE_ONLY_ON_INDEX = ".due() is only callable on the value .index() returns, once per index";
@@ -276,10 +293,10 @@ export type AggregateTypeInfo<B extends string[], S extends string, Mn extends s
  * docs/design/union-tables.md): its documents are any one variant, stored as the variants' merged fields.
  */
 export function defineTable<F extends PropertyValidators>(fields: F | ObjectValidator<F>, options?: { idPrefix?: string }): TableDefinition<ObjectValidator<F>>;
-export function defineTable<T extends Record<string, unknown>, P extends string>(
-  union: Validator<T, "required", P> & ([P] extends [never] ? "defineTable: v.object() or a union of v.object()" : unknown),
+export function defineTable<V extends Validator<Record<string, unknown>, "required", string>>(
+  union: V & ([NonNullable<V["fieldPaths"]>] extends [never] ? "defineTable: v.object() or a union of v.object()" : unknown),
   options?: { idPrefix?: string },
-): TableDefinition<Validator<T, "required", P>>;
+): TableDefinition<V>;
 export function defineTable(fields: unknown, options?: { idPrefix?: string }): TableDefinition<GenericValidator> {
   const validator = (isValidatorLike(fields) ? fields : v.object(fields as PropertyValidators)) as GenericValidator;
   const kind = validator.shape.kind;
@@ -576,7 +593,38 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
     const hash = manifestHash(body);
     this.manifest = Object.freeze({ version: hash, hash, ...body });
   }
+
+  /**
+   * The validator of a whole document of `table`, `_id` and `_creationTime` included (in every variant of a union
+   * table), as Convex's: `returns: schema.doc("messages")`, `schema.doc("messages").fields.author`. An `.e2ee()`
+   * table's is the stored document's, what queries return: its fields in clear, `_e2ee` and the `_bi_*` columns.
+   */
+  doc<Name extends keyof Tables & string>(table: Name): DocValidatorOf<Name, Tables[Name]> {
+    const def = this.tableDefinition(table, "doc");
+    const manifest = this.manifest.tables[table];
+    return (manifest?.e2ee ? storedDocValidator(table, storedDocument(manifest.document, manifest.e2ee)) : withSystemFields(table, def.validator)) as DocValidatorOf<Name, Tables[Name]>;
+  }
+
+  /** `v.id(table)`, for a table of this schema only: another name throws. */
+  id<Name extends keyof Tables & string>(table: Name): VId<GenericId<Name>> {
+    this.tableDefinition(table, "id");
+    return v.id(table);
+  }
+
+  private tableDefinition(table: string, method: string): AnyTableDefinition {
+    if (!Object.hasOwn(this.tables, table)) {
+      throw new Error(`schema.${method}(${JSON.stringify(table)}): the table is not in this schema. Tables in this schema: ${Object.keys(this.tables).join(", ")}`);
+    }
+    return this.tables[table]!;
+  }
 }
+
+/** `schema.doc(Name)` of a table definition (an `.e2ee()` table's: a validator of its stored document). */
+export type DocValidatorOf<Name extends string, T> = T extends TableDefinition<infer V, infer _I, infer E>
+  ? [E2eeInfoOf<E>] extends [never]
+    ? DocValidator<Name, V>
+    : StoredDocValidator<Name, V, DocWithE2ee<Name, V, E>, E2eeInfoOf<E>["mode"], E2eeInfoOf<E>["fields"], E2eeInfoOf<E>["blind"]>
+  : never;
 
 /** Stable hash of a manifest (keys sorted, `version`/`hash` excluded). */
 export function manifestHash(m: Omit<SchemaManifest, "hash" | "version"> & { hash?: string; version?: string }): string {

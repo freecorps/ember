@@ -2,6 +2,7 @@ export * from "./driver.ts";
 export * from "./errors.ts";
 export * from "./types.ts";
 export * from "./schema.ts";
+export type { DocValidator, ExportedTable, StoredDocValidator, SystemFieldValidators, ValidatorJSON } from "./introspect.ts";
 export {
   dueBinding,
   DUE_BATCH_DEFAULT,
@@ -191,7 +192,7 @@ export {
 export { runLocalMutation, overlayReader, assertLocalMutation, type OverlayReader, type LocalMutationOptions } from "./local-mutation.ts";
 export { createEngine as default } from "./engine.ts";
 export { v, paginationOptsValidator, paginationResultValidator, unsafeRef } from "@freecorps/ember-values";
-export type { ObjectValidator, PaginationOptions as PaginationOpts } from "@freecorps/ember-values";
+export type { GenericValidator, ObjectValidator, PaginationOptions as PaginationOpts, PropertyValidators, Validator } from "@freecorps/ember-values";
 export type { Infer, GenericId, FileId } from "@freecorps/ember-values";
 export * from "./files.ts";
 export type * from "./actionFiles.ts";
