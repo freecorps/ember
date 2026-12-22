@@ -96,11 +96,13 @@ export function readConvexAppConfig(fileName: string, text: string): ConvexAppCo
 function constants(sf: ts.SourceFile): (e: ts.Expression) => ts.Expression {
   const made = new Map<string, ts.Expression | null>();
   const uses = new Map<string, ts.Identifier[]>();
+  /** The name of a property (`x.name`, `{ name: 1 }`), which is no use of a constant called the same. */
+  const isKey = (n: ts.Identifier): boolean => (ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent)) && n.parent.name === n;
   const visit = (n: ts.Node): void => {
     if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n)) && ts.isIdentifier(n.name)) {
       const init = ts.isVariableDeclaration(n) && n.parent.flags & ts.NodeFlags.Const ? n.initializer : undefined;
       made.set(n.name.text, init && !made.has(n.name.text) ? init : null);
-    } else if (ts.isIdentifier(n)) uses.set(n.text, [...(uses.get(n.text) ?? []), n]);
+    } else if (ts.isIdentifier(n) && !isKey(n)) uses.set(n.text, [...(uses.get(n.text) ?? []), n]);
     ts.forEachChild(n, visit);
   };
   visit(sf);

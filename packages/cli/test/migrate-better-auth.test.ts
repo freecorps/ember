@@ -520,6 +520,7 @@ describe("the name Better Auth's component is installed as", () => {
     ["a constant", "betterAuth, { name: LOGIN }", 'const LOGIN = "login" as const;\n'],
     ["a shorthand", "betterAuth, { name }", 'const name = "login";\n'],
     ["constant options", "betterAuth, options", 'const options = { "name": "login" };\n'],
+    ["constant options called like a property elsewhere", "betterAuth, options", 'const options = { name: "login" };\nconst other = { options: 1 };\nconst one = other.options;\n'],
     ["a constant component", 'auth, { name: "login" }', "const auth = betterAuth;\n"],
     ["the last of two", 'betterAuth, { ...other, name: "login" }', "const other = {};\n"],
   ];
@@ -537,6 +538,8 @@ describe("the name Better Auth's component is installed as", () => {
     ["options read through an alias", "betterAuth, same", 'const options = { name: "betterAuth" };\nconst same = options;\n'],
     ["exported options", "betterAuth, options", 'export const options = { name: "betterAuth" };\n'],
     ["options exported by a list", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport { options };\n'],
+    ["options held by another object's property of the same name", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport const all = { options };\n'],
+    ["options changed through a property of the same name", "betterAuth, options", 'const options = { name: "betterAuth" };\nconst all = { options: options };\nall.options.name = "login";\n'],
     ["options held by another object", "betterAuth, options", 'const options = { name: "betterAuth" };\nexport const all = [options];\n'],
     ["a call", 'betterAuth, { name: ["lo", "gin"].join("") }', ""],
     ["a spread after it", 'betterAuth, { name: "betterAuth", ...other }', 'const other = { name: "login" };\n'],
