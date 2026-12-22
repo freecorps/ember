@@ -29,6 +29,16 @@ void schema.doc("user");
 // @ts-expect-error a table that is not in the schema
 void schema.id("user");
 
+// An `.e2ee()` table: the stored document's fields, by mode.
+const sealed = <const M extends "required" | "optional">(mode: M) =>
+  defineSchema({ tables: { mail: defineTable({ folder: v.string(), subject: v.string() }).e2ee({ scope: "org", mode, fields: ["subject"], blindIndexes: { subject: { field: "subject" } } }) } });
+const required = sealed("required").doc("mail");
+const optional = sealed("optional").doc("mail");
+assert<Equal<keyof typeof required.fields, "folder" | "_e2ee" | "_bi_subject" | "_id" | "_creationTime">>();
+assert<Equal<keyof typeof optional.fields, "folder" | "subject" | "_e2ee" | "_bi_subject" | "_id" | "_creationTime">>();
+assert<Equal<typeof optional.fields.subject.isOptional, "optional">>();
+assert<Equal<typeof required.fields._e2ee.fields.scope.kind, "string">>();
+
 declare const query: QueryBuilder<DM, "public">;
 export const list = query({ args: { by: schema.id("users") }, returns: v.array(schema.doc("users")), handler: (ctx) => ctx.db.query("users").collect() });
 

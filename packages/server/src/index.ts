@@ -2,7 +2,7 @@ export * from "./driver.ts";
 export * from "./errors.ts";
 export * from "./types.ts";
 export * from "./schema.ts";
-export type { DocValidator, ExportedTable, SystemFieldValidators, ValidatorJSON } from "./introspect.ts";
+export type { DocValidator, ExportedTable, StoredDocValidator, SystemFieldValidators, ValidatorJSON } from "./introspect.ts";
 export {
   dueBinding,
   DUE_BATCH_DEFAULT,

@@ -235,60 +235,45 @@ export type ObjectFieldPaths<F extends PropertyValidators> = {
 type JoinPath<K extends string, P> = [P] extends [never] ? never : P extends string ? `${K}.${P}` : never;
 
 type Meta = { description?: string | undefined; defaultValue?: unknown };
-const metaOf = (x: Meta): Meta => ({
-  ...(x.description !== undefined ? { description: x.description } : {}),
-  ...(x.defaultValue !== undefined ? { defaultValue: x.defaultValue } : {}),
-});
-
 /** Standard Schema paths: `a.b[2]` → ["a", "b", 2]. */
 const pathSegments = (path: string): PropertyKey[] =>
   path === "$" || path === ""
     ? []
     : path
         .split(/\.|\[(\d+)\]/)
-        .filter((x) => x !== undefined && x !== "")
+        .filter(Boolean)
         .map((x) => (/^\d+$/.test(x) ? Number(x) : x));
 
 /** The validators (or the value) inside a composite one, as `kind` names them. */
 type Parts = Record<string, unknown>;
 
-/** The parts of a validator built from a shape alone (`validatorFromShape`); `v.*` pass the validators they were given. */
-function partsOf(shape: Shape): Parts {
-  switch (shape.kind) {
-    case "id":
-      return { tableName: shape.table };
-    case "literal":
-      return { value: literalValue(shape) };
-    case "array":
-      return { element: make(shape.item) };
-    case "record":
-      return { key: v.string(), value: make(shape.value) };
-    case "object":
-      return { fields: Object.freeze(Object.fromEntries(Object.entries(shape.fields).map(([k, f]) => [k, make(f.shape, f.optional ? "optional" : "required", metaOf({ description: f.description, defaultValue: f.default }))]))) };
-    case "union":
-      return { members: Object.freeze(shape.members.map((m) => make(m))) };
-    default:
-      return {};
-  }
-}
+/** Refinements by kind: what `.min(x)` and `.max(x)` set, and those that take no argument. */
+const REFINEMENTS: { [kind in Shape["kind"]]?: readonly [min: keyof Checks, max: keyof Checks, others: Record<string, Checks>] } = {
+  string: ["minLength", "maxLength", { nonempty: { minLength: 1 }, email: { format: "email" }, url: { format: "url" }, uuid: { format: "uuid" } }],
+  number: ["min", "max", { int: { int: true }, positive: { min: Number.MIN_VALUE }, nonnegative: { min: 0 } }],
+  array: ["minItems", "maxItems", { nonempty: { minItems: 1 } }],
+};
 
-function make<V = GenericValidator>(shape: Shape, isOptional: Optionality = "required", meta: Meta = {}, parts: Parts = partsOf(shape)): V {
+function make<V = GenericValidator>(shape: Shape, parts?: Parts, isOptional: Optionality = "required", meta: Meta = {}): V {
+  const { kind } = shape;
   const check = (value: unknown, options?: ValidateOptions): ValidationResult =>
     isOptional === "optional" && value === undefined ? { ok: true as const } : validate(shape, value, options);
+  const next = (opt: Optionality, more?: Meta) => make(shape, parts, opt, { ...meta, ...more });
   const self: Record<string, unknown> = {
     // Convex's name for a number.
-    kind: shape.kind === "number" ? "float64" : shape.kind,
+    kind: kind === "number" ? "float64" : kind,
     ...parts,
     shape,
     isOptional,
+    ...meta,
     validate: check,
-    describe: (text: string) => make(shape, isOptional, { ...meta, description: text }, parts),
-    optional: () => make(shape, "optional", meta, parts),
+    describe: (description: string) => next(isOptional, { description }),
+    optional: () => next("optional"),
     default: (value: unknown) => {
       const r = validate(shape, value);
       if (!r.ok) throw new Error(`.default(): the default is invalid${r.path !== "$" ? ` at ${r.path}` : ""}: ${r.message}`);
       // Stored with its own nested defaults filled: omitting the field = passing the full default.
-      return make(shape, "optional", { ...meta, defaultValue: toJSONValue(withDefaults(shape, value)) }, parts);
+      return next("optional", { defaultValue: toJSONValue(withDefaults(shape, value)) });
     },
     "~standard": Object.freeze({
       version: 1,
@@ -300,69 +285,43 @@ function make<V = GenericValidator>(shape: Shape, isOptional: Optionality = "req
       },
     }),
   };
-  if (meta.description !== undefined) self.description = meta.description;
-  if (meta.defaultValue !== undefined) self.defaultValue = meta.defaultValue;
   // Refinements of strings, numbers and arrays: each returns a new validator with one more check.
-  if (shape.kind === "string" || shape.kind === "number" || shape.kind === "array") {
-    const refine = (c: Checks) => make(withChecks(shape, c), isOptional, meta, parts);
-    const n = (name: string, x: unknown) => {
-      if (typeof x !== "number" || !Number.isFinite(x) || (shape.kind !== "number" && (x < 0 || !Number.isInteger(x)))) throw new Error(`.${name}(): expected a ${shape.kind === "number" ? "finite number" : "non-negative integer"}`);
-      return x;
-    };
-    if (shape.kind === "string") {
-      Object.assign(self, {
-        min: (x: number) => refine({ minLength: n("min", x) }),
-        max: (x: number) => refine({ maxLength: n("max", x) }),
-        nonempty: () => refine({ minLength: 1 }),
-        email: () => refine({ format: "email" }),
-        url: () => refine({ format: "url" }),
-        uuid: () => refine({ format: "uuid" }),
-        regex: (re: RegExp) => {
-          if (!(re instanceof RegExp)) throw new Error(".regex(): expected a RegExp");
-          if (re.sticky) throw new Error(".regex(): the sticky flag (y) is not supported (anchor the pattern with ^)");
-          const flags = re.flags.replace(/[gd]/g, "");
-          return refine({ pattern: re.source, ...(flags ? { flags } : {}) });
-        },
-      });
-    } else if (shape.kind === "number") {
-      Object.assign(self, {
-        int: () => refine({ int: true }),
-        min: (x: number) => refine({ min: n("min", x) }),
-        max: (x: number) => refine({ max: n("max", x) }),
-        positive: () => refine({ min: Number.MIN_VALUE }),
-        nonnegative: () => refine({ min: 0 }),
-      });
-    } else {
-      Object.assign(self, {
-        min: (x: number) => refine({ minItems: n("min", x) }),
-        max: (x: number) => refine({ maxItems: n("max", x) }),
-        nonempty: () => refine({ minItems: 1 }),
-      });
+  const refinements = REFINEMENTS[kind];
+  if (refinements) {
+    const refine = (c: Checks) => make({ ...shape, checks: { ...(shape as { checks?: Checks }).checks, ...c } } as Shape, parts, isOptional, meta);
+    const number = kind === "number";
+    ["min", "max"].forEach((name, i) => {
+      self[name] = (x: number) => {
+        if (!Number.isFinite(x) || (!number && (x < 0 || !Number.isInteger(x)))) throw new Error(`.${name}(): expected a ${number ? "finite number" : "non-negative integer"}`);
+        return refine({ [refinements[i] as keyof Checks]: x });
+      };
+    });
+    for (const [name, checks] of Object.entries(refinements[2])) self[name] = () => refine(checks);
+    if (kind === "string") {
+      self.regex = (re: RegExp) => {
+        if (!(re instanceof RegExp)) throw new Error(".regex(): expected a RegExp");
+        if (re.sticky) throw new Error(".regex(): the sticky flag (y) is not supported (anchor the pattern with ^)");
+        const flags = re.flags.replace(/[gd]/g, "");
+        return refine({ pattern: re.source, ...(flags ? { flags } : {}) });
+      };
     }
   }
-  if (shape.kind === "object") Object.assign(self, objectHelpers(parts.fields as PropertyValidators, isOptional));
+  // `pick`/`omit`/`partial`/`extend`: a new object validator, as optional as this one (its description and default go).
+  if (kind === "object") {
+    const fields = parts!.fields as PropertyValidators;
+    const pick = (keep: boolean) => (...keys: string[]) => {
+      for (const k of keys) if (!(k in fields)) throw new Error(`v.object(): no field ${JSON.stringify(k)}`);
+      return object(Object.fromEntries(Object.entries(fields).filter(([k]) => keys.includes(k) === keep)), isOptional);
+    };
+    self.pick = pick(true);
+    self.omit = pick(false);
+    self.partial = () => object(Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f.isOptional === "optional" ? f : f.optional()])), isOptional);
+    self.extend = (more: PropertyValidators) => object({ ...fields, ...more }, isOptional);
+  }
   return Object.freeze(self) as V;
 }
 
-/** `pick`/`omit`/`partial`/`extend`: a new object validator, as optional as this one (its description and default go). */
-function objectHelpers(fields: PropertyValidators, isOptional: Optionality) {
-  const object = (next: PropertyValidators) => make(objectShape(next), isOptional, {}, { fields: Object.freeze({ ...next }) });
-  const pick = (keys: string[], keep: boolean) => {
-    for (const k of keys) if (!(k in fields)) throw new Error(`v.object(): no field ${JSON.stringify(k)}`);
-    return object(Object.fromEntries(Object.entries(fields).filter(([k]) => keys.includes(k) === keep)));
-  };
-  return {
-    pick: (...keys: string[]) => pick(keys, true),
-    omit: (...keys: string[]) => pick(keys, false),
-    partial: () => object(Object.fromEntries(Object.entries(fields).map(([k, f]) => [k, f.isOptional === "optional" ? f : f.optional()]))),
-    extend: (more: PropertyValidators) => object({ ...fields, ...more }),
-  };
-}
-
-function withChecks(shape: Shape, c: Checks): Shape {
-  const prev = (shape as { checks?: Checks }).checks ?? {};
-  return { ...shape, checks: { ...prev, ...c } } as Shape;
-}
+const object = <V = GenericValidator>(fields: PropertyValidators, isOptional?: Optionality): V => make(objectShape(fields), { fields: Object.freeze({ ...fields }) }, isOptional);
 
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -370,7 +329,7 @@ function objectShape(fields: PropertyValidators): Shape {
   const out: Record<string, FieldShape> = {};
   for (const [k, f] of Object.entries(fields)) {
     if (!FIELD_NAME.test(k)) throw new Error(`Invalid field name ${JSON.stringify(k)}: use [A-Za-z_][A-Za-z0-9_]*`);
-    if (!f || typeof f !== "object" || !("shape" in f)) throw new Error(`Field ${k} is not a validator`);
+    if (!f?.shape) throw new Error(`Field ${k} is not a validator`);
     const field: FieldShape = { shape: f.shape, optional: f.isOptional === "optional" };
     if (f.defaultValue !== undefined) field.default = f.defaultValue;
     if (f.description !== undefined) field.description = f.description;
@@ -394,46 +353,78 @@ export const v = {
   any: (): VAny => make({ kind: "any" }),
   /** Any value, typed `any` (no checking at all downstream). Prefer `v.any()`. */
   unsafeAny: (): VAny<any> => make({ kind: "any" }),
-  id: <const TableName extends string>(table: TableName): VId<GenericId<TableName>> => make({ kind: "id", table }),
-  literal: <const L extends LiteralValue>(value: L): VLiteral<L> => make({ kind: "literal", value: typeof value === "bigint" ? { $int64: value.toString() } : value }),
-  array: <V extends GenericValidator>(item: V): VArray<Infer<V>[], V> => make({ kind: "array", item: item.shape }, "required", {}, { element: item }),
-  record: <V extends GenericValidator>(value: V): VRecord<Record<string, Infer<V>>, VString, V> => make({ kind: "record", value: value.shape }, "required", {}, { key: v.string(), value }),
-  object: <F extends PropertyValidators>(fields: F): ObjectValidator<F> => make(objectShape(fields), "required", {}, { fields: Object.freeze({ ...fields }) }),
+  id: <const TableName extends string>(table: TableName): VId<GenericId<TableName>> => make({ kind: "id", table }, { tableName: table }),
+  literal: <const L extends LiteralValue>(value: L): VLiteral<L> => make({ kind: "literal", value: typeof value === "bigint" ? { $int64: value.toString() } : value }, { value }),
+  array: <V extends GenericValidator>(item: V): VArray<Infer<V>[], V> => make({ kind: "array", item: item.shape }, { element: item }),
+  record: <V extends GenericValidator>(value: V, ...more: never[]): VRecord<Record<string, Infer<V>>, VString, V> => {
+    // Convex's `v.record(keys, values)` from untyped code would silently check the values with the keys' validator.
+    if (more.length) throw new Error("v.record(keys, values): keys are strings, write v.record(values)");
+    return make({ kind: "record", value: value.shape }, { key: v.string(), value });
+  },
+  object: <F extends PropertyValidators>(fields: F): ObjectValidator<F> => object(fields),
   union: <const Vs extends GenericValidator[]>(...members: Vs): VUnion<Infer<Vs[number]>, Vs> => {
-    if (members.length === 0) throw new Error("v.union() needs at least one member");
-    return make({ kind: "union", members: members.map((m) => m.shape) }, "required", {}, { members: Object.freeze([...members]) });
+    if (!members.length) throw new Error("v.union() needs at least one member");
+    return make({ kind: "union", members: members.map((m) => m.shape) }, { members: Object.freeze([...members]) });
   },
   /** Optional field (keeps the inner validator's description and `.default()`). */
   optional: <V extends GenericValidator>(inner: V): VOptional<V> => inner.optional() as VOptional<V>,
   /** Shorthand for `v.union(inner, v.null())`. A default goes after it: `v.nullable(v.number()).default(null)`. */
   nullable: <V extends GenericValidator>(inner: V): VUnion<Infer<V> | null, [V, VNull]> => {
     if (inner.defaultValue !== undefined) throw new Error("v.nullable(): put .default() after v.nullable(...), not inside it");
-    return make(
-      { kind: "union", members: [inner.shape, { kind: "null" }] },
-      "required",
-      inner.description !== undefined ? { description: inner.description } : {},
-      { members: Object.freeze([inner, v.null()]) },
-    );
+    const union = v.union(inner, v.null());
+    return inner.description === undefined ? union : union.describe(inner.description);
   },
 };
 
-/** `args.paginationOpts` of a paginated query (what `usePaginatedQuery` sends): `{ numItems, cursor, endCursor? }`. */
-export const paginationOptsValidator = v.object({
-  numItems: v.number(),
-  cursor: v.nullable(v.string()),
-  endCursor: v.optional(v.nullable(v.string())),
-  maximumRowsRead: v.optional(v.number()),
-  maximumBytesRead: v.optional(v.number()),
-});
+/**
+ * `args.paginationOpts` of a paginated query (what `usePaginatedQuery` sends): `{ numItems, cursor, endCursor? }`.
+ * Built in a pure call, so a client bundle that does not use it leaves it out.
+ */
+export const paginationOptsValidator = /* @__PURE__ */ (() =>
+  v.object({
+    numItems: v.number(),
+    cursor: v.nullable(v.string()),
+    endCursor: v.optional(v.nullable(v.string())),
+    maximumRowsRead: v.optional(v.number()),
+    maximumBytesRead: v.optional(v.number()),
+  }))();
 
 /** What `.paginate()` returns, for a `returns:` validator. */
 export function paginationResultValidator<V extends GenericValidator>(item: V) {
   return v.object({ page: v.array(item), isDone: v.boolean(), continueCursor: v.string() });
 }
 
-/** Builds a validator from a Shape (e.g. one read back from a manifest). */
+/** Builds a validator from a Shape (e.g. one read back from a manifest), its parts built the same way. */
 export function validatorFromShape(shape: Shape, optional = false): GenericValidator {
-  return make(shape, optional ? "optional" : "required");
+  return fromShape(shape, optional ? "optional" : "required");
+}
+
+function fromShape(shape: Shape, isOptional?: Optionality, meta?: Meta): GenericValidator {
+  return make(shape, partsOf(shape), isOptional, meta);
+}
+
+const metaOf = (x: Meta): Meta => ({
+  ...(x.description !== undefined ? { description: x.description } : {}),
+  ...(x.defaultValue !== undefined ? { defaultValue: x.defaultValue } : {}),
+});
+
+/** The parts of a validator given its shape alone; `v.*` pass the validators they were given. */
+function partsOf(shape: Shape): Parts | undefined {
+  switch (shape.kind) {
+    case "id":
+      return { tableName: shape.table };
+    case "literal":
+      return { value: literalValue(shape) };
+    case "array":
+      return { element: fromShape(shape.item) };
+    case "record":
+      return { key: v.string(), value: fromShape(shape.value) };
+    case "object":
+      return { fields: Object.freeze(Object.fromEntries(Object.entries(shape.fields).map(([k, f]) => [k, fromShape(f.shape, f.optional ? "optional" : "required", metaOf({ description: f.description, defaultValue: f.default }))]))) };
+    case "union":
+      return { members: Object.freeze(shape.members.map((m) => fromShape(m))) };
+  }
+  return undefined;
 }
 
 /**

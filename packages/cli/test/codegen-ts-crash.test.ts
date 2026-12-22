@@ -4,7 +4,7 @@
 //
 // The crash is TypeScript's own (`ts.Debug.fail`), raised by a checker that behaves as one does after it: what it was
 // resolving stays half resolved, so every later question to that checker is answered `any`.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type TS from "typescript";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ import { codegen, type CodegenResult } from "../src/codegen/index.ts";
 import { isTypeScriptCrash, TypeOracle } from "../src/codegen/returnTypes.ts";
 import { cleanup, sampleProject } from "./helpers.ts";
 
-const rig = vi.hoisted(() => ({ on: (_question: string, _text: string): "crash" | "bug" | undefined => undefined, off: false }));
+const rig = vi.hoisted(() => ({ on: (_question: string, _text: string, _broken = false): "crash" | "bug" | undefined => undefined, off: false }));
 
 vi.mock("typescript", async (importOriginal) => {
   const ts = (await importOriginal<{ default: typeof TS }>()).default;
@@ -26,7 +26,7 @@ vi.mock("typescript", async (importOriginal) => {
     const checker = program.getTypeChecker();
     let broken = false;
     const wrap = <A extends unknown[], R>(question: string, f: (...a: A) => R, textOf: (...a: A) => string, spoiled: () => R) => (...a: A): R => {
-      const what = rig.off ? undefined : rig.on(question, textOf(...a));
+      const what = rig.off ? undefined : rig.on(question, textOf(...a), broken);
       if (what) {
         broken = true;
         return fail(what);
@@ -35,6 +35,7 @@ vi.mock("typescript", async (importOriginal) => {
     };
     checker.getTypeAtLocation = wrap("type", checker.getTypeAtLocation, (n) => n.getText(), () => checker.getAnyType());
     checker.getTypeOfSymbolAtLocation = wrap("symbol", checker.getTypeOfSymbolAtLocation, (s) => s.getName(), () => checker.getAnyType());
+    checker.getExportsOfModule = wrap("module", checker.getExportsOfModule, (s) => s.getName().replaceAll('"', "") + ".ts", () => []);
     const diagnostics = program.getSemanticDiagnostics.bind(program);
     const crashedOn = new Set<string>();
     program.getSemanticDiagnostics = (sf, token) => {
@@ -115,6 +116,29 @@ describe("TypeScript crashes on a function", () => {
     expect(api()).toMatch(/before: Query<[\s\S]{0,40}n: number/);
   });
 
+  it("in more functions than codegen starts again for: no function is silent, the ones it stopped asking about included", async () => {
+    const many = Array.from({ length: 9 }, (_, i) => `export const f${i} = query({ handler: () => [twice(${i})] });\n`).join("");
+    writeFileSync(join(project.dir, "jobs.ts"), `${MODULE}${many}`);
+    writeFileSync(join(project.dir, "jobsLater.ts"), `import { query } from "./_generated/server";\nexport const later = query({ handler: () => [1] });\nexport const wrong: string = 1;\n`);
+    try {
+      // One crash per checker: the next one is met only by the checker that comes after it.
+      rig.on = (q, text, broken) => (q === "symbol" && /^f\d$/.test(text) && !broken ? "crash" : undefined);
+      const r = await codegen(project);
+      const jobs = api();
+      for (let i = 0; i < 9; i++) {
+        expect(ours(r).filter((w) => w.startsWith(`jobs:f${i}: TypeScript itself crashed on its return type`)), `f${i}`).toHaveLength(1);
+        expect(jobs).toMatch(new RegExp(`f${i}: Query<[^\\n]*unknown`));
+      }
+      expect(ours(r).filter((w) => w.startsWith("jobs:") && w.includes("not asked: it had crashed on 5 other questions")).length).toBeGreaterThan(0);
+      // A module after it: named, as a module, and its ordinary type error is still listed.
+      expect(ours(r)).toContainEqual(expect.stringMatching(/^ember\/jobsLater\.ts: TypeScript itself crashed on this module \(not asked/));
+      expect(ours(r)).toContainEqual(expect.stringMatching(/ember\/jobsLater\.ts:3:14 Type 'number' is not assignable to type 'string'/));
+      expect((await codegen(project, { strict: true })).errors).toContainEqual(expect.stringMatching(/^ember\/jobsLater\.ts: TypeScript itself crashed on this module/));
+    } finally {
+      rmSync(join(project.dir, "jobsLater.ts"));
+    }
+  }, 60_000);
+
   it("strict: it is an error, as every function without a type is", async () => {
     rig.on = (q, text) => (q === "symbol" && text === "bad" ? "crash" : undefined);
     const r = await codegen(project, { strict: true });
@@ -141,6 +165,29 @@ describe("TypeScript crashes on a function", () => {
     expect(ours(await codegen(project, { oracle }))).toEqual([]);
     expect(api()).toMatch(/bad: Query<[\s\S]{0,40}label: string/);
   });
+
+  it("ember dev: a module TypeScript crashes on as a whole is asked again; the modules after it come from the cache", async () => {
+    writeFileSync(join(project.dir, "jobsLater.ts"), `import { query } from "./_generated/server";\nexport const later = query({ handler: () => [1] });\n`);
+    try {
+      const oracle = new TypeOracle();
+      const passes: string[][] = [];
+      const infer = oracle.infer.bind(oracle);
+      oracle.infer = (o) => {
+        const r = infer(o);
+        passes.push(r.inferred);
+        return r;
+      };
+      rig.on = (q, text) => (q === "module" && text.endsWith("jobs.ts") ? "crash" : undefined);
+      const first = await codegen(project, { oracle });
+      expect(ours(first)).toEqual([expect.stringMatching(/^ember\/jobs\.ts: TypeScript itself crashed on this module/)]);
+      expect(api()).toMatch(/later: Query<[^\n]*number\[\]/);
+      passes.length = 0;
+      expect(ours(await codegen(project, { oracle }))).toEqual(ours(first));
+      for (const p of passes) expect(p).toEqual(["jobs"]);
+    } finally {
+      rmSync(join(project.dir, "jobsLater.ts"));
+    }
+  }, 60_000);
 
   it("an exception that is not TypeScript's is not turned into a warning", async () => {
     rig.on = (q, text) => (q === "symbol" && text === "bad" ? "bug" : undefined);

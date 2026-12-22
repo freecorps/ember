@@ -49,19 +49,18 @@ export const seed = mutation({
   },
 });
 
-/** Erases every row that names the tenant, in every table whose validator says it may. */
-export const erase = mutation({
-  args: { tenant: v.id("tenants") },
-  returns: v.record(v.number()),
-  handler: (ctx, { tenant }) => {
-    const erased: Record<string, number> = {};
-    for (const name of Object.keys(schema.tables) as TableNames[]) {
-      if (!mayHoldTenant(schema.tables[name].validator)) continue;
-      const rows = ctx.db.query(name).collect().filter((row) => holds(row, tenant));
-      for (const row of rows) ctx.db.delete(row._id);
-      erased[name] = rows.length;
-    }
-    return erased;
+/**
+ * Erases every row of one table that names the tenant; returns how many. The caller runs it for each table of `plan`:
+ * one transaction per table, so a large tenant does not have to fit in one.
+ */
+export const eraseFrom = mutation({
+  args: { tenant: v.id("tenants"), table: v.string() },
+  returns: v.number(),
+  handler: (ctx, { tenant, table }) => {
+    const rows = ctx.db.query(table as TableNames).collect().filter((row) => holds(row, tenant));
+    // eslint-disable-next-line ember/no-db-in-loop -- one tenant's rows of one table; no batch delete to replace it
+    for (const row of rows) ctx.db.delete(row._id);
+    return rows.length;
   },
 });
 

@@ -267,7 +267,7 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // Type errors of the pass that settled (it checked the modules against the final api.d.ts).
   const diagnostics = oracle.diagnostics();
   if (!converged) warnings.push(`return types did not settle after ${MAX_ITERATIONS} passes (functions returning each other's results?): add \`returns:\` validators`);
-  warnings.push(...crashes);
+  (opts.strict ? errors : warnings).push(...crashes);
   for (const d of diagnostics) warnings.push(d);
 
   // Final errors per function (declared ∪ inferred), with the contract checks.

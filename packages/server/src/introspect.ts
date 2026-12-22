@@ -15,8 +15,11 @@ import {
   type VFloat64,
   type VId,
   type VObject,
+  type VOptional,
+  type VString,
   type VUnion,
 } from "@freecorps/ember-values";
+import type { e2eeEnvelopeValidator } from "./e2ee-envelope.ts";
 
 /** The system fields of a document of table `Name`, as validators. */
 export type SystemFieldValidators<Name extends string> = { _id: VId<GenericId<Name>>; _creationTime: VFloat64 };
@@ -28,6 +31,22 @@ type DocUnion<M> = M extends GenericValidator[] ? VUnion<Infer<M[number]>, M> : 
 export type DocValidator<Name extends string, V extends GenericValidator> = V extends { readonly kind: "union"; readonly members: infer M extends GenericValidator[] }
   ? DocUnion<{ [I in keyof M]: WithSystemFields<Name, M[I]> }>
   : WithSystemFields<Name, V>;
+
+/**
+ * `schema.doc("t")` of an `.e2ee()` table: the validator of its stored document `D`. `C` are the encrypted fields (gone
+ * in "required" mode, else optional) and `B` the blind indexes.
+ */
+export type StoredDocValidator<Name extends string, V, D, Mode, C extends string, B extends string> = V extends { readonly fields: infer F extends PropertyValidators }
+  ? VObject<
+      D,
+      Expand<
+        Omit<F, C> &
+          (Mode extends "required" ? { _e2ee: typeof e2eeEnvelopeValidator } : { [K in C & keyof F]: VOptional<F[K]> } & { _e2ee: VOptional<typeof e2eeEnvelopeValidator> }) &
+          { [K in B as `_bi_${K}`]: VString<string, "optional"> } &
+          SystemFieldValidators<Name>
+      >
+    >
+  : never;
 
 /** `validator` (a table's) with the system fields added, as Convex's `schema.doc()` does: in every variant of a union. */
 export function withSystemFields(table: string, validator: GenericValidator): GenericValidator {

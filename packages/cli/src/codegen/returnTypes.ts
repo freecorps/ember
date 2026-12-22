@@ -320,12 +320,18 @@ export class TypeOracle {
       // signatures) costs more than it saves here, where a module's results depend on its imports' bodies too (errors).
       const builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
       this.builder = builder;
-      const inference = new Inference(builder.getProgram(), o, builder, this.modules, crashes);
+      const inference = new Inference(builder.getProgram(), o, builder, this.modules, crashes, restarts === MAX_RESTARTS);
       const result = inference.run();
       this.last = inference.keys;
       // A checker that threw half way through a question may answer the next ones wrongly (it keeps what it was
       // resolving): the pass runs again on a new one, without the questions that crashed. Files are not parsed again.
-      if (!inference.crashed || restarts === MAX_RESTARTS) return result;
+      // The last one stops at its first crash instead: what it was not asked is told as a crash is, function by function.
+      if (!inference.crashed) return result;
+      if (restarts === MAX_RESTARTS) {
+        // `diagnostics()` checks the files with this builder's checker: not with one that crashed.
+        this.builder = ts.createSemanticDiagnosticsBuilderProgram(rootNames, COMPILER_OPTIONS, host, this.builder);
+        return result;
+      }
     }
   }
 }
@@ -385,8 +391,11 @@ class Inference {
   /** A question crashed this checker: nothing it says from then on is cached, and `infer` starts again. */
   crashed = false;
   private readonly crashes: Crashes;
-  constructor(program: ts.Program, o: InferOptions, builder: ts.SemanticDiagnosticsBuilderProgram, cache: Map<string, ModuleCache>, crashes: Crashes) {
+  /** No other checker comes after this one (`MAX_RESTARTS`): once it crashes, nothing more is asked of it. */
+  private readonly last: boolean;
+  constructor(program: ts.Program, o: InferOptions, builder: ts.SemanticDiagnosticsBuilderProgram, cache: Map<string, ModuleCache>, crashes: Crashes, last: boolean) {
     this.crashes = crashes;
+    this.last = last;
     this.program = program;
     this.o = o;
     this.builder = builder;
@@ -420,6 +429,7 @@ class Inference {
   private ask<T>(question: string, ask: () => T): { value: T } | { crash: string } {
     const known = this.crashes.get(question);
     if (known !== undefined) return { crash: known };
+    if (this.last && this.crashed) return { crash: `not asked: it had crashed on ${this.crashes.size} other questions` };
     try {
       return { value: ask() };
     } catch (e) {
@@ -435,6 +445,8 @@ class Inference {
     const functions = new Map<string, FunctionTypeInfo>();
     const inferred: string[] = [];
     const crashes: string[] = [];
+    // Asked once, by the first module that is not in the cache: before anything of this pass could crash.
+    let docs: { value: unknown } | { crash: string } | undefined;
     for (const m of this.o.modules) {
       const sf = this.program.getSourceFile(m.file);
       if (!sf) {
@@ -453,18 +465,19 @@ class Inference {
         continue;
       }
       inferred.push(m.path);
-      const docs = this.ask("docs", () => this.printer.docs());
-      if ("crash" in docs) {
-        this.printer.withoutDocs();
-        if (!crashes.length) crashes.push(`TypeScript itself crashed on the data model (${docs.crash}): the documents functions return are printed as objects, not as Doc<"table">`);
+      if (!docs) {
+        docs = this.ask("docs", () => this.printer.docs());
+        if ("crash" in docs) this.printer.withoutDocs();
+        if ("crash" in docs) crashes.push(`TypeScript itself crashed on the data model (${docs.crash}): the documents functions return are printed as objects, not as Doc<"table">`);
       }
       const mark = this.printer.mark();
       const asking = this.ask(`module ${m.path}`, () => this.inferModule(m, sf));
       if ("crash" in asking) crashes.push(`${relative(dirname(this.o.projectDir), m.file).split("\\").join("/")}: TypeScript itself crashed on this module (${asking.crash}): the return types of its functions are \`unknown\`; add \`returns:\` validators`);
       const own = "value" in asking ? asking.value : asked.map((n): [string, FunctionTypeInfo] => [n, { returns: "unknown", errors: [], doc: [], source: null }]);
       for (const [name, info] of own) functions.set(name, info);
-      // A crash of the module or of the data model is told by the pass, not by a function: a cached module would not repeat it.
-      if (!this.crashed && !crashes.length) this.cache.set(m.file, { key, before, functions: own, named: this.printer.since(mark) });
+      // A crash of the module or of the data model (every module's documents) is told by the pass, not by a function: a
+      // cached module would not repeat it. Another module's crash says nothing about this one, on a checker without any.
+      if (!this.crashed && !("crash" in docs) && !("crash" in asking)) this.cache.set(m.file, { key, before, functions: own, named: this.printer.since(mark) });
       else this.cache.delete(m.file);
     }
     return { functions, named: this.printer.namedTypes(), inferred, crashes };

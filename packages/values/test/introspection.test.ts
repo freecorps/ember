@@ -133,4 +133,12 @@ describe("validator introspection", () => {
     expectTypeOf(v.literal("a").value).toEqualTypeOf<"a">();
     expectTypeOf<VOptional<VId<GenericId<"t">>>>().toEqualTypeOf<VId<GenericId<"t">, "optional">>();
   });
+
+  test("v.record(keys, values), as Convex's, from untyped code: refused, never the keys' validator taken as the values'", () => {
+    const record = v.record as unknown as (...args: unknown[]) => unknown;
+    expect(() => record(v.id("users"), v.number())).toThrow("write v.record(values)");
+    expect(() => record(v.string(), v.number())).toThrow("write v.record(values)");
+    // @ts-expect-error one argument: the values'
+    expect(() => v.record(v.string(), v.number())).toThrow();
+  });
 });
