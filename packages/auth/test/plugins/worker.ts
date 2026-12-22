@@ -1,10 +1,10 @@
 // Test-only Worker: an Ember app wired the way the generated entry is (functions + the Better Auth Durable Object with
 // the profile outbox), with the plugin config of `auth.config.ts`.
-import { env } from "cloudflare:workers";
+import { DurableObject, env } from "cloudflare:workers";
 import { stripe } from "@better-auth/stripe";
 import { authOutbox, createEmberWorker } from "@freecorps/ember-runtime";
 import createEngine from "@freecorps/ember-server";
-import { admin, organization, phoneNumber } from "better-auth/plugins";
+import { admin, organization, phoneNumber, username } from "better-auth/plugins";
 import { createAccessControl } from "better-auth/plugins/access";
 import type { AuthCommandIn, AuthCommandOut } from "../../src/commands.ts";
 import { withInternalRefreshForTests } from "../../src/refresh/test-flag.ts";
@@ -193,6 +193,7 @@ const tenantOptions = {
     }),
     admin(),
     phoneNumber({ sendOTP: () => {} }),
+    username({ immutableUsername: true }),
     stripe({ stripeClient, stripeWebhookSecret: "whsec_test_ember_tenant", subscription: { enabled: true, plans: [{ name: "pro", priceId: PRICE_PRO }] } }),
   ],
   ember: { commands: tenantCommands },
@@ -200,6 +201,15 @@ const tenantOptions = {
 export const tenantOne = emberAuth(tenantOptions as never, { project: "plug-tenant", binding: "AUTH_TENANT_ONE" });
 export const tenantFour = emberAuth(tenantOptions as never, withTestShards({ project: "plug-tenant", binding: "AUTH_TENANT_FOUR" }, { shards: CMD_SHARDS, placeKey: CMD_PLACE_KEY }));
 export const TenantOneAuth = tenantOne.Auth;
+/** The same with integer ids, which Better Auth converts (`Number`) on their way to SQLite. */
+export const tenantSerial = emberAuth({ ...tenantOptions, advanced: { database: { generateId: "serial" } } } as never, { project: "plug-tenant", binding: "AUTH_TENANT_SERIAL" });
+export const TenantSerialAuth = tenantSerial.Auth;
+/** The commands' side of an Auth DO of the version before the tenant checks: it has `applyCommands` only, and refuses for good. */
+export class BeforeTenantsAuth extends DurableObject {
+  applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]> {
+    return Promise.resolve(batch.map((c) => (source === "global:main" ? { id: c.id, ok: true } : { id: c.id, ok: false, error: { code: "CommandRefused", message: "only global:main sends Auth commands" } })));
+  }
+}
 export class TenantFourAuth extends tenantFour.Auth {
   override async remote(m: Parameters<InstanceType<typeof tenantFour.Auth>["remote"]>[0]) {
     const ns = (env as { AUTH_TENANT_FOUR: DurableObjectNamespace }).AUTH_TENANT_FOUR;

@@ -168,6 +168,7 @@ import { bodyKeys, createDirectory, type Directory } from "./shards/reservations
 import { deferSends } from "./shards/sends.ts";
 import { writeFirstOf } from "./shards/write-first.ts";
 import { captureDatabaseHooks, type CapturedHooks } from "./plugin-hooks.ts";
+import { sendCommands } from "./command-classes.ts";
 import { createCommandApplier, type CommandApplierDeps, type AuthCommandIn, type AuthCommandOut, type CommandContext } from "./commands.ts";
 import { AUTH_REMOTE_UNAVAILABLE, createRouter, homeUsersOnly, isRemoteRead, type RemoteAnswer, type RemoteOp, type Router } from "./shards/router.ts";
 import { turnstileGate, type TurnstileSettings } from "./turnstile.ts";
@@ -339,6 +340,11 @@ export interface AuthRpc {
    * each once by `(source, id)`; one answer per command, up to the first `retry` (`commands.ts`).
    */
   applyCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]>;
+  /**
+   * The same, for every source but `global:main` (§7.1): an Auth DO of a version without the tenant checks does not have
+   * it, so the call fails and the rows wait, where `applyCommands` would refuse them for good.
+   */
+  applyTenantCommands(source: string, batch: AuthCommandIn[]): Promise<AuthCommandOut[]>;
   /** Auth shards (#217 c2, §5.2): D's answer to a reserve. Refused (`AuthNotRoutable`) where there is no directory. */
   reserve(m: ReserveMsg): Promise<ReserveAnswer>;
   /** Auth shards: the holder's answer to D's query about a key it may hold (§5.2 step 7). */
@@ -2738,6 +2744,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return bounded(() => commands.apply(source, batch));
     }
 
+    applyTenantCommands(source: string, batch: AuthCommandIn[]) {
+      return this.applyCommands(source, batch);
+    }
+
     async stats(): Promise<AuthStats> {
       const router = this.#adapterRouter;
       return { ...this.counters, migration: this.applied, ...(router ? { copyJoinFallbacks: router.stats().copyFallbacks } : {}) };
@@ -2908,7 +2918,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** `EmberAuthHook.commands` (#235): an app shard's alarm sends a pair's first rows to its Auth shard. */
     commands: {
       ...(layout ? { shards: layout.n, resolve: async (_env: AuthEnv, kind: string, key: string) => (await place(await placeKeyOf(), `${kind}:${key}`)) % layout.n } : {}),
-      apply: (env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]) => stubOf(env, target).applyCommands(source, batch),
+      apply: (env: AuthEnv, target: number, source: string, batch: AuthCommandIn[]) => sendCommands(stubOf(env, target), source, batch),
     },
   };
 }

@@ -132,7 +132,7 @@ const WHOLE_TABLE_MODELS = ["jwks"];
 /** The physical tables of the `WHOLE_TABLE_MODELS` (`jwks`). */
 const wholeTableNames = (options: BetterAuthOptions) => tableSpecs(options).filter((t) => WHOLE_TABLE_MODELS.includes(t.key)).map((t) => t.name);
 /** The `limit` that reads every row (the SQL gets no `LIMIT`). */
-const ALL_ROWS = Number.MAX_SAFE_INTEGER;
+export const ALL_ROWS = Number.MAX_SAFE_INTEGER;
 
 /**
  * `findMany` on a `WHOLE_TABLE_MODELS` model with no `limit` gets `ALL_ROWS`, before the factory would apply its

@@ -43,7 +43,7 @@ export const ALLOWED = {
   authCommands: {
     expect: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.applyCommands"] },
     reason:
-      "a mutation that issued Auth commands (ctx.authCommands): the shard's alarm sends them to the Auth DO, one call per batch of up to 32 per Auth shard, off the mutation's own ack path; a mutation that issues none adds no call",
+      "a mutation that issued Auth commands (ctx.authCommands): the shard's alarm sends them to the Auth DO, one call per batch of up to 32 per Auth shard, off the mutation's own ack path; a mutation that issues none adds no call. From any shard but `global:main` the same one call is `auth.applyTenantCommands` (slice 3), which examples/files-auth-jobs/test/singletons.test.ts counts on the real Auth DO",
     removedBy: "by design (#235, docs/design/auth-commands.md §11, decision 13); one Auth DO at N = 1, the target's own Auth shard at N > 1 (#235 slice 2)",
   },
   routedToGlobal: {

@@ -51,6 +51,8 @@ import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransac
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { checkActive, checkTeam, ownRows, owns, Permanent, refusal, tenantFields, visible } from "./command-authority.ts";
 import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
+import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
+import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
 import type { CapturedHooks, DatabaseHooksEntry } from "./plugin-hooks.ts";
 import { AUTH_NOT_ROUTABLE } from "./routing.ts";
@@ -383,6 +385,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     if (c.model === "session" && c.op === "update" && SESSION_IDENTITY.some((f) => c.data[f] !== undefined)) {
       return new Permanent("CommandRefused", "a session's token and userId are never set by command");
     }
+    if (c.model === "teamMember" && c.op === "update" && (c.data.teamId !== undefined || c.data.userId !== undefined)) {
+      return new Permanent("CommandRefused", "a teamMember row is never moved to another team or user: delete it and create the new one");
+    }
     const tables = getAuthTables(options);
     const no = refusal(a, source, c, tables, hiddenFieldsOf(c.model, tables[c.model]?.fields ?? {}, deps.hiddenUserFields));
     if (no) return no;
@@ -453,6 +458,25 @@ export function createCommandApplier(deps: CommandApplierDeps) {
   };
 
   /**
+   * `write()`, at one Auth DO, where a user a row names is a foreign key and SQLite does not say which one broke: when no
+   * row has the user, `USER_NOT_FOUND`, as at N > 1. (No wait for it there: one pair, so an earlier create is applied.)
+   */
+  const userKnown = async <T>(ctx: CommandContext, db: Pick<DBAdapter<BetterAuthOptions>, "findOne">, c: AuthCommandIn, t: Try, write: () => Promise<T>): Promise<T> => {
+    try {
+      return await write();
+    } catch (e) {
+      if (shards || t.hookFailure || !/FOREIGN KEY constraint failed/.test(messageOf(e))) throw e;
+      const tables = getAuthTables(ctx.options);
+      for (const [name, f] of Object.entries(fieldsOf(ctx.options, c.model))) {
+        const id = c.data[name];
+        if (f.references?.model !== tables.user!.modelName || typeof id !== "string") continue;
+        if (!(await db.findOne({ model: "user", where: [{ field: "id", value: id }] }))) throw new Permanent("USER_NOT_FOUND", "User not found");
+      }
+      throw e;
+    }
+  };
+
+  /**
    * The effect, inside the command's transaction (§4.4 step 2). Throws `Permanent` for a result that is a failure,
    * which rolls back whatever a hook wrote. A `before` hook that returns `false` cancels a write and Better Auth
    * answers `null`, as for a row that is not there: the row is read first, so the two get their own codes. The source's
@@ -472,18 +496,23 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     if (c.op === "create") {
       const data = toDb(ctx.options, c.model, c.data);
       await checkTeam(a, db, c);
-      const created: object | null = await hooks.createWithHooks(data, model);
+      const created: object | null = await userKnown(ctx, db, c, t, () =>
+        c.model === "teamMember" ? hooks.createWithHooks(data, model, { fn: (d) => createTeamMember(db, d as Record<string, unknown>) }) : hooks.createWithHooks(data, model),
+      );
       if (!created) throw refusedBy("create");
       return written(data, created);
     }
     const asked = whereToDb(ctx.options, c.model, c.where);
     const own = await ownRows(a, db, c);
-    // The command's clauses first: at N > 1 the first owner named decides the shard, and theirs is this one.
+    // The command's clauses first: at N > 1 the router routes by the placement field, or else by the id, and by the first
+    // clause on that field, which is then the command's own: this shard's.
     const where = own && [...asked, ...own];
     if (c.op === "deleteMany") {
       if (!where) return { count: 0 };
+      const teams = c.model === "teamMember" ? await teamsOf(db, where) : [];
       const count: unknown = await hooks.deleteManyWithHooks(where, model);
       if (count === null) throw refusedBy("delete");
+      await countSeats(db, teams);
       return { count: typeof count === "number" ? count : 0 };
     }
     const row = where && (await db.findOne<{ id: string } & Record<string, unknown>>({ model: c.model, where }));
@@ -491,15 +520,15 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // One row, by its id: a `where` that matches several names the one read here.
     const byId: Where[] = [{ field: "id", value: row.id }];
     if (c.op === "update") {
-      await checkTeam(a, db, c);
       const set = toDb(ctx.options, c.model, c.data);
       const data = c.model === "session" ? await checkActive(a, db, row, set) : set;
-      const updated: object | null = await hooks.updateWithHooks(data, byId, model);
+      const updated: object | null = await userKnown(ctx, db, c, t, () => hooks.updateWithHooks(data, byId, model));
       if (!updated) throw refusedBy("update");
       return written({ ...row, ...data }, updated);
     }
     await hooks.deleteWithHooks(byId, model);
     if (await db.findOne({ model: c.model, where: byId })) throw refusedBy("delete");
+    if (c.model === "teamMember") await countSeats(db, [row.teamId]);
     return undefined;
   };
 
@@ -662,11 +691,11 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     async apply(source: string, batch: unknown): Promise<AuthCommandOut[]> {
       if (typeof source !== "string" || !source) throw new Error("applyCommands: no source");
       const commands = checkBatch(batch);
-      const authority = commandAuthority(deps.ember, source);
       ensure();
       prune();
       const out: AuthCommandOut[] = [];
       const ctx = await deps.context();
+      const authority = commandAuthority(deps.ember, source, usesNumericIds(ctx.options));
       const flush = { left: COMMAND_FLUSH_MS };
       for (const c of commands) {
         const answer = await applyOne(ctx, source, authority, c, flush);

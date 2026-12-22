@@ -31,6 +31,15 @@ describe("commandAuthority", () => {
     for (const source of ["billing", "billing:", "person:", "user:U"]) expect(commandAuthority(ember, source)).toEqual({ as: "none" });
   });
 
+  it("integer ids: a key that is not the canonical text of a safe integer is no tenant's", () => {
+    const ember = { commands: { userShard: "user", system: ["billing"] } };
+    for (const key of ["5", "0", "-3", "9007199254740991"]) expect([commandAuthority(ember, `org:${key}`, true), commandAuthority(ember, `user:${key}`, true)]).toEqual([org(key), { as: "user", user: key }]);
+    for (const key of ["05", "5.0", " 5", "5 ", "0x5", "5e0", "+5", "-0", "5.5", "9007199254740993", "1e21", "NaN", "Infinity", "acme"]) for (const kind of ["org", "user"]) expect([key, commandAuthority(ember, `${kind}:${key}`, true)]).toEqual([key, { as: "none" }]);
+    expect(commandAuthority(ember, "billing:05", true)).toEqual({ as: "system" });
+    // Text ids are compared as they are.
+    expect(commandAuthority(ember, "org:05")).toEqual(org("05"));
+  });
+
   it("the organizations' kind is replicate.organization.shard: then org:<id> is no organization's shard", () => {
     const ember = { replicate: { organization: { shard: "tenant" } } };
     expect(commandAuthority(ember, "tenant:X")).toEqual(org("X"));

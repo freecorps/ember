@@ -65,10 +65,10 @@ const ORG_FIELD: Readonly<Record<string, string>> = {
 };
 /**
  * §7.3: written by system sources only, whatever the schema's `input` says: what identifies or restricts a user
- * (`phoneNumber` signs a user in, like the email), and what names a payment account.
+ * (the phone number and the username sign a user in, like the email), and what names a payment account.
  */
 const SYSTEM_ONLY: Readonly<Record<string, readonly string[]>> = {
-  user: ["email", "emailVerified", "phoneNumber", "phoneNumberVerified", "role", "banned", "banReason", "banExpires", "stripeCustomerId"],
+  user: ["email", "emailVerified", "phoneNumber", "phoneNumberVerified", "username", "role", "banned", "banReason", "banExpires", "stripeCustomerId"],
   organization: ["slug", "stripeCustomerId"],
   subscription: ["stripeCustomerId", "stripeSubscriptionId", "stripeScheduleId"],
 };
@@ -121,6 +121,7 @@ export function refusal(a: CommandAuthority, source: string, c: Command, tables:
       return refused(`${c.model}.${f} is written by a system source only`);
     }
   }
+  if (c.model === "member" && c.op === "update" && c.data.userId !== undefined) return refused("a member row keeps its user: delete it and create the other's");
   const own = ORG_FIELD[c.model];
   if (a.as === "org" && own !== undefined && own !== "id" && (c.op === "create" || c.data[own] !== undefined) && c.data[own] !== a.org) {
     return refused(`an organization's shard writes ${c.model} rows of its own organization only (${own})`);
@@ -161,9 +162,9 @@ export async function owns(a: CommandAuthority, db: Reads, model: string, row: R
   return true;
 }
 
-/** A new team of a `teamMember` row is the source's. A missing team and another organization's get the same answer. */
+/** The team of a new `teamMember` row is the source's. A missing team and another organization's get the same answer. */
 export async function checkTeam(a: CommandAuthority, db: Reads, c: Command): Promise<void> {
-  if (a.as !== "org" || c.model !== "teamMember" || (c.op !== "create" && c.data.teamId === undefined)) return;
+  if (a.as !== "org" || c.model !== "teamMember") return;
   if ((await teamOrg(db, c.data.teamId)) !== a.org) throw refused("teamId names no team of the organization");
 }
 
@@ -178,12 +179,14 @@ export async function checkActive(a: CommandAuthority, db: Reads, row: Row, data
   const nextOrg = org === undefined ? row.activeOrganizationId : org;
   const id = (x: unknown): x is string => typeof x === "string" && x !== "";
   const userId = String(row.userId);
-  if (isSet(org) && !(id(org) && (await db.findOne({ model: "member", where: [eq("organizationId", org), eq("userId", userId)] })))) throw failed();
+  // Each new value must be the very id of the row it finds: numeric ids are converted on their way to SQLite, and what is
+  // stored here goes into the JWT's `org` claim as it is.
+  if (isSet(org) && !(id(org) && (await db.findOne<Row>({ model: "member", where: [eq("organizationId", org), eq("userId", userId)] }))?.organizationId === org)) throw failed();
   if (isSet(team)) {
     if (!id(team) || !id(nextOrg)) throw failed();
     // By the organization too: it is read on the organization's home, and another's team is not found there.
     const found = await db.findOne<Row>({ model: "team", where: [eq("organizationId", nextOrg), eq("id", team)] });
-    if (!found || !(await db.findOne({ model: "teamMember", where: [eq("teamId", team), eq("userId", userId)] }))) throw failed();
+    if (found?.id !== team || found.organizationId !== nextOrg || !(await db.findOne({ model: "teamMember", where: [eq("teamId", team), eq("userId", userId)] }))) throw failed();
   }
   const leaves = org !== undefined && team === undefined && isSet(row.activeTeamId) && org !== row.activeOrganizationId && (org !== null || a.as !== "system");
   return leaves ? { ...data, activeTeamId: null } : data;
@@ -194,8 +197,9 @@ export async function checkActive(a: CommandAuthority, db: Reads, row: Row, data
  * command's): a `before` hook may change any other field, as for a request, but not take the row to another tenant.
  */
 export function tenantFields(a: CommandAuthority, c: Command): readonly string[] {
+  if (c.model === "teamMember") return a.as === "system" && c.op === "create" ? [] : ["teamId", "userId"];
   if (a.as === "system") return setsActive(c) ? ["userId", ...ACTIVE] : [];
   if (c.model === "session") return ["userId", ...ACTIVE];
-  if (c.model === "teamMember") return ["teamId"];
+  if (c.model === "member") return ["organizationId", "userId"];
   return ["id", ...(c.model === "user" ? [] : [ORG_FIELD[c.model]!])];
 }

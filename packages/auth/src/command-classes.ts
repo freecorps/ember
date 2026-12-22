@@ -18,6 +18,13 @@ export interface EmberAuthCommands {
   orgMemberUsers?: boolean;
 }
 
+interface CommandsRpc<B, O> {
+  applyCommands(source: string, batch: B): Promise<O>;
+  applyTenantCommands(source: string, batch: B): Promise<O>;
+}
+/** One pair's batch to its Auth shard, by the RPC of its source (`AuthRpc.applyTenantCommands`). */
+export const sendCommands = <B, O>(auth: CommandsRpc<B, O>, source: string, batch: B): Promise<O> => (source === "global:main" ? auth.applyCommands(source, batch) : auth.applyTenantCommands(source, batch));
+
 /** What a source may do: its class, and the one organization or user it speaks for. */
 export type CommandAuthority = { as: "system" } | { as: "org"; org: string; memberUsers: boolean } | { as: "user"; user: string } | { as: "none" };
 
@@ -52,14 +59,21 @@ export function commandClassesOf(ember: unknown, who: string): Classes {
   return { system: system as string[], org, user: userShard ?? null, memberUsers: orgMemberUsers };
 }
 
-/** §7.1's table: the authority of the shard named `source`. */
-export function commandAuthority(ember: unknown, source: string): CommandAuthority {
+/** Whether `key` is how an integer id is written: `5`, never `05`, `5.0`, ` 5` or `0x5`, which name the same row. */
+const canonicalInteger = (key: string): boolean => Number.isSafeInteger(Number(key)) && String(Number(key)) === key;
+
+/**
+ * §7.1's table: the authority of the shard named `source`. `numericIds`: the ids are integers (`generateId: "serial"`),
+ * and an id's value is converted on its way to SQLite, so only the canonical text of one names an organization or a user.
+ */
+export function commandAuthority(ember: unknown, source: string, numericIds = false): CommandAuthority {
   const c = commandClassesOf(ember, "auth");
   if (source === "global:main") return { as: "system" };
   const colon = source.indexOf(":");
   const [kind, key] = [source.slice(0, Math.max(colon, 0)), source.slice(colon + 1)];
   if (!kind || !key) return { as: "none" };
   if (c.system.includes(kind)) return { as: "system" };
+  if (numericIds && !canonicalInteger(key)) return { as: "none" };
   if (kind === c.org) return { as: "org", org: key, memberUsers: c.memberUsers };
   if (kind === c.user) return { as: "user", user: key };
   return { as: "none" };

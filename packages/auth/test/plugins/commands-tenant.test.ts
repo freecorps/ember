@@ -6,6 +6,8 @@
  */
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getOrgAdapter } from "better-auth/plugins/organization";
+import { membershipKey } from "../../src/command-teams.ts";
 import { COMMAND_MODELS, type AuthCommandIn, type AuthCommandOut } from "../../src/commands.ts";
 import { randomAlnum, shardOf, taggedRandom } from "../../src/routing.ts";
 import type { AuthRpc } from "../../src/worker.ts";
@@ -134,9 +136,20 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       const before = await rowOf(model, rowId(X, model));
       for (const to of [model === "teamMember" ? Y.team : Y.id, null]) expect(code(await update(X.from, model, rowId(X, model), { [field]: to }))).toBe("CommandRefused");
       expect(await rowOf(model, rowId(X, model))).toEqual(before);
-      if (model !== "teamMember") return;
-      const second = await make("team", X.id, rowsOf.team(X.id));
-      applied(await update(X.from, model, X.teamMember, { teamId: second }), { teamId: second });
+    });
+
+    it("a member's user never changes, by the command or by a hook of the app", async () => {
+      const other = await userOn(1);
+      const before = [await rowOf("member", X.member), await rowOf("teamMember", X.teamMember)];
+      expect(code(await update(X.from, "member", X.member, { userId: other }))).toBe("CommandRefused");
+      expect(code(await update(X.from, "member", X.member, { role: "admin", userId: other }))).toBe("CommandRefused");
+      tenantHooks.on = (model) => (["member", "teamMember"].includes(model) ? { data: { userId: other } } : undefined);
+      // At N = 4 the user's own shard has no reference for it: refused a step before, by the router.
+      expect(code(await update(X.from, "member", X.member, { role: "admin" }))).toBe(N === 1 ? "CommandRefused" : "CommandNotRoutable");
+      expect(code(await to(at(X.id), X.from, "member", "create", [], { id: idOn(1), ...rowsOf.member(X.id, await userOn(1)) }))).toBe("CommandRefused");
+      // A team membership: whoever sends it.
+      for (const source of [X.from, MAIN]) expect(code(await update(source, "teamMember", X.teamMember, { createdAt: 5 }))).toBe(N === 1 ? "CommandRefused" : "CommandNotRoutable");
+      expect([await rowOf("member", X.member), await rowOf("teamMember", X.teamMember)]).toEqual(before);
     });
 
     it.each([["member", "organizationId"], ["invitation", "organizationId"], ["team", "organizationId"], ["organizationRole", "organizationId"], ["teamMember", "teamId"]])("%s deleteMany by %s: its own rows; another's count 0, as none", async (model, field) => {
@@ -224,6 +237,8 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       expect(answer(await rename(X.user))).toEqual(answer(await rename(idOn(2))));
 
       tenantCommands.orgMemberUsers = true;
+      // Neither changed, nor probed for one that is taken.
+      expect(code(await update(X.from, "user", X.user, { username: "someone_else" }))).toBe("CommandRefused");
       const done = await rename(X.user);
       applied(done, { id: X.user, name: "By its organization" });
       // What Better Auth shows an organization of its members, not the rest of their account.
@@ -243,6 +258,51 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     });
   });
 
+  describe("a team's memberships keep what Better Auth keeps beside them", () => {
+    const seats = async (t: string) => Number((await rowOf("team", t))!.memberCount);
+    const add = (t: string, user: string, source = X.from) => to(at(t), source, "teamMember", "create", [], { id: idOn(at(t)), teamId: t, userId: user, createdAt: now() });
+
+    it("never moved, by any source; created once per user and team; the team's count follows every write", async () => {
+      const [team, user] = [await make("team", X.id, rowsOf.team(X.id)), await userOn(2)];
+      for (const source of [X.from, MAIN]) for (const data of [{ teamId: team }, { userId: user }]) expect([source, code(await update(source, "teamMember", X.teamMember, data))]).toEqual([source, "CommandRefused"]);
+      expect(await seats(X.team)).toBe(1);
+      const first = await add(team, user);
+      applied(first);
+      for (const source of [X.from, MAIN]) expect(code(await add(team, user, source))).toBe("Conflict");
+      // A row of before, with no key: still the pair's only one.
+      await on(at(team), `UPDATE "teamMember" SET "membershipKey" = NULL WHERE "teamId" = ?`, team);
+      expect(code(await add(team, user))).toBe("Conflict");
+      applied(await add(team, X.user));
+      expect(await seats(team)).toBe(2);
+      applied(await remove(X.from, "teamMember", (first as { result: { id: string } }).result.id));
+      expect(await seats(team)).toBe(1);
+      applied(await to(at(team), X.from, "teamMember", "deleteMany", by("teamId", team)), { count: 1 });
+      expect([await seats(team), await seats(X.team)]).toEqual([0, 1]);
+    });
+
+    if (N === 1) {
+      it("so the plugin's own calls hold: its key, its limit after a delete, and a member added back", async () => {
+        const team = await make("team", X.id, rowsOf.team(X.id));
+        const [a, b, c] = [await userOn(0), await userOn(0), await userOn(0)];
+        /** Better Auth's add under a limit of 2 members per team. */
+        const plugin = (userId: string) =>
+          runInDurableObject(stub(0), async (i) => (await getOrgAdapter((await (i as unknown as { auth: { $context: Promise<never> } }).auth.$context) as never, { teams: { enabled: true } } as never).addTeamMemberWithLimit({ teamId: team, userId, maximumMembersPerTeam: 2 })).status);
+        const key = async (userId: string) => (await on(0, `SELECT "membershipKey" FROM "teamMember" WHERE "teamId" = ? AND "userId" = ?`, team, userId))[0]?.membershipKey;
+        expect(await plugin(a)).toBe("added");
+        expect(await key(a)).toBe(await membershipKey(team, a));
+        applied(await add(team, b));
+        expect(await key(b)).toBe(await membershipKey(team, b));
+        expect(await plugin(c)).toBe("limitReached");
+        applied(await to(0, X.from, "teamMember", "deleteMany", [...by("teamId", team), ...by("userId", a)]), { count: 1 });
+        expect(await plugin(c)).toBe("added");
+        // Every team of a user, by a system source.
+        applied(await to(0, MAIN, "teamMember", "deleteMany", by("userId", c)), { count: 1 });
+        expect(await plugin(a)).toBe("added");
+        expect(await on(0, `SELECT "userId" FROM "teamMember" WHERE "teamId" = ? ORDER BY "userId"`, team)).toEqual([a, b].sort().map((userId) => ({ userId })));
+      });
+    }
+  });
+
   describe("a user's shard", () => {
     const me = () => `user:${X.user}`;
     beforeEach(() => void (tenantCommands.userShard = "user"));
@@ -250,7 +310,7 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     it("its own profile, but not what identifies, restricts or bills it; no other user's row", async () => {
       applied(await update(me(), "user", X.user, { name: "Mine", locale: "pt-BR" }), { name: "Mine", locale: "pt-BR" });
       const before = await rowOf("user", X.user);
-      const never: Data[] = [{ email: "a@example.test" }, { emailVerified: true }, { phoneNumber: "+15550100" }, { phoneNumberVerified: true }, { role: "admin" }, { banned: false }, { banReason: "x" }, { banExpires: null }, { stripeCustomerId: "cus" }, { tier: "gold" }];
+      const never: Data[] = [{ email: "a@example.test" }, { emailVerified: true }, { phoneNumber: "+15550100" }, { phoneNumberVerified: true }, { role: "admin" }, { banned: false }, { banReason: "x" }, { banExpires: null }, { stripeCustomerId: "cus" }, { username: "someone_else" }, { tier: "gold" }];
       for (const data of never) expect([data, code(await update(me(), "user", X.user, { name: "x", ...data }))]).toEqual([data, "CommandRefused"]);
       expect(await rowOf("user", X.user)).toEqual(before);
       const other = await update(me(), "user", Y.user, { name: "Theirs" });
@@ -258,7 +318,11 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       expect(answer(other)).toEqual(answer(await update(me(), "user", idOn(0), { name: "Theirs" })));
       expect(await rowOf("user", Y.user)).toMatchObject({ name: "Synthetic" });
       expect(code(await remove(me(), "user", X.user))).toBe("CommandRefused");
-      applied(await update(MAIN, "user", X.user, { role: "admin", tier: "gold", phoneNumber: `+1555${Date.now()}` }));
+      const name = `tenant_${rnd()}`.toLowerCase().replace(/[^a-z0-9_]/g, "").slice(0, 30);
+      applied(await update(MAIN, "user", X.user, { role: "admin", tier: "gold", phoneNumber: `+1555${Date.now()}`, username: name }));
+      // The username's plugin never derives it from the display name of an update.
+      applied(await update(me(), "user", X.user, { displayUsername: "Someone Else" }), { displayUsername: "Someone Else" });
+      expect(await rowOf("user", X.user)).toMatchObject({ username: name });
     });
 
     it("its own sessions; no other user's, and nothing of an organization", async () => {
@@ -332,6 +396,11 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
         expect([source, code(await update(source, "member", X.member, { role: "x" }))]).toEqual([source, "CommandRefused"]);
       }
       expect(await rowOf("member", X.member)).toEqual(before);
+      // Text ids: nothing on the way to SQLite makes another spelling of an id the same id.
+      const [flipped] = [X.id.replace(/[a-z]/i, (ch) => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase()))];
+      for (const id of [flipped, `${X.id} `, ` ${X.id}`, `${X.id}\0`, `${X.id}\n`, `${X.id}\uD800`, `${X.id}:`]) {
+        expect([id, code(await update(`org:${id}`, "member", X.member, { role: "x" }))]).toEqual([id, "NotFound"]);
+      }
       // Nothing in the command says who it is from.
       const forged = await to(at(Y.id), X.from, "member", "update", by("id", Y.member), { role: "x" }, { source: MAIN, org: Y.id, as: "system" } as Partial<AuthCommandIn>);
       expect(code(forged)).toBe("NotFound");
@@ -393,6 +462,14 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
   });
 
   if (N === 1) {
+    it("a user no row has is USER_NOT_FOUND, as at N > 1; another missing row stays a ValidationError", async () => {
+      const create = (org: string, user: string) => to(0, MAIN, "member", "create", [], { id: idOn(0), ...rowsOf.member(org, user) });
+      expect(answer(await create(X.id, "no-such-user"))).toEqual({ code: "USER_NOT_FOUND", message: "User not found" });
+      expect(code(await to(0, X.from, "teamMember", "create", [], { id: idOn(0), teamId: X.team, userId: "no-such-user", createdAt: now() }))).toBe("USER_NOT_FOUND");
+      expect(code(await update(MAIN, "member", X.member, { userId: "no-such-user" }))).toBe("USER_NOT_FOUND");
+      expect(code(await create("no-such-org", X.user))).toBe("ValidationError");
+    });
+
     it("a where that matches several rows is searched in the source's own: another tenant's neither hides one nor shows itself", async () => {
       // Y's rows come first in every table here: X's search must not stop at them.
       const Z = await tenant(1, 2);
@@ -495,6 +572,72 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       await evictDurableObject(source);
     }
   });
+});
+
+describe("integer ids (generateId \"serial\"): only the canonical text of one names a tenant", () => {
+  const serial = () => env.AUTH_TENANT_SERIAL.get(env.AUTH_TENANT_SERIAL.idFromName("auth"));
+  const sql = (q: string, ...args: SqlStorageValue[]) => runInDurableObject(serial(), (_i, s) => s.storage.sql.exec(q, ...args).toArray() as Row[]);
+  const send = async (source: string, model: string, id: unknown, data: Data) => {
+    const c: AuthCommandIn = { id: crypto.randomUUID().replaceAll("-", ""), model, op: "update", where: by("id", id), data, createdAt: now() };
+    const [a] = (await (serial() as unknown as AuthRpc).applyCommands(source, [c])) as AuthCommandOut[];
+    return "error" in a! ? a.error.code : a && "ok" in a;
+  };
+  beforeAll(async () => {
+    const d = new Date().toISOString();
+    await send(MAIN, "user", "1", { name: "x" });
+    for (const u of [7, 8]) await sql(`INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (?, 'Synthetic', ?, 0, ?, ?)`, u, `serial-${u}@example.test`, d, d);
+    await sql(`INSERT INTO "organization" ("id", "name", "slug", "createdAt") VALUES (5, 'Synthetic', 'serial-5', ?)`, d);
+    await sql(`INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") VALUES (3, 5, 7, 'member', ?)`, d);
+    await sql(`INSERT INTO "team" ("id", "name", "organizationId", "memberCount", "createdAt") VALUES (4, 'Synthetic', 5, 1, ?)`, d);
+    await sql(`INSERT INTO "teamMember" ("id", "teamId", "userId", "createdAt") VALUES (6, 4, 7, ?)`, d);
+    await sql(`INSERT INTO "session" ("id", "userId", "token", "expiresAt", "createdAt", "updatedAt") VALUES (9, 7, 'serial-token', ?, ?, ?)`, new Date(now() + 3_600_000).toISOString(), d, d);
+  });
+
+  it("org:5 and user:7 write their rows; org:05, org:5.0, org: 5, org:0x5 and user:07 are nobody's", async () => {
+    tenantCommands.userShard = "user";
+    for (const key of ["05", "5.0", " 5", "5 ", "0x5", "5e0", "+5", "0b101"]) {
+      expect([key, await send(`org:${key}`, "organization", "5", { name: "Taken" }), await send(`org:${key}`, "member", "3", { role: "owner" })]).toEqual([key, "CommandRefused", "CommandRefused"]);
+    }
+    expect(await send("user:07", "user", "7", { name: "Taken" })).toBe("CommandRefused");
+    expect(await sql(`SELECT "name" FROM "organization" UNION SELECT "name" FROM "user"`)).toEqual([{ name: "Synthetic" }]);
+    expect([await send("org:5", "organization", "5", { name: "Mine" }), await send("org:5", "member", "3", { role: "admin" }), await send("user:7", "user", "7", { name: "Mine" })]).toEqual([true, true, true]);
+    expect(await send("org:5", "organization", "6", { name: "x" })).toBe("NotFound");
+  });
+
+  it("a session's active organization and team are stored only as the ids of the rows they name", async () => {
+    tenantCommands.userShard = "user";
+    for (const source of ["user:7", MAIN]) {
+      await sql(`UPDATE "session" SET "activeOrganizationId" = NULL, "activeTeamId" = NULL`);
+      for (const data of [{ activeOrganizationId: "05" }, { activeOrganizationId: "5.0" }, { activeOrganizationId: " 5" }, { activeOrganizationId: "5", activeTeamId: "04" }]) expect([data, await send(source, "session", "9", data)]).toEqual([data, "CommandRefused"]);
+      expect(await send(source, "session", "9", { activeOrganizationId: "5", activeTeamId: "4" })).toBe(true);
+      expect(await sql(`SELECT "activeOrganizationId" AS o, "activeTeamId" AS t FROM "session"`)).toEqual([{ o: "5", t: "4" }]);
+    }
+  });
+});
+
+it("an organization's command that meets an Auth DO of the version before waits for the new one, and is not refused for good", async () => {
+  const before = { AUTH_TENANT_ONE: env.AUTH_BEFORE_TENANTS };
+  let old = true;
+  const calls: string[] = [];
+  const org = `org:skew-${rnd()}`;
+  commandsTo.auth = { commands: { apply: async (e: never, target: number, source: string, batch: AuthCommandIn[]) => (calls.push(old ? "before" : "after"), tenantOne.commands.apply(old ? (before as never) : e, target, source, batch)) } } as unknown as typeof commandsTo.auth;
+  const source = env.SHARD.get(env.SHARD.idFromName(org));
+  try {
+    const res = await SELF.fetch(`${ORIGIN}/api/mutation`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:issue", args: { commands: [{ model: "invitation", op: "deleteMany", where: by("organizationId", org.slice(4)) }] }, shard: org }) });
+    expect(res.status).toBe(200);
+    await vi.waitFor(() => expect(calls.length).toBeGreaterThan(2), { timeout: 5000 });
+    const count = (t: string) => runInDurableObject(source, (_i, s) => Number(s.storage.sql.exec(`SELECT COUNT(*) AS n FROM "${t}"`).one().n));
+    expect([await count("_ember_auth_commands"), await count("commandResults")]).toEqual([1, 0]);
+    old = false;
+    await vi.waitFor(async () => expect(await count("commandResults")).toBe(1), { timeout: 5000 });
+    expect(await runInDurableObject(source, (_i, s) => JSON.stringify(s.storage.sql.exec(`SELECT * FROM "commandResults"`).toArray()))).toContain("count");
+    // `global:main`'s go on as before, whichever version answers.
+    const [main] = await tenantOne.commands.apply(before as never, 0, MAIN, [{ id: "skew", model: "user", op: "delete", where: by("id", "x"), data: {}, createdAt: now() }]);
+    expect(main).toMatchObject({ ok: true });
+  } finally {
+    commandsTo.auth = auth;
+    await evictDurableObject(source);
+  }
 });
 
 it("the cases above cover every model a command may name", () => {

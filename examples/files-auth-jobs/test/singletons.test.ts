@@ -24,6 +24,8 @@ const ALLOWED = {
   sessionCheck: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.lookupSession"] },
   jwksFetch: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.getJwks"] },
   authCommands: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.applyCommands"] },
+  // The same one call, from any shard but `global:main`.
+  tenantCommands: { counts: { global: 0, system: 0, auth: 1 }, calls: ["auth.applyTenantCommands"] },
 } satisfies Record<string, Calls>;
 
 const BASE = "http://localhost:8787";
@@ -207,7 +209,7 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
   it("a mutation's Auth command is one applyCommands from the shard's alarm (authCommands, #235); the next mutation none", async () => {
     const eva = await signUp("Eva");
     const nameOf = () => runInDurableObject(env.AUTH.get(env.AUTH.idFromName("auth")), (_i, state: DurableObjectState) => state.storage.sql.exec(`SELECT "name" FROM "user" WHERE "id" = ?`, eva.id).one().name);
-    // Through the shard's own stub (uncounted): global:main is the only source Auth takes commands from until slice 3,
+    // Through the shard's own stub (uncounted): of these two shards only global:main may rename a user,
     // and the Worker's route to it would count as `global`.
     const mutate = (shard: string, fn: string, args: unknown) => async () =>
       expect(await (shardStub(shard) as unknown as { mutation(s: string, f: string, a: unknown, i: null, internal: boolean): Promise<unknown> }).mutation(shard, fn, args, null, false)).toMatchObject({ ok: true });
@@ -219,7 +221,7 @@ describe("singleton guard with the real Auth DO (PLAN D16)", () => {
     const shard = `org:commands-${Date.now()}`;
     await mutate(shard, "testing:clearUploads", {})();
     await until(() => registeredAt(shard), (at) => at !== null);
-    expect(await singletonCalls(mutate(shard, "testing:renameUser", { userId: eva.id, name: "Refused" })), "an org shard's").toEqual(ALLOWED.authCommands);
+    expect(await singletonCalls(mutate(shard, "testing:renameUser", { userId: eva.id, name: "Refused" })), "an org shard's").toEqual(ALLOWED.tenantCommands);
     expect(await nameOf()).toBe("Renamed");
   });
 
