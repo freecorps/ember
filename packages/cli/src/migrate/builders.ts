@@ -9,6 +9,7 @@
 // - The names (`customQuery`, `customCtx`, `Triggers`, the base) are convex-helpers' and Convex's own, by symbol.
 // - The function is one visible declaration, called with what the converted code calls it with.
 // - Its `ctx` is only read, in the calls of READS, or handed to a function of the app held to the same rule.
+// - Of the identity it uses only whether there is one, and what Ember's has under the same name.
 // - What it returns is an object literal whose keys are all written out, none of them one of `ctx`'s own.
 // - In a query or a mutation, a Promise is awaited where it is made, so that dropping the `await` changes nothing; in an
 //   action, no function it reaches became synchronous.
@@ -17,6 +18,7 @@
 import ts from "typescript";
 import { isAsync, isFnNode, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
+import { identityUses, isIdentityCall } from "./identity.ts";
 
 export type BuilderPlan =
   /** `customCtx(triggers.wrapDB)`: Ember fires triggers on every write, so the base builder is the same. */
@@ -40,6 +42,8 @@ const EMBER_CTX = ["now", "random", "component", "authCommands", "authAdmin", "e
 const READS = new Set(["db.get", "db.query", "db.normalizeId", "auth.getUserIdentity", "storage.getUrl", "storage.getMetadata", "runQuery"]);
 /** An action's own: each runs a function of its own. */
 const ACTION_CALLS = new Set(["runMutation", "runAction"]);
+/** What Ember's identity has as Convex's does; the other claims are in its `claims`. */
+const IDENTITY = new Set(["subject", "issuer"]);
 const QUERY_METHODS = new Set(["withIndex", "withSearchIndex", "fullTableScan", "order", "filter", ...QUERY_TERMINALS]);
 const KIND: Record<string, BuilderKind> = { customQuery: "query", customMutation: "mutation", customAction: "action" };
 /** The argument constants of convex-helpers, written out: their validators are Convex's, which Ember does not take. */
@@ -68,7 +72,8 @@ const HOW = {
   replaces: (name: string) => (name === "db" ? "it replaces `ctx.db`: check access in the middleware, or in a query's `authorize`" : `it replaces \`ctx.${name}\`: keep Ember's, and give yours another name`),
   calls: (what: string) => `it calls \`${what}\`, which cannot be followed`,
   async: "it stays async, and the middleware of a query or a mutation is synchronous",
-  shared: (name: string) => `\`${name}\` stays async because actions use it too, and the middleware of a query or a mutation is synchronous: give these a synchronous copy`,
+  shared: (name: string) => `\`${name}\` stays async because not only queries and mutations may call it, and their middleware is synchronous: give these a synchronous copy`,
+  identity: (use: string) => `\`${use}\`: Ember's identity has \`subject\` and \`issuer\`, and the other claims in \`claims\`, so a check on them would let everyone through: read what it needs from \`claims\``,
   promise: (what: string) => `\`${what}\` is a Promise that is not awaited there, or an \`await\` of something else than \`ctx\` and the app's functions`,
   sync: (name: string) => `\`${name}\`, which it calls, became synchronous for queries and mutations, and in an action its calls on \`ctx\` are Promises: give the action a copy of its own`,
   unknownArgs: "what its `args` declares cannot be read: name them in an object literal, or in a constant",
@@ -164,8 +169,11 @@ function constantOf(a: Analysis, id: ts.Identifier): ts.Expression | undefined {
 }
 
 const references = new WeakMap<Analysis, Map<ts.Symbol, ts.Identifier[]>>();
-/** Every use of a name of the app, its declaration and the import and export specifiers left out. */
-function usesOf(a: Analysis, d: ts.Node): ts.Identifier[] {
+/**
+ * Every use of a name of the app, its declaration and the import and export specifiers left out; undefined when some
+ * cannot be seen: its module is taken whole somewhere (`import()`, `export * as`, `f(ns)`).
+ */
+function usesOf(a: Analysis, d: ts.Node): ts.Identifier[] | undefined {
   let index = references.get(a);
   if (!index) {
     const all: Map<ts.Symbol, ts.Identifier[]> = new Map();
@@ -176,10 +184,12 @@ function usesOf(a: Analysis, d: ts.Node): ts.Identifier[] {
       }
       ts.forEachChild(n, visit);
     };
-    for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+    // (Those of the app, and what it imports from outside its folder.)
+    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && !/\/(node_modules|_generated)\//.test(sf.fileName)) visit(sf);
     references.set(a, (index = all));
   }
   const s = targetOf(a, d);
+  if (s?.declarations?.some((x) => a.callers.isOpen(x.getSourceFile()))) return undefined;
   return (s && index.get(s)) ?? [];
 }
 const isDeclaredName = (n: ts.Identifier): boolean =>
@@ -213,19 +223,35 @@ function readFn(a: Analysis, e: ts.Expression, depth = 0): FnNode | undefined {
   if (isFnNode(x)) return "asteriskToken" in x && x.asteriskToken ? undefined : x;
   if (!ts.isIdentifier(x) || depth > 8) return undefined;
   const d = onlyDecl(a, x);
-  if (d && ts.isFunctionDeclaration(d) && a.inProject(d)) return d.body && !d.asteriskToken && !usesOf(a, x).some(isAssigned) ? d : undefined;
+  if (d && ts.isFunctionDeclaration(d) && a.inProject(d)) return d.body && !d.asteriskToken && usesOf(a, x)?.every((u) => !isAssigned(u)) ? d : undefined;
   const init = constantOf(a, x);
   return init && readFn(a, init, depth + 1);
 }
 
 const mentions = (n: ts.Node, name: string): boolean => (ts.isIdentifier(n) && n.text === name) || !!ts.forEachChild(n, (x) => mentions(x, name));
 
+/** Whether a function, or one of the app it calls, uses more of the identity than Ember's has under the same name. */
+function readsClaims(a: Analysis, fn: FnNode, seen = new Set<FnNode>()): boolean {
+  if (seen.has(fn)) return false;
+  seen.add(fn);
+  let hit = false;
+  const visit = (n: ts.Node): void => {
+    if (hit) return;
+    if (isIdentityCall(n)) hit = identityUses(a, n).some((u) => !u.field || !IDENTITY.has(u.field));
+    const f = ts.isCallExpression(n) ? a.functionOf(n.expression) : undefined;
+    if (f) hit ||= readsClaims(a, f, seen);
+    ts.forEachChild(n, visit);
+  };
+  visit(fn);
+  return hit;
+}
+
 /** Whether every trigger of a `Triggers` is one the codemod converts (rewrite.ts `triggerRegistrations`). */
 function triggersConverted(a: Analysis, e: ts.Expression): boolean {
   const id = skipOuter(e);
   const init = ts.isIdentifier(id) ? constantOf(a, id) : undefined;
   if (!init || !ts.isNewExpression(init) || !isHelper(a, init.expression, "Triggers", "triggers")) return false;
-  return usesOf(a, id).every((r) => {
+  return !!usesOf(a, id)?.every((r) => {
     const p = outer(r).parent;
     if (!ts.isPropertyAccessExpression(p) || p.questionDotToken) return false;
     if (p.name.text === "wrapDB") return !isAssigned(p);
@@ -233,7 +259,7 @@ function triggersConverted(a: Analysis, e: ts.Expression): boolean {
     if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== p || !ts.isExpressionStatement(call.parent) || !ts.isSourceFile(call.parent.parent)) return false;
     const [table, fn] = call.arguments;
     const f = fn && skipOuter(fn);
-    return call.arguments.length === 2 && ts.isStringLiteralLike(table!) && !!f && isFnNode(f) && (!isAsync(f) || a.becomesSync(f)) && !mentions(f, "innerDb");
+    return call.arguments.length === 2 && ts.isStringLiteralLike(table!) && !!f && isFnNode(f) && (!isAsync(f) || a.becomesSync(f)) && !mentions(f, "innerDb") && !readsClaims(a, f);
   });
 }
 
@@ -248,6 +274,8 @@ class Reader {
   private readonly seen = new Map<FnNode, Set<string>>();
   /** Functions whose call is a Promise in Convex. */
   private readonly promises = new Set<FnNode>();
+  /** The calls that answer the identity. */
+  private readonly identities = new Set<ts.Node>();
   /** The function's own `ctx`. */
   private ctx: ts.Symbol | undefined;
   private readonly a: Analysis;
@@ -272,6 +300,8 @@ class Reader {
       this.seen.clear();
       this.read(fn, 0, ["ctx"]);
     }
+    const isRead = (n: ts.Node): boolean => (isFnNode(n) && this.seen.has(n)) || (!!n.parent && isRead(n.parent));
+    for (const call of this.identities) for (const u of identityUses(this.a, call, isRead)) if (!u.field || !IDENTITY.has(u.field)) this.reasons.add(HOW.identity(norm(u.node, 60)));
   }
 
   /** `{ ctx: { ... }, args: {} }` */
@@ -322,7 +352,7 @@ class Reader {
     if (!ts.isIdentifier(x)) return undefined;
     const init = constantOf(this.a, x);
     const o = init && skipOuter(init);
-    return o && ts.isObjectLiteralExpression(o) && usesOf(this.a, x).every((u) => u === x) ? o : undefined;
+    return o && ts.isObjectLiteralExpression(o) && usesOf(this.a, x)?.every((u) => u === x) ? o : undefined;
   }
 
   /** Reads a function whose parameter `at` is `path` (none: it gets nothing of `ctx`). */
@@ -335,7 +365,7 @@ class Reader {
     // (A call in synchronous code goes to the synchronous copy of a helper that has one; the builder's own function has no call.)
     const copied = this.seen.size > 1 && this.a.twins.has(fn) && this.a.sync.has(fn);
     if (this.isAction && this.a.becomesSync(fn)) this.reasons.add(HOW.sync(name));
-    if (!this.isAction && this.a.sharedWithActions.has(fn)) return void this.reasons.add(HOW.shared(name));
+    if (!this.isAction && !copied && (this.a.sharedWithActions.has(fn) || this.a.callers.unseen(fn))) return void this.reasons.add(HOW.shared(name));
     if (!this.isAction && isAsync(fn) && !copied && !this.a.becomesSync(fn)) this.reasons.add(HOW.async);
     if (isAsync(fn)) this.promises.add(fn);
     const ctx = new Map<ts.Symbol, readonly string[]>();
@@ -352,7 +382,9 @@ class Reader {
       } else this.reasons.add(HOW.ctx(norm(param, 40)));
     }
     const visit = (n: ts.Node): void => {
-      if (ts.isTypeNode(n)) return;
+      // (`f(ctx)<T>` is one of its types too, with a call in it.)
+      if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
+      if (isIdentityCall(n)) this.identities.add(n);
       if (n.kind === ts.SyntaxKind.ThisKeyword) this.reasons.add(HOW.calls("this"));
       if (ts.isIdentifier(n) && !isMemberName(n) && !isDeclaredName(n)) {
         const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n);
@@ -367,7 +399,10 @@ class Reader {
       if (n !== fn && isFnNode(n) && (this.isAction ? this.a.becomesSync(n) : isAsync(n))) this.reasons.add(this.isAction ? HOW.sync(this.a.nameOf(n)) : HOW.promise(norm(n, 60)));
       ts.forEachChild(n, visit);
     };
-    for (const p of fn.parameters) if (p.initializer) visit(p.initializer);
+    for (const p of fn.parameters) {
+      visit(p.name); // (the defaults in a pattern)
+      if (p.initializer) visit(p.initializer);
+    }
     if (fn.body) visit(fn.body);
   }
 
@@ -380,7 +415,7 @@ class Reader {
     if (ts.isCallExpression(p) && p.expression !== at) {
       const i = p.arguments.indexOf(at as ts.Expression);
       const f = readFn(this.a, p.expression);
-      if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || path.length > 2) return bad();
+      if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !f.parameters[i] || path.length > 2) return bad();
       return this.read(f, i, path);
     }
     let members = path.slice(1);
@@ -518,7 +553,7 @@ function declaredArgs(a: Analysis, e: ts.Expression | undefined): { names: strin
   const helper = a.exportOf(x);
   if (helper?.module.startsWith("convex-helpers/") && Object.hasOwn(HELPER_ARGS, helper.name)) return { names: HELPER_ARGS[helper.name]!.names };
   const init = constantOf(a, x);
-  const own = init && usesOf(a, x).every((u) => isRead(u)) ? literalNames(init) : undefined;
+  const own = init && usesOf(a, x)?.every((u) => isRead(u)) ? literalNames(init) : undefined;
   return own ? { names: own, constant: x.text } : undefined;
 }
 /** A constant used as an `args`, spread, or read by name: never changed. */
@@ -594,7 +629,10 @@ function checkHandlers(a: Analysis, builder: ts.CallExpression, names: string[] 
       if (args) again(ts.isPropertyAssignment(args) ? args.initializer : undefined, p);
       return follow(p);
     }
-    if (ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const) return usesOf(a, p.name).forEach(follow);
+    if (ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const) {
+      const uses = usesOf(a, p.name);
+      return uses ? uses.forEach(follow) : void reasons.add(HOW.hidden);
+    }
     reasons.add(HOW.hidden);
   };
   follow(builder);

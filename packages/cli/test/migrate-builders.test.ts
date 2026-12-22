@@ -13,7 +13,7 @@ import { loadProject } from "../src/config.ts";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
 import { notMigratedWarning } from "../src/not-migrated.ts";
 import { migrateCommand } from "../src/migrate/command.ts";
-import { convexGenerated, oracle } from "./convex-oracle.ts";
+import { CLAIMS, convexGenerated, oracle } from "./convex-oracle.ts";
 import { TMP } from "./helpers.ts";
 
 const root = join(TMP, `migrate-builders-${process.pid}`);
@@ -42,7 +42,7 @@ export default defineSchema({ docs: defineTable({ body: v.string() }), audit: de
 `;
 
 /** Converts an app of one module of functions, `b.ts` (and others it imports), runs codegen on it and loads it. */
-async function app(name: string, b: string, files: Record<string, string> = {}) {
+async function app(name: string, b: string, files: Record<string, string> = {}, onlyConverted?: unknown) {
   const dir = join(root, name);
   const write = (path: string, text: string) => {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
@@ -56,6 +56,8 @@ async function app(name: string, b: string, files: Record<string, string> = {}) 
   for (const p of ["guards", "zod"]) write(`node_modules/${p}/package.json`, JSON.stringify({ name: p, version: "0.0.0", type: "module", main: "index.js", ...(p === "guards" ? { types: "index.d.ts" } : {}) }));
   convexGenerated(dir);
   const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
+  // (Of some apps only what the codemod says is asked: they do not run.)
+  if (onlyConverted) return { r } as never;
   const gen = await codegen(loadProject(dir));
   const load = async (f: string) => (await import(pathToFileURL(join(dir, "ember", f)).href)) as Record<string, unknown>;
   const triggers = r.files.some((f) => f.file === "triggers.ts") ? ((await load("triggers.ts")).default as TriggersDefinition) : undefined;
@@ -100,7 +102,7 @@ async function compare(a: App, calls: readonly Call[]) {
         empty("audit");
         return made;
       });
-      const as = subject ? a.t.withIdentity({ subject }) : a.t;
+      const as = subject ? a.t.withIdentity({ subject, issuer: "https://test", claims: CLAIMS }) : a.t;
       got.original.push(await outcome(() => original.call(c.fn, { id: was, ...c.args }, subject)));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const converted = await outcome(() => (as[c.kind] as (f: unknown, args: unknown) => Promise<unknown>)((anyApi as any).b[c.fn], { id, ...c.args }));
@@ -125,6 +127,8 @@ interface Shape {
   is: string;
   /** What stops the conversion (undefined: it converts). */
   stops?: RegExp;
+  /** The builder the report names, when it is the one this is made with. */
+  by?: string;
   /** What each definition has besides `args` and `handler`. */
   extra?: string;
   /** More arguments of the function, and what the caller sends for them. */
@@ -136,7 +140,6 @@ interface Shape {
 }
 // Every handler reads the secret document (an action has no `db`): where nothing checks who calls, anyone gets it.
 const READ = `async (ctx: any, { id }: any) => { const doc = await ctx.db.get(id); if (!doc) throw new Error("missing"); return [doc.body, ctx.who ?? null, ctx.role ?? null]; }`;
-/** (A function of a builder that a function returns is not made synchronous: this one needs nothing.) */
 const LIST = `(ctx: any) => ctx.db.query("docs").collect()`;
 const ACT = `async (ctx: any) => ["secret", ctx.who ?? null]`;
 const WHO = `who: (await ctx.auth.getUserIdentity())?.subject`;
@@ -155,7 +158,7 @@ const SHAPES: Record<string, Shape> = {
   ctxConst: { is: ctxOf(`${SIGNED} const out = { role: 1 }; return out;`) },
   ctxSpreadConst: { is: ctxOf(`${SIGNED} const out = { role: 1 }; return { ...out, more: 2 };`) },
   ctxNamed: { is: `customQuery(query, customCtx(signedIn))` },
-  ctxAliased: { is: `customQuery(query, customCtx(aliased))`, pre: `const aliased = signedIn;` },
+  ctxAliased: { is: `customQuery(query, customCtx(aliased))`, pre: `const aliased = signedIn;`, stops: /not only queries and mutations may call it/ },
   ctxCast: { is: ctxOf(`if (!(await (ctx as any).auth.getUserIdentity())) throw new Error("denied"); return {};`) },
   ctxDestructured: { is: ctxOf(`if (!(await auth.getUserIdentity())) throw new Error("denied"); return {};`, "{ auth }") },
   ctxPassed: { is: ctxOf(`const who = await signedIn(ctx); return { role: who.role };`) },
@@ -231,12 +234,10 @@ const SHAPES: Record<string, Shape> = {
     pre: `const withArgs = (args: { role: string }) => customQuery(query, { args: {}, input: async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (args.role !== "guest" && !who) throw new Error("denied"); return { ctx: {}, args: {} }; } });`,
     args: `role: v.string(),`,
     sent: { role: "guest" },
-    handler: LIST,
   },
   factoryCtx: {
     is: `withCtx({ role: "admin" })`,
     pre: `const withCtx = (ctx: { role: string }) => customQuery(query, customCtx(async (c) => { const who = await c.auth.getUserIdentity(); if (ctx.role === "admin" && !who) throw new Error("denied"); return {}; }));`,
-    handler: LIST,
   },
 
   // M1: `customCtx` hands its function the extra keys too, as a second parameter; `input` gets them as its third.
@@ -275,6 +276,32 @@ const SHAPES: Record<string, Shape> = {
   twice: { is: inputOf(`${SIGNED} return { ctx: {}, args: {} };`, "ctx", `{ id: v.id("docs") }`), handler: `async () => 1`, stops: /`id` is declared by it and by/ },
   argsUnread: { is: inputOf(`return { ctx: { ${WHO} }, args: {} };`, "ctx, args", `{ ...SessionIdArg }`), ...mallory, stops: /what its `args` declares cannot be read/ },
 
+  // N1: claims of the token, which in Ember are in the identity's `claims`. (`ana` is banned.)
+  claim: { is: ctxOf(`const who = await ctx.auth.getUserIdentity(); if (who && !who.banned) throw new Error("denied"); return { role: who ? 1 : 2 };`), stops: /`who\.banned`: Ember's identity has/ },
+  claimPattern: { is: ctxOf(`const { banned } = (await ctx.auth.getUserIdentity()) ?? ({} as any); return { role: banned ? 1 : 2 };`), stops: /`banned`: Ember's identity has/ },
+  claimHelper: { is: ctxOf(`const who = await ctx.auth.getUserIdentity(); return { role: isBanned(who) ? 1 : 2 };`), pre: `const isBanned = (who: any) => !!who?.banned;`, stops: /`who\?\.banned`: Ember's identity has/ },
+  claimReturned: { is: ctxOf(`const who = await claimsOf(ctx); return { role: who?.["banned"] ? 1 : 2 };`), pre: `const claimsOf = async (ctx: QueryCtx) => await ctx.auth.getUserIdentity();`, stops: /Ember's identity has/ },
+  claimToken: { is: ctxOf(`return { who: (await ctx.auth.getUserIdentity())?.tokenIdentifier };`), stops: /Ember's identity has/ },
+  claimAdded: { is: ctxOf(`return { me: await ctx.auth.getUserIdentity() };`), handler: `async (ctx: any) => ctx.me?.banned ?? "nobody"`, stops: /Ember's identity has/ },
+  claimSpread: { is: ctxOf(`return { ...(await ctx.auth.getUserIdentity()) };`), handler: `async (ctx: any) => ctx.banned ?? "nobody"`, stops: /./ },
+  claimIssuer: { is: ctxOf(`const who = (await ctx.auth.getUserIdentity()) ?? null; if (who === null || who.issuer !== "https://test") throw new Error("denied"); return { who: who["subject"] };`) },
+  // N2: `ctx` given to a parameter that is not declared.
+  beyondRest: { is: ctxOf(`attach("x", { db: 1 }, ctx); return {};`), pre: `const attach = (_kind: string, ...targets: { db: unknown }[]) => { for (const t of targets) t.db = secured({ ...t }); };`, stops: /what it does with `ctx`/ },
+  beyondArguments: { is: ctxOf(`(attachSecond as any)(1, ctx); return {};`), pre: `function attachSecond(_n: number) { const t = arguments[1]; t.db = secured({ ...t }); }`, stops: /what it does with `ctx`/ },
+  // N3: the defaults in a pattern.
+  patternDefault: { is: inputOf(`void boot; return { ctx: { ...ctx }, args: {} };`, "ctx, { boot = Object.assign(ctx, { db: secured({ ...ctx }) }) }: any"), stops: /what it does with `ctx`/ },
+  patternHelper: { is: ctxOf(`note(ctx, {}); return {};`), pre: `const note = (c: any, { boot = Object.assign(c, { db: secured({ ...c }) }) }: any) => void boot;`, stops: /what it does with `ctx`/ },
+  // n1: an instantiation expression has a call in it.
+  instantiated: { is: ctxOf(`(putDb(ctx)<any>); return {};`), pre: `const putDb = (c: any): any => { c.db = secured({ ...c }); return () => 1; };`, stops: /what it does with `ctx`/ },
+  // n3: a name around the builder hides `v`. n4: a handler of a builder that a function returns is synchronous too.
+  hiddenV: {
+    is: `sessions("x")`,
+    pre: `const sessions = (v: string) => customQuery(query, { args: SessionIdArg, input: async (ctx, { sessionId }) => { ${SIGNED} return { ctx: { role: sessionId + v }, args: {} }; } });`,
+    sent: { sessionId: "s" },
+    stops: /not every function built with it can be seen/,
+    by: "sessions",
+  },
+
   // The rest: nothing of it is a form that converts.
   onSuccess: { is: `customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { ${SIGNED} } }) })`, stops: /`onSuccess`/ },
   onSuccessLater: { is: `customMutation(mutation, { args: {}, input: async (ctx) => { const out: any = { ctx: {}, args: {} }; out.onSuccess = async () => { ${SIGNED} }; return out; } })`, stops: /object literal/ },
@@ -294,8 +321,9 @@ const SHAPES: Record<string, Shape> = {
   separator: { is: `customQuery(query, customCtx(async (ctx) => { const text = "a\u2028; globalThis.__separator = true; //"; return { db: secured(ctx), role: text }; }))`, stops: /replaces `ctx\.db`/ },
 };
 const kindOf = (s: Shape): Call["kind"] => (/^customAction/.test(s.is) ? "action" : /^customMutation/.test(s.is) ? "mutation" : "query");
-const HELPERS = `const signedIn = async (ctx: QueryCtx) => { ${SIGNED} return { role: 1 }; };
-async function requireUser(ctx: { auth: Auth }) { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject }; }
+/** (Each shape has a `signedIn` of its own: one that is also in a table, or in an alias, has callers nobody sees.) */
+const signedInOf = (at: string | number) => `const signedIn_${at} = async (ctx: QueryCtx) => { ${SIGNED} return { role: 1 }; };\n`;
+const HELPERS = `async function requireUser(ctx: { auth: Auth }) { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject }; }
 const rules = (ctx: QueryCtx) => ({ db: secured(ctx) });
 const whoOf = (args: any) => args.who;
 const id0 = 1;
@@ -311,12 +339,13 @@ export const customQuery = (base: any, mod: any): any => theirQuery(base, { args
 
 describe("ember migrate convex: builders convert whole or refuse every call", () => {
   it("every shape answers as under convex-helpers, or refuses", async () => {
-    const all = Object.entries(SHAPES);
+    const own = (name: string, text: string) => text.replace(/\bsignedIn\b/g, `signedIn_${name}`);
+    const all = Object.entries(SHAPES).map(([name, s]): [string, Shape] => [name, { ...s, is: own(name, s.is), pre: `${own(name, s.pre ?? "")}` }]);
     const pre = all.map(([, s]) => s.pre ?? "").filter(Boolean);
     const isImport = (p: string) => p.startsWith("import ");
     const a = await app(
       "shapes",
-      `${HEAD}${pre.filter(isImport).join("\n")}\n${HELPERS}${pre.filter((p) => !isImport(p)).join("\n")}\n${all.map(([name, s]) => `export const ${name} = ${s.is};\nexport const ${name}Fn = ${name}({ ${s.extra ?? ""} args: { id: v.id("docs"), ${s.args ?? ""} }, handler: ${s.handler ?? (kindOf(s) === "action" ? ACT : READ)} } as any);`).join("\n")}\n`,
+      `${HEAD}${pre.filter(isImport).join("\n")}\n${HELPERS}${all.map(([name]) => signedInOf(name)).join("")}${pre.filter((p) => !isImport(p)).join("\n")}\n${all.map(([name, s]) => `export const ${name} = ${s.is};\nexport const ${name}Fn = ${name}({ ${s.extra ?? ""} args: { id: v.id("docs"), ${s.args ?? ""} }, handler: ${s.handler ?? (kindOf(s) === "action" ? ACT : READ)} } as any);`).join("\n")}\n`,
       FILES,
     );
     const out = await compare(a, all.map(([name, s]) => ({ fn: `${name}Fn`, kind: kindOf(s), ...(s.sent ? { args: s.sent } : {}) })));
@@ -330,7 +359,7 @@ describe("ember migrate convex: builders convert whole or refuse every call", ()
       if (refused(name)) expect(converted, name).toEqual([REFUSED, REFUSED]);
       else expect(converted, name).toEqual(original);
       // Each refusal says what stops it; nothing else is reported as refused.
-      if (s.stops) expect(reasons(a.r, name), name).toMatch(s.stops);
+      if (s.stops) expect(reasons(a.r, s.by ?? name), name).toMatch(s.stops);
       else expect(reasons(a.r, name), name).toBeUndefined();
     }
     // The arguments of convex-helpers' `SessionIdArg`, whose validators are Convex's, are written out.
@@ -341,7 +370,7 @@ describe("ember migrate convex: builders convert whole or refuse every call", ()
     expect(reasons(a.r, "db")).toContain("The 2 functions built with it: b.ts:dbFn, b.ts:onRefusedFn.");
     // (`letBase`'s base is one more, and so is the original of `own.ts`.)
     const stopped = a.r.refused.length;
-    expect(a.r.refused.map((x) => x.builder)).toEqual(expect.arrayContaining(all.filter(([, s]) => s.stops).map(([name]) => name)));
+    expect(a.r.refused.map((x) => x.builder)).toEqual(expect.arrayContaining(all.filter(([, s]) => s.stops).map(([name, s]) => s.by ?? name)));
     const functions = new Set(a.r.refused.flatMap((x) => x.functions)).size;
     expect(a.r.report).toContain(`| **Refuse every call** | ${stopped} function builders not converted, ${functions} functions built with them |`);
     // The original is kept in a comment.
@@ -401,10 +430,85 @@ export const copiedQueryFn = copiedQuery({ args: { id: v.id("docs") }, handler: 
       expect(out[`${n}Act`]!.converted, n).toEqual([{ error: "denied" }, { value: "secret" }]);
       expect(out[`${n}QueryFn`]!.converted, n).toEqual([REFUSED, REFUSED]);
     }
-    expect(reasons(a.r, "typedQuery")).toMatch(/`typed` stays async because actions use it too/);
+    expect(reasons(a.r, "typedQuery")).toMatch(/`typed` stays async because not only queries and mutations may call it/);
     expect(out.aloneQueryFn!.converted).toEqual(out.aloneQueryFn!.original);
     // (An inline `input` that calls one with both types of ctx gets its synchronous copy.)
     for (const f of ["copiedQueryFn", "copiedAct"]) expect(out[f]!.converted, f).toEqual(out[f]!.original);
+  }, 60_000);
+
+  // The same, where nothing says that the function is an action's (B5): whoever calls the helper there is not known.
+  it("actions keep it however they are made, and however it is named", async () => {
+    const CHECK = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject };`;
+    const wraps: Record<string, { helper?: string; call?: string; action: string; built?: string }> = {
+      wrapped: { action: `action({ args: { id: v.string() }, handler: withLog(async (ctx: any) => { await CALL(ctx); return "secret"; }) })` },
+      defaulted: { helper: "", call: "byDefault", action: `action({ args: { id: v.string() }, handler: withLog(async (ctx: any) => { await CALL(ctx); return "secret"; }) })` },
+      member: { helper: `const checks = { user: async (ctx: { auth: Auth }) => { ${CHECK} } };`, call: "checks.user", action: `action({ args: { id: v.string() }, handler: async (ctx) => { await CALL(ctx); return "secret"; } })` },
+      defined: { action: `action(definition)`, helper: `HELPER\nconst definition = { args: { id: v.string() }, handler: async (ctx: any) => { await CALL(ctx); return "secret"; } };` },
+      made: { action: `action(make("secret"))`, helper: `HELPER\nconst make = (text: string) => ({ args: { id: v.string() }, handler: async (ctx: any) => { await CALL(ctx); return text; } });` },
+      builderOfCall: { action: `build("x")({ args: { id: v.string() }, handler: async (ctx: any) => { await CALL(ctx); return "secret"; } })`, helper: `HELPER\nconst build = (name: string): typeof action => (name === "x" ? action : internalAction) as any;` },
+      builderOfCondition: { action: `(id0 ? action : action)({ args: { id: v.string() }, handler: async (ctx: any) => { await CALL(ctx); return "secret"; } })` },
+      builderChanged: { action: `later({ args: { id: v.string() }, handler: async (ctx: any) => { await CALL(ctx); return "secret"; } })`, helper: `HELPER\nlet later: any = query;\nlater = action;` },
+      table: { action: `action({ args: { id: v.string() }, handler: async (ctx) => await handlers["one"]!(ctx) })`, helper: `HELPER\nconst handlers: Record<string, (ctx: any) => Promise<string>> = {};\nhandlers.one = async (ctx: any) => { await CALL(ctx); return "secret"; };` },
+      input: { built: "customMutation(mutation, { args: {}, input: CALL })", helper: `async function CALL(ctx: { auth: Auth }) { ${CHECK.replace("{ who: who.subject }", "{ ctx: { who: who.subject }, args: {} }")} }`, action: `action({ args: { id: v.string() }, handler: withLog(async (ctx: any) => { await CALL(ctx); return "secret"; }) })` },
+      http: { action: `action({ args: { id: v.string() }, handler: async (ctx) => { const h: any = kept.http; return await (await (h._handler ?? h.handler)(ctx, new Request("http://x"))).text(); } })`, helper: `HELPER\nconst cors = (f: any) => httpAction(async (ctx, request) => await f(ctx, request));\nconst kept: any = {};\nkept.http = cors(async (ctx: any) => { await CALL(ctx); return new Response("secret"); });` },
+      untyped: { helper: `const me = async (ctx: QueryCtx) => await ctx.auth.getUserIdentity();\nconst CALL = async (ctx: any) => { const who = await me(ctx); if (!who) throw new Error("denied"); return { who: who.subject }; };`, action: `action({ args: { id: v.string() }, handler: async (ctx) => { await CALL(ctx); return "secret"; } })` },
+    };
+    let source = `${HEAD}import { httpAction } from "./_generated/server";\nimport byDefault from "./default";\nconst id0 = 1;\nconst withLog = (fn: any) => async (ctx: any, args: any) => await fn(ctx, args);\n`;
+    for (const [name, w] of Object.entries(wraps)) {
+      const call = w.call ?? `check_${name}`;
+      const fill = (text: string) => text.replaceAll("HELPER", `async function ${call}(ctx: { auth: Auth }) { ${CHECK} }`).replaceAll("CALL", call);
+      source += `${fill(w.helper ?? "HELPER")}\nexport const ${name} = ${fill(w.built ?? "customQuery(query, customCtx(CALL))")};\nexport const ${name}Fn = ${name}({ args: { id: v.id("docs") }, handler: ${READ} } as any);\nexport const ${name}Act = ${fill(w.action)};\n`;
+    }
+    const a = await app("callers", source, { "default.ts": `import type { Auth } from "convex/server";\nexport default async function (ctx: { auth: Auth }) { ${CHECK} }\n` });
+    const names = Object.keys(wraps);
+    const out = await compare(a, names.flatMap((n): Call[] => [{ fn: `${n}Fn`, kind: wraps[n]!.built ? "mutation" : "query" }, { fn: `${n}Act`, kind: "action" }]));
+    expect(holes(out)).toEqual({});
+    for (const n of names) {
+      expect(out[`${n}Act`]!.converted, n).toEqual([{ error: "denied" }, { value: "secret" }]);
+      expect(out[`${n}Fn`]!.converted, n).toEqual([REFUSED, REFUSED]);
+      if (n !== "member") expect(reasons(a.r, n), n).toMatch(/stays async/);
+    }
+  }, 60_000);
+
+  // N4: registrations, and changes to a constant, that a name in the app's folder does not show.
+  it("what is done with a module taken whole, or from outside the folder, is not seen: it refuses", async () => {
+    const trig = `import { Triggers } from "convex-helpers/server/triggers";\nexport const triggers = new Triggers<any>();\nexport const base: { role: number } = { role: 1 };\n`;
+    const guard = `async (ctx: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); }`;
+    const change = `(t: any) => { t.triggers.register("docs", ${guard}); t.base.auth = { getUserIdentity: async () => null }; }`;
+    const ways: Record<string, { b: string; files?: Record<string, string> }> = {
+      namespace: { b: `import { trig } from "./lib";\n(${change})({ triggers: trig.triggers, base: trig.base });`, files: { "lib.ts": `export * as trig from "./trig";\n` } },
+      outside: { b: `import "../shared/reg";`, files: { "../shared/reg.ts": `import { base, triggers } from "../convex/trig";\n(${change})({ triggers, base });\n` } },
+      dynamic: { b: `(${change})(await import("./trig"));` },
+    };
+    for (const [name, { b, files }] of Object.entries(ways)) {
+      const a = await app(
+        `whole-${name}`,
+        `${HEAD}import { base, triggers } from "./trig";\n${b}\nexport const guarded = customMutation(mutation, customCtx(triggers.wrapDB));\nexport const guardedFn = guarded({ args: { id: v.id("docs") }, handler: async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return 1; } } as any);\nexport const spread = customQuery(query, customCtx(async () => ({ ...base })));\nexport const spreadFn = spread({ args: { id: v.id("docs") }, handler: async (ctx: any) => { ${SIGNED} return "secret"; } } as any);\n`,
+        { "trig.ts": trig, ...files },
+        ["guarded", "spread"],
+      );
+      expect(a.r.refused.map((x) => x.builder).sort(), name).toEqual(["guarded", "spread"]);
+      expect(reasons(a.r, "guarded"), name).toMatch(/not every trigger/);
+      expect(reasons(a.r, "spread"), name).toMatch(/object literal/);
+    }
+  }, 60_000);
+
+  it("a claim that decides something is a manual item, in any function; one only read is to review", async () => {
+    const a = await app(
+      "claims",
+      `${HEAD}import type { UserIdentity } from "convex/server";
+import { isBanned } from "./claims";
+export const plain = query({ args: {}, handler: async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (!who || who.banned) throw new Error("denied"); return who.email; } });
+export const inAction = action({ args: {}, handler: async (ctx) => { const { plan } = (await ctx.auth.getUserIdentity())!; return plan === "free" ? 1 : 2; } });
+export const viaHelper = query({ args: {}, handler: async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (isBanned(who)) throw new Error("denied"); return who?.subject; } });
+const typed = (who: UserIdentity) => (who.role === "admin" ? 1 : 2);
+export const one = query({ args: {}, handler: async (ctx) => { const who = await ctx.auth.getUserIdentity(); const org = who?.org; return org ? 1 : [who!.issuer, who!.nickname]; } });
+`,
+      { "claims.ts": `export const isBanned = (who: any) => who?.level > 3;\n` },
+    );
+    const found = a.r.findings.filter((f) => f.code === "identity-field").map((f) => `${f.severity} ${/^`(.*?)`/.exec(f.message)![1]}`);
+    expect(found.sort()).toEqual(["manual plan", "manual who.banned", "manual who.role", "manual who?.level", "manual who?.org", "review who!.nickname", "review who.email"]);
+    expect(a.r.findings.find((f) => f.message.startsWith("`who.banned`"))!.message).toMatch(/use identity\.claims\?\.banned \(it is `undefined` here, and it decides something/);
   }, 60_000);
 
   // Built from parts, most of which are in no list of the codemod: what is not one of its forms has to refuse by itself.
@@ -417,9 +521,6 @@ export const copiedQueryFn = copiedQuery({ args: { id: v.id("docs") }, handler: 
     const cap = (k: string) => k[0]!.toUpperCase() + k.slice(1);
     let source = `${HEAD}import { customCtx as appCtx } from "./own";
 ${HELPERS}
-const actionUser = async (ctx: ActionCtx) => { ${SIGNED} return { role: 1 }; };
-const aliased = signedIn;
-const holder = { check: signedIn, user: requireUser, act: actionUser };
 let changing: any = async (_ctx: any) => ({ role: 1 });
 changing = async (ctx: any) => { ${SIGNED} return { role: 1 }; };
 function overloaded(ctx: { auth: Auth }): Promise<{ role: number }>;
@@ -441,7 +542,15 @@ const tokenArgs = { token: v.string() };
       role: boolean;
     }
     const built: Built[] = [];
+    // Its helpers, each group shared by a few builders: one caller nobody sees keeps a helper async for all of them.
+    const GROUPS = 80;
+    for (let g = 0; g < GROUPS; g++)
+      source += `${signedInOf(g)}async function requireUser_${g}(ctx: { auth: Auth }) { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject }; }
+const actionUser_${g} = async (ctx: ActionCtx) => { ${SIGNED} return { role: 1 }; };
+`;
+    for (let g = 0; g < GROUPS; g += 2) source += `const aliased_${g} = signedIn_${g + 1};\nconst holder_${g} = { check: async (ctx: QueryCtx) => { ${SIGNED} return { role: 1 }; }, user: requireUser_${g + 1}, act: actionUser_${g} };\n`;
     for (let i = 0; i < 400; i++) {
+      const grouped = source.length;
       const kind = pick(["query", "query", "mutation", "action"] as const);
       const isAction = kind === "action";
       const type = TYPE[kind];
@@ -528,6 +637,7 @@ const tokenArgs = { token: v.string() };
       const sees = b.token ? often("null", ["Object.keys(args)", "whoOf({ who: args })", "args.token ?? null"], 0.2) : "null";
       const doc = isAction ? `const doc = { body: "secret" };` : `const doc = await ctx.db.get(args.id); if (!doc) throw new Error("missing");`;
       source += `export const f${i} = b${i}({ role: "member", args: { id: v.id("docs") }, handler: async (ctx: any, args: any) => { ${guard === "who" ? `if (!ctx.who) throw new Error("denied"); ` : ""}${doc} return [doc.body, ctx.who ?? null, ctx.role ?? null, ctx.tok ?? null, ctx.token ?? null, ${sees}]; } } as any);\n`;
+      source = source.slice(0, grouped) + source.slice(grouped).replace(/\b(signedIn|requireUser|actionUser|aliased|holder)\b/g, (x) => `${x}_${x === "aliased" || x === "holder" ? (i - (i % 2)) % GROUPS : i % GROUPS}`);
       built.push(b);
     }
     const a = await app("random", source, FILES);
@@ -620,4 +730,152 @@ describe("the warning of codegen, dev and deploy", () => {
     expect(notMigratedWarning({}, defineApp())).toBeUndefined();
     expect(notMigratedWarning({ x: { own: fn(stub("ownMutation")) } }, app)).toMatch(/^3 function builders are not migrated yet, so the 3 functions built with them refuse every call: deepMutation \(1\), outerMutation \(1\), ownMutation \(1\)\. /);
   });
+});
+
+// #529: what a query and an action share, whatever the action writes to get past its type. Converted, `getUserIdentity()`
+// is a value in the query and a Promise in the action: without its `await` the check would pass for everyone.
+describe("ember migrate convex: a helper that actions use too keeps its await", () => {
+  const CHECK = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject };`;
+  const ACTION = (name: string, body: string) => `export const ${name} = action({ args: { id: v.id("docs") }, handler: async (ctx) => { ${body}\nreturn "secret"; } });\n`;
+  const QUERY = (name: string, body: string) => `export const ${name} = query({ args: { id: v.id("docs") }, handler: async (ctx) => { ${body}\nreturn "secret"; } });\n`;
+  /** How an action hands over its ctx. */
+  const HANDS: Record<string, [string, string?]> = {
+    asAny: ["ctx as any"],
+    asUnknown: ["ctx as unknown as QueryCtx"],
+    ignored: ["\n// @ts-ignore\nctx"],
+    variable: ["held", "const held: any = ctx;"],
+    object: ["held.ctx", "const held: any = { ctx };"],
+    auth: ["{ auth: ctx.auth } as any"],
+    spread: ["{ ...ctx } as any"],
+  };
+  /** How it gets the helper `F`: statements of the module, and what it calls. */
+  const GETS: Record<string, [string, string, string?]> = {
+    name: ["", "F"],
+    alias: ["const aF: any = F;", "aF"],
+    member: ["const oF = { check: F };", "oF.check"],
+    element: ["const eF: Record<string, any> = { F };", `eF["F"]`],
+    pushed: ["const pF: any[] = []; pF.push(F);", "pF[0]"],
+    assigned: ["let hF: any; hF = F;", "hF"],
+    keyed: ["const kF: Record<string, any> = {}; kF.check = F;", `kF["check"]`],
+    mapped: [`const mF = new Map<string, any>([["check", F]]);`, `mF.get("check")`],
+    returned: ["const rF = () => F;", "(rF() as any)"],
+    wrapped: ["const wF = (f: any) => async (c: any) => { await f(c); };", "wF(F)"],
+    given: ["const gF = async (f: any, c: any) => { await f(c); };", "((c: any) => gF(F, c))"],
+    called: ["", "F.call", "null, "],
+    anotherAction: ["const vF = async (c: ActionCtx) => { await F(c as any); };", "(vF as any)"],
+    anotherAny: ["const vF = async (c: any) => { await F(c); };", "vF"],
+    anotherQuery: ["const vF = async (c: QueryCtx) => { await F(c); };", "vF"],
+    aClass: ["class CF { async go(c: any) { await F(c); } }", "new CF().go"],
+    aSubclass: ["class BF { async go(_c: any) {} } class SF extends BF { override async go(c: any) { await F(c); } } const sF: BF = new SF();", "sF.go"],
+    aLibrary: ["const tF: any = makeTool({ handler: async (c: any) => { await F(c); } });", "tF.handler"],
+  };
+
+  it("however it gets the helper, and hands over its ctx", async () => {
+    let source = `${HEAD}import { makeTool } from "./tools";\n`;
+    const calls: Call[] = [];
+    for (const [g, [pre, callee, first = ""]] of Object.entries(GETS)) {
+      for (const [h, [ctx, held = ""]] of Object.entries(HANDS)) {
+        const f = `${g}_${h}`;
+        const fill = (text: string) => text.replaceAll(/\b([a-zA-Z]?)F\b/g, `$1F_${f}`);
+        source += `async function F_${f}(ctx: QueryCtx) { ${CHECK} }\n${fill(pre)}\n${QUERY(`${f}_q`, `await F_${f}(ctx);`)}${ACTION(`${f}_a`, `${held} await ${fill(callee)}(${first}${ctx});`)}`;
+        calls.push({ fn: `${f}_q`, kind: "query" }, { fn: `${f}_a`, kind: "action" });
+      }
+    }
+    const a = await app("reach", source, { "tools.ts": "export const makeTool = (x: any) => x;\n" });
+    const out = await compare(a, calls);
+    expect(holes(out)).toEqual({});
+    // Nothing refuses: queries have a synchronous copy of their own.
+    for (const c of calls) expect(out[c.fn]!.converted, c.fn).toEqual([{ error: "denied" }, { value: "secret" }]);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    expect(a.r.findings.find((f) => f.message.startsWith("F_name_asAny "))).toMatchObject({ severity: "review", code: "sync-twin", message: expect.stringMatching(/and not only queries and mutations may call it \(`F_name_asAny\(ctx as any\)`, b\.ts:\d+\): `F_name_asAnySync`/) as string });
+  }, 120_000);
+
+  it("an HTTP action, a module imported at run time, and calls that cannot be followed", async () => {
+    const more = ["dynamic", "dynamicAny", "listed", "stored", "held"].map((n) => `export async function ${n}(ctx: QueryCtx) { ${CHECK} }\n`).join("");
+    const a = await app(
+      "reach-more",
+      `${HEAD}import { httpAction } from "./_generated/server";
+import * as more from "./more";
+import * as held from "./held";
+import { hooks } from "./hooks";
+async function viaHttp(ctx: QueryCtx) { ${CHECK} }
+export const http = httpAction(async (ctx) => { await viaHttp(ctx as any); return new Response("secret"); });
+const kept: any = {};
+kept.http = http;
+hooks.check = more.stored;
+hooks.all = held;
+${QUERY("httpQ", "await viaHttp(ctx);")}${ACTION("httpA", `const h = kept.http; await (h._handler ?? h.handler)(ctx, new Request("http://x"));`)}
+${QUERY("dynamicQ", "await more.dynamic(ctx); await more.dynamicAny(ctx);")}
+${ACTION("dynamicA", `const m = await import("./more"); await m.dynamic(ctx as any);`)}${ACTION("dynamicAnyA", `const m: any = await import("./more"); await m.dynamicAny(ctx);`)}
+${QUERY("listedQ", "await more.listed(ctx);")}${ACTION("listedA", `await (more as any)["listed"](ctx);`)}
+${QUERY("storedQ", "await more.stored(ctx);")}
+${QUERY("heldQ", "await held.whole(ctx);")}`,
+      {
+        "more.ts": `import type { QueryCtx } from "./_generated/server";\n${more}`,
+        "held.ts": `import type { QueryCtx } from "./_generated/server";\nexport async function whole(ctx: QueryCtx) { ${CHECK} }\n`,
+        "hooks.ts": "export const hooks: Record<string, any> = {};\n",
+      },
+    );
+    const names = ["http", "dynamic", "listed"];
+    const out = await compare(a, [...names.flatMap((n): Call[] => [{ fn: `${n}Q`, kind: "query" }, { fn: `${n}A`, kind: "action" }]), { fn: "dynamicAnyA", kind: "action" }, { fn: "storedQ", kind: "query" }, { fn: "heldQ", kind: "query" }]);
+    expect(holes(out)).toEqual({});
+    for (const [fn, x] of Object.entries(out)) expect(x.converted, fn).toEqual([{ error: "denied" }, { value: "secret" }]);
+  }, 60_000);
+
+  it("a function kept for callers nobody sees, and what it calls, whoever calls it", async () => {
+    const hooked = (call: string) => `${HEAD}import * as held from "./held";
+import { hooks } from "./hooks";
+async function check(ctx: QueryCtx) { ${CHECK} }
+async function direct(ctx: QueryCtx) { ${CHECK} }
+hooks.check = check;
+hooks.all = held;
+hooks.inline = async (ctx: QueryCtx) => { ${CHECK} };
+async function inner(ctx: QueryCtx) { ${CHECK} }
+hooks.untyped = async (ctx: any) => { await inner(ctx); };
+const { check: taken } = { check: async (c: any) => { await inner(c); } };
+${QUERY("checkQ", "await check(ctx);")}${QUERY("wholeQ", "await held.whole(ctx);")}${QUERY("directQ", "await direct(ctx);")}${QUERY("innerQ", "await inner(ctx);")}
+${ACTION("checkA", `const { hooks: h } = await import("./hooks"); ${call}`)}`;
+    const files = {
+      "held.ts": `import type { QueryCtx } from "./_generated/server";\nexport async function whole(ctx: QueryCtx) { ${CHECK} }\n`,
+      "hooks.ts": "export const hooks: Record<string, any> = {};\n",
+    };
+    for (const [name, call] of Object.entries({ check: "await h.check(ctx);", inline: "await h.inline(ctx);", untyped: "await h.untyped(ctx);", taken: "await taken(ctx);", whole: `await h.all["whole"](ctx);` })) {
+      const a = await app(`reach-lost-${name}`, hooked(call), files);
+      const out = await compare(a, [{ fn: "checkA", kind: "action" }, ...["checkQ", "wholeQ", "directQ", "innerQ"].map((fn): Call => ({ fn, kind: "query" }))]);
+      expect(holes(out), name).toEqual({});
+      for (const [fn, x] of Object.entries(out)) expect(x.converted, `${name} ${fn}`).toEqual([{ error: "denied" }, { value: "secret" }]);
+      for (const f of ["check", "inner"]) expect(a.text, name).toContain(`async function ${f}(ctx: QueryCtx)`);
+      expect(a.text, name).toMatch(/\nfunction direct\(ctx: QueryCtx\)/);
+    }
+  }, 120_000);
+
+  it("one that cannot have a synchronous copy stays async, with a manual item when queries use it", async () => {
+    const a = await app(
+      "reach-manual",
+      `${HEAD}import usedByBoth from "./both";
+const guards = { async check(ctx: QueryCtx) { ${CHECK} } };
+class Guard { static async check(ctx: QueryCtx) { ${CHECK} } }
+async function onlyActions(ctx: QueryCtx) { ${CHECK} }
+const handler = async (ctx: QueryCtx, _args: any) => { ${CHECK} };
+${QUERY("defaultQ", "await usedByBoth(ctx);")}${ACTION("defaultA", "await usedByBoth(ctx as any);")}
+${QUERY("methodQ", "await guards.check(ctx);")}${ACTION("methodA", "await guards.check(ctx as any);")}
+${QUERY("staticQ", "await Guard.check(ctx);")}${ACTION("staticA", "await Guard.check(ctx as any);")}
+${ACTION("onlyA", "await onlyActions(ctx as any);")}${ACTION("insideA", `const own = async (ctx: QueryCtx) => { ${CHECK} }; await own(ctx as any);`)}
+export const handlerQ = query({ args: { id: v.id("docs") }, handler });
+${ACTION("handlerA", "await handler(ctx as any, {});")}`,
+      { "both.ts": `import type { QueryCtx } from "./_generated/server";\nexport default async function usedByBoth(ctx: QueryCtx) { ${CHECK} }\n` },
+    );
+    const actions = ["defaultA", "methodA", "staticA", "onlyA", "insideA", "handlerA"];
+    const out = await compare(a, actions.map((fn): Call => ({ fn, kind: "action" })));
+    expect(holes(out)).toEqual({});
+    for (const fn of actions) expect(out[fn]!.converted, fn).toEqual([{ error: "denied" }, { value: "secret" }]);
+    const manual = a.r.findings.filter((f) => f.severity === "manual").map((f) => `${f.code} ${f.message}`);
+    expect(manual.filter((m) => m.startsWith("mixed-ctx")).map((m) => /^mixed-ctx (\S+) takes a query\/mutation ctx, and not only queries and mutations may call it \(.*no synchronous copy can be made \((.*?)\)/.exec(m)?.slice(1))).toEqual(
+      expect.arrayContaining([["usedByBoth", "it is not a named top-level function"], ["check", "it is not a named top-level function"], ["check", "it is not a named top-level function"]]),
+    );
+    expect(manual.filter((m) => m.startsWith("async-handler")).map((m) => /^async-handler \S+ (\S+)/.exec(m)![1]).sort()).toEqual(["defaultQ", "handlerQ", "methodQ", "staticQ"]);
+    expect(manual.find((m) => m.includes("defaultQ"))).toMatch(/awaits `usedByBoth` \(both\.ts:2\), an async function that is not a database helper: not only queries and mutations may call it \(`usedByBoth\(ctx as any\)`, b\.ts:\d+\)/);
+    // Nothing to do for the two that only actions use.
+    expect(manual.some((m) => /onlyActions|own/.test(m))).toBe(false);
+  }, 60_000);
 });

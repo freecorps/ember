@@ -69,10 +69,20 @@ key is absent: a cast, an annotation or an overload can hide a `db`.
 | The function, and those it calls with `ctx` | One visible declaration: a function expression, a `const` or a `function` with one signature, never reassigned. No rest or default parameter, no `arguments`, and no parameter that would get `extra` |
 | `ctx` | The function's own parameter, used only for `ctx.db.get`/`query`/`normalizeId`, `ctx.auth.getUserIdentity`, `ctx.storage.getUrl`/`getMetadata`, `ctx.runQuery` (and an action's `runMutation`/`runAction`), to read a field that an earlier builder added (`ctx.user.role`), or as an argument of a function of the app held to the same rule |
 | What it returns | An object literal (for `input`, `{ ctx: {...}, args: {} }`), or a `const` that is one and is used nowhere else. Every key is written out, or comes from a spread of another such literal or of `ctx` itself. None is a member of Convex's `ctx` (`db`, `auth`, `storage`, ...) |
-| Promises | In a query or a mutation, awaited where they are made, or returned by the function that makes them. In an action, no function it reaches became synchronous: `getUserIdentity()` without its `await` is always truthy. For the same reason the function of a query or mutation builder stays async when plain actions use it too, and the builder refuses. (A helper typed with `QueryCtx` or `MutationCtx` is taken as one of those: an action that calls it through a cast is not seen) |
+| Promises | In a query or a mutation, awaited where they are made, or returned by the function that makes them. In an action, no function it reaches became synchronous: `getUserIdentity()` without its `await` is always truthy. For the same reason a function becomes synchronous only when everything that may call it runs as a query or a mutation (below); otherwise the builder refuses |
+| The identity | Whether there is one, `subject` and `issuer`, followed through constants, parameters and the functions that return it. The other claims are in Ember's `claims`, so `if (who.banned) throw` would let everyone in |
 | `args` | `{ name: validator }`, a `const` that is one, or `SessionIdArg` (written out as `v.string()`) |
 | The handlers, when `args` is not empty | convex-helpers takes a builder's arguments away before the handler; in Ember they stay. So every function built with it is in sight, declares none of them, and reads its arguments by name, those not among them |
-| `customCtx(triggers.wrapDB)` | Convex's own `mutation`, when each use of that `Triggers` is `wrapDB` or a top-level `register("table", (ctx, change) => ...)` whose function converts and has no `innerDb` |
+| `customCtx(triggers.wrapDB)` | Convex's own `mutation`, when each use of that `Triggers` is `wrapDB` or a top-level `register("table", (ctx, change) => ...)` whose function converts, has no `innerDb` and reads no other claim. The report has a review item: Ember fires no trigger for a write that changes nothing |
+| What is seen | A `Triggers`, a `const` or a builder in a module that is taken whole (`import()`, `export * as`, a namespace used as a value) refuses. A file outside the functions folder is read when the app imports it |
+
+**Who may call a function** (`callers.ts`, #529). This holds for every function of the app, not only for a builder's. It becomes synchronous only
+when each reference to it is a call (or `ids.map(f)`) in the function of a query, a mutation, their builder or a trigger, or in another function for
+which the same holds. An action, a wrapped handler (`withLog(async (ctx) => ...)`), a table of handlers, an alias, a library or a module taken whole are
+callers nobody sees, and no type is asked: `requireUser(ctx as any)` hides nothing. Such a helper stays async, and gets a synchronous copy for queries
+and mutations when it is a named top-level function with a `QueryCtx` or `MutationCtx`; else it is a manual item that names the caller. Tests are not
+callers: they are not deployed. The function of an action's builder is not one either, since that builder refuses when something it reaches became
+synchronous. Not covered: an action that calls a registered function's own handler (`list._handler(ctx, args)`).
 
 `input` gets only the arguments its customization declares in convex-helpers, and every argument of the call in Ember. When it uses them as a whole, or
 reads one it does not declare, the converted middleware picks the declared ones for it. The names the middleware introduces (`ctx`, `args`) are ones the

@@ -5,6 +5,7 @@
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isTested, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, freshName, functionsBehind, helperArgs, planBuilder } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -127,7 +128,7 @@ export class FileRewriter {
       else if (ts.isNewExpression(n)) this.newExpr(n);
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
-      else if (ts.isPropertyAccessExpression(n)) this.identityField(n);
+      this.identity(n);
       ts.forEachChild(n, visit);
     };
     visit(this.sf);
@@ -358,14 +359,22 @@ export class FileRewriter {
   }
 
   /** `identity.email` on `ctx.auth.getUserIdentity()`: Ember's Identity keeps profile fields in `claims`. */
-  private identityField(n: ts.PropertyAccessExpression): void {
-    if (IDENTITY_FIELDS.has(n.name.text) || !ts.isIdentifier(n.expression)) return;
-    const init = this.a.constInit(n.expression);
-    if (!init) return;
-    const segs = this.a.chain(ts.isAwaitExpression(skipOuter(init)) ? (skipOuter(init) as ts.AwaitExpression).expression : init);
-    if (!segs || segs.join(".") !== "ctx.auth.getUserIdentity") return;
-    const hint = n.name.text === "tokenIdentifier" ? "`${identity.issuer}|${identity.subject}`" : `identity.claims?.${n.name.text}`;
-    this.find(n, "review", "identity-field", `\`${this.text(n)}\`: Ember's Identity is { subject, issuer?, claims? }: use ${hint}`);
+  private identity(n: ts.Node): void {
+    const u = usesOfIdentities(this.a).get(n);
+    if (u?.field !== undefined) this.identityField(n, u.field, !!u.tested);
+    else if (ts.isPropertyAccessExpression(n)) this.identityParam(n);
+  }
+  /** The same, on a parameter typed `UserIdentity`. */
+  private identityParam(n: ts.PropertyAccessExpression): void {
+    if (!ts.isIdentifier(n.expression) || !this.sf.text.includes("UserIdentity")) return;
+    const d = this.a.symbolOf(n.expression)?.declarations?.[0];
+    if (d && ts.isParameter(d) && d.type && /\bUserIdentity\b/.test(d.type.getText())) this.identityField(n, n.name.text, isTested(this.a, n));
+  }
+  private identityField(n: ts.Node, field: string, tested: boolean): void {
+    if (IDENTITY_FIELDS.has(field)) return;
+    const hint = field === "tokenIdentifier" ? "`${identity.issuer}|${identity.subject}`" : `identity.claims?.${field}`;
+    // A check on it fails open: `if (identity.banned) throw`.
+    this.find(n, tested ? "manual" : "review", "identity-field", `\`${this.text(n)}\`: Ember's Identity is { subject, issuer?, claims? }: use ${hint}${tested ? " (it is `undefined` here, and it decides something: a check that refuses on it would let everyone through)" : ""}`);
   }
 
   // ------------------------------------------------------------------------------------------------ crons
@@ -419,6 +428,7 @@ export class FileRewriter {
     if (plan.form === "base") {
       this.e.replace(base.end, n.end, close);
       this.count("customMutation(…, triggers.wrapDB) → builder (triggers are native)");
+      this.find(n, "review", "trigger-builder", "customMutation(…, customCtx(triggers.wrapDB)) became the builder it is made from: Ember fires triggers on the writes of every mutation, also of those built without it, and not on a write that changes nothing (`ctx.db.patch(id, {})`): check that no trigger is there to refuse one of these");
       return;
     }
     // The wrapper's own names hide none that the function uses from outside (`ctx` or `args` of a function around it).
@@ -493,7 +503,9 @@ export class FileRewriter {
       const names = ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "convex/values" ? s.importClause?.namedBindings : undefined;
       if (names && ts.isNamedImports(names)) v ??= names.elements.find((x) => (x.propertyName ?? x.name).text === "v" && !x.isTypeOnly)?.name.text;
     }
-    this.e.replace(e.getStart(this.sf), e.end, text(v ?? this.serverName("v")));
+    // (A name of the code around it may hide the import: `(v: string) => customQuery(…)`.)
+    const seen = v && this.a.checker.resolveName(v, e, ts.SymbolFlags.Value | ts.SymbolFlags.Alias, false)?.declarations?.some(ts.isImportSpecifier);
+    this.e.replace(e.getStart(this.sf), e.end, text(v && seen ? v : this.serverName("v")));
   }
   /** The customizations of refused builders, now in a comment: nothing in them is rewritten but the arguments kept. */
   readonly dropped = new Map<ts.Node, ts.Node | undefined>();

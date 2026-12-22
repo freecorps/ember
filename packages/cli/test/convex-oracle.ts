@@ -18,12 +18,12 @@ export interface Oracle {
 export function convexGenerated(dir: string): void {
   const out = join(dir, "convex", "_generated");
   mkdirSync(out, { recursive: true });
-  const names = ["query", "mutation", "action", "internalQuery", "internalMutation", "internalAction"];
+  const names = ["query", "mutation", "action", "internalQuery", "internalMutation", "internalAction", "httpAction"];
   writeFileSync(join(out, "server.js"), `import * as c from "convex/server";\n${names.map((n) => `export const ${n} = c.${n}Generic;`).join("\n")}\n`);
-  const builder = (n: string) => `${/query/i.test(n) ? "Query" : /mutation/i.test(n) ? "Mutation" : "Action"}Builder<DataModel, "${n.startsWith("internal") ? "internal" : "public"}">`;
+  const builder = (n: string) => n === "httpAction" ? "HttpActionBuilder" : `${/query/i.test(n) ? "Query" : /mutation/i.test(n) ? "Mutation" : "Action"}Builder<DataModel, "${n.startsWith("internal") ? "internal" : "public"}">`;
   writeFileSync(
     join(out, "server.d.ts"),
-    `import type { ActionBuilder, GenericActionCtx, GenericDatabaseReader, GenericMutationCtx, GenericQueryCtx, MutationBuilder, QueryBuilder } from "convex/server";
+    `import type { ActionBuilder, GenericActionCtx, GenericDatabaseReader, GenericMutationCtx, GenericQueryCtx, HttpActionBuilder, MutationBuilder, QueryBuilder } from "convex/server";
 import type { DataModel } from "./dataModel.js";
 ${names.map((n) => `export declare const ${n}: ${builder(n)};`).join("\n")}
 export type QueryCtx = GenericQueryCtx<DataModel>;
@@ -43,6 +43,9 @@ export type Id<T extends TableNamesInDataModel<DataModel>> = GenericId<T>;
 `,
   );
 }
+
+/** Claims of the token besides the standard ones: on the identity in Convex, in its `claims` in Ember. */
+export const CLAIMS = { banned: true, plan: "free" };
 
 const later = () => new Promise<void>((r) => setImmediate(r));
 
@@ -97,7 +100,7 @@ export async function oracle(dir: string): Promise<Oracle> {
     async call(name, args, subject) {
       const fn = mod[name];
       if (!fn) throw new Error(`no function ${name}`);
-      const auth = { getUserIdentity: async () => (await later(), subject ? { subject, issuer: "https://test", tokenIdentifier: `https://test|${subject}` } : null) };
+      const auth = { getUserIdentity: async () => (await later(), subject ? { subject, issuer: "https://test", tokenIdentifier: `https://test|${subject}`, ...CLAIMS } : null) };
       const before = structuredClone(tables);
       // An action's `ctx` has no `db`.
       const ctx = fn.isQuery || fn.isMutation ? { db: { ...db }, auth, storage: {}, scheduler: {} } : { auth, storage: {}, scheduler: {} };

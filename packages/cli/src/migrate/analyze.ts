@@ -16,6 +16,7 @@
 // project, and the type checker is consulted only for awaits no rule covers.
 
 import ts from "typescript";
+import { Callers } from "./callers.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
@@ -45,7 +46,7 @@ export interface Candidate {
    * place (actions keep it); when it can be synchronous and synchronous code calls it, a synchronous copy (`Twin`) is
    * added next to it for that code. `param`: the mixed ctx parameter; `stmt`: the top-level statement copied.
    */
-  mixed?: { param: ts.ParameterDeclaration; stmt: ts.Statement; name: ts.Identifier };
+  mixed?: { param: ts.ParameterDeclaration; stmt: ts.Statement; name: ts.Identifier; caller?: ts.Node };
   /**
    * An async function without a ctx whose awaits have synchronous forms (WebCrypto SHA-256 / HMAC-SHA-256, #238 item
    * 7), or that awaits only such functions; every caller in the project awaits it. When it stays async it is not
@@ -195,6 +196,11 @@ function returnedInTry(e: ts.Node): ts.ReturnStatement | undefined {
   }
   return undefined;
 }
+/** Out of parentheses and casts, which change no value. */
+export function outerOf(n: ts.Node): ts.Node {
+  while (ts.isParenthesizedExpression(n.parent) || ts.isAsExpression(n.parent) || ts.isNonNullExpression(n.parent) || ts.isSatisfiesExpression(n.parent) || ts.isTypeAssertionExpression(n.parent)) n = n.parent;
+  return n;
+}
 /** The outermost parenthesized expression around `n` (`n` itself without parentheses). */
 function upParens(n: ts.Node): ts.Node {
   while (ts.isParenthesizedExpression(n.parent)) n = n.parent;
@@ -231,7 +237,7 @@ const propName = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name
 /** Inside a type (`typeof f`, an annotation): a reference that names a declaration, never calls it. */
 function inType(n: ts.Node): boolean {
   for (let p: ts.Node | undefined = n.parent; p && !ts.isSourceFile(p); p = p.parent) {
-    if (ts.isTypeNode(p)) return true;
+    if (ts.isTypeNode(p) && !ts.isExpressionWithTypeArguments(p)) return true;
     if (ts.isStatement(p) || isFnNode(p)) return false;
   }
   return false;
@@ -248,6 +254,8 @@ function cryptoWhy(method: string, call: ts.CallExpression): string {
   const what = `\`crypto.subtle.${method}(${call.arguments[0] ? `${norm(call.arguments[0], 30)}, …` : ""})\``;
   return `${what} (WebCrypto is asynchronous: \`sha256\` and \`hmacSha256\` replace only an awaited SHA-256 digest or HMAC-SHA-256 signature of bytes, whose result is read through \`new Uint8Array(…)\`)`;
 }
+const OTHERS = "not only queries and mutations may call it";
+const ALWAYS_TRUE = "`ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`";
 /** `export default` on a declaration. */
 const isDefaultExport = (n: ts.Node): boolean => !!ts.getModifiers(n as ts.HasModifiers)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
 
@@ -390,7 +398,10 @@ export class Analysis {
     if (ts.isCallExpression(e)) {
       const callee = this.importOf(e.expression)?.name ?? (ts.isIdentifier(e.expression) ? e.expression.text : undefined);
       if (callee && CUSTOM_BUILDERS.has(callee) && e.arguments[0]) return this.builderKind(e.arguments[0], depth + 1);
-      return undefined;
+      // A function of the app that only returns builders of one kind: `withRole("admin")({ … })`.
+      const f = this.functionOf(e.expression);
+      const kinds = f ? this.returnsOf(f).map((r) => (r ? this.builderKind(r, depth + 1) : undefined)) : [];
+      return kinds.length && kinds.every((k) => k === kinds[0]) ? kinds[0] : undefined;
     }
     if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
       const d = this.declOf(ts.isPropertyAccessExpression(e) ? e.name : e);
@@ -603,7 +614,8 @@ export class Analysis {
       };
       visit(sf);
     }
-    this.addMiddlewares(sources);
+    this.callers = new Callers(this, this.actionMiddlewares);
+    this.addMiddlewares();
     // 2. Helpers: a parameter typed with a ctx type.
     for (const sf of sources) {
       const visit = (n: ts.Node) => {
@@ -629,7 +641,8 @@ export class Analysis {
       for (const sf of sources) {
         const visit = (n: ts.Node) => {
           if (isFnNode(n) && !this.candidates.has(n) && !this.insideAction(n)) {
-            const callee = this.usesCandidate(n, (c) => !c.mixed && !c.pure);
+            // (One that something else may call stays as it is.)
+            const callee = this.callers.unseen(n) ? undefined : this.usesCandidate(n, (c) => (!c.mixed || !!c.mixed.caller) && !c.pure);
             if (callee) {
               if (!this.takesAction(n)) {
                 this.addNested(this.add(n, callee.kind, "transitive", this.nameOf(n)));
@@ -657,16 +670,16 @@ export class Analysis {
   private readonly actionMiddlewares = new Set<FnNode>();
   /** Those of a query or mutation builder that action code uses too: they stay async (`addMiddlewares`). */
   readonly sharedWithActions = new Set<FnNode>();
+  /** Who may call each function (callers.ts); from the end of step 1. */
+  callers!: Callers;
   /**
    * The function of a query or mutation builder becomes synchronous, whatever the type of its ctx: `(ctx: { auth: Auth })`.
-   * Not when action code reaches it: there `ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`,
-   * so a check would pass for everyone. (One typed as a query's or a mutation's ctx is a helper of those: `visitParams`.
-   * The function of an action builder is not followed: builders.ts reads it, and refuses.)
+   * Not when something else may call it: in an action `ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`,
+   * so a check would pass for everyone. (The function of an action builder is not followed: builders.ts reads it, and refuses.)
    */
-  private addMiddlewares(sources: readonly ts.SourceFile[]): void {
-    let reached: Set<ts.Node> | undefined;
+  private addMiddlewares(): void {
     for (const { fn, kind, name } of this.middlewares) {
-      if (this.declName(fn) && !fn.parameters.some((p) => [...(this.ctxType(p.type)?.kinds ?? ["action"])].every((k) => k !== "action")) && (reached ??= this.actionCode(sources)).has(fn)) {
+      if (this.callers.unseen(fn)) {
         this.sharedWithActions.add(fn);
         continue;
       }
@@ -675,28 +688,11 @@ export class Analysis {
       if (p) this.bind(p.name, ["ctx"]);
     }
   }
-  /** Every declaration of the app that the handlers of actions, or functions that take an ActionCtx, may use: by name. */
-  private actionCode(sources: readonly ts.SourceFile[]): Set<ts.Node> {
-    const out = new Set<ts.Node>();
-    const visit = (n: ts.Node): void => {
-      if (isFnNode(n)) out.add(n);
-      if (ts.isIdentifier(n)) {
-        const d = this.declOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n);
-        if (d && this.inProject(d) && !out.has(d) && !ts.isParameter(d)) {
-          out.add(d);
-          visit(d);
-        }
-      }
-      ts.forEachChild(n, visit);
-    };
-    for (const h of this.actionHandlers) visit(h);
-    const roots = (n: ts.Node): void => {
-      if (isFnNode(n) && !this.actionMiddlewares.has(n) && fnTakesOnly(n)) visit(n);
-      ts.forEachChild(n, roots);
-    };
-    const fnTakesOnly = (fn: FnNode) => fn.parameters.some((p) => [...(this.ctxType(p.type)?.kinds ?? [])].join() === "action");
-    for (const sf of sources) roots(sf);
-    return out;
+  /** Who may call a function besides queries and mutations: `` `check(ctx as any)`, users.ts:12 ``. */
+  private useWhat(at: ts.Node): string {
+    if (isFnNode(at)) return `what calls it cannot be seen, ${this.where(at)}`;
+    const up = outerOf(at).parent;
+    return `\`${norm(ts.isCallExpression(up) || ts.isPropertyAccessExpression(up) ? up : at, 40)}\`, ${this.where(at)}`;
   }
 
   /** A function with a parameter typed with an ActionCtx (alone or in a union). */
@@ -744,7 +740,7 @@ export class Analysis {
   }
 
   /** The name a function is declared under (`function f`, `const f = ...`), or undefined (a default export too). */
-  private declName(fn: FnNode): ts.Identifier | undefined {
+  declName(fn: FnNode): ts.Identifier | undefined {
     if (ts.isFunctionDeclaration(fn)) return fn.name && !isDefaultExport(fn) ? fn.name : undefined;
     const d = upParens(fn).parent;
     return ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && d.initializer && upParens(skipOuter(d.initializer)) === upParens(fn) ? d.name : undefined;
@@ -794,14 +790,14 @@ export class Analysis {
    * (`ctx.x`, passed on) so that narrowing its type keeps it valid, referenced only in forms the copy's name can
    * replace (a local name, a named import, `ns.f`). The shape, or why not.
    */
-  private twinShape(fn: FnNode, p: ts.ParameterDeclaration): NonNullable<Candidate["mixed"]> | string {
+  private twinShape(fn: FnNode, p: ts.ParameterDeclaration, narrows = true): NonNullable<Candidate["mixed"]> | string {
     if (this.candidates.has(fn)) return "it is also a query/mutation helper";
     const name = this.declName(fn);
     let stmt: ts.Statement | undefined;
     if (name && ts.isFunctionDeclaration(fn) && ts.isSourceFile(fn.parent)) stmt = fn;
     else if (name && ts.isVariableDeclaration(name.parent) && ts.isVariableDeclarationList(name.parent.parent) && name.parent.parent.declarations.length === 1 && ts.isVariableStatement(name.parent.parent.parent) && ts.isSourceFile(name.parent.parent.parent.parent)) stmt = name.parent.parent.parent;
     if (!name || !stmt) return "it is not a named top-level function";
-    if (ts.isIdentifier(p.name)) {
+    if (narrows && ts.isIdentifier(p.name)) {
       const sym = this.symbolOf(p.name);
       let bad: ts.Node | undefined;
       const visit = (n: ts.Node): void => {
@@ -902,6 +898,19 @@ export class Analysis {
         continue;
       }
       if (hasAction) continue;
+      const caller = this.callers.unseen(fn);
+      if (caller && !this.candidates.has(fn)) {
+        // Not only queries and mutations may run it: these get a copy, or it stays as it is.
+        if (this.insideAction(fn) || this.sharedWithActions.has(fn)) return;
+        const twin = this.twinShape(fn, p, false);
+        if (typeof twin === "string") {
+          if (this.callers.isUsed(fn)) this.find(p, "manual", "mixed-ctx", `${this.nameOf(fn)} takes a query/mutation ctx, and ${OTHERS} (${this.useWhat(caller)}). In an action ${ALWAYS_TRUE}, so it stays async, and no synchronous copy can be made (${twin}): split it (one sync helper for queries and mutations, one async for actions)`);
+          return;
+        }
+        this.bind(p.name, t.path);
+        this.add(fn, t.kinds.has("mutation") ? "mutation" : "query", "helper", this.nameOf(fn)).mixed = { ...twin, caller };
+        continue;
+      }
       this.bind(p.name, t.path);
       this.add(fn, t.kinds.has("mutation") ? "mutation" : "query", "helper", this.nameOf(fn));
     }
@@ -1474,12 +1483,15 @@ export class Analysis {
   /** An async function outside the candidates, named with why it stays so. */
   asyncFnWhat(f: FnNode): string {
     const action = f.parameters.some((p) => this.ctxType(p.type)?.kinds.has("action"));
-    return `\`${this.nameOf(f)}\` (${this.where(f)}), ${action ? "an action-only function (it takes an ActionCtx)" : "an async function that is not a database helper"}`;
+    const used = this.callers.unseen(f);
+    return `\`${this.nameOf(f)}\` (${this.where(f)}), ${action ? "an action-only function (it takes an ActionCtx)" : used ? `an async function that is not a database helper: ${OTHERS} (${this.useWhat(used)})` : "an async function that is not a database helper"}`;
   }
 
   /** Why `c` cannot be synchronous (given the current `sync` set). */
   blockersOf(c: Candidate): Blocker[] {
     if (c.parent && !this.sync.has(c.parent.node)) return [{ node: c.node, why: `inside ${c.parent.name}, which stays async`, io: false, via: c.parent }];
+    const caller = c.role === "helper" || c.role === "transitive" || c.role === "nested" ? undefined : this.callers.unseen(c.node);
+    if (caller) return [{ node: caller, why: `cannot change, since ${OTHERS} (${this.useWhat(caller)}): in an action ${ALWAYS_TRUE}`, io: false }];
     return this.ownBlocks(c.node).map(({ node, klass: r, returned }) => ({ node, why: `${returned ? "returns" : "awaits"} ${r.why ?? "a Promise"}`, io: !!r.io || r.k === "unknown", ...(r.via ? { via: r.via } : {}) }));
   }
 
@@ -1629,7 +1641,7 @@ export class Analysis {
       const parts: Array<string | [number, number]> = [];
       keep.forEach((m, i) => parts.push(...(i ? [" | "] : []), [m.getStart(sf), m.end]));
       t.edits.rearrange(s, type.end, parts);
-    } else t.edits.rearrange(s, type.end, ["Exclude<", [s, type.end], ", { runAction: unknown }>"]);
+    } else if (this.ctxType(type)?.kinds.has("action")) t.edits.rearrange(s, type.end, ["Exclude<", [s, type.end], ", { runAction: unknown }>"]);
   }
 
   /**
@@ -1746,7 +1758,7 @@ export class Analysis {
           const sf = st.getSourceFile();
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
           const sites = new Set(t.refs.map((r) => `${this.rel(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
-          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations and of actions (\`${norm(c.mixed!.param.type!, 60)}\`): \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
+          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type!, 60)}\`), and ${OTHERS} (${this.useWhat(c.mixed!.caller)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
         } else if (c.pure && this.converts(c) && !c.parent) {
           this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (its WebCrypto calls have synchronous forms, or it awaits only functions that do): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
         }
@@ -1760,7 +1772,7 @@ export class Analysis {
       const usesDb = this.usesDb(c.node);
       const before = this.findings.length;
       if (c.mixed) {
-        this.find(c.mixed.param, "manual", "mixed-ctx", `${c.name} takes both a query/mutation ctx and an ActionCtx: in Ember the first is synchronous and the second is not, and a synchronous copy for queries and mutations would still be async because it ${reasons}; split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
+        this.find(c.mixed.param, "manual", "mixed-ctx", `${c.name} takes ${c.mixed.caller ? `a query/mutation ctx, and ${OTHERS} (${this.useWhat(c.mixed.caller)})` : "both a query/mutation ctx and an ActionCtx"}: in Ember the first is synchronous and the second is not, and a synchronous copy for queries and mutations would still be async because it ${reasons}; split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
       } else if (c.role === "handler") {
         this.find(c.node, "manual", "async-handler", `${c.kind} ${c.name} stays async because it ${reasons}. Ember runs queries and mutations synchronously (PLAN D6): ${io ? "move the I/O to an action (ctx.scheduler.runAfter(0, ...) from the mutation, or an action that calls ctx.runMutation)" : "make what it awaits synchronous"}`);
       } else if (c.role === "nested") {
