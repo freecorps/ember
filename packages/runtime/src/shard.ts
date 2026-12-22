@@ -487,6 +487,12 @@ const MAX_BATCH_BYTES = 256 * 1024;
  * +29% throughput and a lower ack p50 there (docs/spikes/remote/perf-remote.md §4).
  */
 const DEFAULT_MAX_BATCH = 500;
+/**
+ * A group of mutations or of scheduled ones starts no other once those that ran have read and written this many bytes
+ * together (docs/design/partial-writes.md §6). A group holds 2 to 4 times what is counted, in an isolate of 128 MB
+ * (scripts/bench-group-memory.ts), and one more commit is cheap at this size.
+ */
+const GROUP_BYTES = 8 * 1024 * 1024;
 /** Dormant subscriptions run per turn after a wake (see `Shard.dormant`). */
 
 export interface Attachment {
@@ -1118,6 +1124,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private pending: Pending[] = [];
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When `drainTimer` fires. */
+  private drainAt = 0;
   private lastArmed: number | null | undefined = undefined;
   /**
    * The alarm storage holds, null for none or one already spent (`alarm`): read once, at boot, then kept by every write of
@@ -4765,14 +4773,25 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.openCatalogGate();
       return;
     }
-    const max = this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH;
-    if (this.pending.length >= max) {
-      this.drain();
-      return;
-    }
-    if (!this.drainTimer) this.drainTimer = setTimeout(() => this.drain(), this.cfg.groupCommit?.windowMs ?? 0);
+    const full = this.pending.length >= (this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH);
+    this.drainIn(full ? 0 : (this.cfg.groupCommit?.windowMs ?? 0));
   }
 
+  /** The next group runs in a turn of its own, `ms` from now or when one is already due, whichever comes first. */
+  private drainIn(ms: number): void {
+    const at = Date.now() + ms;
+    if (this.drainTimer) {
+      if (at >= this.drainAt) return;
+      clearTimeout(this.drainTimer);
+    }
+    this.drainAt = at;
+    this.drainTimer = setTimeout(() => this.drain(), ms);
+  }
+
+  /**
+   * Commits one group. What is left waits for a turn of its own: the platform commits a turn's writes together, so a kill
+   * in a later group would take back the ones before it (docs/design/partial-writes.md §6).
+   */
   private drain(): void {
     if (this.drainTimer) clearTimeout(this.drainTimer);
     this.drainTimer = null;
@@ -4780,8 +4799,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.openCatalogGate();
       return;
     }
-    const max = this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH;
-    while (this.pending.length) this.commitBatch(this.pending.splice(0, max));
+    if (!this.pending.length) return;
+    try {
+      this.commitBatch(this.pending.splice(0, this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH));
+    } finally {
+      if (this.pending.length) this.drainIn(0);
+    }
   }
 
   /**
@@ -4865,6 +4888,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return v;
   }
 
+  /** One group commit. Entries it had no room for (`GROUP_BYTES`) go back to the front of `pending`, in order. */
   private commitBatch(batch: Pending[]): void {
     this.warmAll();
     const outcomes: (MutationOutcome | undefined)[] = new Array(batch.length);
@@ -4872,7 +4896,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const encoded: (string | undefined)[] = new Array(batch.length);
     const toRun: number[] = [];
     const firstByKey = new Map<string, number>();
-    const followers: Array<[number, number]> = [];
+    let followers: Array<[number, number]> = [];
 
     for (let i = 0; i < batch.length; i++) {
       const d = batch[i]!.dedup;
@@ -4896,6 +4920,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let changes: RowChange[] = [];
     /** Per executed item: rows (the batch's counters split evenly: one transaction) and result size. */
     let perItem: Array<{ rowsRead: number; rowsWritten: number; bytesOut?: () => number; error: { code: string } | null; usage?: Usage | undefined }> = [];
+    /** How many of `toRun` the engine ran, and the entries left for the next group (with their followers). */
+    let ran = toRun.length;
+    const left = new Set<number>();
+    const putBack = () => {
+      if (ran === toRun.length) return;
+      this.stats.batchSizes[this.stats.batchSizes.length - 1] = ran;
+      for (const i of toRun.splice(ran)) left.add(i);
+      for (const [i, first] of followers) if (left.has(first)) left.add(i);
+      followers = followers.filter(([i]) => !left.has(i));
+      this.pending.unshift(...batch.filter((_, i) => left.has(i)));
+    };
     if (toRun.length) {
       this.stats.batches++;
       this.stats.batchSizes.push(toRun.length);
@@ -4907,7 +4942,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.beforeArmInside();
         // One transaction for the items and the commit's rows, no savepoint unless an item fails (engine.ts).
         const res = this.committing(() => this.engine.commitMutationBatch(items, (results) => {
-          if (results.length !== items.length) throw new Error("engine returned a result count different from the batch size");
+          if (!results.length || results.length > items.length) throw new Error("engine returned more results than the batch has items, or none");
+          ran = results.length;
           // Nothing written by the batch's runs (private `ctx.sql` tables included): a successful item without changes,
           // jobs or files had no effect at all.
           const wroteRows = this.driver.rowsWritten !== w0;
@@ -4967,8 +5003,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           };
           if (this.recordCommit(all, jobs, cancelled, rest, inRing) !== v) throw new Error("commit version mismatch");
           return { v, all, volatile };
-        }));
+        }, { maxBytes: GROUP_BYTES }));
         this.insideEnded(true);
+        putBack();
         this.version = res.v;
         this.applyRing();
         for (const e of res.volatile) this.keepVolatile(e);
@@ -4979,13 +5016,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.insideEnded(false);
         this.ringPending = null;
         this.maintNew = false;
+        // What did not run did not fail either.
+        putBack();
         if (toRun.length > 1 && isCapError(e)) {
           // The replicated group's cap (or the migration's pause) refused the batch's commit: each item alone, so only the
           // one past the cap (the replicated writes, under the pause) fails, with its dedup followers (they share its
           // outcome, as in the batch); a dedup hit keeps the outcome it found.
-          const ran = new Set([...toRun, ...followers.map(([i]) => i)]);
+          const done = new Set([...toRun, ...followers.map(([i]) => i), ...left]);
           for (const i of toRun) this.commitBatch([batch[i]!, ...followers.filter(([, f]) => f === i).map(([j]) => batch[j]!)]);
-          for (let i = 0; i < batch.length; i++) if (!ran.has(i)) batch[i]!.resolve(outcomes[i] ?? { ok: false, error: { code: "internal", message: "no outcome" } }, undefined);
+          for (let i = 0; i < batch.length; i++) if (!done.has(i)) batch[i]!.resolve(outcomes[i] ?? { ok: false, error: { code: "internal", message: "no outcome" } }, undefined);
           return;
         }
         const err = errInfo(e, "internal");
@@ -5029,6 +5068,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A batch that failed whole rolled its arm back too: the first one after a wake arms all the same.
     if (this.lastArmed === undefined && toRun.length) this.armAlarm();
     for (let i = 0; i < batch.length; i++) {
+      if (left.has(i)) continue;
       const o = outcomes[i];
       batch[i]!.resolve(o ?? { ok: false, error: { code: "internal", message: "no outcome" } }, o ? encoded[i] : undefined);
     }
@@ -5478,7 +5518,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * Several due mutation jobs in one transaction (`runMutationBatch`: a failing one is undone alone), one change-log
-   * row and one publish, as a group commit of socket mutations. Each job succeeds or fails on its own.
+   * row and one publish, as a group commit of socket mutations. Each job succeeds or fails on its own. The jobs it has
+   * no room for (`GROUP_BYTES`) stay pending, and the next pass reads them again.
    */
   private runMutationJobs(jobs: Array<Record<string, unknown>>): void {
     this.warmAll();
@@ -5487,6 +5528,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let points: Parameters<Shard["emitAfterCommit"]>[1] = [];
     // #235: a job wrote Auth commands. Noted once the transaction committed: a rollback takes their tables away again.
     let cmds = false;
+    /** How many of the jobs ran. */
+    let ran = 0;
     try {
       committed = this.committing(() => this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
@@ -5499,7 +5542,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const results = this.engine.runMutationBatch(
           jobs.map((job) => ({ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM })),
           {
+            maxBytes: GROUP_BYTES,
             afterEach: (r, i) => {
+              ran = i + 1;
               const job = jobs[i]!;
               if (!r.ok) return this.failJob(job, r.error);
               // A later job of this batch cancelled (it must not run), or a job scheduled to run no later than one
@@ -5515,7 +5560,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             },
           },
         );
-        if (results.length !== jobs.length) throw new Error("engine returned a result count different from the batch size");
+        if (!results.length || results.length > jobs.length) throw new Error("engine returned more results than the batch has items, or none");
         const rr = share(this.driver.rowsRead - r0, results.length);
         const ww = share(this.driver.rowsWritten - w0, results.length);
         results.forEach((r, i) => points.push({ fn: jobs[i]!.fn as string, at, error: r.ok ? null : r.error, rowsRead: rr, rowsWritten: ww, usage: r.ok ? r.usage : undefined }));
@@ -5525,6 +5570,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       this.ringPending = null;
       points = [];
+      if (ran) jobs = jobs.slice(0, ran);
       if (e instanceof BatchCut) return e.size > 1 ? this.runMutationJobs(jobs.slice(0, e.size)) : this.runMutationJob(jobs[0]!);
       // The replicated cap: the batch's first half alone (halved again while it fails, down to the one job past the cap);
       // the rest stay pending and the next pass reads them again, with their current state and order, as after a
@@ -6267,10 +6313,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
       let actionRoute: QueueRoute | undefined;
       const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
+      /** Mutation jobs committed in this turn of the event loop. */
+      let mutated = false;
       while (ran < MAX_JOBS_PER_ALARM) {
         const now = Date.now();
         const job = this.driver.exec(NEXT_DUE_JOB_SQL, now).rows[0];
         if (!job) break;
+        if (mutated) {
+          // As between two groups of `drain`: a kill in this one takes back nothing of the one before. What is due is
+          // read again after the wait.
+          mutated = false;
+          await new Promise((next) => setTimeout(next, 0));
+          continue;
+        }
         const room = MAX_JOBS_PER_ALARM - ran;
         if (job.kind === "action") {
           const route = this.cfg.dispatchAction ? undefined : routeActions();
@@ -6295,6 +6350,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           ran += batch.length;
           if (batch.length > 1) this.runMutationJobs(batch);
           else this.runMutationJob(job);
+          mutated = true;
         }
       }
       if (this.due.active) await this.dueTurn(gateFailed);

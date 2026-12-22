@@ -121,6 +121,15 @@ export const functions = {
       },
     }),
     act: action({ args: {}, handler: async () => null }),
+    /** Reads 8 MiB: a group has room for no other after it. */
+    heavy: internalMutation({
+      args: { n: v.number() },
+      handler: (ctx, a) => {
+        const { db } = app(ctx);
+        for (let i = 0; i < 64; i++) db.query("sessions").collect();
+        db.insert("docs", { body: `heavy ${a.n}`, room: "jobs", n: a.n });
+      },
+    }),
     all: query({ args: { table: v.string() }, handler: (ctx, a) => app(ctx).db.query(a.table).collect() }),
   },
 };

@@ -106,6 +106,34 @@ describe("commitMutationBatch: one transaction while no item fails", () => {
     expect(count()).toBe(0);
   });
 
+  it("`maxBytes`: no item starts once the ones that ran have read and written that much, failed ones included", () => {
+    const { engine, count } = counted();
+    const item = (name: any) => ({ name, args: {}, ctx: { identity: null } as any });
+    const big = (kb: number, fail = false) =>
+      item(mutationGeneric({
+        handler: (ctx: any) => {
+          ctx.db.insert("t", { a: "x".repeat(kb * 1024), n: 1 });
+          if (fail) throw new Error("boom");
+        },
+      }));
+    const id = engine.runMutation(insert("y".repeat(3 * 1024))).value as string;
+    const reading = item(mutationGeneric({ handler: (ctx: any) => void ctx.db.get(id) }));
+    const maxBytes = 8 * 1024;
+    const oks = (rs: MutationBatchResult[]) => rs.map((r) => r.ok);
+    for (const run of [(items: any[]) => engine.commitMutationBatch(items, oks, { maxBytes }), (items: any[]) => oks(engine.runMutationBatch(items, { maxBytes })), (items: any[]) => oks(engine.runMutationBatch(items, { maxBytes, savepointEach: true }))]) {
+      const before = count();
+      expect(run([big(3), big(3), big(3), big(3)])).toEqual([true, true, true]);
+      expect(count() - before).toBe(3);
+      expect(run([reading, big(3), reading, big(3)])).toEqual([true, true, true]);
+      // The pass that keeps the others counts from zero, and what the failed one read and wrote too.
+      expect(run([big(3), big(3, true), big(3), big(3)])).toEqual([true, false, true]);
+      // One at least; no second after it.
+      expect(run([big(20), big(1)])).toEqual([true]);
+      expect(run([big(1), big(1)])).toEqual([true, true]);
+    }
+    expect(engine.commitMutationBatch([big(3), big(3), big(3), big(3)], oks)).toEqual([true, true, true, true]);
+  });
+
   it("a nested ctx.runMutation that fails is still undone alone inside the single transaction", () => {
     const { engine, count, inner } = counted();
     const inner1 = failing("inner");

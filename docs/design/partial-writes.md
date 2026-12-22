@@ -1,6 +1,6 @@
 # Half-written turns after a memory kill (#493)
 
-Status: **accepted; slices 1, 2 and 4 implemented** (`packages/runtime/src/turn-guard.ts`, `accept.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
+Status: **accepted; slices 1, 2, 4 and 6 implemented** (`packages/runtime/src/turn-guard.ts`, `accept.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
 ([`partial-writes-r23.md`](../spikes/remote/partial-writes-r23.md)), both on Cloudflare without Ember, trials in Ember with
 patches that are not in the repository, R24 ([`turn-guard-r24.md`](../spikes/remote/turn-guard-r24.md)), and R25
 ([`turn-guard-r25.md`](../spikes/remote/turn-guard-r25.md)), slice 3's runs of Ember on Cloudflare. What slice 3 leaves open is in §9.
@@ -317,12 +317,36 @@ and serving on hides wrong data.
 ## 6. Prevention
 
 Per mutation today: 16 MiB of documents read and 16 written (ceiling 64 each), 16,384 documents and 65,536 rows read, 8,192 rows
-written, 2 MiB per document. A group has no limit of its own: up to 500 mutations, or 50 scheduled ones, share a transaction. Two
+written, 2 MiB per document. A group had no limit of its own: up to 500 mutations, or 50 scheduled ones, shared a transaction. Two
 changes:
 
-- **Close a group once its mutations have read and written 32 MiB together,** in group commits and job groups. The rest run in the
-  next one; no mutation fails because of it. 32 MiB is a starting point, not a measurement.
-- **Yield between groups.** `drain()` runs all of them in one turn, so a kill in the last one now rolls back the others too.
+- **A group closes once its mutations have read and written 8 MiB together,** in group commits and job groups. The rest run in the
+  next one, in order; no mutation fails because of it. The mutation that passes the limit still runs, so a group is at most 8 MiB and one mutation.
+- **Each group runs in a turn of its own.** They all ran in one, so a kill in the last one took the others back too. This holds for
+  `drain()` and for the due mutations of an alarm. A due batch keeps its turn: its marker counts on it (due-indexes.md §4).
+
+**Why 8 and not 32 MiB,** as first proposed. A group holds its documents, decoded, and its change record until it commits. Measured per counted byte
+on Node's V8 (`scripts/bench-group-memory.ts`; not on Cloudflare):
+
+| Documents | Inserted | Patched | Read and returned | Read only |
+|---|---|---|---|---|
+| Text, 4 KB to 1 MiB | 2.0 to 2.2 | 1.5 to 1.6 | 0.7 to 1.1 | 0.1 or less |
+| Lists of numbers or small objects | 2.5 to 3.8 | 1.9 to 2.2 | 1.5 to 1.8 | 0 |
+| 150 B each | 6.7 | 3.6 | 2.1 | 0.1 |
+
+At 32 MiB a group of writes would hold 64 to 120 MB, the whole isolate, before the mutation that passes the limit. At 8 MiB it holds 16 to 30 MB,
+or 54 with the smallest documents. What a smaller group costs is one more commit per 8 MiB.
+
+**A backlog,** before and after, on Miniflare on a laptop (medians of 9, two runs each). Each group now has a commit of its own, about 2 to 3 ms here, and its
+callers no longer wait for the groups after it:
+
+| Queued at once | All answered | First answered | Groups | Rows written |
+|---|---|---|---|---|
+| 60 mutations that write 1 MiB each | 995 to 1,075 → 565 to 706 ms | 652 to 734 → 47 to 66 ms | 1 → 8 | 62 → 79 |
+| 3,000 small ones, 100 in a group | 45 to 62 → 97 to 146 ms | 42 to 61 → 5 to 9 ms | 30 → 30 | the same |
+| 1 small one | 8 to 9 → 8 to 9 ms | the same | 1 → 1 | the same |
+
+The shipped group holds 500, so 3,000 small ones make 6 groups.
 
 The 64 + 64 MiB ceilings are the whole 128 MB isolate, and a decoded document takes more than its counted bytes. Measure that before
 changing them. No limit bounds what a handler allocates itself, so limits do not replace the guard.

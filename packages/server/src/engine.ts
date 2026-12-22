@@ -141,7 +141,13 @@ export type QueryResult = { value: unknown; readSet: ReadSet; usage?: Usage };
  * `files`: the mutation read or wrote `_files` (uploads, refcounts): the runtime re-arms the file GC alarm only then.
  * Absent (an engine that does not say) means "maybe".
  */
-export type MutationBatchOptions = { savepointEach?: boolean; afterEach?: (result: MutationBatchResult, index: number) => void };
+/**
+ * `maxBytes`: no further item starts once the items that ran have read and written this many bytes together
+ * (`Usage.bytesRead` + `bytesWritten`, failed ones included). At least one runs; the results are then those of the first
+ * items only, and the rest did not run: the caller's to run again.
+ */
+export type MutationBatchLimit = { maxBytes?: number };
+export type MutationBatchOptions = MutationBatchLimit & { savepointEach?: boolean; afterEach?: (result: MutationBatchResult, index: number) => void };
 /**
  * `authCommands`: how many `ctx.authCommands` calls the mutation made (#235; absent when none). Their rows are already
  * in `_ember_auth_commands`, written in its transaction: the runtime arms its alarm to send them.
@@ -386,7 +392,7 @@ export interface Engine {
    * `savepointEach`: one savepoint per item from the start (items likely to fail, such as retried jobs), instead of one
    * for the whole batch and a second pass when an item fails. `afterEach` (implies it): called in the transaction
    * after each item, before the next runs, so what it writes (a job's outcome, its scheduled jobs) is what the next
-   * one reads.
+   * one reads. `maxBytes`: may stop early (`MutationBatchLimit`).
    */
   runMutationBatch(items: MutationBatchItem[], opts?: MutationBatchOptions): MutationBatchResult[];
   /**
@@ -394,8 +400,9 @@ export interface Engine {
    * commits with them; a throw undoes everything). While no item fails it is one transaction and no savepoint. When one
    * fails, that transaction is rolled back and a second one commits: the failure alone for a single item (not run
    * again), else every item again under its own savepoint, so a failing item is undone alone (as `runMutationBatch`).
+   * `maxBytes`: may stop early (`MutationBatchLimit`), and `commit` gets the results of the items that ran.
    */
-  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T): T;
+  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T, opts?: MutationBatchLimit): T;
   /** Whether any of `changes` may affect a result that recorded `readSet` (no false negatives). */
   matches(readSet: ReadSet, changes: RowChange[]): boolean;
   /** The table an id belongs to (an Ember id, or a foreign id of an imported table: foreignIds.ts), or undefined. */
@@ -1921,18 +1928,18 @@ class EngineImpl implements Engine {
       // that savepoint undoes the whole batch and it runs again with a savepoint per item, so a failing item is
       // undone alone exactly as before (the first pass leaves nothing behind: its writes and results are dropped).
       if (items.length > 1 && !opts.savepointEach && !opts.afterEach) {
-        const whole = this.batchWhole(items);
+        const whole = this.batchWhole(items, opts.maxBytes);
         if (whole) return whole;
       }
-      return this.batchEach(items, opts.afterEach);
+      return this.batchEach(items, opts.maxBytes, opts.afterEach);
     });
   }
 
-  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T): T {
+  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T, opts: MutationBatchLimit = {}): T {
     this.ensureMigrated();
     try {
       // The common case: every item and the commit in the one transaction, no savepoint (no journal either).
-      return this.driver.transaction(() => commit(this.batchPass(items)));
+      return this.driver.transaction(() => commit(this.batchPass(items, opts.maxBytes)));
     } catch (e) {
       if (!(e instanceof BatchItemFailed)) throw e;
       // Rolled back whole. One item: its failure is the result (it ran once, as under its own savepoint before).
@@ -1940,13 +1947,24 @@ class EngineImpl implements Engine {
         const failed: MutationBatchResult = { ok: false, error: errorInfo(e.failure) };
         return this.driver.transaction(() => commit([failed]));
       }
-      return this.driver.transaction(() => commit(this.batchEach(items)));
+      return this.driver.transaction(() => commit(this.batchEach(items, opts.maxBytes)));
     }
   }
 
+  /** Bytes read and written by the mutations of the batch that is running (`upTo`). */
+  private batchBytes = 0;
+
+  /** `run` for each item, in order, until they have used `maxBytes` (`MutationBatchLimit`). */
+  private upTo(maxBytes: number | undefined, items: MutationBatchItem[], run: (item: MutationBatchItem, i: number) => MutationBatchResult): MutationBatchResult[] {
+    const out: MutationBatchResult[] = [];
+    this.batchBytes = 0;
+    for (let i = 0; i < items.length && (i === 0 || maxBytes === undefined || this.batchBytes < maxBytes); i++) out.push(run(items[i]!, i));
+    return out;
+  }
+
   /** Each item under its own savepoint: a failing one is undone alone. */
-  private batchEach(items: MutationBatchItem[], afterEach?: MutationBatchOptions["afterEach"]): MutationBatchResult[] {
-    return items.map((item, i): MutationBatchResult => {
+  private batchEach(items: MutationBatchItem[], maxBytes?: number, afterEach?: MutationBatchOptions["afterEach"]): MutationBatchResult[] {
+    return this.upTo(maxBytes, items, (item, i): MutationBatchResult => {
       let r: MutationBatchResult;
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
@@ -1960,8 +1978,8 @@ class EngineImpl implements Engine {
   }
 
   /** Every item in the enclosing transaction or savepoint; throws BatchItemFailed (for the caller to undo it all) when one throws. */
-  private batchPass(items: MutationBatchItem[]): MutationBatchResult[] {
-    return items.map((item): MutationBatchResult => {
+  private batchPass(items: MutationBatchItem[], maxBytes?: number): MutationBatchResult[] {
+    return this.upTo(maxBytes, items, (item): MutationBatchResult => {
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
         return { ok: true, ...this.mutate(name, fn, item.args, item.ctx) };
@@ -1972,9 +1990,9 @@ class EngineImpl implements Engine {
   }
 
   /** Every item of the batch in one savepoint; null (and nothing written) when any item throws. */
-  private batchWhole(items: MutationBatchItem[]): MutationBatchResult[] | null {
+  private batchWhole(items: MutationBatchItem[], maxBytes?: number): MutationBatchResult[] | null {
     try {
-      return this.driver.transaction(() => this.batchPass(items));
+      return this.driver.transaction(() => this.batchPass(items, maxBytes));
     } catch (e) {
       if (e instanceof BatchItemFailed) return null;
       throw e;
@@ -1996,7 +2014,12 @@ class EngineImpl implements Engine {
       cmds: { n: 0, ready: false },
     };
     // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
-    const value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
+    let value: unknown;
+    try {
+      value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
+    } finally {
+      this.batchBytes += st.tx.usage.bytesRead + st.tx.usage.bytesWritten;
+    }
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
     const out = [...st.changes.values()].filter(
       (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),
