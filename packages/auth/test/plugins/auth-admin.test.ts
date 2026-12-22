@@ -214,6 +214,18 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       expect([(await a.findMany([], { limit: 4 })).length, await a.findMany([], { select: ["organizationId"] })]).toEqual([4, Array(5).fill({ organizationId: X.id })]);
     });
 
+    it("any other SQLite error is Unavailable: SQLITE_ERROR alone does not say that the next try fails too", async () => {
+      const a = admin(X.from).organizationRole;
+      const rename = (from: string, to: string) => on(at(X.id), `ALTER TABLE "${from}" RENAME TO "${to}"`);
+      await rename("organizationRole", "organizationRole_away");
+      try {
+        expect(await thrown(a.findMany([]))).toMatchObject({ code: "Unavailable", data: { reason: "auth" }, message: expect.stringMatching(/no such table.*SQLITE_ERROR/) });
+      } finally {
+        await rename("organizationRole_away", "organizationRole");
+      }
+      expect(await a.findMany([])).toHaveLength(1);
+    });
+
     it.runIf(N > 1)("rows past what an RPC between Auth shards carries: refused as too large; only the selected columns are read", async () => {
       const email = `big-${rnd()}@example.test`;
       const far = [X, Y].find((t) => at(t.id) !== 0)!;
@@ -405,13 +417,17 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       const run = (job: string | undefined, list: unknown[]) => runner().run("app:adminWrites", { calls: list, mark: "x" }, X.from, null, { internal: true, system: true, ...(job ? { job } : {}) });
       const list = calls(X, user, other);
       // (`app:recorded` has no shard to reach here: every run ends as a failure, after its writes.)
-      expect(await run("job_1", list)).toMatchObject({ ok: false });
+      // A run that is not answered the first one's results ends otherwise: its create meets the row that one made, and throws.
+      const rows = () => on(at(X.id), `SELECT "id" FROM "member" WHERE "organizationId" = ?1 UNION SELECT "id" FROM "team" WHERE "organizationId" = ?1 ORDER BY 1`, X.id);
+      const first = await run("job_1", list);
+      expect(first).toMatchObject({ ok: false, error: { message: expect.stringContaining("no shard call") } });
       expect(await counts(X)).toEqual({ members: 3, teams: 2 });
-      await run("job_1", list);
-      expect(await counts(X)).toEqual({ members: 3, teams: 2 });
+      const made = await rows();
+      expect(await run("job_1", list)).toEqual(first);
+      expect(await rows()).toEqual(made);
       // The kinds of write are counted apart: the order they start in may change.
-      await run("job_1", [list[3]!, list[2]!, list[0]!, list[1]!]);
-      expect(await counts(X)).toEqual({ members: 3, teams: 2 });
+      expect(await run("job_1", [list[3]!, list[2]!, list[0]!, list[1]!])).toEqual(first);
+      expect(await rows()).toEqual(made);
       await run("job_2", [list[2]!]);
       await run(undefined, [list[2]!]);
       await run(undefined, [list[2]!]);
