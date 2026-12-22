@@ -239,7 +239,10 @@ export type AuthReplicaTable = {
   idType: "string" | "number";
   /** Visible fields only: hidden ones never leave the Auth DO. */
   fields: ReplicaFieldSpec[];
-  /** `by_<field>` on references, unique and indexed fields (`by_source_id` on `id` is implicit). */
+  /**
+   * `by_<field>` on references, unique and indexed fields (`by_source_id` on `id` is implicit), then the app's own
+   * (`ember.replicate.<model>.indexes`).
+   */
   indexes: Array<{ name: string; fields: string[] }>;
   model: string;
   /** Physical table in the Auth DO. */
@@ -273,6 +276,82 @@ function fingerprint(text: string): string {
   return (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
 }
 
+/** An index name, as `.index()` takes it on an app table (`@freecorps/ember-server` schema.ts). */
+const INDEX_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+/** Names every replica table already uses. */
+const RESERVED_INDEXES = new Set(["by_id", "by_creation_time", "by_source_id"]);
+
+/** App indexes per model: each one is a column of the replica table, in every shard. */
+export const MAX_REPLICA_INDEXES = 32;
+/** A Durable Object's SQLite refuses a table with more columns. */
+const MAX_TABLE_COLUMNS = 100;
+/**
+ * The most columns a replica table with `fields` replicated fields and `indexes` indexes can take, whatever its storage
+ * format (`createTableSql` of `@freecorps/ember-server` ddl.ts; a test holds this to it): `_rowid`, `_id`,
+ * `_creationTime` and `_json`, `id` and the fields (64 columns at most: the rest are in `_json`), the key of each index,
+ * of `by_source_id` and of the creation order, and `_legacy`.
+ */
+export const replicaColumns = (fields: number, indexes: number): number => 4 + Math.min(64, fields + 1) + indexes + 3;
+
+/**
+ * The app's own indexes per replicated model (`ember.replicate.<model>.indexes`), as written. Throws on a key that is
+ * not a replicated model, on an option it does not have, and on any index while the replication is off.
+ */
+function declaredIndexes(replicate: unknown): Map<string, Record<string, unknown>> {
+  const out = new Map<string, Record<string, unknown>>();
+  if (replicate === undefined || replicate === null) return out;
+  if (typeof replicate !== "object" || Array.isArray(replicate)) throw new Error("auth: ember.replicate must be an object like { organization: true }");
+  const models: readonly string[] = REPLICATED_MODELS;
+  for (const [model, options] of Object.entries(replicate)) {
+    const at = `auth: ember.replicate.${model}`;
+    if (!models.includes(model)) throw new Error(`${at}: ${model} is not copied into the organization shards (models that are: ${models.join(", ")})`);
+    if (options === undefined || (model === "organization" && typeof options === "boolean")) continue;
+    if (typeof options !== "object" || options === null || Array.isArray(options)) throw new Error(`${at} must be ${model === "organization" ? "true, false or " : ""}an object like { indexes: { by_a_b: ["a", "b"] } }`);
+    for (const k of Object.keys(options)) if (k !== "indexes" && !(model === "organization" && k === "shard")) throw new Error(`${at}.${k}: unknown option (${model === "organization" ? "shard, indexes" : "indexes"})`);
+    const indexes = (options as { indexes?: unknown }).indexes;
+    if (indexes === undefined) continue;
+    if (typeof indexes !== "object" || indexes === null || Array.isArray(indexes)) throw new Error(`${at}.indexes must map an index name to its fields, like { by_a_b: ["a", "b"] }`);
+    if (Object.keys(indexes).length) out.set(model, indexes as Record<string, unknown>);
+  }
+  if (out.size && !(replicate as { organization?: unknown }).organization) {
+    throw new Error(`auth: ember.replicate.${[...out.keys()][0]!}.indexes: nothing is replicated; set ember.replicate.organization to copy the organization tables into their shards`);
+  }
+  return out;
+}
+
+/** Checks one model's declared indexes against its table and the indexes it already has. */
+function appIndexes(model: string, declared: Record<string, unknown>, table: Pick<AuthReplicaTable, "name" | "fields" | "indexes">, hidden: ReadonlySet<string>): AuthReplicaTable["indexes"] {
+  const visible = ["id", ...table.fields.map((f) => f.name)];
+  // SQLite compares index names without case.
+  const taken = new Map(table.indexes.map((i) => [i.name.toLowerCase(), i]));
+  const out: AuthReplicaTable["indexes"] = [];
+  // Every shard has the replica tables, so one table SQLite refuses stops the whole app: refused here instead.
+  const count = Object.keys(declared).length;
+  if (count > MAX_REPLICA_INDEXES) throw new Error(`auth: ember.replicate.${model}.indexes: ${count} indexes; a model takes at most ${MAX_REPLICA_INDEXES}`);
+  const columns = replicaColumns(table.fields.length, table.indexes.length + count);
+  if (columns > MAX_TABLE_COLUMNS) {
+    throw new Error(`auth: ember.replicate.${model}.indexes: ${table.name} would need up to ${columns} columns (${table.fields.length} fields, ${table.indexes.length} automatic indexes, ${count} of the app's), and a Durable Object's table holds ${MAX_TABLE_COLUMNS}: declare ${columns - MAX_TABLE_COLUMNS} fewer`);
+  }
+  for (const [name, fields] of Object.entries(declared)) {
+    const at = `auth: ember.replicate.${model}.indexes.${name}`;
+    if (!INDEX_NAME.test(name) || name.includes("__")) throw new Error(`${at}: invalid index name (letters, digits and "_", starting with a letter, no "__", at most 64)`);
+    if (RESERVED_INDEXES.has(name.toLowerCase())) throw new Error(`${at}: the name is reserved (every replica table has ${[...RESERVED_INDEXES].join(", ")})`);
+    if (!Array.isArray(fields) || !fields.length || !fields.every((f): f is string => typeof f === "string")) throw new Error(`${at} must be a list of field names, like ["userId", "role"]`);
+    const same = taken.get(name.toLowerCase());
+    if (same) throw new Error(`${at}: ${table.name} already has the index ${same.name} on ${same.fields.join(", ")}; use another name`);
+    fields.forEach((f, i) => {
+      if (f === "_creationTime") throw new Error(`${at}: leave _creationTime out (every index ends with it)`);
+      if (hidden.has(f)) throw new Error(`${at}: ${f} is a hidden field of ${model}: it never leaves the Auth Durable Object, so ${table.name} does not have it`);
+      if (!visible.includes(f)) throw new Error(`${at}: ${model} has no field ${JSON.stringify(f)} (fields: ${visible.join(", ")})`);
+      if (fields.indexOf(f) !== i) throw new Error(`${at}: ${f} is listed twice`);
+    });
+    const index = { name, fields: [...fields] };
+    taken.set(name.toLowerCase(), index);
+    out.push(index);
+  }
+  return out;
+}
+
 /**
  * Organization replication (`ember.replicate.organization` in auth.config.ts, PLAN §22 L3): the replicated tables and
  * how to read them, or null when it is off. Node-safe and pure: the CLI computes it at codegen/build, so the Worker's
@@ -280,6 +359,7 @@ function fingerprint(text: string): string {
  */
 export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}): AuthReplicaSpec | null {
   const resolved = resolveAuthConfig(config, {}) as EmberAuthConfig;
+  const declared = declaredIndexes(resolved.ember?.replicate);
   const want = resolved.ember?.replicate?.organization;
   if (!want) return null;
   const shardKind = typeof want === "object" && want.shard !== undefined ? want.shard : "org";
@@ -312,7 +392,16 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
       columns,
     });
   }
-  return { shardKind, version: fingerprint(JSON.stringify([shardKind, tables])), journal: REPLICA_JOURNAL_TABLE, tables };
+  // The version asks for a resync of every organization when what the Auth DO sends changes. The app's own indexes are
+  // left out of it: a shard builds them over the rows it already has (the migration's staged backfill), so adding,
+  // changing or dropping one resyncs nobody, and an environment without any keeps the version it had.
+  const version = fingerprint(JSON.stringify([shardKind, tables]));
+  for (const [model, indexes] of declared) {
+    const t = tables.find((x) => x.model === model);
+    if (!t) throw new Error(`auth: ember.replicate.${model}.indexes: this auth config has no ${model} model (is its option of the organization() plugin on?)`);
+    t.indexes.push(...appIndexes(model, indexes, t, new Set(descriptors.get(model)!.fields.filter((f) => f.hidden).map((f) => f.name))));
+  }
+  return { shardKind, version, journal: REPLICA_JOURNAL_TABLE, tables };
 }
 
 /** The replica tables alone (`emberTest({ replicas })`, `createEmberWorker({ replicas })`). */
