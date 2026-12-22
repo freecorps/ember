@@ -34,7 +34,7 @@ import {
   type CompactFormat,
   type TableStorage,
 } from "./ddl.ts";
-import { STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
+import { isCompactV3Sql, STORAGE_FORMAT_V3, storageConverted } from "./storage.ts";
 import { blindIndexField, isEncryptedDoc, readsEncrypted, storedDocument } from "./e2ee.ts";
 import { shapeHasFiles } from "./files.ts";
 import { AGGREGATE_KIND, AggregateMaintainer, type AggregateSpec } from "./aggregate.ts";
@@ -58,6 +58,8 @@ export type MigrationStep =
   | { op: "noop"; table: string; field?: string; reason: string; e2ee?: E2eeRefusal }
   | { op: "createIndex"; table: string; index: string; kind: string; staged: boolean; sql: string[] }
   | { op: "dropIndex"; table: string; index: string; sql: string[] }
+  /** The id index of rows older than the table's compact storage, missing (storage.ts `legacyIdIndex`). */
+  | { op: "createLegacyIndex"; table: string; sql: string[] }
   | { op: "keepTable"; table: string; reason: string }
   | {
       op: "refuse";
@@ -807,6 +809,11 @@ function planTable(
   for (const idx of new Set([...existingByIndex.keys(), ...keyColumns])) {
     if (!wantedNames.has(idx)) dropSteps.push({ op: "dropIndex", table, index: idx, sql: dropIndexSql(idx) });
   }
+  // A table converted to compact storage has both (`convertTable`): without the index, ids from before the conversion are
+  // not found. Only a conversion saved halfway leaves the column alone (docs/design/partial-writes.md §5, #493).
+  if (have.storage.compact && !have.storage.legacy && have.columns.has("_legacy")) {
+    notes.push({ op: "createLegacyIndex", table, sql: [legacyIdIndexSql(table)] });
+  }
   // Drops first (a column cannot be dropped while indexed), then columns, then creates.
   return [...dropSteps, ...columnSteps, ...notes, ...createSteps];
 }
@@ -844,7 +851,8 @@ export function applyMigration(driver: SqlDriver, plan: MigrationPlan, next: Sch
     put("manifest", JSON.stringify(next));
     put("version", next.version);
     // Format 3 tables: older runtimes must refuse the shard (storage.ts), from the same transaction that creates them.
-    if (plan.steps.some((s) => (s.op === "createTable" || s.op === "rebuildTable") && s.compact === 3)) put("storage", STORAGE_FORMAT_V3);
+    // Asked of the tables, not of the plan: one that a transaction saved halfway left has no marker yet (#493).
+    if (rows(driver, `SELECT name, sql FROM sqlite_master WHERE type = 'table'`).some((r) => Object.hasOwn(next.tables, String(r.name)) && typeof r.sql === "string" && isCompactV3Sql(r.sql))) put("storage", STORAGE_FORMAT_V3);
   });
   return { changed: true, fromVersion: plan.fromVersion, toVersion: next.version, steps: plan.steps, staged: stagedIndexes(driver) };
 }
@@ -1034,9 +1042,12 @@ export function compactTables(driver: SqlDriver, m: SchemaManifest, kinds: Reado
   return report;
 }
 
+/** The new copies a storage conversion of `table` builds next to it (`convertTable`, `toClassic`): full before the old table goes. */
+export const conversionTables = (table: string): [compact: string, classic: string] => [`${table}__compacting`, `${table}__declassing`];
+
 function convertTable(driver: SqlDriver, table: string, t: TableManifest, have: IntrospectedTable, kinds: ReadonlyMap<string, IndexKind>, hasData: boolean): string | undefined {
   const layout = tableLayout(table, t);
-  const tmp = `${table}__compacting`;
+  const [tmp] = conversionTables(table);
   driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
   // Converted tables are compact format 2: the conversion is the format-2 path as it was (the key column is copied).
   driver.exec(createTableSql(tmp, layout, t, 2, hasData));
@@ -1082,7 +1093,7 @@ export function toClassic(driver: SqlDriver, table: string, t: TableManifest, ki
     const have = introspect(driver).tables.get(table);
     if (!have || !have.storage.compact) return false;
     const layout = tableLayout(table, t);
-    const tmp = `${table}__declassing`;
+    const [, tmp] = conversionTables(table);
     driver.exec(`DROP TABLE IF EXISTS ${q(tmp)}`);
     driver.exec(createTableSql(tmp, layout, t, false));
     const cols = (rows(driver, `SELECT name FROM pragma_table_xinfo(?)`, tmp) as Array<{ name: string }>).map((c) => c.name);

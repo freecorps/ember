@@ -1013,7 +1013,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (sub === "accept") {
         const by = "by" in values && typeof values.by === "string" ? values.by : undefined;
         const r = await acceptCommand({ url, adminToken, ...(env !== undefined ? { headers: { "x-ember-env": env } } : {}) }, { shard, ...(by !== undefined ? { by } : {}), ...("yes" in values && values.yes ? { yes: true } : {}), ...(values.json ? { json: true } : {}) });
-        return r?.refused ? 1 : 0;
+        return r && !r.refused ? 0 : 1; // declined: not accepted
       }
       const r = await inspectShard({ url, adminToken }, shard);
       console.log(values.json ? JSON.stringify(r, null, 2) : formatShardReport(r));

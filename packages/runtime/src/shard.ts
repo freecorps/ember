@@ -96,6 +96,7 @@ import {
   type AppSyncRead,
   type EmberConfig,
   type EmberEnv,
+  type ReplicationSourceRpc,
 } from "./config.ts";
 import type { AuthCtx, Engine, Identity, Job, MutationBatchItem, ReadSet, RowChange } from "./engine-types.ts";
 import {
@@ -150,7 +151,7 @@ import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemer
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
 import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
-import { acceptedOf, acceptHalfSaved, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
+import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
@@ -424,6 +425,7 @@ function upgradeRuntimeTables(sql: Pick<DoSqlDriver, "exec">, from: number, ring
     // commit instead of insert + trim delete + version meta).
     const jobs = String(sql.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '_jobs'").rows[0]?.sql ?? "");
     if (/dedup_key\s+TEXT\s+UNIQUE/i.test(jobs)) {
+      sql.exec("DROP TABLE IF EXISTS _jobs_v3"); // left by an upgrade saved halfway (#493)
       sql.exec(`CREATE TABLE _jobs_v3 (${JOBS_COLUMNS}) STRICT`);
       sql.exec(`INSERT INTO _jobs_v3 (${JOBS_COPY}) SELECT ${JOBS_COPY} FROM _jobs`);
       sql.exec("DROP TABLE _jobs");
@@ -1153,6 +1155,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private registering: Promise<void> | null = null;
   /** The replica target's announcement in flight (`announcePending`, catalog §8). */
   private announcing: Promise<void> | null = null;
+  private askingCopies: Promise<void> | null = null;
   /** The `buckets` layout's registration gate (catalog §5) and the persisted layout, read once. */
   private regGateMemo: RegistrationGate | undefined;
   /** The shard's reports to its bucket (catalog §7.1, slice 7a′1), over its meta. */
@@ -1356,6 +1359,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.driver.counters.other[0]++;
     this.driver.guard.known(guard.exists);
     if (guard.stop) return this.refuseReadOnly(guard.stop, create, schemaVersion);
+    // The first start with accepted data (accept.ts) did not finish.
+    const trial = stored?.get(ACCEPT_TRIAL);
+    if (trial !== undefined && trial !== TRIAL_DUE) return this.refuseReadOnly(acceptedUnusable(trial), create, schemaVersion);
     // Before anything here arms, and inside `blockConcurrencyWhile`: no call and no alarm runs during the read.
     this.storedAlarm = await this.ctx.storage.getAlarm();
     const rtValue = stored?.get("rt_schema") ?? null;
@@ -1367,11 +1373,38 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (runtimeSchemaAhead(storedRt)) return this.refuseReadOnly(runtimeSchemaTooNew(storedRt!), create, schemaVersion);
     this.metaCache = stored ?? new Map();
     try {
-      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt, guard.newest, verify);
+      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt, guard.newest, verify, trial !== undefined);
+      if (trial !== undefined) await this.trialEnded();
+    } catch (e) {
+      if (trial !== undefined) await this.trialFailed(e);
+      throw e;
     } finally {
       this.metaCache = null;
     }
     this.bornMarker(stored);
+  }
+
+  /** The first start with accepted data finished, once what every later one needs was read too: its tables are made as a group and looked for by one of them. */
+  private async trialEnded(): Promise<void> {
+    if (this.refused?.code === "MigrationFailed") throw new EmberError("MigrationFailed", this.refused.message);
+    if (!this.refused) this.alarmCandidates(Date.now());
+    this.statusNow(this.shardName ?? "");
+    this.resetAlarmCache();
+    this.deleteMeta(ACCEPT_TRIAL);
+    // Not before: a restore to this bookmark would find the trial unfinished.
+    if (!this.refused) await this.recordBookmark("migrate");
+  }
+
+  /** It threw: the boot goes with it, and the next one stops the shard (`acceptedUnusable`), so that it can still be restored. */
+  private async trialFailed(e: unknown): Promise<void> {
+    const { code, message } = errInfo(e, "Error");
+    console.error(`ember: the first start with accepted data failed (${code})`, message);
+    try {
+      this.setMeta(ACCEPT_TRIAL, `${code}: ${message}`.slice(0, 1000));
+      await this.ctx.storage.sync();
+    } catch {
+      // `TRIAL_RUNNING` stops the next boot too.
+    }
   }
 
   /**
@@ -1392,7 +1425,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm();
   }
 
-  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined, verify: boolean): Promise<void> {
+  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined, verify: boolean, trial: boolean): Promise<void> {
     // PITR (restore.ts): the first boot under a new Worker version records the state the previous code left behind,
     // before the migration and before any request of the new code runs. The bookmark is taken here, before the
     // runtime tables are created or upgraded (its row is written with them, below): restoring
@@ -1416,6 +1449,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       } catch {
         deployMark = null; // no PITR here (as in recordBookmark)
       }
+    }
+    // Durable before the migration, and after the deploy's bookmark: restored to it, the shard has its first start again.
+    if (trial) {
+      this.setMeta(ACCEPT_TRIAL, TRIAL_RUNNING);
+      await this.ctx.storage.sync();
     }
     // Runtime tables already at RUNTIME_SCHEMA exist (with `_files`; its newer indexes come with the engine's
     // migrate, which checks FILES_DDL against sqlite_master): no DDL on such a wake.
@@ -1540,7 +1578,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.epoch = epoch;
 
-    if (migrated) await this.recordBookmark("migrate");
+    if (migrated && !trial) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
     this.rebuildRegistry();
     this.dirBootScan();
@@ -2281,6 +2319,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
     else if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(this.shardName));
+    if (this.getMeta(COPIES_OWED) !== null) this.ctx.waitUntil(this.askForCopies(this.shardName));
     this.kickDirReports();
   }
 
@@ -2432,7 +2471,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const run = (async () => {
       try {
         const stub = singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard;
-        const ack = await stub.registerShard(name, resync ? { resync: true } : {});
+        const owed = this.getMeta(BCAST_PENDING) === "resync";
+        const ack = await stub.registerShard(name, resync || owed ? { resync: true } : {});
+        if (owed) this.deleteMeta(BCAST_PENDING);
         if (ack.dir) this.persistDirAck(ack.dir);
         else this.setMeta("catalog_registered", String(Date.now()));
       } catch (e) {
@@ -2482,15 +2523,44 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.setMeta("bcast_announced", "1");
       } catch (e) {
         console.error(`ember: shard catalog: ${name} could not ${pending === "resync" ? "ask" : "announce itself to"} ${REPLICATED_SOURCE}${pending === "resync" ? " for a fresh copy" : ""} (retried at boot and hourly)`, e);
-        // An idle shard's hourly tick stands down (no `next_maint`), and an idle shard may not boot again: the failure
-        // arms the tick itself, as a failed catalog report does, so the retry never waits on a write or a restart.
-        if (this.getMeta("next_maint") === null) {
-          this.setMeta("next_maint", String(Date.now() + HOUR));
-          this.maintArmed = true;
-          this.armAlarm();
-        }
+        this.armTick();
       } finally {
         this.announcing = null;
+      }
+    })());
+  }
+
+  /**
+   * An idle shard's hourly tick stands down (no `next_maint`), and an idle shard may not boot again: a failure the tick
+   * retries arms it itself, as a failed catalog report does, so the retry never waits on a write or a restart.
+   */
+  private armTick(): void {
+    if (this.getMeta("next_maint") !== null) return;
+    this.setMeta("next_maint", String(Date.now() + HOUR));
+    this.maintArmed = true;
+    this.armAlarm();
+  }
+
+  /** The sources of this shard's copies, but `global:main`, which `BCAST_PENDING` asks: only that knows the catalog's layouts. */
+  private otherSources(): Array<[string, (env: EmberEnv) => ReplicationSourceRpc]> {
+    return Object.entries(this.cfg.replicas?.sources ?? {}).filter(([source]) => source !== REPLICATED_SOURCE);
+  }
+
+  /** `COPIES_OWED`: each source sends its rows for this shard again, also one that had given up on it. Retried like `announcePending`. */
+  private askForCopies(name: string): Promise<void> {
+    return (this.askingCopies ??= (async () => {
+      try {
+        for (const [source, of] of this.otherSources()) {
+          // N Auth shards (D-95): the target's home. An answer that is not `ok` is a source with nothing for this shard.
+          const family = source === "auth" ? this.cfg.auth?.appSync?.replicas : undefined;
+          await (family ? family.at(this.env as EmberEnv, name) : of(this.env as EmberEnv)).replicaResync(name);
+        }
+        this.deleteMeta(COPIES_OWED);
+      } catch (e) {
+        console.error(`ember: ${name} could not ask its replica sources for a fresh copy (retried at boot and hourly)`, e);
+        this.armTick();
+      } finally {
+        this.askingCopies = null;
       }
     })());
   }
@@ -6450,6 +6520,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (this.shardName && !this.isReplicatedSource && this.registrationDue()) await this.registerInCatalog(false);
     else if (this.shardName && !this.isReplicatedSource && this.getMeta(BCAST_PENDING) !== null) await this.announcePending(this.shardName);
+    if (this.shardName && this.getMeta(COPIES_OWED) !== null) await this.askForCopies(this.shardName);
   }
 
   /**
@@ -7493,6 +7564,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Migration / backfill state for `GET /api/_ember/status` (waking the shard runs its migration first). */
   async status(shard: string): Promise<ShardStatus> {
     this.setShardName(shard);
+    return this.statusNow(shard);
+  }
+
+  private statusNow(shard: string): ShardStatus {
     const expectedVersion = this.cfg.schema.manifest.version;
     const schemaVersion = this.getMeta("schema_version");
     // A shard that only reads (`readOnlyStop`): neither `_ember_indexes` nor `_ember_migrations` is read.
@@ -7823,15 +7898,23 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           {
             driver: this.driver,
             kinds: this.cfg.schema.indexKinds,
-            ring: this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_changes') WHERE name = 'open'").rows.length > 0,
+            shard: this.shardName,
+            runtimeDdl: RUNTIME_DDL,
+            dedupDdl: (n) => dedupDdl(dedupTable(n)),
             getMeta: (k) => this.getMeta(k),
             setMeta: (k, v) => this.setMeta(k, v),
             also: () => {
-              // Other shards were told of the changes the log kept, which may not be all of them. A target needs nothing: it
-              // applies its rows before its mark, so they are delivered again.
-              if (this.isReplicatedSource && this.replicated.size) {
-                forgetLineage(this.driver);
-                if (!this.pullLayout) resyncAllTargets(this.driver, this.cfg.schema.manifest);
+              // Other shards were told of the changes the log kept, which may not be all of them. What this one copies from others
+              // is asked for again: its copy may be cut too, and a source that gave up on this shard while it was stopped
+              // (`dead`) sends it nothing until asked.
+              if (this.isReplicatedSource) {
+                if (this.replicated.size) {
+                  forgetLineage(this.driver);
+                  if (!this.pullLayout) resyncAllTargets(this.driver, this.cfg.schema.manifest);
+                }
+              } else {
+                if (kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(shard))) this.setMeta(BCAST_PENDING, "resync");
+                if (this.otherSources().length) this.setMeta(COPIES_OWED, "1");
               }
               this.writeAlarm(Date.now() + 1_000);
             },
@@ -8426,6 +8509,8 @@ export const SHARD_ENTRY_POINTS = [
 ] as const satisfies readonly (keyof Shard)[];
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
+/** Meta: the replica sources (`cfg.replicas`: the Auth DO) have not been asked for a fresh copy yet. */
+const COPIES_OWED = "replica_copies_owed";
 /** `global:main`'s meta: the directory root identity its last root call answered (catalog §4.5 rule 3, m2). */
 const ROOT_ID_META = "dir_root_do_id";
 

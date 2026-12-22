@@ -394,6 +394,8 @@ it("a half-saved transaction of global:main accepted by an operator starts a new
   await runInDurableObject(gm(), async (_i: Shard, s) => {
     // A row the log never told anyone about, and the mark of the transaction it came from.
     s.storage.sql.exec("DELETE FROM rates");
+    // One of the publisher's tables, which are made together.
+    s.storage.sql.exec("DROP TABLE _ember_rep_objects");
     s.storage.sql.exec("INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1");
     s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
     await s.storage.sync();

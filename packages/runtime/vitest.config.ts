@@ -15,26 +15,27 @@ const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replica
 const DUE_FLAG_ON = ["test/due-indexes.test.ts"];
 // The transaction guard's test hook (#493, src/cut-test.ts): stops a turn at a write, as a kill by the memory limit does.
 // A build-time constant of the `cut` project only, inert unless a test sets a target.
-const CUT_FLAG_ON = ["test/turn-guard.test.ts"];
+const CUT_FLAG_ON = ["test/turn-guard.test.ts", "test/accept-sweep-boots.test.ts", "test/accept-sweep-turns.test.ts"];
 // In both projects (#218 slice 8, D-87): the singleton guard runs the `global` layout with pushed replicas in
 // `runtime` (an environment created before slice 8) and a new environment in `replicas` (born bucketed, #218 slice 8,
 // and in the pull layout, #220 slice 3), each with its own exact expectations.
 const GUARD_BOTH = "test/singleton-guard.test.ts";
 // Recorded CI durations (seconds, including cold-import cost) for balanced `--shard=i/n` packing: the mean per file
 // over two green runs on main (49573189445, 49579524772), every file at 2 s or more; any other file counts as 1.5 s (each
-// took under 2 s). Packed with these, the four shards come to 189, 119, 105 and 102 s of tests, the first being
-// directory-acceptance alone.
+// took under 2 s). accept-sweep-* and turn-guard are estimates from a laptop, until CI has run them.
 // Re-record when a file grows past that: an unlisted 190 s file packed as 4 s put shard 1 past its 10-minute job
 // timeout on a slow runner (#447).
 const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/directory-acceptance.test.ts": 189,
   "test/directory-acceptance-list.test.ts": 108,
+  "test/accept-sweep-boots.test.ts": 160,
+  "test/accept-sweep-turns.test.ts": 80,
   "test/queue-partitions.test.ts": 34,
+  "test/turn-guard.test.ts": 32,
   "test/singleton-guard.test.ts": 23,
   "test/due-indexes.test.ts": 22,
   "test/rows-written.test.ts": 18,
   "test/replicated-pull-shard.test.ts": 16,
-  "test/turn-guard.test.ts": 12,
   "test/catalog-gate-buckets.test.ts": 8,
   "test/directory-reader.test.ts": 6,
   "test/scheduler.test.ts": 6,

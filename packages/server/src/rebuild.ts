@@ -7,8 +7,9 @@ import { q, type SqlDriver, type SqlRow } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { collectFiles, FILES_TABLE, shapeHasFiles } from "./files.ts";
 import type { IndexKind } from "./indexKinds.ts";
-import { decodeRow, tableLayout } from "./layout.ts";
-import { BACKFILL_START, introspect } from "./migrate.ts";
+import { decodeRow, projectLayout, tableLayout } from "./layout.ts";
+import { BACKFILL_START, conversionTables, introspect, rowsUpTo, type Introspection } from "./migrate.ts";
+import { REPLICATED_SOURCE } from "./replica.ts";
 import type { SchemaManifest } from "./schema.ts";
 import { storageAhead, storageTooNew } from "./storage.ts";
 import type { OwnedObject } from "./types.ts";
@@ -35,75 +36,172 @@ export function restageIndex(driver: SqlDriver, table: string, index: string, ki
 }
 
 /**
+ * The rows an acceptance reads at most to count the file references (documents of the tables that may name files, and
+ * `_files`): past it, one transaction may not end within the object's CPU limit, and it is refused before it starts.
+ */
+export const RECOUNT_MAX_ROWS = 1_000_000;
+
+export type RebuildOptions = {
+  /** The shard's name: a `.replicated()` table is `global:main`'s own data and a copy anywhere else. */
+  shard: string | null;
+  /** Default `RECOUNT_MAX_ROWS`. */
+  maxRows?: number;
+};
+
+/**
  * Everything derived from the documents, for a shard whose last transaction was saved halfway: aggregates, search and
  * external indexes are staged, `_files` refcounts are counted again (one too low would have the GC delete a file that is
  * referenced), and the next `migrate()` checks every table's objects against the schema. The documents stay as they are.
  *
  * It works from the schema stored in the shard, not from the deployed one, which the shard may not have migrated to yet.
- * Refuses (`PartialWrite`) when a table of that schema is gone: the transaction was replacing it, and what is left would
- * be taken for an empty one. In the caller's transaction.
+ * A storage conversion cut between dropping a table and renaming its new copy is finished: the copy has every row.
+ * Refuses (`PartialWrite`) when a table of that schema is gone with nothing in its place: what is left would be taken for
+ * an empty one. A copy of another shard's table may be gone: the next migration makes it, and the source fills it.
+ * In the caller's transaction.
  */
-export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, IndexKind>): RebuildReport {
-  const cur = introspect(driver);
+export function rebuildDerived(driver: SqlDriver, kinds: ReadonlyMap<string, IndexKind>, o: RebuildOptions): RebuildReport {
+  let cur = introspect(driver);
   if (storageAhead(cur.storageMarker)) throw storageTooNew(cur.storageMarker!);
   const out: RebuildReport = { staged: [], refcounts: null };
   const m = cur.stored;
   // Never migrated: no document.
   if (!m) return out;
-  const gone = Object.keys(m.tables).filter((t) => !cur.tables.has(t));
+  if (finishConversions(driver, m, cur)) cur = introspect(driver);
+  const isCopy = (t: string) => m.tables[t]!.replica !== undefined || (!!m.tables[t]!.replicated && o.shard !== null && o.shard !== REPLICATED_SOURCE);
+  const gone = Object.keys(m.tables).filter((t) => !cur.tables.has(t) && !isCopy(t));
   if (gone.length) {
     throw new EmberError("PartialWrite", `The transaction saved halfway was replacing ${gone.map((t) => JSON.stringify(t)).join(", ")}, which is gone: accepting the data would lose every document of it. Only a restore brings the shard back.`, { tables: gone });
   }
+  const files = Object.values(m.tables).some((t) => shapeHasFiles(t.document));
+  if (files) assertCountable(driver, m, cur, o.maxRows ?? RECOUNT_MAX_ROWS);
   for (const s of SYSTEM_DDL) driver.exec(s);
   for (const [table, t] of Object.entries(m.tables)) {
+    const have = cur.tables.get(table);
+    if (!have) continue;
     // A kind this deployment does not have: its migration drops the index, or refuses.
     const known = { ...t, indexes: t.indexes.filter((i) => i.kind === "db" || kinds.has(i.kind)) };
-    for (const { index, objects } of ownedObjects(table, known, kinds, tableLayout(table, t), cur.tables.get(table)!.storage.compact)) {
+    for (const { index, objects } of ownedObjects(table, known, kinds, tableLayout(table, t), have.storage.compact)) {
       // A document's own index keys are columns of its row, written with it.
       if (index.kind === "db" || (index.kind !== AGGREGATE_KIND && !kinds.get(index.kind)?.backfill)) continue;
       restageIndex(driver, table, index.name, index.kind, objects);
       out.staged.push({ table, index: index.name, kind: index.kind });
     }
   }
-  if (Object.values(m.tables).some((t) => shapeHasFiles(t.document))) out.refcounts = recountFiles(driver, m);
+  if (files) out.refcounts = recountFiles(driver, m, cur);
   driver.exec(`DELETE FROM "_ember_meta" WHERE "key" = 'version'`);
   return out;
 }
 
-/** Every `_files` refcount from the documents of every table with file fields (the whole truth of the shard). */
-export function recountFiles(driver: SqlDriver, m: SchemaManifest): number {
-  const rows = (sql: string, ...p: Array<string | number>): SqlRow[] => driver.exec(sql, ...p).rows;
-  const counts = new Map<string, number>();
-  for (const [table, t] of Object.entries(m.tables)) {
-    if (!shapeHasFiles(t.document)) continue;
-    const exists = rows(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, table).length > 0;
-    if (!exists) continue;
-    const layout = tableLayout(table, t);
-    let after = -Number.MAX_SAFE_INTEGER;
-    for (;;) {
-      const rs = rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT 1000`, after);
-      for (const r of rs) for (const id of collectFiles(layout.document, decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
-      if (rs.length < 1000) break;
-      after = Number(rs[rs.length - 1]!._rowid);
+/** The new copy of a table whose old one is gone takes its name (the copy is filled before the drop); one next to it is a leftover. */
+function finishConversions(driver: SqlDriver, m: SchemaManifest, cur: Introspection): boolean {
+  let changed = false;
+  for (const table of Object.keys(m.tables)) {
+    for (const copy of conversionTables(table)) {
+      if (!driver.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, copy).rows.length) continue;
+      driver.exec(cur.tables.has(table) ? `DROP TABLE ${q(copy)}` : `ALTER TABLE ${q(copy)} RENAME TO ${q(table)}`);
+      changed = true;
     }
   }
-  const now = Date.now();
-  // Rows that lose every reference here start the GC grace period; rows never referenced stay kept.
-  driver.exec(
-    `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN "refcount" > 0 THEN ? ELSE "zero_since" END, "refcount" = 0 WHERE "refcount" != 0`,
-    now,
-  );
-  // One join per chunk (`UPDATE … FROM`): each `_files` row is found by its key, no correlated scan of the chunk
-  // per row (quadratic in the chunk's size). The ids are unique (`counts` is a map).
-  for (const chunk of jsonChunks([...counts].map(([id, n]) => JSON.stringify([id, n])))) {
-    driver.exec(
-      `UPDATE ${q(FILES_TABLE)} SET "refcount" = "c"."n", "zero_since" = NULL ` +
-        `FROM (SELECT json_extract(value, '$[0]') AS "fid", json_extract(value, '$[1]') AS "n" FROM json_each(?1)) AS "c" ` +
-        `WHERE ${q(FILES_TABLE)}."id" = "c"."fid"`,
-      chunk,
-    );
+  return changed;
+}
+
+/** Tables with data that the schema no longer has (`keepTable`): a later deploy may bring them back, with the files they name. */
+const keptTables = (m: SchemaManifest, cur: Introspection): string[] => [...cur.tables].filter(([t, have]) => !Object.hasOwn(m.tables, t) && have.hasData).map(([t]) => t);
+
+function assertCountable(driver: SqlDriver, m: SchemaManifest, cur: Introspection, max: number): void {
+  let left = max;
+  for (const t of [...Object.keys(m.tables).filter((t) => cur.tables.has(t) && shapeHasFiles(m.tables[t]!.document)), ...keptTables(m, cur), FILES_TABLE]) {
+    left -= rowsUpTo(driver, t, left + 1);
+    if (left < 0) {
+      throw new EmberError("PartialWrite", `Accepting the data counts the file references again in one transaction, and this shard has more than ${max} documents and files to read for it, which may not end within the object's CPU limit. Nothing was changed. Only a restore brings the shard back.`);
+    }
   }
-  return counts.size;
+}
+
+/** The references counted so far, by file id: a table, so that no count of a big shard sits in memory whole. */
+const COUNTS = `"_ember_recount"`;
+/** What one page of documents may bring into memory: rows, and the length of their columns (UTF-16 units). */
+const PAGE_ROWS = 1000;
+const PAGE_UNITS = 4_000_000;
+/** Distinct ids counted in memory before they go to `COUNTS`, and `_files` rows updated by one statement. */
+const COUNTED = 10_000;
+
+/**
+ * Every `_files` refcount from the documents: those of the schema's tables with file fields, and those of the tables it
+ * no longer has (`cur`), whose data is kept. Of those the shape is unknown, so every string equal to a file's id counts: a
+ * count too high keeps a file, one too low deletes it. In the caller's transaction.
+ */
+export function recountFiles(driver: SqlDriver, m: SchemaManifest, cur: Introspection = introspect(driver)): number {
+  const rows = (sql: string, ...p: Array<string | number>): SqlRow[] => driver.exec(sql, ...p).rows;
+  driver.exec(`DROP TABLE IF EXISTS ${COUNTS}`);
+  driver.exec(`CREATE TABLE ${COUNTS} ("id" TEXT PRIMARY KEY, "n" INTEGER NOT NULL) STRICT, WITHOUT ROWID`);
+  const counts = new Map<string, number>();
+  const flush = () => {
+    for (const chunk of jsonChunks([...counts].map(([id, n]) => JSON.stringify([id, n])))) {
+      driver.exec(
+        `INSERT INTO ${COUNTS} ("id", "n") SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?) WHERE true ON CONFLICT ("id") DO UPDATE SET "n" = "n" + excluded."n"`,
+        chunk,
+      );
+    }
+    counts.clear();
+  };
+  for (const [table, t] of Object.entries(m.tables)) {
+    if (!cur.tables.has(table) || !shapeHasFiles(t.document)) continue;
+    const full = tableLayout(table, t);
+    const { layout, select } = projectLayout(full, Object.entries(full.document.fields).filter(([, f]) => shapeHasFiles(f.shape)).map(([k]) => k));
+    for (const page of pages(rows, table, layout.dataColumns, select)) {
+      for (const r of page) for (const id of collectFiles(layout.document, decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
+      if (counts.size >= COUNTED) flush();
+    }
+  }
+  flush();
+  for (const table of keptTables(m, cur)) countKept(driver, table, cur.tables.get(table)!.columns);
+  const now = Date.now();
+  const counted = `(SELECT "n" FROM ${COUNTS} AS c WHERE c."id" = ${q(FILES_TABLE)}."id")`;
+  for (let after = ""; ; ) {
+    const upTo = rows(`SELECT max("id") AS "id" FROM (SELECT "id" FROM ${q(FILES_TABLE)} WHERE "id" > ? ORDER BY "id" LIMIT ${COUNTED})`, after)[0]!.id;
+    if (typeof upTo !== "string") break;
+    // Rows that lose every reference here start the GC grace period; rows never referenced stay kept.
+    driver.exec(
+      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN ${counted} IS NOT NULL THEN NULL WHEN "refcount" != 0 THEN ? ELSE "zero_since" END, "refcount" = coalesce(${counted}, 0) ` +
+        `WHERE "id" > ? AND "id" <= ? AND ("refcount" != coalesce(${counted}, 0) OR ("refcount" != 0 AND "zero_since" IS NOT NULL))`,
+      now, after, upTo,
+    );
+    after = upTo;
+  }
+  const n = Number(rows(`SELECT count(*) AS n FROM ${COUNTS}`)[0]!.n);
+  driver.exec(`DROP TABLE ${COUNTS}`);
+  return n;
+}
+
+/** A table's rows in `_rowid` order, `PAGE_ROWS` and about `PAGE_UNITS` at a time: a document may have 2 MB. */
+function* pages(rows: (sql: string, ...p: Array<string | number>) => SqlRow[], table: string, columns: readonly string[], select: string): Generator<SqlRow[]> {
+  const size = columns.map((c) => `coalesce(length(${q(c)}), 0)`).join(" + ");
+  for (let after = -Number.MAX_SAFE_INTEGER; ; ) {
+    const sizes = rows(`SELECT "_rowid" AS r, ${size} AS n FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT ${PAGE_ROWS}`, after);
+    for (let i = 0; i < sizes.length; ) {
+      const from = after;
+      let units = 0;
+      do {
+        units += Number(sizes[i]!.n);
+        after = Number(sizes[i++]!.r);
+      } while (i < sizes.length && units + Number(sizes[i]!.n) <= PAGE_UNITS);
+      yield rows(`SELECT ${select} FROM ${q(table)} WHERE "_rowid" > ? AND "_rowid" <= ? ORDER BY "_rowid"`, from, after);
+    }
+    if (sizes.length < PAGE_ROWS) return;
+  }
+}
+
+/** `recountFiles` for a table without a schema: the strings in its columns and in the JSON they hold. All in SQLite. */
+function countKept(driver: SqlDriver, table: string, columns: ReadonlyMap<string, string>): void {
+  const isFile = (x: string) => `EXISTS (SELECT 1 FROM ${q(FILES_TABLE)} AS f WHERE f."id" = ${x})`;
+  const add = (from: string, id: string) => driver.exec(`INSERT INTO ${COUNTS} ("id", "n") SELECT ${id}, 1 FROM ${from} AND ${isFile(id)} ON CONFLICT ("id") DO UPDATE SET "n" = "n" + 1`);
+  for (const [name, type] of columns) {
+    if (type !== "TEXT" || name === "_id") continue;
+    const c = `t.${q(name)}`;
+    add(`${q(table)} AS t WHERE ${c} IS NOT NULL`, c);
+    add(`${q(table)} AS t, json_tree(CASE WHEN substr(${c}, 1, 1) IN ('{', '[') AND json_valid(${c}) THEN ${c} ELSE '[]' END) AS j WHERE j."type" = 'text'`, `j."atom"`);
+  }
 }
 
 /** JSON array texts of at most ~BULK_JSON_MAX characters from already-encoded items. */
