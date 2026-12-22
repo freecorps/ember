@@ -16,6 +16,7 @@
 // project, and the type checker is consulted only for awaits no rule covers.
 
 import ts from "typescript";
+import { Awaits } from "./awaits.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { Reach } from "./reach.ts";
@@ -116,14 +117,14 @@ export const norm = (n: ts.Node, max = 80): string => {
 };
 /** The annotation of the error a `.catch` rewrite catches: Convex typed the rejection reason as any. */
 const CAUGHT_TYPE = ": any";
-const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
-const isSettle = (n: ts.Node): boolean => {
+export const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
+export const isSettle = (n: ts.Node): boolean => {
   if (!ts.isCallExpression(n)) return false;
   const c = skipOuter(n.expression);
   return ts.isPropertyAccessExpression(c) && ["then", "catch", "finally"].includes(c.name.text);
 };
 /** `Promise.<name>(...)` (the global, not a local binding). */
-const promiseStatic = (e: ts.Expression): string | undefined => {
+export const promiseStatic = (e: ts.Expression): string | undefined => {
   e = skipOuter(e);
   if (!ts.isCallExpression(e)) return undefined;
   const c = skipOuter(e.expression);
@@ -154,7 +155,7 @@ function join(a: Klass, b: Klass): Klass {
 }
 
 /** The base of a method chain and its method names: `helper(ctx).withIndex(...).first()` → helper(ctx), [withIndex, first]. */
-function queryBase(e: ts.Expression): { base: ts.Expression; segs: string[] } {
+export function queryBase(e: ts.Expression): { base: ts.Expression; segs: string[] } {
   const segs: string[] = [];
   for (;;) {
     e = skipOuter(e);
@@ -329,6 +330,8 @@ export class Analysis {
   }
   /** Which functions a name may stand for (reach.ts). */
   readonly reach = new Reach(this);
+  /** What lets an `await` go (awaits.ts). */
+  private readonly awaits = new Awaits(this);
   /** Why a call that waits is not followed: it may run more than one function, or its declaration has no body. */
   private unfollowed(e: ts.CallExpression, k: Klass): Klass {
     const x = skipOuter(e.expression);
@@ -1444,6 +1447,16 @@ export class Analysis {
           changed = true;
         }
       }
+      if (changed) continue;
+      // The rules are done: each function they made synchronous must reach nothing that waits (awaits.ts).
+      this.awaits.removable.clear();
+      for (const c of this.candidates.values()) {
+        const open = this.sync.has(c.node) ? this.awaits.check(c.node) : undefined;
+        if (!open) continue;
+        c.blockers = [{ node: open.at, why: `may still wait on ${open.why}`, io: false }];
+        this.sync.delete(c.node);
+        changed = true;
+      }
     }
   }
 
@@ -1487,6 +1500,7 @@ export class Analysis {
         count("Promise<T> → T");
       }
       forEachDirect(fn, (n) => {
+        if ((ts.isAwaitExpression(n) || (ts.isForOfStatement(n) && n.awaitModifier)) && !this.awaits.removable.has(n)) throw new Error(`the \`await\` at ${this.where(n)} may still wait on a Promise: it cannot be removed`);
         if (ts.isAwaitExpression(n)) {
           // `await Promise.reject(e)` as a statement: the `throw` rewrite replaces the await with the rest.
           const x = n.expression;
