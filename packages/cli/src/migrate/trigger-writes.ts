@@ -11,6 +11,7 @@
 // There no type says that something is no `ctx`, and a name that may be one of several is all of them (`either`): each use is
 // one of those listed, or the first that is not is the answer.
 
+import { isBuiltin } from "node:module";
 import ts from "typescript";
 import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
@@ -768,10 +769,13 @@ function follow(a: Analysis, watch: Watch): void {
     };
     n.arguments.forEach((x, i) => void (ts.isSpreadElement(x) || find(x, i, [])));
   };
-  /** A package that may run a function in a mutation. (Convex's own, and convex-helpers, are known: `COMPONENT_CALLBACKS`, the builders.) */
+  /**
+   * A package that may run a function in a mutation. (Convex's own, and convex-helpers, are known: `COMPONENT_CALLBACKS`, the builders. Node
+   * has no `ctx` but one that it is given, and who gives it one is named for that: `bus.emit("lent", ctx)`.)
+   */
   const runsWhat = (e: ts.Expression): boolean => {
     const from = moduleOf(e);
-    return from !== undefined && !/^(convex|convex-helpers)(\/|$)/.test(from);
+    return from !== undefined && !/^(convex|convex-helpers)(\/|$)/.test(from) && !isBuiltin(from);
   };
   /** Any package may run what it is given in a mutation of its own: `new Pool(components.pool, { onComplete: async (ctx, job) => … })`. */
   const handed = (n: ts.CallExpression | ts.NewExpression): void => {
@@ -809,7 +813,7 @@ function follow(a: Analysis, watch: Watch): void {
           while ((ts.isPropertyAccessExpression(left.parent) || ts.isElementAccessExpression(left.parent)) && left.parent.expression === left) left = outerOf(left.parent);
           if (ts.isBinaryExpression(left.parent) && left.parent.left === left && ASSIGNS.has(left.parent.operatorToken.kind)) to(left.parent.right);
         }
-      } else if (!fn && packaged.mayTake(x)) watch.lost?.(by, none, true);
+      } else if (!fn && packaged.mayTake(x)) watch.lost?.(`${by} (\`${norm(x, 40)}\` may have one, by its type: write it in place, or give it a type of plain data)`, none, true);
     }
   };
   /** Whether what a package gives a parameter may be a `ctx`, or have one, by its type. */

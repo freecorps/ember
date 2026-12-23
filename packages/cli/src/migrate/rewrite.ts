@@ -73,6 +73,12 @@ const isAlone = (n: ts.Node): boolean => {
   return ts.isSpreadAssignment(p) || ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isReturnStatement(p) || ts.isArrayLiteralExpression(p) || ts.isParenthesizedExpression(p) || (ts.isCallExpression(p) && p.expression !== n);
 };
 
+/** Whether a statement ends with a block: nothing after it goes on it. */
+const isClosed = (st: ts.Statement): boolean => {
+  if (ts.isIfStatement(st)) return isClosed(st.elseStatement ?? st.thenStatement);
+  if (ts.isIterationStatement(st, false) && !ts.isDoStatement(st)) return isClosed(st.statement);
+  return ts.isBlock(st) || ts.isTryStatement(st) || ts.isSwitchStatement(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isEnumDeclaration(st) || (ts.isFunctionDeclaration(st) && !!st.body);
+};
 /** Whether a member can follow an expression as it is written (after `a?.b`, it would be left out with `b`). */
 const isPlain = (e: ts.Expression): boolean =>
   ts.isIdentifier(e) || e.kind === ts.SyntaxKind.ThisKeyword || ts.isParenthesizedExpression(e) || ((ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e)) && !ts.isOptionalChain(e));
@@ -152,20 +158,27 @@ export class FileRewriter {
   }
   /**
    * Code without semicolons: a statement that now starts with what would go on the one before it (`await f(x)` → `(x)(…)`) gets a
-   * `;`. Asked of what is written, once every edit is made, so no rewrite has to think of it. `own`: the edits of a copy.
+   * `;`. Asked of what is written, once the edits are made, so no rewrite has to think of it. `own`: the edits of a copy.
    */
   private separate(within: ts.Node, own?: Edits): void {
     const all = () => [...this.e.list, ...(own?.list ?? [])];
-    const starts = new Set(all().map((e) => e.start));
+    const changed = all().filter((e) => e.end > e.start || e.text || e.parts);
+    if (!changed.length) return;
+    /** What is written for a statement, without comments: nothing for one that is removed. */
+    const written = (st: ts.Statement): string => {
+      const [start, end] = [st.getStart(this.sf), st.end];
+      const over = all().find((e) => !e.parts && e.end > e.start && e.start <= start && e.end >= end);
+      return (over ? over.text : this.e.renderWith(start, end, own?.list ?? [])).replace(/^(\s|\/\/.*(\n|$)|\/\*[^]*?\*\/)+/, "").trimEnd();
+    };
     const visit = (n: ts.Node): void => {
       const list = ts.isBlock(n) || ts.isSourceFile(n) || ts.isCaseOrDefaultClause(n) || ts.isModuleBlock(n) ? n.statements : undefined;
       list?.forEach((st, i) => {
         const at = st.getStart(this.sf);
-        const before = list[i - 1];
-        if (!before || !starts.has(at) || !ts.isExpressionStatement(st) || this.sf.text[before.end - 1] === ";") return;
-        if (all().some((e) => !e.parts && e.end > e.start && e.start <= at && e.end >= st.end)) return;
-        const text = this.e.renderWith(at, st.end, own?.list ?? []).replace(/^(\s|\/\/.*\n|\/\*[^]*?\*\/)+/, "");
-        if (/^[([`+\-/<]/.test(text)) (own ?? this.e).prepend(at, ";", all());
+        if (!i || !ts.isExpressionStatement(st) || !changed.some((e) => e.start <= at && e.end >= list[i - 1]!.getStart(this.sf))) return;
+        if (!/^[([`+\-/<]/.test(written(st)) || all().some((e) => !e.parts && e.end > e.start && e.start <= at && e.end >= st.end)) return;
+        // (One that is removed took its `;` along: the last that is there counts.)
+        const last = list.slice(0, i).findLast((x) => written(x));
+        if (last && !written(last).endsWith(";") && !isClosed(last)) (own ?? this.e).prepend(at, ";", all());
       });
       ts.forEachChild(n, visit);
     };
@@ -229,6 +242,8 @@ export class FileRewriter {
     this.separate(this.sf);
     this.twins();
     this.imports();
+    // (The imports it removes are statements too.)
+    this.separate(this.sf);
     if (!this.e.size) return null;
     return this.e.apply();
   }

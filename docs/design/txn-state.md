@@ -301,6 +301,9 @@ list of what is accepted, and anything else refuses.
   - A function that cannot tell a `ctx` from data does not count: `new Aggregate(components.books, { sortKey: (book) => book._creationTime })`. Whatever its parameters are declared as, it is read as if each were, or held, the
     `ctx`: it may read members by any other name, choose, calculate, and call the language's own methods and functions of the app that do no more. The value's name, a computed key, a list of members, `this`,
     `arguments`, putting anything outside itself, or a call that is not known, and it counts (`packages/cli/src/migrate/blind.ts`).
+  - What it is given and is not written in place (a parameter, what a function or another package gives back, `all.get("a")`) may have such a function, unless its type is seen
+    whole and is plain data or Convex's own. `any`, `unknown`, `object`, `Record<string, any>`, any function type and a type too deep to read may (`packages/cli/src/migrate/packaged.ts`,
+    `takes`). It refuses more than it must, and the item says what converts it: the options in place, or a type of plain data.
 - **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; and a `ctx` that the app makes up from entries and casts
   (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
 

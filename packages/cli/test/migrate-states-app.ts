@@ -85,6 +85,9 @@ export const onEvent = (fn) => { kept.push(fn); };
 export const emit = (ctx) => { for (const fn of kept) fn(ctx); };
 const hits = [];
 export const onHit = (o) => { hits.push(o); };
+export const onStore = onHit;
+export const onAny = onHit;
+export const onAll = (all) => { for (const o of all.values()) hits.push(o); };
 export const hit = (c, by) => { for (const o of hits) o.onHit?.(c); };
 export const names = (x) => Object.keys(x);
 export const has = (x, k) => k in x;
@@ -110,6 +113,10 @@ export declare function onEvent(fn: (ctx: AnyCtx) => void): void;
 export declare function emit(ctx: AnyCtx): void;
 export interface HookOptions { name?: string; onHit?: (c: any) => void }
 export declare function onHit(o: HookOptions): void;
+export interface StoreOptions { storage?: string; auth?: { by: string }; onHit?: (c: any) => void }
+export declare function onStore(o: StoreOptions): void;
+export declare function onAny(o: object): void;
+export declare function onAll(all: Map<string, HookOptions>): void;
 export declare function hit(ctx: AnyCtx, by: string): void;
 export interface PoolOptions { onComplete: (ctx: any, job: { id: string }) => any }
 export declare function names(x: AnyCtx | object): string[];
@@ -124,6 +131,28 @@ export declare function define<T>(base: T, def: any): any;
 export declare class Tree { constructor(component: unknown, o: { sortKey: (doc: any) => any }); insert(ctx: AnyCtx, doc: any): null; leak(ctx: AnyCtx, doc: any): void; }
 export declare class Pool { constructor(component: unknown, o: PoolOptions); }
 export declare class Limiter { constructor(component: unknown, o?: { rate?: number; onLimit?: (ctx: AnyCtx) => void }); on(fn: (ctx: AnyCtx) => void): void; limit(ctx: AnyCtx, name: string): { ok: boolean }; self(ctx: AnyCtx): { ok: boolean; held: unknown }; }
+`,
+};
+/** Another package, that gives back what it is given. */
+export const MIXED: Files = {
+  "../node_modules/mixed/package.json": JSON.stringify({ name: "mixed", version: "0.0.0", type: "module", main: "index.js", types: "index.d.ts" }),
+  "../node_modules/mixed/index.js": `export const defaults = (o, d) => ({ ...d, ...o });\nexport const withDefaults = defaults;\nexport const named = (o) => ({ ...o, name: "m" });\nexport class Holder { constructor(o) { this.o = o; } get value() { return this.o; } }\n`,
+  "../node_modules/mixed/index.d.ts": `export declare function defaults<T, U>(o: T, d: U): T & U;\nexport declare function withDefaults<T>(o: T, d: Partial<T>): T;\nexport declare function named(o: { name?: string; onHit?: (c: any) => void }): { name?: string; onHit?: (c: any) => void };\nexport declare class Holder<T> { constructor(o: T); get value(): T; }\n`,
+};
+/** A package whose types say little of what it takes: options five levels down, `any` and `unknown` among them, a callback that gets a name. */
+export const LOOSE: Files = {
+  "../node_modules/loose/package.json": JSON.stringify({ name: "loose", version: "0.0.0", type: "module", main: "index.js", types: "index.d.ts" }),
+  "../node_modules/loose/index.js": `const hits = [];
+export const onDeep = (o) => { hits.push(o); };
+export const hitDeep = (c, by) => { for (const o of hits) o?.a?.b?.c?.d?.e?.onHit?.(c); };
+export class Meter { constructor(c, o) { this.o = o; } take(ctx, name, o) { this.o?.onOver?.(name); return { ok: !!ctx.db }; } }
+`,
+  "../node_modules/loose/index.d.ts": `export interface AnyCtx { db: unknown }
+export interface DeepOptions { a?: { b?: { c?: { d?: { e?: { onHit?: (c: any) => void } } } } } }
+export declare function onDeep(o: DeepOptions): void;
+export declare function hitDeep(c: AnyCtx, by: string): void;
+export interface MeterOptions { rate?: number; meta?: Record<string, any>; onOver?: (name: string) => void }
+export declare class Meter { constructor(c: unknown, o?: MeterOptions); take(ctx: AnyCtx, name: string, o?: { key?: string; meta?: unknown }): { ok: boolean }; }
 `,
 };
 export const boxes = (names: string) => `import { ${names} } from "boxes";\n`;
