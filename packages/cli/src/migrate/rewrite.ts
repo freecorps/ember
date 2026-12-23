@@ -584,9 +584,10 @@ export class FileRewriter {
         this.e.replace(input.name.getStart(sf), input.name.end, "function ");
         this.e.insert(input.end, `)${end}`);
       } else {
-        // (`input` may have a synchronous copy, whose name was written there as `input: inputSync`.)
+        // (`input` may have a synchronous copy, whose name was written there as `input: inputSync`: here, or in the copy of the function around.)
         const copy = [...this.a.twins.values()].flatMap((t) => t.refs).find((r) => r.id === input.name)?.local;
-        this.e.override(input.getStart(sf), input.end, `${start}${copy ?? input.name.text}${end}`);
+        for (const e of [this.e, ...[...this.a.twins.values()].filter((t) => t.c.node.getSourceFile() === sf).map((t) => t.edits)]) e.drop(input.getStart(sf), input.end);
+        this.e.replace(input.getStart(sf), input.end, `${start}${copy ?? input.name.text}${end}`);
       }
     }
     if (plan.states) this.keptItem(n, plan.states.states);

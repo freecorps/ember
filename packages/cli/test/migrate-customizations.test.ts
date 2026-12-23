@@ -617,4 +617,17 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
     expect(reasons(a.r, "signed")).toBeUndefined();
     expect(a.text).toContain(name === "held by a constant" ? "const desk = { args: {}, input: inputSync };" : "handler: (ctx) => ({ ctx: inputSync(ctx).ctx })");
   }, 60_000);
+  it("an `input` in shorthand, in a helper that gets a synchronous copy too", async () => {
+    const a = await app(
+      "shorthand-in-copied",
+      `${HEAD}export async function input(ctx: QueryCtx | ActionCtx) { ${SIGNED} return { ctx: { reader: 1 }, args: {} }; }
+async function outer(ctx: QueryCtx | ActionCtx) { await input(ctx); const signed = customQuery(query, { args: {}, input }); return typeof signed; }
+export const read = query({ args: { id: v.id("docs") }, handler: async (ctx) => await outer(ctx) });
+export const act = action({ args: { id: v.id("docs") }, handler: async (ctx) => await outer(ctx) });
+`,
+    );
+    const same = [{ error: "denied" }, { value: "function" }];
+    expect(await compare(a, [{ fn: "read", kind: "query" }, { fn: "act", kind: "action" }])).toEqual({ read: { original: same, converted: same }, act: { original: same, converted: same } });
+    expect(a.text.match(/customQuery|handler: \(ctx\) => \(\{ ctx: inputSync\(ctx\)\.ctx \}\)/g)).toEqual(Array(2).fill("handler: (ctx) => ({ ctx: inputSync(ctx).ctx })"));
+  }, 60_000);
 });
