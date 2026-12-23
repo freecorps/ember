@@ -53,7 +53,7 @@ import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransac
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { checkActive, checkTeam, ownRows, owns, Permanent, READ_OPS, refusal, tenantFields, visible } from "./command-authority.ts";
 import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
-import { onlyOne } from "./command-members.ts";
+import { addressWhere, asStored, onlyOne } from "./command-members.ts";
 import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
 import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
@@ -508,6 +508,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const one = (x: unknown) => valueToDb(model, c.field, field, x);
       const list = c.operator === "in" || c.operator === "not_in";
       if (list && !Array.isArray(c.value)) throw new Permanent("ValidationError", `${model}.${c.field}: ${c.operator} takes a list`);
+      if (model === "invitation" && c.field === "email") return addressWhere(c, one);
       return { ...c, value: (list ? (c.value as unknown[]).map(one) : one(c.value)) as Where["value"] };
     });
   };
@@ -562,7 +563,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
         hooks.createWithHooks(data, model, {
           // After the hooks, which may change the row: what the table must not hold twice is looked up on what is written.
           fn: async (d) => {
-            const next = d as Record<string, unknown>;
+            const next = asStored(c.model, d as Record<string, unknown>);
             if (c.model === "teamMember") return createTeamMember(db, next);
             await onlyOne(db, c.model, next, now());
             return db.create({ model: c.model, data: next, forceAllowId: true });
@@ -595,7 +596,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const updated: object | null = await userKnown(ctx, db, c, t, () =>
         hooks.updateWithHooks(data, byId, model, {
           fn: async (d) => {
-            const update = d as Record<string, unknown>;
+            const update = asStored(c.model, d as Record<string, unknown>);
             await onlyOne(db, c.model, { ...row, ...update }, now(), row);
             return db.update({ model: c.model, where: byId, update });
           },

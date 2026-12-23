@@ -184,7 +184,7 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       for (let i = 0; i < 6; i++) {
         const org = [X, Y][i % 2]!;
         const createdAt = now() - 1_000 * ((i * 5) % 7);
-        const { id } = await admin(MAIN).invitation.create({ organizationId: org.id, email, role: `r${(i * 3) % 7}`, status: "pending", expiresAt: now() + 60_000, inviterId: org.user, createdAt });
+        const { id } = await admin(MAIN).invitation.create({ organizationId: org.id, email, role: `r${(i * 3) % 7}`, status: "canceled", expiresAt: now() + 60_000, inviterId: org.user, createdAt });
         made.push({ id: String(id), role: `r${(i * 3) % 7}`, createdAt });
       }
       const find = async (o: Data) => (await admin(MAIN).invitation.findMany(by("email", email), o as never)) as Array<Record<string, unknown>>;
@@ -197,9 +197,26 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
         // With no sortBy one Auth DO answers in its table's order.
         expect(await got({})).toEqual(page(N === 1 ? made.map((r) => r.id) : sorted("createdAt")));
       }
-      expect(await find({ sortBy: { field: "role" }, select: ["status"], limit: 1 })).toEqual([{ status: "pending" }]);
+      expect(await find({ sortBy: { field: "role" }, select: ["status"], limit: 1 })).toEqual([{ status: "canceled" }]);
       const at0 = new Map(made.map((r) => [r.id, r.createdAt]));
       expect(await find({ sortBy: { field: "role" }, select: ["createdAt"] })).toEqual(sorted("role").map((id) => ({ createdAt: at0.get(id) })));
+    });
+
+    it("invitations by an address with capitals: the rows stored so and those in lower case, by the address alone too (#585)", async () => {
+      const email = `List-${rnd()}@Example.Test`;
+      const make = async (t: Tenant) => String((await admin(MAIN).invitation.create({ organizationId: t.id, email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: t.user, createdAt: now() })).id);
+      const [x, y] = [await make(X), await make(Y)];
+      await on(at(X.id), `UPDATE "invitation" SET "email" = ? WHERE "id" = ?`, email, x);
+      const a = admin(MAIN).invitation;
+      expect(ids(await a.findMany(by("email", email))).sort()).toEqual([x, y].sort());
+      expect(ids(await a.findMany(by("email", email.toLowerCase())))).toEqual([y]);
+      for (const [t, id] of [[X, x], [Y, y]] as const) {
+        const of = (operator: string, value: unknown) => [...by("organizationId", t.id), { field: "email", operator, value }] as never;
+        const mine = admin(t.from).invitation;
+        expect([(await mine.findOne(of("eq", email)))?.id, await mine.count(of("in", [email, "nobody@example.test"]))]).toEqual([id, 1]);
+        for (const [operator, value] of [["starts_with", email.slice(0, 8)], ["contains", "@Example"], ["ends_with", "Example.Test"]] as const) expect(ids(await mine.findMany(of(operator, value)))).toContain(id);
+        for (const [operator, value] of [["ne", email], ["not_in", [email]]] as const) expect(ids(await mine.findMany(of(operator, value)))).not.toContain(id);
+      }
     });
 
     it("what fails on every try is a ValidationError, not Unavailable: a statement SQLite refuses, an answer past 8 MiB", async () => {
@@ -230,7 +247,7 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       const email = `big-${rnd()}@example.test`;
       const far = [X, Y].find((t) => at(t.id) !== 0)!;
       for (let i = 0; i < 19; i++) {
-        const { id } = await admin(MAIN).invitation.create({ organizationId: far.id, email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: far.user, createdAt: now() });
+        const { id } = await admin(MAIN).invitation.create({ organizationId: far.id, email, role: "member", status: "canceled", expiresAt: now() + 60_000, inviterId: far.user, createdAt: now() });
         await on(at(far.id), `UPDATE "invitation" SET "role" = hex(zeroblob(900000)) WHERE "id" = ?`, String(id));
       }
       const a = admin(MAIN).invitation;

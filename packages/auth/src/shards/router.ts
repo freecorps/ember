@@ -314,7 +314,9 @@ export function classify(n: number, op: AdapterOp, args: OpArgs, names: FieldNam
   }
   // §4.4's listed scatter (#217 c5b3): `listUserInvitations`' read by the email, each shard's own rows, merged.
   const email = byField.get("email");
-  if (modelKey === "invitation" && email && isEq(email) && op === "findMany" && where.length === all.length) return { t: "scatter", why: "invitation where email: every shard's own rows (§4.4)" };
+  // Or by a list of addresses: a command's address in the two spellings a row may have (`command-members.ts`, #585).
+  const byAddress = email && (isEq(email) || (email.operator === "in" && email.mode !== "insensitive"));
+  if (modelKey === "invitation" && byAddress && op === "findMany" && where.length === all.length) return { t: "scatter", why: "invitation where email: every shard's own rows (§4.4)" };
   // sso's `providersLimit` (/sso/register): a user's providers live on each organization's shard and on the user's home.
   const by = byField.get("userId");
   if (modelKey === "ssoProvider" && by && isEq(by) && op === "count" && all.length === 1) return { t: "scatter", why: "count ssoProvider where userId: every shard's own rows, summed" };

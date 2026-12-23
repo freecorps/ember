@@ -184,7 +184,7 @@ const tenantOptions = {
   emailAndPassword: { enabled: true },
   baseURL: ORIGIN,
   trustedOrigins: [ORIGIN],
-  databaseHooks: Object.fromEntries(["user", "session", "member", "teamMember", "organization"].map((m) => [m, tenantHooksOf(m)])),
+  databaseHooks: Object.fromEntries(["user", "session", "member", "teamMember", "organization", "invitation"].map((m) => [m, tenantHooksOf(m)])),
   user: { additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
   plugins: [
     organization({
