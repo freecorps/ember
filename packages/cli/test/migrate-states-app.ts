@@ -53,3 +53,52 @@ export async function check(name: string, c: Case) {
   for (const h of c.has ?? []) expect(a.text).toMatch(typeof h === "string" ? new RegExp(h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) : h);
   return a;
 }
+
+// ----------------------------------------------------------------------------------------------- the ways a `ctx` with it goes (migrate-states-ways.test.ts, migrate-states-held.test.ts)
+
+export type Files = Record<string, string>;
+let ways = 0;
+/** Whether it converts; when it does, both answer and write the same. */
+export async function convertsHere(source: string, files: Files = {}, imports = ""): Promise<boolean> {
+  const text = `${HEAD}${imports}${PRE}${source}`;
+  if (reasons(await app(`way-${++ways}`, text, files, true))) return false;
+  const a = await app(`way-${ways}-run`, text, files);
+  expect(holes(await compare(a, [{ fn: "lendFn", kind: "mutation" }])), a.text).toEqual({});
+  return true;
+}
+export const MAYBE = "type Maybe = { touched?: Set<string> };";
+/** `K`: the name, as nothing here writes it: no type and no member's name says that it is asked for. */
+export const K = `const K: string = ["tou", "ched"].join("");`;
+export const used = (use: string, pre = "") => lend(input(), `${TRIGGER}\n${INDEX}\n${MAYBE}\ntype LoanCtx = MutationCtx & { touched: Set<string> };\n${K}\nlet count = 0;\n${pre}`, use);
+
+/** A package that hands back what it is given, and one that only takes it. */
+export const BOXES: Files = {
+  "../node_modules/boxes/package.json": JSON.stringify({ name: "boxes", version: "0.0.0", type: "module", main: "index.js", types: "index.d.ts" }),
+  "../node_modules/boxes/index.js": `export const box = (value) => ({ value });
+export class Box { constructor(x) { this.x = x; } get() { return this.x; } }
+export const list = (x) => [x];
+export const hide = (x) => x;
+export const run = ({ ctx, fn }) => { fn(ctx); };
+export const wrap = (fns) => fns;
+const kept = [];
+export const onEvent = (fn) => { kept.push(fn); };
+export const emit = (ctx) => { for (const fn of kept) fn(ctx); };
+export const names = (x) => Object.keys(x);
+export const has = (x, k) => k in x;
+export class Limiter { constructor(c, o = {}) { this.o = o; this.hooks = []; } on(fn) { this.hooks.push(fn); } limit(ctx, name) { this.o.onLimit?.(ctx); for (const fn of this.hooks) fn(ctx); return { ok: !!ctx.db }; } self(ctx) { return { ok: true, held: ctx }; } }
+`,
+  "../node_modules/boxes/index.d.ts": `export interface AnyCtx { db: unknown }
+export declare function box<T>(value: T): { value: T };
+export declare class Box<T> { constructor(x: T); get(): T; }
+export declare function list<T>(x: T): T[];
+export declare function hide(x: object): object;
+export declare function run<C>(o: { ctx: C; fn: (c: C) => void }): void;
+export declare function wrap<T>(fns: T): T;
+export declare function onEvent(fn: (ctx: AnyCtx) => void): void;
+export declare function emit(ctx: AnyCtx): void;
+export declare function names(x: AnyCtx | object): string[];
+export declare function has(x: any, k: string): boolean;
+export declare class Limiter { constructor(component: unknown, o?: { rate?: number; onLimit?: (ctx: AnyCtx) => void }); on(fn: (ctx: AnyCtx) => void): void; limit(ctx: AnyCtx, name: string): { ok: boolean }; self(ctx: AnyCtx): { ok: boolean; held: unknown }; }
+`,
+};
+export const boxes = (names: string) => `import { ${names} } from "boxes";\n`;

@@ -206,7 +206,7 @@ The codemod decides per table, over the writes the app's triggers make, those in
 | All through `innerDb` | `ctx.db`, and `nested: false` on each of the app's triggers of `t` |
 | All through the wrapped `ctx.db`, or `t` has no trigger | `ctx.db`, no flag |
 | Some of each | Manual: the trigger that writes through `innerDb` refuses every write to its table, and its item names `t` |
-| Table not known (no name, and an id whose type is not `Id<"t">`) | Counts as a write to every table with triggers |
+| Table not known (no name, and an id whose type is not `Id<"t">`), or what a builder added to `ctx` that is more than data (`ctx.put(...)`) | Counts as a write to every table with triggers |
 | `innerDb` in a flush | The builder is a stub |
 | `innerDb` in a handler | The function stays async and has a manual item naming the call |
 
@@ -275,17 +275,26 @@ list of what is accepted, and anything else refuses.
   `flush`. It asks about that value alone (its `size`, `length` or fields against literals, or a function whose whole body is that), and must not hold for a
   value that nothing used, which Ember does not flush. Any other check refuses. None is deleted.
 - **A flush reads nothing of `ctx` that a builder added**, but for the slots: it gets the `ctx` of every mutation.
-- **No flush fills what was flushed**, itself or through the triggers its writes run: in Convex what is added then is never written out. It passes only
-  for a value flushed before this one that `onSuccess` checks after both: there Ember fails with `TxnStateFlushed`, also when the check would
-  have let it through. A flush that fills its own value refuses, with a check or without.
+- **No flush uses what was flushed**, itself or through the triggers its writes run: in Convex what is added then is never written out, and in Ember
+  every such call fails with `TxnStateFlushed`. It refuses with a check after both or without one, and the item names the value and the flush.
 - **The builder under it has no `onSuccess`**: convex-helpers runs that one after this one's, and in Ember every flush is last. One in a builder over it
   is right as it is.
-- **Every `ctx.touched` in the app is a read**, and becomes `ctx.txn.get(touchedState)`. An assignment, `const { touched } = ctx`, `ctx["touched"]`, or one
-  whose object is not known refuses. A helper's `ctx` loses it from its type: `Omit<LoanCtx, "touched">`.
-- **A `ctx` that has it is in sight wherever it goes.** The `ctx` of each function built with it, of the builders over it and of the triggers is
-  followed, through other names, spreads and objects. A use is a member's name, or an argument of a converted function that is followed. `k in ctx`, `for (k in ctx)`,
-  `Object.keys(ctx)`, `Reflect.get`, `ctx[k]`, `list.push(ctx)`, `TOOLS.get("note")(ctx)`, a handler that is not found and a builder that is handed on
-  refuse: they may ask for the value without its name. A function of a package may be given it, since it knows none of the app's names, and what it gives back is followed as a `ctx` when its type says it may be one.
+- **Every `ctx.touched` in the app is a read**, and becomes `ctx.txn.get(touchedState)`. An assignment, `const { touched } = ctx`, `const { ...rest } = ctx` and then
+  `rest.touched`, `ctx["touched"]`, or one whose object may be that `ctx` and is not known to be, refuses. By its type it may be when that asks for nothing
+  the `ctx` does not have (`{ touched?: Set<string> }`), in any file that the app's functions import: a type is only ever a reason to refuse. An object of the app that a helper
+  may take for the `ctx` (`note({ touched: new Set() } as LoanCtx)`) refuses too. A helper's `ctx` loses it from its type: `Omit<LoanCtx, "touched">`.
+- **A `ctx` that has it is in sight wherever it goes**, whatever any type says of it. The `ctx` of each function built with it, of the builders over it, of the triggers and of the
+  flushes is followed, through other names, spreads, objects, lists and what functions return; a name that may be one of several is all of them. A use is one of those reads,
+  another member's name, or an argument of functions that are all known and followed. `k in ctx`, `for (k in ctx)`, `Object.keys(ctx)`, `Reflect.get`, `ctx[k]`,
+  `list.push(ctx)`, `TOOLS.get("note")(ctx)`, `Promise.resolve(ctx).then(...)`, `note.call(ctx)`, a copy that may have another value in its place (`{ ...ctx, ...more() }`), a handler that is
+  not found or may be another, a definition in a file that is not converted and a builder that is handed on refuse: there the value may be asked for without a read that is rewritten.
+- **A file that is not converted has no reads.** A module outside the functions folder that the codemod does not copy (it imports nothing of Convex) keeps its `ctx.touched`, so
+  a builder whose `ctx` comes to one refuses: type its parameter with Convex's `MutationCtx`, or move it into the folder.
+- **A package may be given it when it only takes it**: `await limiter.limit(ctx, "lend")`. All of this must be seen in the package's own types and in the call. Its declared return type is plain
+  data, promises of that or `void` (no `any`, `unknown`, `object`, type parameter, function or class at any depth). The parameter that gets the `ctx` names one of its members (`{ runMutation: ... }`), so
+  a function that takes any object does not count. And no function of the app reaches the package by the call: in its arguments, in the constant it is a method of, in what made that or in the other calls on it, or in a
+  statement that hands one to the package (`onEvent((ctx) => ...)`). `box(ctx)`, `new Box(ctx)`, `run({ ctx, fn })`, `wrap({ note }).note(ctx)` and a package without types refuse. Not seen: a package that breaks its own types, and one that
+  keeps the `ctx` of one call and hands it out in another.
 
 Three things change, and the items say them. Every mutation has the slot, also one built without this builder. A value that nothing used is not flushed, where
 `onSuccess` ran each time. And when the trigger that fills it throws and the handler catches that, Convex goes on, and Ember undoes the write and fails with

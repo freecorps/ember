@@ -25,7 +25,7 @@ import ts from "typescript";
 import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
-import { statesOf, type BuilderStates, type State } from "./states.ts";
+import { keepsData, statesOf, type BuilderStates, type State } from "./states.ts";
 
 export type BuilderPlan =
   /** `customCtx(triggers.wrapDB)`: Ember fires triggers on every write, so the base builder is the same. `NoOp` does nothing. */
@@ -89,6 +89,8 @@ const JOBS = new Set(["scheduler.runAfter", "scheduler.runAt", "scheduler.cancel
 /** Writes: in Ember each fires the triggers of its table (`Reader.write`). */
 const WRITES = new Set(["db.insert", "db.patch", "db.replace", "db.delete"]);
 /** What Convex gives a trigger besides what a builder added to `ctx`. */
+/** What of a trigger's `ctx` writes to no table there. (`innerDb`: `innerUses` reads it.) */
+const NO_WRITES = new Set(["auth", "storage", "scheduler", "innerDb"]);
 const TRIGGER_CTX = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation"]);
 /** What Ember's identity has as Convex's does; the other claims are in its `claims`. */
 const IDENTITY = new Set(["subject", "issuer"]);
@@ -256,8 +258,9 @@ export function isMadeWith(a: Analysis, builder: ts.Expression, fn: FnNode): boo
   }
   return false;
 }
-/** Whether each builder made with it is only called to define functions, or is what another one is made from. */
-export function isInSight(a: Analysis, fn: FnNode): boolean {
+/** The calls that define functions with each builder made with it; undefined when one is used for more than that, or than to make another. */
+export function madeWith(a: Analysis, fn: FnNode): ReadonlySet<ts.Node> | undefined {
+  const out = new Set<ts.Node>();
   let ok = true;
   const seen = new Set<ts.Node>();
   const follow = (value: ts.Node): void => {
@@ -266,7 +269,7 @@ export function isInSight(a: Analysis, fn: FnNode): boolean {
     let x = outer(value);
     if (ts.isPropertyAccessExpression(x.parent) && x.parent.name === x) x = outer(x.parent); // (`builders.lend`)
     const p = x.parent;
-    if (ts.isCallExpression(p) && p.expression === x) return;
+    if (ts.isCallExpression(p) && p.expression === x) return void out.add(p);
     if (ts.isCallExpression(p) && p.arguments[0] === x && CUSTOM_BUILDERS.has(a.importOf(p.expression)?.name ?? "")) return follow(p);
     const uses = ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const ? usesOf(a, p.name) : undefined;
     if (uses) uses.forEach(follow);
@@ -277,7 +280,7 @@ export function isInSight(a: Analysis, fn: FnNode): boolean {
     ts.forEachChild(n, visit);
   };
   for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
-  return ok;
+  return ok ? out : undefined;
 }
 const statesIn = (plan: BuilderPlan): BuilderStates | undefined => (plan.form === "base" && plan.of === "states" ? plan.states : plan.form === "object" ? plan.states : undefined);
 
@@ -961,11 +964,11 @@ class Reader {
     let at = outer(id);
     let p = at.parent;
     const bad = () => {
-      // (A field that a builder added has no `db`.)
       const x = outer(id).parent;
       const field = path[1] ?? (ts.isPropertyAccessExpression(x) && x.expression === outer(id) ? x.name.text : undefined);
-      if (field === undefined || field === "db" || field === "__proto__") return this.lose(at.parent, 60);
-      this.reasons.add(HOW.ctx(norm(at.parent, 60)));
+      // (Data that a builder added writes nothing, nor do these of Convex's own. What else it added may: `put: (by) => db.insert(…)`.)
+      if (field !== undefined && (NO_WRITES.has(field) || keepsData(this.a, field))) return void this.reasons.add(HOW.ctx(norm(at.parent, 60)));
+      this.lose(at.parent, 60);
     };
     if (this.values.has(id)) return;
     const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(id.parent) ? id.parent : id);
