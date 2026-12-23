@@ -4,27 +4,6 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 // Seconds per file, the median of recent CI runs (some of files that open pull requests add), so that the five shards of ci.yml
 // stay balanced. A file that takes long and is not here goes wherever there is room: add it with its time.
 const CLI_WEIGHTS: Record<string, number> = {
-<<<<<<< 6bbfef474af855dce79242dce7819a1edb67a96c
-  "test/migrate-auth-property.test.ts": 85,
-  "test/migrate-auth-touches.test.ts": 60,
-  "test/migrate-auth-load.test.ts": 25,
-  "test/mcp.test.ts": 24,
-  "test/codegen-claims.test.ts": 20,
-  "test/deploy-queues.test.ts": 16,
-  "test/deploy-ai.test.ts": 15.5,
-  "test/eval-gc.test.ts": 15,
-  "test/codegen-dx.test.ts": 14.5,
-  "test/auth.test.ts": 11.5,
-  "test/migrate-builders.test.ts": 11,
-  "test/codegen-incremental.test.ts": 7.6,
-  "test/migrate-convex.test.ts": 6.2,
-  "test/init.test.ts": 6,
-  "test/deploy-settings.test.ts": 5.8,
-  "test/dev.test.ts": 5.7,
-  "test/codegen-components.test.ts": 5.3,
-  "test/codegen-ai.test.ts": 5.1,
-  "test/codegen.test.ts": 4.2,
-=======
   "test/migrate-builders.test.ts": 194.9,
   "test/migrate-auth-property.test.ts": 152.7,
   "test/migrate-started.test.ts": 121.7,
@@ -77,7 +56,6 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/dev-dashboard.test.ts": 6.3,
   "test/env.test.ts": 5.8,
   "test/migrate-roots.test.ts": 4.2,
->>>>>>> dcad8384cab21adbd887a85ce5464994e054fd26
   "test/deploy.test.ts": 3.9,
   "test/import-convex-delta.test.ts": 3.8,
   "test/migrate-scale.test.ts": 3.6,
