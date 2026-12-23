@@ -450,8 +450,9 @@ describe("POST /api/_ember/auth/events/skip (level 35, `auth/events/skip`)", () 
     expect((await post({ userId: "u1", kind: "profile", force: "yes" })).body.error.code).toBe("bad_request");
   });
 
-  it("refuses session events (#235), a bad body or shard, N = 1, and reports an unreachable home", async () => {
-    expect((await post({ userId: "u1", kind: "session" })).body.error.code).toBe("bad_kind");
+  it("refuses session events where the app subscribes to none (#235), another kind, a bad body or shard, N = 1, and reports an unreachable home", async () => {
+    expect(await post({ userId: "u1", kind: "session" })).toMatchObject({ status: 404, body: { error: { code: "no_session_events" } } });
+    expect((await post({ userId: "u1", kind: "sessions" })).body.error.code).toBe("bad_kind");
     expect((await post({ kind: "profile" })).body.error.code).toBe("bad_request");
     expect((await post({ userId: "u1", kind: "profile", appShard: "nope" })).body.error.code).toBe("bad_shard");
     expect(await post({ userId: "u1", kind: "profile" }, { noSync: true })).toMatchObject({ status: 404, body: { error: { code: "no_app_sync" } } });
