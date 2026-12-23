@@ -1,0 +1,11 @@
+{
+  "extends": "../../../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "../../.tsbuild/cut",
+    "rootDir": "../../..",
+    "lib": ["ES2023"],
+    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types", "node"]
+  },
+  // The sweep that stops a turn at every write is the runtime's (#493); a reference to the runtime would be a cycle.
+  "include": [".", "../../src", "../worker.ts", "../auth.config.ts", "../passwords.config.ts", "../env.d.ts", "../../../runtime/test/cut-objects.ts"]
+}

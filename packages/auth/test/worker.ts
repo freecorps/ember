@@ -811,6 +811,8 @@ export class SqlBox extends DurableObject {
   async entries(): Promise<string[]> {
     return [...this.seen];
   }
+  /** test/cut runs an Auth class over this object's storage, which arms its alarm; it runs nothing. */
+  override alarm(): void {}
 }
 
 export default {

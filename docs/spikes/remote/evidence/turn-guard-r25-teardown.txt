@@ -1,0 +1,10 @@
+[2026-12-22T12:15:39.697Z] teardown: before {"workers":["ember-bench-tg-108120-early-run","ember-bench-tg-108120-late-run","ember-bench-tg-108120-off-run","ember-bench-tg-108120-on-run"],"queues":[],"buckets":[],"d1":["ember-bench-tg-108120-registry"],"namespaces":["ember-bench-tg-108120-on-run/System","ember-bench-tg-108120-on-run/Shard","ember-bench-tg-108120-off-run/Shard","ember-bench-tg-108120-off-run/System","ember-bench-tg-108120-late-run/Shard","ember-bench-tg-108120-late-run/System","ember-bench-tg-108120-early-run/Shard","ember-bench-tg-108120-early-run/System"]}
+[2026-12-22T12:15:54.833Z]   destroy on:   deleted worker ember-bench-tg-108120-on-run
+[2026-12-22T12:15:54.833Z]   destroy on:   deleted registry catalog of bench-tg-108120-on/run (1 shard row)
+[2026-12-22T12:16:09.669Z]   destroy off:   deleted worker ember-bench-tg-108120-off-run
+[2026-12-22T12:16:09.669Z]   destroy off:   deleted registry catalog of bench-tg-108120-off/run (1 shard row)
+[2026-12-22T12:16:25.642Z]   destroy late:   deleted worker ember-bench-tg-108120-late-run
+[2026-12-22T12:16:25.642Z]   destroy late:   deleted registry catalog of bench-tg-108120-late/run (1 shard row)
+[2026-12-22T12:16:39.710Z]   destroy early:   deleted worker ember-bench-tg-108120-early-run
+[2026-12-22T12:16:39.710Z]   destroy early:   deleted registry catalog of bench-tg-108120-early/run (1 shard row)
+[2026-12-22T12:16:53.087Z] teardown verified by listing: no ember-bench-tg-108120-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}

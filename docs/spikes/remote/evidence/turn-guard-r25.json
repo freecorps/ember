@@ -1,0 +1,566 @@
+{
+ "mode": "remote",
+ "run": "108120",
+ "startedAt": "2026-12-22T11:40:05.121Z",
+ "checks": [
+  {
+   "q": "1",
+   "rule": "import: a killed batch is wholly absent or wholly there, and the batch sent again is whole",
+   "ok": true,
+   "got": {
+    "counted": "35/37",
+    "found": {
+     "absent": 29,
+     "whole": 8
+    },
+    "logged": {
+     "between 1 of 2": 27,
+     "at the kill": 8,
+     "no line": 2
+    },
+    "outcomes": {
+     "exception": 22,
+     "exceededMemory": 8,
+     "no line": 2,
+     "exceededCpu": 5
+    },
+    "isolates": {
+     "new": 35,
+     "not known": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "9/9 half-written"
+   }
+  },
+  {
+   "q": "1b",
+   "rule": "import: the caller gets 503, Retry-After, `unavailable` and the reset text",
+   "ok": true,
+   "got": {
+    "right": "24/24",
+    "others": {}
+   }
+  },
+  {
+   "q": "2",
+   "rule": "due batch, killed by CPU: no boot finds a half-written state, and every row is delivered once",
+   "ok": true,
+   "got": {
+    "counted": "60/60",
+    "found": {
+     "absent": 60
+    },
+    "logged": {
+     "between 2 of 2": 60
+    },
+    "outcomes": {
+     "exceededCpu": 60
+    },
+    "isolates": {
+     "new": 52,
+     "the same": 8
+    },
+    "fails": []
+   }
+  },
+  {
+   "q": "3",
+   "rule": "a job killed on every try, one request 5.5 minutes after the last: it runs once within 60 s",
+   "ok": true,
+   "got": [
+    {
+     "tries": 7,
+     "lastTryMs": 162052,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 1,
+     "ranMs": 243
+    },
+    {
+     "tries": 7,
+     "lastTryMs": 157852,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 1,
+     "ranMs": 280
+    },
+    {
+     "tries": 7,
+     "lastTryMs": 167932,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 1,
+     "ranMs": 244
+    }
+   ]
+  },
+  {
+   "q": "3",
+   "rule": "a job killed on every try, one request 100 s after the last: it runs once within 60 s",
+   "ok": true,
+   "got": [
+    {
+     "tries": 7,
+     "lastTryMs": 165753,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 1,
+     "ranMs": 198
+    },
+    {
+     "tries": 7,
+     "lastTryMs": 165765,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 1,
+     "ranMs": 247
+    },
+    {
+     "tries": 7,
+     "lastTryMs": 156173,
+     "bootAlarm": null,
+     "ranBefore": 0,
+     "ranAfter": 1,
+     "ranMs": 220
+    }
+   ]
+  }
+ ],
+ "invalid": [],
+ "writes": {
+  "due": [
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "DELETE FROM _ember_rt_meta WHERE k = ?",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ],
+  "import": [
+   "INSERT INTO \"notes\" (\"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by_creation_",
+   "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+   "DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"",
+   "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+  ]
+ },
+ "stucks": [
+  {
+   "build": "late",
+   "kind": "late",
+   "shard": "stuck-late-0",
+   "tries": [
+    1,
+    5001,
+    11996,
+    25043,
+    46662,
+    84555,
+    162052
+   ],
+   "outcomes": [
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory"
+   ],
+   "askedMs": 494037,
+   "quietMs": 331985,
+   "isolates": [
+    "bd541080",
+    "a43e8840",
+    "f5588c5a",
+    "3de351bc",
+    "7a296c73",
+    "5b6c899c",
+    "7c75fa9d",
+    "6f7cda68"
+   ],
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 1,
+   "ranMs": 243,
+   "jobAfter": [
+    "success"
+   ],
+   "alarmAfter": 3592598
+  },
+  {
+   "build": "early",
+   "kind": "early",
+   "shard": "stuck-early-0",
+   "tries": [
+    0,
+    4795,
+    13248,
+    25600,
+    47000,
+    87940,
+    165753
+   ],
+   "outcomes": [
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory"
+   ],
+   "askedMs": 266243,
+   "quietMs": 100490,
+   "isolates": [
+    "6cd6c357",
+    "bf302173",
+    "fa99cffa",
+    "808c2eb8",
+    "3c61771f",
+    "67909fed",
+    "a91ddd9d",
+    "a2b70349"
+   ],
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 1,
+   "ranMs": 198,
+   "jobAfter": [
+    "success"
+   ],
+   "alarmAfter": 3592862
+  },
+  {
+   "build": "early",
+   "kind": "early",
+   "shard": "stuck-early-1",
+   "tries": [
+    0,
+    6684,
+    18152,
+    33037,
+    56786,
+    96013,
+    165765
+   ],
+   "outcomes": [
+    "exceededMemory",
+    "exceededCpu",
+    "exceededCpu",
+    "exceededCpu",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededCpu"
+   ],
+   "askedMs": 266117,
+   "quietMs": 100352,
+   "isolates": [
+    "c11c7cbb",
+    "7b9a0f00",
+    "3c19812a",
+    "c90b777e",
+    "00eb025b",
+    "3d0d3192",
+    "e40b7a4d",
+    "905bdc14"
+   ],
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 1,
+   "ranMs": 247,
+   "jobAfter": [
+    "success"
+   ],
+   "alarmAfter": 3592573
+  },
+  {
+   "build": "late",
+   "kind": "late",
+   "shard": "stuck-late-1",
+   "tries": [
+    0,
+    4846,
+    11027,
+    24709,
+    45623,
+    84934,
+    157852
+   ],
+   "outcomes": [
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory"
+   ],
+   "askedMs": 488301,
+   "quietMs": 330449,
+   "isolates": [
+    "45d286cf",
+    "812fe674",
+    "4bf0a7b8",
+    "ff02427c",
+    "96977664",
+    "8832a4b2",
+    "1df1c25d",
+    "ea6b68c2"
+   ],
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 1,
+   "ranMs": 280,
+   "jobAfter": [
+    "success"
+   ],
+   "alarmAfter": 3592711
+  },
+  {
+   "build": "early",
+   "kind": "early",
+   "shard": "stuck-early-2",
+   "tries": [
+    0,
+    4741,
+    12691,
+    25489,
+    45765,
+    86318,
+    156173
+   ],
+   "outcomes": [
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory",
+    "exceededMemory"
+   ],
+   "askedMs": 256241,
+   "quietMs": 100068,
+   "isolates": [
+    "76a5d2ba",
+    "87a361c7",
+    "6375b768",
+    "43445171",
+    "df361c88",
+    "8a9cebed",
+    "a0919fdd",
+    "3c45870e"
+   ],
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 1,
+   "ranMs": 220,
+   "jobAfter": [
+    "success"
+   ],
+   "alarmAfter": 3592736
+  },
+  {
+   "build": "late",
+   "kind": "late",
+   "shard": "stuck-late-2",
+   "tries": [
+    0,
+    6283,
+    16681,
+    30657,
+    54984,
+    96986,
+    167932
+   ],
+   "outcomes": [
+    "exceededMemory",
+    "exceededCpu",
+    "exceededCpu",
+    "exceededMemory",
+    "exceededCpu",
+    "exceededCpu",
+    "exceededCpu"
+   ],
+   "askedMs": 498883,
+   "quietMs": 330951,
+   "isolates": [
+    "64c88d1b",
+    "ab7cb67c",
+    "c47f15f4",
+    "59141ddf",
+    "4fba0560",
+    "92043389",
+    "f11e6b93",
+    "36e0f0b2"
+   ],
+   "bootAlarm": null,
+   "ranBefore": 0,
+   "ranAfter": 1,
+   "ranMs": 244,
+   "jobAfter": [
+    "success"
+   ],
+   "alarmAfter": 3592751
+  }
+ ],
+ "inventory": {
+  "workers": [
+   "ember-bench-tg-108120-early-run",
+   "ember-bench-tg-108120-late-run",
+   "ember-bench-tg-108120-off-run",
+   "ember-bench-tg-108120-on-run"
+  ],
+  "queues": [],
+  "buckets": [],
+  "d1": [
+   "ember-bench-tg-108120-registry"
+  ],
+  "namespaces": [
+   "ember-bench-tg-108120-on-run/System",
+   "ember-bench-tg-108120-on-run/Shard",
+   "ember-bench-tg-108120-off-run/Shard",
+   "ember-bench-tg-108120-off-run/System",
+   "ember-bench-tg-108120-late-run/Shard",
+   "ember-bench-tg-108120-late-run/System",
+   "ember-bench-tg-108120-early-run/Shard",
+   "ember-bench-tg-108120-early-run/System"
+  ]
+ },
+ "billed": {
+  "on": {
+   "exceededCpuErrors": 8,
+   "exceededMemoryErrors": 8,
+   "rowsRead": 232766,
+   "rowsWritten": 18188
+  },
+  "off": {
+   "exceededCpuErrors": 0,
+   "exceededMemoryErrors": 9,
+   "rowsRead": 31190,
+   "rowsWritten": 2599
+  },
+  "late": {
+   "exceededCpuErrors": 4,
+   "exceededMemoryErrors": 0,
+   "rowsRead": 17590,
+   "rowsWritten": 609
+  },
+  "early": {
+   "exceededCpuErrors": 4,
+   "exceededMemoryErrors": 0,
+   "rowsRead": 17934,
+   "rowsWritten": 609
+  }
+ },
+ "endedAt": "2026-12-22T12:14:13.793Z",
+ "repeats": [
+  {"id":"off/import/first/heap/0","build":"off","case":"import","cut":"first","how":"heap","n":0,"shard":"org:off-import-first-heap-0","at":1797939891949,"armedBoot":"80e4eea7","armedAlarm":1797943492567,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":589,"killAt":1797939893907,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943492567,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943492567,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/first/heap/0","build":"on","case":"import","cut":"first","how":"heap","n":0,"shard":"org:on-import-first-heap-0","at":1797939891949,"armedBoot":"74fb0a73","armedAlarm":1797943492471,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":821,"killAt":1797939893903,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943492471,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943492471,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/mid/heap/0","build":"off","case":"import","cut":"mid","how":"heap","n":0,"shard":"org:off-import-mid-heap-0","at":1797939897560,"armedBoot":"3ade8438","armedAlarm":1797943497989,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":599,"killAt":1797939899180,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943497989,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943497989,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/heap/0","build":"on","case":"import","cut":"mid","how":"heap","n":0,"shard":"org:on-import-mid-heap-0","at":1797939900595,"armedBoot":"f08549cf","armedAlarm":1797943501110,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":615,"killAt":1797939902344,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943501110,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943501110,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/last/heap/0","build":"off","case":"import","cut":"last","how":"heap","n":0,"shard":"org:off-import-last-heap-0","at":1797939903621,"armedBoot":"02996daf","armedAlarm":1797943504107,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":592,"killAt":1797939905305,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"half","why":["the delete, the documents, without the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the delete, the documents, without the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943504107,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943504107,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"off/import/first/buffer/1","build":"off","case":"import","cut":"first","how":"buffer","n":1,"shard":"org:off-import-first-buffer-1","at":1797939909000,"armedBoot":"2ff13f7f","armedAlarm":1797943509628,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":619,"killAt":1797939910808,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943509628,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943509628,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/heap/0","build":"on","case":"import","cut":"last","how":"heap","n":0,"shard":"org:on-import-last-heap-0","at":1797939906341,"armedBoot":"fba5b513","armedAlarm":1797943506836,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":629,"killAt":1797939908097,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943506836,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943506836,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/mid/buffer/1","build":"off","case":"import","cut":"mid","how":"buffer","n":1,"shard":"org:off-import-mid-buffer-1","at":1797939912174,"armedBoot":"2a64c7da","armedAlarm":1797943512522,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":598,"killAt":1797939913751,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943512522,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943512522,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/last/buffer/1","build":"off","case":"import","cut":"last","how":"buffer","n":1,"shard":"org:off-import-last-buffer-1","at":1797939915095,"armedBoot":"0f1ca94f","armedAlarm":1797943515489,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":607,"killAt":1797939916685,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"half","why":["the delete, the documents, without the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the delete, the documents, without the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943515489,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943515489,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/after/heap/0","build":"on","case":"import","cut":"after","how":"heap","n":0,"shard":"org:on-import-after-heap-0","at":1797939912900,"armedBoot":"cc13ce9e","armedAlarm":1797943513211,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":592,"killAt":1797939914398,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943513211,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943513211,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/first/buffer/1","build":"on","case":"import","cut":"first","how":"buffer","n":1,"shard":"org:on-import-first-buffer-1","at":1797939918422,"armedBoot":"92f7e348","armedAlarm":1797943518859,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":598,"judged":{"write":"no line","found":"absent","why":[],"counted":false,"fails":[],"outcome":"","error":"","logged":"no line","boots":1,"marker":null,"alarm":1797943518859},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943518859,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/buffer/1","build":"on","case":"import","cut":"mid","how":"buffer","n":1,"shard":"org:on-import-mid-buffer-1","at":1797939921589,"armedBoot":"e46aa472","armedAlarm":1797943522051,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":719,"killAt":1797939923249,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943522051,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943522051,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/first/heap/2","build":"off","case":"import","cut":"first","how":"heap","n":2,"shard":"org:off-import-first-heap-2","at":1797939918146,"armedBoot":"b1a8d337","armedAlarm":1797943518678,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":701,"killAt":1797939920098,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943518678,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943518678,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/buffer/1","build":"on","case":"import","cut":"last","how":"buffer","n":1,"shard":"org:on-import-last-buffer-1","at":1797939924735,"armedBoot":"01a8f3bf","armedAlarm":1797943525161,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":601,"judged":{"write":"no line","found":"absent","why":[],"counted":false,"fails":[],"outcome":"","error":"","logged":"no line","boots":1,"marker":null,"alarm":1797943525161},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943525161,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/buffer/1","build":"on","case":"import","cut":"after","how":"buffer","n":1,"shard":"org:on-import-after-buffer-1","at":1797939927902,"armedBoot":"35cc4666","armedAlarm":1797943528323,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":615,"killAt":1797939929512,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943528323,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943528323,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"off/import/mid/heap/2","build":"off","case":"import","cut":"mid","how":"heap","n":2,"shard":"org:off-import-mid-heap-2","at":1797939926387,"armedBoot":"aa4556e7","armedAlarm":1797943526878,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":719,"killAt":1797939928029,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"half","why":["the documents, without the delete, the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the documents, without the delete, the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943526878,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943526878,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/first/heap/2","build":"on","case":"import","cut":"first","how":"heap","n":2,"shard":"org:on-import-first-heap-2","at":1797939930898,"armedBoot":"ce441abc","armedAlarm":1797943531298,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":611,"killAt":1797939932452,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943531298,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943531298,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/last/heap/2","build":"off","case":"import","cut":"last","how":"heap","n":2,"shard":"org:off-import-last-heap-2","at":1797939931836,"armedBoot":"270bafcf","armedAlarm":1797943532554,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":638,"killAt":1797939933902,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"half","why":["the delete, the documents, without the epoch"],"counted":true,"fails":["boot 1 found a half-written state: the delete, the documents, without the epoch"],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943532554,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943532554,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/mid/heap/2","build":"on","case":"import","cut":"mid","how":"heap","n":2,"shard":"org:on-import-mid-heap-2","at":1797939936168,"armedBoot":"50fee11c","armedAlarm":1797943536710,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":602,"killAt":1797939937908,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943536710,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943536710,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"off/import/last/cpu/0","build":"off","case":"import","cut":"last","how":"cpu","n":0,"shard":"org:off-import-last-cpu-0","at":1797939939644,"armedBoot":"c9686ab4","armedAlarm":1797943539865,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":586,"killAt":1797939941104,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943539865,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943539865,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/heap/2","build":"on","case":"import","cut":"last","how":"heap","n":2,"shard":"org:on-import-last-heap-2","at":1797939942268,"armedBoot":"e7030b4f","armedAlarm":1797943542919,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":612,"killAt":1797939944085,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943542919,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943542919,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/heap/2","build":"on","case":"import","cut":"after","how":"heap","n":2,"shard":"org:on-import-after-heap-2","at":1797939947594,"armedBoot":"96131b03","armedAlarm":1797943548129,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":604,"killAt":1797939949302,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943548129,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943548129,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"off/import/last/cpu/1","build":"off","case":"import","cut":"last","how":"cpu","n":1,"shard":"org:off-import-last-cpu-1","at":1797939946941,"armedBoot":"fe26e6a6","armedAlarm":1797943547284,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":702,"killAt":1797939948651,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943547284,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943547284,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/first/buffer/3","build":"on","case":"import","cut":"first","how":"buffer","n":3,"shard":"org:on-import-first-buffer-3","at":1797939953300,"armedBoot":"64bc6bea","armedAlarm":1797943553771,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":606,"killAt":1797939954977,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943553771,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943553771,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/buffer/3","build":"on","case":"import","cut":"mid","how":"buffer","n":3,"shard":"org:on-import-mid-buffer-3","at":1797939956325,"armedBoot":"c4d9b3bc","armedAlarm":1797943556543,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":649,"killAt":1797939957845,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943556543,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943556543,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/buffer/3","build":"on","case":"import","cut":"last","how":"buffer","n":3,"shard":"org:on-import-last-buffer-3","at":1797939959403,"armedBoot":"c2cbac64","armedAlarm":1797943559668,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":815,"killAt":1797939960814,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943559668,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943559668,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/buffer/3","build":"on","case":"import","cut":"after","how":"buffer","n":3,"shard":"org:on-import-after-buffer-3","at":1797939962434,"armedBoot":"5eeabd5a","armedAlarm":1797943562910,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":621,"killAt":1797939964081,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943562910,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943562910,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/first/heap/4","build":"on","case":"import","cut":"first","how":"heap","n":4,"shard":"org:on-import-first-heap-4","at":1797939965560,"armedBoot":"682417da","armedAlarm":1797943565819,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":594,"killAt":1797939966961,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943565819,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943565819,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/heap/4","build":"on","case":"import","cut":"mid","how":"heap","n":4,"shard":"org:on-import-mid-heap-4","at":1797939970549,"armedBoot":"80c4d761","armedAlarm":1797943570834,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":679,"killAt":1797939972171,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943570834,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943570834,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/heap/4","build":"on","case":"import","cut":"last","how":"heap","n":4,"shard":"org:on-import-last-heap-4","at":1797939977409,"armedBoot":"023e0de3","armedAlarm":1797943577925,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":591,"killAt":1797939979098,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943577925,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943577925,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/heap/4","build":"on","case":"import","cut":"after","how":"heap","n":4,"shard":"org:on-import-after-heap-4","at":1797939983145,"armedBoot":"9d2a231e","armedAlarm":1797943583853,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":617,"killAt":1797939985055,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943583853,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943583853,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/first/buffer/5","build":"on","case":"import","cut":"first","how":"buffer","n":5,"shard":"org:on-import-first-buffer-5","at":1797939989916,"armedBoot":"54fc857e","armedAlarm":1797943590547,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":606,"killAt":1797939991687,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943590547,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943590547,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/buffer/5","build":"on","case":"import","cut":"mid","how":"buffer","n":5,"shard":"org:on-import-mid-buffer-5","at":1797939993049,"armedBoot":"a2dfb233","armedAlarm":1797943593722,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":621,"killAt":1797939994902,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943593722,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943593722,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/buffer/5","build":"on","case":"import","cut":"last","how":"buffer","n":5,"shard":"org:on-import-last-buffer-5","at":1797939996276,"armedBoot":"335cc13e","armedAlarm":1797943596929,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":628,"killAt":1797939998087,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943596929,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943596929,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/buffer/5","build":"on","case":"import","cut":"after","how":"buffer","n":5,"shard":"org:on-import-after-buffer-5","at":1797939999616,"armedBoot":"c6007373","armedAlarm":1797943600045,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":677,"killAt":1797940001368,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943600045,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943600045,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/first/heap/6","build":"on","case":"import","cut":"first","how":"heap","n":6,"shard":"org:on-import-first-heap-6","at":1797940002898,"armedBoot":"1a08a8d5","armedAlarm":1797943603166,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":595,"killAt":1797940004333,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943603166,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943603166,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/heap/6","build":"on","case":"import","cut":"mid","how":"heap","n":6,"shard":"org:on-import-mid-heap-6","at":1797940008139,"armedBoot":"081c535d","armedAlarm":1797943608777,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":702,"killAt":1797940009932,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943608777,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943608777,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/heap/6","build":"on","case":"import","cut":"last","how":"heap","n":6,"shard":"org:on-import-last-heap-6","at":1797940013440,"armedBoot":"0a6c902d","armedAlarm":1797943614122,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":608,"killAt":1797940015275,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943614122,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943614122,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/heap/6","build":"on","case":"import","cut":"after","how":"heap","n":6,"shard":"org:on-import-after-heap-6","at":1797940018860,"armedBoot":"c5588532","armedAlarm":1797943619108,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":600,"killAt":1797940020302,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943619108,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943619108,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/first/buffer/7","build":"on","case":"import","cut":"first","how":"buffer","n":7,"shard":"org:on-import-first-buffer-7","at":1797940024890,"armedBoot":"7d78e581","armedAlarm":1797943625245,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":688,"killAt":1797940026657,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","judged":{"write":1,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943625245,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943625245,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/mid/buffer/7","build":"on","case":"import","cut":"mid","how":"buffer","n":7,"shard":"org:on-import-mid-buffer-7","at":1797940028242,"armedBoot":"a54547d1","armedAlarm":1797943628638,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":608,"killAt":1797940029781,"next":"DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","judged":{"write":2,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943628638,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943628638,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/buffer/7","build":"on","case":"import","cut":"last","how":"buffer","n":7,"shard":"org:on-import-last-buffer-7","at":1797940031149,"armedBoot":"b84e7737","armedAlarm":1797943631629,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved: retry"}}},"backMs":608,"killAt":1797940032789,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exception","error":"Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: FOREIGN KEY constraint failed: SQLITE_CONSTR","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943631629,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943631629,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/after/buffer/7","build":"on","case":"import","cut":"after","how":"buffer","n":7,"shard":"org:on-import-after-buffer-7","at":1797940034126,"armedBoot":"6fe69898","armedAlarm":1797943634392,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":633,"killAt":1797940035533,"judged":{"write":"after","found":"whole","why":[],"counted":true,"fails":[],"outcome":"exceededMemory","error":"Durable Object's isolate exceeded its memory limit and was reset.","logged":"at the kill","boots":1,"marker":null,"alarm":1797943634392,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943634392,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":0}}}}},
+  {"id":"on/import/last/cpu/0","build":"on","case":"import","cut":"last","how":"cpu","n":0,"shard":"org:on-import-last-cpu-0","at":1797940036928,"armedBoot":"9ff1a8cf","armedAlarm":1797943637625,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":621,"killAt":1797940038796,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943637625,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943637625,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/cpu/1","build":"on","case":"import","cut":"last","how":"cpu","n":1,"shard":"org:on-import-last-cpu-1","at":1797940044673,"armedBoot":"47a8b881","armedAlarm":1797943645166,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":621,"killAt":1797940046343,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943645166,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943645166,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/cpu/2","build":"on","case":"import","cut":"last","how":"cpu","n":2,"shard":"org:on-import-last-cpu-2","at":1797940052258,"armedBoot":"9d8cbaf9","armedAlarm":1797943652691,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":596,"killAt":1797940053843,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943652691,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943652691,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/cpu/3","build":"on","case":"import","cut":"last","how":"cpu","n":3,"shard":"org:on-import-last-cpu-3","at":1797940059651,"armedBoot":"82c88513","armedAlarm":1797943660320,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":609,"killAt":1797940061474,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943660320,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943660320,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/import/last/cpu/4","build":"on","case":"import","cut":"last","how":"cpu","n":4,"shard":"org:on-import-last-cpu-4","at":1797940067254,"armedBoot":"8e7e1e71","armedAlarm":1797943667822,"answer":{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"the shard could not be reached: retry"}}},"backMs":591,"killAt":1797940068989,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","judged":{"write":3,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 1 of 2","boots":1,"marker":null,"alarm":1797943667822,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943667822,"answer":{"status":200,"retryAfter":null,"body":{"ok":true,"value":{"written":3,"invalid":[],"deleted":1}}}}},
+  {"id":"on/due/last/cpu/0","build":"on","case":"due","cut":"last","how":"cpu","n":0,"shard":"org:on-due-last-cpu-0","at":1797940074910,"armedBoot":"7f56bdea","armedAlarm":1797940077515,"backMs":5092,"killAt":1797940077564,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940079515,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943675359}},
+  {"id":"on/due/last/cpu/1","build":"on","case":"due","cut":"last","how":"cpu","n":1,"shard":"org:on-due-last-cpu-1","at":1797940083332,"armedBoot":"523100f5","armedAlarm":1797940086065,"backMs":5185,"killAt":1797940086117,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940088065,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943683826}},
+  {"id":"on/due/last/cpu/2","build":"on","case":"due","cut":"last","how":"cpu","n":2,"shard":"org:on-due-last-cpu-2","at":1797940092082,"armedBoot":"43bfade0","armedAlarm":1797940094511,"backMs":4964,"killAt":1797940094547,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940096511,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943692360}},
+  {"id":"on/due/last/cpu/3","build":"on","case":"due","cut":"last","how":"cpu","n":3,"shard":"org:on-due-last-cpu-3","at":1797940100252,"armedBoot":"2f84e65e","armedAlarm":1797940102722,"backMs":5108,"killAt":1797940102773,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940104722,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943700538}},
+  {"id":"on/due/last/cpu/4","build":"on","case":"due","cut":"last","how":"cpu","n":4,"shard":"org:on-due-last-cpu-4","at":1797940108581,"armedBoot":"98cb51c2","armedAlarm":1797940111218,"backMs":5163,"killAt":1797940111271,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940113218,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943709054}},
+  {"id":"on/due/last/cpu/5","build":"on","case":"due","cut":"last","how":"cpu","n":5,"shard":"org:on-due-last-cpu-5","at":1797940117106,"armedBoot":"1f4b6ee1","armedAlarm":1797940119752,"backMs":4875,"killAt":1797940119808,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940121752,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943717600}},
+  {"id":"on/due/last/cpu/6","build":"on","case":"due","cut":"last","how":"cpu","n":6,"shard":"org:on-due-last-cpu-6","at":1797940125370,"armedBoot":"eebc830f","armedAlarm":1797940127937,"backMs":5009,"killAt":1797940127990,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940129937,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943725792}},
+  {"id":"on/due/last/cpu/7","build":"on","case":"due","cut":"last","how":"cpu","n":7,"shard":"org:on-due-last-cpu-7","at":1797940133679,"armedBoot":"28297fee","armedAlarm":1797940136291,"backMs":5210,"killAt":1797940136341,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940138291,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943734156}},
+  {"id":"on/due/last/cpu/8","build":"on","case":"due","cut":"last","how":"cpu","n":8,"shard":"org:on-due-last-cpu-8","at":1797940142241,"armedBoot":"deb2a672","armedAlarm":1797940144817,"backMs":4963,"killAt":1797940144861,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940146817,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943742690}},
+  {"id":"on/due/last/cpu/9","build":"on","case":"due","cut":"last","how":"cpu","n":9,"shard":"org:on-due-last-cpu-9","at":1797940150520,"armedBoot":"2bd8b3fb","armedAlarm":1797940153075,"backMs":4859,"killAt":1797940153125,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940155075,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943750935}},
+  {"id":"on/due/last/cpu/10","build":"on","case":"due","cut":"last","how":"cpu","n":10,"shard":"org:on-due-last-cpu-10","at":1797940158669,"armedBoot":"a057869b","armedAlarm":1797940161188,"backMs":4938,"killAt":1797940161230,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940163188,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943758989}},
+  {"id":"on/due/last/cpu/11","build":"on","case":"due","cut":"last","how":"cpu","n":11,"shard":"org:on-due-last-cpu-11","at":1797940166921,"armedBoot":"98d09f31","armedAlarm":1797940169693,"backMs":5134,"killAt":1797940169743,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940171693,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943767563}},
+  {"id":"on/due/last/cpu/12","build":"on","case":"due","cut":"last","how":"cpu","n":12,"shard":"org:on-due-last-cpu-12","at":1797940175553,"armedBoot":"51308e31","armedAlarm":1797940177983,"backMs":4867,"killAt":1797940178002,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940179983,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943775808}},
+  {"id":"on/due/last/cpu/13","build":"on","case":"due","cut":"last","how":"cpu","n":13,"shard":"org:on-due-last-cpu-13","at":1797940183680,"armedBoot":"0f43d49b","armedAlarm":1797940186280,"partial":false,"backMs":5131,"killAt":1797940186330,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940188280,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943784155}},
+  {"id":"on/due/last/cpu/14","build":"on","case":"due","cut":"last","how":"cpu","n":14,"shard":"org:on-due-last-cpu-14","at":1797940192155,"armedBoot":"f179574c","armedAlarm":1797940194518,"backMs":5107,"killAt":1797940194552,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940196518,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943792404}},
+  {"id":"on/due/last/cpu/15","build":"on","case":"due","cut":"last","how":"cpu","n":15,"shard":"org:on-due-last-cpu-15","at":1797940200364,"armedBoot":"ac74f59d","armedAlarm":1797940202962,"backMs":5237,"killAt":1797940203012,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940204962,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943800824}},
+  {"id":"on/due/last/cpu/16","build":"on","case":"due","cut":"last","how":"cpu","n":16,"shard":"org:on-due-last-cpu-16","at":1797940208929,"armedBoot":"ca42f3f4","armedAlarm":1797940211402,"backMs":5429,"killAt":1797940211429,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940213402,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943809236}},
+  {"id":"on/due/last/cpu/17","build":"on","case":"due","cut":"last","how":"cpu","n":17,"shard":"org:on-due-last-cpu-17","at":1797940217584,"armedBoot":"d8dc6a43","armedAlarm":1797940220361,"backMs":4919,"killAt":1797940220415,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940222361,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943818220}},
+  {"id":"on/due/last/cpu/18","build":"on","case":"due","cut":"last","how":"cpu","n":18,"shard":"org:on-due-last-cpu-18","at":1797940226009,"armedBoot":"5c83e87f","armedAlarm":1797940228315,"backMs":4920,"killAt":1797940228333,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940230315,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943826170}},
+  {"id":"on/due/last/cpu/19","build":"on","case":"due","cut":"last","how":"cpu","n":19,"shard":"org:on-due-last-cpu-19","at":1797940234062,"armedBoot":"1c3ae7c0","armedAlarm":1797940236768,"backMs":4982,"killAt":1797940236825,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940238768,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943834592}},
+  {"id":"on/due/last/cpu/20","build":"on","case":"due","cut":"last","how":"cpu","n":20,"shard":"org:on-due-last-cpu-20","at":1797940242476,"armedBoot":"a26807bd","armedAlarm":1797940245128,"backMs":5173,"killAt":1797940245181,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940247128,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943842953}},
+  {"id":"on/due/last/cpu/21","build":"on","case":"due","cut":"last","how":"cpu","n":21,"shard":"org:on-due-last-cpu-21","at":1797940251033,"armedBoot":"3d0f2eee","armedAlarm":1797940253433,"backMs":4936,"killAt":1797940253451,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940255433,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943851303}},
+  {"id":"on/due/last/cpu/22","build":"on","case":"due","cut":"last","how":"cpu","n":22,"shard":"org:on-due-last-cpu-22","at":1797940259142,"armedBoot":"2f73f779","armedAlarm":1797940261728,"backMs":5083,"killAt":1797940261769,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940263728,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943859613}},
+  {"id":"on/due/last/cpu/23","build":"on","case":"due","cut":"last","how":"cpu","n":23,"shard":"org:on-due-last-cpu-23","at":1797940267586,"armedBoot":"eec5e7d5","armedAlarm":1797940270068,"backMs":4777,"killAt":1797940270086,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940272068,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943867891}},
+  {"id":"on/due/last/cpu/24","build":"on","case":"due","cut":"last","how":"cpu","n":24,"shard":"org:on-due-last-cpu-24","at":1797940275664,"armedBoot":"7af8d2b6","armedAlarm":1797940278331,"backMs":5212,"killAt":1797940278367,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940280331,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943876136}},
+  {"id":"on/due/last/cpu/25","build":"on","case":"due","cut":"last","how":"cpu","n":25,"shard":"org:on-due-last-cpu-25","at":1797940284266,"armedBoot":"59d49fa6","armedAlarm":1797940286716,"backMs":5120,"killAt":1797940286753,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940288716,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943884547}},
+  {"id":"on/due/last/cpu/26","build":"on","case":"due","cut":"last","how":"cpu","n":26,"shard":"org:on-due-last-cpu-26","at":1797940292613,"armedBoot":"b43ca67a","armedAlarm":1797940295348,"backMs":5160,"killAt":1797940295414,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940297348,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943893178}},
+  {"id":"on/due/last/cpu/27","build":"on","case":"due","cut":"last","how":"cpu","n":27,"shard":"org:on-due-last-cpu-27","at":1797940301255,"armedBoot":"779998c4","armedAlarm":1797940303814,"backMs":5286,"killAt":1797940303864,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940305814,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943901565}},
+  {"id":"on/due/last/cpu/28","build":"on","case":"due","cut":"last","how":"cpu","n":28,"shard":"org:on-due-last-cpu-28","at":1797940309936,"armedBoot":"9f18ead5","armedAlarm":1797940312318,"backMs":4909,"killAt":1797940312368,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940314318,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943910182}},
+  {"id":"on/due/last/cpu/29","build":"on","case":"due","cut":"last","how":"cpu","n":29,"shard":"org:on-due-last-cpu-29","at":1797940317956,"armedBoot":"b3e67eea","armedAlarm":1797940320507,"partial":false,"backMs":5134,"killAt":1797940320557,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940322507,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943918381}},
+  {"id":"on/due/last/cpu/30","build":"on","case":"due","cut":"last","how":"cpu","n":30,"shard":"org:on-due-last-cpu-30","at":1797940326370,"armedBoot":"67fc478e","armedAlarm":1797940328889,"backMs":5070,"killAt":1797940328930,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940330889,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943926745}},
+  {"id":"on/due/last/cpu/31","build":"on","case":"due","cut":"last","how":"cpu","n":31,"shard":"org:on-due-last-cpu-31","at":1797940334672,"armedBoot":"87caaf97","armedAlarm":1797940337177,"backMs":4923,"killAt":1797940337195,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940339177,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943935022}},
+  {"id":"on/due/last/cpu/32","build":"on","case":"due","cut":"last","how":"cpu","n":32,"shard":"org:on-due-last-cpu-32","at":1797940342911,"armedBoot":"99785e49","armedAlarm":1797940345301,"backMs":4977,"killAt":1797940345327,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940347301,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943943155}},
+  {"id":"on/due/last/cpu/33","build":"on","case":"due","cut":"last","how":"cpu","n":33,"shard":"org:on-due-last-cpu-33","at":1797940351103,"armedBoot":"782bb3ca","armedAlarm":1797940353937,"backMs":4948,"killAt":1797940353987,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940355937,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943951802}},
+  {"id":"on/due/last/cpu/34","build":"on","case":"due","cut":"last","how":"cpu","n":34,"shard":"org:on-due-last-cpu-34","at":1797940359622,"armedBoot":"9f6b495d","armedAlarm":1797940362091,"backMs":5061,"killAt":1797940362125,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940364091,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943959961}},
+  {"id":"on/due/last/cpu/35","build":"on","case":"due","cut":"last","how":"cpu","n":35,"shard":"org:on-due-last-cpu-35","at":1797940367896,"armedBoot":"05518b94","armedAlarm":1797940370497,"backMs":5255,"killAt":1797940370549,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940372497,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943968341}},
+  {"id":"on/due/last/cpu/36","build":"on","case":"due","cut":"last","how":"cpu","n":36,"shard":"org:on-due-last-cpu-36","at":1797940376484,"armedBoot":"43d332f5","armedAlarm":1797940379195,"backMs":5185,"killAt":1797940379244,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940381195,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943977058}},
+  {"id":"on/due/last/cpu/37","build":"on","case":"due","cut":"last","how":"cpu","n":37,"shard":"org:on-due-last-cpu-37","at":1797940385115,"armedBoot":"de0c5181","armedAlarm":1797940387707,"backMs":5135,"killAt":1797940387757,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940389707,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943985564}},
+  {"id":"on/due/last/cpu/38","build":"on","case":"due","cut":"last","how":"cpu","n":38,"shard":"org:on-due-last-cpu-38","at":1797940393583,"armedBoot":"647b2e2d","armedAlarm":1797940396119,"backMs":4961,"killAt":1797940396155,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940398119,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797943994000}},
+  {"id":"on/due/last/cpu/39","build":"on","case":"due","cut":"last","how":"cpu","n":39,"shard":"org:on-due-last-cpu-39","at":1797940401812,"armedBoot":"82da6656","armedAlarm":1797940404557,"backMs":5098,"killAt":1797940404600,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940406557,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944002350}},
+  {"id":"on/due/last/cpu/40","build":"on","case":"due","cut":"last","how":"cpu","n":40,"shard":"org:on-due-last-cpu-40","at":1797940410416,"armedBoot":"fd3507e1","armedAlarm":1797940412822,"backMs":4931,"killAt":1797940412870,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940414822,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944010673}},
+  {"id":"on/due/last/cpu/41","build":"on","case":"due","cut":"last","how":"cpu","n":41,"shard":"org:on-due-last-cpu-41","at":1797940418491,"armedBoot":"f5ac908a","armedAlarm":1797940420916,"backMs":5004,"killAt":1797940420959,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940422916,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944018784}},
+  {"id":"on/due/last/cpu/42","build":"on","case":"due","cut":"last","how":"cpu","n":42,"shard":"org:on-due-last-cpu-42","at":1797940426663,"armedBoot":"e0e2962a","armedAlarm":1797940429071,"backMs":5015,"killAt":1797940429090,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940431071,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944026928}},
+  {"id":"on/due/last/cpu/43","build":"on","case":"due","cut":"last","how":"cpu","n":43,"shard":"org:on-due-last-cpu-43","at":1797940434875,"armedBoot":"973f57c2","armedAlarm":1797940437322,"backMs":4869,"killAt":1797940437356,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940439322,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944035184}},
+  {"id":"on/due/last/cpu/44","build":"on","case":"due","cut":"last","how":"cpu","n":44,"shard":"org:on-due-last-cpu-44","at":1797940442923,"armedBoot":"09bbcf91","armedAlarm":1797940445416,"backMs":5090,"killAt":1797940445435,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940447416,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944043232}},
+  {"id":"on/due/last/cpu/45","build":"on","case":"due","cut":"last","how":"cpu","n":45,"shard":"org:on-due-last-cpu-45","at":1797940451341,"armedBoot":"9451673a","armedAlarm":1797940453717,"partial":false,"backMs":4939,"killAt":1797940453760,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940455717,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944051597}},
+  {"id":"on/due/last/cpu/46","build":"on","case":"due","cut":"last","how":"cpu","n":46,"shard":"org:on-due-last-cpu-46","at":1797940459392,"armedBoot":"7ef3cc05","armedAlarm":1797940462090,"backMs":4850,"killAt":1797940462146,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940464090,"isolate":"the same"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944059940}},
+  {"id":"on/due/last/cpu/47","build":"on","case":"due","cut":"last","how":"cpu","n":47,"shard":"org:on-due-last-cpu-47","at":1797940467681,"armedBoot":"c1769fed","armedAlarm":1797940470270,"backMs":5120,"killAt":1797940470320,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940472270,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944068135}},
+  {"id":"on/due/last/cpu/48","build":"on","case":"due","cut":"last","how":"cpu","n":48,"shard":"org:on-due-last-cpu-48","at":1797940476412,"armedBoot":"a2802eb8","armedAlarm":1797940478834,"backMs":5096,"killAt":1797940478882,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940480834,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944076694}},
+  {"id":"on/due/last/cpu/49","build":"on","case":"due","cut":"last","how":"cpu","n":49,"shard":"org:on-due-last-cpu-49","at":1797940484671,"armedBoot":"016af4e6","armedAlarm":1797940487065,"backMs":4865,"killAt":1797940487114,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940489065,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944084918}},
+  {"id":"on/due/last/cpu/50","build":"on","case":"due","cut":"last","how":"cpu","n":50,"shard":"org:on-due-last-cpu-50","at":1797940492660,"armedBoot":"11f004ac","armedAlarm":1797940495041,"backMs":5038,"killAt":1797940495083,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940497041,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944092909}},
+  {"id":"on/due/last/cpu/51","build":"on","case":"due","cut":"last","how":"cpu","n":51,"shard":"org:on-due-last-cpu-51","at":1797940500817,"armedBoot":"1d38fac2","armedAlarm":1797940503202,"backMs":5058,"killAt":1797940503221,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940505202,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944101003}},
+  {"id":"on/due/last/cpu/52","build":"on","case":"due","cut":"last","how":"cpu","n":52,"shard":"org:on-due-last-cpu-52","at":1797940509066,"armedBoot":"774cc0aa","armedAlarm":1797940511783,"backMs":4971,"killAt":1797940511833,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940513783,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944109540}},
+  {"id":"on/due/last/cpu/53","build":"on","case":"due","cut":"last","how":"cpu","n":53,"shard":"org:on-due-last-cpu-53","at":1797940517514,"armedBoot":"b3e090b7","armedAlarm":1797940519999,"backMs":5027,"killAt":1797940520041,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940521999,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944117771}},
+  {"id":"on/due/last/cpu/54","build":"on","case":"due","cut":"last","how":"cpu","n":54,"shard":"org:on-due-last-cpu-54","at":1797940525831,"armedBoot":"9a074dc3","armedAlarm":1797940528191,"backMs":5009,"killAt":1797940528225,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940530191,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944126029}},
+  {"id":"on/due/last/cpu/55","build":"on","case":"due","cut":"last","how":"cpu","n":55,"shard":"org:on-due-last-cpu-55","at":1797940534037,"armedBoot":"9d8168d6","armedAlarm":1797940536581,"backMs":4890,"killAt":1797940536630,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940538581,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944134436}},
+  {"id":"on/due/last/cpu/56","build":"on","case":"due","cut":"last","how":"cpu","n":56,"shard":"org:on-due-last-cpu-56","at":1797940542235,"armedBoot":"663d71c9","armedAlarm":1797940544970,"backMs":5047,"killAt":1797940545019,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940546970,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944142757}},
+  {"id":"on/due/last/cpu/57","build":"on","case":"due","cut":"last","how":"cpu","n":57,"shard":"org:on-due-last-cpu-57","at":1797940550746,"armedBoot":"ad5b787b","armedAlarm":1797940553313,"backMs":5120,"killAt":1797940553363,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940555313,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944151183}},
+  {"id":"on/due/last/cpu/58","build":"on","case":"due","cut":"last","how":"cpu","n":58,"shard":"org:on-due-last-cpu-58","at":1797940559167,"armedBoot":"c01663e7","armedAlarm":1797940561624,"backMs":4864,"killAt":1797940561643,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940563624,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944159436}},
+  {"id":"on/due/last/cpu/59","build":"on","case":"due","cut":"last","how":"cpu","n":59,"shard":"org:on-due-last-cpu-59","at":1797940567308,"armedBoot":"1ffb2b72","armedAlarm":1797940569727,"backMs":5016,"killAt":1797940569777,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","judged":{"write":5,"found":"absent","why":[],"counted":true,"fails":[],"outcome":"exceededCpu","error":"Durable Object exceeded its CPU time limit and was reset.","logged":"between 2 of 2","boots":1,"marker":"in flight","alarm":1797940571727,"isolate":"new"},"final":{"ok":true,"is":"whole","why":[],"alarm":1797944167578}}
+ ]
+}

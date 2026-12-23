@@ -26,6 +26,7 @@
     ".": {
       "project": ["scripts/**/*.{ts,mjs}"],
       "entry": [
+        "scripts/bench-group-memory.ts",
         "scripts/bench-hot-path.ts",
         "vitest.shared.mjs"
       ]
@@ -45,7 +46,9 @@
       "ignoreDependencies": [
         "@freecorps/ember-client",
         "@freecorps/ember-runtime",
-        "@freecorps/ember-migrations"
+        "@freecorps/ember-migrations",
+        "convex",
+        "convex-helpers"
       ]
     },
     "packages/client": {

@@ -87,7 +87,7 @@ export const CMD_KEYS_PAIR = -1;
 
 /** Whether the command tables exist (the first command a shard writes creates them). */
 export function cmdTablesExist(sql: Sql): boolean {
-  return sql.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_commands'`).rows.length > 0;
+  return sql.exec(`SELECT 1 AS x FROM pragma_table_info('_ember_auth_commands') LIMIT 1`).rows.length > 0;
 }
 
 /**

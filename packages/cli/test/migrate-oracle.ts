@@ -80,3 +80,14 @@ export async function onEmber(files: Files, asked: string[] = [], fn: "see" | "a
     return await (fn === "see" ? t.query(server.unsafeRef("a:see"), args) : t.action(server.unsafeRef("a:act"), args));
   });
 }
+/**
+ * What every exported function of `a.ts` answers when it is called as it is: on a `ctx` that gives Promises (`on: "convex"`)
+ * or, as a query's in Ember, values. For code in a function that stays async, which the engine would refuse whole.
+ */
+export async function answers(files: Files, on: "convex" | "ember", user: string | null): Promise<Record<string, unknown>> {
+  const is = user && { subject: user };
+  const ctx = { auth: { getUserIdentity: () => (on === "convex" ? Promise.resolve(is) : is) } };
+  const got: Record<string, unknown> = {};
+  for (const [name, fn] of Object.entries(load(files, { query: plain, mutation: plain, action: plain }, []))) got[name] = await answer(() => (fn as Handler)(ctx, {}));
+  return got;
+}

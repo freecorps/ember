@@ -311,6 +311,7 @@ export const rename = orgMutation({ args: { name: v.string() }, handler: (ctx, {
 ```
 
 - Query and mutation middlewares are synchronous (D6); action middlewares may be `async`.
+- `mutation.use(notMigrated<{ user: Doc<"users"> }>("authed"))` is what `ember migrate convex` writes for a builder it could not convert (#240, docs/design/txn-state.md §2): its functions register with their arguments and refuse every call with `InvalidFunction`; codegen and the deploy warn while one is left.
 - `RegisteredFunction` stores the chain (composed `args`, unioned `errors`), so the manifest and codegen see the final contract.
 - Sibling to middlewares: **per-table triggers** (`ember/triggers.ts`, PLAN §22 L2), the equivalent of `convex-helpers`'s `Triggers`. A middleware wraps a function; a trigger wraps every write to a table, regardless of origin (mutation, job, action, dashboard):
 

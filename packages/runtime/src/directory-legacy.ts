@@ -136,7 +136,7 @@ export class LegacyCatalog {
     return Number(this.host.db.exec(`SELECT MAX(rowid) AS m FROM ${DIRECTORY_TABLE}`).rows[0]?.m ?? 0);
   }
   private hasTable(name: string): boolean {
-    return this.host.db.exec("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?", name).rows.length > 0;
+    return this.host.db.exec("SELECT 1 AS x FROM pragma_table_info(?) LIMIT 1", name).rows.length > 0;
   }
 
   /**
@@ -317,9 +317,14 @@ export class LegacyCatalog {
    * bucketed environment reads the table.
    */
   deleteBatch(): boolean {
-    const m = this.host.marker();
-    if (!m.moved || m.keepLegacy || !this.hasTable(DIRECTORY_TABLE)) return false;
+    if (!this.deletable()) return false;
     this.host.db.exec(`DELETE FROM ${DIRECTORY_TABLE} WHERE rowid IN (SELECT rowid FROM ${DIRECTORY_TABLE} ORDER BY rowid LIMIT ?)`, dirTest.deleteBatch ?? DELETE_BATCH);
-    return this.host.db.exec(`SELECT 1 AS x FROM ${DIRECTORY_TABLE} LIMIT 1`).rows.length > 0;
+    return this.deletable();
+  }
+
+  /** Whether that deletion has rows left: without any, a `global:main` that wakes without an alarm needs none for it. */
+  deletable(): boolean {
+    const m = this.host.marker();
+    return m.moved && !m.keepLegacy && this.hasTable(DIRECTORY_TABLE) && this.host.db.exec(`SELECT 1 AS x FROM ${DIRECTORY_TABLE} LIMIT 1`).rows.length > 0;
   }
 }
