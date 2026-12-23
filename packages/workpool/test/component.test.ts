@@ -489,6 +489,60 @@ describe("workpool: crashes", () => {
     expect(h.query("@aiPool/lib:item", { id: second })).toMatchObject({ status: "failed", onCompleteError: "JobKilled: y" });
   });
 
+  test("jobFailed: a lib:cancelAllNext is scheduled again with the same `before`, one reclaim interval later", async () => {
+    const { h, enqueue, stats, done, drain } = setup();
+    // The one slot is taken by a call in flight: the pump cannot cancel what is queued behind it.
+    enqueue({ labels: ["busy"], poolOptions: { maxParallelism: 1 } });
+    await h.runDue();
+    enqueue({ labels: Array.from({ length: 205 }, (_, i) => `x${i}`) });
+    expect(h.mutate("api:cancelAll")).toBe(200);
+    const [next] = jobsOf(h, "lib:cancelAllNext");
+    enqueue({ labels: ["after"] });
+    giveUp(h, next!.job.id);
+    const again = () => jobsOf(h, "lib:cancelAllNext").filter((j) => j.state.kind === "pending");
+    expect(again().map((j) => [j.job.args, j.job.runAt - h.now()])).toEqual([[next!.job.args, 1000]]);
+    await h.runDue();
+    expect(stats()).toMatchObject({ running: 1, pending: 7 });
+    h.advance(1000);
+    await h.runDue();
+    expect(stats()).toMatchObject({ running: 1, pending: 1 });
+    // Each onComplete of the rest ran in a job of its own.
+    expect(jobsOf(h, "lib:onComplete")).toHaveLength(6);
+    expect(again()).toEqual([]);
+    await drain();
+    expect(done()).toHaveLength(207);
+    expect(stats().totals).toMatchObject({ canceled: 206, succeeded: 1 });
+  });
+
+  test("an item the tick gives up on: its onComplete runs in a job of its own", async () => {
+    const { h, enqueue, status, done } = setup();
+    probe.hang.add("a");
+    const [a] = enqueue({ labels: ["a"] });
+    await h.runDue();
+    const [run] = jobsOf(h, "lib:run");
+    h.abandon(run!.job.id);
+    h.setJob(run!.job.id, { kind: "success" });
+    h.advance(1000);
+    h.mutate("@aiPool/lib:tick");
+    expect(status(a!)).toMatchObject({ state: "finished", result: { kind: "failed" } });
+    expect(done()).toEqual([]);
+    expect(jobsOf(h, "lib:onComplete")).toHaveLength(1);
+    await h.runDue();
+    expect(done()).toHaveLength(1);
+  });
+
+  test("with retentionMs 0, the item's key is taken until its deferred onComplete ran", async () => {
+    const { h, enqueue, done } = setup();
+    const keyed = () => enqueue({ labels: ["a"], poolOptions: { retentionMs: 0 }, item: { key: "k" } })[0]!;
+    const id = keyed();
+    giveUp(h, jobsOf(h, "lib:run")[0]!.job.id);
+    expect(done()).toEqual([]);
+    expect(keyed()).toBe(id);
+    await h.runDue();
+    expect(done()).toHaveLength(1);
+    expect(keyed()).not.toBe(id);
+  });
+
   test("jobFailed: a tick that failed is scheduled again", async () => {
     const { h, enqueue } = setup();
     enqueue({ labels: ["a"] });

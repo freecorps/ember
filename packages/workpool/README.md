@@ -61,7 +61,8 @@ export const progress = query({ args: { workId: v.string() }, handler: (ctx, a) 
 - **Mutations** run exactly once: the work, its result and `onComplete` commit together. They are not retried
   unless the item asks (`retry` on the item); a failing one is rolled back and reported as `failed`.
 - A run job that the scheduler gives up on (its attempts used up by errors, or by kills when the work or `onComplete`
-  always exceeds a CPU or memory limit) counts as a failed attempt of its item at once.
+  always exceeds a CPU or memory limit) counts as a failed attempt of its item at once. An action that succeeded is not
+  one of them: if its `onComplete` is what fails the report, the item finishes as a success and only `onComplete` fails.
 - A running item whose job is gone (it ended without reporting, or vanished) is reclaimed by
   the pool's periodic check (`reclaimIntervalMs`, default 5 min; a crashed run comes back sooner through its 15-minute
   scheduler lease): the attempt counts as failed, so the slot is never lost. The check is a scheduled job that runs

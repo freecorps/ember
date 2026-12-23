@@ -30,7 +30,7 @@ const kill = (s: string): never => {
 const heardSchema = defineSchema({ tables: { heard: defineTable({ jobId: v.string(), fn: v.string(), args: v.any(), error: v.string() }), wrote: defineTable({ n: v.number() }) } });
 const own = componentBuilders<typeof heardSchema, undefined>();
 const how = v.union(v.literal("fine"), v.literal("throws"), v.literal("kills"));
-const jobArgs = { s: v.string(), how, deaf: v.optional(v.boolean()) };
+const jobArgs = { s: v.string(), how, deaf: v.optional(v.boolean()), pad: v.optional(v.string()) };
 const make = (name: string, jobFailed: boolean) =>
   defineComponent({
     name,
@@ -46,7 +46,7 @@ const make = (name: string, jobFailed: boolean) =>
             called(a.s, "work");
             ctx.db.insert("wrote", { n: 1 });
             if (a.how === "kills") kill(a.s);
-            if (a.how === "throws") throw new Error("an ordinary failure");
+            if (a.how === "throws") throw new Error(`an ordinary failure${"\n".repeat(a.pad ? 20_000 : 0)}`);
           },
         }),
         act: own.internalAction({
@@ -58,8 +58,7 @@ const make = (name: string, jobFailed: boolean) =>
         heard: own.internalMutation({
           args: jobFailedArgs,
           handler: (ctx, a) => {
-            called((a.args as { s: string }).s, "heard");
-            if ((a.args as { deaf?: boolean }).deaf) throw new Error("the notice fails too");
+            if ((a.args as { deaf?: boolean } | null)?.deaf) throw new Error("the notice fails too");
             ctx.db.insert("heard", a);
           },
         }),
@@ -99,7 +98,7 @@ const complete = (ctx: unknown, c: Context, result: unknown) => {
 /** Over the 1 MiB a stored value may have: the mutation that records it always throws. */
 const TOO_BIG = 3_000_000;
 /** The workflows that take their shard's name. */
-const WITH_S = new Set(["fan", "again", "event", "dies"]);
+const WITH_S = new Set(["fan", "again", "event", "dies", "charge"]);
 const functions = {
   flows: {
     tooBig: flow.define({ handler: async () => "x".repeat(TOO_BIG) }),
@@ -136,6 +135,19 @@ const functions = {
         return "ok";
       },
     }),
+    charge: flow.define({
+      args: { s: v.string() },
+      handler: async (step: WorkflowStep, { s }) => {
+        const [, , then, retries] = s.split(":");
+        try {
+          await step.runAction("app:charge", { s }, ...(retries === "retry" ? [{ retry: { maxAttempts: 2, initialBackoffMs: 1 } }] : []));
+        } catch {
+          return "compensated";
+        }
+        if (then === "mutation") await step.runMutation("app:die", { s });
+        return "charged";
+      },
+    }),
     dies: flow.define({
       args: { s: v.string() },
       handler: async (step: WorkflowStep, { s }) => {
@@ -155,6 +167,12 @@ const functions = {
         return "ok";
       },
     }),
+    charge: internalAction({ args: { s: v.string() }, handler: async (_ctx, a) => (called(a.s, "charge"), "paid") }),
+    enqueueCharge: mutation({
+      args: { s: v.string() },
+      handler: (ctx, { s }) => pool.enqueueAction(ctx as never, ref("app:charge"), { s } as never, { onComplete: ref("app:itemDone"), context: { s, label: "charge", kills: true } } as never),
+    }),
+    steps: query({ args: { id: v.string() }, handler: (ctx, a) => loose(ctx).runQuery(unsafeRef("@workflows/lib:steps"), a) }),
     mark: internalMutation({ args: { s: v.string() }, handler: () => null }),
     die: internalMutation({ args: { s: v.string() }, handler: (_ctx, a) => kill(a.s) }),
     go: mutation({ args: { id: v.string() }, handler: (ctx, a) => flow.sendEvent(ctx as never, a.id as never, "go" as never, null as never) }),
@@ -219,20 +237,24 @@ const app = {
 };
 
 let worker: ReturnType<typeof createEmberWorker>;
+/** The action jobs that the shards with a `consumer` sent to it. */
+const queues = new Map<string, unknown[]>();
+/** Jobs the consumer is running, per shard. */
+const consuming = new Map<string, number>();
 /**
- * From here on this shard's action jobs run in the Worker, as the Queue's consumer runs them: the shard's alarm does not
- * wait for one that is still running, so the shard's other jobs run meanwhile. Until `stop`.
+ * From here on this shard's action jobs run in the Worker, as the Queue's consumer runs them: they outlive the shard's
+ * object, and its alarm does not wait for one that is still running. Until `stop`.
  */
-async function consumer(s: string): Promise<{ stop: () => void }> {
+function consumer(s: string): { stop: () => void } {
   const sent: unknown[] = [];
-  await inside(s, (i) => {
-    const x = i as unknown as { cfg: object };
-    x.cfg = { ...x.cfg, dispatchAction: async (_env: unknown, msg: unknown) => void sent.push(msg) };
-  });
+  queues.set(s, sent);
   let on = true;
   void (async () => {
     for (; on; await sleep(20)) {
-      for (const body of sent.splice(0)) void worker.queue!({ queue: "ember-actions", messages: [{ body, attempts: 1, timestamp: new Date(), ack: () => {}, retry: () => {} }] } as never, env as never, {} as never);
+      for (const body of sent.splice(0)) {
+        consuming.set(s, (consuming.get(s) ?? 0) + 1);
+        void worker.queue!({ queue: "ember-actions", messages: [{ body, attempts: 1, timestamp: new Date(), ack: () => {}, retry: () => {} }] } as never, env as never, {} as never).finally(() => consuming.set(s, consuming.get(s)! - 1));
+      }
     }
   })();
   return { stop: () => void (on = false) };
@@ -242,8 +264,10 @@ const realAlarm = Shard.prototype.alarm;
 beforeAll(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   Shard.prototype.alarm = function (this: Shard, info?: AlarmInvocationInfo) {
-    const x = this as unknown as { shardName?: string; ctx: DurableObjectState };
+    const x = this as unknown as { shardName?: string; ctx: DurableObjectState; cfg: object };
     if (x.shardName) objects.set(x.shardName, x.ctx);
+    const sent = queues.get(x.shardName ?? "");
+    if (sent) x.cfg = { ...x.cfg, dispatchAction: async (_env: unknown, msg: unknown) => void sent.push(msg) };
     return realAlarm.call(this, info);
   };
   worker = createEmberWorker(app as never);
@@ -276,11 +300,12 @@ const call = async <T>(shard: string, fn: string, args: unknown): Promise<T> => 
 };
 const look = (shard: string, flows: string[], items: string[]): Promise<Seen> =>
   inside(shard, async (i, s) => {
-    // An action that ran in a killed object is lost with it: its job comes back now, not after its 5 minutes.
-    if (killedAt.has(shard) && !dead.has(s)) {
+    // An action that ran in a killed object is lost with it, and the consumer cannot report one to it (its stub is
+    // broken): the job comes back now, not after its 5 minutes.
+    if (killedAt.has(shard) && !dead.has(s) && !consuming.get(shard)) {
       const at = killedAt.get(shard)!;
       killedAt.delete(shard);
-      if (s.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE state = 'running' AND updated_at <= ? RETURNING id", at).toArray().length) await s.storage.setAlarm(Date.now());
+      if (s.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE state IN ('running', 'claimed') AND updated_at <= ? RETURNING id", at).toArray().length) await s.storage.setAlarm(Date.now());
     }
     const r = (await i.query(shard, "app:seen", { flows, items } as never, null, true)) as unknown as Out;
     if (!r.ok) throw new Error(JSON.stringify(r.error));
@@ -339,6 +364,48 @@ describe.concurrent("a component's own job", { timeout: 60_000 }, () => {
     await call(s, "app:putPlain", {});
     const x = await until(s, over);
     expect(x.jobs.map((j) => [j.fn, j.state])).toEqual([["@told/lib:work", "success"], ["@quiet/lib:work", "failed"], ["app:plain", "failed"]]);
+  });
+
+  /** The most bytes a value (and a row) may have here (`SQLITE_TOOBIG`). */
+  const rowLimit = (st: DurableObjectState): number => {
+    let [fits, over] = [1_000_000, 64_000_000];
+    while (over - fits > 1) {
+      const n = Math.floor((fits + over) / 2);
+      try {
+        st.storage.sql.exec("SELECT length(?)", "x".repeat(n)).toArray();
+        fits = n;
+      } catch {
+        over = n;
+      }
+    }
+    return fits;
+  };
+
+  for (const fn of ["work", "act"]) {
+    it(`${fn}: arguments that do not parse: the job fails all the same, and the notice comes without them`, async () => {
+      const s = `heard:torn:${fn}`;
+      await inside(s, async (i, st) => {
+        await i.enqueueJob(s, { fn: `@told/lib:${fn}`, kind: fn === "act" ? "action" : "mutation", args: { s, how: "fine" }, runAt: Date.now() + 3_600_000 } as never);
+        st.storage.sql.exec("UPDATE _jobs SET args = '{', run_at = 1");
+        await st.storage.setAlarm(Date.now() + 1);
+      });
+      const x = await until(s, (y) => over(y) && y.heard.length === 1);
+      expect(jobsOf(x, `@told/lib:${fn}`)).toMatchObject([{ state: "failed", attempts: 2 }]);
+      expect(x.heard).toMatchObject([{ fn: `lib:${fn}`, args: null }]);
+    });
+  }
+
+  // The job's row takes its error (cut to 8,192), and the notice, where each line break is two characters, does not fit;
+  // then not even the job's row does.
+  for (const [room, kept] of [[12_000, 8_192], [5_000, null]] as const) it(`arguments ${room} bytes under a row's size: the job fails, and the notice comes without them, its error cut`, async () => {
+    const s = `heard:big:${room}`;
+    const pad = "x".repeat((await inside(s, (_i, st) => rowLimit(st))) - room);
+    await inside(s, (i) => i.enqueueJob(s, { fn: "@told/lib:work", args: { s, how: "throws", pad }, runAt: Date.now() } as never));
+    const x = await until(s, (y) => over(y) && y.heard.length === 1);
+    expect(x.heard).toMatchObject([{ fn: "lib:work", args: null }]);
+    expect(x.heard[0]!.error).toHaveLength(500);
+    expect(jobsOf(x, "@told/lib:work")).toMatchObject([{ state: "failed", attempts: 2 }]);
+    expect(jobsOf(x, "@told/lib:work")[0]!.last_error?.length ?? null).toBe(kept);
   });
 
   it("a nested install's failed job: told to that install, never to the one around it", async () => {
@@ -404,7 +471,7 @@ describe.concurrent("workflows", { timeout: 60_000 }, () => {
 
   it("whose lib:runAction is given up after its step settled: the sibling that drives on is left alone", async () => {
     const s = "flow:sibling";
-    const queue = await consumer(s);
+    const queue = consumer(s);
     const flows = await start(s, "fan");
     await held(s);
     await lapse(s, 0);
@@ -426,7 +493,7 @@ describe.concurrent("workflows", { timeout: 60_000 }, () => {
 
   it("whose lib:wake is given up as its event comes: the drive after the event is left alone", async () => {
     const s = "flow:event";
-    const queue = await consumer(s);
+    const queue = consumer(s);
     const flows = await start(s, "event");
     const x = await until(s, (y) => jobsOf(y, "@workflows/lib:wake").length === 1, { flows });
     await call(s, "app:go", { id: flows[0] });
@@ -438,6 +505,30 @@ describe.concurrent("workflows", { timeout: 60_000 }, () => {
     expect((await until(s, (y) => y.flows[0]!.status !== "running", { flows })).flows).toMatchObject([{ status: "completed", result: "ok" }]);
     queue.stop();
   });
+
+  for (const where of ["queue", "shard"]) {
+    for (const then of ["mutation", "onComplete"]) {
+      for (const retries of ["once", "retry"]) {
+        it(`${where}, ${then}, ${retries}: an action that succeeded is never recorded as failed because what follows it kills`, async () => {
+          const s = `charge:${where}:${then}:${retries}`;
+          const queue = where === "queue" ? consumer(s) : null;
+          const flows = await start(s, "charge", [{ label: "charge", kills: then === "onComplete" }]);
+          const x = await until(s, (y) => over(y) && y.flows[0]!.status !== "running" && (then === "mutation" ? y.done.length : jobsOf(y, "@workflows/lib:onComplete").length) === 1, { flows });
+          const steps = await inside(s, async (i) => ((await i.query(s, "app:steps", { id: flows[0] } as never, null, true)) as unknown as Out).value);
+          expect(steps).toMatchObject([{ index: 0, status: "done", result: "paid", attempts: 1 }]);
+          // The drive after the step is what fails, with its own error.
+          expect(x.flows).toMatchObject([{ status: "failed", stepCount: 1, error: jobsOf(x, "@workflows/lib:drive")[1]!.last_error }]);
+          expect(jobsOf(x, "@workflows/lib:drive")).toMatchObject([{ state: "success" }, { state: "failed", attempts: 2 }]);
+          expect(jobsOf(x, "@workflows/lib:runAction")).toMatchObject([{ state: "success" }]);
+          // In the shard, the first kill takes the only copy of the result with it.
+          expect(count(s, "charge")).toBe(where === "queue" ? 1 : 2);
+          if (then === "mutation") expect(x.done).toMatchObject([{ result: { kind: "failed" } }]);
+          else expect(jobsOf(x, "@workflows/lib:onComplete")).toMatchObject([{ state: "failed", attempts: 2 }]);
+          queue?.stop();
+        });
+      }
+    }
+  }
 
   it("whose lib:runAction always kills as it drives on after its step: the workflow fails", async () => {
     const s = "flow:dies";
@@ -469,6 +560,19 @@ describe.concurrent("the workpool", { timeout: 60_000 }, () => {
     expect(count(s, "item:good")).toBe(1);
     expect(ticks(x)).toEqual([]);
   });
+
+  for (const where of ["queue", "shard"]) {
+    it(`${where}: an action item that succeeded is finished as such when its onComplete always kills`, async () => {
+      const s = `pool:charge:${where}`;
+      const queue = where === "queue" ? consumer(s) : null;
+      const items = [await call<string>(s, "app:enqueueCharge", { s })];
+      const x = await until(s, (y) => over(y) && jobsOf(y, "@workpool/lib:onComplete").length === 1, { items });
+      expect(x.items).toMatchObject([{ state: "finished", result: { kind: "success", returnValue: "paid" } }]);
+      expect(jobsOf(x, "@workpool/lib:onComplete")).toMatchObject([{ state: "failed", attempts: 2 }]);
+      expect(count(s, "charge")).toBe(where === "queue" ? 1 : 2);
+      queue?.stop();
+    });
+  }
 
   it("an onComplete that always kills fails alone, and the pool goes on", async () => {
     const s = "pool:callback";

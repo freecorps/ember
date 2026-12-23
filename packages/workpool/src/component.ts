@@ -780,16 +780,20 @@ export const functions = {
       args: runRefArgs,
       handler: (ctx, ref) => {
         const w = fencedRef(ctx, ref);
-        return w ? { id: w._id, fn: w.fn, args: w.args, cancel: w.cancelRequested === true } : null;
+        return w ? { id: w._id, fn: w.fn, args: w.args, cancel: w.cancelRequested === true, again: !!w.job && ctx.scheduler.get(w.job)?.lastError !== undefined } : null;
       },
     }),
 
-    /** Runs attempt `attempt` of an action item, then reports (at least once: a lease that runs out runs it again). */
+    /**
+     * Runs attempt `attempt` of an action item, then reports (at least once: a lease that runs out runs it again). An
+     * onComplete that kills the shard takes the report back with it, so once a report failed, or an earlier run of this
+     * job was lost (`again`), the item is reported with its onComplete in a job of its own.
+     */
     run: internalAction({
       args: runRefArgs,
       leaseMs: RUN_LEASE_MS,
       handler: async (ctx, ref) => {
-        const w = (await ctx.runQuery(unsafeRef<"query">("lib:load"), ref)) as { id: WId; fn: string; args: Record<string, unknown>; cancel: boolean } | null;
+        const w = (await ctx.runQuery(unsafeRef<"query">("lib:load"), ref)) as { id: WId; fn: string; args: Record<string, unknown>; cancel: boolean; again: boolean } | null;
         if (!w) return;
         const { id } = w;
         const { attempt } = ref;
@@ -803,16 +807,23 @@ export const functions = {
             outcome = { ok: false, error: message(e) };
           }
         }
-        // If this report fails, the job fails and the scheduler runs it again (the work runs again: at least once).
-        await ctx.runMutation(unsafeRef<"mutation">("lib:complete"), { id, attempt, outcome });
+        const report = (apart: boolean) => ctx.runMutation(unsafeRef<"mutation">("lib:complete"), { id, attempt, outcome, ...(apart ? { apart } : {}) });
+        try {
+          return void (await report(w.again));
+        } catch (e) {
+          console.warn(`workpool: the report of ${id} failed: ${message(e)}; reporting it apart from its onComplete`);
+        }
+        // Fenced by the attempt: nothing to do if the first one committed and only its answer was lost. If this one
+        // fails too, the job fails and the scheduler runs it again (the work runs again: at least once).
+        await report(true);
       },
     }),
 
     complete: internalMutation({
-      args: { id: v.id("work"), attempt: v.number(), outcome: v.any() },
-      handler: (ctx, { id, attempt, outcome }) => {
+      args: { id: v.id("work"), attempt: v.number(), outcome: v.any(), apart: v.optional(v.boolean()) },
+      handler: (ctx, { id, attempt, outcome, apart }) => {
         const w = fenced(ctx, id, attempt);
-        if (w) settle(ctx, w, outcome as RunOutcome);
+        if (w) settle(ctx, w, outcome as RunOutcome, apart ? "later" : "here");
       },
     }),
 
@@ -850,15 +861,16 @@ export const functions = {
     /** One of this component's jobs failed for good (`defineComponent({ jobFailed })`). */
     jobFailed: internalMutation({
       args: jobFailedArgs,
-      handler: (ctx, { fn, args, error }) => {
+      handler: (ctx, { jobId, fn, args, error }) => {
+        // A notice too big for a row comes without the arguments: a lost run is the tick's.
+        if (!args) return console.error(`workpool ${ctx.component.name}: job ${jobId} (${fn}) failed: ${error}`);
         if (fn === "lib:run" || fn === "lib:runMutation") {
           const w = fencedRef(ctx, args as RunRef);
           if (w) settle(ctx, w, { ok: false, error }, "later");
         } else if (fn === "lib:onComplete") callbackOver(ctx, (args as { id: WId }).id, error);
-        else if (fn === "lib:cancelAllNext") {
-          // The rest is canceled by the pump as slots free: it only has to run.
-          pump(ctx);
-        } else if (fn === "lib:tick") ensureTick(ctx, ctx.now + settingsOf(ctx, readPool(ctx)).reclaimIntervalMs);
+        // At the tick's pace, so that one that always fails does not keep the shard busy.
+        else if (fn === "lib:cancelAllNext") ctx.scheduler.runAfter(settingsOf(ctx, readPool(ctx)).reclaimIntervalMs, "lib:cancelAllNext", args as { before: number });
+        else if (fn === "lib:tick") ensureTick(ctx, ctx.now + settingsOf(ctx, readPool(ctx)).reclaimIntervalMs);
       },
     }),
 

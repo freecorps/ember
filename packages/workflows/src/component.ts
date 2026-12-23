@@ -436,8 +436,30 @@ async function driveLoaded(ctx: ActCtx, id: WId, w: Loaded, index: number): Prom
  * What a runAction job needs, in one read: the action step to run (`step`; `final` when this attempt is the last one)
  * and the run (driver, args, journal) to replay once its result is final. `resume`: the step is settled and an inline
  * run continuing after it (`driving` = the end of its batch) did not finish (a retry of the job after a crash).
+ * `attempts`: those recorded so far. `again`: an earlier run of this very job failed or was lost.
  */
-type ActionStep = { step: { fn: string; args: unknown; name: string; final: boolean }; run: Loaded } | { resume: number; run: Loaded };
+type ActionStep = { step: { fn: string; args: unknown; name: string; final: boolean; attempts: number; again: boolean }; run: Loaded } | { resume: number; run: Loaded };
+
+/** The job that pending step `s` waits for. */
+const jobOf = (w: WRow, s: { job?: string }) => (w.batchStart === undefined ? w.pendingJob : s.job);
+
+/** Records an action step's result and nothing after it. A call that fails is looked into (`recordAgain`). */
+async function recordAlone(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number): Promise<void> {
+  try {
+    await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), { id, index, result });
+  } catch {
+    await recordAgain(ctx, id, index, result, attempts);
+  }
+}
+
+/** `actionDone` failed for attempt `attempts` + 1 of a step: what it left. The result is recorded alone if it did not commit. */
+async function recordAgain(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number): Promise<void> {
+  const now = (await ctx.runQuery(unsafeRef<"query">("lib:actionStep"), { id, index })) as ActionStep | null;
+  if (!now) return; // it committed, only its answer was lost, and nothing is left for this job
+  if ("resume" in now) return driveLoaded(ctx, id, now.run, now.resume);
+  if (now.step.attempts !== attempts) return; // the failure was counted: the next attempt has a job of its own
+  await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), { id, index, result });
+}
 
 function loaded(w: WRow, journal: JournalEntry[]): Loaded {
   return { status: w.status, driver: w.driver, args: w.args, stepCount: w.stepCount, journal, ...(w.driving !== undefined ? { driving: w.driving } : {}) };
@@ -644,6 +666,10 @@ export const functions = {
      * a crash resumes from the step count). The step and the run come from one read (`actionStep`) before the
      * action: the journal does not change while the step is pending, except for parallel siblings settling, and a
      * replay that sees one of them still running is `waiting` (then the sibling that settles last drives on).
+     *
+     * What comes after the step (the handler, a mutation step, onComplete) may be what kills the shard, and it takes the
+     * result back with it. So once that transaction failed, or an earlier run of this job was lost, the result is
+     * recorded alone and `lib:drive` goes on: it is the drive that fails then, never the action's step.
      */
     runAction: internalAction({
       args: { id: v.id("workflows"), index: v.number() },
@@ -658,9 +684,8 @@ export const functions = {
         } catch (e) {
           r = { ok: false, error: message(e) };
         }
-        const done = { id, index, result: r };
-        // A failure with attempts left: actionDone schedules the retry.
-        if (!r.ok && !s.step.final) return void (await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), done));
+        // A failure with attempts left (actionDone schedules the retry), or a job that was lost before.
+        if ((!r.ok && !s.step.final) || s.step.again) return recordAlone(ctx, id, index, r, s.step.attempts);
         const w = s.run;
         // The entry keeps its batch (`batchEnd`): replay hands journaled steps back batch by batch.
         const withResult = (e: JournalEntry): JournalEntry => {
@@ -669,12 +694,18 @@ export const functions = {
         };
         const journal = w.journal.map((e) => (e.index === index ? withResult(e) : e));
         const outcome = await replayOnce(ctx, id, w, journal, w.stepCount);
-        const args: { id: WId; index: number; result: StepResult; outcome?: Outcome; inline?: number } = { ...done };
+        const args: { id: WId; index: number; result: StepResult; outcome?: Outcome; inline?: number } = { id, index, result: r };
         if (outcome) {
           args.outcome = outcome;
           if (1 < LOCAL_STEPS) args.inline = w.stepCount;
         }
-        const entries = (await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), args)) as JournalEntry[] | null;
+        let entries: JournalEntry[] | null;
+        try {
+          entries = (await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), args)) as JournalEntry[] | null;
+        } catch (e) {
+          console.warn(`workflows: step ${index} of ${id}: ${message(e)}; recording its result alone`);
+          return recordAgain(ctx, id, index, r, s.step.attempts);
+        }
         if (!entries) return;
         journal.push(...entries);
         await driveInline(ctx, id, w, journal, w.stepCount + entries.length, w.stepCount, 2);
@@ -696,7 +727,11 @@ export const functions = {
           return w.driving === end && w.stepCount >= end ? { resume: end, run } : null;
         }
         if (s.kind !== "action" || !inBatch(w, index)) return null;
-        return { step: { fn: s.fn!, args: s.args, name: s.name, final: s.attempts + 1 >= (s.retry?.maxAttempts ?? 1) }, run };
+        const jobId = jobOf(w, s);
+        const job = jobId === undefined ? null : ctx.scheduler.get(jobId);
+        // The step's next attempt has a job of its own, not due yet: this one recorded a failure and was lost after it.
+        if (job && job.state.kind === "pending" && job.scheduledTime > ctx.now) return null;
+        return { step: { fn: s.fn!, args: s.args, name: s.name, final: s.attempts + 1 >= (s.retry?.maxAttempts ?? 1), attempts: s.attempts, again: job?.lastError !== undefined }, run };
       },
     }),
 
@@ -731,6 +766,8 @@ export const functions = {
     jobFailed: internalMutation({
       args: jobFailedArgs,
       handler: (ctx, { jobId, fn, args, error }) => {
+        // A notice too big for a row comes without the arguments.
+        if (!args) return console.error(`workflows: job ${jobId} (${fn}) failed: ${error}`);
         if (fn === "lib:onComplete") return console.error(`workflows: onComplete of ${(args as { args: { workflowId: string } }).args.workflowId} failed: ${error}`);
         if (fn !== "lib:drive" && fn !== "lib:runAction" && fn !== "lib:wake") return;
         const { id, index } = args as { id: WId; index: number };
@@ -739,7 +776,7 @@ export const functions = {
         const s = fn === "lib:drive" || !inBatch(w, index) ? null : stepAt(ctx, id, index);
         if (s?.status === "pending") {
           // Another job has the step now: this one scheduled its next attempt before it was lost.
-          if ((w.batchStart === undefined ? w.pendingJob : s.job) !== jobId) return;
+          if (jobOf(w, s) !== jobId) return;
           if (fn === "lib:wake" || !retried(ctx, w, s, error)) settle(ctx, w, s, { ok: false, error }, { attempts: s.attempts + 1 });
           return;
         }
