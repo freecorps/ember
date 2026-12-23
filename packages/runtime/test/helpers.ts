@@ -133,7 +133,7 @@ export const is =
   (m: ServerMessage) =>
     m.t === t && extra(m as Extract<ServerMessage, { t: K }>);
 
-export async function api(path: "query" | "mutation", body: unknown, token?: string) {
+export async function api(path: "query" | "mutation" | "action", body: unknown, token?: string) {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (token) headers.authorization = `Bearer ${token}`;
   const res = await SELF.fetch(`http://ember/api/${path}`, { method: "POST", headers, body: JSON.stringify(body) });

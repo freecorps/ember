@@ -47,7 +47,7 @@ export class Callers {
     this.guarded = guarded;
     this.references = a.references;
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(a.program, sf));
-    for (const sf of app) this.register(sf, guarded);
+    a.each(app, (sf) => sf, (sf) => this.register(sf, guarded));
     for (const [fn, call] of a.auth?.triggerCalls ?? []) this.registered.set(fn, new Set([call]));
     // (What an `input` returns as `onSuccess` runs where it does.)
     const isHook = (fn: FnNode, at: ts.Node, path: readonly unknown[]) => path.length === 1 && path[0] === "onSuccess" && this.inputs.has(fn) && this.registers(at, fn);
@@ -57,14 +57,14 @@ export class Callers {
       else if (ts.isClassLike(n)) this.units.add(n);
       ts.forEachChild(n, visit);
     };
-    for (const sf of app) visit(sf);
+    a.each(app, (sf) => sf, visit);
     // Greatest fixed point: all are known until a reference says otherwise.
     for (let before = -1; before !== this.unknown.size; ) {
       before = this.unknown.size;
-      for (const u of this.units) {
+      a.each(this.units, (u) => u, (u) => {
         const at = this.unknown.has(u) ? undefined : this.blame(u);
         if (at) this.unknown.set(u, at);
-      }
+      });
     }
   }
 
@@ -301,6 +301,8 @@ export class Callers {
       const called = ts.isCallExpression(outerOf(m).parent) && (outerOf(m).parent as ts.CallExpression).expression === outerOf(m);
       const own = called ? this.a.functionOf(m) : undefined;
       if (own) return this.hasCtx(own, seen);
+      // (Not told which: it may hold one. A method with no body here has it in the classes under it.)
+      if (called && this.a.mayBeOwn(m) && !(ts.isMethodDeclaration(this.a.declOf(m.name)!) && !this.a.fnOfDecl(this.a.declOf(m.name)))) return true;
       return ["auth", "db", "storage", "scheduler", "runQuery", "runMutation"].includes(m.name.text) || isCtx(checker.getTypeAtLocation(m), m, 2);
     };
     return fn.parameters.some((p) => isCtx(checker.getTypeAtLocation(p), p, 2)) || (!!fn.body && uses(fn.body));

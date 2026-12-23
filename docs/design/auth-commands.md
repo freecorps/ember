@@ -1,6 +1,6 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks) and 4 (`ctx.authAdmin`) are built, and contracts.md's "Auth commands" and "`ctx.authAdmin`" say what they do.
+Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks) and 4 (`ctx.authAdmin`) are built, and so is the app shard's half of slice 5 (5a, session events). contracts.md's "Auth commands", "`ctx.authAdmin`" and "Session events on an app shard" say what they do.
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
@@ -412,6 +412,10 @@ ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: in
 - `{ kind: "sessionsResync", userId, sessions, reason }`;
 - `{ kind: "userGone", userId }`.
 
+**What an event never shows.** Those eight fields are all there is, for a single event and for each session of a resync or an audit's answer: no token, and no other column of the table, one a plugin or the app added included. `ipAddress` and `userAgent` are shown, on purpose: a list of a user's devices is a common use, and the subscriber is the app's own internal mutation. An app that must not keep them drops them there. The limit is applied twice, on H when the row is written and on T before it is stored, so a field one side forgets stops at the other. No event is ever logged, only a user's id; the subscriber's own error text is kept (500 characters), for the operator.
+
+**No order between a user's profile and their sessions.** The profile row (`internal.users.sync`, the `auth:user` replica) and the session events travel in different queues. A `create` event may come before the user's row is there, and `userGone` before or after the user's delete. A subscriber must not assume the row exists.
+
 **`to` reads immutable fields only.** It receives `{ id, userId, createdAt }`, not the whole session, so every event of one session goes to one target. A `to` that read `activeOrganizationId` would send a session's update to one shard and its delete to another, with nothing ordering them. Decision 19.
 
 `kinds` defaults to create and delete. Updates are opt-in, because a session slides on most requests. A kind not in `kinds` is not journaled at all, so it takes no `sev` and leaves no gap: with updates off, a `set-active` is not an event. Decision 10.
@@ -428,12 +432,41 @@ ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: in
 ### 9.3 Delivery and apply on T
 
 - **Delivery.** c5c's `drainTargets` delivers per target, never parked, under #396's lineage: the epoch in every delivery, announcements, the self-check.
-- **The inbox.** The app shard records each delivery in `_ember_auth_inbox`, kind `session`, in a transaction that runs no app code.
+- **The inbox.** The app shard records each delivery in a transaction that runs no app code.
+- **A queue of their own** (decision 36). Session events have their own queue on H, and their own RPC, mark, epoch and inbox on T (`_ember_auth_session_hw`, `_ember_auth_session_inbox`). This note first put them in profile sync's tables under a kind `session`. The rules are the same ones; only the tables are apart, because:
+  - at N = 1 profile sync's queue is a global FIFO that parks, so session events need another table there anyway (§9.5);
+  - an app shard on a runtime before this slice would read a session row in the shared inbox as a malformed profile row and acknowledge it, which loses the event. An RPC it does not have fails, and is retried;
+  - nothing in one queue can hold or reset the other. So each notices a restore, of H or of T, by its own mark and epoch, and owes its own audit: neither is ever told by the other.
 - **Apply.** `_ember_auth_sev(userId, source, last)` holds the last `sev` applied. It is keyed by the exact source (`auth`, or `auth:<k>`), not by the source family as auth-sharding.md §10.1 wrote: a user's events come from its one home (users do not move in v1), and §9.4's switch must find exactly the rows of the source that switched. The runtime applies entry `last + 1` in the subscriber's transaction together with the new `last`, then the next entry if it is there. An entry after a gap waits in the user's inbox. A failing subscriber is retried with backoff for that user only. After 10 failures it is reported as `stuckSessionEvents` and kept until it succeeds or an operator runs `ember auth events skip --kind session`.
 - **Gaps and restores** follow auth-sharding.md §10.1, unchanged:
   - after 10 minutes, a gap sends `sevResync(userId)` to H, which answers `sessionsResync` behind everything it queued;
   - after a restore of T, `sevAudit(target, marks with their epochs)` is answered with one resync per user with a row above the mark, or with **every** user H sent to T when the mark's epoch is not H's current one;
   - a resync applies only above `last`; `_ember_auth_resyncs` records it.
+
+- **As built (slice 5a; `packages/runtime/src/auth-session-inbox.ts`):**
+  - A user's turn is one row, `_ember_auth_sev`: `last`, when it is next due, its failures, how long a gap has lasted, when a resync was asked for.
+  - **A resync is asked for again** every 10 minutes while none has come. An Auth object that does not take the request backs off alone (at most 10 minutes), one call for up to 500 users.
+  - **The event before the resync.** With `last + 1` and a resync both waiting, the event goes first; a resync it catches up with is dropped.
+  - **`reason`** is `gap`, or `restore` for the audit and for a new epoch, which is a restore of H or a rebuild of its queue.
+  - **A row T cannot read** (an unknown kind, no `sev`) has its user's sessions asked for in its place; one that names no user is logged and passed over. Nothing behind either waits. When the row it cannot read is the answer itself, the user waits the usual 10 minutes before the next request (asking at once would bring the same answer), and `status()` lists them under `unreadable`.
+  - **A lost row is noticed at once** when anything follows it: a row's `prev`, or the `tip` of a delivery without rows, above T's mark names a row T does not hold. T then audits that Auth object from its mark, as after a restore. So a lost last event of a user (a session's end) does not wait for an event that may never come. H sends a `tip` for session events only when nothing waits in its queue for T; slice 5b holds to it. A loss at the very end of the queue is audited twice, as the first audit's own answer follows the lost row too.
+  - **A re-send over entries without their mark** (a half-written delivery, accepted by the operator) replaces them, in profile sync's inbox too.
+  - **A deleted user** is told to the app once: after `userGone`, an answer that says `deleted` again only moves `last`. The tombstone counts 30 days from the event's own time, and is ignored once it is older, pruned or not, so a user imported again under the same id starts over. **So `at` on an answer that says `deleted` is the deletion's time**, not the answer's, and 0 when H no longer knows it: a later date would hide the first events of that new user, whose numbers start at 1 again.
+  - **A skip** passes the one event the user is stuck on; the ones after it go on. A `userGone`, and a session's `delete`, are skipped only with `--force`: the app would keep the user's data, or go on showing a session that ended.
+  - **An app that stops subscribing**: what waited here (IP addresses and user agents included) is deleted at the shard's next alarm, which a waiting entry always has. The marks then belong to no known epoch, so subscribing again, or a rollback, gives every user held a resync.
+  - **Retention is the maintenance's**, and an idle shard has none: rows kept 30 days stay longer there, until the shard is written to again. The same holds for profile sync.
+  - **A subscriber that kills the shard** (out of memory or CPU time) is contained as a killed job is (#556, partial-writes.md §11), and so is profile sync's `users.sync`, by the same code:
+    - *The sign.* The platform says the alarm turn is a retry, the entry is over 5 s late, or its last failure was a kill. Without one, nothing is written.
+    - *After it*, each entry runs under a marker (one row, `auth_inflight`), made durable with `storage.sync()` before the subscriber runs. The outcome of the entry before it is durable with it.
+    - *The turn that finds a marker* counts the kill as a failed attempt of that entry alone, which backs off. It runs no subscriber, and no job, so the shard's Auth commands, maintenance, file GC and outbox get that turn whole. A turn that finds a job's marker runs no subscriber either. So the platform never sees more than two failed turns in a row, far from the 7 at which it drops the alarm.
+    - *An entry is never given up.* A deploy or a restart at the wrong moment costs it one attempt and one backoff.
+    - *Rows written per event on T* (measured, `killed-subscribers.test.ts`): 4 at apply (the app's own row, the change log's, the user's, the entry's delete), where the first version of this slice wrote 5; one more, and a `sync()`, only after a sign of a kill.
+
+**What changed on main since this note, and what it means here:**
+  - **A transaction is saved whole or refused** (#493, #510 to #545). Every write here goes through the shard's guarded driver, so a killed turn leaves no half-recorded delivery and no `last` without its subscriber's writes. It costs two rows per transaction.
+  - **No alarm earlier than 1 ms from now** (#565). T only names when it is due; `armAlarm` sets it.
+  - **Killed jobs are counted and isolated** (#556), and so are now these events and profile sync's rows, with the same means (above).
+  - **`defineComponent({ jobFailed })`** (#564) and #562's test change nothing here.
 
 ### 9.4 The lineage
 
@@ -441,6 +474,8 @@ ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: in
 - their `last` is set to "awaiting a resync";
 - their waiting entries are dropped;
 - a resync is requested at once.
+
+As built, the switch itself drops the waiting entries and counts one more epoch for the source; each user carries the count it was last seen under, and one that is behind is awaiting, whether the sweep (500 users per turn) has reached it or an event touched it first. So the recording transaction does not grow with the users held.
 
 The reason is that a restore or a rebuild of H restarts `sev` with the restored state, so the old `last` would refuse the new timeline's events, or mix two timelines' histories. The seed `switchKeepsSev` shows it (§14). Profile sync's switch (#462) already resets `uver` the same way.
 
@@ -745,7 +780,8 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 | 2 | N > 1 targets: tags (`teamId` for team members), root creates, `D(key)` at delivery, redirects with their `bid` (`TEXT`), `notHeld` and D's compare-and-set, `retry` on a pending entry or a release not yet arrived, the per-command backoff, `KeyUnstable` after N = 8, the conflict state in D's answer, create-then-reference's wait, #408's refusals | ≈ 1,750 | auth workerd at N = 4, a key moving under a redirected command, a 32-digit all-numeric bid round-tripping; the reservation model (`directory-model`) re-run with the conflict state |
 | 3 | Tenant checks: classes, `ember.commands` with `orgMemberUsers`, the field filter on every model, Stripe ids system-only, system's credential refusals, the member read at O, `set-active`'s checks | ≈ 1,100 | the acceptance criterion (another org's row refused), a reparent refused, a removed member refused, a session pointed at another org refused, an org's Stripe id refused |
 | 4 | `ctx.authAdmin`: reads by class with the public filter, writes with the job-derived id and the `retry` loop | ≈ 800 | routed reads and writes, a system-only model refused to org authority, no secret in any result, `Unavailable`, the `authAdmin` allowlist entry |
-| 5 | Session events: journal with the row image, `sev`, kind `session` in the drain and inbox, `_ember_auth_sev` by source, `_ember_auth_resyncs`, timer, `sevResync`, audit, `userGone`, the lineage reset, `ember auth events skip --kind session` | ≈ 2,000 | runtime workerd: ordering per user, a gap's resync, a restore's audit, a switch, a failing subscriber not holding others, a session deleted after an update |
+| 5a | Session events, the app shard: the wire format, the inbox, `_ember_auth_sev` by source, `_ember_auth_resyncs`, timer, `sevResync` and the audit as asked, `userGone`, the lineage reset, `ember auth events skip --kind session`. Inert until 5b: no Auth object sends one, and the tables come with the first delivery | ≈ 1,300 | runtime workerd, over a scripted Auth object: ordering per user, a gap's resync, a restore's audit, a switch, a failing subscriber not holding others, a session deleted after an update, each queue noticing a restore on its own |
+| 5b | Session events, the Auth object: `ember.replicate.events.session`, the journal with the row image, `sev` at conversion, the drain, the answers to `sevResync` and the audit, codegen's warning | ≈ 1,300 | end to end at N = 1 and N = 2; the rows written per session write, with and without a subscriber |
 | 6 | Subscription `replicate: true`, triggers on `auth:subscription` | ≈ 600 | an org shard's trigger fires on a subscription update (the acceptance criterion) |
 | 7 | The codemod | ≈ 600 | fixtures per pattern of §8 |
 | 8 | The public docs and this note's "as built". contracts.md is not left for here: each slice that ships updates its "Auth commands" section in the same PR | docs | — |
@@ -807,6 +843,12 @@ Made in slice 4 (§11 "As built"), for the review of its PR:
 34. **`verification.identifier` and `oauthRefreshToken.rotationReplayResponse` are hidden fields.**
 35. **After the security review:** `CommandKeyReused` for commands too, thrown by the mutation while the first is pending; no command looks a row up by a hidden field, from a system source either; `subscription` is system-only with integer ids.
 
+Made in slice 5, confirmed by the manager:
+
+36. **Session events in a queue, a mark, an epoch and an inbox of their own** (§9.3), instead of a kind `session` in profile sync's tables. The order per pair, the lineage's rules and the ordering contract are unchanged.
+37. **Slice 5 in two halves** (§15), the app shard's first.
+38. **No order between a user's profile row and their session events** (§9.1), said in the public docs.
+
 ## 17. Open risks
 
 - **The authority TOCTOU** (§7.2): one command already admitted can pass a concurrent membership removal when H ≠ O. The same holds for `set-active`'s checks: a session can be pointed at an org the user was removed from after the read, as with Better Auth's own `set-active` at N > 1.
@@ -822,6 +864,7 @@ Made in slice 4 (§11 "As built"), for the review of its PR:
 - **`KeyUnstable`** (§4.3): a keyed command fails after its key moved eight times while it was in flight.
 - **A failing `retry` holds its pair** (§4.3): a member create waiting for its user, for as long as the user's own create is unanswered and 60 s more, delays that pair's later commands from the same app shard. So does a keyed command whose key is moving, until D's entry is active again.
 - **Erased commands' late calls** after an app-shard restore (§5.5) land in the Auth shard's timeline. This is the same as any external effect of erased work.
+- **A subscriber that kills the isolate** (§9.3) is contained, but its first kill takes back the turn it happened in: subscribers already run in that turn run again, as a rolled-back transaction's do.
 - **The journal's cost on H**: one more trigger on `session` writes, one `_ember_auth_user_sev` row per event and target (auth-sharding.md §10.1's cost, unchanged). Slice 5 measures it.
 - **Subscription replication's first resync** on a large tenant set (§10).
 - **The model is a model** (§14): it checks the rules with small bounds, not the code. Each slice's workerd tests check the code against the same cases.

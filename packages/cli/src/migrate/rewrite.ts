@@ -5,13 +5,14 @@
 import { posix } from "node:path";
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, keyOf, norm, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, appStates, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
+import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
 import { readsOfState, type State } from "./states.ts";
 import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
+import { isWritten } from "./real-ctx.ts";
 import type { Routes } from "./routes.ts";
 
 export interface ErrorSite {
@@ -56,8 +57,25 @@ interface Spec {
   type: boolean;
 }
 
-/** Whether `.use(...)` can follow an expression as it is written. */
-const isPlain = (e: ts.Expression): boolean => ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) || ts.isCallExpression(e) || ts.isParenthesizedExpression(e);
+/**
+ * Whether an object is only read where it is made: `triggers.wrapDB(ctx).db`, `const { db } = …`, `{ ...…, viewer }`. Any other
+ * place may keep it, and what is changed on it is not changed on the `ctx` it was made of, nor the other way.
+ */
+const isReadOnce = (n: ts.Expression): boolean => {
+  const x = outerOf(n);
+  const p = x.parent;
+  if (ts.isPropertyAccessExpression(p)) return TRIGGER_CTX.has(p.name.text) && !isWritten(outerOf(p));
+  return ts.isSpreadAssignment(p) || (ts.isVariableDeclaration(p) && ts.isObjectBindingPattern(p.name));
+};
+/** Whether it stands alone, so that what is written there needs no parentheses: nothing follows it, and no statement starts with it. */
+const isAlone = (n: ts.Node): boolean => {
+  const p = n.parent;
+  return ts.isSpreadAssignment(p) || ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isReturnStatement(p) || ts.isArrayLiteralExpression(p) || ts.isParenthesizedExpression(p) || (ts.isCallExpression(p) && p.expression !== n);
+};
+
+/** Whether a member can follow an expression as it is written (after `a?.b`, it would be left out with `b`). */
+const isPlain = (e: ts.Expression): boolean =>
+  ts.isIdentifier(e) || e.kind === ts.SyntaxKind.ThisKeyword || ts.isParenthesizedExpression(e) || ((ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e)) && !ts.isOptionalChain(e));
 
 export class FileRewriter {
   readonly e: Edits;
@@ -132,11 +150,33 @@ export class FileRewriter {
     this.addImport(from, imported, type, local);
     return local;
   }
+  /**
+   * Code without semicolons: a statement that now starts with what would go on the one before it (`await f(x)` → `(x)(…)`) gets a
+   * `;`. Asked of what is written, once every edit is made, so no rewrite has to think of it. `own`: the edits of a copy.
+   */
+  private separate(within: ts.Node, own?: Edits): void {
+    const all = () => [...this.e.list, ...(own?.list ?? [])];
+    const starts = new Set(all().map((e) => e.start));
+    const visit = (n: ts.Node): void => {
+      const list = ts.isBlock(n) || ts.isSourceFile(n) || ts.isCaseOrDefaultClause(n) || ts.isModuleBlock(n) ? n.statements : undefined;
+      list?.forEach((st, i) => {
+        const at = st.getStart(this.sf);
+        const before = list[i - 1];
+        if (!before || !starts.has(at) || !ts.isExpressionStatement(st) || this.sf.text[before.end - 1] === ";") return;
+        if (all().some((e) => !e.parts && e.end > e.start && e.start <= at && e.end >= st.end)) return;
+        const text = this.e.renderWith(at, st.end, own?.list ?? []).replace(/^(\s|\/\/.*\n|\/\*[^]*?\*\/)+/, "");
+        if (/^[([`+\-/<]/.test(text)) (own ?? this.e).prepend(at, ";", all());
+      });
+      ts.forEachChild(n, visit);
+    };
+    visit(within);
+  }
   /** The synchronous copies of this file's mixed-ctx helpers (#238 item 5), each right after its original. */
   private twins(): void {
     for (const t of this.a.twins.values()) {
       const st = t.c.mixed!.stmt;
       if (st.getSourceFile() !== this.sf) continue;
+      this.separate(st, t.edits);
       const copy = this.e.renderWith(st.getStart(this.sf), st.end, t.edits.list);
       const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, actions keep the original. Keep the two in step. */`;
       this.e.insert(st.end, `\n\n${doc}\n${copy}`);
@@ -186,6 +226,7 @@ export class FileRewriter {
     const routes = this.st.routes?.apply(this.sf, this.e, (n) => this.deleteLine(n));
     if (routes) this.count("routes on Ember's own paths left out", routes);
     this.triggerRegistrations();
+    this.separate(this.sf);
     this.twins();
     this.imports();
     if (!this.e.size) return null;
@@ -246,6 +287,7 @@ export class FileRewriter {
     else if (isMadeFromItself(this.a, n.expression)) this.endless(n);
     else this.wrappedBuilder(n);
     this.customHelper(n, imp?.name);
+    this.builtByAssigned(n);
     if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) this.cronCall(n, callee);
   }
 
@@ -723,15 +765,27 @@ export class FileRewriter {
     if (last < all.length - 1) this.e.delete(last < 0 ? all[0]!.getStart(this.sf) : all[last]!.end, all.at(-1)!.end);
   }
 
+  /** `let build = customQuery(…); build = …; build({ … })`: what builds it is not followed, so its handler stays as it was. */
+  private builtByAssigned(n: ts.CallExpression): void {
+    const by = skipOuter(n.expression);
+    const d = ts.isIdentifier(by) ? this.a.declOf(by) : undefined;
+    if (!d || !ts.isVariableDeclaration(d) || !this.a.reassigned(d) || !this.a.handlerOf(n)) return;
+    const kinds = (this.a.assignedValues(d) ?? (d.initializer ? [d.initializer] : [])).map((x) => this.a.builderKind(x));
+    if (!kinds.some((k) => k === "query" || k === "mutation")) return;
+    this.find(n, "manual", "custom-builder", `${this.a.nameOf(n)} was not converted: \`${this.text(by)}\`, which builds it, is assigned again (${this.a.where(d)}), so which builder it is cannot be told. Its handler stays as it was, and Ember refuses every call of an asynchronous query or mutation. Give each builder a constant of its own`);
+  }
+
   /** What the app has besides the builders: `const signedIn = customCtx(fn)` → `const signedIn = fn`, `triggers.wrapDB(ctx)` → `ctx`. */
   private customHelper(n: ts.CallExpression, name: string | undefined): void {
     const arg = n.arguments[0];
     if (!arg) return;
     const isHeld = name === "customCtx" ? isHeldCtx(this.a, n) : name === "customCtxAndArgs" && ts.isObjectLiteralExpression(skipOuter(arg)) && isHeldObject(this.a, skipOuter(arg) as ts.ObjectLiteralExpression);
     if (!isHeld && !this.a.isWrapDB(n)) return;
-    const open = !isHeld && ts.isObjectLiteralExpression(skipOuter(arg)) ? "(" : "";
+    const isBare = isHeld || (isReadOnce(n) ? isPlain(arg) || (isAlone(n) && !ts.isObjectLiteralExpression(skipOuter(arg))) : false);
+    const isCopy = !isHeld && !isReadOnce(n) && !ts.isObjectLiteralExpression(skipOuter(arg));
+    const [open, close] = isBare ? ["", ""] : !isCopy ? ["(", ")"] : isAlone(n) ? ["{ ...", " }"] : ["({ ...", " })"];
     this.e.replace(n.getStart(this.sf), arg.getStart(this.sf), open);
-    this.e.replace(arg.end, n.end, open && ")");
+    this.e.replace(arg.end, n.end, close);
     if (!isHeld) return this.count("triggers.wrapDB(ctx) → ctx (triggers are native)");
     // (Its parameters had their types from the call: they are written out, as loose as convex-helpers' own.)
     const x = skipOuter(arg);
@@ -923,22 +977,24 @@ export class FileRewriter {
       const inner = innerUses(this.a, fn);
       const both = nesting(this.a).mixed.get(fn);
       const writes = !inner || both !== undefined || reads.includes("innerDb");
+      const who = asksWho(this.a, fn) && wrapsOther(this.a, r.registry);
       for (const n of inner?.at ?? []) {
         if (this.e.consumed(n.getStart(sf), n.end)) continue;
         if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(sf), "db: ");
         else this.e.replace(n.getStart(sf), n.end, "db");
       }
       if (inner?.at.length) this.count("ctx.innerDb (in a trigger) → ctx.db");
-      if ((missing.length || writes) && fn.body) {
+      if ((missing.length || writes || who) && fn.body) {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
-        const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : [])].join(", and ");
+        const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : []), ...(who ? ["it asks who is calling, by a ctx.auth that may be another in Convex"] : [])].join(", and ");
         const refuse = `throw new Error(${JSON.stringify(`the trigger on ${r.table} is not migrated yet: ${why}`)});`;
         if (ts.isBlock(fn.body)) this.e.insert(fn.body.getStart(sf) + 1, ` ${refuse}`);
         else {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
           this.e.insert(fn.body.end, "; }");
         }
-        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${r.table} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and a trigger writes there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${r.table} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${r.table} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
+        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${r.table} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${r.table} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${r.table} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
+        if (who) this.find(fn, "manual", "trigger", `the trigger on ${r.table} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${r.table} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
       const types = ["TriggerCtx", `Change<${JSON.stringify(r.table)}>`];

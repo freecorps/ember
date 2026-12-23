@@ -69,6 +69,8 @@ function inRange(fields: readonly string[], range: (q: unknown) => unknown): (ro
   return (row) => tests.every((test) => test(row));
 }
 
+/** The indexes that every table has. */
+const BUILT_IN: Record<string, string[]> = { by_creation_time: ["_creationTime"], by_id: ["_id"] };
 const later = () => new Promise<void>((r) => setImmediate(r));
 
 export async function oracle(dir: string): Promise<Oracle> {
@@ -97,9 +99,9 @@ export async function oracle(dir: string): Promise<Oracle> {
       };
       const q = {
         withIndex(name: string, range?: (q: unknown) => unknown) {
-          const index = schema.tables[table]![" indexes"]().find((x) => x.indexDescriptor === name);
-          if (!index) throw new Error(`no index ${table}.${name}`);
-          fields = index.fields;
+          const own = schema.tables[table]![" indexes"]().find((x) => x.indexDescriptor === name)?.fields ?? BUILT_IN[name];
+          if (!own) throw new Error(`no index ${table}.${name}`);
+          fields = own;
           if (range) isIn = inRange(fields, range);
           return q;
         },
@@ -122,7 +124,7 @@ export async function oracle(dir: string): Promise<Oracle> {
     async insert(table: string, doc: object) {
       await later();
       const _id = `${table}|${++next}`;
-      (tables[table] ??= []).push({ ...doc, _id });
+      (tables[table] ??= []).push({ ...doc, _id, _creationTime: next });
       return _id;
     },
     async patch(a: string, b: string | object, c?: object) {
@@ -154,7 +156,7 @@ export async function oracle(dir: string): Promise<Oracle> {
       }
     },
     reset() {
-      tables = { docs: [{ _id: `docs|${++next}`, body: "secret" }], audit: [] };
+      tables = { docs: [{ _id: `docs|${++next}`, _creationTime: next, body: "secret" }], audit: [] };
       return tables.docs![0]!._id;
     },
     rows: () => tables,

@@ -1,5 +1,5 @@
-// `ember keys rotate` (PLAN §9, §7): rotate the JWT signing key, the files URL signing secret and the auth secret
-// of a deployed environment.
+// `ember keys rotate` (PLAN §9, §7): rotate the JWT signing key, the files URL signing secret, the auth secret and the
+// secret of `ctx.tokens` (`--tokens`: token-keys.ts) of a deployed environment.
 //
 // Worker secrets are write-only, so a rotation never reads a value back: secrets rotate by *generation*. `<NAME>` is
 // generation 0 and `<NAME>_R<n>` generation n; the runtime signs with the highest generation and verifies with every
@@ -49,25 +49,27 @@ import { createHash, randomBytes } from "node:crypto";
 import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
 import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
+import { checkRotateTokens, rotateTokens } from "./token-keys.ts";
 import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
 
-export type RotateKind = "jwt" | "files" | "auth-secret";
+export type RotateKind = "jwt" | "files" | "auth-secret" | "tokens";
 
 export interface RotateOptions {
   client: CfClient;
   worker: string;
-  /** Deployment base URL. */
+  /** Deployment base URL. Not used by `--files` and `--tokens`, nor is `adminToken`: they only write Worker secrets. */
   url: string;
   adminToken: string;
   kinds: RotateKind[];
   yes?: boolean;
-  /** With `--jwt` only: the emergency rotation (`rotateEmergency`). */
+  /** With `--jwt` alone (`rotateEmergency`) or `--tokens` alone (`rotateTokens`): the emergency rotation. */
   emergency?: boolean;
   /** With `emergency`: finish one that committed, rotating nothing (`resumeEmergency`). */
   resume?: boolean;
   /**
    * With `--auth-secret` and `yes`: delete the generations older than the previous one once the rotation is confirmed
    * (generation 0 stays). Off by default: data Better Auth encrypted under them becomes unreadable (#299).
+   * With `--tokens` and `yes`: the same for the token keys (generation 0 included).
    */
   pruneOldGenerations?: boolean;
   fetch?: typeof fetch;
@@ -121,6 +123,7 @@ export interface RotateResult {
   jwt?: { kids: string[]; jwksSecret: boolean; wrappedUnder?: number; emergency?: { deletedKids: string[]; grantKid?: string } };
   files?: { added: string; removed: string[] };
   authSecret?: { added: string; removed: string[] };
+  tokens?: { added: string; removed: string[] };
 }
 
 export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
@@ -129,14 +132,18 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   const f = o.fetch ?? fetch;
   const out: RotateResult = {};
   const kinds = new Set(o.kinds.length ? o.kinds : (["jwt"] as RotateKind[]));
-  if (o.pruneOldGenerations && !kinds.has("auth-secret")) {
-    throw new Error("--prune-old-generations goes with --auth-secret: ember keys rotate --auth-secret --prune-old-generations --yes");
+  // One of the two: what is lost differs, and one --yes must not confirm both.
+  if (o.pruneOldGenerations && kinds.has("auth-secret") === kinds.has("tokens")) {
+    throw new Error("--prune-old-generations goes with --auth-secret or with --tokens, one at a time: ember keys rotate --auth-secret --prune-old-generations --yes");
   }
+  const tokenOptions = { client: o.client, worker: o.worker, yes: o.yes === true, emergency: o.emergency === true, pruneOldGenerations: o.pruneOldGenerations === true, log };
+  if (kinds.has("tokens")) checkRotateTokens(tokenOptions);
+  if (kinds.size === 1 && kinds.has("tokens")) return { tokens: await rotateTokens(tokenOptions) };
   if (o.emergency) {
-    if (kinds.size !== 1 || !kinds.has("jwt")) throw new Error("--emergency goes with --jwt alone (not --files or --auth-secret)");
+    if (kinds.size !== 1 || !kinds.has("jwt")) throw new Error("--emergency goes with --jwt alone or with --tokens alone");
     return { jwt: await rotateEmergency(o, log, sleep, f) };
   }
-  if (o.pruneOldGenerations && !o.yes) {
+  if (o.pruneOldGenerations && kinds.has("auth-secret") && !o.yes) {
     throw new Error(`--prune-old-generations deletes older EMBER_AUTH_SECRET generations: ${PRUNE_LOSS}; pass --yes to proceed`);
   }
   if (kinds.has("auth-secret") && !o.yes) {
@@ -256,6 +263,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     return { wrappedUnder: body.wrappedUnder };
   };
 
+  if (kinds.has("tokens")) out.tokens = await rotateTokens(tokenOptions);
   if (kinds.has("files")) {
     const plan = planRotation(names, "EMBER_STORAGE_SECRET");
     await putSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));

@@ -277,7 +277,7 @@ export class Packaged {
       } else if (ts.isHeritageClause(n) && n.token === ts.SyntaxKind.ExtendsKeyword) add(...n.types.map((t) => t.expression));
       ts.forEachChild(n, visit);
     };
-    for (const sf of this.a.program.getSourceFiles()) if (!sf.isDeclarationFile && !isPackaged(this.a, sf) && !/\/_generated\//.test(sf.fileName)) visit(sf);
+    this.a.eachFile(visit, (sf) => !sf.isDeclarationFile && !isPackaged(this.a, sf) && !/\/_generated\//.test(sf.fileName));
     return this.registered;
   }
   /** Whether a call hands what it calls a function of the app. */

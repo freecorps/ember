@@ -42,8 +42,10 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/accept-sweep-boots.test.ts": 34,
   "test/singleton-guard.test.ts": 33,
   "test/accept-sweep-twice-3.test.ts": 30,
+  "test/killed-subscribers.test.ts": 27,
   "test/accept-sweep-rollback.test.ts": 26,
   "test/replicated-pull-shard.test.ts": 25,
+  "test/settle-killed-shard.test.ts": 25,
   "test/rows-written.test.ts": 22,
   "test/auth-commands.test.ts": 15,
   "test/due-model/due-bugs.test.ts": 14,
@@ -78,7 +80,7 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: "./wrangler.test.jsonc" },
       miniflare: {
-        bindings: { RUN_LONG: process.env.RUN_LONG ?? "0", EMBER_ADMIN_TOKEN: "admin-secret", EMBER_PROJECT: "test", EMBER_ENV: "test", EMBER_VERSION: { id: "test-version-1" }, EMBER_COLO: "TST" },
+        bindings: { RUN_LONG: process.env.RUN_LONG ?? "0", EMBER_ADMIN_TOKEN: "admin-secret", EMBER_TOKEN_SECRET: "runtime-tests-token-secret-of-32-bytes-or-more", EMBER_PROJECT: "test", EMBER_ENV: "test", EMBER_VERSION: { id: "test-version-1" }, EMBER_COLO: "TST" },
         d1Databases: ["EMBER_REGISTRY"],
       },
     }),

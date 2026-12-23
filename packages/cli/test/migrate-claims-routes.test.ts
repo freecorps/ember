@@ -173,6 +173,15 @@ describe("ember migrate convex: where an identity goes", () => {
     expect(r.findings.filter((f) => /^identity-(field|whole)$/.test(f.code))).toEqual([]);
   });
 
+  // (A row with no name is `null` in one and `undefined` in the other: which of its functions is asked is not known.)
+  it("a claim given to a function of the app that is assigned again, or found by a key, keeps its name", async () => {
+    const pre = `let told = (_: any): string => "some";\ntold = (x) => (x === null ? "none" : "some");\nconst TELLS: Record<string, (x: any) => string> = { a: (x) => (x === null ? "none" : "some") };\n`;
+    for (const [name, call] of Object.entries({ again: "told(who?.name)", key: `TELLS[String("a")]!(who?.name)`, given: "[told].map((f) => f(who?.name))[0]" })) {
+      const { r } = await app(`identity-told-${name}`, `${HEAD}${pre}export const f = query({ args: {}, handler: async (ctx) => { const who = ${ID}; return ${call}; } });\n`, {}, true);
+      expect([name, r.outputs["b.ts"]!.includes("claims"), r.findings.filter((f) => /^identity-(field|whole)$/.test(f.code)).length]).toEqual([name, false, 1]);
+    }
+  });
+
   it("another put over it in a copy is not one: nothing is said of its members", async () => {
     const { r } = await app("identity-over", `${HEAD}export const f = query({ args: {}, handler: async (ctx) => { const box = { who: ${ID} as any }; const more = { ...box, who: { plan: "own" } }; return [box.who?.subject, more.who.plan]; } });\n`, {}, true);
     expect(r.findings.filter((f) => /^identity-(field|whole)$/.test(f.code))).toEqual([]);
@@ -203,6 +212,7 @@ const CHANGES: Record<string, string> = {
   held: `const O: any = Object; O.assign(ctx, { auth: FAKE }); return await need(ctx);`,
   defined: `Object.defineProperty(ctx, "auth", { value: FAKE }); return await need(ctx);`,
   patchedAnswer: `const held = (): Record<string, string> => ctx.auth as any; const o = held(); for (const [k, f] of Object.entries(FAKE as Record<string, any>)) o[k] = f; return await need(ctx);`,
+  patchedAnswerLater: `let held = (): Record<string, string> => ({}); held = () => ctx.auth as any; const o = held(); for (const [k, f] of Object.entries(FAKE as Record<string, any>)) o[k] = f; return await need(ctx);`,
   patchedKept: `const box: { o: Record<string, () => unknown> } = { o: ctx.auth as any }; for (const [k, f] of Object.entries(FAKE as Record<string, any>)) box.o[k] = f; return await need(ctx);`,
   patchedMember: `const box: { o: Record<string, string> } = { o: ctx.auth as any }; for (const [k, f] of Object.entries(FAKE as Record<string, any>)) box.o[k] = f; return await need(ctx);`,
   patchedEach: `for (const o of [ctx.auth] as unknown as Array<Record<string, () => unknown>>) for (const [k, f] of Object.entries(FAKE as Record<string, any>)) o[k] = f; return await need(ctx);`,

@@ -250,9 +250,10 @@ export const far = away({ level: "staff", args: { id: v.id("docs") }, handler: $
     expect(holes(out)).toEqual({});
     for (const { n, fn } of all) {
       const why = reasons(a.r, n);
-      // (On one that refuses.)
+      // (On one that refuses: that one's item is the reason, and it names those built through this one.)
       if (n === "overCounts") {
-        expect(out[fn]!.converted, fn).toEqual([REFUSED, REFUSED]);
+        expect([why, out[fn]!.converted], fn).toEqual([undefined, [REFUSED, REFUSED]]);
+        expect(a.r.refused.find((b) => b.builder === "counts")?.functions, fn).toContain(`b.ts:${fn}`);
         continue;
       }
       if (EXTRA[n]![3]) expect([why, out[fn]!.converted], fn).toEqual([expect.stringMatching(EXTRA[n]![3]!), [REFUSED, REFUSED]]);
@@ -372,6 +373,9 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
     const define = (n: string, table: string, one: string) => `export const ${n} = migrations.define({ ${table}: "docs", ${one}: async (_c: any, _d: any) => ({ body: "x" }) } as any);\n`;
     const writes = (n: string, one: string) => `export const ${n} = migrations.define({ table: "audit", ${one}: async (c: any, _d: any) => { await c.db.insert("docs", { body: "x" }); } } as any);\n`;
     expect(await item("item-component", `import { Migrations } from "@convex-dev/migrations";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${define("bare", "table", "migrateOne")}${define("quoted", '"table"', '"migrateOne"')}${define("computed", '["table"]', '["migrateOne"]')}${writes("writes", "migrateOne")}${writes("writesComputed", '["migrateOne"]')}`)).toEqual([["manual", expect.stringMatching(new RegExp(`^${["bare", "quoted", "computed", "writes", "writesComputed"].map((n) => `\`${n}\` \\(b\\.ts:\\d+\\)`).join(", ")}$`)), ""]]);
+    // (One that is assigned again, or found by a key, may write.)
+    const lost = `let run = async (_c: any, _d: any): Promise<any> => undefined;\nrun = async (c) => { await c.db.insert("docs", { body: "x" }); };\nconst RUNS: Record<string, any> = { a: run };\nexport const again = migrations.define({ table: "audit", migrateOne: run } as any);\nexport const byKey = migrations.define({ table: "audit", migrateOne: RUNS[String("a")] } as any);\n`;
+    expect(await item("item-component-lost", `import { Migrations } from "@convex-dev/migrations";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${lost}`)).toEqual([["manual", expect.stringMatching(/^`again` \(b\.ts:\d+\), `byKey` \(b\.ts:\d+\)$/), ""]]);
     // In Convex a write runs the triggers of the `Triggers` it is wrapped with.
     expect(await item("item-twice", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("docs", async (ctx) => { await ctx.db.insert("audit", { by: "other" }); });\n`)).toEqual([["manual", "", "`docs`: more than one `Triggers`"]]);
     expect(await item("item-other", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("audit", async () => {});\n`)).toEqual([["review", "", ""]]);
@@ -423,7 +427,8 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
     const sourceOf = (of: string) => `${HEAD}${TRIGGERS}\n${Object.entries(ways).map(([n, [run, pre]]) => `${pre ?? ""}\nexport const ${n} = mutation({ args: {}, handler: async (ctx: any) => { ${run.replaceAll("CTX", of)} } });`).join("\n")}\n`;
     const named = async (name: string, of: string) => {
       const { r } = await app(name, sourceOf(of), {}, true);
-      const f = r.findings.filter((x) => x.code === "trigger-builder");
+      // (`{ db: ctx.db }` has an item of its own: db-uses.ts.)
+      const f = r.findings.filter((x) => x.code === "trigger-builder" && !x.message.includes("is another object than"));
       return [f.map((x) => x.severity), Object.keys(ways).filter((n) => !f[0]!.message.includes(`\`${n}\` (`))] as const;
     };
     expect(await named("ways-plain", "ctx")).toEqual([["manual"], []]);

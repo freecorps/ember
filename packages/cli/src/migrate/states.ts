@@ -822,7 +822,7 @@ function addedKeys(a: Analysis): ReadonlyMap<FnNode, ReadonlySet<string>> {
     if (ts.isCallExpression(n) && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "")) from(n.arguments[1]);
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+  a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   return all;
 }
 
@@ -913,7 +913,7 @@ function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: Fn
     else if (ts.isParameter(n) && n.type && a.inProject(n) && n !== paramsOf(input)[0] && ts.isIdentifier(n.name) && a.ctxPath(n.name) && checker.getTypeAtLocation(n).getProperty(key)) out.params.push(n);
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (isWritten(sf)) visit(sf);
+  a.eachFile(visit, isWritten);
   return why ? { why } : out;
 }
 
@@ -940,7 +940,7 @@ export function keepsData(a: Analysis, key: string): boolean {
       }
       ts.forEachChild(n, visit);
     };
-    for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+    a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   }
   return all.get(key) ?? false;
 }

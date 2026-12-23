@@ -28,7 +28,7 @@
 // - `for await` and `yield*` go over a query or a direct call of a generator that converted. Not over a list that is
 //   checked first: that would run a generator to its end.
 import ts from "typescript";
-import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, promiseStatic, skipOuter, writeOf, paramsOf } from "./analyze.ts";
+import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { ownCtx } from "./own-ctx.ts";
@@ -115,11 +115,13 @@ export class StartedCalls {
   settle(): boolean {
     const a = this.a;
     const before = this.count;
+    a.at = undefined;
     this.awaits = new Awaits(a, ownCtx(a));
     const gives = new Map<FnNode, Candidate>();
     this.judged.clear();
     for (const c of a.candidates.values()) {
       if (!a.sync.has(c.node)) continue;
+      a.at = c.node;
       const root = rootOf(c);
       const waits = this.mayWait(c);
       forEachDirect(c.node, (n) => {
@@ -136,9 +138,13 @@ export class StartedCalls {
       if (!c.mixed && (isAsync(c.node) || promiseReturn(c.node)) && !(c.node as ts.FunctionDeclaration).asteriskToken) gives.set(c.node, root);
     }
     // Every place where one of them is called, by any name: also in code that is no function of a query's.
-    for (const [f, root] of gives) for (const e of a.callers.records.ends(f)) this.end(e, f, root, gives);
+    for (const [f, root] of gives) {
+      a.at = f;
+      for (const e of a.callers.records.ends(f)) this.end(e, f, root, gives);
+    }
     // Who calls one that stays as it is, and does not wait for it, stays too: nothing there would refuse.
     for (const f of this.found.keys()) {
+      a.at = f;
       const seen = new Set<ts.Node>();
       const up = (at: ts.Node): void => {
         if (seen.has(at)) return;
@@ -159,6 +165,7 @@ export class StartedCalls {
       };
       for (const { at } of a.callers.records.ends(f)) up(at);
     }
+    a.at = undefined;
     return this.count > before;
   }
 
@@ -200,7 +207,7 @@ export class StartedCalls {
       return !segs.includes("normalizeId") && (!segs.includes("query") || QUERY_TERMINALS.has(segs[segs.length - 1]!));
     }
     if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync") return true;
-    if (promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
+    if (this.a.promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
     const f = a.functionOf(skipOuter(x.expression));
     if (!f || !a.sync.has(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;
     return isAsync(f) || promiseReturn(f) || (depth < 8 && a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1)));
@@ -260,7 +267,7 @@ export class StartedCalls {
       // (`Promise.all([...list.map(load), other])`: its items are items of that array.)
       if (ts.isSpreadElement(p) && ts.isArrayLiteralExpression(p.parent)) return this.waitOf(p.parent, true);
       // (What waits for the `Promise.all` is asked of that call.)
-      return ts.isCallExpression(p) && promiseStatic(p) === "all" && p.arguments[0] === y && this.isStarted(p) ? { at: p, list: y as ts.Expression } : undefined;
+      return ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments[0] === y && this.isStarted(p) ? { at: p, list: y as ts.Expression } : undefined;
     }
     if (ts.isArrayLiteralExpression(p)) return this.waitOf(p, true);
     const fn = runOf(p);
@@ -463,7 +470,7 @@ export class StartedCalls {
 
   /** `ctx.auth`: it does not fail, and has nothing to do with the database. (And what is given to `Promise.resolve` is asked itself.) */
   private isSafe(n: ts.CallExpression): boolean {
-    return !isSettle(n) && (this.a.chain(n)?.[1] === "auth" || ["resolve", "reject"].includes(promiseStatic(n) ?? ""));
+    return !isSettle(n) && (this.a.chain(n)?.[1] === "auth" || ["resolve", "reject"].includes(this.a.promiseStatic(n) ?? ""));
   }
   /** The first thing that runs after `n` and before `end` that is not known to leave no trace. */
   private between(n: ts.CallExpression, end: ts.Node, block: ts.Node): ts.Node | undefined {
@@ -577,7 +584,7 @@ export class StartedCalls {
       const x = skipOuter(e);
       if (ts.isConditionalExpression(x)) return wait(x.whenTrue, returned), wait(x.whenFalse, returned);
       if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return wait(x.left, returned), wait(x.right, returned);
-      if (ts.isCallExpression(x) && promiseStatic(x) === "all" && x.arguments[0]) {
+      if (ts.isCallExpression(x) && this.a.promiseStatic(x) === "all" && x.arguments[0]) {
         const list = skipOuter(x.arguments[0]);
         for (const y of ts.isArrayLiteralExpression(list) ? list.elements : []) if (!ts.isSpreadElement(y)) wait(y);
         return;

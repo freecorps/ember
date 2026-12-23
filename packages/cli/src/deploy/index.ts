@@ -15,7 +15,8 @@ import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LO
 import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
 import { createR2Credentials, ensureFilesResources, filesBucketName, filesQueueName, wireFilesQueue, type FilesState } from "./files.ts";
 import { componentQueues, deleteComponentQueues, ensureComponentQueues, loadComponentQueueState, queueBindings, saveComponentQueueState, wireComponentQueues } from "./queues.ts";
-import { buildMetadata, componentBindings, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
+import { buildMetadata, componentBindings, LOCAL_DEV_EFFECT, LOCAL_DEV_VAR, workerObservability, DEFAULT_METRICS_DATASET, NEW_VERSION, planDeploy, type MetadataInput, redactMetadata, versionMetadata, type CurrentState, type DeployPlan, type WorkerMetadata } from "./plan.ts";
+import { badTokenNames, isTokenSecretName, newTokenSecret, notTokenNames, TOKEN_SECRET, tokenGenerations } from "../token-keys.ts";
 import { MigrationRefusedError, waitForShards, type WaitOptions } from "./wait.ts";
 import { interactive } from "../prompt.ts";
 import { AUTH_SHARDS_VAR, decideAuthShards, handOverPlaceKey, liveAuthShards, PLACE_KEY_SECRET, releasePlaceKeyOut, type AuthShardsDecision, type PlaceKeyFile } from "./auth-shards.ts";
@@ -395,8 +396,19 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   if (env.config.vars && Object.hasOwn(env.config.vars, "EMBER_WORKERS_PLAN")) throw new Error("ember.json vars: EMBER_WORKERS_PLAN is set by ember deploy from ember.json's directory.paidPlan; remove it");
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_ALLOW_VAR)) throw new Error(`ember.json vars: ${E2EE_ALLOW_VAR} is set by ember deploy from --allow-e2ee-migration / --allow-e2ee-downgrade; remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
-  // EMBER_LOCAL_DEV marks `ember dev` (Better Auth's rate limiter off): never on a deployed Worker.
-  if (env.config.vars && Object.hasOwn(env.config.vars, LOCAL_DEV_VAR)) throw new Error(`ember.json vars: ${LOCAL_DEV_VAR} marks the Worker \`ember dev\` runs (it turns Better Auth's rate limiter off); remove it`);
+  // EMBER_LOCAL_DEV marks `ember dev` (`LOCAL_DEV_EFFECT`): never on a deployed Worker.
+  if (env.config.vars && Object.hasOwn(env.config.vars, LOCAL_DEV_VAR)) throw new Error(`ember.json vars: ${LOCAL_DEV_VAR} marks the Worker \`ember dev\` runs (${LOCAL_DEV_EFFECT}); remove it`);
+  // A var is plain text in a committed file: whoever reads it could mint tokens. The message offers no command that
+  // sets a secret: with the wrong name it would replace a generation, and end every link that one signed.
+  const tokenVars = Object.keys(env.config.vars ?? {}).filter(isTokenSecretName);
+  if (tokenVars.length) {
+    const { bad } = tokenGenerations(tokenVars);
+    throw new Error(
+      `ember.json vars: ${tokenVars.join(", ")} would hold a key of ctx.tokens in a committed file; remove ${tokenVars.length === 1 ? "it" : "them"} and do not reuse the value. ` +
+        `ember deploy generates ${TOKEN_SECRET} as a secret when the Worker has none, and \`ember keys rotate --tokens\` adds the next generation` +
+        (bad.length ? `. ${notTokenNames(bad)}` : ""),
+    );
+  }
   for (const name of [AUTH_SHARDS_VAR, PLACE_KEY_SECRET]) if (env.config.vars && Object.hasOwn(env.config.vars, name)) throw new Error(`ember.json vars: ${name} is set by ember deploy from ember.shards (auth.config.ts); remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, QUEUE_PARTITIONS_VAR)) throw new Error(`ember.json vars: ${QUEUE_PARTITIONS_VAR} is set by ember deploy from "queues.partitions"; remove it`);
   // EMBER_ACTIONS_<i> / EMBER_INDEXING_<i> / EMBER_QUEUE_DRAINING: the queue partitions' bindings, before any Cloudflare call.
@@ -514,6 +526,13 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   };
 
   /**
+   * `ctx.tokens` (docs/design/routing.md §2.4): `EMBER_TOKEN_SECRET` is generated when the Worker has no generation of
+   * it, whether the app mints tokens yet or not, and then only kept: another one would end every link already sent.
+   */
+  const withTokens = <T extends { secrets?: Record<string, string> }>(input: T, current: CurrentState): T =>
+    (current.secrets ?? []).some(isTokenSecretName) ? input : { ...input, secrets: { ...(input.secrets ?? {}), [TOKEN_SECRET]: newTokenSecret() } };
+
+  /**
    * Schema rollback check (schema-history.ts). No registry history: nothing to check (as before the check existed).
    * No Worker: a first deploy (or one after `ember destroy`, which deletes the shards), so no shard can roll back.
    */
@@ -569,7 +588,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
     // No API calls: the plan assumes the Worker does not exist yet (the real run fetches the current state).
     const none: CurrentState = { exists: false, provisionedClasses: [], activeVersions: [], secrets: [] };
     const { input: authed } = withAuth(metaInput, none, authCfg.url ?? `https://${worker}.<subdomain>.workers.dev`);
-    const { input } = await withFiles(authed, none, `https://${worker}.<subdomain>.workers.dev`, null);
+    const { input } = await withFiles(withTokens(authed, none), none, `https://${worker}.<subdomain>.workers.dev`, null);
     const { metadata, createdClasses } = buildMetadata({ ...input, provisionedClasses: [] });
     const plan = planDeploy({ worker, current: none, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks: localAuth, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
     printPlan(plan, build, log, true);
@@ -615,7 +634,7 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   // Uploads keep the Worker's secrets (`keep_bindings`), so one set outside ember (wrangler, the dashboard) would turn
   // the rate limiter off in this version too. Before anything is created or uploaded.
   if ((current.secrets ?? []).includes(LOCAL_DEV_VAR)) {
-    throw new Error(`${worker} has a secret ${LOCAL_DEV_VAR}, which marks the Worker \`ember dev\` runs (it turns Better Auth's rate limiter off) and every upload keeps; delete it (\`wrangler secret delete ${LOCAL_DEV_VAR} --name ${worker}\`) and deploy again`);
+    throw new Error(`${worker} has a secret ${LOCAL_DEV_VAR}, which marks the Worker \`ember dev\` runs (${LOCAL_DEV_EFFECT}) and every upload keeps; delete it (\`wrangler secret delete ${LOCAL_DEV_VAR} --name ${worker}\`) and deploy again`);
   }
   // Declared env vars (`defineApp({ env })`): a Worker secret, an ember.json var or one this deploy sends. Checked before
   // anything is created or uploaded. A first deploy cannot have secrets yet (they live on the Worker): it warns.
@@ -854,7 +873,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   }
   const { input: authed, generated } = withAuth(metaInput, current, authUrl ?? "", authShards);
   if (filesOn && !workersDev) workersDev = await subdomain();
-  const { input, credentials: filesCreds } = await withFiles(authed, current, workersDev, client);
+  const { input, credentials: filesCreds } = await withFiles(withTokens(authed, current), current, workersDev, client);
+  const badTokens = tokenGenerations(current.secrets ?? []).bad;
+  if (badTokens.length) log(`  warning: ${badTokenNames(badTokens, worker)}`);
   const authJwks = localAuth && !(current.secrets ?? []).includes("EMBER_AUTH_JWKS");
   const { metadata, createdClasses } = buildMetadata({ ...input, ...draining, ...(replicas.layout ? { replicas: replicas.layout } : {}), provisionedClasses: current.provisionedClasses });
   const plan = planDeploy({ worker, current, metadata, createdClasses, hasCrons, ...(prepared.crons ? { crons: prepared.crons } : {}), authJwks, ...(filesNames ? { files: filesNames } : {}), ...(hasAi ? { ai } : {}), aiPrune, ...queuePlan, ...partPlan, ...(opts.gradual !== undefined ? { gradual: opts.gradual } : {}) });
