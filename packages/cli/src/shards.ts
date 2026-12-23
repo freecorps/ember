@@ -201,6 +201,8 @@ export interface ShardReport {
     version: number;
     staged: Array<{ table: string; index: string; kind: string; cursor: number; until: number }>;
     migrationError: { code?: string; message?: string } | null;
+    /** Half-saved transactions whose data was accepted (`ember shards accept`), oldest first. */
+    accepted: Array<{ at: number; by: string }>;
   };
   /** Tables with their row counts (`kind`: schema or internal); null when the shard refused to list them. */
   tables: Array<{ name: string; kind: string; rows: number }> | null;
@@ -257,7 +259,7 @@ export async function inspectShard(t: AdminTarget, shard: string): Promise<Shard
   for (const j of i?.jobs ?? []) jobs[j.state] = (jobs[j.state] ?? 0) + 1;
   return {
     shard,
-    status: { expectedVersion: s.expectedVersion, schemaVersion: s.schemaVersion, ready: s.ready, databaseSize: s.databaseSize, version: s.version, staged: s.staged ?? [], migrationError: s.migrationError ?? null },
+    status: { expectedVersion: s.expectedVersion, schemaVersion: s.schemaVersion, ready: s.ready, databaseSize: s.databaseSize, version: s.version, staged: s.staged ?? [], migrationError: s.migrationError ?? null, accepted: s.accepted ?? [] },
     tables: data.status === "fulfilled" ? data.value.tables : null,
     ...(err(data) ? { tablesError: err(data)! } : {}),
     live: i
@@ -289,6 +291,8 @@ export function formatShardReport(r: ShardReport): string {
   out.push(`  schema      ${s.schemaVersion?.slice(0, 12) ?? "never migrated"}${s.schemaVersion === s.expectedVersion ? " (current)" : ` (deployed code expects ${s.expectedVersion.slice(0, 12)})`}${s.ready ? "" : ", not ready"}`);
   out.push(`  version     ${s.version} (commits)`);
   if (s.migrationError) out.push(`  migration   REFUSED: ${s.migrationError.code ?? ""} ${s.migrationError.message ?? ""}`.trimEnd());
+  if (s.migrationError?.code === "PartialWrite") out.push(`              ember restore --shard ${r.shard} --list, or ember shards accept ${r.shard} --by <name>`);
+  for (const a of s.accepted) out.push(`  accepted    a half-saved transaction, ${when(a.at)}, by ${a.by}`);
   for (const x of s.staged) out.push(`  backfill    ${x.table}.${x.index} (${x.kind}): ${x.until - x.cursor} rows left`);
   if (r.live) {
     const l = r.live;

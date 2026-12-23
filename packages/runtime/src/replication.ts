@@ -17,6 +17,7 @@
 // resync that keeps failing parks the target until an admin resync (`POST /api/_ember/replicas/resync`).
 
 import type { ReplicaApplyArgs, ReplicaApplyResult, ReplicaSnapshotRow } from "@freecorps/ember-server";
+import { guarded, GUARD_DDL } from "@freecorps/ember-server/turn-guard";
 import { getEmberConfig, isValidShardName, type EmberEnv } from "./config.ts";
 import type { Shard } from "./shard.ts";
 import { shardStub } from "./stubs.ts";
@@ -120,7 +121,7 @@ export interface ReplicationOutbox {
 }
 
 export function ensureReplicationTables(sql: SqlStorage): void {
-  for (const s of REPLICATION_DDL) sql.exec(s);
+  for (const s of [...REPLICATION_DDL, GUARD_DDL]) sql.exec(s); // the guard's too: the drain's transactions create nothing
 }
 
 /** Storages whose replication tables the drain already created (once per object, not every alarm turn). */
@@ -198,7 +199,7 @@ export interface ReplicationDrain {
 }
 
 export async function drainReplication(storage: DurableObjectStorage, env: EmberEnv, opts: ReplicationOptions): Promise<ReplicationDrain> {
-  const sql = storage.sql;
+  const { sql, transaction } = guarded(storage, "the Auth object");
   // Async, so never inside a transaction that could roll the DDL back while it is remembered as done.
   if (!drainReady.has(sql)) {
     ensureReplicationTables(sql);
@@ -243,7 +244,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
     }
     // A batch the target keeps refusing: park it and rebuild the target from the source's current state instead.
     console.error(`ember: replication rows ${seqs[0]}..${seqs[seqs.length - 1]} → ${t.target} (${opts.source}) failed ${attempts} times, parked; resyncing the target: ${err}`);
-    storage.transactionSync(() => {
+    transaction(() => {
       for (const s of seqs) sql.exec(`UPDATE ${REPLICATION_TABLE} SET dead = 1 WHERE seq = ?`, s);
       sql.exec(`UPDATE ${REPLICATION_TARGETS} SET attempts = 0, snapshot = 1, next_at = ?, last_error = ? WHERE target = ?`, Date.now(), err, t.target);
     });
@@ -272,7 +273,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
       const last = i + pageSize >= rows.length;
       await deliver(env, t.target, { source: opts.source, snapshot: { id, ...(i === 0 ? { first: true } : {}), rows: page, ...(last ? { end: { cut } } : {}) } });
     }
-    storage.transactionSync(() => {
+    transaction(() => {
       sql.exec(`DELETE FROM ${REPLICATION_TABLE} WHERE target = ? AND seq <= ? AND dead = 0`, t.target, cut);
       sql.exec(
         `UPDATE ${REPLICATION_TARGETS} SET snapshot = 0, last_seq = MAX(last_seq, ?), attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`,
@@ -325,7 +326,7 @@ export async function drainReplication(storage: DurableObjectStorage, env: Ember
         return;
       }
       const last = seqs[seqs.length - 1]!;
-      storage.transactionSync(() => {
+      transaction(() => {
         sql.exec(`DELETE FROM ${REPLICATION_TABLE} WHERE target = ? AND seq <= ? AND dead = 0`, t.target, last);
         sql.exec(`UPDATE ${REPLICATION_TARGETS} SET last_seq = ?, attempts = 0, last_error = NULL, delivered_at = ? WHERE target = ?`, last, Date.now(), t.target);
       });

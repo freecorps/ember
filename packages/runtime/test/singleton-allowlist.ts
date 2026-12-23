@@ -13,7 +13,7 @@
 // shard registers once, in its bucket: not a singleton), `ctxShards` is ALLOWED_BUCKETS' (the root's occupancy pages,
 // not global:main), and the other entries are ALLOWED's. A bucket's first contact with the root for a (kind, bucket)
 // pair is not an entry: once per pair for good, measured exactly (one per pair, 64 for 10,000 shards) by #218's
-// acceptance criterion 1, test/directory-acceptance.test.ts.
+// acceptance criterion 1, test/directory-acceptance-boots.test.ts.
 import type { SingletonCounts } from "../src/singletons.ts";
 
 export type Calls = { counts: SingletonCounts; calls: string[] };

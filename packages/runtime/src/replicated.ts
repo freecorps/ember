@@ -158,7 +158,8 @@ export function resyncAllTargets(db: Db, m: Pick<SchemaManifest, "tables">, now 
   ensureBroadcastTables(db);
   return db.transaction(() => {
     let n = 0;
-    for (const r of rows(db, `SELECT shard, kind FROM ${DIRECTORY_TABLE}`)) {
+    // The targets too: a bucketed catalog empties the legacy table.
+    for (const r of rows(db, `SELECT shard, kind FROM ${DIRECTORY_TABLE} UNION SELECT target, kind FROM ${BROADCAST_TARGETS}`)) {
       if (!kindReceivesReplicated(m, String(r.kind))) continue;
       requestSnapshot(db, String(r.shard), now);
       n++;

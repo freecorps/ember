@@ -31,6 +31,7 @@ import {
   type SchemaDefinition,
 } from "../src/index.ts";
 import { planMigration } from "../src/migrate.ts";
+import { recountFiles } from "../src/rebuild.ts";
 import { MAX_ID_AGE_MS, MAX_ID_SKEW_MS, suppliedIdOutOfWindow } from "../src/ids.ts";
 
 const T0 = 1_700_000_000_000;
@@ -554,6 +555,19 @@ describe("R2 refcounts of encrypted documents (invariant §2.2.5)", () => {
     expect([e.refs(a), e.refs(b)]).toEqual([1, 1]);
     e.tx((db) => db.replace(id, { mailboxId: "mbx_1", folder: "in", subject: "s", body: "b", attachments: [b] }));
     expect([e.refs(a), e.refs(b)]).toEqual([0, 1]);
+  });
+
+  test("counted again after a transaction was saved halfway: files named in the clear and in _e2ee.files, wrong before", () => {
+    const e = setup();
+    const [a, b, c] = [e.file("a"), e.file("b"), e.file("c")];
+    e.tx((db) => {
+      db.insert("sealed", { mailboxId: "mbx_1", folder: "in", _e2ee: env("mailbox:mbx_1", { files: sorted(a, b) as never }) });
+      db.insert("mixed", { mailboxId: "mbx_1", folder: "in", _e2ee: env("mailbox:mbx_1", { files: [b] as never }) });
+      db.insert("mixed", { mailboxId: "mbx_1", folder: "in", subject: "s", body: "b", attachments: [b, a] });
+    });
+    e.driver.exec(`UPDATE "_files" SET "refcount" = 0, "zero_since" = 1`);
+    expect(recountFiles(e.driver, schema.manifest)).toBe(2);
+    expect([e.refs(a), e.refs(b), e.refs(c)]).toEqual([2, 3, 0]);
   });
 
   test("a table without file fields refuses _e2ee.files", () => {

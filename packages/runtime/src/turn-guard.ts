@@ -3,9 +3,12 @@
 // violates a DEFERRED foreign key before its first write and satisfies it after its last one. SQLite does not commit in
 // between: the platform then rolls the whole turn back and resets the object, as after a CPU kill.
 //
-// Everything the guard is lives here; `DoSqlDriver` calls it. If the platform's behaviour changes, this file goes.
+// The guard of an app shard; `DoSqlDriver` calls it. Its two tables, created on the first guarded write without a new
+// `rt_schema` (older runtimes ignore both), and the guard of every other object are in the server package's turn-guard.ts.
+// If the platform's behaviour changes, both files go.
 
 import { EmberError, type EmberErrorCode } from "@freecorps/ember-server";
+import { GUARD_CLOSE, GUARD_DDL, GUARD_KEY, GUARD_OPEN, GUARD_READ, NEVER_DDL } from "@freecorps/ember-server/turn-guard";
 import { CUT_TEST_FLAG, cutTest, dumpTables } from "./cut-test.ts";
 
 declare const __EMBER_GUARD_TEST__: boolean | undefined;
@@ -14,22 +17,11 @@ declare const __EMBER_GUARD_TEST__: boolean | undefined;
 const GUARD_TEST_FLAG: boolean = typeof __EMBER_GUARD_TEST__ === "boolean" && __EMBER_GUARD_TEST__;
 
 /**
- * `_ember_never` never has a row, so `open` set to anything violates the key until it is NULL again. Created on the first
- * guarded write, without a new `rt_schema` (older runtimes ignore both tables). The guard's table comes last: seeing it
- * means both exist.
- */
-const NEVER_DDL = "CREATE TABLE IF NOT EXISTS _ember_never (id INTEGER PRIMARY KEY); ";
-const KEY = "open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED";
-export const GUARD_DDL = `${NEVER_DDL}CREATE TABLE IF NOT EXISTS _ember_guard (one INTEGER PRIMARY KEY, ${KEY})`;
-const OPEN = "INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1";
-const CLOSE = "UPDATE _ember_guard SET open = NULL WHERE one = 1";
-
-/**
  * A commit marks the change-log slot its version will take instead, and its change record, written last, clears the mark:
  * 1 row instead of 2 (docs/design/partial-writes.md §4). A slot never used gets version 0, which no reader of the log takes
  * for a version. An older runtime names the columns it writes, so it leaves this one NULL.
  */
-export const RING_GUARD_DDL = `${NEVER_DDL}ALTER TABLE _ember_changes ADD COLUMN ${KEY}`;
+export const RING_GUARD_DDL = `${NEVER_DDL}ALTER TABLE _ember_changes ADD COLUMN ${GUARD_KEY}`;
 const OPEN_SLOT = "INSERT INTO _ember_changes(slot, version, at, changes, open) VALUES (?, 0, 0, '', 1) ON CONFLICT(slot) DO UPDATE SET open = 1";
 const CLOSE_SLOT = "UPDATE _ember_changes SET open = NULL WHERE slot = ?";
 
@@ -103,7 +95,7 @@ export class TurnGuard {
     }
     if (CUT_TEST_FLAG && cutTest.unguarded) return;
     this.at = this.slot;
-    if (this.at === null) this.run(OPEN);
+    if (this.at === null) this.run(GUARD_OPEN);
     else this.run(OPEN_SLOT, this.at);
     this.open = depth;
   }
@@ -118,7 +110,7 @@ export class TurnGuard {
   /** The outermost transaction's last statement. */
   beforeCommit(): void {
     if (!this.open) return;
-    if (this.at === null) this.run(CLOSE);
+    if (this.at === null) this.run(GUARD_CLOSE);
     else this.run(CLOSE_SLOT, this.at);
   }
 
@@ -184,7 +176,7 @@ export function guardAtBoot(sql: SqlStorage, id: string): { exists: { row: boole
       return null;
     }
   };
-  const row = first("SELECT open FROM _ember_guard WHERE one = 1");
+  const row = first(GUARD_READ);
   const ring = first("SELECT MAX(version) AS v, MAX(open) AS open FROM _ember_changes");
   const stop = (row?.open ?? null) !== null || (ring?.open ?? null) !== null ? partialWrite() : sql.exec("PRAGMA foreign_keys").toArray()[0]?.foreign_keys === 1 ? null : guardOff();
   return { exists: { row: row !== null, ring: ring !== null }, stop, newest: ring === null ? undefined : Number(ring.v ?? 0), statements, read };
@@ -195,7 +187,8 @@ const partialWrite = (): EmberError =>
     "PartialWrite",
     "A transaction of this shard was saved halfway: the object was stopped while it ran, possibly by its memory limit. Its data may be " +
       "inconsistent, so the shard runs nothing and writes nothing. Restore it to a bookmark taken before (`ember restore --list` names " +
-      "them); what was written after the bookmark is lost, and the undo bookmark brings it back.",
+      "them); what was written after the bookmark is lost, and the undo bookmark brings it back. Or accept the data as it is " +
+      "(`ember shards accept`): nothing is lost, and whatever that transaction had not written yet stays missing.",
   );
 
 const guardOff = (): EmberError =>

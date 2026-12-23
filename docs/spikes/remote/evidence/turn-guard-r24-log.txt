@@ -1,0 +1,200 @@
+[2026-12-22T09:49:53.856Z] inventory, before anything is created: Workers ["ember-bench-tg-e1972c-on-run","ember-bench-tg-e1972c-off-run","ember-bench-tg-e1972c-stale-run","ember-bench-tg-e1972c-probe"] with their namespaces, D1 ember-bench-tg-e1972c-registry
+[2026-12-22T09:49:53.858Z] the heavy lock is held; waiting
+[2026-12-22T09:50:03.861Z] the heavy lock is held; waiting
+[2026-12-22T09:50:13.862Z] the heavy lock is held; waiting
+[2026-12-22T09:50:23.864Z] the heavy lock is held; waiting
+[2026-12-22T09:50:33.867Z] the heavy lock is held; waiting
+[2026-12-22T09:50:43.870Z] the heavy lock is held; waiting
+[2026-12-22T09:50:53.873Z] the heavy lock is held; waiting
+[2026-12-22T09:51:03.876Z] the heavy lock is held; waiting
+[2026-12-22T09:51:13.879Z] the heavy lock is held; waiting
+[2026-12-22T09:51:23.882Z] the heavy lock is held; waiting
+[2026-12-22T09:51:33.885Z] the heavy lock is held; waiting
+[2026-12-22T09:51:43.886Z] the heavy lock is held; waiting
+[2026-12-22T09:51:53.889Z] the heavy lock is held; waiting
+[2026-12-22T09:52:03.891Z] the heavy lock is held; waiting
+[2026-12-22T09:52:13.894Z] the heavy lock is held; waiting
+[2026-12-22T09:52:23.897Z] the heavy lock is held; waiting
+[2026-12-22T09:52:33.898Z] the heavy lock is held; waiting
+[2026-12-22T09:52:43.901Z] the heavy lock is held; waiting
+[2026-12-22T09:52:53.904Z] the heavy lock is held; waiting
+[2026-12-22T09:53:03.906Z] the heavy lock is held; waiting
+[2026-12-22T09:53:13.907Z] the heavy lock is held; waiting
+[2026-12-22T09:53:23.908Z] the heavy lock is held; waiting
+[2026-12-22T09:53:33.910Z] the heavy lock is held; waiting
+[2026-12-22T09:53:43.913Z] the heavy lock is held; waiting
+[2026-12-22T09:53:53.914Z] the heavy lock is held; waiting
+[2026-12-22T09:54:03.917Z] the heavy lock is held; waiting
+[2026-12-22T09:54:13.920Z] the heavy lock is held; waiting
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/bench.ts:62:60 Property 'shard' does not exist on type 'MutationCtx<{ notes: { document: { _id: GenericId<"notes">; _creationTime: number; tag: string; n: number; body: string; }; fieldPaths: "_id" | FieldPathsOf<ObjectValidator<{ tag: StringValidator<string>; n: NumberValidator; body: StringValidator<...>; }>>; indexes: { ...; }; ext: {}; }; wakes: { ...; }; ran: { ...;...'.
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:11:13 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:13:15 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:15:12 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:38:58 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:69:29 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:74:30 Parameter 'alarm' implicitly has an 'any' type.
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:100:22 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:25.831Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:209:55 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:26.911Z]   deploy on:   registry: created D1 database ember-bench-tg-e1972c-registry
+[2026-12-22T09:54:35.598Z]   deploy on: deploy ember-bench-tg-e1972c-on-run: create (new DO classes: Shard, System)
+[2026-12-22T09:54:35.598Z]   deploy on:   bundle 809.8 KiB (main module 42.5 KiB + 15 chunks) sha256 20f4fa8bd179
+[2026-12-22T09:54:35.598Z]   deploy on:   worker settings: limits.cpu_ms 2000
+[2026-12-22T09:54:36.276Z]   deploy on:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T09:54:36.735Z]   deploy on:   directory: a new environment, born bucketed (N = 32, incarnation i84af0dad5b87e4acc83b)
+[2026-12-22T09:54:36.966Z]   deploy on:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i84af0dad5b87e4acc83b:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T09:54:40.600Z]   deploy on:   uploaded ember-bench-tg-e1972c-on-run (created Shard, System)
+[2026-12-22T09:54:41.461Z]   deploy on:   deployed f1d7401f@100%
+[2026-12-22T09:54:42.432Z]   deploy on:   cron triggers: none
+[2026-12-22T09:54:45.164Z]   deploy on:   registry: recorded bench-tg-e1972c-on/run
+[2026-12-22T09:54:48.376Z]   deploy on: 
+ember-bench-tg-e1972c-on-run → <url>
+[2026-12-22T09:54:48.597Z]   deploy on: waiting for shards to migrate (schema 2ea1f4e187f5)...
+[2026-12-22T09:54:49.479Z]   deploy on:   shards ready: global:main
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/bench.ts:62:60 Property 'shard' does not exist on type 'MutationCtx<{ notes: { document: { _id: GenericId<"notes">; _creationTime: number; tag: string; n: number; body: string; }; fieldPaths: "_id" | FieldPathsOf<ObjectValidator<{ tag: StringValidator<string>; n: NumberValidator; body: StringValidator<...>; }>>; indexes: { ...; }; ext: {}; }; wakes: { ...; }; ran: { ...;...'.
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:13:15 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:15:12 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:38:58 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:69:29 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:74:30 Parameter 'alarm' implicitly has an 'any' type.
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:100:22 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:50.857Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:209:55 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:54:53.906Z]   deploy off: deploy ember-bench-tg-e1972c-off-run: create (new DO classes: Shard, System)
+[2026-12-22T09:54:53.906Z]   deploy off:   bundle 809.8 KiB (main module 42.5 KiB + 15 chunks) sha256 ac506f7f452a
+[2026-12-22T09:54:53.907Z]   deploy off:   worker settings: limits.cpu_ms 2000
+[2026-12-22T09:54:54.609Z]   deploy off:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T09:54:55.063Z]   deploy off:   directory: a new environment, born bucketed (N = 32, incarnation i00593842bedd2498d74e)
+[2026-12-22T09:54:55.300Z]   deploy off:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i00593842bedd2498d74e:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T09:54:58.235Z]   deploy off:   uploaded ember-bench-tg-e1972c-off-run (created Shard, System)
+[2026-12-22T09:54:59.330Z]   deploy off:   deployed ae844b58@100%
+[2026-12-22T09:55:00.202Z]   deploy off:   cron triggers: none
+[2026-12-22T09:55:05.040Z]   deploy off:   registry: recorded bench-tg-e1972c-off/run
+[2026-12-22T09:55:09.299Z]   deploy off: 
+ember-bench-tg-e1972c-off-run → <url>
+[2026-12-22T09:55:09.527Z]   deploy off: waiting for shards to migrate (schema 2ea1f4e187f5)...
+[2026-12-22T09:55:10.428Z]   deploy off:   shards ready: global:main
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/bench.ts:62:60 Property 'shard' does not exist on type 'MutationCtx<{ notes: { document: { _id: GenericId<"notes">; _creationTime: number; tag: string; n: number; body: string; }; fieldPaths: "_id" | FieldPathsOf<ObjectValidator<{ tag: StringValidator<string>; n: NumberValidator; body: StringValidator<...>; }>>; indexes: { ...; }; ext: {}; }; wakes: { ...; }; ran: { ...;...'.
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:11:13 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:13:15 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:15:12 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:38:58 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:69:29 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:74:30 Parameter 'alarm' implicitly has an 'any' type.
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:100:22 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:55:11.782Z]   deploy stale: warning: <tmp>/ember-bench-tg-e1972c-stale/ember/hook.ts:209:55 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T09:55:15.117Z]   deploy stale: deploy ember-bench-tg-e1972c-stale-run: create (new DO classes: Shard, System)
+[2026-12-22T09:55:15.117Z]   deploy stale:   bundle 809.8 KiB (main module 42.5 KiB + 15 chunks) sha256 20f4fa8bd179
+[2026-12-22T09:55:15.118Z]   deploy stale:   worker settings: limits.cpu_ms 2000
+[2026-12-22T09:55:16.031Z]   deploy stale:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T09:55:16.498Z]   deploy stale:   directory: a new environment, born bucketed (N = 32, incarnation i819e2357d72e79beaaee)
+[2026-12-22T09:55:16.747Z]   deploy stale:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i819e2357d72e79beaaee:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T09:55:18.692Z]   deploy stale:   uploaded ember-bench-tg-e1972c-stale-run (created Shard, System)
+[2026-12-22T09:55:19.206Z]   deploy stale:   deployed c601168f@100%
+[2026-12-22T09:55:19.540Z]   deploy stale:   cron triggers: none
+[2026-12-22T09:55:21.727Z]   deploy stale:   registry: recorded bench-tg-e1972c-stale/run
+[2026-12-22T09:55:24.198Z]   deploy stale: 
+ember-bench-tg-e1972c-stale-run → <url>
+[2026-12-22T09:55:24.413Z]   deploy stale: waiting for shards to migrate (schema 2ea1f4e187f5)...
+[2026-12-22T09:55:25.211Z]   deploy stale:   shards ready: global:main
+[2026-12-22T09:55:30.784Z] inventory after the deploys, before any load: {"workers":["ember-bench-tg-e1972c-off-run","ember-bench-tg-e1972c-on-run","ember-bench-tg-e1972c-probe","ember-bench-tg-e1972c-stale-run"],"queues":[],"buckets":[],"d1":["ember-bench-tg-e1972c-registry"],"namespaces":["ember-bench-tg-e1972c-on-run/System","ember-bench-tg-e1972c-on-run/Shard","ember-bench-tg-e1972c-off-run/Shard","ember-bench-tg-e1972c-off-run/System","ember-bench-tg-e1972c-stale-run/Shard","ember-bench-tg-e1972c-stale-run/System","ember-bench-tg-e1972c-probe/Probe"]}
+[2026-12-22T09:56:34.017Z] costs off: {"nothing":{"ops":300,"failed":0,"engineRows":0,"reopened":0,"msPerOp":142},"insert":{"ops":300,"failed":0,"engineRows":2,"reopened":0,"msPerOp":156},"rollback":{"ops":300,"failed":0,"engineRows":3,"reopened":0,"msPerOp":159},"schedule":{"ops":300,"failed":0,"engineRows":3,"reopened":0,"msPerOp":193},"jobs":{"ops":300,"failed":0,"engineRows":7,"reopened":0,"msPerOp":195}}
+[2026-12-22T09:56:35.824Z] costs on: {"nothing":{"ops":300,"failed":0,"engineRows":0,"reopened":0,"msPerOp":142},"insert":{"ops":300,"failed":0,"engineRows":3,"reopened":0,"msPerOp":155},"rollback":{"ops":300,"failed":0,"engineRows":5,"reopened":0,"msPerOp":161},"schedule":{"ops":300,"failed":0,"engineRows":5,"reopened":0,"msPerOp":193},"jobs":{"ops":300,"failed":0,"engineRows":10,"reopened":0,"msPerOp":202}}
+[2026-12-22T09:57:12.972Z] writes: {"commit":["INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"],"nested":["INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"],"grouped":["INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"],"nochange":["INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,"],"due":["UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","DELETE FROM _ember_rt_meta WHERE k = ?","INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"],"job":["INSERT INTO \"ran\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"_json\") VALUES (?, ?, ?, ?, ?","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","UPDATE _jobs SET state = 'success', dedup_key = NULL, run_at = ?, updated_at = ?, attempts","INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"],"import":["DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"],"action":["INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"]}
+[2026-12-22T09:58:33.915Z] invalid: off/grouped/last/heap/0/0: the kill did not happen
+[2026-12-22T10:00:26.230Z] PASS 2a: an alarm set over none, heap, with the key: the alarm is the one from before {"counted":8,"of":8,"asBefore":8,"otherwise":0,"outcomes":["exception"]}
+[2026-12-22T10:00:26.230Z] 2a report, an alarm set over none, heap, without the key: {"counted":4,"of":4,"asBefore":4,"otherwise":0,"outcomes":["exceededMemory"]}
+[2026-12-22T10:00:26.231Z] 2a report, an alarm set over none, cpu, with the key: {"counted":4,"of":4,"asBefore":4,"otherwise":0,"outcomes":["exceededCpu"]}
+[2026-12-22T10:00:26.231Z] 2a report, an alarm set over none, throw, with the key: {"counted":2,"of":2,"asBefore":2,"otherwise":0,"outcomes":["ok"]}
+[2026-12-22T10:00:26.231Z] PASS 2a: an alarm set over a later one, heap, with the key: the alarm is the one from before {"counted":8,"of":8,"asBefore":8,"otherwise":0,"outcomes":["exception"]}
+[2026-12-22T10:00:26.231Z] 2a report, an alarm set over a later one, heap, without the key: {"counted":4,"of":4,"asBefore":4,"otherwise":0,"outcomes":["exceededMemory"]}
+[2026-12-22T10:00:26.231Z] 2a report, an alarm set over a later one, cpu, with the key: {"counted":4,"of":4,"asBefore":4,"otherwise":0,"outcomes":["exceededCpu"]}
+[2026-12-22T10:00:26.231Z] 2a report, an alarm set over a later one, throw, with the key: {"counted":2,"of":2,"asBefore":2,"otherwise":0,"outcomes":["ok"]}
+[2026-12-22T10:00:26.231Z] PASS 2a: a deleted alarm, heap, with the key: the alarm is the one from before {"counted":8,"of":8,"asBefore":8,"otherwise":0,"outcomes":["exception"]}
+[2026-12-22T10:00:26.232Z] 2a report, a deleted alarm, heap, without the key: {"counted":4,"of":4,"asBefore":0,"otherwise":4,"outcomes":["exceededMemory"]}
+[2026-12-22T10:00:26.232Z] 2a report, a deleted alarm, cpu, with the key: {"counted":4,"of":4,"asBefore":4,"otherwise":0,"outcomes":["exceededCpu"]}
+[2026-12-22T10:00:26.232Z] 2a report, a deleted alarm, throw, with the key: {"counted":2,"of":2,"asBefore":2,"otherwise":0,"outcomes":["ok"]}
+[2026-12-22T10:00:55.407Z] on round 1: {"memory absent":25,"cpu absent":7,"memory whole":4,"memory other":1} ["on/due/first/heap/0/0: found other"]
+[2026-12-22T10:01:54.393Z] off round 1: {"memory half":16,"memory absent":3,"cpu absent":7,"memory invalid":1} []
+[2026-12-22T10:03:16.324Z] on round 2: {"memory absent":24,"cpu absent":6,"memory whole":4,"memory unknown":1,"cpu other":1,"memory other":1} ["on/due/mid/buffer/1/0: found unknown","on/due/last/cpu/1/0: found other","on/job/first/buffer/1/0: found other"]
+[2026-12-22T10:04:48.261Z] 2b: {"tries":[-1,4608,11224,21318,41664,78988,157431],"retryCounts":[0,1,2,3,4,5,6],"outcomes":["exceededMemory"],"lastTryMs":157431,"storedAlarm":null,"quiet":true,"freed":"ok","firedMs":330}
+[2026-12-22T10:05:13.151Z] off round 2: {"memory half":17,"memory absent":2,"cpu absent":7,"memory unknown":1} []
+[2026-12-22T10:07:14.627Z] NOT SHOWN 2c: one query, 5.5 minutes after the last try, makes the job run once within 60 s, in 3 of 3 [{"shard":"org:stuck-0","error":"no try was seen"},{"shard":"org:stuck-1","error":"no try was seen"},{"shard":"org:stuck-2","error":"no try was seen"}]
+[2026-12-22T10:07:16.563Z] on round 3: {"memory absent":26,"cpu absent":7,"memory whole":4} []
+[2026-12-22T10:08:42.509Z] off round 3: {"memory half":15,"memory absent":3,"memory unknown":1,"memory other":1} []
+[2026-12-22T10:09:10.559Z] 2b: {"tries":[0,4278,10139,22032,42741,78962,156515],"retryCounts":[0,1,2,3,4,5,6],"outcomes":["exceededMemory"],"lastTryMs":156515,"storedAlarm":null,"quiet":true,"freed":"ok","firedMs":328}
+[2026-12-22T10:09:31.768Z] on round 4: {"memory absent":25,"cpu absent":7,"memory whole":3,"memory unknown":2} ["on/grouped/after/buffer/3/0: serves 14 rows, its boot found 11","on/due/first/buffer/3/0: found unknown","on/import/after/buffer/3/0: found unknown"]
+[2026-12-22T10:13:07.477Z] on round 5: {"memory absent":26,"cpu absent":7,"memory whole":4} []
+[2026-12-22T10:13:27.806Z] 2b: {"tries":[0,4558,10604,21877,42335,81904,150741],"retryCounts":[0,1,2,3,4,5,6],"outcomes":["exceededMemory"],"lastTryMs":150741,"storedAlarm":null,"quiet":true,"freed":"ok","firedMs":330}
+[2026-12-22T10:13:27.958Z] PASS 2b: an alarm set after the platform gave up fires within 60 s, in 3 of 3 [{"stored":null,"tries":7,"firedMs":330},{"stored":null,"tries":7,"firedMs":328},{"stored":null,"tries":7,"firedMs":330}]
+[2026-12-22T10:14:24.093Z] on round 6: {"memory absent":24,"memory whole":3,"memory unknown":1} ["on/import/after/buffer/5/0: found unknown"]
+[2026-12-22T10:17:10.936Z] on round 7: {"memory absent":25,"memory unknown":1,"memory whole":2} ["on/grouped/after/heap/6/0: found unknown"]
+[2026-12-22T10:17:45.838Z] invalid: on/grouped/first/buffer/7/0: the kill did not happen
+[2026-12-22T10:18:43.196Z] on round 8: {"memory absent":23,"memory invalid":1,"memory whole":4} []
+[2026-12-22T10:19:06.528Z] the heavy lock is held; waiting
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/bench.ts:62:60 Property 'shard' does not exist on type 'MutationCtx<{ notes: { document: { _id: GenericId<"notes">; _creationTime: number; tag: string; n: number; body: string; }; fieldPaths: FieldPathsOf<ObjectValidator<{ tag: StringValidator<string>; n: NumberValidator; body: StringValidator<...>; }>> | "_id"; indexes: { ...; }; ext: {}; }; wakes: { ...; }; ran: { ...;...'.
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:11:13 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:13:15 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:38:58 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:69:29 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:74:30 Parameter 'alarm' implicitly has an 'any' type.
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:100:22 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:06.959Z]   deploy on: warning: <tmp>/ember-bench-tg-e1972c-on/ember/hook.ts:209:55 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:11.385Z]   deploy on: deploy ember-bench-tg-e1972c-on-run: code-only
+[2026-12-22T10:19:11.385Z]   deploy on:   bundle 809.8 KiB (main module 42.5 KiB + 15 chunks) sha256 7f4f18702849
+[2026-12-22T10:19:11.385Z]   deploy on:   worker settings: limits.cpu_ms 2000 (unchanged)
+[2026-12-22T10:19:13.497Z]   deploy on:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i84af0dad5b87e4acc83b:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T10:19:16.449Z]   deploy on:   uploaded version <uuid> (#2)
+[2026-12-22T10:19:16.533Z] the heavy lock is held; waiting
+[2026-12-22T10:19:17.710Z]   deploy on:   deployed 96eb336e@100%
+[2026-12-22T10:19:18.617Z]   deploy on:   cron triggers: none
+[2026-12-22T10:19:20.317Z]   deploy on:   registry: recorded bench-tg-e1972c-on/run
+[2026-12-22T10:19:22.229Z]   deploy on: 
+ember-bench-tg-e1972c-on-run → <url>
+[2026-12-22T10:19:22.516Z]   deploy on: waiting for shards to migrate (schema b9ebc504c5d4)...
+[2026-12-22T10:19:22.938Z]   deploy on:   shards ready: global:main
+[2026-12-22T10:19:29.311Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/bench.ts:62:60 Property 'shard' does not exist on type 'MutationCtx<{ notes: { document: { _id: GenericId<"notes">; _creationTime: number; tag: string; n: number; body: string; }; fieldPaths: FieldPathsOf<ObjectValidator<{ tag: StringValidator<string>; n: NumberValidator; body: StringValidator<...>; }>> | "_id"; indexes: { ...; }; ext: {}; }; wakes: { ...; }; ran: { ...;...'.
+[2026-12-22T10:19:29.311Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:13:15 This comparison appears to be unintentional because the types '"no"' and '"yes"' have no overlap.
+[2026-12-22T10:19:29.311Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:38:58 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:29.311Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:69:29 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:29.311Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:74:30 Parameter 'alarm' implicitly has an 'any' type.
+[2026-12-22T10:19:29.311Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:100:22 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:29.311Z]   deploy off: warning: <tmp>/ember-bench-tg-e1972c-off/ember/hook.ts:209:55 Cannot find name 'DurableObjectStorage'. Did you mean 'IDBObjectStore'?
+[2026-12-22T10:19:33.664Z]   deploy off: deploy ember-bench-tg-e1972c-off-run: code-only
+[2026-12-22T10:19:33.664Z]   deploy off:   bundle 809.8 KiB (main module 42.5 KiB + 15 chunks) sha256 6f46f42b5b0f
+[2026-12-22T10:19:33.664Z]   deploy off:   worker settings: limits.cpu_ms 2000 (unchanged)
+[2026-12-22T10:19:36.071Z]   deploy off:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i00593842bedd2498d74e:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T10:19:38.889Z]   deploy off:   uploaded version <uuid> (#2)
+[2026-12-22T10:19:39.918Z]   deploy off:   deployed e5a5c1e5@100%
+[2026-12-22T10:19:40.840Z]   deploy off:   cron triggers: none
+[2026-12-22T10:19:42.505Z]   deploy off:   registry: recorded bench-tg-e1972c-off/run
+[2026-12-22T10:19:44.332Z]   deploy off: 
+ember-bench-tg-e1972c-off-run → <url>
+[2026-12-22T10:19:44.554Z]   deploy off: waiting for shards to migrate (schema b9ebc504c5d4)...
+[2026-12-22T10:19:44.972Z]   deploy off:   shards ready: global:main
+[2026-12-22T10:22:56.642Z] migration: ["org:mig-heap-1-1797934963204-0first-on absent migrated ","org:mig-buffer-1-1797934963204-1first-on absent migrated ","org:mig-heap-1-1797934963204-2first-on absent migrated ","org:mig-heap-10-1797934963204-0mid-on absent migrated ","org:mig-buffer-10-1797934963204-1mid-on absent migrated ","org:mig-heap-10-1797934963204-2mid-on absent migrated ","org:mig-heap-20-1797934963204-0last-on absent migrated ","org:mig-buffer-20-1797934963204-1last-on absent migrated ","org:mig-heap-20-1797934963204-2last-on absent migrated ","org:mig-cpu-20-1797934963204-0last-on absent migrated ","org:mig-cpu-20-1797934963204-1last-on absent migrated ","org:mig-heap-1-1797934963204-0first-off absent migrated ","org:mig-buffer-1-1797934963204-1first-off absent migrated ","org:mig-heap-10-1797934963204-0mid-off half migrated ","org:mig-buffer-10-1797934963204-1mid-off half migrated ","org:mig-heap-20-1797934963204-0last-off half migrated ","org:mig-buffer-20-1797934963204-1last-off half migrated "]
+[2026-12-22T10:24:03.195Z] 3b on: {"whole":{"rowsWritten":47196,"rowsRead":560673,"exceededMemoryErrors":55,"exceededCpuErrors":5},"base":100,"perOp":{"insert":3,"schedule":5,"rollback":5,"jobs":10,"nothing":0}}
+[2026-12-22T10:25:08.747Z] 3b off: {"whole":{"rowsWritten":16853,"rowsRead":217694,"exceededMemoryErrors":49,"exceededCpuErrors":1},"base":89,"perOp":{"insert":2,"schedule":3,"rollback":3,"jobs":7,"nothing":0}}
+[2026-12-22T10:25:08.747Z] PASS 3b: insert: 3 rows written per operation, as billed (within 0.2) {"billed":3,"engine":3,"guardOff":2,"engineOff":2}
+[2026-12-22T10:25:08.747Z] FAIL 3b: schedule: 6 rows written per operation, as billed (within 0.2) {"billed":5,"engine":5,"guardOff":3,"engineOff":3}
+[2026-12-22T10:25:08.747Z] PASS 3b: rollback: 5 rows written per operation, as billed (within 0.2) {"billed":5,"engine":5,"guardOff":3,"engineOff":3}
+[2026-12-22T10:25:08.747Z] FAIL 3b: jobs: 11.13 rows written per operation, as billed (within 0.2) {"billed":10,"engine":10,"guardOff":7,"engineOff":7}
+[2026-12-22T10:25:08.747Z] PASS 3b: nothing: 0 rows written per operation, as billed (within 0.2) {"billed":0,"engine":0,"guardOff":0,"engineOff":0}
+[2026-12-22T10:25:08.756Z] PASS 1: commit: a killed transaction is wholly absent or wholly there {"counted":"26/32","found":{"absent":32},"fails":[],"withoutTheGuard":"6/9 half-written"}
+[2026-12-22T10:25:08.756Z] PASS 1: nested: a killed transaction is wholly absent or wholly there {"counted":"27/32","found":{"absent":32},"fails":[],"withoutTheGuard":"5/9 half-written"}
+[2026-12-22T10:25:08.756Z] FAIL 1: grouped: a killed transaction is wholly absent or wholly there {"counted":"26/32","found":{"absent":23,"whole":7,"unknown":1},"fails":["on/grouped/after/buffer/3/0: serves 14 rows, its boot found 11","on/grouped/after/heap/6/0: found unknown"],"withoutTheGuard":"7/8 half-written"}
+[2026-12-22T10:25:08.756Z] PASS 1: nochange: a killed transaction is wholly absent or wholly there {"counted":"27/32","found":{"absent":32},"fails":[],"withoutTheGuard":"5/6 half-written"}
+[2026-12-22T10:25:08.756Z] FAIL 1: due: a killed transaction is wholly absent or wholly there {"counted":"30/32","found":{"other":1,"absent":21,"whole":8,"unknown":2},"fails":["on/due/first/heap/0/0: found other","on/due/mid/buffer/1/0: found unknown","on/due/first/buffer/3/0: found unknown","on/due/last/cpu/1/0: found other"],"withoutTheGuard":"9/9 half-written"}
+[2026-12-22T10:25:08.756Z] FAIL 1: job: a killed transaction is wholly absent or wholly there {"counted":"29/32","found":{"absent":24,"whole":7,"other":1},"fails":["on/job/first/buffer/1/0: found other"],"withoutTheGuard":"8/9 half-written"}
+[2026-12-22T10:25:08.756Z] FAIL 1: import: a killed transaction is wholly absent or wholly there {"counted":"25/32","found":{"absent":24,"whole":6,"unknown":2},"fails":["on/import/after/buffer/3/0: found unknown","on/import/after/buffer/5/0: found unknown"],"withoutTheGuard":"8/9 half-written"}
+[2026-12-22T10:25:08.757Z] PASS 1: migration: a killed transaction is wholly absent or wholly there {"counted":"9/9","found":{"absent":9},"fails":[],"withoutTheGuard":"4/6 half-written"}
+[2026-12-22T10:25:08.757Z] PASS 2a: Ember: a killed commit leaves the alarm from before it {"repeats":16,"minutesAhead":[60]}
+[2026-12-22T10:25:08.757Z] FAIL 3a: a caller whose mutation was killed gets 503, Retry-After, `unavailable` and the text {"right":"46/48","others":["{\"status\":503,\"retryAfter\":\"1\",\"body\":{\"ok\":false,\"error\":{\"code\":\"unavailable\",\"message\":\"org:on-nested-first-heap-0-0 did not answer; the mutation may have run: retry\"}}}","{\"status\":503,\"retryAfter\":\"1\",\"body\":{\"ok\":false,\"error\":{\"code\":\"unavailable\",\"message\":\"org:on-nested-last-heap-2-0 did not answer; the mutation may have run: retry\"}}}"]}
+[2026-12-22T10:25:08.759Z] 3a report, SDK clients: [{"settled":"resolved","committed":1},{"settled":"resolved","committed":1},{"settled":"resolved","committed":1},{"settled":"resolved","committed":1},{"settled":"resolved","committed":1}]
+[2026-12-22T10:25:08.766Z] rules: 12 passed, 7 failed, 1 not shown; 0 invalid conditions; 2 of 360 repeats invalid
+[2026-12-22T10:25:16.044Z] teardown: before {"workers":["ember-bench-tg-e1972c-off-run","ember-bench-tg-e1972c-on-run","ember-bench-tg-e1972c-probe","ember-bench-tg-e1972c-stale-run"],"queues":[],"buckets":[],"d1":["ember-bench-tg-e1972c-registry"],"namespaces":["ember-bench-tg-e1972c-on-run/System","ember-bench-tg-e1972c-on-run/Shard","ember-bench-tg-e1972c-off-run/Shard","ember-bench-tg-e1972c-off-run/System","ember-bench-tg-e1972c-stale-run/Shard","ember-bench-tg-e1972c-stale-run/System","ember-bench-tg-e1972c-probe/Probe"]}
+[2026-12-22T10:25:34.614Z]   destroy on:   deleted worker ember-bench-tg-e1972c-on-run
+[2026-12-22T10:25:34.614Z]   destroy on:   deleted registry catalog of bench-tg-e1972c-on/run (1 shard row)
+[2026-12-22T10:25:52.209Z]   destroy off:   deleted worker ember-bench-tg-e1972c-off-run
+[2026-12-22T10:25:52.209Z]   destroy off:   deleted registry catalog of bench-tg-e1972c-off/run (1 shard row)
+[2026-12-22T10:26:08.596Z]   destroy stale:   deleted worker ember-bench-tg-e1972c-stale-run
+[2026-12-22T10:26:08.596Z]   destroy stale:   deleted registry catalog of bench-tg-e1972c-stale/run (1 shard row)
+[2026-12-22T10:26:22.878Z] teardown verified by listing: no ember-bench-tg-e1972c-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}

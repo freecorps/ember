@@ -172,6 +172,9 @@ describe("GET /api/_ember/auth/status (#217)", () => {
     const claimsVersion = { cv: "2", cvAt: 1, cvW: 0, cv1: "1", cvAt1: 0, cvW1: 0, cv2: null, open: false, previousOpen: false };
     const refresh = { status: async () => ({ grantKey: "ok", wrappedUnder: 0, claimsVersion, sessions: 12, reconfirmRate: 0.5, beyondSupportedScale: false, extra: 1 }) };
     expect(await get({ ...auth, ...refresh })).toEqual({ status: 200, body: { ok: true, grantKey: "ok", wrappedUnder: 0, claimsVersion, sessions: 12, reconfirmRate: 0.5, beyondSupportedScale: false } });
+    // A transaction of the Auth object found saved halfway (#493).
+    const savedHalfway = { first: 1, last: 2, times: 2 };
+    expect((await get({ ...auth, status: async () => ({ grantKey: "ok", wrappedUnder: 0, savedHalfway }) })).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0, savedHalfway });
     // #217 Q12: the DO's effective /get-session state passes through when well-typed (what `ember deploy` compares).
     const gs = (getSession: unknown) => ({ status: async () => ({ grantKey: "ok", wrappedUnder: 0, getSession }) });
     expect((await get({ ...auth, ...gs({ on: false, why: "a plugin's init", extra: 1 }) })).body).toEqual({ ok: true, grantKey: "ok", wrappedUnder: 0, getSession: { on: false, why: "a plugin's init" } });

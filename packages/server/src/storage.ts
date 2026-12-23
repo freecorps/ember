@@ -1,6 +1,7 @@
 // Table storage: classic or compact (see the comment below). No imports from ddl.ts / external.ts (they use this).
 
 import { q, type SqlRow, type SqlValue } from "./driver.ts";
+import { EmberError } from "./errors.ts";
 import { idMicros } from "./ids.ts";
 
 /**
@@ -18,7 +19,7 @@ import { idMicros } from "./ids.ts";
 export type TableStorage = { compact: boolean; legacy: boolean; v3: boolean };
 export const CLASSIC_STORAGE: TableStorage = { compact: false, legacy: false, v3: false };
 /**
- * `_ember_meta.storage`, compared as numbers (engine.ts `storageAhead`). "2": every classic table that can be compact
+ * `_ember_meta.storage`, compared as numbers (`storageAhead`). "2": every classic table that can be compact
  * was converted (`migrate()` `compactTables`). "3": the same, and the shard has compact format 3 tables, written in the
  * transaction that creates the first one: a runtime that knows only "2" refuses the shard (`StorageFormatTooNew`)
  * instead of reading or writing a column that is not there. A shard that never had a format 3 table keeps "2", so
@@ -29,6 +30,26 @@ export const STORAGE_FORMAT_CONVERTED = "2";
 export const STORAGE_FORMAT_V3 = "3";
 /** The highest `_ember_meta.storage` this runtime reads. */
 export const STORAGE_FORMAT_SUPPORTED = STORAGE_FORMAT_V3;
+/**
+ * The storage marker was written by a newer runtime (a format greater than STORAGE_FORMAT_SUPPORTED, or one this
+ * runtime cannot read as a number): this runtime may misread the data, and converting would overwrite the marker.
+ * Compared as numbers.
+ */
+export function storageAhead(stored: string | undefined): boolean {
+  if (stored === undefined) return false;
+  const n = /^\d+$/.test(stored) ? Number(stored) : NaN;
+  return !(n <= Number(STORAGE_FORMAT_SUPPORTED));
+}
+
+export function storageTooNew(stored: string): EmberError {
+  return new EmberError(
+    "StorageFormatTooNew",
+    `This shard was written by a newer Ember runtime (storage format ${stored}; this runtime understands up to ${STORAGE_FORMAT_SUPPORTED}). ` +
+      `Nothing was changed: deploy the newer runtime again, or restore the shard to before that deploy (ember restore --to deploy:<version>).`,
+    { stored, supported: STORAGE_FORMAT_SUPPORTED },
+  );
+}
+
 /** The marker says the classic -> compact conversion is done (format 2 or 3). */
 export const storageConverted = (stored: string | undefined): boolean => stored === STORAGE_FORMAT_CONVERTED || stored === STORAGE_FORMAT_V3;
 
