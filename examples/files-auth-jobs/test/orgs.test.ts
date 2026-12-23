@@ -302,4 +302,24 @@ describe("organizations in the org shard", () => {
     expect((await rows(o, "auth:user")).map((r) => r.name)).toEqual(["Imported"]);
     expect(await auth().importAuthTables({ tables: { nope: [] } })).toMatchObject({ ok: false, error: expect.stringMatching(/unknown auth table/) });
   });
+
+  it("a live ctx.auth.user() waiting for the first copy answers once it is complete, also when its last page has no user", async () => {
+    const eve = await signUp("Eve");
+    const org = `first-copy-${Date.now()}`;
+    const stub = shard(org) as unknown as { mutation(shard: string, fn: string, args: unknown, identity: null, internal: boolean): Promise<{ ok: boolean }> };
+    const page = (snapshot: unknown) => stub.mutation(`org:${org}`, "_ember:replicaApply", { source: "auth", snapshot }, null, true);
+    const client = testClient({ auth: () => eve.jwt() });
+    const seen: Array<{ value?: unknown; error?: { code?: string } }> = [];
+    const stop = client.subscribe(api.orgs.myEmail, {}, { shard: `org:${org}` }, (s) => seen.push(s as never));
+    const last = () => seen.at(-1);
+    await expect.poll(() => last()?.error?.code).toBe("Unavailable");
+    // The copy arrives in two pages. The caller is in neither: their row never changes, the state does.
+    const user = { name: "Ana", email: "ana@example.test", emailVerified: true, createdAt: 1, updatedAt: 1 };
+    expect(await page({ id: "s1", first: true, rows: [{ table: "auth:user", id: "ana", doc: user }] })).toMatchObject({ ok: true });
+    await expect.poll(() => last()?.error?.code).toBe("Unavailable");
+    expect(await page({ id: "s1", rows: [{ table: "auth:organization", id: org, doc: { name: "Acme", slug: org, createdAt: 1 } }], end: { cut: 1 } })).toMatchObject({ ok: true });
+    await expect.poll(() => [last()?.error?.code, last()?.value]).toEqual([undefined, null]);
+    stop();
+    client.close();
+  });
 });

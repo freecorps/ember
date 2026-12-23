@@ -61,6 +61,38 @@ export const write = mutation({
   },
 });
 
+// One name, another type per variant: the document narrows, writes take the variant's own type, and an index bound is
+// any of them.
+const values = defineSchema({
+  tables: {
+    values: defineTable(v.union(v.object({ kind: v.literal("text"), value: v.string() }), v.object({ kind: v.literal("number"), value: v.number() }))).index("by_value", ["value"]),
+  },
+});
+type VM = DataModelFromSchema<typeof values>;
+declare const valueQuery: QueryBuilder<VM, "public">;
+declare const valueMutation: MutationBuilder<VM, "public">;
+
+export const readValue = valueQuery({
+  handler: (ctx) => {
+    ctx.db.query("values").withIndex("by_value", (q) => q.eq("value", "7")).collect();
+    ctx.db.query("values").withIndex("by_value", (q) => q.eq("value", 7)).collect();
+    // @ts-expect-error no variant has a boolean
+    ctx.db.query("values").withIndex("by_value", (q) => q.eq("value", true)).collect();
+    const d = ctx.db.query("values").first();
+    assert<Equal<NonNullable<typeof d>["value"], string | number>>();
+    return d?.kind === "text" ? d.value.length : (d?.value ?? 0).toFixed();
+  },
+});
+
+export const writeValue = valueMutation({
+  handler: (ctx) => {
+    ctx.db.insert("values", { kind: "text", value: "7" });
+    ctx.db.insert("values", { kind: "number", value: 7 });
+    // @ts-expect-error the other variant's type
+    ctx.db.insert("values", { kind: "text", value: 7 });
+  },
+});
+
 // Only an object or a union of objects is a table (each refused at runtime too, schema.ts `defineTable`): types only,
 // never called.
 export function onlyObjectTables() {

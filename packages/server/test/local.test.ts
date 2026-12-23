@@ -12,8 +12,10 @@ import {
   localReadSetMatches,
   localSchema,
   mutationGeneric,
+  overlayReader,
   prepareLocalDatabase,
   queryGeneric,
+  runLocalMutation,
   runLocalQuery,
   sqlLocalReader,
   sqlReplicaWriter,
@@ -139,7 +141,11 @@ describe("local query execution", () => {
     const agg = q((ctx) => (ctx.db as any).aggregate("messages", "x"));
     const sql = q((ctx) => (ctx.db as any).sql`SELECT 1`);
     const files = q((ctx) => ctx.storage.getUrl("x" as any));
-    for (const fn of [agg, sql, files]) expect(() => runLocalQuery(fn, {}, { schema, reader })).toThrow(expect.objectContaining({ code: "OfflineUnsupported" }));
+    // Better Auth's users are not on the device: signed out would be the wrong answer.
+    const user = q((ctx) => ctx.auth.user());
+    const rename = mutationGeneric({ args: {}, handler: (ctx) => ctx.auth.user()?._id ?? null });
+    expect(() => runLocalMutation(rename, {}, { schema, reader: overlayReader(reader, schema), identity: { subject: "ada" } })).toThrow(expect.objectContaining({ code: "OfflineUnsupported" }));
+    for (const fn of [agg, sql, files, user]) expect(() => runLocalQuery(fn, {}, { schema, reader, identity: { subject: "ada" } })).toThrow(expect.objectContaining({ code: "OfflineUnsupported" }));
     expect(() => runLocalQuery(queries.byChannel, {}, { schema, reader })).toThrow(expect.objectContaining({ code: "ValidationError" }));
     expect(() => localQueryRegistry({ m: { send: mutationGeneric({ handler: () => null }) } })).toThrow(/only query/);
     expect([...localQueryRegistry({ messages: { list: queries.byChannel } }).keys()]).toEqual(["messages:list"]);

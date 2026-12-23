@@ -6,6 +6,8 @@ import {
   createMatchIndex,
   errorInfo,
   kindReceivesReplicated,
+  readReplicaStatus,
+  replicaTablesOf,
   replicatedGroupOf,
   replicatedGroups,
   replicatedTargets,
@@ -4922,6 +4924,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       toRun.push(i);
     }
 
+    const copying = this.replicasPending(batch);
     let changes: RowChange[] = [];
     /** Per executed item: rows (the batch's counters split evenly: one transaction) and result size. */
     let perItem: Array<{ rowsRead: number; rowsWritten: number; bytesOut?: () => number; error: { code: string } | null; usage?: Usage | undefined }> = [];
@@ -5069,6 +5072,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       l.push(o.mid);
     }
     this.publish(this.version, changes, mids);
+    if (copying.length) this.replicasReady(copying);
     if (this.touchesExternal(changes)) this.kickOutbox();
     // A batch that failed whole rolled its arm back too: the first one after a wake arms all the same.
     if (this.lastArmed === undefined && toRun.length) this.armAlarm();
@@ -5245,7 +5249,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const ids = [...this.changedJobs];
     this.changedJobs.clear();
     if (!ids.length || (!this.queries.size && !this.gates.size)) return;
-    const changes = ids.map((id) => ({ table: JOBS_TABLE, id, before: { _id: id }, after: { _id: id } }) as unknown as RowChange);
+    this.rerunWithoutCommit(ids.map((id) => ({ table: JOBS_TABLE, id, before: { _id: id }, after: { _id: id } }) as unknown as RowChange));
+  }
+
+  /** Re-runs what read something that moved with no row change of its own: `changes` stand for it, at the same version. */
+  private rerunWithoutCommit(changes: RowChange[]): void {
     const { exact } = this.index.match(changes);
     if (!exact.size) return;
     this.memoGen++;
@@ -5261,6 +5269,42 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
     }
     this.rerun(stale, this.version, undefined, true, gates);
+  }
+
+  /** Replica sources whose copy this shard has seen complete (`replicaStatus` `ready`): no read per delivery after that. */
+  private readonly readyReplicas = new Set<string>();
+
+  /**
+   * The sources whose copy a batch may complete: one that is not complete here yet, and one a resync delivers a page of.
+   * The latter whatever its state is now: a batch may hold the first page and the last, and so leave it as complete as
+   * it was, with other rows, `seq` and `updatedAt`. Empty with no live query to tell (`replicasReady`).
+   */
+  private replicasPending(batch: readonly Pending[]): string[] {
+    const sources = new Set<string>();
+    const resynced = new Set<string>();
+    for (const it of batch) {
+      if (it.fn !== REPLICA_APPLY_FN) continue;
+      const { source, snapshot } = it.args as { source?: unknown; snapshot?: unknown };
+      if (typeof source !== "string") continue;
+      sources.add(source);
+      if (snapshot) resynced.add(source);
+    }
+    for (const source of resynced) this.readyReplicas.delete(source);
+    if (!sources.size || (!this.queries.size && !this.gates.size)) return [];
+    return [...sources].filter((s) => resynced.has(s) || (!this.readyReplicas.has(s) && !this.replicaReady(s)));
+  }
+  private replicaReady(source: string): boolean {
+    if (readReplicaStatus((sql, ...params) => this.driver.exec(sql, ...params).rows, source).state !== "ready") return false;
+    this.readyReplicas.add(source);
+    return true;
+  }
+  /**
+   * After the batch: a copy that is complete now changes what `ctx.db.replicaStatus` and `ctx.auth.user()` answer, also
+   * for a query none of whose rows came with the delivery that completed it (its last page, or an empty copy).
+   */
+  private replicasReady(pending: readonly string[]): void {
+    const tables = new Set(pending.filter((s) => this.replicaReady(s)).flatMap((s) => replicaTablesOf(this.cfg.schema.manifest, s)));
+    if (tables.size) this.rerunWithoutCommit([...tables].map((table) => ({ table, id: "", before: { _id: "", _creationTime: 0 }, after: { _id: "", _creationTime: 0 } }) as unknown as RowChange));
   }
 
   /** Every subsystem is read again on the next arm (an alarm turn, an outbox flush, a restore, a boot). */
