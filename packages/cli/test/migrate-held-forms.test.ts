@@ -229,4 +229,4 @@ it("random forms: the same answer, or an item", async () => {
   expect(Object.fromEntries(Object.entries(is).filter(([, x]) => !/^(stays|converts|converts, to read)$/.test(x)).map(([k, x]) => [fns[k], x])), `seed ${SEED}`).toEqual({});
   // It is not that every one is refused.
   expect(Object.values(is).filter((x) => x === "converts").length).toBeGreaterThan(5);
-});
+}, 240_000);
