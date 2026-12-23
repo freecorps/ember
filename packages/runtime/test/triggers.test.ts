@@ -76,3 +76,52 @@ describe("triggers", () => {
     expect((await stub.inspect()).stats).toMatchObject({ batches: 1 });
   });
 });
+
+// contracts.md "Transaction state": every path that runs a mutation flushes its state, in the mutation's own commit.
+describe("transaction state (defineTxnState)", () => {
+  const log = (shard: string) => tally(shard, "txn-log");
+
+  it("is flushed in the client's mutation: subscribers get its rows in the same push, and a replay flushes nothing", async () => {
+    const shard = "txn:client";
+    const c = await connect(shard);
+    await hello(c);
+    c.send({ t: "sub", qid: "own", fn: "tallies:get", args: { key: "txn:1" } });
+    c.send({ t: "sub", qid: "log", fn: "tallies:get", args: { key: "txn-log" } });
+    for (const qid of ["own", "log"]) await c.waitFor(is("snap", (m) => m.qid === qid));
+    const send = () => c.send({ t: "mut", mid: "m1", fn: "tallies:addAll", args: { keys: ["txn:1", "txn:2"] } });
+    send();
+    const p = await c.waitFor<Patch>(is("patch"));
+    expect(p.changes.map((x) => [x.qid, x.value]).sort()).toEqual([["log", ["txn:1,txn:2"]], ["own", ["insert"]]]);
+    const acks = () => c.frames.filter(is("mres", (m) => m.mid === "m1" && m.ok)).length;
+    await until(async () => acks(), (n) => n === 1);
+    send();
+    await until(async () => acks(), (n) => n === 2);
+    expect(await log(shard)).toEqual(["txn:1,txn:2"]);
+    c.close();
+  });
+
+  it("is flushed for jobs, an action's runMutation and the dashboard's edits", async () => {
+    const shard = "txn:paths";
+    expect((await api("mutation", { fn: "tallies:addLater", args: { key: "txn:job" }, shard })).body.ok).toBe(true);
+    expect(await until(() => log(shard), (x) => x.length === 1)).toEqual(["txn:job"]);
+    await SELF.fetch("http://ember/api/action", { method: "POST", body: JSON.stringify({ fn: "tallies:addFromAction", args: { key: "txn:act" }, shard }) });
+    expect((await admin("data/insert", { shard, table: "tallied", doc: { key: "txn:dash" } })).status).toBe(200);
+    expect(await log(shard)).toEqual(["txn:job", "txn:act", "txn:dash"]);
+    expect((await admin("data/insert", { shard, table: "tallied", doc: { key: "txn:bad" } })).status).toBeGreaterThanOrEqual(400);
+    expect(await log(shard)).toEqual(["txn:job", "txn:act", "txn:dash"]);
+  });
+
+  it("is each mutation's own in a group commit; a flush that throws fails its item alone, rows and all", async () => {
+    const shard = "txn:batch";
+    const stub = shardStub(shard);
+    await stub.warm(shard);
+    const outcomes = await runInDurableObject(stub, (instance: Shard) =>
+      Promise.all(["txn:1", "txn:2", "txn:bad", "txn:3"].map((key) => instance.mutation(shard, "tallies:add", { key }, null))),
+    );
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true, false, true]);
+    expect(outcomes[2]).toMatchObject({ error: { message: expect.stringContaining("flush refused") } });
+    expect((await stub.inspect()).stats).toMatchObject({ batches: 1 });
+    expect(await log(shard)).toEqual(["txn:1", "txn:2", "txn:3"]);
+    expect(await tally(shard, "txn:bad")).toEqual([]);
+  });
+});

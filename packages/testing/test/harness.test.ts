@@ -11,6 +11,7 @@ import {
   defineShard,
   defineTable,
   defineTriggers,
+  defineTxnState,
   httpAction,
   httpRouter,
   internalMutationGeneric as internalMutation,
@@ -589,6 +590,57 @@ describe("emberTest({ env }) and the module-level env", () => {
     expect(active()).toBeUndefined();
     outer.close();
     expect(active()).toBeUndefined();
+  });
+});
+
+describe("transaction state (defineTxnState)", () => {
+  it("is flushed by mutations, t.run and each write of an async t.run", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }), index: defineTable({ titles: v.string() }) } });
+    const added = defineTxnState("added", { create: () => [] as string[], flush: (ctx, xs) => void ctx.db.insert("index", { titles: xs.join() }) });
+    const triggers = defineTriggers({ books: (ctx, c) => void ctx.txn.get(added).push(String(c.newDoc?.title)) });
+    const add = mutation({ args: { titles: v.array(v.string()) }, handler: (ctx, { titles }) => { for (const title of titles) ctx.db.insert("books", { title }); } });
+    const t = emberTest({ schema, modules: { books: { add } }, triggers });
+    const index = () => t.run((ctx) => ctx.db.query("index").collect().map((d) => d.titles));
+    await t.mutation(unsafeRef<"mutation">("books:add"), { titles: ["a", "b"] });
+    await t.run((ctx) => { ctx.db.insert("books", { title: "c" }); });
+    expect(await index()).toEqual(["a,b", "c"]);
+    await t.run(async (ctx) => {
+      ctx.db.insert("books", { title: "d" });
+      ctx.db.insert("books", { title: "e" });
+      await Promise.resolve();
+      ctx.db.insert("books", { title: "f" });
+      ctx.db.insert("books", { title: "g" });
+      expect(() => ctx.txn.get(added)).toThrow(expect.objectContaining({ code: "TxnStateFlushed" }));
+    });
+    expect(await index()).toEqual(["a,b", "c", "d,e", "f", "g"]);
+    t.close();
+  });
+
+  it("fails an async t.run whose flush throws: nothing of it is written, before its first await or after", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }), notes: defineTable({ text: v.string() }) } });
+    const strict = defineTxnState("strict", { create: () => ({}), flush: () => { throw new Error("cannot index"); } });
+    const t = emberTest({ schema, modules: {}, triggers: defineTriggers({ books: (ctx) => void ctx.txn.get(strict) }) });
+    const unhandled: unknown[] = [];
+    const on = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", on);
+    let after: unknown;
+    try {
+      await expect(
+        t.run(async (ctx) => {
+          ctx.db.insert("books", { title: "a" });
+          await Promise.resolve();
+          try { ctx.db.insert("notes", { text: "kept?" }); } catch (e) { after = e; }
+          throw new Error("later");
+        }),
+      ).rejects.toThrow("cannot index");
+      await new Promise((r) => setTimeout(r, 5));
+    } finally {
+      process.off("unhandledRejection", on);
+    }
+    expect(after).toMatchObject({ code: "AsyncHandler" });
+    expect(unhandled).toEqual([]);
+    expect(await t.run((ctx) => [...ctx.db.query("books").collect(), ...ctx.db.query("notes").collect()])).toEqual([]);
+    t.close();
   });
 });
 
