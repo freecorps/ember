@@ -13,8 +13,9 @@ import { errors } from "./errors";
 
 const DAY = 24 * 60 * 60_000;
 /**
- * How long we give a new member to appear in `auth:member`. A guess, not a promise: it usually takes well under a second,
- * but somebody who joins with a second link while the replica is further behind than this gets a second member row.
+ * How long we give a new member to appear in `auth:member`. A guess, not a promise: it usually takes well under a second.
+ * Somebody who joins with a second link while the replica is further behind than this uses that link up for nothing. They
+ * never get a second member row: the command answers `Conflict` when the organization has them already.
  */
 const JOINING_MS = 60_000;
 
