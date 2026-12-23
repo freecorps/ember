@@ -8,11 +8,10 @@
 //     `guarded` (packages/server/src/turn-guard.ts), which open and close the guard;
 //   - a write through a storage's `.sql.exec` outside those files: a write that goes around the driver neither opens the
 //     guard nor is counted. Only one literal `SELECT` passes, and the `SqlStorage` itself is handed to the readers of
-//     SQL_READERS alone (an alias or a parameter would hide what runs on it). A storage is known by its name (`storage`),
-//     by its type (a variable, parameter or field whose written type names `DurableObjectStorage`), or as an alias of one
-//     (`const s = this.ctx.storage`), in the whole file. Not followed, since only names and written types are read: a
-//     storage from a function's return value, one assigned after its declaration, one typed by an alias or an interface of
-//     another name, and `any`.
+//     SQL_READERS alone (an alias or a parameter would hide what runs on it). A storage is known by its name (`storage`), by
+//     its written type (`DurableObjectStorage`), or as another name of one (`const s = this.ctx.storage`), in the whole
+//     file. Not followed: a storage from a function's return value, one typed by an alias or an interface of another
+//     name, and `any`.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import ts from "typescript";
@@ -39,31 +38,30 @@ const PRAGMA = /\b(?:defer_)?foreign_keys\b/i;
 /** A file that matches none of these cannot break a rule. `\\u` and `\\x` keep files with escaped names. */
 export const MENTIONS = /transactionSync|foreign_keys|storage\b[\s\S]*\bsql\b|\bsql\b[\s\S]*storage\b|\\[ux]/i;
 
-const STORAGE = /^#?storage$/;
-/** The object of an access is a storage: `storage`, `ctx.storage`, `this.#storage`, or a name of `more`. */
-const isStorage = (e: ts.Expression, more: ReadonlySet<string>): boolean => {
-  if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) return isStorage(e.expression, more);
+/** The object of an access is a storage: `storage`, `ctx.storage`, `this.#storage`, or a name the file gives to one (`storageNames`). */
+const isStorage = (e: ts.Expression, names: ReadonlySet<string>): boolean => {
+  if (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e)) return isStorage(e.expression, names);
+  if (ts.isConditionalExpression(e)) return isStorage(e.whenTrue, names) || isStorage(e.whenFalse, names);
+  if (ts.isBinaryExpression(e) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(e.operatorToken.kind)) return isStorage(e.left, names) || isStorage(e.right, names);
   const name = ts.isPropertyAccessExpression(e) ? e.name.text : ts.isIdentifier(e) ? e.text : ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression) ? e.argumentExpression.text : "";
-  return STORAGE.test(name) || more.has(name);
+  return /^#?storage$/.test(name) || names.has(name);
 };
-type Declared = ts.VariableDeclaration | ts.ParameterDeclaration | ts.PropertyDeclaration;
-const isDeclared = (n: ts.Node): n is Declared => ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isPropertyDeclaration(n);
-/** Its written type is a storage (`| undefined`, `Pick<…>` too), or it starts as one. */
-const holdsStorage = (d: Declared, more: ReadonlySet<string>): boolean =>
-  (d.type !== undefined && !ts.isFunctionTypeNode(d.type) && !ts.isTypeLiteralNode(d.type) && /\bDurableObjectStorage\b(?!\[)/.test(d.type.getText())) || (d.initializer !== undefined && isStorage(d.initializer, more));
-const keyOf = (e: ts.BindingElement): string => ((e.propertyName ?? e.name) as ts.Node).getText().replace(/^["']|["']$/g, "");
-
-/** The names that hold a storage in this file, other than `storage`: aliases of aliases too. */
+/** The other names one file has for a storage: `const st = ctx.storage`, `const { storage: st } = ctx`, `this.st = ctx.storage`, `(st: DurableObjectStorage)`. By name, in the whole file. */
 function storageNames(sf: ts.SourceFile): Set<string> {
   const names = new Set<string>();
-  for (let size = -1; size !== names.size; ) {
-    size = names.size;
-    const visit = (n: ts.Node): void => {
-      if (isDeclared(n) && !ts.isObjectBindingPattern(n.name) && !ts.isArrayBindingPattern(n.name) && holdsStorage(n, names)) names.add(n.name.getText(sf));
-      // `const { storage: s } = ctx`
-      if (ts.isBindingElement(n) && ts.isIdentifier(n.name) && STORAGE.test(keyOf(n))) names.add(n.name.text);
-      ts.forEachChild(n, visit);
-    };
+  const add = (n: ts.Node): void => {
+    if (ts.isIdentifier(n) || ts.isPrivateIdentifier(n)) names.add(n.text);
+    else if (ts.isPropertyAccessExpression(n)) names.add(n.name.text);
+  };
+  const visit = (node: ts.Node): void => {
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) && ((node.type && /\bDurableObjectStorage\b/.test(node.type.getText(sf))) || ("initializer" in node && node.initializer && isStorage(node.initializer as ts.Expression, names)))) add(node.name);
+    if (ts.isBindingElement(node) && node.propertyName && /^["']?storage["']?$/.test(node.propertyName.getText(sf))) add(node.name);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && isStorage(node.right, names)) add(node.left);
+    ts.forEachChild(node, visit);
+  };
+  // Again while a pass finds more: a name given to a name.
+  for (let n = -1; n < names.size; ) {
+    n = names.size;
     visit(sf);
   }
   return names;
@@ -71,7 +69,10 @@ function storageNames(sf: ts.SourceFile): Set<string> {
 /** The elements that take a storage's `sql` out: `{ sql }` of a storage, `{ storage: { sql } }` of anything. */
 function sqlTaken(p: ts.BindingName, ofStorage: boolean): ts.BindingElement[] {
   if (!ts.isObjectBindingPattern(p)) return [];
-  return p.elements.flatMap((e) => (ofStorage && keyOf(e) === "sql" ? [e] : sqlTaken(e.name, STORAGE.test(keyOf(e)))));
+  return p.elements.flatMap((e) => {
+    const key = (e.propertyName ?? e.name).getText().replace(/^["']|["']$/g, "");
+    return ofStorage && key === "sql" ? [e] : sqlTaken(e.name, key === "storage");
+  });
 }
 /** What the storage's `sql` at `node` is used for: null when it cannot write. */
 function directSql(node: ts.Node): string | null {
@@ -108,7 +109,7 @@ export function scanFile(path: string, text: string): { raw: number[]; direct: A
       const what = directSql(node);
       if (what) direct.push({ line: line(node), what });
     }
-    if (isDeclared(node) && ts.isObjectBindingPattern(node.name)) for (const e of sqlTaken(node.name, holdsStorage(node, names))) direct.push({ line: line(e), what: "hands the storage's SQL out" });
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node)) && ts.isObjectBindingPattern(node.name)) for (const e of sqlTaken(node.name, (node.type !== undefined && /\bDurableObjectStorage\b/.test(node.type.getText(sf))) || (node.initializer !== undefined && isStorage(node.initializer, names)))) direct.push({ line: line(e), what: "hands the storage's SQL out" });
     if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
       // `s["transactionSync"]`; the name in a type (`Pick<…, "transactionSync">`) calls nothing.
       if (node.text === "transactionSync" && !ts.isLiteralTypeNode(node.parent)) raw.push(line(node));

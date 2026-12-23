@@ -276,7 +276,7 @@ cut transaction then commits (checked on Miniflare). No package uses either toda
 reads 0, and a lint like `lint:singletons` rejects both pragmas, any raw `transactionSync` outside the helpers, and a write on
 a storage's own `sql`. Its list holds only the helpers' own calls and the witness's, whose caller brings its own SQLite. It reads names
 and written types, file by file: `storage`, anything typed `DurableObjectStorage`, their aliases, and `sql` taken out of them. It does
-not follow a storage returned by a function, assigned after its declaration, typed by an alias or an interface of another name, or `any`.
+not follow a storage returned by a function, typed by an alias or an interface of another name, or `any`.
 
 **What the developer sees.** Nothing of the mutation is saved and the shard restarts. HTTP and RPC callers get an error. A WebSocket
 client gets none: it reconnects and sends the mutation again, so one that always exceeds the limit fails again each time. The
