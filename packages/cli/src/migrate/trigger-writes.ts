@@ -772,14 +772,15 @@ function follow(a: Analysis, watch: Watch): void {
     if (runsWhat(n.expression)) for (const x of n.arguments ?? []) given(x, n);
   };
   /** The functions of the app in it, each that may take a `ctx`. */
-  const given = (e: ts.Expression, at: ts.CallExpression | ts.NewExpression, depth = 0): void => {
+  const given = (e: ts.Expression, at: ts.CallExpression | ts.NewExpression, depth = 0, told = new Set<ts.Node>()): void => {
     const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
-    const to = (y: ts.Expression) => given(y, at, depth + 1);
+    const to = (y: ts.Expression) => given(y, at, depth + 1, told);
+    const by = `a function given to \`${ts.isNewExpression(at) ? "new " : ""}${norm(at.expression, 60)}\` (${a.where(at)})`;
     const run = (fn: FnNode): void => {
       if (followed.has(fn)) return;
       followed.add(fn);
       const ps = paramsOf(fn).filter((p) => mayBeCtx(p));
-      if (ps.length) start(fn, at, false, none, 0, (ctx) => ctx, undefined, paramsOf(fn).map((p) => ps.includes(p)), `a function given to \`${ts.isNewExpression(at) ? "new " : ""}${norm(at.expression, 60)}\` (${a.where(at)})`);
+      if (ps.length) start(fn, at, false, none, 0, (ctx) => ctx, undefined, paramsOf(fn).map((p) => ps.includes(p)), by);
     };
     if (depth > 8) return;
     if (ts.isObjectLiteralExpression(x)) {
@@ -790,9 +791,19 @@ function follow(a: Analysis, watch: Watch): void {
     } else if (ts.isArrayLiteralExpression(x)) x.elements.forEach(to);
     else {
       const fn = a.functionOf(x);
-      const init = !fn && ts.isIdentifier(x) ? a.constInit(x) : undefined;
+      const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
       if (fn) run(fn);
-      else if (init) to(init);
+      if (d && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && a.files.has(d.getSourceFile().fileName)) {
+        if (told.has(d)) return;
+        told.add(d);
+        if (!fn && d.initializer) to(d.initializer);
+        // (`let options; options = { … }`, `options.onComplete = …`)
+        for (const r of a.references.of(d)) {
+          let left = outerOf(r);
+          while ((ts.isPropertyAccessExpression(left.parent) || ts.isElementAccessExpression(left.parent)) && left.parent.expression === left) left = outerOf(left.parent);
+          if (ts.isBinaryExpression(left.parent) && left.parent.left === left && ASSIGNS.has(left.parent.operatorToken.kind)) to(left.parent.right);
+        }
+      } else if (!fn && packaged.mayTake(x)) watch.lost?.(by, none, true);
     }
   };
   /** Whether what a package gives a parameter may be a `ctx`, or have one, by its type. */

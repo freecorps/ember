@@ -194,9 +194,61 @@ export class Packaged {
       if (ts.isClassLike(d)) return true;
       if (ts.isFunctionLike(d)) return !this.blind.is(d);
       if (ts.isVariableDeclaration(d) && d.initializer && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && ts.isIdentifier(d.name)) return to(d.initializer);
+      if (ts.isVariableDeclaration(d) && d.initializer && ts.isIdentifier(d.name) && to(d.initializer)) return true;
     }
     const t = this.a.checker.getTypeAtLocation(x);
-    return !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || hasOwnFn(this.a, t, this.blind);
+    return !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || hasOwnFn(this.a, t, this.blind) || this.mayTake(x);
+  }
+  /**
+   * Whether a value that the app made, and that is not seen here, may have a function that takes more than data, by a type that a package
+   * declares: `let options: HookOptions`, `(options: HookOptions) => onEvent(options)`. (Of an `any`, by what is asked for in its place.)
+   */
+  mayTake(e: ts.Expression): boolean {
+    const { checker } = this.a;
+    const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
+    if (!this.isOfApp(x)) return false;
+    const symbol = ts.isIdentifier(x) ? this.a.symbolOf(x) : undefined;
+    const types = [checker.getTypeAtLocation(x), ...(symbol ? [checker.getTypeOfSymbol(symbol)] : [])];
+    const asked = types[0]!.flags & ts.TypeFlags.Any ? checker.getContextualType(x) : undefined;
+    return [...types, ...(asked ? [asked] : [])].some((t) => this.takes(t));
+  }
+  /** Whether a value is not one that a package, the language or Convex made: `new Limiter()`, `limiter.options`, `components.limiter`. */
+  private isOfApp(e: ts.Expression, depth = 0): boolean {
+    const x = skipOuter(e);
+    if (depth > DEEP) return true;
+    if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isAwaitExpression(x)) return this.isOfApp(x.expression, depth + 1);
+    if (!ts.isIdentifier(x)) return true;
+    const d = this.a.declOf(x);
+    if (!d || this.isOutside(d)) return false;
+    const init = this.a.constInit(x);
+    return !init || this.isOfApp(init, depth + 1);
+  }
+  private readonly taking = new Map<ts.Type, boolean>();
+  private takes(t: ts.Type, depth = 0): boolean {
+    const { checker } = this.a;
+    const hit = this.taking.get(t);
+    if (hit !== undefined || depth > 3) return hit ?? false;
+    const isKnown = (d: ts.Declaration) => /\/node_modules\/convex\/|\/_generated\//.test(d.getSourceFile().fileName) || this.a.program.isSourceFileDefaultLibrary(d.getSourceFile());
+    const isAny = (of: ts.Type): boolean => {
+      if (of.isUnionOrIntersection()) return of.types.some((u) => this.takes(u, depth));
+      if (of.flags & ts.TypeFlags.TypeParameter) return this.takes(checker.getBaseConstraintOfType(of) ?? of, depth + 1);
+      if (!(of.flags & ts.TypeFlags.Object)) return false;
+      if (checker.isArrayType(of) || checker.isTupleType(of)) return checker.getTypeArguments(of as ts.TypeReference).some((u) => this.takes(u, depth + 1));
+      // (An object of a class has its methods, and a `ctx` its own.)
+      if (of.symbol && of.symbol.flags & ts.SymbolFlags.Class && of.symbol.declarations?.some((d) => this.isOutside(d))) return false;
+      const members = of.getProperties();
+      if (members.some((m) => MEMBERS.includes(m.name))) return false;
+      const isTaking = ({ declaration: d, parameters }: ts.Signature) => !!d && !isKnown(d) && parameters.some((p) => !isDataType(this.a, checker.getTypeOfSymbol(p)));
+      if ([...of.getCallSignatures(), ...of.getConstructSignatures()].some(isTaking)) return true;
+      const inside = members.filter((m) => !m.declarations?.some(isKnown)).map((m) => checker.getTypeOfSymbol(m));
+      return [...inside, ...checker.getIndexInfosOfType(of).map((i) => i.type)].some((u) => this.takes(u, depth + 1));
+    };
+    this.taking.set(t, false);
+    const out = isAny(t);
+    // (A "no" from deep inside is of no other place.)
+    if (out || !depth) this.taking.set(t, out);
+    else this.taking.delete(t);
+    return out;
   }
 
   private registered: { packages: ReadonlySet<string>; names: ReadonlySet<ts.Node> } | undefined;

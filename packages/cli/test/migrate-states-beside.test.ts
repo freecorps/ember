@@ -83,6 +83,11 @@ describe("a builder that is not called by its name", () => {
     ["with a handler that something after it has", `const base: any = { handler: async (ctx: any) => { put(ctx); return 1; } };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: async () => 1, ...base });`, READ],
     ["with a handler that is set again", `let run2 = async (_: any): Promise<number> => 1;\nrun2 = async (ctx: any) => { put(ctx); return 1; };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: run2 });`, READ],
     ["a function that a package runs", `export const pool = new Pool({}, { onComplete: async (ctx: any, _job) => { put(ctx); } });`, "a function given to `new Pool`", "", "Pool"],
+    ["the same, in a `let`", `let options: PoolOptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
+    ["in a `let` of any type", `let options: any = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool"],
+    ["in a `let` that gets it later", `let options: PoolOptions;\noptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
+    ["put in a constant later", `const options: any = {};\noptions.onComplete = (ctx: any) => { put(ctx); };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool"],
+    ["in a parameter", `const make = (options: PoolOptions) => new Pool({}, options);\nexport const pool = make({ onComplete: (ctx: any) => { put(ctx); } });`, "a function given to `new Pool`, whose `ctx` goes where it is not followed", "", "Pool, type PoolOptions"],
   ])("%s", async (_, more, names, pre, from, files) => {
     const said = await named(more, "", from, files, pre);
     // (`one of two` is a use of each.)
