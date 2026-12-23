@@ -792,7 +792,7 @@ export class Analysis {
       if (caller) {
         // Queries and mutations get a copy of it, or the builder is one that refuses.
         const p = fn.parameters[0];
-        const copy = p && !this.actionMiddlewares.has(fn) && !this.candidates.has(fn) && !this.insideAction(fn) && this.hooksOf(fn).every((h) => isInside(h, fn)) ? this.twinShape(fn, p, false) : "";
+        const copy = p && !this.actionMiddlewares.has(fn) && !this.candidates.has(fn) && !this.insideAction(fn) && this.hooksOf(fn).every((h) => isInside(h, fn)) ? this.twinShape(fn, p, this.takesAction(fn)) : "";
         if (typeof copy !== "string") {
           this.add(fn, kind, "helper", this.nameOf(fn)).mixed = { ...copy, caller };
           this.bind(p!.name, ["ctx"]);
@@ -914,7 +914,7 @@ export class Analysis {
    * replace (a local name, a named import, `ns.f`). The shape, or why not.
    */
   private twinShape(fn: FnNode, p: ts.ParameterDeclaration, narrows = true): NonNullable<Candidate["mixed"]> | string {
-    if (this.candidates.has(fn)) return "it is also a query/mutation helper";
+    if (this.candidates.has(fn)) return "another of its parameters is a ctx too";
     const name = this.declName(fn);
     let stmt: ts.Statement | undefined;
     if (name && ts.isFunctionDeclaration(fn) && ts.isSourceFile(fn.parent)) stmt = fn;
@@ -1052,6 +1052,9 @@ export class Analysis {
       if (!t) continue;
       const hasAction = t.kinds.has("action");
       if (hasAction && t.kinds.size > 1) {
+        // (That of a builder, a handler or a trigger is one already: it has a copy, becomes synchronous, or says why not.)
+        const own = this.candidates.get(fn);
+        if (own && p === (own.mixed?.param ?? fn.parameters[0])) continue;
         const twin = this.twinShape(fn, p);
         if (typeof twin === "string") {
           this.find(p, "manual", "mixed-ctx", `${this.nameOf(fn)} takes both a query/mutation ctx and an ActionCtx: in Ember the first is synchronous and the second is not, and no synchronous copy can be made (${twin}); split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);

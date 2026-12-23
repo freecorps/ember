@@ -367,6 +367,24 @@ export const copiedQueryFn = copiedQuery({ args: { id: v.id("docs") }, handler: 
     for (const f of ["copiedQueryFn", "copiedAct"]) expect(out[f]!.converted, f).toEqual(out[f]!.original);
   }, 60_000);
 
+  // One whose type names both kinds of ctx, given to a builder by its name.
+  const BOTH = (body = "") => `async function need(ctx: QueryCtx | ActionCtx) { ${body}const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { ctx: {}, args: {} }; }\n`;
+  const TAKES = { customCtx: "customCtx(need)", object: "{ args: {}, input: need }", customCtxAndArgs: "customCtxAndArgs({ args: {}, input: need })" };
+  it.each(Object.entries(TAKES))("a function of both kinds of ctx, given by its name (%s): converted, with no item to split it", async (name, how) => {
+    const uses = `export const base = customQuery(query, ${how});\nexport const q = base({ args: { id: v.id("docs") }, handler: ${READ} } as any);\n`;
+    const act = `export const act = action({ args: { id: v.id("docs") }, handler: async (ctx) => { await need(ctx); return "secret"; } });\n`;
+    for (const shared of [true, false]) {
+      const a = await app(`both-${name}-${shared}`, `${HEAD}${BOTH()}${shared ? act : ""}${uses}`);
+      const out = await compare(a, [{ fn: "q", kind: "query" }, ...(shared ? [{ fn: "act", kind: "action" } as const] : [])]);
+      for (const [fn, x] of Object.entries(out)) expect([fn, x.converted]).toEqual([fn, x.original]);
+      expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+      expect(a.text.includes("function needSync(ctx: QueryCtx)")).toBe(shared);
+    }
+    // One that looks at its ctx gets no copy: the item says that, and the builder refuses.
+    const { r } = await app(`both-${name}-looks`, `${HEAD}${BOTH(`if ("runAction" in ctx) console.log("an action"); `)}${act}${uses}`, {}, true);
+    expect(r.findings.filter((f) => f.severity === "manual" || f.code === "sync-twin").map((f) => [f.code, /inspects its ctx/.test(f.message)])).toEqual([["mixed-ctx", true], ["custom-builder", false]]);
+  }, 60_000);
+
   // The same, where nothing says that the function is an action's (B5): whoever calls the helper there is not known.
   it("actions keep it however they are made, and however it is named", async () => {
     const CHECK = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject };`;

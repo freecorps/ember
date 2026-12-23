@@ -56,6 +56,10 @@ export async function app(name: string, b: string, files: Record<string, string>
   // The index of who calls what misses nothing that TypeScript's own finds, in any app here.
   expect(missedReferences(join(dir, "convex")).missed, `${name}: references the index misses`).toEqual([]);
   const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
+  // No item says that no copy can be made of a function that got one.
+  const said = (code: string, what: RegExp) => r.findings.filter((f) => f.code === code && what.test(f.message)).map((f) => `${f.file}: ${f.message.split(" takes ")[0]}`);
+  const copied = said("sync-twin", / takes /);
+  expect(said("mixed-ctx", /no synchronous copy can be made/).filter((x) => copied.includes(x)), `${name}: a copy, and an item that there is none`).toEqual([]);
   // (Of some apps only what the codemod says is asked: they do not run.)
   if (onlyConverted) return { r } as never;
   const gen = await codegen(loadProject(dir));
