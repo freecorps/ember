@@ -66,6 +66,13 @@ describe("check-turn-guard", () => {
       `const { storage: { sql } } = ctx;`,
       `const f = ({ storage: { sql: db } }: DurableObjectState) => db.exec("DELETE FROM t");`,
       `const { storage: s } = this.ctx; s.sql.exec("DELETE FROM t");`,
+      // By another name, however far from its use.
+      `const st = this.ctx.storage;\n${"f();\n".repeat(50)}st.sql.exec("DROP TABLE t");`,
+      `const { storage: st } = this.ctx; const s2 = st; s2["sql"].exec("DROP TABLE t");`,
+      `let st; st = x ?? ctx["storage"]; st.sql.exec("DROP TABLE t");`,
+      `this.st = ctx.storage as never; this.st.sql.exec("DROP TABLE t");`,
+      `function f(st: Pick<DurableObjectStorage, "sql">) { st.sql.exec("DROP TABLE t"); }`,
+      `class A { constructor(private readonly st: DurableObjectStorage) {} f() { this.st.sql.exec("DROP TABLE t"); } }`,
     ]) {
       expect(messages(code), code).toHaveLength(1);
       expect(messages(code)[0]).toContain("goes around the guard");
@@ -74,6 +81,7 @@ describe("check-turn-guard", () => {
     expect(messages(`storage.sql.exec("SELECT v FROM t WHERE k = ?", k); guardAtBoot(this.ctx.storage.sql, id); f(storage.sql.databaseSize); db.sql.exec("DROP TABLE t");`)).toEqual([]);
     // A guarded storage's own SQL, and names that only stand near a storage's type.
     expect(messages(`const { sql, transaction } = guarded(this.ctx.storage, "x"); sql.exec("DELETE FROM t"); const g = (f: (s: DurableObjectStorage) => void) => f(this.ctx.storage); g.sql.exec(q); const s = this.ctx.storage; s.sql.exec("SELECT v FROM t");`)).toEqual([]);
+    expect(messages(`const st = this.ctx.storage; st.sql.exec("SELECT 1"); st.get("k"); const db = driver; db.sql.exec("DROP TABLE t");`)).toEqual([]);
   });
 
   test("a listed file may not add one, and its count is lowered when one goes", () => {

@@ -1,3 +1,5 @@
+import type { SqlDriver } from "../src/driver.ts";
+import { FileStore } from "../src/files.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import {
   createEngine,
@@ -62,4 +64,12 @@ export function prng(seed: number) {
     seed = (seed * 1103515245 + 12345) & 0x7fffffff;
     return seed / 0x7fffffff;
   };
+}
+
+/** A ready file of the shard, unreferenced, without an upload: its storage id (`n` tells several apart). */
+export function addFile(driver: SqlDriver, n = 1): string {
+  FileStore.ensureTable(driver);
+  const id = `_storage_01J9Z3${String(n).padStart(20, "0")}`;
+  driver.exec(`INSERT INTO "_files" ("id", "state", "key", "token", "created_at", "updated_at") VALUES (?, 'ready', ?, 't', 1, 1)`, id, `key-${n}`);
+  return id;
 }

@@ -55,6 +55,10 @@ tester.run("no-async-query-handler", rules["no-async-query-handler"] as never, {
     // Action middlewares and actions built from a `.use()` chain may be async.
     "const authedAction = action.use(async (ctx) => ({ ctx: {} })); export const a = authedAction({ handler: async (ctx) => 1 });",
     "export default defineTriggers({ messages: (ctx, change) => {}, log: [(ctx) => {}, function (ctx) {}] })",
+    'const touched = defineTxnState("touched", { create: () => new Set(), flush: (ctx, ids) => {} })',
+    "export default defineTriggers({ messages: trigger((ctx) => {}, { nested: false }) })",
+    // Another function's `flush`, and a `trigger` that is not in defineTriggers.
+    'const log = defineBuffer("log", { flush: async () => {} }); trigger(async () => {})',
     // A parameter (or local) of the alias's name is not the file's builder.
     "const build = query; function make(build) { return build({ handler: async () => 1 }); } make(action);",
     "function make(query) { return query({ handler: async () => 1 }); }",
@@ -77,6 +81,10 @@ tester.run("no-async-query-handler", rules["no-async-query-handler"] as never, {
     // Triggers run inside the mutation's transaction.
     { code: "export default defineTriggers({ messages: async (ctx, change) => {} })", errors: [{ messageId: "async", data: { kind: "defineTriggers" } }] },
     { code: "export default defineTriggers({ messages: [(ctx) => {}, async function (ctx) {}] })", errors: [{ messageId: "async" }] },
+    { code: "export default defineTriggers({ messages: trigger(async (ctx) => {}, { nested: false }) })", errors: [{ messageId: "async", data: { kind: "defineTriggers" } }] },
+    { code: "export default defineTriggers({ messages: [trigger(async (ctx) => {}, { nested: false })] })", errors: [{ messageId: "async" }] },
+    // So do the states of a transaction.
+    { code: 'const touched = defineTxnState("touched", { create: async () => 1, flush: async (ctx) => {} })', errors: [{ messageId: "async", data: { kind: "defineTxnState" } }, { messageId: "async" }] },
     // Quoted keys are the same keys.
     { code: 'export default defineTriggers({ "messages": async () => {} })', errors: [{ messageId: "async", data: { kind: "defineTriggers" } }] },
     { code: 'query({ "handler": async (ctx) => 1 })', errors: [{ messageId: "async", data: { kind: "query" } }] },
@@ -116,6 +124,7 @@ tester.run("no-nondeterministic-in-sync", rules["no-nondeterministic-in-sync"] a
     { code: "query({ authorize: (ctx) => { if (Date.now() > 0) return; }, handler: (ctx) => 1 })", errors: [{ messageId: "clock" }] },
     { code: "const authed = mutation.use((ctx) => ({ ctx: { at: Date.now() } }))", errors: [{ messageId: "clock", data: { call: "Date.now()", kind: "mutation middleware" } }] },
     { code: "export default defineTriggers({ log: (ctx, c) => { ctx.db.insert('audit', { n: Math.random() }); } })", errors: [{ messageId: "randomMutation", data: { call: "Math.random()", kind: "trigger" } }] },
+    { code: 'defineTxnState("s", { create: () => Date.now(), flush: (ctx) => {} })', errors: [{ messageId: "clock", data: { call: "Date.now()", kind: "defineTxnState" } }] },
   ],
 });
 
