@@ -1,9 +1,15 @@
 import { runInDurableObject } from "cloudflare:test";
-import { createEngine } from "@freecorps/ember-server";
+import { createEngine, seededRandom } from "@freecorps/ember-server";
 import { describe, expect, it } from "vitest";
 import { DoSqlDriver } from "../src/sql-driver.ts";
 import { config } from "./worker.ts";
 import { shardStub } from "./helpers.ts";
+
+class Undo extends Error {
+  constructor(readonly wrote: boolean) {
+    super("undo");
+  }
+}
 
 describe("DoSqlDriver", () => {
   it("statements without result columns run whole and count their rows without iterating the cursor", async () => {
@@ -93,6 +99,69 @@ describe("DoSqlDriver", () => {
     expect(out.written).toBe(1);
     expect(out.blob).toEqual(new Uint8Array([0, 1, 255]));
     expect(out.depth).toBe(0);
+  });
+
+  it("the guard's state is the database's, over random nestings of savepoints that end, fail or write nothing", async () => {
+    const out = await runInDurableObject(shardStub("drv:guard"), (_i, state) => {
+      const sql = state.storage.sql;
+      const rand = seededRandom(493);
+      sql.exec("CREATE TABLE kept (v INTEGER)");
+      const seen = { reopened: 0, undone: 0, created: 0 };
+      for (let run = 0; run < 300; run++) {
+        // A shard whose tables are not there yet: they too are created, and undone, at some depth.
+        const fresh = rand() < 0.5;
+        if (fresh) sql.exec("DROP TABLE IF EXISTS _ember_guard; DROP TABLE IF EXISTS _ember_never");
+        const d = new DoSqlDriver(state.storage);
+        const exists = () => sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_guard'").toArray().length > 0;
+        d.guard.known(exists());
+        const check = (wrote: boolean) => {
+          const open = exists() && sql.exec("SELECT 1 FROM _ember_guard WHERE open IS NOT NULL").toArray().length > 0;
+          expect(d.guard.isOpen).toBe(open);
+          // What the guard is for: a write not yet committed is never without it.
+          if (wrote) expect(open).toBe(true);
+        };
+        let next = run * 1000;
+        /** The rows a transaction or savepoint keeps. */
+        const body = (depth: number): number[] => {
+          const kept: number[] = [];
+          for (let n = Math.floor(rand() * 4); n >= 0; n--) {
+            if (depth < 5 && rand() < 0.6) {
+              const open = d.guard.isOpen;
+              try {
+                kept.push(...d.transaction(() => body(depth + 1)));
+              } catch (e) {
+                if (!(e instanceof Undo)) throw e;
+                if (e.wrote && !open) seen.undone++;
+              }
+            } else {
+              const wasUndone = !d.guard.isOpen && seen.undone > 0;
+              d.exec("INSERT INTO kept (v) VALUES (?)", ++next);
+              if (wasUndone) seen.reopened++;
+              kept.push(next);
+            }
+            check(kept.length > 0);
+          }
+          if (rand() < 0.4) throw new Undo(kept.length > 0);
+          return kept;
+        };
+        const before = sql.exec("SELECT count(*) AS n FROM kept").one().n as number;
+        let kept: number[] = [];
+        try {
+          kept = d.transaction(() => body(1));
+        } catch (e) {
+          if (!(e instanceof Undo)) throw e;
+        }
+        check(false);
+        expect(d.guard.isOpen).toBe(false);
+        expect(sql.exec("SELECT v FROM kept ORDER BY rowid LIMIT -1 OFFSET ?", before).toArray().map((r) => r.v)).toEqual(kept);
+        if (fresh && exists()) seen.created++;
+        // And the driver knows whether the tables are there: the next transaction works.
+        d.transaction(() => d.exec("INSERT INTO kept (v) VALUES (0)"));
+        expect(exists()).toBe(true);
+      }
+      return seen;
+    });
+    for (const n of Object.values(out)) expect(n).toBeGreaterThan(20);
   });
 
   it("supports what the engine emits: ?NNN placeholders, RETURNING, subarray blobs, multi-statement DDL", async () => {
