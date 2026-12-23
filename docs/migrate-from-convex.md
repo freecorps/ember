@@ -42,6 +42,8 @@ A bare `return helper(ctx)` (not awaited) in the `try` of a `try`/`catch` conver
 
 A callback passed by name (`ids.map(load)`) counts as synchronous only when its returns are: a function that is not async but returns `fetch(...)` keeps the `Promise.all`, and its function, async.
 
+An array held in a `const` is judged by everything that gets into it, not by how it starts: its initializer, `push`, `unshift`, `splice`, `fill`, `ps[i] = x`, and the same through another name (`const q = ps`). One value that stays a Promise (`ps.push(sendMail(to))`), or one use the analysis does not follow (the array passed to a function, returned, held in an object, exported), keeps the `Promise.all`, and its function, async, and the manual item names it: add every element in the function that awaits them, or move the I/O to an action.
+
 **Never touches** `action`, `internalAction`, or `httpAction` (nor anything inside them): I/O is allowed there and `ctx.runQuery`/`runMutation` remain async.
 
 ### Helpers shared with actions
@@ -215,6 +217,6 @@ It prints the four fields and nothing else, on success and on failure: the codem
 ## Known limits
 
 - Anything decided by type name (`QueryCtx`...) assumes Convex's naming. An untyped parameter (`ctx`) is only tracked inside handlers and functions that are already candidates.
-- `Promise.all` is only removed when trivially safe (array literal, `xs.map(fn)` or `xs.flatMap(fn)` with synchronous `fn`, or a `const` holding one); anything else keeps the function async and appears in the report.
+- `Promise.all` is only removed when trivially safe (array literal, `xs.map(fn)` or `xs.flatMap(fn)` with synchronous `fn`, or a `const` holding one to which only synchronous values are added); anything else keeps the function async and appears in the report.
 - `v.any()` in Ember is `unknown` (D13): code reading a `v.any()` field without narrowing will be flagged by `tsc`.
 - The codemod is idempotent: running it again on its output changes nothing.

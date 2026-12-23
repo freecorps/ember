@@ -1,5 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { probes } from "./app.ts";
 import type { ServerMessage } from "../src/protocol.ts";
 import type { Shard } from "../src/shard.ts";
 import { api, connect, hello, is, shardStub, sleep } from "./helpers.ts";
@@ -104,5 +105,21 @@ describe("group commit", () => {
     expect(r.body).toMatchObject({ ok: false, error: { code: "AsyncHandler", message: expect.stringContaining("Promise") } });
     expect((await api("query", { fn: "messages:list", args: { channel: "async" }, shard })).body.value).toEqual([]);
     expect((await shardStub(shard).inspect()).version).toBe(0);
+  });
+
+  it("what an async handler does after its first await is refused: no row, no job, no version (#518)", async () => {
+    const shard = "chat:late";
+    probes.late = [];
+    const r = await api("mutation", { fn: "misc:late", args: {}, shard });
+    expect(r.body).toMatchObject({ ok: false, error: { code: "AsyncHandler" } });
+    await sleep(20);
+    const stored = await runInDurableObject(shardStub(shard) as unknown as DurableObjectStub<Shard>, (_s, state) => ({
+      messages: state.storage.sql.exec("SELECT count(*) AS n FROM messages").one().n,
+      jobs: state.storage.sql.exec("SELECT count(*) AS n FROM _jobs").one().n,
+    }));
+    expect(stored).toEqual({ messages: 0, jobs: 0 });
+    expect((await shardStub(shard).inspect()).version).toBe(0);
+    expect(new Set(probes.late)).toEqual(new Set(["AsyncHandler"]));
+    expect(probes.late.length).toBeGreaterThanOrEqual(3);
   });
 });
