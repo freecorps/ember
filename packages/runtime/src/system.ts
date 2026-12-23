@@ -114,15 +114,16 @@ export class System extends DurableObject<EmberEnv> {
    * minute out, like the per-minute tick that used to retry them). Nothing pending: no alarm.
    */
   private async arm(): Promise<void> {
+    await this.armFrom(await this.ctx.storage.getAlarm());
+  }
+
+  /** `arm`, given the alarm there is: it asks for nothing first, so a transaction can hold it with what it is armed for. */
+  private armFrom(cur: number | null): Promise<void> | undefined {
     const restore = this.db.sql.exec<{ t: number | null }>("SELECT MIN(next_at) AS t FROM _ember_restores").toArray()[0]?.t ?? null;
     const retry = this.cronRetryPending() ? Date.now() + CRON_RETRY_MS : null;
     const next = restore === null ? retry : retry === null ? restore : Math.min(restore, retry);
-    const cur = await this.ctx.storage.getAlarm();
-    if (next === null) {
-      if (cur !== null) await this.ctx.storage.deleteAlarm();
-      return;
-    }
-    if (cur === null || cur > next) await this.ctx.storage.setAlarm(next);
+    if (next === null) return cur === null ? undefined : this.ctx.storage.deleteAlarm();
+    return cur === null || cur > next ? this.ctx.storage.setAlarm(next) : undefined;
   }
 
   /**
@@ -278,15 +279,18 @@ export class System extends DurableObject<EmberEnv> {
       ]);
     }
     if (mark < minute && crons.length) writes.push(["INSERT INTO _ember_cron_tick(k, minute) VALUES (0, ?) ON CONFLICT(k) DO UPDATE SET minute = MAX(minute, excluded.minute)", minute]);
+    const failed = result.errors.length > 0;
+    const alarm = failed ? await this.ctx.storage.getAlarm() : null;
     const write = () => {
       for (const [q, ...params] of writes) sql.exec(q, ...params);
+      // A failure is retried by the alarm (the Worker no longer wakes this DO every minute), saved with it: without one it
+      // would wait for a heartbeat, and after the last of its catch-up window for nothing. A row an older runtime left with
+      // an error is retried by this tick and, failing again, arms it the same way.
+      if (failed) void this.armFrom(alarm);
     };
     // One write, as in every minute nothing is due, needs no transaction, nor the two rows of its guard.
-    if (writes.length > 1) this.db.transaction(write);
+    if (writes.length > 1 || failed) this.db.transaction(write);
     else write();
-    // A failure is retried by the alarm (the Worker no longer wakes this DO every minute). A row an older runtime left
-    // with an error is retried by this tick and, failing again, arms it the same way.
-    if (result.errors.length) await this.arm();
     return result;
   }
 

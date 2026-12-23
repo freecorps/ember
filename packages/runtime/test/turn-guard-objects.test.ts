@@ -114,6 +114,20 @@ const turns: Record<string, OwnTurn> = {
     stub: () => freshOf(env.SYSTEM as never),
     run: async (i: { tick(at: number): Promise<{ dispatched: unknown[] }> }) => expect((await i.tick(Date.now())).dispatched).toHaveLength(2),
   },
+  "a cron tick whose dispatches fail, and the alarm that retries them": {
+    units: ["_ember_cron_tick _ember_crons alarm"],
+    stub: () => freshOf(env.SYSTEM as never),
+    run: async (i: { tick(at: number): Promise<{ errors: unknown[] }>; env: Record<string, unknown> }) => {
+      const { SHARD } = i.env;
+      i.env.SHARD = { idFromName: (n: string) => n, get: () => ({ enqueueJob: () => Promise.reject(new Error("the shard is down")) }) };
+      try {
+        expect((await i.tick(Date.now())).errors).toHaveLength(2);
+      } finally {
+        i.env.SHARD = SHARD;
+      }
+    },
+    pair: (d) => !d.includes("the shard is down") || !d.endsWith("alarm null"),
+  },
   "a user's profile row, its journal row and the alarm": {
     units: ["_ember_outbox _ember_user_journal alarm sqlite_sequence"],
     stub: () => freshOf(env.OUTBOX as never),
