@@ -25,6 +25,10 @@ export interface AuthConfigResult {
   /** The `organization()` plugin is there: its tables are copied into the organization shards. */
   organization: boolean;
   teams: boolean;
+  /** The calls that make Better Auth's own plugins, by the name each is exported as. */
+  plugins: ReadonlyMap<string, ts.CallExpression>;
+  /** `dynamicAccessControl` is on in `organization()`: it has the `organizationRole` model. */
+  roles: boolean;
   /** Plugins whose code is not in sight: one may be `organization()`. */
   unknownPlugins: ts.Node[];
   /** Files of the app it imports. */
@@ -115,6 +119,8 @@ interface Plugins {
   organization: boolean;
   unknown: ts.Node[];
   teams: boolean;
+  roles: boolean;
+  calls: Map<string, ts.CallExpression>;
 }
 
 /** Object or array literals an expression may be (`x ? { a } : {}`, a `const` that holds one), or null when not known. */
@@ -164,7 +170,7 @@ export class AuthConfigWriter {
   private readonly closed: string[] = [];
   /** `ember` settings that replace options of Convex's own plugin. */
   private readonly ember: string[] = [];
-  private readonly plugins: Plugins = { organization: false, unknown: [], teams: false };
+  private readonly plugins: Plugins = { organization: false, unknown: [], teams: false, roles: false, calls: new Map() };
   private usesEnv = false;
   private readonly envSeen = new Set<ts.Node>();
   private usesNotPorted = false;
@@ -188,6 +194,8 @@ export class AuthConfigWriter {
     return {
       organization: this.plugins.organization,
       teams: this.plugins.teams,
+      plugins: this.plugins.calls,
+      roles: this.plugins.roles,
       unknownPlugins: this.plugins.unknown,
       modules: [...this.modules],
       copied: [...this.need.decls].filter((d) => ts.isSourceFile(d.parent)),
@@ -280,9 +288,11 @@ export class AuthConfigWriter {
       this.drop(el);
       return;
     }
+    if (imp && /better-auth|ember-auth/.test(imp.module)) this.plugins.calls.set(imp.name, call!);
     if (imp?.name === "organization" && /better-auth|ember-auth/.test(imp.module)) {
       this.plugins.organization = true;
-      if (this.teamsOn(call!)) this.plugins.teams = true;
+      if (this.on(call!, "teams")) this.plugins.teams = true;
+      if (this.on(call!, "dynamicAccessControl")) this.plugins.roles = true;
     } else if (!imp || imp.module.startsWith(".")) this.plugins.unknown.push(el); // the app's own code: it may return any plugin
     if (here && !this.fix(el, "plugins")) this.leaveOut(el, `the plugin \`${this.short(el)}\``);
   }
@@ -334,10 +344,10 @@ export class AuthConfigWriter {
     this.ember.push(ts.isNumericLiteral(value) ? `jwtTtl: "${value.text}s"` : `jwtTtl: \`\${${this.e.renderWith(value.getStart(this.sf), value.end, [])}}s\``);
     this.dropped.push({ node: el, message: `${left}. The lifetime of its tokens is \`ember.jwtTtl\`` });
   }
-  private teamsOn(call: ts.CallExpression): boolean {
+  private on(call: ts.CallExpression, option: string): boolean {
     const args = call.arguments[0] && literalsOf(this.a, call.arguments[0], ts.isObjectLiteralExpression);
     return !!args?.length && args.every((arg) => {
-      const t = arg.properties.find((p) => nameOf(p) === "teams");
+      const t = arg.properties.find((p) => nameOf(p) === option);
       const v = t && ts.isPropertyAssignment(t) ? skipOuter(t.initializer) : undefined;
       return !!v && ts.isObjectLiteralExpression(v) && v.properties.some((p) => nameOf(p) === "enabled" && ts.isPropertyAssignment(p) && p.initializer.kind === ts.SyntaxKind.TrueKeyword);
     });

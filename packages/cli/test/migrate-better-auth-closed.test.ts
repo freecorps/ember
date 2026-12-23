@@ -347,7 +347,7 @@ describe("the generated helpers", () => {
       "convex.config.ts": CONFIG,
       "schema.ts": 'import { defineSchema } from "convex/server";\nexport default defineSchema({});\n',
       "auth.ts": setup({ plugins: "" }).replace("magicLink, organization", "magicLink").replace("import { magicLink } from \"better-auth/plugins\";\n", ""),
-      "a.ts": `${HEAD.replace("action, mutation, query, type ActionCtx, type QueryCtx", "action, query").replace(", createAuth", "").replace('import { components } from "./_generated/api";\nimport { v } from "convex/values";\n', "")}export const f = query({ args: {}, handler: async (ctx) => { const t = await authComponent.getAnyUserById(ctx, "x"); if (!t) throw new Error("no"); return "passed"; } });
+      "a.ts": `${HEAD.replace("action, mutation, query, type ActionCtx, type MutationCtx, type QueryCtx", "action, query").replace(", createAuth", "").replace('import { components } from "./_generated/api";\nimport { v } from "convex/values";\n', "")}export const f = query({ args: {}, handler: async (ctx) => { const t = await authComponent.getAnyUserById(ctx, "x"); if (!t) throw new Error("no"); return "passed"; } });
 export const banned = query({ args: {}, handler: async (ctx) => ((await authComponent.getAuthUser(ctx)) as { banned?: boolean }).banned ?? false });
 export const me = query({ args: {}, handler: async (ctx) => await authComponent.getAuthUser(ctx) });
 export const g = action({ args: {}, handler: async (ctx) => await authComponent.getAnyUserById(ctx, "x") });

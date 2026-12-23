@@ -2248,6 +2248,7 @@ class EngineImpl implements Engine {
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,
+      shard: this.shardName() ?? undefined,
       authCommands: this.authCommandsOf(scope, st),
       txn: scope === this.scopes.root ? txnOf(st) : NO_TXN,
     };
