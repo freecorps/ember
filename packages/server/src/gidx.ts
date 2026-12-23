@@ -503,7 +503,9 @@ export class GidxSource {
     let job = this.job();
     if (job?.open) return false;
     if (job && !this.target(job.index!)) {
-      // This version does not send the index: its resend starts again with the build that comes.
+      // This version does not send the index: its resend starts again with the build that comes. One bucket's is owed again,
+      // since the same build may come back, and then nothing else would ask for it.
+      if (job.b !== null) this.exec("UPDATE _ember_gidx_lanes SET owed = 1 WHERE index_id = ? AND b = ?", job.index, job.b);
       this.exec("DELETE FROM _ember_gidx_job");
       job = undefined;
     }
@@ -701,7 +703,8 @@ export class GidxBucket {
       const ids = this.exec("SELECT id FROM _ember_gidx WHERE ix = ? AND dk = ? AND src = ? AND ep >= ? ORDER BY id LIMIT ?", ix.ix, l.dk, after, s.floor!, GIDX_IDS + 1).map((x) => x.id as string);
       if (ids.length) claimants.push({ shard: s.shard as string, ids: ids.slice(0, GIDX_IDS) as GlobalIndexClaimant["ids"], more: ids.length > GIDX_IDS });
     }
-    const complete = l.build > 0 && ix.ready >= l.build && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
+    // A version from before a removal, put back: the shards that run it are refused, so what they write is not here.
+    const complete = l.build > 0 && l.build >= ix.since && ix.ready >= l.build && ix.secret === l.check && this.exec("SELECT 1 AS x FROM _ember_gidx_sources WHERE ix = ? AND more = 1 AND build >= ? LIMIT 1", ix.ix, ix.ready).length === 0;
     return { claimants, cursor: next === null ? null : String(next), complete };
   }
 

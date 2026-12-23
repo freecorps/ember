@@ -37,6 +37,8 @@ export const BUGS = {
   "removal-keeps-inc": "a removal does not change `inc`, so that a `ready` from before it is accepted",
   "removal-unseen": "a deploy that has the index does not see that another one has removed it meanwhile",
   "old-calls-count": "a bucket takes a call that names a build from before the index was removed",
+  "lookup-ignores-since": "a lookup of a version from before the index was removed can be complete",
+  "held-back-drops-owed": "a version that holds the index back ends a lane's resend, and nothing owes it any more",
   "epochs-start-at-one": "every new source starts at epoch 1, as one that was forgotten did",
   "resend-keeps-epochs": "a resend for a new build does not open the lanes anew",
   "job-widened-keeps-cursor": "a resend that ends takes the shard's build of now, not the one it began with",
@@ -236,6 +238,11 @@ export class GidxModel implements Model<State> {
     this.crash(x);
     if (this.has("boot-drops-job")) x.job = null;
     for (let i = 0; i < this.j.indexes; i++) {
+      // Held back: the resend in progress is over, and a lane's is owed again.
+      if (x.on[i] && !x.env[i] && x.job?.i === i) {
+        if (x.job.b !== -1 && !this.has("held-back-drops-owed")) x.lanes[this.lane(i, x.job.b)]!.owed = 1;
+        x.job = null;
+      }
       if (x.has[i] === x.on[i]) continue;
       x.has[i] = x.on[i]!;
       const empty = !x.row.some((k) => k);
@@ -407,7 +414,7 @@ export class GidxModel implements Model<State> {
   }
   private complete(y: Bucket, i: number, build: number): boolean {
     const ix = y.ix[i];
-    if (!ix || ix.ready < build) return false;
+    if (!ix || ix.ready < build || (build < ix.since && !this.has("lookup-ignores-since"))) return false;
     for (let s = 0; s < this.j.sources; s++) {
       const h = y.src[this.held(i, s)];
       if (h?.more && (h.build >= ix.ready || this.has("complete-counts-void"))) return false;
@@ -540,8 +547,8 @@ export class GidxModel implements Model<State> {
           step("progress", `s${s} runs the current version`, (n) => current(n, s));
           break;
         }
-        // Not to one from before the index was removed: that is a removal, then a build.
-        if (st.on[i] && x.env[i]! > st.cut[i]! + 1)
+        // Also to one from before the index was removed, and to one that holds it back (0).
+        if (st.on[i] && x.env[i])
           fault("rollback", `s${s} runs the version before, for i${i}`, (n) => {
             n.src[s]!.env[i]!--;
             this.boot(n.src[s]!);
@@ -684,13 +691,19 @@ export class GidxModel implements Model<State> {
           const k = x.row[r]!;
           if (!k) continue;
           const b = this.bucketOf(i, k);
-          if (!this.complete(st.buc[b]!, i, 1) || this.valid(st.buc[b]!, i, s, r, k)) continue;
+          const since = st.buc[b]!.ix[i]?.since ?? 0;
+          // Lookups of the lowest build, and of the lowest that the bucket still accepts.
+          const ask = [1, since].filter((build) => build && this.complete(st.buc[b]!, i, build));
+          if (!ask.length || this.valid(st.buc[b]!, i, s, r, k)) continue;
           if (!st.on[i]) return `4: b${b} says complete for i${i}, which no version keeps`;
           // Exception (a): the pair waits, and the bucket was not told of a backlog in a lane the shard still has.
           const h = st.buc[b]!.src[this.held(i, s)];
           // By this history of the lane: not before the index was removed, nor by writes that are lost.
           const told = x.lanes[this.lane(i, b)] && h?.more && h.build > st.cut[i]! && !x.lost[i];
-          if ((x.out[this.pair(i, r, k)] && !told) || x.brk[this.lane(i, b)] || lost(s, i, b) || st.forgot[b * indexes * sources + this.held(i, s)]) continue;
+          // A shard whose version the bucket refuses, or that holds the index back, tells it nothing. A lookup of that same
+          // version must not be complete; one of a later version is exception (c), a rollback made outside the CLI.
+          const refused = x.env[i]! < Math.max(1, since);
+          if ((x.out[this.pair(i, r, k)] && (refused ? ask.every((build) => build > x.env[i]!) : !told)) || x.brk[this.lane(i, b)] || lost(s, i, b) || st.forgot[b * indexes * sources + this.held(i, s)]) continue;
           return `4: b${b} says complete for i${i}, and row ${r} of s${s} is missing`;
         }
       }

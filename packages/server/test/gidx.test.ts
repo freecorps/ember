@@ -465,6 +465,51 @@ describe("builds, removal and erasure", () => {
     }
   });
 
+  test("a version from before the removal, put back: its calls are refused, and its lookups are not complete", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    w.drain();
+    w.build();
+    const before = w.builds.get(BY_K)!;
+    w.bucket(0).withdraw(BY_K);
+    w.bucket(0).remove(BY_K, before + 1);
+    w.removed.set(BY_K, before + 1);
+    s.driver.transaction(() => s.source.migrated([BY_K], s.epoch));
+    w.build();
+    const now = w.builds.get(BY_K)!;
+    w.builds.set(BY_K, before);
+    s.boot();
+    s.insert({ k: "b", n: 1 });
+    expect(w.receive(w.send(s, BY_K, 0)!)).toEqual({ ok: false, why: "old" });
+    expect(look(w, BY_K, ["b"])).toEqual({ claimants: [], cursor: null, complete: false });
+    w.builds.set(BY_K, now);
+    s.boot();
+    w.drain();
+    expect(look(w, BY_K, ["b"])).toMatchObject({ claimants: [{ shard: s.name }], complete: true });
+  });
+
+  test("a bucket's resend that a version holding the index back cut off is owed again", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    s.insert({ k: "a", n: 1 });
+    w.drain();
+    w.build();
+    const build = w.builds.get(BY_K)!;
+    w.empty(0);
+    s.insert({ k: "b", n: 1 });
+    const unknown = w.send(s, BY_K, 0)!;
+    w.answer(unknown, w.receive(unknown));
+    expect(s.source.resend()).toBe(true);
+    w.builds.set(BY_K, 0);
+    s.boot();
+    s.source.resend();
+    w.builds.set(BY_K, build);
+    s.boot();
+    w.drain();
+    expect(w.valid(BY_K)).toEqual(w.truth(BY_K));
+  });
+
   test("an index that comes back starts anew in the shard: its lanes are gone, and it is not done while it has rows", () => {
     const w = open(1, 1);
     const [s] = w.shards as [World["shards"][0]];
