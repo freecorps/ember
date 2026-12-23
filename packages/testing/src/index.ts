@@ -300,6 +300,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   };
   const defaultShard = options.defaultShard ?? "global:main";
   const restoreEnv = options.env ? openHarnessEnv(options.env) : undefined;
+  /** `ctx.env`: the same object in every action, as in a Worker's isolate. */
+  const actionEnv = options.env ?? {};
   const engines = new Map<string, Engine>();
   /** Each shard's catalog `registeredAt`: the test clock's time of its first touch (deterministic, catalog W23). */
   const touched = new Map<string, number>();
@@ -820,7 +822,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
             return identity;
           },
         },
-        env: { ...(options.env ?? {}) },
+        env: actionEnv,
         now: now(),
         storage: memoryStorage({
           shard,
