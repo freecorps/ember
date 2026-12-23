@@ -10,7 +10,7 @@
 
 import { CronJobs, DUE_BATCH_DEFAULT, DUE_BATCH_MAX, DUE_COALESCE_MAX_MS, nextCronMatch, parseCron, unsafeRef } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isFnNode, norm, skipOuter, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
+import { isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 
 /** `sweep`: `.due()` on its index. `scan`: the same after adding an index. `schedule`: a due row per tenant. */

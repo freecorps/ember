@@ -16,7 +16,7 @@ const WRITERS = new Set(["assign", "defineProperty", "defineProperties", "setPro
 
 /** The symbols bound to a ctx path (`Analysis.roots`) that are the ctx of Ember, or a part of it. */
 export function ownCtx(a: Analysis): Set<ts.Symbol> {
-  if (replacesMember(a)) return new Set();
+  if (replacedMember(a)) return new Set();
   const lost: ts.Symbol[] = [];
   /** From a ctx to the parameters and variables that are given it. */
   const given = new Map<ts.Symbol, ts.Symbol[]>();
@@ -60,7 +60,8 @@ export function ownCtx(a: Analysis): Set<ts.Symbol> {
 /** The name a ctx path starts from: `ctx` of `ctx.db.query("t").collect()`. */
 export function rootOf(a: Analysis, e: ts.Expression): ts.Symbol | undefined {
   let x = skipOuter(e);
-  while (ts.isCallExpression(x) || ts.isPropertyAccessExpression(x)) x = skipOuter(x.expression);
+  // (`triggers.wrapDB(ctx)` becomes `ctx`: it is one of Ember's when that is.)
+  while (ts.isCallExpression(x) || ts.isPropertyAccessExpression(x)) x = skipOuter(ts.isCallExpression(x) && a.isWrapDB(x) ? x.arguments[0]! : x.expression);
   return ts.isIdentifier(x) ? a.symbolOf(x) : undefined;
 }
 /** The parameter or the variable a name is declared in, and the ctx path of the whole of it (`["ctx"]` for `{ db }`). */
@@ -109,18 +110,36 @@ function writes(call: ts.CallExpression): boolean {
   const callee = skipOuter(call.expression);
   return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && (callee.expression.text === "Object" || callee.expression.text === "Reflect") && WRITERS.has(callee.name.text);
 }
-/** Whether the app writes a member of a ctx on an object that is not known to be one, nor to be another: `box.ctx.db = guarded`. */
-function replacesMember(a: Analysis): boolean {
-  let hit = false;
+/** Where the app writes a member of a ctx on an object that is not known to be one, nor to be another: `box.ctx.db = guarded`. */
+export function replacedMember(a: Analysis): ts.Node | undefined {
+  let hit: ts.Node | undefined;
   const isCtx = (e: ts.Expression) => !a.ctxPath(e) && !!a.checker.getPropertyOfType(a.checker.getApparentType(a.checker.getTypeAtLocation(e)), "db");
   const visit = (n: ts.Node): void => {
     if (hit || ts.isTypeNode(n)) return;
-    if (ts.isPropertyAccessExpression(n) && MEMBERS.has(n.name.text) && writeOf(n) !== undefined) hit = skipOuter(n.expression).kind !== ts.SyntaxKind.ThisKeyword && !a.ctxPath(n.expression);
-    else if (ts.isCallExpression(n) && n.arguments[0] && writes(n)) hit = isCtx(n.arguments[0]);
+    if (ts.isPropertyAccessExpression(n) && MEMBERS.has(n.name.text) && writeOf(n) !== undefined) hit = skipOuter(n.expression).kind !== ts.SyntaxKind.ThisKeyword && !a.ctxPath(n.expression) && !isNew(a, n.expression) ? outerOf(n).parent : undefined;
+    else if (ts.isCallExpression(n) && n.arguments[0] && writes(n)) hit = isCtx(n.arguments[0]) ? n : undefined;
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  a.eachFile(visit);
   return hit;
+}
+/** A constant that is an object written there, with nothing in it that comes from elsewhere: `const cache: any = {}`. */
+function isNew(a: Analysis, e: ts.Expression): boolean {
+  const x = skipOuter(e);
+  const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
+  const made = init && skipOuter(init);
+  return !!made && ts.isObjectLiteralExpression(made) && !made.properties.some(ts.isSpreadAssignment);
+}
+
+/** What a builder is given besides its base, through a constant that holds it, and out of `customCtxAndArgs({ … })`. */
+function customizationOf(a: Analysis, e: ts.Expression): ts.Expression {
+  let x = skipOuter(e);
+  for (let i = 0; i < 8; i++) {
+    const next = ts.isIdentifier(x) ? a.constInit(x) : ts.isCallExpression(x) && a.importOf(x.expression)?.name === "customCtxAndArgs" ? x.arguments[0] : undefined;
+    if (!next) break;
+    x = skipOuter(next);
+  }
+  return x;
 }
 
 /** Whether a builder gives its handlers the ctx it is given: `query`, or a customQuery whose ctx has no `db` of its own. */
@@ -135,7 +154,8 @@ function keepsCtx(a: Analysis, builder: ts.Expression, depth = 0): boolean {
   }
   const name = a.importOf(e.expression)?.name ?? (ts.isIdentifier(e.expression) ? e.expression.text : "");
   if (!CUSTOM_BUILDERS.has(name) || !e.arguments[0] || !e.arguments[1] || !keepsCtx(a, e.arguments[0], depth + 1)) return false;
-  const by = skipOuter(e.arguments[1]);
+  const by = customizationOf(a, e.arguments[1]);
+  if (a.exportOf(by)?.name === "NoOp" && a.exportOf(by)?.module === "convex-helpers/server/customFunctions") return true;
   const whole = ts.isCallExpression(by); // customCtx: what it returns is the ctx
   // `customCtx(triggers.wrapDB)`: the rewrite leaves the builder under it (Ember runs the triggers itself).
   const wrap = whole && by.arguments[0] ? skipOuter(by.arguments[0]) : undefined;
@@ -152,7 +172,9 @@ function keepsCtx(a: Analysis, builder: ts.Expression, depth = 0): boolean {
       const t = a.checker.getTypeAtLocation(o);
       return !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && [...MEMBERS].every((m) => !a.checker.getPropertyOfType(t, m));
     }
-    return o.properties.every((p) => (ts.isSpreadAssignment(p) ? plain(p.expression) : !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && (!MEMBERS.has(p.name.text) || (ts.isPropertyAssignment(p) && a.ctxPath(p.initializer)?.join(".") === `ctx.${p.name.text}`))));
+    // (`{ db }` of `const { db } = triggers.wrapDB(ctx)`: the name's own path.)
+    const pathOf = (p: ts.ObjectLiteralElementLike) => (ts.isPropertyAssignment(p) ? a.ctxPath(p.initializer) : ts.isShorthandPropertyAssignment(p) ? a.roots.get(a.symbolOf(p)!) : undefined);
+    return o.properties.every((p) => (ts.isSpreadAssignment(p) ? plain(p.expression) : !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && (!MEMBERS.has(p.name.text) || pathOf(p)?.join(".") === `ctx.${p.name.text}`)));
   };
   const returned = a.returnsOf(f);
   return returned.every((r) => {

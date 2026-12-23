@@ -40,7 +40,7 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
       const at = isFnNode(n) ? nameOf(n) : undefined;
       if (isFnNode(n) && at) {
         checked++;
-        const index = new Set<ts.Node>([...a.callers.references.of(at.of)]);
+        const index = new Set<ts.Node>([...a.callers.references.of(at.of), ...a.callers.references.ofKin(at.of)]);
         const unseen = a.callers.unseen(n);
         // (`o.run`, by the type of a parameter that is given the object: found by its value, records.ts.)
         const followed = (u: ts.Node) => a.callers.records.ends(n).some((e) => e.call && e.at.getSourceFile() === u.getSourceFile() && e.at.pos <= u.pos && u.end <= e.at.end);
@@ -50,7 +50,7 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
           for (const r of s.references) {
             const sf = program.getSourceFile(r.fileName)!;
             const u = tokenAt(sf, r.textSpan.start);
-            if (sf.isDeclarationFile || isTest(sf) || !isUse(u)) continue;
+            if (sf.isDeclarationFile || isTest(program, sf) || !isUse(u)) continue;
             // (`{ handler }` declares another member of that name: a use of the variable `handler` only.)
             if (ts.isShorthandPropertyAssignment(u.parent) && !ts.isVariableDeclaration(at.of) && !ts.isFunctionDeclaration(at.of)) continue;
             found++;
@@ -61,7 +61,7 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
     };
     for (const f of files) {
       const sf = program.getSourceFile(f)!;
-      if (!isTest(sf)) visit(sf);
+      if (!isTest(program, sf)) visit(sf);
     }
     return { missed: [...new Set(missed)], checked, found };
   } finally {

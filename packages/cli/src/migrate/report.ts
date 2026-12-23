@@ -5,6 +5,7 @@ import { relative } from "node:path";
 import type { CronClass, CronReport } from "./crons.ts";
 import { librarySection } from "./deps.ts";
 import type { MigrateOptions, MigrateResult } from "./index.ts";
+import { WORK } from "./records.ts";
 
 const esc = (s: string) => s.replace(/\|/g, "\\|");
 /** Root causes listed in the markdown (all of them are in `--json`). */
@@ -59,6 +60,7 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
   out.push(`| **Needs a decision** | **${manual.length}** manual, ${review.length} to review, ${useNode.length} "use node" files |`);
   if (r.refused.length) out.push(`| **Refuse every call** | ${plural(r.refused.length, "function builder")} not converted, ${plural(behind(r.refused), "function")} built with them |`);
   out.push(`| Root items | ${r.roots.rootItems} (manual items with a root blocker of their own) |`);
+  out.push(`| Values followed | ${r.followed} of ${WORK} (past it, what calls a function is unknown) |`);
   out.push(`| Root causes | ${r.roots.rootCauses} |`, "");
 
   out.push("## Root causes", "");

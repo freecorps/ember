@@ -112,6 +112,7 @@ describe("ember migrate convex: the root-cause report", () => {
     expect(json.version).toBe(1);
     expect(count(md, /\*\*Needs a decision\*\* \| \*\*(\d+)\*\* manual/)).toBe(json.manual);
     expect(count(md, /\| Root items \| (\d+) /)).toBe(json.rootItems);
+    expect(count(md, /\| Values followed \| (\d+) of 500000 /)).toBeGreaterThan(0);
     expect(count(md, /\| Root causes \| (\d+) \|/)).toBe(json.rootCauses);
     expect(md.match(/^\d+\. fix /gm)).toHaveLength(json.roots.length);
     expect(json.findings).toHaveLength(r.findings.length);

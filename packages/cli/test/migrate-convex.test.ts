@@ -88,8 +88,10 @@ describe("ember migrate convex: the fixture app", () => {
 
   it("reports what needs a decision", () => {
     const manual = r.findings.filter((f) => f.severity === "manual").map((f) => `${f.file}:${f.code}`);
-    expect(manual.sort()).toEqual(["auth.config.ts:auth-config", "lib/notify.ts:mixed-io", "notes.ts:async-handler"]);
-    expect(r.manual).toBe(3);
+    expect(manual.sort()).toEqual(["auth.config.ts:auth-config", "functions.ts:trigger-builder", "lib/notify.ts:mixed-io", "notes.ts:async-handler"]);
+    expect(r.manual).toBe(4);
+    // Three write to `notes` with Convex's own `mutation`: no trigger ran there.
+    expect(r.findings.find((f) => f.code === "trigger-builder")!.message).toContain("`cleanup` (maintenance.ts:3), `settle` (patterns.ts:85), `stamp` (twins.ts:11)");
     const review = r.findings.filter((f) => f.severity === "review").map((f) => `${f.file}:${f.code}`);
     expect(review).toEqual(expect.arrayContaining(["node/hash.ts:use-node", "notes.ts:error-without-code", "files.ts:upload-url", "functions.ts:custom-ctx"]));
     expect(r.report).toContain("## Needs a decision");
@@ -323,7 +325,8 @@ export const act = action({ args: {}, handler: async (ctx) => await titleOf(ctx)
     });
     expect(r.outputs["a.ts"]).toContain('import { titleOfSync } from "./names";');
     expect(r.outputs["a.ts"]).toContain("const used = { titleOf: titleOfSync }; return Object.keys(used).join() + titleOfSync(ctx);");
-    expect(r.outputs["b.ts"] ?? "await titleOf(ctx)").toContain("await titleOf(ctx)");
+    // The action's file needs no change: it is there, with nothing done to it.
+    expect(r.files.find((f) => f.file === "b.ts")).toMatchObject({ status: "unchanged", changes: {} });
   });
 
   it("leaves helpers that do I/O or await unknown promises, and reports them", () => {
@@ -390,7 +393,8 @@ export const me = query(async (ctx) => {
       "convex.config.ts": `import { defineApp } from "convex/server";\nexport default defineApp();\n`,
     });
     const codes = r.findings.map((f) => f.code);
-    expect(codes.filter((c) => c === "identity-field")).toHaveLength(2);
+    expect(codes.filter((c) => c === "identity-field")).toHaveLength(1); // `tokenIdentifier`: the e-mail is in every credential of Ember
+    expect(r.outputs["me.ts"]).toContain("email: identity?.claims?.email, tok: identity?.tokenIdentifier");
     expect(codes).toEqual(expect.arrayContaining(["convex-config", "convex-helpers"]));
     expect(r.files.find((f) => f.file === "convex.config.ts")!.status).toBe("skipped");
   });
