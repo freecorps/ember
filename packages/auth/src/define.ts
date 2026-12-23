@@ -17,6 +17,7 @@ import { assertPasswordRules, type PasswordRule } from "./password-rules.ts";
 import type { ReservedClaim } from "./refresh/claims.ts";
 import { claimsVersionOf, refreshOptionsOf, type RefreshSettings } from "./refresh/options.ts";
 import { isAuthShardCount } from "./routing.ts";
+import { sessionSubscriptionOf, type SessionEventsOptions } from "./session-events.ts";
 import { isMissingPlugin } from "./todo.ts";
 
 // Before auth.config.ts builds its clients (it imports defineAuth first): one that captures `globalThis.fetch` when
@@ -40,6 +41,13 @@ export interface EmberAuthReplicate {
   team?: { indexes?: ReplicaIndexes };
   teamMember?: { indexes?: ReplicaIndexes };
   user?: { indexes?: ReplicaIndexes };
+  /**
+   * Events sent to the app's shards, in order per user (contracts.md "Session events"). `session`: each session of a user
+   * created or deleted (and updated, with `kinds`), without its token:
+   *
+   *   replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: internal.sessions.onEvent } } }
+   */
+  events?: { session?: SessionEventsOptions };
 }
 
 export interface EmberAuthExtras {
@@ -224,6 +232,7 @@ function assertEmberExtras(ember: unknown): void {
     throw new Error('defineAuth: ember.hiddenUserFields must be an array of user field names, like ["pluginSecret"]');
   }
   commandClassesOf(e, "defineAuth");
+  sessionSubscriptionOf(e, "defineAuth");
   fetchTimeoutMsOf(e.fetchTimeoutMs, "defineAuth");
   refreshOptionsOf(e as { refresh?: unknown; jwtTtl?: unknown }, "defineAuth");
   if (e.shards !== undefined && !isAuthShardCount(e.shards)) throw new Error(`defineAuth: ember.shards must be a power of two from 1 to 64 (got ${String(e.shards)})`);

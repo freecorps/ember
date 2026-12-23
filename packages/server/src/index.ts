@@ -65,6 +65,7 @@ export {
   authCommandResult,
   authCommandRoute,
   authIdBucket,
+  authSessionEvent,
   placedBy,
   AUTH_COMMANDS_DDL,
   AUTH_COMMANDS_TABLE,

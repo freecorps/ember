@@ -14,6 +14,7 @@ import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
 import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
+import { isKnownShard, knownShardKinds } from "./shard-name.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
@@ -199,12 +200,6 @@ function shardFromArg(spec: ShardSpec | undefined, args: Record<string, unknown>
   return null;
 }
 const badShardArg = (spec: ShardSpec) => error(400, "bad_shard", `argument ${spec.fromArg} names the shard: it must be a string or a number`);
-
-function knownShardKinds(config: EmberConfig): Set<string> | null {
-  const s = config.schema.manifest.shards;
-  if (!s) return null;
-  return new Set(Array.isArray(s) ? s : Object.keys(s));
-}
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`). */
 function deployVersion(env: EmberEnv): string | null {
@@ -468,13 +463,11 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
   };
   setEmberConfig(config);
   installSingletonHook();
-  const kinds = knownShardKinds(config);
+  const kinds = knownShardKinds(config.schema.manifest);
   const manifest = config.schema.manifest;
 
   const checkShard = (shard: unknown): string | null => {
-    if (typeof shard !== "string" || !isValidShardName(shard)) return null;
-    if (kinds && kinds.size && !kinds.has(shard.slice(0, shard.indexOf(":"))) && !shard.startsWith("global:")) return null;
-    return shard;
+    return typeof shard === "string" && isValidShardName(shard) && isKnownShard(kinds, shard) ? shard : null;
   };
 
   const stub = (env: EmberEnv, shard: string) => shardStub(env, manifest, shard);
