@@ -416,6 +416,20 @@ describe("a function that changes the identity it was given (#570)", () => {
     a.c.close();
   });
 
+  it.each([
+    ["Uint8Array", new Uint8Array(new ArrayBuffer(20_000), 0, 8)],
+    ["Int32Array", new Int32Array(new ArrayBuffer(20_000), 0, 1)],
+  ] as Array<[string, Uint8Array | Int32Array]>)("a small %s over a large buffer takes only its own bytes of the socket's attachment", async (what, key) => {
+    const shard = `shares:view-${what}`;
+    const a = await open(shard, ember({ key }));
+    expect(await a.q("promote")).toEqual({ value: false });
+    const stored = await runInDurableObject(shardStub(shard), (_, state) =>
+      state.getWebSockets().map((ws) => (ws.deserializeAttachment() as { identity?: Identity }).identity?.claims as { key?: Uint8Array | Int32Array } | undefined),
+    );
+    expect(stored.map((c) => c?.key?.buffer.byteLength)).toEqual([key.byteLength]);
+    a.c.close();
+  });
+
   it("an action and an HTTP action: what they call runs as the caller, and so does the next request of an app that keeps identities", async () => {
     const shard = "shares:edited-act";
     const identity = known.get(banned())!;

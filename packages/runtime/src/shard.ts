@@ -306,7 +306,8 @@ const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number
 const kept = (identity: Identity): Identity => {
   let own: Identity;
   try {
-    own = structuredClone(identity);
+    // `ownIdentity` first: it keeps only the bytes a view covers, where a structured clone takes the whole buffer behind it.
+    own = structuredClone(ownIdentity(identity));
   } catch {
     own = ownIdentity(identity); // a function in the claims: no attachment takes it, and the client is told so
   }
