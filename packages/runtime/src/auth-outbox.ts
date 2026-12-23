@@ -736,7 +736,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           if (typeof own === "function") await own.call(this, info, hasWork ? (rearmed ? null : running) : undefined);
           // Org data written since the replication turn ended: by that alarm (D-94's backfill), or by a request while it
           // ran, which leaves an alarm already due as it is, and that alarm then replaces it with its own next one (#584).
-          if (reader && typeof own === "function") await armForJournal(storage);
+          if (reader && hasWork) await armForJournal(storage);
           // A waiting snapshot's asks (one per home, each bounded) never hold the turns above (re-check C m-1).
           await turn?.asked;
         }

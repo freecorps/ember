@@ -150,9 +150,17 @@ describe("the replica family at N = 4 (#217 c5b2)", () => {
     expect(await states(w.org)).toEqual([{ source: "auth", snapshot: null }]);
   });
 
-  // Each write reaches the org's home from the member's (`deliver`), which must wake itself: no handler is run here.
+  // Each write reaches the org's home from another Auth shard, and the home must wake itself: no handler is run here.
   // Margin: due now, against a home whose next alarm is more than a minute away before the request (awaited first), so
   // without the wake-up the 15 s always pass. A home shard with nothing recent waits for its daily audit.
+  const idle = () =>
+    vi.waitFor(async () => {
+      const next = await runInDurableObject(authAt(O), (_i, st) => st.storage.getAlarm());
+      expect(next! - Date.now()).toBeGreaterThan(60_000);
+      expect(await backlog(authAt(O))).toBe(0);
+    }, { timeout: 10_000, interval: 100 });
+
+  // By the queue (`deliver`).
   it.each([
     ["renames themselves", (m: { token: string }) => call(true, "/update-user", m.token, { name: "Woken" }), ["Owner", "Woken"]],
     ["deletes their account", (m: { token: string }) => call(true, "/delete-user", m.token, { password: PASSWORD }), ["Owner"]],
@@ -161,13 +169,32 @@ describe("the replica family at N = 4 (#217 c5b2)", () => {
     const memberNames = () => sql<{ name: string }>(w.org, `SELECT u."name" FROM "auth:member" m JOIN "auth:user" u ON u."id" = m."userId" ORDER BY u."name"`).then((r) => r.map((u) => u.name));
     await settle();
     expect(await memberNames()).toEqual(["Member", "Owner"]);
-    await vi.waitFor(async () => {
-      const next = await runInDurableObject(authAt(O), (_i, st) => st.storage.getAlarm());
-      expect(next! - Date.now()).toBeGreaterThan(60_000);
-      expect(await backlog(authAt(O))).toBe(0);
-    }, { timeout: 10_000, interval: 100 });
+    await idle();
     await write(w.member);
     await vi.waitFor(async () => expect(await memberNames()).toEqual(names), { timeout: 15_000, interval: 100 });
+  });
+
+  // By a routed write (`remote`): a server-side `api()` runs on the caller's home. The member it changes is homed with
+  // the organization: for one homed elsewhere, a message queued to their home sets the alarm too.
+  it("a role an admin homed on 1 changes through `auth.api`: the org shard hears it from 3 at once (#584)", async () => {
+    const w = await world(true);
+    const roles = () => sql<{ userId: string; role: string }>(w.org, `SELECT "userId", "role" FROM "auth:member"`).then((r) => Object.fromEntries(r.map((m) => [m.userId, m.role])));
+    const email = await emailAt(O);
+    const inv = (await call(true, "/organization/invite-member", w.owner.token, { email, role: "member", organizationId: w.org })) as { id: string };
+    const other = await call(true, "/sign-up/email", null, { email, password: PASSWORD, name: "Other" });
+    await call(true, "/organization/accept-invitation", other.token, { invitationId: inv.id });
+    const { members } = (await call(true, `/organization/list-members?organizationId=${w.org}`, w.owner.token)) as { members: Array<{ id: string; userId: string }> };
+    const memberId = (user: string) => members.find((m) => m.userId === user)!.id;
+    await call(true, "/organization/update-member-role", w.owner.token, { memberId: memberId(w.member.id), role: "admin", organizationId: w.org });
+    await settle();
+    expect(await roles()).toEqual({ [w.owner.id]: "owner", [w.member.id]: "admin", [other.user.id]: "member" });
+    await idle();
+    SHARDS_RPCS.length = 0;
+    const input = { headers: [["authorization", `Bearer ${w.member.token}`]] as [string, string][], body: { memberId: memberId(other.user.id), role: "admin", organizationId: w.org } };
+    expect(await shardsAuth.api("updateMemberRole", input, env as never)).toMatchObject({ ok: true });
+    // Only `remote` reached the organization's home.
+    expect([...new Set(SHARDS_RPCS.filter(([k]) => k === O).map(([, m]) => m))]).toEqual(["remote"]);
+    await vi.waitFor(async () => expect(await roles()).toMatchObject({ [other.user.id]: "admin" }), { timeout: 15_000, interval: 100 });
   });
 
   it("D-95: a resync reaching another shard is refused (no wipe); the admin hook routes to the home; `all` reports a silent shard alone", async () => {
