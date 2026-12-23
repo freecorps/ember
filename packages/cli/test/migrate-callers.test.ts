@@ -10,7 +10,7 @@ import { emberTest } from "@freecorps/ember-testing";
 import { describe, expect, it, vi } from "vitest";
 import { Analysis } from "../src/migrate/analyze.ts";
 import { WORK } from "../src/migrate/records.ts";
-import { answered, app, HEAD, holes, REFUSED, root, type Call } from "./migrate-app.ts";
+import { answered, app, compare, HEAD, holes, REFUSED, root, textOf, type Call } from "./migrate-app.ts";
 
 const CHECK = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject };`;
 const fnOf = (kind: "query" | "mutation" | "action", name: string, body: string) => `export const ${name} = ${kind}({ args: { id: v.id("docs") }, handler: async (ctx) => { ${body}\nreturn "secret"; } });\n`;
@@ -562,6 +562,25 @@ ${fnOf("query", "q", "await Books.load(ctx); kept.shelf = new Books();")}${fnOf(
     }
   }, 60_000);
 
+  // The function of a query that something else keeps, and an action calls: by a name that is not followed, or its own.
+  const KEPT: Record<string, [pre: string, handler: (fn: string) => string, call: string]> = {
+    member: ["const kept: any = {};", (fn) => `kept.check = ${fn}`, "await kept.check(ctx)"],
+    variable: ["let kept: any;", (fn) => `(kept = ${fn})`, "await kept(ctx)"],
+    store: ["const store: any[] = []; const keep = <T,>(f: T): T => { store.push(f); return f; };", (fn) => `keep(${fn}) as any`, "await store[0](ctx)"],
+    computed: [`const k: string = "check"; const box: any = {};`, (fn) => `(box.all = { check: ${fn} } as any)[k]`, "await box.all[k](ctx)"],
+    itself: ["const kept: any = {};", (fn) => fn.replace("async (ctx: any) => {", "async function me(ctx: any): Promise<any> { kept.me = me;"), `await (kept.me ?? (() => "none"))(ctx)`],
+  };
+  it.each(Object.entries(KEPT))("the function of a query that is kept for an action never answers for nobody there: %s", async (name, [pre, handler, call]) => {
+    const args = `args: { id: v.id("docs") }`;
+    const a = await app(`callers-kept-${name}`, `${HEAD}${pre}\nexport const q = query({ ${args}, handler: ${handler(`async (ctx: any) => { ${CHECK.replace(/return .*/, "")} return "secret"; }`)} });\nexport const act = action({ ${args}, handler: async (ctx) => ${call} });\n`);
+    const out = await compare(a, [{ fn: "q", kind: "query" }, { fn: "act", kind: "action" }]);
+    expect(out.act!.original).toEqual([{ error: "denied" }, { value: "secret" }]);
+    const both = (of: string) => [1, 2].map(() => ({ error: expect.stringMatching(of) }));
+    // Known by its own name, it is a query's and becomes synchronous: in the action the check fails, for everyone.
+    if (name === "itself") return expect([out.q!.converted, out.act!.converted]).toEqual([out.q!.original, both("syncValue\\(\\) was given a Promise")]);
+    expect([out.q!.converted, out.act!.converted]).toEqual([both("returned a Promise"), out.act!.original]);
+  }, 60_000);
+
   // (The rest of its registry is not converted, so the builder over it refuses.)
   it("a trigger registered in a loop or by a function runs in a mutation; one of another registry does not", async () => {
     const text = (made: string) => `${HEAD}${made}
@@ -579,7 +598,7 @@ ${fnOf("query", "q", "await check(ctx);")}`;
   it("reads an object typed in the comments of a JavaScript file", async () => {
     const held = `/** @typedef {{ user: (ctx: any) => Promise<void> }} Checks */\n/** @type {Checks} */\nexport const checks = { async user(ctx) { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); } };\n`;
     const { r } = await app("callers-jsdoc", `${HEAD}import { checks } from "./held";\n${fnOf("query", "q", "await checks.user(ctx);")}${fnOf("action", "a", "await checks.user(ctx);")}`, { "held.js": held }, true);
-    expect(r.outputs["held.js"] ?? held).toContain("async user(ctx) { const who = await ");
+    expect(textOf(r, "held.js", held)).toContain("async user(ctx) { const who = await ");
   }, 60_000);
 
   it("an unknown caller is one root, named once with the call that is not understood", async () => {
@@ -651,7 +670,8 @@ ${fnOf("query", "q", "await audit(ctx); await check(ctx);")}`, {}, true);
     expect(of).toHaveLength(guards);
     // What was not read is not known.
     for (const fn of of) expect(a.callers.unseen(fn)).toBeDefined();
-    expect(a.followed).toBeLessThanOrEqual(WORK);
+    // (It ended because there was too much, not because nothing was read.)
+    expect(a.followed).toBe(WORK);
   }, 60_000);
 
   it("every function a callee may be, or none", () => {

@@ -39,6 +39,13 @@ import { v } from "convex/values";
 export default defineSchema({ docs: defineTable({ body: v.string() }), audit: defineTable({ by: v.string() }) });
 `;
 
+/** The functions that got a synchronous copy, and of which an item says that none can be made: `file: name`. */
+export const copiedAndNot = (findings: App["r"]["findings"]): string[] => {
+  const said = (code: string, what: RegExp) => findings.filter((f) => f.code === code && what.test(f.message)).map((f) => `${f.file}: ${f.message.split(" takes ")[0]}`);
+  const copied = said("sync-twin", / takes /);
+  return said("mixed-ctx", / takes .*(no synchronous copy can be made|a synchronous copy .* would still be async)/).filter((x) => copied.includes(x));
+};
+
 /** Converts an app of one module of functions, `b.ts` (and others it imports), runs codegen on it and loads it. */
 export async function app(name: string, b: string, files: Record<string, string> = {}, onlyConverted?: unknown) {
   const dir = join(root, name);
@@ -56,10 +63,7 @@ export async function app(name: string, b: string, files: Record<string, string>
   // The index of who calls what misses nothing that TypeScript's own finds, in any app here.
   expect(missedReferences(join(dir, "convex")).missed, `${name}: references the index misses`).toEqual([]);
   const r = migrateConvex({ src: join(dir, "convex"), out: join(dir, "ember") });
-  // No item says that no copy can be made of a function that got one.
-  const said = (code: string, what: RegExp) => r.findings.filter((f) => f.code === code && what.test(f.message)).map((f) => `${f.file}: ${f.message.split(" takes ")[0]}`);
-  const copied = said("sync-twin", / takes /);
-  expect(said("mixed-ctx", /no synchronous copy can be made/).filter((x) => copied.includes(x)), `${name}: a copy, and an item that there is none`).toEqual([]);
+  expect(copiedAndNot(r.findings), `${name}: a copy, and an item that there is none`).toEqual([]);
   // (Of some apps only what the codemod says is asked: they do not run.)
   if (onlyConverted) return { r } as never;
   const gen = await codegen(loadProject(dir));
@@ -74,12 +78,16 @@ export async function app(name: string, b: string, files: Record<string, string>
 export type App = Awaited<ReturnType<typeof app>>;
 export type Outcome = { value: unknown } | { error: string };
 export const REFUSED: Outcome = { error: "refused" };
-export const outcome = async (run: () => Promise<unknown>): Promise<Outcome> => {
+/** What the codemod wrote to refuse a call: a builder's `notMigrated`, a trigger's `throw`. */
+const refusal = (code: string | undefined, message: string): boolean =>
+  (code === "InvalidFunction" && message.includes("is not migrated yet")) || /^the trigger on \w+ is not migrated yet: /.test(message);
+/** `ofRefused`: the function is of a builder that refuses, so its arguments may be refused before the call is. */
+export const outcome = async (run: () => Promise<unknown>, ofRefused = false): Promise<Outcome> => {
   try {
     return { value: JSON.parse(JSON.stringify((await run()) ?? null, (k, x: unknown) => (k === "_id" || k === "_creationTime" ? undefined : x))) as unknown };
   } catch (e) {
-    const { message } = e as Error;
-    return /is not migrated yet/.test(message) ? REFUSED : { error: /denied|missing/.exec(message)?.[0] ?? `threw: ${message}` };
+    const { message, code } = e as Error & { code?: string };
+    return refusal(code, message) || (ofRefused && code === "ValidationError") ? REFUSED : { error: /denied|missing/.exec(message)?.[0] ?? `threw: ${message}` };
   }
 };
 
@@ -110,9 +118,9 @@ export async function compare(a: App, calls: readonly Call[], subjects: Readonly
       const as = subject ? a.t.withIdentity({ subject, issuer: "https://test", claims: subject === NAMELESS ? { ...CLAIMS, name: null } : CLAIMS }) : a.t;
       got.original.push(await outcome(() => original.call(c.fn, { id: was, ...structuredClone(c.args) }, subject)));
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const converted = await outcome(() => (as[c.kind] as (f: unknown, args: unknown) => Promise<unknown>)((anyApi as any).b[c.fn], { id, ...structuredClone(c.args) }));
+      const converted = await outcome(() => (as[c.kind] as (f: unknown, args: unknown) => Promise<unknown>)((anyApi as any).b[c.fn], { id, ...structuredClone(c.args) }), a.refuses(c.fn));
       // (The arguments a customization declares elsewhere are not the refused builder's: a call with them fails on them.)
-      const refused = converted === REFUSED || ("error" in converted && a.refuses(c.fn));
+      const refused = converted === REFUSED;
       got.converted.push(refused ? REFUSED : converted);
       if (refused || c.kind !== "mutation") continue;
       const rows = await a.t.run((ctx) => Object.fromEntries(["docs", "audit"].map((table) => [table, ctx.db.query(table as never).collect()])));
@@ -122,6 +130,12 @@ export async function compare(a: App, calls: readonly Call[], subjects: Readonly
   }
   return out;
 }
+/** The converted text of a file of the app; of one the codemod had nothing to change in, its own (`was`). A file it left out fails. */
+export const textOf = (r: App["r"], file: string, was: string): string => {
+  const status = r.files.find((f) => f.file === file)?.status;
+  expect(status, `${file} is among the files`).toMatch(/^(converted|copied|unchanged)$/);
+  return r.outputs[file] ?? was;
+};
 /** The calls whose answer, or writes, are neither the original's nor a refusal. */
 export const holes = (out: Awaited<ReturnType<typeof compare>>) =>
   Object.fromEntries(Object.entries(out).filter(([, x]) => x.wrote || x.converted.some((c, i) => c !== REFUSED && JSON.stringify(c) !== JSON.stringify(x.original[i]))));

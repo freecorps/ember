@@ -11,7 +11,7 @@ import { loadProject } from "../src/config.ts";
 import type { MigrateResult } from "../src/migrate/index.ts";
 import { notMigratedWarning } from "../src/not-migrated.ts";
 import { migrateCommand } from "../src/migrate/command.ts";
-import { app, compare, HEAD, holes, outcome, REFUSED, root, type App, type Call } from "./migrate-app.ts";
+import { app, compare, copiedAndNot, HEAD, holes, outcome, REFUSED, root, textOf, type App, type Call } from "./migrate-app.ts";
 import { oracle } from "./convex-oracle.ts";
 import { missedReferences } from "./references-check.ts";
 
@@ -778,13 +778,13 @@ export const twice = query({ args: { id: v.id("docs") }, handler: async (ctx) =>
   it("`--check` prints how many refuse, and the functions behind them", async () => {
     const dir = join(root, "check");
     mkdirSync(join(dir, "convex"), { recursive: true });
-    writeFileSync(join(dir, "convex", "a.ts"), `${HEAD}export const m = customMutation(mutation, later);\nexport const n = customMutation(m, customCtx(async () => ({ x: 1 })));\nexport const one = m({ args: {}, handler: async () => null });\nexport const two = n({ args: {}, handler: async () => null });\n`);
+    writeFileSync(join(dir, "convex", "a.ts"), `${HEAD}export const m = customMutation(mutation, later);\nexport const n = customMutation(m, customCtx(async () => ({ x: 1 })));\nexport const one = m({ args: {}, handler: async () => null });\nexport const two = n({ args: {}, handler: async () => null });\nexport const three = (m as any)({ args: {}, handler: async () => null }, "more");\n`);
     const said = vi.spyOn(console, "error").mockImplementation(() => {});
     const cwd = process.cwd();
     process.chdir(dir);
     try {
       expect(await migrateCommand(["convex", "--dry-run", "--check", "--report", "r.md"])).toBe(1);
-      expect(said.mock.calls.map((c) => String(c[0]))).toContain("migrate convex --check: 1 function builder(s) not converted; the 2 function(s) built with them refuse every call");
+      expect(said.mock.calls.map((c) => String(c[0]))).toContain("migrate convex --check: 1 function builder(s) not converted; the 3 function(s) built with them refuse every call");
     } finally {
       process.chdir(cwd);
       said.mockRestore();
@@ -1066,7 +1066,7 @@ export const named = internalQuery({ args: {}, handler: shared });
     }
   }, 60_000);
 
-  it("a function outside the app's folder is no known caller", async () => {
+  it("an action outside the app's folder is still a caller: the function keeps its await, and the query has a copy", async () => {
     const a = await app(
       "route-outside",
       `${HEAD}import { requireUser } from "./req";\nimport { run } from "../shared/act";\n${QUERY("outQ", "await requireUser(ctx);")}${ACTION("outA", "await run(ctx);")}`,
@@ -1127,6 +1127,9 @@ ${["locked", "assigned", "several"].map((f) => `${QUERY(`${f}Q`, `await ${f}(ctx
     expect(none.text).not.toMatch(/(locked|assigned|several)Sync/);
     const manual = none.r.findings.filter((f) => f.code === "mixed-ctx").map((f) => /no synchronous copy can be made \((.*)\): split/.exec(f.message)?.[1]);
     expect(manual).toEqual([expect.stringMatching(/uses it as an object/), expect.stringMatching(/uses it as an object/), "it has overloads"]);
+    // (What every app here is checked for, seen to find one: the first app's copy, said of a function of the second.)
+    const twin = barrel.r.findings.find((f) => f.code === "sync-twin")!;
+    expect(copiedAndNot([...none.r.findings, { ...twin, file: "b.ts", message: twin.message.replace("requireUser", "several") }])).toEqual(["b.ts: several"]);
   }, 60_000);
 
   // `checks.user` is then a member of the type, or of nothing, not the one written in the literal.
@@ -1179,7 +1182,8 @@ ${["locked", "assigned", "several"].map((f) => `${QUERY(`${f}Q`, `await ${f}(ctx
   it.each([`import held = require("./held");`, `import held from "./held";`, `const held: any = require("./held");`])("a function that is the whole of its module keeps its await: %s", async (from) => {
     const held = `import type { QueryCtx } from "./_generated/server";\nasync function user(ctx: QueryCtx) { ${CHECK} }\nexport = user;\n`;
     const a = await app(`holder-whole-${from.length}`, `${HEAD}${from}\n${QUERY("heldQ", "await held(ctx);")}${ACTION("heldA", "await held(ctx as any);")}`, { "held.ts": held }, "static");
-    expect(a.r.outputs["held.ts"] ?? held).toMatch(/async function user[^]*await ctx\.auth/);
+    expect(textOf(a.r, "held.ts", held)).toMatch(/async function user[^]*await ctx\.auth/);
+    expect(a.r.findings.some((f) => f.severity === "manual" && f.code === "async-handler" && f.message.includes("heldQ"))).toBe(true);
   }, 60_000);
 
   it("a function held by an object converts when only queries use it, by the name written there", async () => {
