@@ -54,6 +54,10 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/replicated-publish.test.ts": 2,
 };
 
+// A commit that writes after its change record throws in every project of this suite; in the build that ships it only costs
+// two rows (#493, src/turn-guard.ts).
+const STRICT = { __EMBER_GUARD_TEST__: "true" };
+
 export default defineConfig({
   ...workerdSourceResolve,
   plugins: [
@@ -72,11 +76,11 @@ export default defineConfig({
     fileParallelism: false,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 1.5) },
     projects: [
-      { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
-      { extends: true, define: { __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },
-      { extends: true, define: { __EMBER_CUT_TEST__: "true", __EMBER_DUE_TEST__: "true" }, test: { name: "cut", include: CUT_FLAG_ON } },
-      { extends: true, define: { __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },
-      { extends: true, define: { __EMBER_REPLICAS_TEST__: "true", __EMBER_DIR_TEST__: "true" }, test: { name: "replicas", include: [...REPLICAS_FLAG_ON, GUARD_BOTH] } },
+      { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
+      { extends: true, define: { ...STRICT, __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },
+      { extends: true, define: { ...STRICT, __EMBER_CUT_TEST__: "true", __EMBER_DUE_TEST__: "true" }, test: { name: "cut", include: CUT_FLAG_ON } },
+      { extends: true, define: { ...STRICT, __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },
+      { extends: true, define: { ...STRICT, __EMBER_REPLICAS_TEST__: "true", __EMBER_DIR_TEST__: "true" }, test: { name: "replicas", include: [...REPLICAS_FLAG_ON, GUARD_BOTH] } },
     ],
   },
 });

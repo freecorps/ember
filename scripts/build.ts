@@ -111,6 +111,7 @@ export const DIST_CONSTANTS: Record<string, Array<{ file: string; from: string; 
     { file: "dist/due.js", from: 'typeof __EMBER_DUE_TEST__ === "boolean" && __EMBER_DUE_TEST__', to: "false", name: "__EMBER_DUE_TEST__" },
     // The transaction guard's test hook (#493): stops a transaction at a write.
     { file: "dist/cut-test.js", from: 'typeof __EMBER_CUT_TEST__ === "boolean" && __EMBER_CUT_TEST__', to: "false", name: "__EMBER_CUT_TEST__" },
+    { file: "dist/turn-guard.js", from: 'typeof __EMBER_GUARD_TEST__ === "boolean" && __EMBER_GUARD_TEST__', to: "false", name: "__EMBER_GUARD_TEST__" },
   ],
 };
 

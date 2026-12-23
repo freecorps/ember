@@ -54,6 +54,21 @@ const cfg: EmberConfig = {
       task: mutation({ args: { at: v.number() }, handler: (ctx: MutationCtx, a: { at: number }) => void db(ctx).insert("tasks", a) }),
       sweep: internalMutation({ args: dueArgs("tasks"), handler: (ctx, a) => a.ids.forEach((id) => db(ctx as MutationCtx).delete(id)) }),
       command: mutation({ args: {}, handler: (ctx: MutationCtx) => void ctx.authCommands.user.update([{ field: "id", value: "u1" }], { name: "n" }) }),
+      note: mutation({ args: {}, handler: (ctx: MutationCtx) => void db(ctx).insert("notes", { body: "x" }) }),
+      nothing: mutation({ args: {}, handler: () => null }),
+      /** Touches `_files` and leaves nothing: the file is unknown. */
+      dropFile: mutation({
+        args: {},
+        handler: (ctx: MutationCtx) => {
+          try {
+            ctx.storage.delete("missing" as never);
+          } catch {
+            // as an app that deletes a file twice
+          }
+        },
+      }),
+      /** Reads the replicated table only once there is a note. */
+      ratesIfNoted: query({ handler: (ctx: QueryCtx) => (db(ctx).query("notes").collect().length ? db(ctx).query("rates").collect().length : -1) }),
       env: action({ handler: async (ctx: ActionCtx) => Object.keys(ctx.env as Record<string, unknown>).filter((k) => k.startsWith("EMBER_")).sort() }),
     },
   },
@@ -624,6 +639,71 @@ describe("targets pull under the test flag", () => {
       // What the instance holds in memory is what storage has, after a turn, a send and a check's end.
       expect(await runInDurableObject(stub(t), (i: Shard) => (i as unknown as { storedAlarm: number | null }).storedAlarm)).toBe(p.dueAt);
       c.close();
+    });
+
+    /** A live subscription whose last re-run began to read `rates`: no arm since, so `pull_fns` does not name it yet. */
+    const unrecorded = async () => {
+      const t = target();
+      const c = await connect(t);
+      await hello(c);
+      c.send({ t: "sub", qid: 1, fn: "t:ratesIfNoted", args: {} });
+      await c.waitFor(is("snap", (m) => m.qid === 1));
+      await idle(t);
+      expect(await rpc(t).mutation(t, "t:note", {}, null)).toMatchObject({ ok: true });
+      await c.waitFor(is("patch", () => true));
+      expect(await recorded(t)).toEqual([]);
+      return { t, c };
+    };
+    const recorded = (t: string) => runInDurableObject(stub(t), (_i, s) => JSON.parse((s.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'pull_fns'").toArray()[0]?.v as string | undefined) ?? "[]") as string[]);
+    const reopened = async (t: string) => (await rpc(t).inspect()).stats.guardReopened;
+    /** The next arm of this instance runs, then its transaction fails. */
+    const failAfterArm = (t: string) =>
+      runInDurableObject(stub(t), (inst: Shard) => {
+        const i = inst as unknown as { armAlarm(): void };
+        const real = i.armAlarm.bind(inst);
+        i.armAlarm = () => {
+          real();
+          i.armAlarm = real;
+          throw new Error("after the arm");
+        };
+      });
+
+    // The arm of these commits writes (`pullLive` notes the function), and all they keep is their outcome (`loneWrite`).
+    it("a mutation that only touches _files, whose arm notes a function that began to read a replicated table, is no error", async () => {
+      const { t, c } = await unrecorded();
+      expect(await rpc(t).mutation(t, "t:dropFile", {}, null, false, { dedupKey: "k" })).toMatchObject({ ok: true });
+      expect(await recorded(t)).toEqual(["t:ratesIfNoted"]);
+      expect(await reopened(t)).toBe(0);
+      c.close();
+    });
+
+    it("nor is the first mutation after a wake, which writes nothing, while the pull's first check runs", async () => {
+      const { t, c } = await unrecorded();
+      await checking(t, 1, async () => {
+        expect(await rpc(t).mutation(t, "t:nothing", {}, null, false, { dedupKey: "k" })).toMatchObject({ ok: true });
+        expect(await recorded(t)).toEqual(["t:ratesIfNoted"]);
+      });
+      expect(await reopened(t)).toBe(0);
+      c.close();
+    });
+
+    it("a transaction that fails after its arm forgets that the function was noted: the next arm notes it", async () => {
+      const { t, c } = await unrecorded();
+      await failAfterArm(t);
+      expect(await rpc(t).fileGenerateUpload(t, {})).toMatchObject({ ok: false });
+      expect(await recorded(t)).toEqual([]);
+      expect(await rpc(t).fileGenerateUpload(t, {})).toMatchObject({ ok: true });
+      expect(await recorded(t)).toEqual(["t:ratesIfNoted"]);
+      c.close();
+    });
+
+    it("the first commit with an Auth command, failed after its arm, leaves no memory of tables that are gone", async () => {
+      const t = target();
+      expect(await rpc(t).mutation(t, "t:note", {}, null)).toMatchObject({ ok: true });
+      await failAfterArm(t);
+      expect(await rpc(t).mutation(t, "t:command", {}, null)).toMatchObject({ ok: false });
+      expect(await rpc(t).mutation(t, "t:note", {}, null)).toMatchObject({ ok: true });
+      expect((await rpc(t).fileGenerateUpload(t, {})).ok).toBe(true);
     });
 
     it("a commit while the instance's first check still reads the head keeps it too; the check's end arms its own", async () => {

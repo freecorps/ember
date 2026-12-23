@@ -113,7 +113,7 @@ describe("DoSqlDriver", () => {
         if (fresh) sql.exec("DROP TABLE IF EXISTS _ember_guard; DROP TABLE IF EXISTS _ember_never");
         const d = new DoSqlDriver(state.storage);
         const exists = () => sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_guard'").toArray().length > 0;
-        d.guard.known(exists());
+        d.guard.known({ row: exists(), ring: false });
         const check = (wrote: boolean) => {
           const open = exists() && sql.exec("SELECT 1 FROM _ember_guard WHERE open IS NOT NULL").toArray().length > 0;
           expect(d.guard.isOpen).toBe(open);

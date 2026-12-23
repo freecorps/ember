@@ -245,10 +245,14 @@ export const keyOf = (name: ts.Node | undefined): string | undefined => {
   return name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) ? name.text : undefined;
 };
 const propName = (p: ts.ObjectLiteralElementLike): string | undefined => keyOf(p.name);
+/** A node that is only a type: `class A extends make(x)` has an expression there, which runs. */
+export function isTypeOnly(n: ts.Node): boolean {
+  return ts.isTypeNode(n) && !(ts.isExpressionWithTypeArguments(n) && ts.isHeritageClause(n.parent) && n.parent.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(n.parent.parent));
+}
 /** Inside a type (`typeof f`, an annotation): a reference that names a declaration, never calls it. */
 function inType(n: ts.Node): boolean {
   for (let p: ts.Node | undefined = n.parent; p && !ts.isSourceFile(p); p = p.parent) {
-    if (ts.isTypeNode(p) && !ts.isExpressionWithTypeArguments(p)) return true;
+    if (isTypeOnly(p)) return true;
     if (ts.isStatement(p) || isFnNode(p)) return false;
   }
   return false;
@@ -309,12 +313,16 @@ export class Analysis {
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
+  /** A file's path in the output, relative to the functions folder. */
   readonly rel: (file: string) => string;
+  /** What a file is called to a person: the original of a copy (outside.ts), else `rel`. */
+  readonly name: (file: string) => string;
 
-  constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string) {
+  constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string, name = rel) {
     this.program = program;
     this.files = files;
     this.rel = rel;
+    this.name = name;
     this.checker = program.getTypeChecker();
   }
 
@@ -611,10 +619,10 @@ export class Analysis {
     return sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   }
   where(n: ts.Node): string {
-    return `${this.rel(n.getSourceFile().fileName)}:${this.line(n)}`;
+    return `${this.name(n.getSourceFile().fileName)}:${this.line(n)}`;
   }
   find(n: ts.Node, severity: Severity, code: string, message: string): void {
-    const f: Finding = { file: this.rel(n.getSourceFile().fileName), line: this.line(n), severity, code, message };
+    const f: Finding = { file: this.name(n.getSourceFile().fileName), line: this.line(n), severity, code, message };
     this.findings.push(f);
     this.nodeOf.set(f, n);
   }
@@ -1946,7 +1954,7 @@ export class Analysis {
           const st = c.mixed!.stmt;
           const sf = st.getSourceFile();
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
-          const sites = new Set(t.refs.map((r) => `${this.rel(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
+          const sites = new Set(t.refs.map((r) => `${this.name(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
           this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type!, 60)}\`), and ${OTHERS} (${this.useWhat(c.mixed!.caller)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
         } else if (c.pure && this.converts(c) && !c.parent) {
           this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (its WebCrypto calls have synchronous forms, or it awaits only functions that do): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);

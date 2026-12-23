@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { EMBER_PLUGINS } from "../src/migrate/auth-config.ts";
 import { AUTO_INDEXES } from "../src/migrate/better-auth.ts";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
-import { app, AUTH, CONFIG, found, HEAD, inAction, inQuery, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
+import { app, AUTH, CONFIG, found, HEAD, HTTP, inAction, inQuery, message, project, read, ROOT, setup, snippet, verify } from "./better-auth-app.ts";
 
 const FIXTURE = fileURLToPath(new URL("./fixtures/convex-better-auth/convex", import.meta.url));
 const EXPECTED = fileURLToPath(new URL("./fixtures/convex-better-auth/expected", import.meta.url));
@@ -451,6 +451,11 @@ describe("adapter reads", () => {
   it("negative: a cursor, too many rows, a helper of every kind of function, a part handed on, a write", () => {
     const cursor = app(inAction(read("findMany", '{ model: "member", where: [], paginationOpts: { cursor: args.a, numItems: 5 } }')));
     expect(message(cursor, "auth-adapter")).toMatch(/pages with a cursor/);
+    for (const [more, name] of [["maximumRowsRead: 50", "maximumRowsRead"], ["...JSON.parse(args.a)", "...JSON.parse(args.a)"]] as const) {
+      const said = message(app(inAction(read("findMany", `{ model: "member", where: [], paginationOpts: { cursor: null, numItems: 5, ${more} } }`))), "auth-adapter");
+      expect(said).toContain(`its page has \`${name}\`, which \`ctx.authAdmin\` has no counterpart for`);
+      expect(said).not.toContain("cursor");
+    }
     const many = app(inAction(read("findMany", '{ model: "member", where: [], paginationOpts: { cursor: null, numItems: 1000 } }')));
     expect(message(many, "auth-adapter")).toMatch(/reads 1000 rows at once/);
     const mixed = app(`export async function memberOf(ctx: QueryCtx | ActionCtx, id: string) {\n  await fetch("https://example.test");\n  return await ${read("findOne", '{ model: "member", where: [{ field: "_id", value: id }] }')};\n}\nexport const f = query({ args: {}, handler: async (ctx) => await memberOf(ctx, "x") });\nexport const g = action({ args: {}, handler: async (ctx) => await memberOf(ctx, "x") });\n`);
@@ -616,7 +621,7 @@ describe("the options, the routes and the triggers", () => {
     expect(config).toContain("defineAuth((env) => {");
     expect(config).toContain("const vars = env as Record<string, string | undefined>;");
     expect(config).toContain("clientId: vars.GITHUB_ID!");
-    expect(config).toMatch(/sendMagicLink: async \(\) => \{\s+throw new Error\("TODO\(ember\): port magicLink.sendMagicLink/);
+    expect(config).toMatch(/sendMagicLink: async \(\) => \{\s+todo\("magicLink.sendMagicLink \(auth\.ts:\d+\)"\);\s+\}/);
     expect(config).not.toMatch(/baseURL|authComponent|convex-dev|convex\(/);
     expect(found(r, "auth.ts")).toEqual(["manual auth-config"]);
   });
@@ -669,6 +674,7 @@ it("the kept trigger handlers fit ember/triggers.ts exactly as the report says",
   const dir = project("triggers");
   const files = {
     "convex.config.ts": CONFIG,
+    "http.ts": HTTP,
     "schema.ts": 'import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ profiles: defineTable({ userId: v.string() }), left: defineTable({ userId: v.string() }) });\n',
     "auth.ts": setup({
       client: `{ authFunctions, triggers: {
@@ -749,8 +755,8 @@ export const f = mutation({ args: {}, handler: async (ctx) => {
   });
 
   it("negative: a reference deeper than an export, or to none, is a manual item with its target", () => {
-    const at = (path: string) => {
-      const files = { ...LOCAL, "ba/auth.ts": 'import { createAuth } from "../auth";\nexport const auth = createAuth({} as never);\nconst hidden = 1;\n' };
+    const at = (path: string, more: Record<string, string> = {}) => {
+      const files = { ...LOCAL, ...more, "ba/auth.ts": 'import { createAuth } from "../auth";\nexport const auth = createAuth({} as never);\nconst hidden = 1;\n' };
       const r = snippet({ ...files, "a.ts": `import { mutation } from "./_generated/server";\nimport { components } from "./_generated/api";\nexport const f = mutation({ args: {}, handler: async (ctx) => { await ctx.runMutation(components.betterAuth.${path}, {}); } });\n` });
       return r.findings.filter((f) => f.file === "a.ts" && f.severity !== "info").map((f) => `${f.severity} ${f.code}: ${f.message}`);
     };
@@ -758,6 +764,14 @@ export const f = mutation({ args: {}, handler: async (ctx) => {
     expect(at("auth.api.signUpEmail")).toEqual([expect.stringMatching(/^manual auth-api: .*does not export by that name, to Better Auth's server API.*`authClient`/)]);
     expect(at("codes.put.x")).toEqual([expect.stringMatching(/^manual auth-verification-codes: .*reaches through `put`/)]);
     for (const path of ["auth.hidden", "nope.f", "codes.teams.x"]) expect(at(path), path).toEqual([expect.stringMatching(/^manual component-call: .*`ctx\.authAdmin\.<model>`/)]);
+    // What another declaration beside it touches is not its own: on its line, in its statement, or ending where it starts.
+    const FN = (body: string) => `query({ args: {}, handler: async (ctx) => { ${body} } })`;
+    const codes = FN('return await ctx.db.query("verification").collect();');
+    for (const [before, after] of [[`export const old = ${codes}; export const`, ";"], [`export const old = ${codes},`, ";"], [`export const old = ${codes.replace("{ return", "{\n  return")}; export const`, ";"], ["export const", `, old = ${codes};`]] as const) {
+      const text = `import { query } from "./_generated/server";\n${before} teams = ${FN('return await ctx.db.query("team").collect();')}${after}\n`;
+      expect(at("codes.teams", { "ba/codes.ts": text }), text).toEqual([expect.stringMatching(/^review component-call: .*calls `teams`, a query/)]);
+      expect(at("codes.old", { "ba/codes.ts": text }), text).toEqual([expect.stringMatching(/^manual auth-verification-codes: .*calls `old`, a query/)]);
+    }
     expect(at("codes")).toEqual([expect.stringMatching(/^manual auth-adapter: .*hands the Better Auth component to other code.*`ctx\.authAdmin\.<model>`/)]);
     expect(at("codes.teams")).toEqual([expect.stringMatching(/^review component-call: .*calls `teams`, a query/)]);
   });
