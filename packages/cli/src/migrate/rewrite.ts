@@ -10,6 +10,7 @@ import type { BetterAuth } from "./better-auth.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, appStates, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
 import { readsOfState, type State } from "./states.ts";
+import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import type { Routes } from "./routes.ts";
 
@@ -592,7 +593,7 @@ export class FileRewriter {
 
   private keptItem(n: ts.CallExpression, states: readonly State[]): void {
     const flushed = states.filter((s) => s.flush);
-    this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${flushed.length ? "; one that puts nothing in it flushes nothing, where `onSuccess` ran each time: check that a flush of an empty value did nothing" : ""}`);
+    this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${flushed.length ? "; one that puts nothing in it flushes nothing, where `onSuccess` ran each time: check that a flush of an empty value did nothing" : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled one and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
   }
   /** `ctx.touched` → `ctx.txn.get(touchedState)`, what makes and flushes it → `defineTxnState` (states.ts). */
   private txnStates(): void {
@@ -622,6 +623,8 @@ export class FileRewriter {
       this.e.insert(p.type!.getStart(sf), "Omit<");
       this.e.insert(p.type!.end, `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
     }
+    // (What is written right after a statement that is taken out goes with that edit, whose place it would share.)
+    const cuts = new Map<number, ts.Node>();
     for (const n of gone) {
       if (!here(n)) continue;
       this.dropped.set(n, undefined);
@@ -629,15 +632,23 @@ export class FileRewriter {
         const texts = made.get(n as ts.Statement);
         made.delete(n as ts.Statement);
         if (texts) this.e.rearrange(n.getStart(sf), n.end, [texts.join("\n")]);
-        else this.removeStatement(n);
+        else cuts.set(this.afterStatement(n), n);
       }
     }
     for (const o of new Set([...gone].filter((n) => here(n) && ts.isObjectLiteralExpression(n.parent)).map((n) => n.parent as ts.ObjectLiteralExpression))) this.removeProperties(o, gone);
     for (const [st, texts] of made) {
       const after = states.find((s) => s.at === st)!.after;
       if (after) this.e.insert(st.end, `\n${texts.map((t) => `\n${t}`).join("\n")}`);
-      else this.e.insert(this.above(st), `${texts.join("\n")}\n\n`);
+      else {
+        const at = this.above(st);
+        const text = `${texts.join("\n")}\n\n`;
+        const cut = cuts.get(at);
+        if (cut) this.e.rearrange(cut.getStart(sf), at, [text]);
+        else this.e.insert(at, text);
+        cuts.delete(at);
+      }
     }
+    for (const [end, n] of cuts) this.e.rearrange(n.getStart(sf), end, []);
   }
   /** A name of `_generated/server`, imported here: typed with the app's tables. */
   private generatedName(name: string): string {
@@ -658,14 +669,13 @@ export class FileRewriter {
     for (const c of [...(ts.getLeadingCommentRanges(text, st.getFullStart()) ?? [])].reverse()) if (/^[ \t]*\r?\n?[ \t]*$/.test(text.slice(c.end, at))) at = c.pos;
     return at;
   }
-  private removeStatement(n: ts.Node): void {
-    const start = n.getStart(this.sf);
+  /** Where what follows a statement starts, when the statement is taken out. */
+  private afterStatement(n: ts.Node): number {
     let end = skipSpace(this.sf.text, n.end);
     if (this.sf.text[end] === "\r") end++;
     if (this.sf.text[end] === "\n") end++;
     // (With the indentation of the next line, when it is in a block.)
-    if (!ts.isSourceFile(n.parent)) end = skipSpace(this.sf.text, end);
-    this.e.rearrange(start, end, []);
+    return ts.isSourceFile(n.parent) ? end : skipSpace(this.sf.text, end);
   }
   /** Takes properties out of an object literal, each with one comma. */
   private removeProperties(o: ts.ObjectLiteralExpression, gone: ReadonlySet<ts.Node>): void {

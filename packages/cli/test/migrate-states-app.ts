@@ -1,0 +1,55 @@
+// The apps of the tests of what a builder keeps for its triggers (migrate-states.test.ts, migrate-states-forms.test.ts).
+import { expect } from "vitest";
+import { app, compare, HEAD, holes, type App } from "./migrate-app.ts";
+
+export const reasons = (a: App, builder = "lend") => a.r.findings.find((f) => f.code === "custom-builder" && f.message.startsWith(`${builder} (`))?.message;
+export const SIGNED = `if (!(await ctx.auth.getUserIdentity())) throw new Error("denied");`;
+/** Two books, and what the state has by then. */
+export const ADD = (builder: string, more = "") => `${builder}({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => { const book = await ctx.db.get(id); for (const n of [1, 2]) await ctx.db.insert("docs", { body: book.body + n }); ${more} return book.body; } } as any)`;
+export const TRIGGER = `triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.touched.add(change.newDoc!.body); });`;
+export const INDEX = `const reindex = async (ctx: MutationCtx, bodies: Set<string>) => { for (const by of bodies) await ctx.db.insert("audit", { by }); };`;
+/** (Not the row the test itself writes.) */
+export const NEW = `const isNew = (change: any) => change.operation === "insert" && change.newDoc.body !== "secret";\n`;
+export const PRE = `const triggers = new Triggers<any, any>();\n${NEW}`;
+export const input = (o: { made?: string; ctx?: string; hook?: string; before?: string; more?: string } = {}) =>
+  `{ args: {}, input: async (ctx) => { ${o.before ?? ""} ${o.made ?? "const touched = new Set<string>();"} return { ctx: ${o.ctx ?? "triggers.wrapDB({ ...ctx, touched })"}, args: {}, onSuccess: ${o.hook ?? "async () => { await reindex(ctx, touched); }"} ${o.more ?? ""} }; } }`;
+
+export interface Case {
+  source: string;
+  files?: Record<string, string>;
+  /** The functions called, `lendFn` when none is said. */
+  calls?: string[];
+  stops?: RegExp;
+  /** Every call fails, in both. */
+  fails?: boolean;
+  /** What the one manual item about the state says. */
+  manual?: RegExp;
+  has?: Array<string | RegExp>;
+}
+export const lend = (custom: string, pre = `${TRIGGER}\n${INDEX}`, more = "") => `${pre}\nexport const lend = customMutation(mutation, ${custom});\nexport const lendFn = ${ADD("lend", more)};\n`;
+
+/** Converts it, runs it in both, and asks what the case says. */
+export async function check(name: string, c: Case) {
+  const a = await app(`states-${name}`, `${HEAD}${/export const triggers/.test(Object.values(c.files ?? {}).join()) ? "" : PRE}${c.source}`, c.files);
+  const calls = c.calls ?? ["lendFn"];
+  const why = reasons(a);
+  if (c.stops) {
+    expect(why, a.text).toMatch(c.stops);
+    expect(calls.filter((fn) => !a.refuses(fn))).toEqual([]);
+    expect(a.text).not.toContain("defineTxnState(");
+    // The trigger that would find nothing refuses too.
+    expect(a.r.findings.some((f) => f.code === "trigger" && f.severity === "manual")).toBe(true);
+    return a;
+  }
+  expect(why, a.text).toBeUndefined();
+  const out = await compare(a, calls.map((fn) => ({ fn, kind: "mutation" as const })));
+  expect(holes(out), a.text).toEqual({});
+  for (const x of Object.values(out)) expect(x.converted.some((r) => "value" in r)).toBe(!c.fails);
+  // (`as any`, in every handler here.)
+  expect((a.gen.warnings ?? []).filter((w) => !/return type could not be inferred/.test(w))).toEqual([]);
+  // (A function built without the builder also has the item about the triggers its writes fire now.)
+  expect(a.r.findings.filter((f) => f.severity === "manual" && !(c.manual && f.code === "trigger-builder")).map((f) => f.message)).toEqual(c.manual ? [expect.stringMatching(c.manual)] : []);
+  expect(a.r.findings.some((f) => f.code === "txn-state")).toBe(true);
+  for (const h of c.has ?? []) expect(a.text).toMatch(typeof h === "string" ? new RegExp(h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) : h);
+  return a;
+}

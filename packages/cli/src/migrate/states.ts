@@ -8,18 +8,22 @@
 //
 // Each value is a key of the literal given to `wrapDB` that a trigger reads. It becomes a state when all of this is read:
 //
-// - What makes it needs nothing of the call: it names only what its module has at the top level.
-// - `onSuccess` does nothing but flush them, each once, one after the other: `f(ctx, value)`, or a loop over the record that
-//   makes them (`RUNS[k].flush(ctx, ctx[k])`). A check that throws after the last flush goes: `TxnStateFlushed` is that check.
-// - Every `ctx.<key>` of the app is seen, and is a read.
+// - What makes it is a value of the language and nothing else: literals, `new Set/Map/Array(…)` of such, or a function whose whole
+//   body is one `return` of those (`plain`).
+// - `onSuccess` does nothing but flush them, each once, one after the other: `await f(ctx, value)`, or a loop over the record
+//   that makes them (`await RUNS[k].flush(ctx, ctx[k])`). A check of one value after its flush (`if (touched.size) throw …`)
+//   stays, word for word, at the end of that flush.
+// - A flush reads nothing of `ctx` that a builder added, but for these.
+// - Every `ctx.<key>` of the app is a read, and a `ctx` that has them is only used by a member's name, or handed to a converted
+//   function that is followed (trigger-writes.ts, `strayUse`).
 //
-// Anything else is a reason, and the builder refuses as before (builders.ts).
+// Each is a list of what is accepted. Anything else is a reason, and the builder refuses as before (builders.ts).
 
 import ts from "typescript";
-import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
-import { readsOutside } from "./trigger-writes.ts";
-import { constantOf, isAssigned, isTopLevel, onlyDecl, outer, readFn, triggerFns, triggerReads, usesOf, writtenBy } from "./builders.ts";
+import { readsOutside, strayUse } from "./trigger-writes.ts";
+import { constantOf, isAssigned, isInSight, isTopLevel, onlyDecl, outer, readFn, triggerFns, triggerReads, usesOf, writtenBy } from "./builders.ts";
 
 export interface State {
   key: string;
@@ -51,14 +55,19 @@ export interface StateReads {
 }
 
 const WHY = {
-  create: (key: string) => `\`${key}\` is made from the call (its \`ctx\`, its arguments or what \`input\` read)`,
+  create: (key: string) => `what makes \`${key}\` is more than literals and \`new Set()\`, \`new Map()\` or \`new Array()\` of them, there or in a function whose whole body is one \`return\` of that: it would run at another time, or not at all`,
+  over: (what: string) => `\`${what}\` in the literal given to \`wrapDB\` may add, or replace, what the triggers read: write each key there`,
   used: (key: string) => `\`input\` uses \`${key}\` for more than its \`ctx\` and \`onSuccess\``,
   flush: (what: string) => `in \`onSuccess\`, \`${what}\` is not a call that flushes one of them, always, with its \`ctx\` and its value`,
+  check: (what: string) => `in \`onSuccess\`, \`${what}\` is a check that cannot be kept in the flush of one value: it must come after that flush, ask only about that value (a comparison with a literal, or a function that returns one), not hold for a value that nothing used, and \`throw new Error("…")\``,
+  reads: (what: string, field: string) => `\`${what}\` reads ${field} of its \`ctx\`, which Convex does not give it and a builder may: a flush has the \`ctx\` of every mutation`,
+  use: (what: string, where: string) => `\`${what}\` (${where}) uses a \`ctx\` that has it in a way that is neither a member's name nor an argument of a converted function that is followed`,
+  hidden: "not every function built with it can be seen",
   twice: (key: string) => `\`onSuccess\` flushes \`${key}\` more than once`,
   shape: "`input` does not return one object literal, with what it keeps in the literal given to `wrapDB`",
   several: (key: string) => `another builder adds \`${key}\` too: make both from one \`{ args, input }\``,
   read: (key: string, where: string) => `\`${key}\` is used at ${where} in a way that is not a read of \`ctx.${key}\``,
-  refills: (key: string, what: string) => `\`${what}\`, or a trigger that its writes run, uses \`${key}\` after it was flushed, and nothing writes that out in Convex: \`throw\` afterwards when it is not empty, or write to a table without that trigger`,
+  refills: (key: string, what: string, own: boolean) => `\`${what}\`, or a trigger that its writes run, uses \`${key}\` ${own ? "while it is" : "after it was"} flushed, and nothing writes that out in Convex: write to a table without that trigger${own ? "" : `, flush \`${key}\` last, or \`throw\` afterwards when it is not empty`}`,
   outside: (key: string, where: string, by: string) => `\`ctx.${key}\` is read at ${where} for ${by} too, which is no mutation: only a mutation has \`ctx.txn\``,
   files: (key: string) => `what makes \`${key}\` and what flushes it are not in one module`,
 };
@@ -81,6 +90,15 @@ const answerOf = (a: Analysis, fn: FnNode): ts.Expression | undefined => {
   const all = a.returnsOf(fn);
   return all.length === 1 && all[0] ? all[0] : undefined;
 };
+/** The expression that is all a function does. */
+const wholeOf = (fn: FnNode): ts.Expression | undefined => {
+  if (!fn.body || isAsync(fn) || fn.asteriskToken || usesArguments(fn)) return undefined;
+  if (!ts.isBlock(fn.body)) return fn.body;
+  const [only, more] = fn.body.statements;
+  return only && !more && ts.isReturnStatement(only) ? only.expression : undefined;
+};
+/** A value of the language, as what makes it says: the one that nothing used yet. */
+type Fresh = string | number | boolean | null | undefined | Set<Fresh> | Map<Fresh, Fresh> | Fresh[] | { [key: string]: Fresh };
 
 /** What a name or an expression is, while `onSuccess` is read. */
 type Value =
@@ -93,11 +111,12 @@ type Scope = Map<ts.Symbol, Value>;
 
 class Maker {
   readonly gone = new Set<ts.Node>();
-  readonly made = new Map<string, { create: string; at: ts.Statement; after: boolean; record?: ts.VariableDeclaration }>();
-  readonly order: Array<{ key: string; text: string; at: ts.Statement; after: boolean; fn: FnNode; arg: number; fires: boolean }> = [];
+  readonly made = new Map<string, { create: string; at: ts.Statement; after: boolean; fresh: Fresh }>();
+  /** Its flushes in their order. `call`: what flushes it; `checks`: what follows it there. */
+  readonly order: Array<{ key: string; call: string; checks: string[]; at: ts.Statement; fn: FnNode; arg: number; fires: boolean }> = [];
   why: string | undefined;
-  /** Those that a check after the flushes asks about. */
-  readonly checked = new Set<string>();
+  /** Those that a check asks about, once this many were flushed. */
+  readonly checked = new Map<string, number>();
   /** The constants of `input` that hold a value of a key, or all those of a record. */
   private readonly held = new Map<ts.Symbol, string | "all">();
   private readonly helpers = new Set<FnNode>();
@@ -128,28 +147,97 @@ class Maker {
     visit(e);
     return ok;
   }
+  /** A name of the language: `Set`, that no declaration of the app or import is. */
+  private isGlobal(e: ts.Expression, ...names: string[]): boolean {
+    const s = ts.isIdentifier(e) && names.includes(e.text) ? this.a.checker.getSymbolAtLocation(e) : undefined;
+    return !!s && !(s.flags & ts.SymbolFlags.Alias) && !!s.declarations?.length && s.declarations.every((d) => d.getSourceFile().isDeclarationFile && !this.a.inProject(d));
+  }
+  /**
+   * The value an expression makes, when that is all it does and it makes another each time: literals, `new Set/Map/Array(…)` of
+   * such, a call of a function whose whole body is one `return` of those.
+   */
+  private plain(e: ts.Expression, depth = 0): { fresh: Fresh } | undefined {
+    const x = skipOuter(e);
+    if (depth > 8) return undefined;
+    if (ts.isStringLiteralLike(x)) return { fresh: x.text };
+    if (ts.isNumericLiteral(x)) return { fresh: Number(x.text) };
+    if (x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword) return { fresh: x.kind === ts.SyntaxKind.TrueKeyword };
+    if (x.kind === ts.SyntaxKind.NullKeyword) return { fresh: null };
+    if (ts.isIdentifier(x)) return x.text === "undefined" ? { fresh: undefined } : undefined;
+    if (ts.isPrefixUnaryExpression(x)) return x.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(x.operand) ? { fresh: -Number(x.operand.text) } : undefined;
+    const list = (xs: readonly ts.Expression[]): Fresh[] | undefined => {
+      const all = xs.map((y) => (ts.isSpreadElement(y) || ts.isOmittedExpression(y) ? undefined : this.plain(y, depth + 1)));
+      return all.every((y) => y !== undefined) ? all.map((y) => y.fresh) : undefined;
+    };
+    if (ts.isArrayLiteralExpression(x)) {
+      const all = list(x.elements);
+      return all && { fresh: all };
+    }
+    if (ts.isObjectLiteralExpression(x)) {
+      const out: { [key: string]: Fresh } = {};
+      for (const p of x.properties) {
+        const key = keyOf(p.name);
+        const v = ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) ? this.plain(p.initializer, depth + 1) : undefined;
+        if (!v || key === undefined || key === "__proto__") return undefined;
+        out[key] = v.fresh;
+      }
+      return { fresh: out };
+    }
+    if (ts.isNewExpression(x) && this.isGlobal(x.expression, "Set", "Map", "Array")) {
+      const all = list(x.arguments ?? []);
+      try {
+        return all && { fresh: Reflect.construct({ Set, Map, Array }[x.expression.getText()]!, all) as Fresh };
+      } catch {
+        return undefined; // (`new Set(1)` throws: each call would.)
+      }
+    }
+    if (!ts.isCallExpression(x) || x.arguments.length || x.questionDotToken) return undefined;
+    const callee = skipOuter(x.expression);
+    // (`RUNS.words.create()`)
+    const on = ts.isPropertyAccessExpression(callee) && !callee.questionDotToken ? this.value(callee.expression, new Map()) : undefined;
+    const f = on?.is === "entry" ? this.member(on.of, on.key, (callee as ts.PropertyAccessExpression).name.text) : readFn(this.a, callee);
+    return f && this.plainFn(f, depth);
+  }
+  private plainFn(f: FnNode, depth = 0): { fresh: Fresh } | undefined {
+    const whole = paramsOf(f).length ? undefined : wholeOf(f);
+    return whole && this.plain(whole, depth + 1);
+  }
   /** A key and what makes its value, as `input` or a function without parameters writes it. */
   private make(key: string, e: ts.Expression, type?: ts.TypeNode): void {
-    const call = skipOuter(e);
-    const f = ts.isCallExpression(call) ? this.a.functionOf(call.expression) : undefined;
-    if (this.made.has(key) || !this.hoists(e) || (f && isAsync(f))) return void this.fail(WHY.create(key));
-    const body = ts.isObjectLiteralExpression(call) ? `(${e.getText()})` : e.getText();
-    this.made.set(key, { create: `()${type ? `: ${type.getText()}` : ""} => ${body}`, at: statementOf(e), after: false });
+    const value = this.plain(e);
+    // (One of its types may be a name of the function's own.)
+    if (this.made.has(key) || !value || !this.hoists(e)) return void this.fail(WHY.create(key));
+    const body = ts.isObjectLiteralExpression(skipOuter(e)) ? `(${e.getText()})` : e.getText();
+    this.made.set(key, { create: `()${type ? `: ${type.getText()}` : ""} => ${body}`, at: statementOf(e), after: false, ...value });
   }
 
   /** The keys of the literal given to `wrapDB`: those the triggers read. */
-  keys(o: ts.ObjectLiteralExpression, wanted: ReadonlySet<string>): void {
+  keys(o: ts.ObjectLiteralExpression, wanted: ReadonlySet<string>, ctx: ts.Symbol | undefined): void {
     for (const p of o.properties) {
       if (ts.isSpreadAssignment(p)) {
         const x = skipOuter(p.expression);
+        if (ctx && this.a.symbolOf(x) === ctx) continue;
+        const plain = literalOf(this.a, x)?.properties.map((y) => keyOf(y.name));
+        // (`...more`, after it, may put another in its place.)
+        if (plain && !plain.some((k) => k === undefined || wanted.has(k))) continue;
         const init = ts.isIdentifier(x) ? constantOf(this.a, x) : undefined;
         const from = init ? skipOuter(init) : x;
-        if (!ts.isCallExpression(from) || from.arguments.length) continue;
+        const unknown = () => void this.fail(WHY.over(norm(p, 40)));
+        if (!ts.isCallExpression(from) || from.arguments.length) {
+          unknown();
+          continue;
+        }
         const f = readFn(this.a, from.expression);
         const answer = f && !paramsOf(f).length && !isAsync(f) ? answerOf(this.a, f) : undefined;
-        const keys = answer && this.all(answer);
         // (One that makes none of them is the builder's own.)
-        if (!f || !keys?.some((k) => wanted.has(k))) continue;
+        const named = answer && literalOf(this.a, answer)?.properties.map((y) => keyOf(y.name));
+        if (named && !named.some((k) => k === undefined || wanted.has(k))) continue;
+        const keys = answer && this.all(answer);
+        if (!f || !keys?.some((k) => wanted.has(k))) {
+          unknown();
+          continue;
+        }
+        if (wholeOf(f) !== answer) this.fail(WHY.create(keys.find((k) => wanted.has(k))!));
         if (keys.some((k) => !wanted.has(k))) for (const k of keys) (wanted as Set<string>).add(k);
         this.helpers.add(f);
         this.gone.add(p);
@@ -162,7 +250,7 @@ class Maker {
       const x = value && skipOuter(value);
       const d = x && ts.isIdentifier(x) ? onlyDecl(this.a, x) : undefined;
       this.gone.add(p);
-      // A constant of `input` that holds it; one of the module is shared by every mutation, and is not made at all.
+      // A constant of `input` that holds it. (One of the module is shared by every mutation.)
       if (d && ts.isVariableDeclaration(d) && !isTopLevel(d) && constantOf(this.a, x as ts.Identifier)) {
         this.make(key, d.initializer!, d.type);
         this.hold(x as ts.Identifier, key);
@@ -203,7 +291,7 @@ class Maker {
     const f = readFn(this.a, map.arguments[0]!);
     if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "map" || !f || isAsync(f)) return undefined;
     const list = this.value(callee.expression, new Map());
-    const answer = answerOf(this.a, f);
+    const answer = wholeOf(f);
     const pair = answer && skipOuter(answer);
     if (!list || (list.is !== "keys" && list.is !== "entries") || paramsOf(f).length !== 1 || !pair || !ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2) return undefined;
     const keys = this.keysOf(list.of);
@@ -216,9 +304,10 @@ class Maker {
       const made = ts.isCallExpression(v) && !v.arguments.length ? skipOuter(v.expression) : undefined;
       const member = made && ts.isPropertyAccessExpression(made) && this.value(made.expression, scope)?.is === "entry" ? made.name.text : undefined;
       const fn = member === undefined ? undefined : this.member(list.of, key, member);
-      if (at?.is !== "key" || !fn || isAsync(fn)) return undefined;
-      const text = `${(list.of.name as ts.Identifier).text}${access(key)}`;
-      this.made.set(key, { create: `() => ${text}.${member}()`, at: statementOf(list.of), after: true, record: list.of });
+      const value = fn && this.plainFn(fn);
+      if (at?.is !== "key" || !fn) return undefined;
+      if (!value) return this.fail(WHY.create(key)), keys;
+      this.made.set(key, { create: `() => ${entryText(list.of, key)}.${member}()`, at: statementOf(list.of), after: true, ...value });
     }
     return keys;
   }
@@ -246,7 +335,7 @@ class Maker {
     const call = v && skipOuter(v);
     if (call && ts.isCallExpression(call) && call.arguments.length === 1) {
       const f = readFn(this.a, call.expression);
-      const back = f && paramsOf(f).length === 1 ? answerOf(this.a, f) : undefined;
+      const back = f && paramsOf(f).length === 1 && !paramsOf(f)[0]!.initializer && !paramsOf(f)[0]!.dotDotDotToken ? wholeOf(f) : undefined;
       if (!f || !back || !ts.isIdentifier(skipOuter(back)) || this.a.symbolOf(skipOuter(back)) !== this.a.checker.getSymbolAtLocation(paramsOf(f)[0]!.name)) return undefined;
       v = call.arguments[0];
     }
@@ -291,7 +380,6 @@ class Maker {
       const r = of && this.value(of, scope, depth + 1);
       if (r) return r.is === "record" ? { is, of: r.of } : undefined;
     }
-    if (ts.isCallExpression(x) && this.a.isWrapDB(x)) return { is: "ctx", fires: true };
     if (!ts.isPropertyAccessExpression(x) && !ts.isElementAccessExpression(x)) return undefined;
     const by = ts.isPropertyAccessExpression(x) ? x.name.text : this.keyIn(x.argumentExpression, scope);
     if (by === undefined || x.questionDotToken) return undefined;
@@ -311,19 +399,22 @@ class Maker {
     return v?.is === "key" ? v.key : undefined;
   }
 
-  /** Reads the statements of `onSuccess`, and of the functions it calls to flush. */
+  /** Reads the statements of `onSuccess`, and of the functions it calls to flush: these forms, and no other. */
   run(fn: FnNode, scope: Scope, depth = 0): void {
-    if (depth > 4 || !fn.body) return void this.fail(WHY.flush(norm(fn, 40)));
-    if (!ts.isBlock(fn.body)) return this.flush(fn.body, scope, depth);
-    for (const s of fn.body.statements) this.statement(s, scope, depth);
+    if (depth > 4 || !fn.body || fn.asteriskToken || usesArguments(fn)) return void this.fail(WHY.flush(norm(fn, 40)));
+    if (!ts.isBlock(fn.body)) return this.flush(fn.body, scope, depth, true);
+    const { statements } = fn.body;
+    for (const s of statements) {
+      // (Anywhere else it ends the function, and what follows never runs.)
+      if (ts.isReturnStatement(s) && s === statements.at(-1)) s.expression && this.flush(s.expression, scope, depth, true);
+      else this.statement(s, scope, depth);
+    }
   }
   private statement(s: ts.Statement, scope: Scope, depth: number): void {
-    if (this.why) return;
-    if (ts.isEmptyStatement(s)) return;
-    if (ts.isExpressionStatement(s)) return this.flush(s.expression, scope, depth);
-    if (ts.isReturnStatement(s) && s === (s.parent as ts.Block).statements.at(-1)) return s.expression ? this.flush(s.expression, scope, depth) : undefined;
+    if (this.why || ts.isEmptyStatement(s)) return;
+    if (ts.isExpressionStatement(s)) return this.flush(s.expression, scope, depth, false);
     if (ts.isVariableStatement(s) && s.declarationList.flags & ts.NodeFlags.Const) {
-      for (const d of s.declarationList.declarations) if (!d.initializer || !this.value(d.initializer, scope)) this.fail(WHY.flush(norm(s, 60)));
+      for (const d of s.declarationList.declarations) if (!ts.isIdentifier(d.name) || !d.initializer || !this.value(d.initializer, scope)) this.fail(WHY.flush(norm(s, 60)));
       return;
     }
     if (ts.isForOfStatement(s) && !s.awaitModifier && ts.isVariableDeclarationList(s.initializer) && s.initializer.flags & ts.NodeFlags.Const) {
@@ -337,34 +428,109 @@ class Maker {
       }
       return;
     }
-    if (ts.isIfStatement(s) && !s.elseStatement && this.isCheck(s, scope)) return;
+    if (ts.isIfStatement(s)) return this.check(s, scope);
     this.fail(WHY.flush(norm(s, 60)));
   }
-  /** `if (RUNS[k].pending(ctx[k])) throw …`, once every value it names was flushed. */
-  private isCheck(s: ts.IfStatement, scope: Scope): boolean {
+
+  /** `if (RUNS[k].pending(ctx[k])) throw …`, once that value was flushed: the same words, at the end of its flush. */
+  private check(s: ts.IfStatement, scope: Scope): void {
     const then = ts.isBlock(s.thenStatement) ? s.thenStatement.statements : [s.thenStatement];
-    if (then.length !== 1 || !ts.isThrowStatement(then[0]!)) return false;
-    const named = new Set<string>();
+    const thrown = then.length === 1 && ts.isThrowStatement(then[0]!) ? skipOuter(then[0].expression) : undefined;
+    const keys = new Set<string>();
+    const says = this.onFresh(s.expression, scope, keys);
+    const [key] = keys;
+    const flushed = this.order.find((o) => o.key === key);
+    // (A value that nothing used is not flushed in Ember, so its check does not run: in Convex it must have passed.)
+    const passes = !!says && !says.is && !s.elseStatement && keys.size === 1 && !!flushed;
+    if (!passes || !thrown || !ts.isNewExpression(thrown) || !this.isGlobal(thrown.expression, "Error") || thrown.arguments?.length !== 1 || !this.isText(thrown.arguments[0]!, scope) || !this.isThere(s.expression, scope, flushed.at)) {
+      // (A flush that depends on something is no check.)
+      return void this.fail((thrown ? WHY.check : WHY.flush)(norm(s, 60)));
+    }
+    flushed.checks.push(`if (${this.textOf(s.expression, scope)}) throw ${this.textOf(thrown, scope)};`);
+    this.checked.set(key!, this.order.length);
+  }
+  /** What an expression says of values that nothing used, when it asks about them (`keys`) and nothing else. */
+  private onFresh(e: ts.Expression, scope: Scope, keys: Set<string>, depth = 0): { is: Fresh } | undefined {
+    const x = skipOuter(e);
+    if (depth > 8) return undefined;
+    const v = this.value(x, scope);
+    if (v?.is === "value") {
+      keys.add(v.key);
+      return { is: this.made.get(v.key)?.fresh };
+    }
+    if (v) return undefined;
+    const to = (y: ts.Expression) => this.onFresh(y, scope, keys, depth + 1);
+    if (ts.isNumericLiteral(x)) return { is: Number(x.text) };
+    if (ts.isStringLiteralLike(x)) return { is: x.text };
+    if (x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword) return { is: x.kind === ts.SyntaxKind.TrueKeyword };
+    if (ts.isPropertyAccessExpression(x) && !x.questionDotToken) {
+      const on = to(x.expression)?.is;
+      const name = x.name.text;
+      if (on instanceof Set || on instanceof Map) return name === "size" ? { is: on.size } : undefined;
+      if (Array.isArray(on)) return name === "length" ? { is: on.length } : undefined;
+      return on && typeof on === "object" && Object.hasOwn(on, name) ? { is: on[name] } : undefined;
+    }
+    if (ts.isPrefixUnaryExpression(x) && x.operator === ts.SyntaxKind.ExclamationToken) {
+      const on = to(x.operand);
+      return on && { is: !on.is };
+    }
+    if (ts.isBinaryExpression(x)) {
+      const [l, r] = [to(x.left), to(x.right)];
+      const does = l && r ? COMPARES[x.operatorToken.kind] : undefined;
+      return does && { is: does(l!.is as number, r!.is as number) };
+    }
+    if (!ts.isCallExpression(x) || x.questionDotToken) return undefined;
+    const callee = skipOuter(x.expression);
+    const on = ts.isPropertyAccessExpression(callee) ? this.value(callee.expression, scope) : undefined;
+    const fn = on?.is === "entry" ? this.member(on.of, on.key, (callee as ts.PropertyAccessExpression).name.text) : ts.isIdentifier(callee) ? readFn(this.a, callee) : undefined;
+    const whole = fn && wholeOf(fn);
+    if (!whole || paramsOf(fn).length !== x.arguments.length || paramsOf(fn).some((p) => p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name))) return undefined;
+    const given = x.arguments.map((y) => this.value(y, scope));
+    if (given.some((y) => y?.is !== "value")) return undefined;
+    const inner: Scope = new Map();
+    paramsOf(fn).forEach((p, i) => this.bind(p.name, given[i], inner));
+    return this.onFresh(whole, inner, keys, depth + 1);
+  }
+  /** What an error says: strings, and the keys of the record. */
+  private isText(e: ts.Expression, scope: Scope): boolean {
+    const x = skipOuter(e);
+    if (ts.isStringLiteralLike(x) || this.value(x, scope)?.is === "key") return true;
+    if (ts.isTemplateExpression(x)) return x.templateSpans.every((y) => this.isText(y.expression, scope));
+    return ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.PlusToken && this.isText(x.left, scope) && this.isText(x.right, scope);
+  }
+  /** Whether the functions of the app an expression names can be named where the state is. */
+  private isThere(e: ts.Expression, scope: Scope, at: ts.Statement): boolean {
     let ok = true;
     const visit = (n: ts.Node): void => {
-      if (ts.isAwaitExpression(n) || isFnNode(n)) ok = false;
-      const v = ts.isIdentifier(n) || ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) ? this.value(n, scope) : undefined;
-      if (v?.is === "value") {
-        named.add(v.key);
-        return void (ok &&= this.order.some((x) => x.key === v.key));
-      }
-      if (v?.is === "ctx") ok = false;
+      if (ts.isExpression(n) && this.value(n, scope)) return;
+      if (ts.isPropertyAccessExpression(n)) return visit(n.expression);
+      if (ts.isIdentifier(n)) ok &&= !!this.topLevel(n) && n.getSourceFile() === at.getSourceFile();
       ts.forEachChild(n, visit);
     };
-    visit(s.expression);
-    if (ok) for (const key of named) this.checked.add(key);
-    return ok && named.size > 0;
+    visit(e);
+    return ok;
   }
-  private flush(e: ts.Expression, scope: Scope, depth: number): void {
+  /** The same words, with what they call the value, the record's entry and its key where the flush is written. */
+  private textOf(e: ts.Expression, scope: Scope): string {
+    const start = e.getStart();
+    let out = e.getText();
+    const at: Array<[number, number, string]> = [];
+    const visit = (n: ts.Node): void => {
+      const v = ts.isExpression(n) ? this.value(n, scope) : undefined;
+      if (v?.is === "value" || v?.is === "key" || v?.is === "entry") return void at.push([n.getStart() - start, n.end - start, v.is === "value" ? "state" : v.is === "key" ? JSON.stringify(v.key) : entryText(v.of, v.key)]);
+      if (ts.isPropertyAccessExpression(n)) return visit(n.expression);
+      ts.forEachChild(n, visit);
+    };
+    visit(e);
+    for (const [from, to, text] of at.reverse()) out = out.slice(0, from) + text + out.slice(to);
+    return out;
+  }
+  /** `await reindex(ctx, touched)`; `answered`: what the function answers, that its caller waits for. */
+  private flush(e: ts.Expression, scope: Scope, depth: number, answered: boolean): void {
     const x = skipOuter(e);
     const call = ts.isAwaitExpression(x) ? skipOuter(x.expression) : x;
     const bad = () => void this.fail(WHY.flush(norm(e, 60)));
-    if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.some(ts.isSpreadElement)) return bad();
+    if ((call === x && !answered) || !ts.isCallExpression(call) || call.questionDotToken || call.arguments.some(ts.isSpreadElement)) return bad();
     const callee = skipOuter(call.expression);
     const args = call.arguments.map((y) => this.value(y, scope));
     const on = ts.isPropertyAccessExpression(callee) ? this.value(callee.expression, scope) : undefined;
@@ -380,9 +546,9 @@ class Maker {
       const decl = entry ? entry.of : this.topLevel(callee as ts.Identifier);
       if (!decl) return bad();
       const names = args.map((v) => (v!.is === "ctx" ? "ctx" : "state")).join(", ");
-      const text = `(ctx, state) => ${entry ? `${(entry.of.name as ts.Identifier).text}${access(key)}.${(callee as ts.PropertyAccessExpression).name.text}` : callee.getText()}(${names})`;
+      const text = `${entry ? `${entryText(entry.of, key)}.${(callee as ts.PropertyAccessExpression).name.text}` : callee.getText()}(${names})`;
       const at = entry ? statementOf(entry.of) : statementOf(call);
-      this.order.push({ key, text, at, after: !!entry, fn, arg: ctxAt, fires: (args[ctxAt] as { fires: boolean }).fires });
+      this.order.push({ key, call: text, checks: [], at, fn, arg: ctxAt, fires: (args[ctxAt] as { fires: boolean }).fires });
       return;
     }
     // One that flushes several: read as if it were written here.
@@ -416,7 +582,16 @@ class Maker {
     }
   }
 }
-const access = (key: string): string => (/^[A-Za-z_$][\w$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`);
+const entryText = (record: ts.VariableDeclaration, key: string): string => `${(record.name as ts.Identifier).text}${/^[A-Za-z_$][\w$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`}`;
+const COMPARES: { readonly [kind: number]: (l: number, r: number) => boolean } = {
+  [ts.SyntaxKind.GreaterThanToken]: (l, r) => l > r,
+  [ts.SyntaxKind.GreaterThanEqualsToken]: (l, r) => l >= r,
+  [ts.SyntaxKind.LessThanToken]: (l, r) => l < r,
+  [ts.SyntaxKind.LessThanEqualsToken]: (l, r) => l <= r,
+  [ts.SyntaxKind.EqualsEqualsEqualsToken]: (l, r) => l === r,
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken]: (l, r) => l !== r,
+};
+const flushText = (f: Maker["order"][number]): string => (f.checks.length ? `(ctx, state) => {\n    ${[`${f.call};`, ...f.checks].join("\n    ")}\n  }` : `(ctx, state) => ${f.call}`);
 
 /**
  * What a `{ args, input }` keeps for its triggers. Undefined: its triggers read nothing it adds, or something that is not
@@ -448,7 +623,9 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   if (!reads.size) return undefined;
 
   const m = new Maker(a);
-  m.keys(given, reads);
+  const own = paramsOf(fn)[0]?.name;
+  const raw = own && a.checker.getSymbolAtLocation(own);
+  m.keys(given, reads, raw);
   if (!m.made.size && !m.why) return undefined;
   const hook = prop("onSuccess");
   const inline = hook && (ts.isMethodDeclaration(hook) ? hook : valueOf(hook));
@@ -456,8 +633,6 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   if (hook && (!after || paramsOf(after).length > 1)) return { why: WHY.shape };
   if (hook && after && !m.why) {
     const scope: Scope = new Map();
-    const own = paramsOf(fn)[0]?.name;
-    const raw = own && a.checker.getSymbolAtLocation(own);
     if (raw) scope.set(raw, { is: "ctx", fires: false });
     for (const s of names) scope.set(s, { is: "ctx", fires: true });
     const got = paramsOf(after)[0]?.name;
@@ -476,11 +651,16 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   m.dropHelpers(within);
   if (m.why) return { why: m.why };
 
-  // In Convex a value that a flush fills again, itself or through a trigger, stays there: in Ember it is written out as well,
-  // or it is one flushed before, and the mutation fails (`TxnStateFlushed`).
+  // In Ember a flush has the `ctx` of every mutation: nothing of a builder's but the states.
+  for (const f of m.order) {
+    const field = triggerReads(a, f.fn, f.arg).find((x) => !(f.fires && m.made.has(x)));
+    if (field) return { why: WHY.reads(f.call, field === "ctx" ? "what is not known" : `\`${field}\``) };
+  }
+  // In Convex a value that a flush fills again, itself or through a trigger, stays there: in Ember its own is written out as
+  // well, and with one flushed before the mutation fails (`TxnStateFlushed`), as it does in Convex when a check after it says so.
   const regs = a.triggerRegistrations.filter((r) => registry && r.registry.declarations?.includes(registry));
   for (const [i, f] of m.order.entries()) {
-    const before = new Set(m.order.slice(0, i + 1).map((x) => x.key).filter((key) => !m.checked.has(key)));
+    const before = new Set(m.order.slice(0, i + 1).filter((x) => x === f || !((m.checked.get(x.key) ?? 0) > i)).map((x) => x.key));
     const run = new Set<FnNode>();
     const fire = (from: FnNode, at: number): void => {
       const tables = writtenBy(a, from, at);
@@ -492,7 +672,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
     if (f.fires) fire(f.fn, f.arg);
     const reads = [...(f.fires ? triggerReads(a, f.fn, f.arg) : []), ...[...run].flatMap((t) => triggerReads(a, t))];
     const again = reads.find((key) => before.has(key));
-    if (again) return { why: WHY.refills(again, f.text.replace(/^.*?=> /, "")) };
+    if (again) return { why: WHY.refills(again, f.call, again === f.key) };
   }
 
   const states: State[] = [];
@@ -501,7 +681,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
     const flushed = m.order[i];
     if (flushed && flushed.at.getSourceFile() !== made.at.getSourceFile()) return { why: WHY.files(key) };
     // (After the record that makes it, or before the builder: a flush only runs once every module is there.)
-    states.push({ key, name: "", at: made.at, after: made.after, create: made.create, ...(flushed ? { flush: flushed.text, ...(m.order.length > 1 ? { order: i + 1 } : {}) } : {}) });
+    states.push({ key, name: "", at: made.at, after: made.after, create: made.create, ...(flushed ? { flush: flushText(flushed), ...(m.order.length > 1 ? { order: i + 1 } : {}) } : {}) });
   }
   const left = given.properties.filter((p) => !m.gone.has(p));
   const whole = isEmpty && left.every((p) => ts.isSpreadAssignment(p) && a.symbolOf(skipOuter(p.expression)) === (paramsOf(fn)[0] && a.checker.getSymbolAtLocation(paramsOf(fn)[0]!.name))) && isOnly(fn, m.gone, answer!);
@@ -530,6 +710,7 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
   let out = readStates(a, fn, isEmpty);
   k.by.set(fn, out);
   if (out && !("why" in out)) {
+    const all = out;
     for (const s of out.states) {
       const r = readsOf(a, s.key, out.gone, fn);
       if ("why" in r) {
@@ -539,6 +720,9 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
       k.reads.set(s.key, r);
       s.name = nameFor(a, s);
     }
+    const stray = out === all ? strayUse(a, fn, all) : undefined;
+    if (stray) out = { why: WHY.use(norm(stray, 60), a.where(stray)) };
+    else if (out === all && !isInSight(a, fn)) out = { why: WHY.hidden };
     k.by.set(fn, out);
   }
   return out;
