@@ -179,7 +179,7 @@ export class StartedCalls {
         const run = runOf(at);
         const by = isFnNode(run) ? a.candidates.get(run) : undefined;
         if (by && a.sync.has(by.node) && rootOf(by).node !== f)
-          return this.add(rootOf(by), at, "uses", `\`${a.nameOf(f)}\` (${a.where(f)}) without waiting for it, and that one has to stay as it is: it ${verb} ${klass.why}`, klass.root!.at);
+          return this.add(rootOf(by), at, "uses", `\`${a.nameOf(f)}\` (${a.where(f)}) without waiting for it, and that one has to stay as it is: it ${verb} ${klass.why}`, klass.root?.at ?? f);
         if (by) return;
         // Code that is no candidate (a constructor, a function that makes a callback) has it for whoever runs it.
         const cls = ts.isFunctionLike(run) || ts.isPropertyDeclaration(run) ? run.parent : undefined;
@@ -658,6 +658,7 @@ export class StartedCalls {
     const climb = (f: ts.Node): void => {
       if (seen.has(f)) return;
       seen.add(f);
+      if (ts.isSourceFile(f)) return void out.push(undefined); // (what the module calls as it loads may keep it)
       const c = isFnNode(f) ? this.a.candidates.get(f) : undefined;
       // (A query cannot write, whatever it calls.)
       if (c?.role === "handler") return c.kind === "query" ? undefined : void out.push(c.node);

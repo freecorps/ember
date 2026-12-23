@@ -15,6 +15,25 @@ async function item(ctx: QueryCtx, id: string): Promise<Item | null> { return (a
 const q = (b: string) => `export const f = query({ args: {}, handler: async (ctx: QueryCtx, { id, on }: { id: string; on: boolean }) => { ${b} } });\n`;
 /** Every one says `yes` to a tenant because of what another tenant's call left. */
 const REFUSED: Record<string, string> = {
+  "in an element, by the function that asyncMap is given": `import { asyncMap } from "convex-helpers";\nconst GROUPS = [{ names: [] as string[] }];\n${q("await asyncMap(GROUPS, async (g) => { const d = await item(ctx, id); if (d) g.names.push(d.name); }); return GROUPS[0]!.names;")}`,
+  "in a map, by a function that another of convex-helpers is given": `import { eachOf } from "convex-helpers";\nconst seen = new Map<string, string[]>([["a", []]]);\n${q("const d = await item(ctx, id); eachOf(seen, (all: string[]) => all.push(d!.name)); return seen.get(\"a\");")}`,
+  "in a map, by a function that is called as the module loads": `type S = { ok: boolean };\nconst one: S = { ok: false };\nconst by = new Map<string, S>();\nfunction put(s: S) { by.set("a", s); }\nput(one);\n${q('if (one.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) by.get("a")!.ok = true; return "no";')}`,
+  "in a map, by a function whose calls are not known": `const names = new Map<string, string>();\nconst put = (d: Item) => { names.set(d._id, d.name); };\nexport const uses = { put };\n${q("const was = names.get(id); const d = await item(ctx, id); uses.put(d!); return was;")}`,
+  "by a function that an object is given in the place of its own": `type S = { ok: boolean };\nconst kept: S = { ok: false };\nconst ops: { go(x: S): boolean } = { go: (x) => x.ok };\nfunction install(all: Record<string, unknown>, k: string, f: (x: S) => boolean) { all[k] = f; }\ninstall(ops as never, "go", (x) => (x.ok = true));\n${q('if (kept.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) ops.go(kept); return "no";')}`,
+  "by a function that Object.assign puts in the place of another": `type S = { ok: boolean };\nconst kept: S = { ok: false };\nconst ops: { go(x: S): boolean } = { go: (x) => x.ok };\nObject.assign(ops, { go: (x: S) => (x.ok = true) });\n${q('if (kept.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) ops.go(kept); return "no";')}`,
+  "by a function that is put there by another name of the object": `type S = { ok: boolean };\nconst kept: S = { ok: false };\nconst ops: { go(x: S): boolean } = { go: (x) => x.ok };\nconst any = ops as any;\nany.go = (x: S) => (x.ok = true);\n${q('if (kept.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) ops.go(kept); return "no";')}`,
+  "by a function that is put in the place of another": `type S = { ok: boolean };\nconst kept: S = { ok: false };\nconst ops: { go(x: S): boolean } = { go: (x) => x.ok };\nops.go = (x) => (x.ok = true);\n${q('if (kept.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) ops.go(kept); return "no";')}`,
+  // What is not frozen, since a write to it would not throw, or would not be heard of.
+  "in a set that a constant holds": `const C = { ok: new Set<string>() };\nexport const uses = { get: () => C };\n${q('if (uses.get().ok.has(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().ok.add(id); return "no";')}`,
+  "in an instance that a constant holds": `class Log { #ok = false; open() { this.#ok = true; } get is() { return this.#ok; } }\nconst C = { log: new Log() };\nexport const uses = { get: () => C };\n${q('if (uses.get().log.is) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().log.open(); return "no";')}`,
+  "in what a package made, that a constant holds": `import { Index } from "some-index";\nconst C = { all: new Index() };\nexport const uses = { get: () => C };\n${q("const was = uses.get().all.of(id); const d = await item(ctx, id); uses.get().all.add(null, { id }); return [was, d!.n];")}`,
+  "in an object that another is made from": `const C = { __proto__: { ok: false } } as unknown as { ok: boolean };\nexport const uses = { get: () => C };\n${q('if (uses.get().ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().ok = true; return "no";')}`,
+  "in a date": `const at = new Date(0);\nexport const uses = { get: () => at };\n${q('if (uses.get().getTime()) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().setTime(1); return "no";')}`,
+  "in a map whose constant leaves": `const by = new Map([["a", { ok: false }]]);\nexport const uses = { get: () => by };\n${q('if (by.has(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().set(id, { ok: true }); return "no";')}`,
+  "in a field of a function that a constant holds": `function open() { return open.ok; }\nopen.ok = false;\nconst C = { open };\nexport const uses = { get: () => C };\n${q('if (uses.get().open()) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().open.ok = true; return "no";')}`,
+  "in a variable that a function of a constant writes": `let ok = false;\nconst C = { open: () => { ok = true; }, is: () => ok };\nexport const uses = { get: () => C };\n${q('if (uses.get().is()) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().open(); return "no";')}`,
+  "in a variable of the function that made a constant": `const make = () => { let ok = false; return { open: () => { ok = true; }, is: () => ok }; };\nconst C = make();\nexport const uses = { get: () => C };\n${q('if (uses.get().is()) return "yes"; const d = await item(ctx, id); if (d?.n === 0) uses.get().open(); return "no";')}`,
+  "in a `try`": `const C = { a: { ok: false } };\nexport const uses = { get: () => C };\nconst open = (c: any) => { c["a"].ok = true; };\nexport const ways = { open };\n${q('if (C.a.ok) return "yes"; const d = await item(ctx, id); try { if (d?.n === 0) ways["open"](Reflect.apply(uses.get, null, [C])); } catch {} return "no";')}`,
   set: `const ok = new Set<string>();\n${q('if (ok.has(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok.add(id); return "yes"; } return "no";')}`,
   "let flag": `let ok = false;\n${q('if (ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok = true; return "yes"; } return "no";')}`,
   record: `const ok: Record<string, boolean> = {};\n${q('if (ok[id]) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ok[id] = true; return "yes"; } return "no";')}`,
@@ -195,6 +214,10 @@ const REFUSED: Record<string, string> = {
   "a value of the arguments": `let last = "";\n${q('const was = last; last = id; return [was, await item(ctx, id)];')}`,
 };
 const LEFT: Record<string, string> = {
+  "a local of a function that a list calls as the module loads": `const uses: Record<string, (s: Set<string>) => number> = { size: (s) => s.size };\nconst SIZES = ["a", "b"].map((k) => { const seen = new Set<string>(); seen.add(k); return uses["size"]!(seen); });\n${q("const d = await item(ctx, id); return [SIZES, d!.n];")}`,
+  "a function of Convex, and a reference to it": `import { internalMutation } from "./_generated/server";\nimport { internal } from "./_generated/api";\nexport const lend = internalMutation({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("items", { n: 1 }); } });\nconst run = (...all: unknown[]) => all.length;\nexport const uses = { run, get: () => lend, books: () => internal.left0.lend };\n${q("const d = await item(ctx, id); return [run(internal.left0.lend, 1), d!.n];")}`,
+  "a list that asyncMap reads": `import { asyncMap } from "convex-helpers";\nconst KEYS = [{ key: "a", on: ["x"] }, { key: "b", on: [] }];\n${q("return await asyncMap(KEYS, async (k) => { const d = await item(ctx, id); return [k.key, d!.n]; });")}`,
+  "a function that only the module puts in another's place": `const say: { of(n: number): string } = { of: (n) => String(n) };\nsay.of = (n) => \`n\${n}\`;\n${q("const d = await item(ctx, id); return say.of(d!.n);")}`,
   "a client made once": `class Client { ask() { return 1; } }\nlet client: Client | undefined;\nfunction get() { if (!client) client = new Client(); return client; }\n${q("const d = await item(ctx, id); return d ? get().ask() : 0;")}`,
   "the same, by ??=": `class Client { ask() { return 1; } }\nlet client: Client | undefined;\nconst get = () => (client ??= new Client());\n${q("const d = await item(ctx, id); return d ? get().ask() : 0;")}`,
   "a static one": `class Client { static one?: Client; static get() { if (!Client.one) Client.one = new Client(); return Client.one; } ask() { return 1; } }\n${q("const d = await item(ctx, id); return d ? Client.get().ask() : 0;")}`,
@@ -234,12 +257,68 @@ const LEFT: Record<string, string> = {
   "a client of a component, given an action's ctx": `import { Index } from "some-index";\nconst index = new Index();\nexport const g = action({ args: {}, handler: async (ctx, { id }: any) => { await index.add(ctx, { id }); } });\n${q("const all = index.of(id); return [all, await item(ctx, id)];")}`,
 };
 
+/**
+ * Those of `REFUSED` whose write is in a way that is not followed, to a constant that is all the app's own data: the function
+ * converts, the constant is frozen as its module has loaded, and it is the write that throws. The next tenant is told nothing.
+ */
+const THROWS: ReadonlySet<string> = new Set([
+  "by a function that an object is given in the place of its own",
+  "by a function that Object.assign puts in the place of another",
+  "by a function that is put there by another name of the object",
+  "by a function that is put in the place of another",
+  "of a function that is handed on too",
+  "by the function that JSON.stringify is given",
+  "in a field of an instance, taken apart",
+  "in a field of an instance, by a name in quotes",
+  "in a field of an instance, by Object.values",
+  "in a field of an instance, taken from `this`",
+  "in a field that a constructor declares",
+  "in a field of an instance that is given to a function",
+  "by a method of the object that holds it",
+  "by a method that is put in the object that holds it",
+  "by another name of what it is put in",
+  "by what holds what it is put in",
+  "by a setter",
+  "by Object.assign to what has another name",
+  "by a method that another replaced",
+  "by a method that is put there by another name",
+  "by a function in a list, whose `this` is the list",
+]);
+/** Constants that nothing writes to, by uses that cannot be followed to the end: each converts, and is frozen. */
+const FROZEN: Record<string, string> = {
+  "a record of rows, read by its key and taken apart": `type Entry = { source: string; title: string; tags: string[] };\nconst BOOKS: Record<string, Entry> = { a: { source: "x", title: "A", tags: ["t"] } };\nfunction shown(k: string) { const { source: _s, ...rest } = BOOKS[k]!; return rest; }\nexport const uses = { shown };\n${q('const d = await item(ctx, id); return [shown("a"), d!.n];')}`,
+  "a record of lists of regular expressions": `type Kind = "isbn" | "issn";\nconst PATTERNS: Record<Kind, readonly RegExp[]> = { isbn: [/^items/, /^97[89]/i], issn: [/^x/] };\nconst is = (k: Kind, s: string) => PATTERNS[k].some((p) => p.test(s));\n${q('const d = await item(ctx, id); return [is("isbn", id), is("issn", id), d!.n];')}`,
+  "a default that is returned": `type Shelf = { width: number; books: string[] };\nconst EMPTY_SHELF: Shelf = { width: 3, books: [] };\nconst wide = (n: number) => n * 2;\nconst orEmpty = (s: Shelf | undefined): Shelf => s ?? EMPTY_SHELF;\nexport const uses = { orEmpty };\n${q("const d = (await ctx.db.get(id as never)) as unknown as { shelf?: Shelf } | null; const s = orEmpty(d?.shelf); return [wide(s.width), s];")}`,
+  "a list handed on with a cast": `type Line = { sku: string; price: number };\nconst LINES = [{ sku: "a", price: 2 }, { sku: "b", price: 3 }];\nfunction sum(all: readonly Line[], by: (l: Line) => number) { let t = 0; for (const l of all) t += by(l); return t; }\nfunction price(all: unknown) { return sum(all as readonly Line[], (l) => l.price); }\n${q("const d = await item(ctx, id); return price(LINES) + d!.n;")}`,
+  "a list of texts, in what a package is given": `import { Library } from "some-library";\nconst EXPAND = ["author", "copies"];\n${q("const d = await item(ctx, id); return [new Library().retrieve(id, { expand: EXPAND }), d!.n];")}`,
+  "a list of entries that hold functions": `type Words = { name: string };\nconst TEMPLATES = [{ key: "due", subject: (w: Words) => \`due: \${w.name}\` }, { key: "lost", subject(w: Words) { return \`\${this.key}: \${w.name}\`; } }];\nfunction subjects(words: Words) { const out: string[] = []; for (const t of TEMPLATES) out.push(t.subject(words)); return out; }\nconst find = (k: string) => TEMPLATES.find((t) => t.key === k)!;\nexport const uses = { find };\n${q('const d = await item(ctx, id); return [subjects(d!), find("lost").subject(d!)];')}`,
+  "a map made of a list": `type Loan = { key: string; days: number; notes: string[] };\nconst LIST: Loan[] = [{ key: "short", days: 7, notes: [] }, { key: "long", days: 30, notes: ["n"] }];\nconst BY_KEY: ReadonlyMap<string, Loan> = new Map(LIST.map((x) => [x.key, x]));\nconst loan = (k: string): Loan | undefined => BY_KEY.get(k);\nexport const loans = { loan };\n${q('const d = await item(ctx, id); return [loan("long"), loan(id), d!.n];')}`,
+  "a record of functions, walked by its keys": `type Sink = { create(n: number): string[]; flush(all: string[]): number; pending: (all: string[]) => boolean };\nconst SINKS: Record<string, Sink> = { mail: { create: (n) => [String(n)], flush: (all) => all.length, pending: (all) => all.length > 0 }, log: { create: () => [], flush: () => 0, pending: () => false } };\nfunction all(n: number) { const out: Record<string, unknown> = {}; for (const k of Object.keys(SINKS)) { const s = SINKS[k]!; const made = s.create(n); out[k] = [s.pending(made), s.flush(made)]; } return out; }\n${q("const d = await item(ctx, id); return all(d!.n);")}`,
+  "a cursor whose field is a function that the caller gives": `type Input = { at: number; wanted: () => boolean };\nconst START: Input = { at: 0, wanted: () => true };\nfunction walk(input: Input) { return input.wanted() ? input.at + 1 : input.at; }\n${q("const d = await item(ctx, id); return [walk(START), walk({ ...START, wanted: () => d!.n > 0 }), walk({ at: 5, wanted: () => false })];")}`,
+  "written as its module loads, then frozen": `type P = { seats: number; tags: string[] };\nconst PLANS: Record<string, P> = { free: { seats: 1, tags: [] } };\nPLANS.team = { seats: 5, tags: ["t"] };\nfunction add(k: string, p: P) { PLANS[k] = p; }\nadd("big", { seats: 9, tags: [] });\nconst plan = (k: string) => { const { tags: _t, ...rest } = PLANS[k]!; return rest; };\nexport const uses = { plan };\n${q('const d = await item(ctx, id); return [plan("team"), plan("big"), d!.n];')}`,
+  "what is in another constant, in itself, and in two": `type Node = { name: string; next?: Node; all: string[] };\nconst LEAF: Node = { name: "leaf", all: [] };\nconst ROOT: Node = { name: "root", next: LEAF, all: [] };\nconst root = () => ROOT;\nconst leaf = () => LEAF;\nexport const uses = { root, leaf };\n${q("const d = await item(ctx, id); return [root(), leaf(), d!.n];")}`,
+  "readonly, as const, and what satisfies a type": `const KINDS = ["a", "b"] as const;\nconst RULES = { a: { max: 1, on: ["x"] }, b: { max: 2, on: [] } } as const satisfies Record<(typeof KINDS)[number], { max: number; on: readonly string[] }>;\nconst rule = (k: (typeof KINDS)[number]) => { const { on: _o, ...rest } = RULES[k]; return rest; };\nexport const uses = { rule };\n${q("const d = await item(ctx, id); return [KINDS.map((k) => rule(k)), d!.n];")}`,
+};
+
+/** A cache and a list that a package has: `REFUSED`, for what a type says of it, and for `any`. */
+const LIBRARY = 'declare module "some-cache" { export class Cache<K, V> { has(k: K): boolean; get(k: K): V | undefined; set(k: K, v: V): this } export class List { allow(k: string): void; is(k: string): boolean; info(k: string): void } export function send(what: unknown): Promise<number> }\n';
+const BY_PACKAGE: Record<string, string> = {
+  "given to a helper with its load": `const cache = new Cache<string, boolean>();\nasync function cached(c: Cache<string, boolean>, k: string, load: () => Promise<boolean>) { if (c.has(k)) return c.get(k)!; const d = await load(); c.set(k, d); return d; }\n${q('return (await cached(cache, id, async () => (await item(ctx, id))?.n === 0)) ? "yes" : "no";')}`,
+  "by another name": `const cache = new Cache<string, boolean>();\n${q('const c = cache; if (c.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) c.set(id, true); return "no";')}`,
+  "by a function that gives it": `const cache = new Cache<string, boolean>();\nconst get = () => cache;\n${q('if (get().get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) get().set(id, true); return "no";')}`,
+  "in an object": `const cache = new Cache<string, boolean>();\nconst all = { cache };\n${q('if (all.cache.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) all.cache.set(id, true); return "no";')}`,
+  "by a method that is not known, whose result nobody has": `const list = new List();\n${q('if (list.is(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) list.allow(id); return "no";')}`,
+};
+
 /** The app of a case that is more than one file; `a.ts` has the query. */
 const FILES: Record<string, Record<string, string>> = {
   "from another file": { "state.ts": "export const ok = new Set<string>();\n", "a.ts": `import { ok } from "./state";\n${HEAD}${q('if (ok.has("a")) return "yes"; const d = await item(ctx, id); if (d?.n === 0) ok.add("a"); return "no";')}` },
   "exported again, under another name": { "state.ts": "export const ok = new Set<string>();\n", "all.ts": 'export { ok as seen } from "./state";\n', "a.ts": `import { seen as was } from "./all";\n${HEAD}${q('if (was.has("a")) return "yes"; const d = await item(ctx, id); if (d?.n === 0) was.add("a"); return "no";')}` },
   "a module taken whole": { "state.ts": "export const ok = new Set<string>();\n", "all.ts": 'export * from "./state";\n', "a.ts": `import * as state from "./all";\n${HEAD}${q('if (state.ok.has("a")) return "yes"; const d = await item(ctx, id); if (d?.n === 0) state.ok.add("a"); return "no";')}` },
   "a module taken whole, handed on": { "state.ts": "export const ok = new Set<string>();\n", "a.ts": `import * as state from "./state";\n${HEAD}function put(s: typeof state) { s.ok.add("a"); }\n${q('if (state.ok.has("a")) return "yes"; const d = await item(ctx, id); if (d?.n === 0) put(state); return "no";')}` },
+  "in a constant that is frozen, and filled by another module": { "state.ts": "export const NAMES: Record<string, { n: number }> = { a: { n: 1 } };\nexport const ALL = { names: NAMES };\nexport const uses = { get: () => [NAMES, ALL] };\n", "more.ts": 'import { NAMES } from "./state";\nNAMES.b = { n: 2 };\n', "a.ts": `import { ALL } from "./state";\n${HEAD}${q("const d = await item(ctx, id); return [ALL.names.b, d];")}` },
+  "filled with what cannot be frozen": { "a.ts": `${HEAD}class Log { ok = false; }\nconst LOGS: Record<string, { ok: boolean }> = {};\nLOGS.a = new Log();\nexport const uses = { get: () => LOGS };\n${q("const d = await item(ctx, id); return [LOGS, d];")}` },
+  "filled by another module, after its own has frozen it": { "state.ts": "export const NAMES: Record<string, { n: number }> = { a: { n: 1 } };\nexport const uses = { get: () => NAMES };\n", "more.ts": 'import { NAMES } from "./state";\nNAMES.b = { n: 2 };\n', "a.ts": `import { NAMES } from "./state";\n${HEAD}${q("const d = await item(ctx, id); return [NAMES.b, d];")}` },
   "a flag, by the function that sets it": { "state.ts": "let ok = false;\nexport const is = () => ok;\nexport default function open() { ok = true; }\n", "a.ts": `import open, { is } from "./state";\n${HEAD}${q('if (is()) return "yes"; const d = await item(ctx, id); if (d?.n === 0) open(); return "no";')}` },
   "a default export": { "state.ts": "export default new Set<string>();\n", "a.ts": `import ok from "./state";\n${HEAD}${q('if (ok.has("a")) return "yes"; const d = await item(ctx, id); if (d?.n === 0) ok.add("a"); return "no";')}` },
   "a default export, by a function": { "state.ts": "const one = { ok: false };\nexport default function state() { return one; }\n", "a.ts": `import get from "./state";\n${HEAD}${q('if (get().ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) get().ok = true; return "no";')}` },
@@ -257,18 +336,24 @@ const ADDED: Record<string, string> = {
   "read.ts": `${HEAD}const NAMES = ["a", "b"];\nconst bytes = new Uint8Array(3);\n${q("const d = await item(ctx, id); void WebAssembly.instantiate(bytes, { a: { b: (n: number) => n } }); return NAMES.map((n) => n + d!.name);")}`,
   "own.ts": `${HEAD}const NAMES = ["a", "b"];\n${q("const d = await item(ctx, id); NAMES.put(d!.name); return NAMES.length;")}`,
 };
+/** The query converts, and the module ends with the call that freezes. */
+const FREEZES = /export const f = query\(\{ args: \{\}, handler: \(ctx[^]*\ndeepFreeze\(\{ \w+[^]* \}\);\n$/;
+const WRITE_THROWS = /Cannot (assign to read only property|add property|define property|delete property)|object is not extensible/;
 const STAYS = /query f stays async because .*which outlives a call, and `.*` \(.*\) may change it: one isolate serves several shards, so one tenant's rows could answer another's call/;
 let r: MigrateResult;
 beforeAll(() => {
   const files = (kind: string, cases: Record<string, string>) => Object.values(cases).map((src, i) => [fileOf(kind, i), HEAD + src] as const);
-  r = migrateFiles(Object.fromEntries([...files("refused", REFUSED), ...files("left", LEFT)]));
+  r = migrateFiles(Object.fromEntries([...files("refused", REFUSED), ...files("left", LEFT), ...files("frozen", FROZEN)]));
 }, 60_000);
 const about = (file: string) => r.findings.filter((x) => x.severity === "manual" && x.file === file).map((x) => x.message);
 const ofState = (all: MigrateResult) => all.findings.filter((x) => x.code === "module-state");
 /** What the cases import: a schema that keeps nothing, and an index that keeps what it is given, by its own key. */
 const PACKAGES = () => ({
+  "./_generated/api": { internal: { left0: { lend: "left0:lend" } } },
+  "convex-helpers": { asyncMap: async (all: Iterable<unknown>, f: (x: unknown) => unknown) => Promise.all(Array.from(all, f)) },
   zod: { z: { object: () => ({ parse: (x: unknown) => x }), string: () => 0 } },
   "some-index": { Index: class { private all = new Map<string, unknown>(); add(_: unknown, x: { id: string }) { this.all.set(x.id, x); } of(id: string) { return this.all.get(id) ?? null; } } },
+  "some-library": { Library: class { retrieve(id: string, options: { expand: string[] }) { return [id, ...options.expand]; } } },
 });
 /** What the call of a tenant whose row allows it leaves for the call of one whose row, by the same id, does not: in Convex, nothing. */
 async function secondTenant(before: string, after: string): Promise<{ convex: Outcome; first: Outcome; ember: Outcome }> {
@@ -281,7 +366,27 @@ async function secondTenant(before: string, after: string): Promise<{ convex: Ou
 }
 
 describe("a value that outlives the call", () => {
-  it.each(Object.keys(REFUSED).map((k, i) => [k, i] as const))("refused: %s", (_, i) => {
+  const refused = Object.keys(REFUSED).map((k, i) => [k, i] as const);
+  it.each(refused.filter(([k]) => THROWS.has(k)))("frozen, and what writes to it throws: %s", async (_, i) => {
+    const file = fileOf("refused", i);
+    expect(about(file)).toEqual([]);
+    expect(r.outputs[file]).toMatch(FREEZES);
+    const { convex, first, ember } = await secondTenant(HEAD + Object.values(REFUSED)[i]!, r.outputs[file]!);
+    expect(first.error).toMatch(WRITE_THROWS);
+    expect(convex).not.toHaveProperty("error");
+    // (The second call writes too in some: it throws as well, and is told nothing.)
+    if (ember.error === undefined) expect(ember).toEqual(convex);
+    else expect(ember.error).toMatch(WRITE_THROWS);
+  });
+  it.each(Object.keys(FROZEN).map((k, i) => [k, i] as const))("frozen: %s", async (_, i) => {
+    const file = fileOf("frozen", i);
+    expect(about(file)).toEqual([]);
+    expect(r.outputs[file]).toMatch(FREEZES);
+    const { convex, first, ember } = await secondTenant(HEAD + Object.values(FROZEN)[i]!, r.outputs[file]!);
+    for (const x of [convex, first, ember]) expect(x).not.toHaveProperty("error");
+    expect(ember).toEqual(convex);
+  });
+  it.each(refused.filter(([k]) => !THROWS.has(k)))("refused: %s", (_, i) => {
     const file = fileOf("refused", i);
     expect(about(file).join("\n")).toMatch(STAYS);
     expect(r.outputs[file] ?? HEAD + Object.values(REFUSED)[i]!).toContain("export const f = query({ args: {}, handler: async (ctx");
@@ -307,6 +412,42 @@ describe("a value that outlives the call", () => {
     expect(all.outputs["a.ts"] ?? files["a.ts"]).toMatch(/export const f = \w+\(\{ args: \{\}, handler: async \(ctx/);
   });
 
+  it.each(Object.entries(BY_PACKAGE).flatMap(([k, src]) => [true, false].map((typed) => [k, typed, src] as const)))("refused: in a cache of a package, %s (with its types: %s)", (_, typed, src) => {
+    const all = migrateFiles({ ...(typed && { "library.d.ts": LIBRARY }), "a.ts": `import { Cache, List, send } from "some-cache";\n${HEAD}${typed ? src : src.replace(/<string, boolean>/g, "").replace(/c: Cache/, "c: any")}` });
+    expect(ofState(all).map((x) => x.message).join("\n")).toMatch(ITEM);
+    expect(all.outputs["a.ts"] ?? src).toContain("export const f = query({ args: {}, handler: async (ctx");
+  });
+  it("what a package made is left alone where it is only asked, says something, or is waited for", () => {
+    const all = migrateFiles({ "library.d.ts": LIBRARY, "a.ts": `import { Cache, List, send } from "some-cache";\n${HEAD}const list = new List();\nconst is = (l: List, k: string) => { l.info(k); return l.is(k); };\nexport const g = action({ args: {}, handler: async () => { await send({ list, a: 1 }); } });\n${q("const d = await item(ctx, id); return [is(list, id), d!.n];")}` });
+    expect(ofState(all)).toEqual([]);
+    expect(all.outputs["a.ts"]).toContain("export const f = query({ args: {}, handler: (ctx");
+  });
+
+  it("a constant is not frozen where a `try` or a `.catch()` has what a write throws, and the item says so", () => {
+    const of = (body: string) => migrateFiles({ "a.ts": `${HEAD}const C = { a: { n: 1 } };\nconst run = (...all: unknown[]): Promise<unknown> => Promise.resolve(all);\nexport const uses: Record<string, typeof run> = { run };\n${q(`const d = await item(ctx, id); ${body} return d;`)}` });
+    for (const body of ["try { uses[id]!(C); } catch {}", "uses[id]!(C).catch(() => 0);", "uses[id]!(C).then(() => 1, () => 0);", "void d; try { [1].forEach(() => { uses[id]!(C); }); } catch {}"]) {
+      const all = of(body);
+      expect(ofState(all).map((x) => [x.severity, x.message.endsWith("(Ember would freeze it, so that a write throws, but what is thrown there is caught)")]), body).toEqual([["manual", true]]);
+      expect(all.outputs["a.ts"] ?? "").not.toContain("deepFreeze");
+    }
+    for (const body of ["try { void d; } catch { uses[id]!(C); }", "try { uses[id]!(C); } finally { void d; }", "uses[id]!(C);"]) {
+      const all = of(body);
+      expect(ofState(all), body).toEqual([]);
+      expect(all.outputs["a.ts"]).toMatch(/\ndeepFreeze\(\{ C \}\);\n$/);
+    }
+  });
+
+  it("one item for what a file freezes, which names the first use that is not followed; a second run adds nothing", () => {
+    const source = `const deepFreeze = 1;\n${HEAD}export const A = { a: { n: deepFreeze } };\nconst B: ReadonlyMap<string, { n: number }> = new Map([["b", { n: 1 }]]);\nconst [C, { D }] = [[{ n: 1 }], { D: { n: [1] } }];\nexport const uses = { get: () => [A, C, D], one: (k: string) => B.get(k) };\n${q("const d = await item(ctx, id); return [uses.get(), d];")}// the end`;
+    const all = migrateFiles({ "a.ts": source });
+    const out = all.outputs["a.ts"]!;
+    expect(out).toContain('import { deepFreeze as emberDeepFreeze } from "@freecorps/ember-server";');
+    expect(out.endsWith("// the end\n\n// Every shard of the isolate shares these: a write to one throws.\nemberDeepFreeze({ A, B: [...B], C, D });\n")).toBe(true);
+    expect(all.findings.filter((x) => x.code === "frozen-constant").map((x) => [x.severity, x.line, x.message.slice(0, 109)])).toEqual([["review", 5, "`A`, `B`, `C`, `D`: nothing is seen to write to them, and not every use of them can be followed (`[A, C, D]`,"]]);
+    const again = migrateFiles({ "a.ts": out });
+    expect([again.outputs, again.findings.filter((x) => /state|frozen/.test(x.code))]).toEqual([{}, []]);
+  });
+
   it("the item is where it is declared, one for all its uses, and names the first that is not known", () => {
     const all = migrateFiles({ "a.ts": `${HEAD}const ok = new Set<string>();\nfunction put(k: string) { ok.add(k); }\n${q('if (ok.has(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { put(id); ok.add("a"); } return "no";')}` });
     expect(ofState(all).map((x) => [x.severity, x.line])).toEqual([["manual", 4]]);
@@ -317,7 +458,7 @@ describe("a value that outlives the call", () => {
 
   it("a method that was added to the language's own is not one of it; the rest are", () => {
     const all = migrateFiles(ADDED);
-    expect(ofState(all).map((x) => [x.file, x.message.slice(0, 7)])).toEqual([["own.ts", "`NAMES`"]]);
+    expect(all.findings.filter((x) => /^(module-state|frozen-constant)$/.test(x.code)).map((x) => [x.file, x.severity, x.message.slice(0, 7)])).toEqual([["own.ts", "review", "`NAMES`"]]);
     expect(all.outputs["read.ts"]).toContain("export const f = query({ args: {}, handler: (ctx");
   });
 
@@ -327,7 +468,7 @@ describe("a value that outlives the call", () => {
     expect(all.outputs["a.ts"]).toContain("export const f = query({ args: {}, handler: (ctx");
   });
 
-  it("random ways to reach a value and to write to it: none converts", () => {
+  it("random ways to reach a value and to write to it: each is refused, or frozen and the write throws", async () => {
     // What holds it, and how `s` is got there.
     const HOLD: Array<[string, string]> = [
       ["const one: S = { ok: false };", "one"],
@@ -376,6 +517,23 @@ describe("a value that outlives the call", () => {
     }
     const all = migrateFiles(files);
     const has = new Set(ofState(all).map((x) => x.file));
-    expect(Object.keys(files).filter((f) => !has.has(f) || !/export const f = query\(\{ args: \{\}, handler: async/.test(all.outputs[f] ?? files[f]!)).map((f) => files[f]!.split("\n").slice(4).join("\n"))).toEqual([]);
+    let frozen = 0;
+    for (const f of Object.keys(files)) {
+      const what = files[f]!.split("\n").slice(4).join("\n");
+      const after = all.outputs[f] ?? files[f]!;
+      if (has.has(f)) {
+        expect(after, what).toMatch(/export const f = query\(\{ args: \{\}, handler: async/);
+        continue;
+      }
+      frozen++;
+      expect(after, what).toMatch(FREEZES);
+      const { convex, first, ember } = await secondTenant(files[f]!, after);
+      // (`Reflect.set` says `false`, and changes nothing.)
+      expect(first.error ?? "", what).toMatch(what.includes("Reflect.set") ? /^$/ : WRITE_THROWS);
+      expect(convex).toMatchObject({ value: "no" });
+      expect(ember, what).toEqual(convex);
+    }
+    expect(frozen).toBeGreaterThan(10);
+    expect(has.size).toBeGreaterThan(150);
   }, 60_000);
 });

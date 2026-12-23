@@ -19,6 +19,7 @@ import ts from "typescript";
 import { Awaits } from "./awaits.ts";
 import { Callers } from "./callers.ts";
 import { Caches, MODULE_WHY } from "./caches.ts";
+import type { State } from "./module-state.ts";
 import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -3075,6 +3076,10 @@ export class Analysis {
     if (!alone) e.insert(n.getStart(), "(");
     e.replace(bang, n.end, `${type ? ` as ${type}` : " ?? null"}${alone ? "" : ")"}`);
   }
+  /** The item of a value that outlives a call (module-state.ts). */
+  moduleState(s: State): void {
+    this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table${s.caught ? ". (Ember would freeze it, so that a write throws, but what is thrown there is caught)" : ""}`);
+  }
   /** The caches that hold values now: their types, and what asks whether an entry is there. */
   private cacheEdits(sf: ts.SourceFile, target: (n: ts.Node) => Edits | null, count: (what: string) => void): void {
     const has = (take: ts.Expression) => {
@@ -3083,7 +3088,7 @@ export class Analysis {
       return `${sf.text.slice(take.getStart(sf), name.getStart(sf))}has${sf.text.slice(name.end, take.end)}`;
     };
     const { states, caches } = this.caches.inFile().get(sf) ?? { states: [], caches: [] };
-    for (const s of states) this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
+    for (const s of states) this.moduleState(s);
     for (const c of caches) {
       if (c.fail) continue;
       if (c.at.getSourceFile() === sf) count("cache of Promises → cache of values");

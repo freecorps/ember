@@ -772,7 +772,7 @@ export class Caches {
   }
   /** What keeps a function that uses a cache of Promises, or that touches what a module-level variable keeps, as it was. */
   blocks(f: FnNode, own: readonly Klass[]): Array<{ node: ts.Node; klass: Klass }> {
-    const out = (this.kept.get(f) ?? []).filter((x) => !own.some((k) => k.root?.at === x.klass.root!.at));
+    const out = (this.kept.get(f) ?? []).filter((x) => !own.some((k) => !!k.root && k.root.at === x.klass.root?.at));
     for (const c of this.touched.get(f) ?? []) {
       const node = c.fail && c.touches.get(f);
       const klass = node && this.klass(c, f);
@@ -799,6 +799,8 @@ export class Caches {
 
   /** What outlives a call and is not known to stay as it is (module-state.ts): each function that names it stays as it was. */
   readonly states: State[] = [];
+  /** The constants that are frozen as their module has loaded, since not every use of them can be followed. */
+  readonly frozen: State[] = [];
   /** What each file has to be edited for: the caches that it declares, types or asks, and its states. */
   readonly inFile = lazy(() => {
     const out = new Map<ts.SourceFile, { caches: Set<Cache>; states: State[] }>();
@@ -815,6 +817,10 @@ export class Caches {
   private moduleStates(sources: readonly ts.SourceFile[]): void {
     for (const s of new ModuleState(this.a).find(sources)) {
       if (this.all.some((c) => (c.at === s.at || c.top === s.at) && c.problem)) continue;
+      if (s.freeze) {
+        this.frozen.push(s);
+        continue;
+      }
       const root = { kind: "promise-cache", at: s.at } as const;
       const [where, use] = [this.a.where(s.at), `\`${norm(s.use, 50)}\` (${this.a.where(s.use)})`];
       if (s.refs.length && this.isWeak(s.refs[0]!) && s.refs.every((r) => this.keyedByCtx(r))) {

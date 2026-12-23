@@ -224,9 +224,26 @@ export class FileRewriter {
     this.triggerRegistrations();
     this.separate(this.sf);
     this.twins();
+    this.freeze();
     this.imports();
     if (!this.e.size) return null;
     return this.e.apply();
+  }
+
+  /** The constants of the module not every use of which is known to leave them as they are (module-state.ts): once they are made, a write throws. */
+  private freeze(): void {
+    const isGone = (n: ts.Node): boolean => !ts.isSourceFile(n) && (!!this.st.auth?.owns(n) || !!this.st.routes?.has(n) || this.dropped.has(n) || isGone(n.parent));
+    const all = this.a.caches.frozen.filter((s) => s.at.getSourceFile() === this.sf);
+    const here = all.filter((s) => !isGone(s.at) && !this.e.consumed(s.at.getStart(this.sf), s.at.end));
+    for (const s of all) if (!here.includes(s)) this.a.moduleState(s);
+    const [first] = here;
+    if (!first) return;
+    const local = this.freeName(EMBER_SERVER, "deepFreeze");
+    this.addImport(EMBER_SERVER, "deepFreeze", false, local);
+    const names = here.map((s) => s.freeze).join(", ");
+    this.e.insert(this.sf.text.length, `${this.sf.text.endsWith("\n") ? "" : "\n"}\n// Every shard of the isolate shares these: a write to one throws.\n${local}({ ${names} });\n`);
+    this.count("module-level constants that are frozen", here.length);
+    this.find(first.at, "review", "frozen-constant", `${here.map((s) => `\`${s.name}\``).join(", ")}: nothing is seen to write to ${here.length > 1 ? "them, and not every use of them" : "it, and not every use of it"} can be followed (\`${norm(first.use, 60)}\`, ${this.a.where(first.use)}). One isolate of Ember serves several shards, so ${here.length > 1 ? "they are" : "it is"} frozen as the module has loaded (\`deepFreeze\`): code that does write to an object or a list there throws, and has to make a copy of its own`);
   }
 
   // ------------------------------------------------------------------------------------------------- calls

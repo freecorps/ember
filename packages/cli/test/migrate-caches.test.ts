@@ -435,6 +435,15 @@ describe("a cache that stays as it was", () => {
     for (const w of whys) expect(r.why).toMatch(w);
   });
 
+  it.each([
+    ["given to the handlers", `import { customCtx, customQuery } from "convex-helpers/server/customFunctions";\nimport { query as base } from "./_generated/server";\nexport const mine = customQuery(base, customCtx(async (ctx: QueryCtx) => {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  const get = (id: ItemId) => { let p = cache.get(id); if (!p) { p = item(ctx, id); cache.set(id, p); } return p; };\n  return { get };\n}));\n`],
+    ["one slot, given to the handlers", `import { customCtx, customQuery } from "convex-helpers/server/customFunctions";\nimport { query as base } from "./_generated/server";\nexport const mine = customQuery(base, customCtx(async (ctx: QueryCtx) => {\n  let p: Promise<Item | null> | undefined;\n  const get = () => (p ??= item(ctx, "a" as ItemId));\n  return { get };\n}));\n`],
+    ["waited for there", `import { customCtx, customQuery } from "convex-helpers/server/customFunctions";\nimport { query as base } from "./_generated/server";\nexport const mine = customQuery(base, customCtx(async (ctx: QueryCtx) => {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  const get = (id: ItemId) => { let p = cache.get(id); if (!p) { p = item(ctx, id); cache.set(id, p); } return p; };\n  return { me: await get("a" as ItemId), it: await get("a" as ItemId) };\n}));\n`],
+    ["in a helper that a function of the app wraps", `const timed = <A extends unknown[], R>(f: (...a: A) => R) => (...a: A) => f(...a);\nexport const named = timed(async (ctx: QueryCtx, id: ItemId) => {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  const get = (id: ItemId) => { let p = cache.get(id); if (!p) { p = item(ctx, id); cache.set(id, p); } return p; };\n  return (await get(id))?.name;\n});\n`],
+  ])("made inside a call at the top of a module (%s): the file converts or has its items, and the codemod does not fail", (_, source) => {
+    expect(run(source).manual.length).toBeGreaterThan(0);
+  });
+
   it("in a class: the field is named, not each call", () => {
     const source = `class Loader {
   private cache = new Map<ItemId, Promise<Item | null>>();

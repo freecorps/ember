@@ -136,6 +136,7 @@ describe("asyncMap of convex-helpers", () => {
     ["a local of the same name, given by its name alone", "export function pack(asyncMap: number) { return { asyncMap }; }\n", false],
     ["what another module exports by that name", 'export { asyncMap } from "./other";\n', false],
     ["itself, exported", "export { asyncMap };\n", true],
+    ["itself, exported by another name", "export { asyncMap as mapAsync };\n", true],
     ["itself, given by its name alone", "export const helpers = { asyncMap };\n", true],
   ])("its import goes with its last use: beside %s", (_, more, stays) => {
     const s = snippet({ "a.ts": `import { asyncMap } from "convex-helpers";\n${HEAD}${handler("query", "  return await asyncMap(ids, (id) => item(ctx, id));")}${more}`, "other.ts": "export const asyncMap = 1;\n" });

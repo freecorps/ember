@@ -9,8 +9,9 @@ ignoreRejections();
 it.each(Object.entries(CASES))("the codemod changes nothing when it runs again on what it wrote: %s", (_, cases) => {
   const left: string[] = [];
   for (const [n, c] of Object.entries(cases)) {
-    const first = migrateFiles({ "b.ts": cased(fnOf("f0", c)), ...STATE });
-    const again = migrateFiles({ "b.ts": first.outputs["b.ts"]!, ...STATE });
+    const source = cased(fnOf("f0", c));
+    const first = migrateFiles({ "b.ts": source, ...STATE });
+    const again = migrateFiles({ "b.ts": first.outputs["b.ts"] ?? source, ...STATE });
     if (Object.keys(again.outputs).length) left.push(n);
   }
   expect(left).toEqual([]);
