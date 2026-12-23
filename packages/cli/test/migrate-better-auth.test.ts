@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { authReplicaTables, defineAuth, type EmberAuthConfig } from "@freecorps/ember-auth";
-import { anyApi, EmberError, type GenericShards, type GenericTables, type SchemaDefinition } from "@freecorps/ember-server";
+import { anyApi, EmberError, type GenericShards, type GenericTables, prepareAuthCommand, prepareAuthRead, type SchemaDefinition } from "@freecorps/ember-server";
 import { emberTest } from "@freecorps/ember-testing";
 import * as emberPlugins from "@freecorps/ember-auth/plugins";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -224,6 +224,51 @@ describe("the fixture app: a local install with organizations", () => {
     const user = { email: "a@example.test", name: "Ana", emailVerified: true, createdAt: 1, updatedAt: 1 };
     await t.seedReplica("auth:user", [{ ...user, id: "u1" }, { ...user, id: "u2", image: "https://example.test/i.png" }]);
     expect(await t.query((anyApi as any).r.noImage, {})).toEqual(["u1", null]);
+  });
+
+  // Convex refused the call: `value` is not optional in the component's arguments. A clause that is dropped reads every row.
+  it("a `where` value that is undefined at run time is refused, and never widens what is read or deleted", async () => {
+    const load = async (p: string) => (await import(pathToFileURL(join(out, p)).href)) as Record<string, unknown>;
+    if (!existsSync(join(out, "_generated"))) await verify(out);
+    const { query } = (await load("_generated/server.js")) as { query: (d: unknown) => unknown };
+    const copy = (await load("authCompat.ts")) as Record<"authCopyFindOne" | "authCopyFindPage", (...a: unknown[]) => any>;
+    const page = { numItems: 10, cursor: null };
+    const reads: Record<string, (ctx: any, none: undefined) => unknown> = {
+      one: (ctx, none) => copy.authCopyFindOne(ctx, "user", { id: none }),
+      oneOfTheRest: (ctx, none) => copy.authCopyFindOne(ctx, "user", { id: "u1" }, { image: none }),
+      page: (ctx, none) => copy.authCopyFindPage(ctx, "member", { organizationId: none }, {}, page),
+      pageOfTheRest: (ctx, none) => copy.authCopyFindPage(ctx, "member", { organizationId: "acme" }, { userId: none }, page),
+      known: (ctx) => copy.authCopyFindPage(ctx, "member", { organizationId: "acme" }, { userId: "u1" }, page).page.map((x: { id: string }) => x.id),
+    };
+    const t = emberTest({
+      schema: (await load("schema.ts")).default as SchemaDefinition<GenericTables, GenericShards>,
+      modules: { r: Object.fromEntries(Object.entries(reads).map(([n, f]) => [n, query({ args: {}, handler: (ctx: any) => f(ctx, undefined) })])) as never },
+      replicas: authReplicaTables((await load("auth.config.ts")).default as EmberAuthConfig),
+      defaultShard: "org:acme",
+    });
+    await t.seedReplica("auth:organization", [{ id: "acme", name: "Acme", slug: "acme", createdAt: 1 }]);
+    await t.seedReplica("auth:user", [{ email: "a@example.test", name: "Ana", emailVerified: true, createdAt: 1, updatedAt: 1, id: "u1" }]);
+    await t.seedReplica("auth:member", ["u1", "u2"].map((userId, i) => ({ id: `m${i}`, organizationId: "acme", userId, role: "member", createdAt: 1 })));
+    const ask = (n: string) => t.query((anyApi as any).r[n], {});
+    expect(await ask("known")).toEqual(["m0"]);
+    for (const n of ["one", "oneOfTheRest", "pageOfTheRest"]) await expect(ask(n), n).rejects.toThrow(/the value of "\w+" is undefined/);
+    await expect(ask("page")).rejects.toThrow(/this shard has only the rows of its own organization/);
+  });
+  it("in an action too, before anything is asked of Better Auth", async () => {
+    const file = join(project("undefined"), "authCompat.ts");
+    const where = '[{ field: "organizationId", value: args.a }, { field: "userId", value: args.b }]';
+    const r = app(["findOne", "findMany"].map((op, i) => inAction(read(op, `{ model: "member", where: ${where}${op === "findMany" ? ", paginationOpts: { cursor: null, numItems: 5 }" : ""} }`)).replace("const f ", `const f${i} `)).join("") + inAction(`ctx.runMutation(components.betterAuth.adapter.deleteMany, { input: { model: "member", where: ${where} }, paginationOpts: { cursor: null, numItems: 5 } })`).replace("const f ", "const f2 "));
+    writeFileSync(file, r.outputs["authCompat.ts"]!);
+    const m = (await import(pathToFileURL(file).href)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    // The checks that `ctx.authAdmin` makes before it asks the Auth DO; `asked`: what gets that far.
+    const asked: unknown[] = [];
+    const read1 = (op: "findOne" | "findMany") => async (w: unknown, o?: never) => (asked.push(prepareAuthRead("global:main", "member", op, w, o).query.where), op === "findOne" ? null : []);
+    const ctx = { shard: "global:main", authAdmin: { member: { findOne: read1("findOne"), findMany: read1("findMany"), deleteMany: async (w: unknown) => asked.push(prepareAuthCommand("global:main", "member", "deleteMany", w, undefined, undefined)) } } };
+    const by = (value: unknown) => [{ field: "organizationId", value: "acme" }, { field: "userId", value }];
+    await m.authFindOne!(ctx, "member", by("u1"));
+    expect(asked).toEqual([by("u1")]);
+    for (const f of [() => m.authFindOne!(ctx, "member", by(undefined)), () => m.authFindPage!(ctx, "member", by(undefined), 5), () => m.authDeleteMany!(ctx, "member", by(undefined))]) await expect(f()).rejects.toThrow(/where\[1\] needs a value/);
+    expect(asked).toHaveLength(1);
   });
 
   it("only a plain equality that every row must meet names the row a mutation writes", async () => {
