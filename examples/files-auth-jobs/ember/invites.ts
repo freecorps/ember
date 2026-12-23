@@ -12,7 +12,10 @@ import { internalMutation, internalQuery, mutation, type MutationCtx, type Query
 import { errors } from "./errors";
 
 const DAY = 24 * 60 * 60_000;
-/** How long a member takes, at most, to appear in `auth:member` after joining. */
+/**
+ * How long we give a new member to appear in `auth:member`. A guess, not a promise: it usually takes well under a second,
+ * but somebody who joins with a second link while the replica is further behind than this gets a second member row.
+ */
 const JOINING_MS = 60_000;
 
 const memberOf = (ctx: QueryCtx, userId: string) => ctx.db.query("auth:member").withIndex("by_userId", (q) => q.eq("userId", userId)).first();

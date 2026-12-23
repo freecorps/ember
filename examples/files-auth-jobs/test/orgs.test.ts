@@ -400,6 +400,16 @@ describe("invitation links (ctx.tokens, ember/invites.ts)", () => {
     await join(ana, org.id, bob, "admin");
     await settle();
     const [bobs, evas, fresh] = [await link(bob, org.id), await link(ana, org.id), await link(ana, org.id)];
+    const role = async (to: string) => {
+      const { memberId } = (await overview(org.id, ana))!.members.find((m) => m.userId === bob.id)!;
+      await call("/organization/update-member-role", { token: ana.token, body: { memberId, role: to, organizationId: org.id } });
+      await settle();
+      await expect.poll(async () => (await overview(org.id, ana))!.members.find((m) => m.userId === bob.id)!.role, { timeout: 5000 }).toBe(to);
+    };
+    await role("member");
+    expect(await post("look", bobs.token)).toEqual(GONE);
+    await role("admin");
+    expect((await post("look", bobs.token)).status).toBe(200);
     expect(await post("accept", evas.token, eva)).toEqual({ status: 200, value: { org: org.id } });
     await settle();
     await expect.poll(() => memberIds(org.id, ana), { timeout: 5000 }).toHaveLength(3);

@@ -8,8 +8,9 @@
 //
 // The new generation is written before any deletion, so tokens can be minted all along. A deletion that fails is an error
 // that names what is still bound and the command that deletes it: running the rotation again would delete more than that
-// (the generation that signed until now, or the one just added). So would a second run after a write without an answer,
-// so that write is looked up in the Worker's secrets before anything else.
+// (the generation that signed until now, or the one just added). So would a second run after a write that failed and yet
+// landed. `CfClient` tries again by itself, so its error is only the last answer (a 502 that landed, then a 429): after any
+// failure the write is looked up in the Worker's secrets.
 
 import { randomBytes } from "node:crypto";
 import { MAX_TOKEN_GENERATION } from "@freecorps/ember-server";
@@ -80,16 +81,17 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
     await client.call("PUT", secrets, { name: next, text: newTokenSecret(), type: "secret_text" });
   } catch (e) {
     const failed = `keys rotate --tokens: ${next} could not be written (${(e as Error).message})`;
-    if (refused(e)) throw new Error(`${failed}; nothing was changed`);
-    // No answer: it may have landed. Another run would then take it for the generation that signed until now, and
+    const names = await list().catch(() => undefined);
+    // Another run would take a write that landed for the generation that signed until now, and
     // `--prune-old-generations` would delete the one that did.
-    if (!(await list().catch((): string[] => [])).includes(next)) {
+    if (!names?.includes(next)) {
+      if (names && refused(e)) throw new Error(`${failed}; nothing was changed`);
       throw new Error(
         `${failed}, and it is not known whether it was. No generation was deleted. Before anything else, look for ${next} in \`bunx wrangler secret list --name ${worker}\`. ` +
-          `If it is there, it signs${remove.length ? `: finish with ${deleteCommands(remove, worker)}, not with another rotation` : " and the rotation is done"}. If it is not, run this command again`,
+          `If it is there, it signs${remove.length ? `: finish with ${deleteCommands(remove, worker)}, not with another rotation` : " and the rotation is done"}. If it is not, wait a minute and look again; only then run this command again`,
       );
     }
-    log(`  tokens: the write of ${next} got no answer, but ${next} is there`);
+    log(`  tokens: the write of ${next} failed (${(e as Error).message}), but ${next} is there`);
   }
   log(`  tokens: ${next} signs from now on`);
 
@@ -103,7 +105,7 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
         const left = remove.filter((n) => !removed.includes(n));
         throw new Error(
           `keys rotate --tokens: ${next} signs, but ${name} could not be deleted (${(e as Error).message}). ` +
-            `${removed.length ? `Deleted: ${removed.join(", ")}. ` : ""}Still bound${refused(e) ? "" : ` (${name} perhaps not)`}: ${left.join(", ")}. ` +
+            `${removed.length ? `Deleted: ${removed.join(", ")}. ` : ""}Still bound (${name} perhaps not): ${left.join(", ")}. ` +
             `${o.emergency ? "Whoever holds a leaked key can still use it. " : ""}Finish with ${deleteCommands(left, worker)}, not with another rotation, which would delete more than these`,
         );
       }
@@ -118,5 +120,5 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
   return { added: next, removed };
 }
 
-/** Cloudflare answered that it refused. Without an answer, or with a 5xx, the change may have landed. */
+/** The last answer refused the write. Without an answer, or with a 5xx, it may have landed. */
 const refused = (e: unknown): boolean => e instanceof CloudflareApiError && e.status >= 400 && e.status < 500;

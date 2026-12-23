@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { projectFrom, validateConfig } from "../src/config.ts";
-import { CloudflareApiError } from "../src/deploy/cf.ts";
+import { CfClient, CloudflareApiError } from "../src/deploy/cf.ts";
 import { deploy, type DeployOptions } from "../src/deploy/index.ts";
 import { rotateKeys, type RotateOptions } from "../src/keys.ts";
 import { main } from "../src/main.ts";
@@ -97,22 +97,40 @@ describe("ember keys rotate --tokens", () => {
       const lost = account([S, `${S}_R1`], { [`${S}_R2`]: { landed: true, ...answer } });
       expect(await lost.rotate(prune)).toEqual({ tokens: { added: `${S}_R2`, removed: [S] } });
       expect(lost.bound()).toEqual([`${S}_R1`, `${S}_R2`]);
-      expect(lost.lines.join("\n")).toContain(`the write of ${S}_R2 got no answer, but ${S}_R2 is there`);
+      expect(lost.lines.join("\n")).toMatch(/the write of EMBER_TOKEN_SECRET_R2 failed \(.*\), but EMBER_TOKEN_SECRET_R2 is there/);
     }
     const leaked = account([S], { [`${S}_R1`]: { landed: true } });
     expect(await leaked.rotate({ emergency: true, yes: true })).toEqual({ tokens: { added: `${S}_R1`, removed: [S] } });
+  });
+
+  it("a write that landed with a 502 and then got a 429 from the client's own retries is found", async () => {
+    const secrets = [S, `${S}_R1`];
+    const puts: number[] = [];
+    const api = async (_url: unknown, init?: RequestInit) => {
+      const answer = (status: number, result: unknown = null) => Response.json({ success: status < 400, errors: status < 400 ? [] : [{ code: 1, message: "no" }], result }, { status });
+      if (init?.method === "DELETE") return answer(200, void secrets.splice(secrets.indexOf(String(_url).split("/").pop()!), 1));
+      if (init?.method !== "PUT") return answer(200, secrets.map((name) => ({ name })));
+      if (!puts.length) secrets.push((JSON.parse(String(init.body)) as { name: string }).name);
+      puts.push(puts.length ? 429 : 502);
+      return answer(puts.at(-1)!);
+    };
+    const client = new CfClient({ accountId: "acct", token: "token", fetch: api as typeof fetch, sleep: async () => {} });
+    expect(await account([]).rotate({ client, pruneOldGenerations: true, yes: true })).toEqual({ tokens: { added: `${S}_R2`, removed: [S] } });
+    expect(puts).toEqual([502, 429, 429, 429]);
+    expect(secrets).toEqual([`${S}_R1`, `${S}_R2`]);
   });
 
   it("a write whose fate is unknown deletes nothing, never says that a rerun is safe, and names what to check", async () => {
     // It landed and the list fails too; it did not land; and nothing was to be deleted.
     for (const [fail, o, finish] of [
       [{ landed: true, list: true }, { pruneOldGenerations: true, yes: true }, `it signs: finish with \`bunx wrangler secret delete ${S} --name w\`, not with another rotation`],
+      [{ status: 429, list: true }, { pruneOldGenerations: true, yes: true }, `it signs: finish with \`bunx wrangler secret delete ${S} --name w\`, not with another rotation`],
       [{}, { pruneOldGenerations: true, yes: true }, `it signs: finish with \`bunx wrangler secret delete ${S} --name w\`, not with another rotation`],
       [{ landed: true, list: true }, {}, "it signs and the rotation is done"],
     ] as const) {
       const a = account([S, `${S}_R1`], { [`${S}_R2`]: { ...fail } });
       const e = (await a.rotate(o).catch((x: Error) => x)) as Error;
-      expect(e.message).toContain(`No generation was deleted. Before anything else, look for ${S}_R2 in \`bunx wrangler secret list --name w\`. If it is there, ${finish}. If it is not, run this command again`);
+      expect(e.message).toContain(`No generation was deleted. Before anything else, look for ${S}_R2 in \`bunx wrangler secret list --name w\`. If it is there, ${finish}. If it is not, wait a minute and look again; only then run this command again`);
       expect(e.message).not.toContain("safe");
       expect(a.writes).toEqual([`PUT ${S}_R2`]);
       expect(a.bound()).toEqual("landed" in fail ? [S, `${S}_R1`, `${S}_R2`] : [S, `${S}_R1`]);
