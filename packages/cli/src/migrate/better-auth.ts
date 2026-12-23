@@ -35,7 +35,7 @@ import { PROVIDER_TOKEN_TARGET, VERIFICATION_TARGET, type AuthComponent, type Lo
 import { onlyReturns, type AuthRoutes } from "./routes.ts";
 import type { FileRewriter } from "./rewrite.ts";
 
-/** The Better Auth models whose rows Ember copies into the organization shards (`REPLICATED_MODELS` of ember-auth). */
+/** The Better Auth models whose rows Ember copies into the organization shards (`REPLICATED_MODELS` of ember-auth, without the one an app asks for: `subscription`). */
 const COPIED = new Set(["organization", "member", "invitation", "team", "teamMember", "user"]);
 /**
  * The indexes every copied table has (`authReplicaSpec`; a test holds them equal), by field, the one with the fewest
@@ -1096,8 +1096,11 @@ export class BetterAuth implements AuthHooks, AuthComponent {
         ? `the \`${model}\` triggers are ${kept}: in ember/triggers.ts, \`export default defineTriggers({ "auth:${model}": authTrigger<"auth:${model}">(authTriggers.${model}) })\` (\`authTrigger\` of authCompat.ts). It is not wired for you because it runs elsewhere and later: in the organization's shard (its \`ctx.db\` is that shard's), when the change is copied there, so an error cannot undo Better Auth's write, and once for each row that already exists when the organization is first copied`
         : `the \`${model}\` triggers are ${kept}: they need Better Auth's organization tables in the shards (\`ember.replicate.organization\` in ember/auth.config.ts), then \`"auth:${model}"\` in ember/triggers.ts`;
     }
-    if (model === "session" || model === "subscription") {
-      return `the \`${model}\` triggers are ${kept}: Ember has no ${model} trigger yet (${model === "session" ? "#235 slice 5" : "#235 slice 6"}). Until then, Better Auth's \`databaseHooks${model === "session" ? ".session" : ""}\` in ember/auth.config.ts run in the Auth Durable Object, without \`ctx.db\``;
+    if (model === "session") {
+      return `the \`session\` triggers are ${kept}: \`ember.replicate.events.session\` in ember/auth.config.ts sends each session created or deleted to an internal mutation of yours, in the app shard you name (contracts.md "Session events"). It runs after Better Auth's write and cannot undo it. Better Auth's \`databaseHooks.session\` run in the Auth Durable Object, without \`ctx.db\``;
+    }
+    if (model === "subscription") {
+      return `the \`subscription\` triggers are ${kept}: ${this.copies ? "" : "with Better Auth's organization tables in the shards (`ember.replicate.organization` in ember/auth.config.ts), "}\`ember.replicate.subscription: true\` copies an organization's subscriptions into its shard, and \`"auth:subscription"\` in ember/triggers.ts runs there when one changes, after Better Auth's write. A user's subscriptions are not copied: for those, the plugin's own callbacks (\`onSubscriptionUpdate\`, …) run in the Auth Durable Object, without \`ctx.db\``;
     }
     return `the \`${model}\` triggers are ${kept}: \`auth:${model}\` is not copied into the app's shards. Better Auth's own hooks (\`databaseHooks\`, a plugin's callbacks) in ember/auth.config.ts run in the Auth Durable Object, without \`ctx.db\``;
   }

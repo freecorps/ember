@@ -1264,10 +1264,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // Organization replication (PLAN §22 L3): the same atomic journal for the organization tables; off → no
       // triggers (nothing would consume their journal). On again: the journal asks for a resync of every organization.
       const { sql, transaction } = this.#db;
-      const replicate = (config as { ember?: { replicate?: { organization?: unknown } } }).ember?.replicate?.organization;
+      const replicate = (config as { ember?: { replicate?: { organization?: unknown; subscription?: unknown } } }).ember?.replicate;
       // Profile sync off: the user journal triggers of an earlier boot go (idempotent: nothing to do once they are gone).
       const user = settings.onUserChange ? userJournalDDL(this.options, this.hiddenUser) : userJournalDropDDL();
-      const replica = replicate ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null) : replicaJournalDropDDL();
+      const replica = replicate?.organization ? replicaJournalDDL(this.options, this.#directory ? REF_TABLES.copy : null, !!replicate.subscription) : replicaJournalDropDDL();
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
         const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard), ...(this.#directory.sso?.ddl() ?? [])];

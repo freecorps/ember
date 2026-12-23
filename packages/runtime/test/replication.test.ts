@@ -334,6 +334,27 @@ describe("auth replication: journal conversion", () => {
   });
 });
 
+describe("auth replication: subscriptions (#235)", () => {
+  const subscription = { name: "auth:subscription", source: "auth", idType: "string", fields: [{ name: "status", type: "string", optional: false }], model: "subscription", table: "subscription", columns: { status: { column: "status", kind: "string" }, referenceId: { column: "reference_id", kind: "string" } } };
+  const spec = { ...replicaSpec, tables: [...replicaSpec.tables, subscription] } as typeof replicaSpec;
+
+  it("a snapshot has an organization's subscriptions; one asked for a user's id, or a deleted organization, has none", async () => {
+    await runInDurableObject(replicaBox(), (_box, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)`);
+      sql.exec(`CREATE TABLE member (id TEXT PRIMARY KEY, organizationId TEXT, role TEXT)`);
+      sql.exec(`CREATE TABLE subscription (id TEXT PRIMARY KEY, reference_id TEXT, status TEXT)`);
+      sql.exec(`INSERT INTO organization VALUES ('o1', 'Acme'), ('o2', 'Beta')`);
+      sql.exec(`INSERT INTO subscription VALUES ('s1', 'o1', 'active'), ('s2', 'o1', 'canceled'), ('s3', 'o2', 'active'), ('su', 'u1', 'active'), ('sx', 'gone', 'canceled')`);
+      const rows = (s: typeof replicaSpec, org: string) => (authReplicaReader(s).snapshot(sql, `org:${org}`) as Array<{ table: string; id: unknown }>).map((r) => `${r.table}/${r.id}`).sort();
+      expect(rows(spec, "o1")).toEqual(["auth:organization/o1", "auth:subscription/s1", "auth:subscription/s2"]);
+      expect(rows(spec, "u1")).toEqual([]);
+      expect(rows(spec, "gone")).toEqual([]);
+      expect(rows(replicaSpec, "o1"), "not asked for").toEqual(["auth:organization/o1"]);
+    });
+  });
+});
+
 describe("auth replication at N > 1: a member's user fields not current yet (#217 c5b2, review A M1)", () => {
   // The spec with `user` (its rows from the Auth shard's `replicaUser`), `member` naming its user.
   const spec = {

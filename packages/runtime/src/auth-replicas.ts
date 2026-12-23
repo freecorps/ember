@@ -6,6 +6,7 @@
 // (`convertAuthJournal`, one transaction: journal rows out, outbox rows in), reading the rows' *current* state:
 //
 //   organization/member/invitation/team/teamMember  →  `<kind>:<organizationId>` (`auth:<model>`)
+//   subscription, if the app asks (#235)            →  `<kind>:<referenceId>`, an organization's only (the triggers decide)
 //   member insert/update                            →  also the member's `auth:user` to that org shard
 //   member delete                                   →  also removes `auth:user` there when the user has no other membership
 //   user update / delete                            →  every org shard the user is a member of
@@ -173,6 +174,9 @@ export function authReplicaReader(spec: AuthReplicaSpec, sharded: (sql: SqlStora
     } else if (user && member) push("user", where(sql, "user", `"id" IN (SELECT ${col(member, "userId")} FROM ${q(member.table)} WHERE ${col(member, "organizationId")} = ?)`, org));
     const o = one(sql, "organization", org);
     if (o && o !== "stale") push("organization", [o]);
+    // An organization's alone: `org` may name a user, or an organization deleted since (its ended ones stay in Better Auth).
+    const sub = o && byModel.get("subscription");
+    if (sub) push("subscription", where(sql, "subscription", `${col(sub, "referenceId")} = ?`, org));
     for (const model of ["member", "invitation", "team"]) {
       const t = byModel.get(model);
       if (t) push(model, where(sql, model, `${col(t, "organizationId")} = ?`, org));

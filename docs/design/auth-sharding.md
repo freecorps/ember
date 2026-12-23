@@ -1006,6 +1006,7 @@ The applier does not compare row versions. It orders each source by its outbox s
 - **Contracts.** contracts.md "Auth" gains the family rule. `REPLICATED_SOURCE` (`global:main`) is unaffected.
 - **One source per org.** Every replica row of org X comes from O alone, in O's commit order:
   - the organization, member, invitation, team and teamMember rows;
+  - its subscriptions, when the app copies them (`ember.replicate.subscription`, auth-commands.md §10);
   - the members' user rows.
 
   O journals its member-user copy (§6.3) like any other table. A change of user U on H reaches `org:X` as: H updates U, H's outbox delivers to O, O updates its copy, O journals the copy, O's converter delivers to `org:X`.
