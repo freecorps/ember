@@ -56,7 +56,7 @@ export class ModuleState {
       const call = p.parent;
       if (ts.isPropertyAccessExpression(p) && ts.isCallExpression(call) && call.expression === p) {
         const m = p.name.text;
-        if (call.arguments.some((y) => this.a.ctxPath(y))) return []; // (`counter.add(ctx, …)`: a component's client)
+        if (call.arguments.some((y) => this.isCtx(y))) return []; // (`counter.add(ctx, …)`: a component's client)
         if (m === "get" || m === "at") {
           x = outer(call); // `byName.get(name)!.push(doc)`
           continue;
@@ -81,8 +81,17 @@ export class ModuleState {
     }
     return by(p, []);
   }
-  /** A `Map`, an array, a `Date`: its methods are those of the language. (What has no type may be one.) */
+  /** The ctx of a query or a mutation, or an action's. */
+  private isCtx(e: ts.Expression): boolean {
+    const d = this.a.ctxPath(e) ? undefined : this.a.declOf(skipOuter(e));
+    if (!d) return !!this.a.ctxPath(e);
+    return ts.isParameter(d) && isFnNode(d.parent) && paramsOf(d.parent)[0] === d && this.a.actionHandlers.has(d.parent);
+  }
+  /** A `Map`, an array, a `Date`: its methods are those of the language. (What has no type may be one, unless a package made it.) */
   private isOfLanguage(e: ts.Expression): boolean {
+    const d = this.a.declOf(skipOuter(e));
+    const made = d && ts.isVariableDeclaration(d) && d.initializer ? skipOuter(d.initializer) : undefined;
+    if (made && (ts.isNewExpression(made) || ts.isCallExpression(made)) && this.a.importOf(made.expression)) return false;
     const t = this.a.checker.getTypeAtLocation(e);
     return (t.isUnion() ? t.types : [t]).some((p) => !!(p.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || !!p.getSymbol()?.declarations?.some((d) => this.a.program.isSourceFileDefaultLibrary(d.getSourceFile())));
   }
@@ -91,11 +100,11 @@ export class ModuleState {
    * What makes the writes to a variable depend on the call that makes them; undefined when nothing does. `refs`: where it
    * is named; `inside`: where another name of what is in it is (`const hit = cache.get(key)`).
    */
-  taint(refs: readonly ts.Expression[], inside: readonly ts.Expression[], writes: readonly StateWrite[]): Tainted | undefined {
+  taint(refs: readonly ts.Expression[], inside: readonly ts.Expression[], all: readonly StateWrite[]): Tainted | undefined {
+    const writes = all.filter((w) => fnOf(w.node)); // (the others are done as the module loads)
     if (!writes.length) return undefined;
     if (writes.every((w) => refs.includes(w.at)) && inside.every((r) => fnOf(r) === fnOf(refs[0]!)) && this.isMemo(refs, writes)) return undefined;
     for (const w of writes) {
-      if (!fnOf(w.node)) continue; // (as the module loads)
       const by = [...w.of, ...(w.key ? [w.key] : [])].map((e) => this.of(e, NONE)).find((x) => x);
       if (by) return { by, how: "value" };
       const decides = this.toCall(w.node, new Set());

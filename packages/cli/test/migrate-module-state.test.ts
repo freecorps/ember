@@ -49,6 +49,12 @@ const REFUSED: Record<string, string> = {
   "a check that is skipped the second time": `let ran = false;\nasync function admin(ctx: QueryCtx, id: string) { if (!(await item(ctx, id))) throw new Error("no"); }\n${q('if (!ran) { ran = true; await admin(ctx, id); } return "yes";')}`,
   "a memo of one key, read by another": `const ok = new Map<string, string>();\n${q('if (!ok.has("a")) ok.set("a", "a"); if (ok.has(id)) return "yes"; return (await item(ctx, id))?.n;')}`,
   "a memo in one function, read in another": `let ok = 0;\nfunction mark() { if (!ok) ok = 1; }\n${q('if (ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) mark(); return "no";')}`,
+  "a field of what is made there": `class Log { ok = false; }\nconst LOG = new Log();\n${q('if (LOG.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) LOG.ok = true; return "no";')}`,
+  "a field of what a method makes there": `class Log { ok = false; }\nclass Logs { readonly one = this.make(); make() { return new Log(); } }\nconst LOGS = new Logs();\n${q('if (LOGS.one.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) LOGS.one.ok = true; return "no";')}`,
+  "a field of what an inherited method makes there": `class Log { ok = false; }\nclass Base { make() { return new Log(); } }\nclass Logs extends Base {}\nconst LOG = new Logs().make();\n${q('if (LOG.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) LOG.ok = true; return "no";')}`,
+  "a field of what is made of a class that is given": `class Log { ok = false; }\nfunction make<T>(K: new () => T): T { return new K(); }\nconst LOG = make(Log);\n${q('if (LOG.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) LOG.ok = true; return "no";')}`,
+  "through a function that gives back what it is given": `const s = { ok: false };\nconst same = (x: { ok: boolean }) => x;\n${q('if (same(s).ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) same(s).ok = true; return "no";')}`,
+  "through two of them": `const s = { ok: false };\nconst same = (x: { ok: boolean }) => x;\nconst both = (x: { ok: boolean }) => same(x);\n${q('const mine = both(s); if (mine.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) mine.ok = true; return "no";')}`,
   "a value of the arguments": `let last = "";\n${q('const was = last; last = id; return [was, await item(ctx, id)];')}`,
 };
 const LEFT: Record<string, string> = {
@@ -57,11 +63,14 @@ const LEFT: Record<string, string> = {
   "the same, inline": `class Client { ask() { return 1; } }\nlet client: Client | undefined;\n${q("const d = await item(ctx, id); if (!d) return 0; if (!client) client = new Client(); return client.ask();")}`,
   "a static one": `class Client { static one?: Client; static get() { if (!Client.one) Client.one = new Client(); return Client.one; } ask() { return 1; } }\n${q("const d = await item(ctx, id); return d ? Client.get().ask() : 0;")}`,
   "by its key": `const cache = new Map<string, RegExp>();\nfunction re(s: string) { const hit = cache.get(s); if (hit) return hit; const made = new RegExp(s); cache.set(s, made); return made; }\n${q("const d = await item(ctx, id); return re(d!.name).test(id);")}`,
+  "a field of what the call makes, by a method too": `class Money { note?: string; constructor(readonly n: number) {} plus(x: Money) { return new Money(this.n + x.n); } }\n${q('const d = await item(ctx, id); const a = new Money(d!.n).plus(new Money(1)); if (d!.n) a.note = "x"; return [a.n, a.note, a instanceof Money];')}`,
+  "its own, given to the same function": `const s = { ok: false };\nconst same = (x: { ok: boolean }) => x;\n${q('const mine = same({ ok: false }); const d = await item(ctx, id); if (d?.n === 0) mine.ok = true; return [mine.ok, same(s).ok];')}`,
   "a count of calls": `let calls = 0;\n${q("calls++; return await item(ctx, id);")}`,
   "read, copied and changed": `const NAMES = ["b", "a"];\n${q("const d = await item(ctx, id); const mine = [...NAMES]; mine.push(d!.name); return mine.sort();")}`,
   "a sorted copy": `const NAMES = ["b", "a"];\n${q("const d = await item(ctx, id); return NAMES.map((n) => n + d!.name).sort();")}`,
   "a warning that is given once": `let warned = false;\nfunction warn() { if (!warned) { warned = true; console.warn("old"); } }\n${q("const d = await item(ctx, id); if (!d) warn(); return d;")}`,
   "in a field of an object": `class Client { ask() { return 1; } }\nconst state: { client?: Client } = {};\nfunction get() { if (!state.client) state.client = new Client(); return state.client; }\n${q("const d = await item(ctx, id); return d ? get().ask() : 0;")}`,
+  "a client of a component, given an action's ctx": `import { Index } from "some-index";\nconst index = new Index();\nexport const g = action({ args: {}, handler: async (ctx, { id }: any) => { await index.add(ctx, { id }); } });\n${q("const all = index.of(id); return [all, await item(ctx, id)];")}`,
   "what only an action has": `let token = "";\nexport const g = action({ args: {}, handler: async (ctx: any) => { token ||= await ctx.runQuery("a:f"); } });\n${q("return await item(ctx, id);")}`,
 };
 

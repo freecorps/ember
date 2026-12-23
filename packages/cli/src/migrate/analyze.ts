@@ -303,7 +303,7 @@ export function isTypeOnly(n: ts.Node): boolean {
   return ts.isTypeNode(n) && !(ts.isExpressionWithTypeArguments(n) && ts.isHeritageClause(n.parent) && n.parent.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(n.parent.parent));
 }
 /** Inside a type (`typeof f`, an annotation): a reference that names a declaration, never calls it. */
-function inType(n: ts.Node): boolean {
+export function inType(n: ts.Node): boolean {
   for (let p: ts.Node | undefined = n.parent; p && !ts.isSourceFile(p); p = p.parent) {
     if (isTypeOnly(p)) return true;
     if (ts.isStatement(p) || isFnNode(p)) return false;

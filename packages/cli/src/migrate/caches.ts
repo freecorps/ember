@@ -8,7 +8,7 @@
 // Here too: what a module-level variable keeps of the database (documents as much as Promises). One isolate serves
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
-import { isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { inType, isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
@@ -799,7 +799,8 @@ export class Caches {
    */
   private moduleStates(sources: readonly ts.SourceFile[]): void {
     const a = this.a;
-    const classes = new Set<ts.Node>();
+    const news: ts.NewExpression[] = [];
+    const extended: ts.ClassLikeDeclaration[] = [];
     const globals = new Map<string, ts.Expression[]>();
     const locals: ts.VariableDeclaration[] = [];
     const ofFns = new Map<string, ts.Expression[]>();
@@ -815,10 +816,11 @@ export class Caches {
           if (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) this.moduleState(n, n.name.text, a.memberRefs(n));
           else fields.push({ d: n, of: n.parent });
         } else if (ts.isParameter(n) && ts.isConstructorDeclaration(n.parent) && ts.isIdentifier(n.name) && ts.getModifiers(n)?.length) fields.push({ d: n, of: n.parent.parent });
-        else if (ts.isNewExpression(n) && ts.isIdentifier(skipOuter(n.expression)) && this.atModule(n)) {
-          const d = a.declOf(skipOuter(n.expression));
-          if (d) classes.add(d);
-        } else if (ts.isIdentifier(n) && n.text === "globalThis") {
+        else if (ts.isNewExpression(n) && ts.isIdentifier(skipOuter(n.expression))) news.push(n);
+        else if (ts.isClassLike(n) && n.heritageClauses?.length) extended.push(n);
+        // (`make(Log)`: who gets the class may make one.)
+        if (ts.isClassDeclaration(n) && n.name && a.named(n).some((x) => isGiven(x, n.name!))) this.made.add(n);
+        if (ts.isIdentifier(n) && n.text === "globalThis") {
           const p = outer(n).parent;
           for (const g of ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) ? a.varRefs(p) : [n]) {
             const x = outer(g).parent;
@@ -834,7 +836,23 @@ export class Caches {
       };
       visit(sf);
     }
-    for (const { d, of } of fields) if (classes.has(of) || (ts.isClassExpression(of) && ts.isVariableDeclaration(of.parent) && classes.has(of.parent))) this.moduleState(d, (d.name as ts.Identifier).text, a.memberRefs(d));
+    // (An instance made at module level may make others there, in its methods: until there are no more.)
+    for (let was = -1; was !== this.made.size; ) {
+      was = this.made.size;
+      this.once.clear();
+      this.unseen.clear();
+      for (const n of news) {
+        const d = !this.isMade(a.declOf(skipOuter(n.expression))) && this.atModule(n) ? a.declOf(skipOuter(n.expression)) : undefined;
+        if (d) this.made.add(d);
+      }
+      // (What a class made there extends runs on the same instance.)
+      for (const c of extended) {
+        const base = c.heritageClauses!.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+        const d = this.isMade(c) && base ? a.declOf(skipOuter(base)) : undefined;
+        if (d) this.made.add(d);
+      }
+    }
+    for (const { d, of } of fields) if (this.isMade(of)) this.moduleState(d, (d.name as ts.Identifier).text, a.memberRefs(d));
     for (const d of locals) {
       const refs = a.refsOf(d);
       if (refs.some((r) => fnOf(r) !== fnOf(d)) && refs.some((r) => this.state.writes(r).length) && this.atModule(d)) this.moduleState(d, d.name.getText(), refs);
@@ -846,6 +864,11 @@ export class Caches {
       const refs = all.filter((x): x is ts.PropertyAccessExpression => ts.isPropertyAccessExpression(x) && x.name.text === name.text);
       this.moduleState(w!, `${expression.getText()}.${name.text}`, refs.length ? refs : [w!]);
     }
+  }
+  /** The classes an instance of which is made when the module loads (`const LOG = new Log()`), or may be. */
+  private readonly made = new Set<ts.Node>();
+  private isMade(c: ts.Node | undefined): boolean {
+    return !!c && (this.made.has(c) || (ts.isClassExpression(c) && ts.isVariableDeclaration(c.parent) && this.made.has(c.parent)));
   }
   private readonly once = new Map<FnNode, boolean>();
   /** The functions `atModule` answers for only because some use of them is out of sight. */
@@ -859,6 +882,8 @@ export class Caches {
     this.once.set(f, false);
     if (this.a.candidates.has(f) || this.a.actionHandlers.has(f)) return false;
     const uses = this.a.usesOf(f);
+    // (A method of an instance runs there only when there is one.)
+    if (ts.isClassLike(f.parent) && !ts.isConstructorDeclaration(f) && !ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) && !this.isMade(f.parent)) return false;
     // (Not every use is seen, `export default function memoize`: it may be.)
     const at = uses ? uses.some((u) => ts.isCallExpression(u.parent) && u.parent.expression === u && this.atModule(u)) : !isAsync(f);
     if (!uses && at) this.unseen.add(f);
@@ -877,11 +902,15 @@ export class Caches {
     const seen = new Set<ts.Node>();
     // (`const state = () => kept; state().ok = true`: what a function gives.)
     const given: Array<{ e: ts.Expression; alias: boolean; inside: boolean }> = [];
-    for (const all of [refs, given])
-      for (const r of all) {
+    // (`const same = (x) => x`: what it gives back is the variable where it was given it, `same(kept)`, and not elsewhere.)
+    const back: Array<{ f: FnNode; i: number; inside: boolean }> = [];
+    const follow = (all: typeof refs, from: number): void => {
+      for (const r of all.slice(from)) {
         const p = outer(r.e).parent;
         const f = ts.isReturnStatement(p) ? fnOf(p) : ts.isArrowFunction(p) && p.body === outer(r.e) ? p : undefined;
-        if (f && !seen.has(f)) {
+        const own = f && ts.isIdentifier(r.e) ? paramsOf(f).findIndex((q) => a.declOf(r.e) === q) : -1;
+        if (f && own >= 0) back.push({ f, i: own, inside: r.inside });
+        else if (f && !seen.has(f)) {
           seen.add(f);
           given.push(...(a.callsOf(f) ?? []).map((e) => ({ e, alias: true, inside: r.inside })));
         }
@@ -891,6 +920,20 @@ export class Caches {
           all.push(...a.refsOf(to).map((e) => ({ e, alias: true, inside: r.inside || inside })));
         }
       }
+    };
+    for (let [m, n] = [0, 0]; m < refs.length || n < given.length; ) {
+      const [was, more] = [m, n];
+      [m, n] = [refs.length, given.length];
+      follow(refs, was);
+      follow(given, more);
+      for (const { f, i, inside } of back)
+        for (const call of a.callsOf(f) ?? []) {
+          const x = call.arguments[i];
+          if (seen.has(call) || (x && !call.arguments.slice(0, i + 1).some(ts.isSpreadElement) && ![...refs, ...given].some((r) => r.e.getSourceFile() === x.getSourceFile() && r.e.pos >= x.pos && r.e.end <= x.end))) continue;
+          seen.add(call);
+          given.push({ e: call, alias: true, inside });
+        }
+    }
     const whole = refs.filter((r) => !r.inside).map((r) => r.e);
     if (this.all.some((c) => (c.at === at || c.top === at) && c.problem)) return;
     if (whole.length && this.isWeak(whole[0]!) && whole.every((r) => this.keyedByCtx(r))) {
@@ -1002,3 +1045,11 @@ export const inTry = (n: ts.Node): ts.TryStatement | undefined => {
   const f = fnOf(n);
   return f && triesAround(n, f)[0];
 };
+/** Whether the name `x` of a class (declared as `own`) hands the class itself to something, which may make an instance of it. */
+function isGiven(x: ts.Identifier, own: ts.Identifier): boolean {
+  const e = outer(x);
+  const p = e.parent;
+  if (x === own || inType(x) || ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isExportSpecifier(p) || ts.isExpressionWithTypeArguments(p)) return false;
+  if (ts.isNewExpression(p) || ts.isPropertyAccessExpression(p)) return p.expression !== e;
+  return !(ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword);
+}
