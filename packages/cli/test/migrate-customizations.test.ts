@@ -585,4 +585,27 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
     // The hooks and the triggers did run: some originals wrote, and what they wrote is compared.
     expect(converted.filter((x) => "value" in x.original[1]!).length).toBeGreaterThan(40);
   }, 180_000);
+
+  // An action calls it too, so it gets a synchronous copy: its name is written where the shorthand was.
+  it.each([
+    ["written there", "{ args: {}, input }", ""],
+    ["in `customCtxAndArgs`", "customCtxAndArgs({ args: {}, input })", ""],
+    ["held by a constant", "desk", "const desk = { args: {}, input };"],
+    ["imported", "{ args: {}, input }", `import { input } from "./checks";`],
+  ])("an `input` in shorthand that an action calls too: %s", async (name, how, pre) => {
+    const input = `export async function input(ctx: QueryCtx | ActionCtx) { ${SIGNED} return { ctx: { reader: 1 }, args: {} }; }\n`;
+    const isImported = pre.startsWith("import ");
+    const a = await app(
+      `shorthand-${name.replace(/\W+/g, "-")}`,
+      `${HEAD}${isImported ? "" : input}${pre}\nconst signed = customQuery(query, ${how});\nexport const read = signed({ args: { id: v.id("docs") }, handler: ${READ} });\nexport const act = action({ args: { id: v.id("docs") }, handler: async (ctx) => { await input(ctx); return "ok"; } });\n`,
+      isImported ? { "checks.ts": `import type { ActionCtx, QueryCtx } from "./_generated/server";\n${input}` } : {},
+    );
+    const out = await compare(a, [{ fn: "read", kind: "query" }, { fn: "act", kind: "action" }]);
+    expect(out).toEqual({
+      read: { original: [{ error: "denied" }, { value: ["secret", 1] }], converted: [{ error: "denied" }, { value: ["secret", 1] }] },
+      act: { original: [{ error: "denied" }, { value: "ok" }], converted: [{ error: "denied" }, { value: "ok" }] },
+    });
+    expect(reasons(a.r, "signed")).toBeUndefined();
+    expect(a.text).toContain(name === "held by a constant" ? "const desk = { args: {}, input: inputSync };" : "handler: (ctx) => ({ ctx: inputSync(ctx).ctx })");
+  }, 60_000);
 });
