@@ -32,6 +32,8 @@ const notDenied = (ctx: Ctx) => {
 };
 const q = (handler: (ctx: Ctx) => unknown, authorize?: (ctx: Ctx) => unknown) =>
   query({ args: {}, handler: (ctx) => handler(ctx as unknown as Ctx), ...(authorize ? { authorize: (ctx: unknown) => void authorize(ctx as Ctx) } : {}) });
+/** Declares the claim that its shard comes from: its caller has it. */
+const claimed = (claim: string, handler: (ctx: Ctx) => unknown) => query({ args: {}, shard: { shares: fromAuth(claim) }, handler: (ctx: unknown) => handler(ctx as Ctx) } as never);
 /** Changes everything it can in the identity it was given; what was there. */
 const edit = (me: Identity | null) => {
   const c = me?.claims as { banned?: boolean; deep?: { role: string } } | undefined;
@@ -82,7 +84,7 @@ const app = {
   wholeNested: q((ctx) => ctx.runQuery("app:whole", {})),
   names: q((ctx) => Object.keys(me(ctx)?.claims ?? {}).sort()),
   /** Its claim check is all that looks at the caller; called by queries that do not either. */
-  org: query({ args: {}, shard: { shares: fromAuth("org") }, handler: (ctx: unknown) => `org secret ${val(ctx as Ctx)}` } as never),
+  org: claimed("org", (ctx) => `org secret ${val(ctx)}`),
   outer: q((ctx) => ctx.runQuery("app:org", {})),
   caught: q((ctx) => {
     try {
@@ -91,6 +93,12 @@ const app = {
       return `closed ${val(ctx)}`;
     }
   }),
+  /** Call `org` under the same claim, directly and through queries that declare none (#575). */
+  orgPage: claimed("org", (ctx) => ({ page: ctx.runQuery("app:org", {}) })),
+  orgDeep: claimed("org", (ctx) => ({ deep: ctx.runQuery("app:outer", {}) })),
+  orgCaught: claimed("org", (ctx) => ({ caught: ctx.runQuery("app:caught", {}) })),
+  /** Another claim says nothing of `org`. */
+  teamPage: claimed("team", (ctx) => ({ team: ctx.runQuery("app:caught", {}) })),
   /** Changes the identity it was given. */
   page: q((ctx) => `${edit(me(ctx))} ${val(ctx)}`),
   since: q((ctx) => `since ${String((me(ctx)?.claims?.since as Date | undefined)?.getTime())}`),
@@ -346,6 +354,90 @@ describe("a nested query's claim check (#570)", () => {
     // A run the server started has no identity either, and may read it: it is not a signed-out caller.
     expect(await shardStub(shard).query(shard, "app:caught", {}, null, true, { system: true })).toMatchObject({ ok: true, value: "org secret 1" });
     expect(await shardStub(shard).query(shard, "app:caught", {}, null, true)).toMatchObject({ ok: true, value: "closed 1" });
+    for (const s of socks) s.c.close();
+  });
+});
+
+describe("a nested query under the claim that its caller declares too (#575)", () => {
+  const PAGES = { orgPage: (n: number) => ({ page: `org secret ${n}` }), orgDeep: (n: number) => ({ deep: `org secret ${n}` }), orgCaught: (n: number) => ({ caught: `org secret ${n}` }) };
+  type Page = keyof typeof PAGES;
+  const member = (shard: string, i: number, more: object = {}) => tokenOf({ subject: `m${i}`, claims: { org: shard.split(":")[1], ...more } });
+
+  for (const fn of Object.keys(PAGES) as Page[]) {
+    it(`${fn}: one result and one run per commit for all members; nobody else gets it, by sub, q, HTTP query or batch`, async () => {
+      const shard = `shares:vouch-${fn}`;
+      await put(shard, "val", "0");
+      const outside = [tokenOf({ subject: "x", claims: { org: "other" } }), tokenOf({ subject: "y", claims: {} }), undefined];
+      const refused = async (note: string) => {
+        for (const token of outside) {
+          const identity = token ? known.get(token)! : null;
+          const s = await open(shard, token);
+          expect(Object.keys((await s.sub(fn))!), note).toEqual(["error"]);
+          expect(Object.keys(await s.q(fn)), note).toEqual(["error"]);
+          expect(await shardStub(shard).query(shard, `app:${fn}`, {}, identity), note).toMatchObject({ ok: false });
+          expect(await shardStub(shard).queryBatch(shard, [{ fn: `app:${fn}`, args: {} }], identity), note).toMatchObject([{ ok: false }]);
+          s.c.close();
+        }
+      };
+      await refused("before a member subscribes");
+      const socks = await Promise.all(Array.from({ length: 6 }, (_, i) => open(shard, member(shard, i))));
+      for (const s of socks) expect(await s.sub(fn)).toEqual({ value: PAGES[fn](0) });
+      await refused("after");
+      const before = await inspect(shard);
+      expect(before).toMatchObject({ queries: 1 });
+      for (let n = 1; n <= 3; n++) {
+        await put(shard, "val", String(n));
+        for (const s of socks) await s.settle();
+        expect(socks.map((s) => s.held.get(fn))).toEqual(socks.map(() => ({ value: PAGES[fn](n) })));
+      }
+      const { stats } = await inspect(shard);
+      expect({ reruns: stats.reruns - before.stats.reruns, identityRuns: stats.identityRuns - before.stats.identityRuns }).toEqual({ reruns: 3, identityRuns: 0 });
+      await expectTruth(shard, socks);
+      for (const s of socks) s.c.close();
+    });
+  }
+
+  it("the queries in between, called by somebody outside at the same version, do not hand out what a member's run left", async () => {
+    const shard = "shares:vouch-memo";
+    await put(shard, "val", "0");
+    const inside = await open(shard, member(shard, 1));
+    const outside = await open(shard, tokenOf({ subject: "x", claims: { org: "other", team: "vouch-memo" } }));
+    for (const fn of ["orgDeep", "orgCaught"]) await inside.sub(fn);
+    for (const fn of ["outer", "caught", "teamPage"]) await outside.sub(fn);
+    const expected = async (n: number) => {
+      await expectTruth(shard, [inside, outside]);
+      expect(Object.keys(outside.held.get("outer")!)).toEqual(["error"]);
+      expect([outside.held.get("caught"), outside.held.get("teamPage")]).toEqual([{ value: `closed ${n}` }, { value: { team: `closed ${n}` } }]);
+    };
+    await expected(0);
+    await put(shard, "val", "1");
+    await expected(1);
+    for (const s of [inside, outside]) s.c.close();
+  });
+
+  it("a member whose claim changes loses the value, and gets it back with the claim", async () => {
+    const shard = "shares:vouch-auth";
+    await put(shard, "val", "0");
+    const [a, b] = [await open(shard, member(shard, 1)), await open(shard, member(shard, 2))];
+    for (const s of [a, b]) for (const fn of Object.keys(PAGES)) await s.sub(fn);
+    await a.auth(tokenOf({ subject: "m1", claims: { org: "other" } }));
+    await put(shard, "val", "1");
+    await expectTruth(shard, [a, b]);
+    expect(Object.keys(PAGES).map((fn) => Object.keys(a.held.get(fn)!))).toEqual([["error"], ["error"], ["error"]]);
+    await a.auth(member(shard, 1));
+    await put(shard, "val", "2");
+    await expectTruth(shard, [a, b]);
+    expect(a.held.get("orgDeep")).toEqual({ value: { deep: "org secret 2" } });
+    for (const s of [a, b]) s.c.close();
+  });
+
+  it("another claim, or none, around it: a result per caller", async () => {
+    const shard = "shares:vouch-other";
+    await put(shard, "val", "0");
+    const socks = await Promise.all([1, 2, 3].map((i) => open(shard, member(shard, i, { team: "vouch-other" }))));
+    for (const s of socks) for (const fn of ["teamPage", "outer"]) await s.sub(fn);
+    await expectTruth(shard, socks);
+    expect(await inspect(shard)).toMatchObject({ queries: 6 });
     for (const s of socks) s.c.close();
   });
 });
@@ -722,11 +814,11 @@ describe("whatever happens, each socket holds what its own identity gets", () =>
       };
       const shard = `shares:fuzz-${seed}`;
       const users = ["eve", "bob"];
-      const claims = [{}, { banned: true, deep: { role: "guest" } }, { plan: "b" }, { org: `fuzz-${seed}` }];
-      const fresh = () => issue(users[rnd(2)]!, claims[rnd(4)]);
+      const claims = [{}, { banned: true, deep: { role: "guest" } }, { plan: "b" }, { org: `fuzz-${seed}` }, { org: `fuzz-${seed}`, team: `fuzz-${seed}` }, { team: `fuzz-${seed}` }];
+      const fresh = () => issue(users[rnd(2)]!, claims[rnd(claims.length)]);
       const who = new Map<Sock, [string, Record<string, unknown>]>();
       const join = async () => {
-        const as: [string, Record<string, unknown>] = [users[rnd(2)]!, claims[rnd(4)]!];
+        const as: [string, Record<string, unknown>] = [users[rnd(2)]!, claims[rnd(claims.length)]!];
         const s = await open(shard, rnd(6) ? issue(...as) : undefined);
         who.set(s, as);
         return s;
