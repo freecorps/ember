@@ -184,7 +184,7 @@ export class Database {
     const left = this.leftBy(n, seen);
     if (left.size) {
       const isLost = (d: Held): boolean => typeof d !== "string" && (left.has(d) || (ts.isParameter(ownerOf(d)) && left.has(ownerOf(d).parent)));
-      if ([...all.changes.keys()].some(isLost)) all.changes.set("any", "");
+      for (const [d, how] of [...all.changes]) if (isLost(d)) this.toMaker(n, d as ts.Node, how, all.changes);
       if ([...all.sees].some(isLost)) all.sees.add("any");
     }
     this.given(n, all.changes, seen);
@@ -203,6 +203,46 @@ export class Database {
         for (let by = f.parent; !ts.isSourceFile(by) && !this.isIn(n, by) && !this.isIn(in_, by); by = by.parent) if (ts.isFunctionLike(by) && !out.has(by) && !this.isHandedTo(f, in_)) out.add(by);
       }
     return out;
+  }
+  /**
+   * What is changed of `d`, a parameter of a function that `n` is not in, is changed of what the calls of that function give
+   * it (`const load = userLoader(ctx, reads)`), when all of them are seen, and give it what is at module level or of a
+   * function that `n` is in. Else it may be anything. `d` stays too: the other functions made with this one have it.
+   */
+  private toMaker(n: ts.Node, d: ts.Node, how: string, changes: Map<Held, string>): void {
+    const to = new Map<Held, string>();
+    const done = new Set<ts.Node>();
+    const up = (x: ts.Node, as: string): boolean => {
+      const v = ownerOf(x);
+      const f = ts.isParameter(v) ? v.parent : undefined;
+      const calls = f && x === v && !done.has(x) && isFnNode(f) ? this.a.callsOf(f) : null;
+      done.add(x);
+      return !!f && !!calls?.length && calls.every((y) => {
+        const given = this.targets(y.expression)?.includes(f as FnNode) ? this.argsOf({ f: f as FnNode, x: y }, v as ts.ParameterDeclaration) : [];
+        return given.length > 0 && given.every((e) => {
+          const of = new Map<Held, string>();
+          if (e && ts.isExpression(e)) this.changed(e, as, of, e, true);
+          return of.size > 0 && [...of].every(([z, by]) => {
+            if (typeof z === "string") return false;
+            const g = this.fnAround(z);
+            if (g && !this.isIn(n, g)) return up(z, by);
+            change(to, z, by);
+            return true;
+          });
+        });
+      });
+    };
+    const isKnown = up(d, how);
+    changes.delete(d as Held);
+    if (!isKnown) changes.set("any", "");
+    for (const [z, by] of to) change(changes, z, by);
+    change(changes, d as Held, how);
+  }
+  /** The function that has the parameter, the variable or the `this`. */
+  private fnAround(d: ts.Node): ts.Node | undefined {
+    let f = isRuns(d) ? d : d.parent;
+    while (!ts.isSourceFile(f) && !ts.isFunctionLike(f) && !ts.isClassLike(f)) f = f.parent;
+    return ts.isSourceFile(f) ? undefined : f;
   }
   /** `each(rows, (row) => at.push(row))`: written in the call of the function that `body` is of, which calls it while the call runs. */
   private isHandedTo(f: ts.Node, body: ts.Node): boolean {
