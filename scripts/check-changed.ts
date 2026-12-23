@@ -67,6 +67,9 @@ if (plan.test_directory_model) {
 if (plan.test_replicated_model) {
   testTasks.push({ label: "test:model:replicated (@freecorps/ember-runtime, replicated model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"], weight: 15, slots: 2 });
 }
+if (plan.test_gidx_model) {
+  testTasks.push({ label: "test:model:gidx (@freecorps/ember-runtime, global index model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx"], weight: 15, slots: 2 });
+}
 if (plan.test_auth || plan.test_auth_model) {
   testTasks.push({ label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 12, slots: 2 });
 }

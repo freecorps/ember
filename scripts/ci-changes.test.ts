@@ -25,6 +25,7 @@ describe("ci-changes", () => {
     expect(r.test_rest).toBe(false);
     expect(r.test_directory_model).toBe(false);
     expect(r.test_replicated_model).toBe(false);
+    expect(r.test_gidx_model).toBe(false);
     expect(r.test_convex_corpus).toBe(false);
   });
 
@@ -47,6 +48,13 @@ describe("ci-changes", () => {
     expect(detectChanges([".github/workflows/ci.yml"], workspaces).test_replicated_model).toBe(true);
     expect(detectChanges(["docs/design/replicated-snapshots.md"], workspaces).test_replicated_model).toBe(false);
     expect(detectChanges(null, workspaces).test_replicated_model).toBe(true);
+  });
+
+  test("the global indexes' model check runs on its own paths (#248)", () => {
+    for (const f of ["packages/runtime/test/gidx-model/job.ts", "packages/runtime/test/directory-model/checker.ts", "packages/runtime/package.json", "packages/server/src/gidx.ts", ".github/workflows/ci.yml"]) {
+      expect(detectChanges([f], workspaces).test_gidx_model, f).toBe(true);
+    }
+    for (const f of ["packages/server/src/global-index.ts", "packages/runtime/test/directory-model/g.ts", "docs/design/routing.md"]) expect(detectChanges([f], workspaces).test_gidx_model, f).toBe(false);
   });
 
   test("the Convex corpus ratchet runs on its own paths (#246)", () => {

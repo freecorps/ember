@@ -33,6 +33,7 @@ import { canonicalJson, manifestHash, SchemaDefinition, type SchemaManifest, typ
 import { assertNotReserved, mountPath, type HttpRouter, type HttpRoute } from "./http.ts";
 import { cronFunctionName, cronList, type CronDef, type CronsExport } from "./crons.ts";
 import { rewriteComponentDue } from "./due.ts";
+import { checkGlobalIndexes, rewriteComponentGlobal } from "./global-index.ts";
 import type { ActionCtx } from "./functions.ts";
 import { checkChannels, type ChannelsConfig } from "./channels.ts";
 import { checkDashboardShape, mountDashboard, prefixDashboard, resolveDashboard, type DashboardManifest, type DashboardSpec, type DashboardSpecInput } from "./dashboard.ts";
@@ -808,6 +809,7 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
           indexes,
           document: rewriteIds(tm.document, own, where) as ObjectShape,
           ...(tm.variants ? { variants: tm.variants.map((x) => rewriteIds(x, own, where) as ObjectShape) } : {}),
+          ...(tm.global ? { global: rewriteComponentGlobal(tm.global, key, t, indexes, where) } : {}),
         };
       }
       for (const [k, kind] of c.schema?.indexKinds ?? []) {
@@ -876,6 +878,7 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
     }
   };
   walk(installed, [], "/");
+  checkGlobalIndexes(tables);
 
   const body: Omit<SchemaManifest, "hash" | "version"> = {
     formatVersion: 1,

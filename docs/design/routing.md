@@ -1,8 +1,9 @@
 # Routing: routable tokens and global indexes (#248)
 
-> **Status:** revision 3 (2026-12-23), after the independent security review and its recheck (PR #576 lists each finding
-> with its answer). §2 (tokens) is slices 1a and 1b, in review. §3 (global indexes) is not implemented. Numbers marked *expected*
-> are derived from the storage layout and are measured by the slice that §6 names.
+> **Status:** revision 4 (2026-12-23), after the independent security review and its recheck (PR #576 lists each finding
+> with its answer). §2 (tokens) is slices 1a and 1b. Of §3 (global indexes), slice 2a has the protocol's two sides, the
+> model and the schema; what they changed is marked **(2a)**. Numbers marked *expected* are derived from the storage
+> layout and are measured by the slice that §6 names.
 
 **Goal.** An HTTP request with no session has to find the tenant's shard. In a single-database app one table answers,
 since it is indexed by token. In Ember that row lives in `org:<id>`, and the request does not name the org. Two cases:
@@ -232,7 +233,8 @@ missing has no entry (as with `sparse`): "which tenant has no address?" is not a
 
 **Refused at codegen, each with its reason:** encrypted fields and `_bi_*` columns of an `.e2ee()` table (a blind index is
 keyed per organization, so it cannot match across them); `.replicated()` and replica tables (every shard already has the
-row); more than 64 global indexes in an app.
+row); `_creationTime` (nobody knows a row's exact one); an install of a component that omits one (`omitIndexes`); more
+than 64 global indexes in an app.
 
 ### 3.2 Where entries live
 
@@ -255,17 +257,17 @@ range reads will need the list), and neither kind of bucket can lose the other's
 | Table | Row | Written |
 |---|---|---|
 | `_ember_gidx` | `(ix, dk, src, id)` primary key, `WITHOUT ROWID`; `ep` | once per change |
-| `_ember_gidx_sources` | `src` (`AUTOINCREMENT`, so a number never names a second tenant), `(shard, ix)` unique; `ep`, `nonce`, `ver`, `more` (with a partial index), `floor`, `build` | once per delivered batch |
-| `_ember_gidx_indexes` | `ix`, `index_id` unique; `inc` (random), `build`, `ready`, `check` | per build |
+| `_ember_gidx_sources` | `src` (`AUTOINCREMENT`, so a number never names a second tenant), `(ix, shard)` unique; `ep`, `nonce`, `ver`, `more`, `floor`, `build`; partial indexes on those with `more` and those forgotten | once per delivered batch |
+| `_ember_gidx_indexes` | `ix`, `index_id` unique (null: removed, its rows are being deleted); `inc` (random), `build`, `ready`, `secret` (its check value), `since` (§3.7) | per build |
 
 **In the source shard:**
 
 | Table | Row | Written |
 |---|---|---|
 | `_ember_gidx_out` | `(b, index_id, key, id)` primary key, `WITHOUT ROWID`; `ver`, `at` | inserted with the change, deleted once delivered |
-| `_ember_gidx_lanes` | `(index_id, b)`; `ep`, `nonce`, `owed`, `attempts`, `next_at`, `last_error` | at first contact and on failures |
-| `_ember_gidx_state` | `index_id`; `epoch` (the engine's), `build`: the one the last finished resend covered, 0 = a resend is owed | per resend |
-| `_ember_gidx_job` | the one resend in progress: index, `epoch`, `build`, cursor; after a broken history, the buckets still to ask | during a resend |
+| `_ember_gidx_lanes` | `(index_id, b)`; `ep` (0: to be opened), `nonce`, `more` (what the bucket was last told), `owed`, `attempts`, `next_at`, `last_error`; partial indexes on what has to be opened, closed or resent | at first contact, on failures, and when `more` changes |
+| `_ember_gidx_state` | `index_id`; `epoch` (the engine's), `build`: the one the last finished resend covered, 0 = a resend is owed; `since`: the env's build when the lanes were last forgotten | per resend |
+| `_ember_gidx_job` | the one resend in progress: index, bucket (null: all), `build`, cursor; after a broken history, the buckets in which the indexes are still to be opened (a bitmap) | during a resend |
 
 - A **lane** is one index of one shard in one bucket. Everything below is per lane.
 - **`index_id`**: 8 bytes of the SHA-256 of (component path, table, index name, fields, key mode, format of the key
@@ -274,6 +276,8 @@ range reads will need the list), and neither kind of bucket can lose the other's
   synchronous, so the mutation computes it, and it is not keyed: a key would not stop someone who repeats one address.
 - **`dk`**: `HMAC-SHA256(EMBER_DIRECTORY_SECRET, index_id ‖ encodedKey)`, truncated to 16 bytes. Computed **at
   delivery**, with WebCrypto. In the mutation it would cost about 0.1 ms of JavaScript per row.
+- **A string in a key** has U+FFFD where it had a lone surrogate, in the pair, in the resend and in the lookup, because
+  that is what SQLite gives back.
 - The outbox holds the key in clear. That is the tenant's own shard, which has the row itself.
 - **Every write of either side goes through the turn guard** (#493), since a memory kill can keep part of a transaction. A
   shard found half saved waits for the operator, as today. An index bucket found half saved empties itself, which is the
@@ -289,9 +293,10 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
    old key and one for the new: "this pair has to be looked at". A pair already waiting only gets its `ver` raised, so ten
    edits are one delivery. An unrelated edit of the row writes nothing.
 2. **After the commit** the shard drains in the background, with the alarm as fallback. The alarm is set in the turn
-   that writes the pairs, when none is due within 30 s, and a boot that finds pairs waiting sets it. Up to 500 pairs
-   per batch, **one batch in flight per lane**, at least 200 ms between two batches of a lane, up to 8 lanes at once. A
-   lane that fails backs off alone, from 1 to 60 s. Nothing is ever parked: a batch cannot fail because of its data.
+   that writes the pairs, when none is due within 30 s, and a boot that finds pairs waiting sets it. Up to 500 pairs and
+   1 MiB of keys per batch, **one batch in flight per lane**, at least 200 ms between two batches of a lane, up to 8
+   lanes at once. A lane that fails backs off alone, from 1 to 60 s. Nothing is ever parked: a batch cannot fail because
+   of its data.
 3. **When a batch is sent**, in one synchronous step the shard reads its current version `v` and, for each pair, whether
    the row has that key **now**. The batch says the lane's `(ep, nonce)`, `v`, `present` or `absent` per pair, and `more`:
    the lane has other pairs waiting, or a resend of it is **owed or running**.
@@ -303,9 +308,13 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
 
 **First contact: an opening.** Only an opening creates or renews a source, never a batch. The shard stores a random
 nonce and sends it with `was`, the source's nonce that it replaces (none at first). If `was` is right, the bucket sets
-the new nonce, `ep + 1` and a fresh mark. For a nonce it already has, it answers the same `ep`, and applies the batch
-below by the usual check. Otherwise it answers the nonce it holds, and the shard tries again with that one. So a
-repeated opening is harmless and a late one is refused. An opening carries the first batch, which makes first contact
+the new nonce, `ep + 1` and a fresh mark. A new source starts at `ep = src`, its own number, not at 1: if the bucket has
+forgotten the shard since, a late first opening would otherwise bring back exactly the `(nonce, ep)` that the lane still
+has, and its next batch would be accepted with every row between the two missing. For a nonce it already has, it answers
+the same `ep`, and applies the batch below by the usual check. Otherwise it answers the nonce it holds, or that it holds
+none, and the shard **stores** that answer and tries again with it (stored, so that a shard that restarts after every
+call gets on; 2a). So a repeated opening is harmless and a late one is refused, also one that names a nonce where the
+bucket holds none. §3.8 has the case in which it is not. An opening carries the first batch, which makes first contact
 one call.
 
 **`floor`.** When a batch or an opening of epoch `ep` says `more: false`, the bucket sets `floor = ep`: the entries this
@@ -336,25 +345,27 @@ source left from earlier epochs are void. A new tenant's first contact says so a
 
 ### 3.5 Lookup: authority, staleness, limits
 
-- **One request to one bucket.** No singleton, no root. The Worker computes the bucket and the digest, and sends the build
-  its version expects and a check value of its secret.
+- **One request to one bucket.** No singleton, no root. The Worker computes the bucket and the digest, and sends the
+  build its version expects and a check value of its secret.
 - **A valid entry** has `ep` at or above its source's `floor`, and a source whose `build` is not below the index's
   `ready`.
-- **`complete`** is true only if the index is `ready` for the build asked, the secret's check matches, and no source of
-  this index in this bucket has `more` set. It has to be true on **every** page read. A webhook handler that finds nothing
-  and reads `complete: false` answers 503, and the provider tries again.
-- **`[]` with `complete: true` means "not now", not "no such tenant":** a commit of the last seconds may still be on
-  its way. How late, per index, is in `ember index status`; a failing drain also shows in that shard's `inspect`. A
-  handler for which a lost event matters lets the provider retry, or runs the provider's own resync when the mailbox is
-  added.
+- **`complete`** is true only if the index is `ready` for the build asked, that build is not from before a removal
+  (`since`, §3.7), the secret's check matches, no source of this index in this bucket **that still counts** (its `build`
+  is not below `ready`) has `more` set, and the bucket shed no delivery of this index in the last 90 s (below). It has
+  to be true on **every** page read. A webhook handler that finds nothing and reads `complete: false` answers 503, and
+  the provider tries again. A void source is left out because its shard may have forgotten the lane, and then nobody
+  would ever take its `more` back (an index removed and added again; 2a).
+- **`[]` with `complete: true` means "not now", not "no such tenant":** a commit of the last seconds may still be on its
+  way. How late, per index, is in `ember index status`; a failing drain also shows in that shard's `inspect`. A handler
+  for which a lost event matters lets the provider retry, or runs the provider's own resync when the mailbox is added.
 - **A bucket that shed a delivery says `complete: false`** for that index until 90 s after the last one: a shard tries
   again within 60 s, and the refused batch may be the first news of a backlog. It is kept in memory; after a restart,
   the next shed or the next batch tells it again.
 - **Authority.** The answer crosses tenants, so `ctx.directory` works in HTTP actions and internal actions. A public
   `action()` gets `DirectoryForbidden`, also when a cron or the scheduler runs it, and has to call an internal action on
   purpose. In a component the same rule holds, and it sees only its own tables' indexes.
-- **What a rule cannot check,** the docs say: verify the webhook's signature first where the provider signs; never return
-  the list; and give the same answer for no claimant, a false claimant and a failed proof.
+- **What a rule cannot check,** the docs say: verify the webhook's signature first where the provider signs; never
+  return the list; and give the same answer for no claimant, a false claimant and a failed proof.
 - **Load.** An index bucket counts lookups and deliveries apart: up to 400 lookups/s and 500 deliveries/s, openings
   included, so neither takes the other's share. **A shed lookup is not retried**: it is `Unavailable`, and the isolate
   answers the same for that bucket without a call until the bucket's `retry-after` has passed. A call that fails for
@@ -372,19 +383,25 @@ such history. So `_ember_gidx_state` names the epoch its lanes belong to, and th
 > sent before counts.
 
 It is checked in the transaction that changes the epoch and at every boot, so a restore done by an older runtime is seen
-as well. Since the state takes the epoch at once, the rule runs once per broken history, and a restart goes on with the
-resend where it was.
+as well. A restore also runs the rule itself: it may take the shard back to before it had the index, and then no state is
+left whose epoch could differ (2a). Since the state takes the epoch at once, the rule runs once per broken history, and a
+restart goes on with the resend where it was.
 
-**The resend**, after a broken history, first asks **all N buckets, for all indexes, before the first page of any**:
-"if you know me, open a new epoch with `more: true`". All N, because the shard may have forgotten a bucket: a lane
-opened after the restore's bookmark is rolled back with everything else. A bucket that does not know the shard writes
-nothing and says so. For a new build, the shard opens again the lanes it holds. From then on `complete` is false in
-those buckets.
+**The resend**, after a broken history, first opens **every index in all N buckets**, with `more: true`: by the ordinary
+opening of §3.3, which **creates the source where the bucket has none** (2a). All N for two reasons. The shard may have
+forgotten a bucket that knows it, since a lane opened after the restore's bookmark is rolled back with everything else.
+And a bucket that holds no nonce of the shard would accept a first opening sent before the restore, whenever it lands:
+the undone row would stay as a claimant for good. From the openings on, `complete` is false in those buckets, and what
+was sent before is refused. The shard takes the buckets one by one (there may be 4,096) and sends all of a bucket's
+openings in one request. A bucket that knew the shard answers with the nonces it holds, which takes a second one.
+For a new build, the shard opens again the lanes it holds. After a broken history it does not do so a second time: every
+lane has been opened since, for the same build (`since`).
 
-It then goes over the table in pages of 500 rows from the alarm, in the same lanes and with the same versions as §3.3,
-opens other lanes when a row needs them, and ends each lane with `more: false`. Last, the state takes the build **the
-job started with**. A job is never widened: what is owed since it began still differs from the state when it ends, and
-starts the next job from the first row.
+It then goes over the table in pages of 500 rows, or 1 MiB of keys, from the alarm, in the same lanes and with the same
+versions as §3.3, and opens other lanes when a row needs them. After the last page the state takes the build **the job
+started with**, and then each lane says `more: false`. Until it does the bucket still says incomplete, so the order is
+safe. A job is never widened: what is owed since it began still differs from the state when it ends, and starts the next
+job from the first row.
 
 | Event | What happens |
 |---|---|
@@ -392,7 +409,7 @@ starts the next job from the first row.
 | An operator accepted a half-saved transaction | The rule |
 | `ember import` | **No resend.** Each step writes its pairs to the outbox in its transaction, as a commit does, and takes a version, stored in the meta row the boot reads. The state and a running job that named the old epoch take the new one there too. A backlog above one batch says `more`, so the buckets are not complete while it drains |
 | An import by an older runtime | The rule, at the next boot of this one, since nothing carried the state over |
-| A bucket answers `behind`: the shard went back without a new epoch | The rule, as if the epoch had changed |
+| A bucket answers `behind`: the shard went back without a new epoch, or an operator told the bucket to forget it | The rule, as if the epoch had changed. It cannot cause itself: afterwards every lane has a new nonce and a fresh mark |
 | A bucket answers `unknown`: it lost its data, or was told to forget the shard | The lane is marked `owed` and is resent after any running job. After a loss `complete` is false, since the index is not `ready` there; the operator starts a rebuild (§3.7) for the idle shards |
 
 **A shard that lost writes the platform had confirmed**, with no new epoch, is noticed only if it delivers below its
@@ -405,16 +422,43 @@ leaves only after the state it describes is durable (Cloudflare's output gate). 
 cannot be sure (the cases `.due()` lists for its own walk, due-indexes.md §6.1). It is one number per index, it only goes
 up, and it travels with the version in the var `EMBER_GIDX`, so a shard learns it from its env, at no cost.
 
+**The registry gives the numbers** (2a), in one statement: the last one plus 1, or D1's clock in seconds if that is more.
+So two deploys never get the same number, and a registry restored from a backup does not give one twice, although it has
+forgotten the last ones. A number given twice would be the worst case here: the shards that were done with it the first
+time would say so again, and a bucket that lost its data would be called complete. The clock is what closes this, also
+when a bucket and the registry are lost together and only the shards still know the number. Behind it there are two checks:
+`announce` answers the lowest number that the bucket would take (`least`), and a shard says the build it is done with. If
+either is above the walk's number, the CLI starts again with a higher one.
+
+**A removal takes a number too, and so does any version without the index that the CLI puts in service** (a rollback). In
+one registry transaction it reads the last number, takes the next and records it as the index's `removed`, so whatever adds
+the index later has a higher one. The record stays, also if the deploy then fails.
+
 1. **The shard** owes a resend while its state's build is below its env's. The migration that adds the index to a shard
    writes its state row anew, whatever the shard had before: done if the table is empty, else owed.
 2. **The bucket stamps by itself.** `build` in `_ember_gidx_indexes` is the highest it has heard of, from a call or from
    the walk, and every call it accepts gives the source that number, which only rises. A shard's env decides nothing: what
    an accepted call says is true now, so an older version still in service, or a rollback, can never make an entry void.
-3. **The walk** first announces the build to each index bucket and takes back its `inc`. Then it calls every shard of the
-   catalog (`POST directory/arm`, 50/s), which wakes the idle ones and says when each is done, and at the end reads the
-   catalog again for new ones. Same code, record and resume as the `.due()` walk. A lossy catalog is walked and reported,
-   never marked ready.
-4. **`ready`**: once every shard is done, the CLI sends each bucket the build with its `inc`. A bucket that was emptied
+3. **The announcement comes before the deploy** (2a): the CLI tells each index bucket the build and `removed + 1`
+   (`since`), takes back its `inc`, and only then deploys the version that names the build. In the other order a shard
+   could be done with the build before a bucket had heard of it, and a bucket that lost its data between the two would be
+   marked ready without those rows. **The first deploy with index buckets** has nobody to announce to, so it names no build:
+   an index without one is held back, its pairs wait in the outbox, nothing is sent and no lookup is complete. Then the
+   CLI announces the build and deploys the same version with it.
+
+   **A deploy that fails after its announcement** leaves the buckets with a higher `build` and the old `ready`. The
+   running version asks for its own build, which is still `ready`, and every source keeps counting, so its lookups stay
+   complete. The number is used up, and the next deploy that needs a build takes a new one and announces that. No number
+   is announced for two deploys, because a deploy that seems to have failed may have landed, and shards may be done with
+   that build. A deploy that needs no build announces nothing.
+
+   **The walk** then calls every shard of the catalog (`POST directory/arm`, 50/s), which wakes the idle ones and says
+   when each is done, and at the end reads the catalog again for new ones. A shard is done with a build when its state
+   has it **and no lane of the index is still to be opened** (2a): a source that was not heard since the build began
+   becomes void. Same code, record and resume as the `.due()` walk. A lossy catalog is walked and reported, never marked
+   ready.
+4. **`ready`**: once every shard is done, **and no version without the index takes traffic any more** (not even a share
+   of it; what counts as one is below), the CLI sends each bucket the build with its `inc`. A bucket that was emptied
    since has another `inc` or none and refuses, and the CLI starts over with the next number, since the shards already
    said they are done with this one. From `ready` on, the sources that did not call since the build began are void:
    their shards have no rows for this bucket.
@@ -422,15 +466,44 @@ up, and it travels with the version in the var `EMBER_GIDX`, so a shard learns i
    list an operator can run `ember index ready <index> --accept-missing --yes`.
 
 **A version without the index** writes rows and tells nobody, so `ready` must not survive it. Before such a version
-takes any traffic, a gradual split included, the CLI withdraws `ready` in every bucket and changes its `inc`, so that a
-late `ready` is refused; the index needs a new build to be complete again. The CLI does not see a rollback made
+takes any traffic, a gradual split included, the CLI records the removal and withdraws `ready` in every bucket, with a
+new `inc`, so that a late `ready` is refused. A version that holds the index back counts as one without it, and so does
+one whose build is below `since`: it has the index, but the buckets refuse its shards. If the deploy then fails, the
+index stays incomplete; the record tells the next deploy that it needs a build. The CLI does not see a rollback made
 elsewhere (`wrangler rollback`, the Cloudflare dashboard). The next deploy detects one still in place and builds again.
 If it was also undone elsewhere, with no deploy in between, shards that slept since are missing while `complete` is
 true: **run `ember index rebuild` after any rollback made outside the CLI**, as with `ember due arm`.
 
-**Removal:** when the version without the index is alone in service, the deploy tells each bucket to drop it **up to
-build B**. That is a range delete in pages, and each page checks that the bucket has heard of no later build. A bucket
-never decides this from its env, where a rollback would look the same.
+**Nothing from before a removal counts once the index is back** (`since`, 2a). A bucket answers `old` to a call that
+names a build below it, and changes nothing: not a batch that comes late, nor a first opening, nor a shard that still
+runs the version before. Such a shard treats `old` as a failed call, so the lane waits, and the next version opens it
+anew. A lookup of such a version is never complete, since what its shards write is in no bucket. The number comes from
+the registry with every announcement, so a bucket that lost its data knows it as well.
+
+**Removal.** When the version without the index is alone in service, the CLI tells each bucket to remove the index **up to
+the removal's number** (not the live build's: after a failed deploy the bucket has heard of a higher one, and would do
+nothing). If the bucket has heard of no later build, the index is gone at once: its row gets no `index_id` any more, and a
+new, empty one takes its place, with `since` after the removal and another `inc`. What the old row had is deleted in
+pages, sources too. A bucket never decides a removal from its env, where a rollback would look the same.
+
+So the pages never have to ask whether the index is wanted again: they delete rows that no lookup, no call and no
+`ready` can reach. Finishing the deletion before the announcement would do as well, but a deploy would wait for all of it.
+
+**Can a removal hurt an index that is wanted?** (2a) Three cases, and in none is an answer wrongly complete.
+
+- *A later deploy adds the index again.* Its number is higher, so a removal that comes after its announcement does
+  nothing. One that came before costs a resend, which a new build is anyway.
+- *Two deploys at once.* In an environment with index buckets, every deploy holds the registry's lock (`dir_op`,
+  catalog.md §7.4) for its last step: it reads the indexes' records again, stops if one changed since it began, and puts
+  its version in service. A deploy that adds, removes or rebuilds a global index holds it from the number on. So no
+  version can land over another's change that it has not seen (slice 2c). The lock can be broken by hand, and then the
+  buckets still refuse what is older than the removal. For that case the deploy that has the index also reads `removed`
+  during its walk and after it; if that number is later than its own, it takes a new one and starts a build. It has to
+  look *during* the walk, since shards that are answered `old` are never done.
+- *The registry went back* (a backup). The next number is still higher than every earlier one, by the clock. If it has
+  forgotten a removal, the buckets have not: `least` says so. A removal that no bucket had heard of leaves its
+  entries. Nobody can ask for them, since no version has the index, and if it comes back, its new build makes them void or
+  confirms them.
 
 **A lost bucket, or any doubt:** `ember index rebuild <index> --yes` starts a new build of the whole index. Like
 `reregister` (catalog.md §4.3), it deploys the running version again with the new var, which restarts every Durable
@@ -448,6 +521,14 @@ remove the name, `ember index forget <shard> --yes` makes each index bucket end 
 a nonce nobody has, `floor = ep`, `more` off. Its entries are void at once. If the shard does write again, it is
 answered `behind` or `unknown`, and resends what it has. The sweep deletes the entries and then the source's row, which
 holds the tenant's name. The command waits for it and says when it ended.
+
+**A limit** (2a). Once `forget`'s sweep has ended, the bucket has no source for the shard. A *first* opening that was
+under way during the whole of it is accepted then, and what it says stays until the shard writes there again: a false
+claimant, or a `more` that keeps the index incomplete in that bucket. It hides nothing: the shard's next call is refused, and
+it resends what it has. A rebuild clears it, since the source is void once the shard does not repeat it. Nothing is
+built for this. (A removed index that comes back had the same limit until `since`.)
+
+After a restore the shard's name stands in all N buckets, also where it has no row.
 
 The sweep reads the bucket's entries in key order, 1,000 rows per alarm turn, and runs only when a floor or a build
 changed. An index by source would make it cheaper and double the cost of every write; this event is rare. Cloudflare keeps
@@ -480,11 +561,13 @@ changed. An index by source would make it cheaper and double the cost of every w
 | Update that does not | 0 | 0 |
 | Per batch of up to 500 pairs | 0, plus at most one alarm per 30 s | 1 (the mark) |
 | First contact of a lane | 1 | 2 |
-| A restored shard | 1 per lane it uses, 1 per index | its entries again, and 2 to 3 per bucket that knew it |
+| A restored shard | 3 per index and bucket, 1 more where the bucket knew the shard, about 3 per index | its entries again, and 2 per index and bucket: opened, closed |
 
 A lone insert is therefore 3 rows and one mark, and one request to a bucket. "One directory write per indexed write"
 (the issue's criterion) holds for entries; the mark is paid once per batch and cannot be avoided without losing exactness.
-A restored shard makes N calls (one per bucket, all its indexes in it), and a second one to each bucket that knew it.
+A restored shard makes one request per bucket, with all its indexes in it, a second one to each bucket that knew it, and
+one per bucket to close. *Measured* with 16 buckets, 2 indexes and 1, 12 and 600 rows: 34, 48 and 64 openings, and 33, 40
+and 80 batches, for 32 lanes. The writes count sources, not the rows of SQLite's own indexes, which 2b measures.
 
 *Expected* size: about 85 to 100 bytes per entry and 110 per lane. 100M indexed rows are about 10 GB, or 300 MB in each of
 32 buckets, against the same 7 GB alert the catalog's buckets have.
@@ -505,28 +588,53 @@ lag, and `t.directory.failNext(n)` (which exists) also covers lookups.
 3. An acknowledged outbox row whose pair changed after the batch was read is never deleted.
 4. **If a lookup says `complete: true`, every row that has the key has a valid entry**, except: (a) a pair that waits
    in an outbox whose backlog the bucket has not been told of; (b) a broken history whose openings are not yet
-   acknowledged; (c) what an operator accepted as missing or told the buckets to forget, a rollback made and undone
-   outside the CLI, and confirmed writes the platform lost (§3.6).
+   acknowledged; (c) what an operator accepted as missing or told the buckets to forget, a rollback made outside
+   the CLI, and confirmed writes the platform lost (§3.6).
 5. No lookup and no delivery calls a singleton.
 6. No failure of a bucket delays or fails a mutation.
 7. With no further event but restarts, every resend that is owed ends, and `complete` becomes true.
+8. A new build alone hides nothing: an entry that is still true stays valid until the bucket has it in the new epoch.
+9. Once a bucket has removed an index, it keeps nothing of it that a lookup, a call or a build can reach.
 
-A small exhaustive model (`packages/runtime/test/gidx-model/`, a CI row, under a minute, split into jobs if it needs
-more) covers 1 to 4 and 7: two sources, two buckets, two indexes, one key that moves, with lost, duplicated and late
-calls and a crash at every step. Its events, besides mutations:
+A small exhaustive model (`packages/runtime/test/gidx-model/`, CI row `test (gidx-model)`) covers 2 to 4 and 7 to 9, and 1
+as far as it shows at rest: whatever stays is true. A lane's faults combine, but two sources, two buckets, two indexes
+and two pages of rows matter in different ways, so it is 42 jobs, each with one or two of these and a budget of events:
 
-- a restore, also to before the first contact with a bucket; an import step; writes lost without a new epoch, followed by
-  new commits up to and past the mark (past it, only what §3.6 promises);
-- a second reason to resend while one is running: another build, a lane, a restore; an import step while one is running;
+- a key that moves, calls that are lost, answers that are lost, copies that arrive at any later point, restarts;
+- a restore, twice, and to before the first contact; writes lost without a new epoch, followed by new commits;
+- a second reason to resend while one is running: another build, a lane, a restore;
 - a rollback to an older build, and shards at two builds at the same version; a version without
-  the index, through the CLI;
-- a bucket emptied at any point, between "done" and `ready` too; a late or paged `drop`; `forget` and then a write.
+  the index, through the CLI, and the index again before, while and after its buckets remove it. A shard may sleep through
+  all of it, or go on with the version before. A call from before may arrive at any later point, of any kind;
+- a restore, or writes lost, to before the index was removed or came back;
+- a rollback to the version from before the removal, or to one that holds the index back: a lookup of that version is never
+  complete, and one of a later version falls under exception (c);
+- two deploys at once, the one that has the index landing after the removal, with the lower number;
+- a deploy that fails after its announcement;
+- a bucket emptied at any point, between "done" and `ready` too; `forget` and then a write, or a late opening.
 
-It must catch these seeded bugs: `ack-ignores-ver`, `mark-strict` (equal refused), `no-mark`, `nonce-not-checked`,
-`late-opening-accepted`, `floor-before-last-page`, `late-more-reopens`, `page-outside-the-lane`,
-`ready-without-the-walk`, and the review's eight: `boot-drops-job`, `owed-says-done`, `stamp-from-env`,
-`complete-ignores-open-resend`, `ready-after-wipe`, `drop-without-build`, `job-widened-keeps-cursor`,
+What an exception of invariant 4 covers ends where it should: `forget` at the shard's next accepted call, and lost
+writes at the next build's `ready`, so a rebuild has to repair them. At rest, the one late call that the model does not
+hold against the protocol is the first opening of §3.8.
+
+**Not in the model**, only in the tests of the code: the bytes of a page, the secret's check, the pages of a lookup, a sweep
+of several turns, and the deletion in pages of what was removed.
+
+An import step is a commit to this protocol, so it has no event of its own; that a running job survives the step's new
+epoch is a test (`test/gidx.test.ts`). *Measured:* about 1,080,000 states and 2.8 million transitions, 41 to 67 s on a
+busy laptop with 8 processes; the runner fails above 2 minutes.
+
+It catches these seeded bugs, each in a named job and by a named invariant: `ack-ignores-ver`, `mark-strict` (equal
+refused), `no-mark`, `nonce-not-checked`, `late-opening-accepted`, `opening-on-none`, `floor-before-last-page`,
+`late-more-reopens`, `page-outside-the-lane`, `ready-without-the-walk`, `boot-drops-job`, `owed-says-done`,
+`done-with-a-closed-lane`, `stamp-from-env`, `complete-ignores-open-resend`, `complete-counts-void`,
+`announce-after-the-deploy`, `number-given-twice`, `ready-after-wipe`, `removal-up-to-the-live-build`,
+`remove-without-build`, `removal-keeps-inc`, `removal-unseen`, `old-calls-count`, `lookup-ignores-since`,
+`held-back-drops-owed`, `epochs-start-at-one`, `resend-keeps-epochs`, `job-widened-keeps-cursor` and
 `restore-known-buckets-only`.
+
+The model is written by hand beside the code, so random histories of the real code (`packages/server/test/gidx.test.ts`)
+check the same invariants over SQLite.
 
 ## 5. Crash tests
 
@@ -536,7 +644,7 @@ In workerd, with an object killed at the step, each ending in invariant 2:
 - the bucket in the middle of an apply (all or nothing), and between an opening and the first row;
 - the shard in the middle of a resend's page, and between the last page and the state's update;
 - a restore of the shard: to before the insert, to before the delete, of the undo, and **to a bookmark older than its
-  first contact with a bucket**, whose entries must become void;
+  first contact with a bucket**, whose entries must become void, and a first opening from before it that lands after;
 - a late duplicate of a batch after a newer one, after a new epoch, and after the bucket was emptied;
 - one bucket down for a minute: the others keep up, mutations do not notice, and it catches up;
 - a resend of many pages, restarted again and again: it ends;
