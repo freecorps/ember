@@ -1,6 +1,7 @@
 // Mutations run on the client (Brigade RFC 0016 gap G5): the server's handler over an overlay of a replica.
 import { describe, expect, it } from "vitest";
 import {
+  defineTxnState,
   EmberError,
   mutationGeneric,
   overlayReader,
@@ -21,6 +22,21 @@ const byChannel = query((ctx, { channel }) => ctx.db.query("messages").withIndex
 const newest = query((ctx, { channel }) => ctx.db.query("messages").withIndex("by_channel", (r: any) => r.eq("channel", channel)).order("desc").take(2), { channel: v.string() });
 
 describe("runLocalMutation", () => {
+  it("ctx.txn.get works and lasts one run; nothing is flushed, as no trigger runs either", () => {
+    let flushed = 0;
+    const slot = defineTxnState("ids", { create: () => [] as string[], flush: () => void flushed++ });
+    const send = mutation((ctx, { x }) => {
+      ctx.txn.get(slot).push(x);
+      return ctx.txn.get(slot);
+    }, { x: v.string() });
+    for (const x of ["a", "b"]) expect(runLocalMutation(send, { x }, { schema, reader: overlayReader(EMPTY, schema) }).value).toEqual([x]);
+    expect(flushed).toBe(0);
+    // Refused as in a real run.
+    const using = (x: unknown) => () => runLocalMutation(mutation((ctx) => void ctx.txn.get(x)), {}, { schema, reader: overlayReader(EMPTY, schema) });
+    expect(using({})).toThrow(expect.objectContaining({ code: "InvalidTxnState" }));
+    expect(using(defineTxnState("late", { create: async () => 1 }))).toThrow(expect.objectContaining({ code: "AsyncHandler" }));
+  });
+
   it("inserts, patches and deletes in an overlay; queries over it see the writes in index order", () => {
     const r = overlayReader(EMPTY, schema);
     const author = runLocalMutation(mutation((ctx) => ctx.db.insert("users", { name: "Ada", email: "ada@x.dev", admin: false })), {}, { schema, reader: r }).value as string;

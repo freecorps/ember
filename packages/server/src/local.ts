@@ -37,6 +37,7 @@ import { aiSearchIndexKind } from "./aiSearch.ts";
 import { isExternalKind } from "./external.ts";
 import type { Doc, Identity, IndexSpec, ReadSet, RowChange } from "./types.ts";
 import { DEFAULT_LIMITS } from "./limits.ts";
+import { syncRun } from "./sync-value.ts";
 
 /** What local execution needs from a schema (a `SchemaDefinition` satisfies it). */
 export type LocalSchema = { manifest: SchemaManifest; indexKinds: ReadonlyMap<string, IndexKind> };
@@ -237,13 +238,14 @@ export function runLocalQuery(fn: AnyRegisteredFunction, args: unknown, o: Local
   const ctx = { db, auth: authApi(identity), fail: failApi(fn), now: o.now ?? Date.now(), storage, scheduler, runQuery, meta };
   // `authorize` (a query whose result is shared by every authorized caller) runs first here too: same outcome.
   if (fn.authorize) {
-    const r = fn.authorize(ctx, a);
+    const { authorize } = fn;
+    const r = syncRun("authorize", "(local)", () => authorize(ctx, a));
     if (r && typeof (r as PromiseLike<unknown>).then === "function") {
       Promise.resolve(r).catch(() => {});
       throw new EmberError("AsyncHandler", "query authorize must be synchronous");
     }
   }
-  const value = fn.handler(ctx, a);
+  const value = syncRun("query", "(local)", () => fn.handler(ctx, a));
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});
     throw new EmberError("AsyncHandler", "query handlers must be synchronous");
@@ -354,7 +356,8 @@ export function prepareLocalDatabase(driver: SqlDriver, schema0: LocalSchema): {
   const schema: LocalSchema = { manifest: schema0.manifest, indexKinds: kinds };
   let reset = false;
   if (storedVersion(driver) !== schema.manifest.version) {
-    const plan = planMigration(driver, schema.manifest, schema.indexKinds);
+    // A replica keeps no file references: what a type change would do to their counts is the server's to refuse.
+    const plan = planMigration(driver, schema.manifest, schema.indexKinds, { countsFiles: false });
     if (!plan.ok) {
       wipeLocalDatabase(driver);
       reset = true;

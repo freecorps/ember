@@ -19,6 +19,7 @@ import {
   anyComponents as components,
   actionGeneric,
   makeFunctionReference,
+  syncValue,
   v,
   type AppDefinition,
   type ChannelsConfig,
@@ -145,6 +146,21 @@ const hookSchema = defineSchema({
 });
 const h = componentBuilders<typeof hookSchema, { domain: string; shard: string }>();
 
+/** Synchronous code that an action reaches (`syncValue`, sync-value.test.ts), and an app that ignores its error. */
+export const swallowed = (ctx: { runQuery: (...a: any[]) => unknown }) => {
+  try {
+    syncValue(ctx.runQuery("lib:list", { kind: "queue" }));
+  } catch {}
+};
+
+/** A helper made synchronous for queries, whose caller ignores its error (sync-value.test.ts). */
+const gate = (ctx: { auth: { getUserIdentity(): unknown } }) => {
+  try {
+    if (!syncValue(ctx.auth.getUserIdentity())) return "denied";
+  } catch {}
+  return "secret";
+};
+
 /** A component with every hook: a cron, a queue it owns and consumes, and the Worker's email() handler. */
 export const hooksComponent = defineComponent({
   name: "hooks",
@@ -175,7 +191,8 @@ export const hooksComponent = defineComponent({
       consumer: { maxBatchSize: 10 },
       handler: async (ctx, batch) => {
         for (const m of batch.messages) {
-          const body = m.body as { key: string; fail?: boolean };
+          const body = m.body as { key: string; fail?: boolean; sync?: boolean };
+          if (body.sync) swallowed(ctx);
           if (body.fail && m.attempts < 2) {
             m.retry();
             continue;
@@ -195,6 +212,7 @@ export const hooksComponent = defineComponent({
         message.setReject("not here");
         return;
       }
+      if (message.to.startsWith("sync@")) return swallowed(ctx);
       await ctx.runMutation("lib:record" as any, { kind: "email", key: message.to, data: { from: message.from, subject: message.headers.get("subject"), size: message.rawSize, raw } });
     },
   },
@@ -323,6 +341,7 @@ export const http = httpRouter()
     body: { body: v.string().min(1), big: v.optional(v.int64()) },
     handler: async (ctx, { params, body }) => ({ id: await ctx.runMutation("messages:send" as any, { channel: params.channel, body: body.body }), big: body.big ?? null }),
   })
+  .route({ path: "/gate", method: "GET", handler: httpActionGeneric(async (ctx) => new Response(gate(ctx))) })
   .route({
   path: "/hello",
   method: "GET",
@@ -336,4 +355,7 @@ export const http = httpRouter()
 /** Module "hooks": reads what the hooks component received. */
 export const hooksFunctions = {
   list: queryGeneric({ args: { kind: v.string() }, handler: (ctx: any, { kind }: { kind: string }) => ctx.runQuery(components.hooks.lib.list, { kind }) }),
+  /** `gate`, called by an action and by a query. */
+  who: actionGeneric({ handler: async (ctx) => gate(ctx) }),
+  whoQuery: queryGeneric({ handler: (ctx) => gate(ctx) }),
 };

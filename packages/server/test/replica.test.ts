@@ -4,6 +4,7 @@ import {
   defineSchema,
   defineShard,
   defineTable,
+  defineTxnState,
   EmberError,
   internalMutationGeneric,
   makeId,
@@ -315,4 +316,28 @@ describe("the source family (auth, auth:<k>)", () => {
     // The control: the same row from `global:main` itself applies.
     expect(engine.runMutation("_ember:replicaApply", { source: REPLICATED_SOURCE, prev: 0, rows: [row] }).value).toMatchObject({ applied: 1 });
   });
+});
+
+test("a delivery flushes the transaction state its triggers filled; a flush that throws fails the delivery whole, for a retry", () => {
+  let fail = true;
+  const roles = defineTxnState("roles", {
+    create: () => [] as string[],
+    flush: (ctx, xs) => {
+      ctx.db.insert("notes", { text: xs.join() });
+      if (fail) throw new Error("not yet");
+    },
+  });
+  const triggers = { "auth:member": (ctx: any, c: any) => void ctx.txn.get(roles).push(`${c.newDoc.userId} ${c.newDoc.role}`) };
+  const all = { ...fns, "t:notes": queryGeneric({ args: {}, handler: (ctx) => (ctx.db as any).query("notes").collect().map((n: any) => n.text) }) };
+  const engine = createEngine({ schema, functions: all, driver: createNodeSqliteDriver(), now: () => 1000, triggers });
+  engine.migrate();
+  const rows = [up(1, "m1", { userId: "u1", role: "admin", createdAt: 1 }), up(2, "m2", { userId: "u2", role: "member", createdAt: 1 })];
+  const deliver = () => engine.runMutation("_ember:replicaApply", { source: "auth", prev: 0, rows } satisfies ReplicaApplyArgs);
+  const read = (fn: string) => engine.runQuery(fn).value as unknown[];
+  expect(deliver).toThrow("not yet");
+  expect([read("t:all"), read("t:notes")]).toEqual([[], []]);
+  fail = false;
+  deliver();
+  expect(read("t:all")).toHaveLength(2);
+  expect(read("t:notes")).toEqual(["u1 admin,u2 member"]);
 });
