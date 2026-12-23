@@ -279,8 +279,9 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
     seen.set(key, result);
     return result;
   };
+  const nameAt = (at: ts.Node) => `\`${a.nameOf(at)}\` (${a.where(at)})`;
   const start = (fn: FnNode, at: ts.Node, fires: boolean) => {
-    name = `\`${a.nameOf(at)}\` (${a.where(at)})`;
+    name = nameAt(at);
     seen = new Map();
     walk(fn, [{ is: "ctx", fires }], true, new Map());
   };
@@ -312,7 +313,9 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
         return;
       }
       const fn = a.functionOf(x);
-      if (!fn || !componentRuns(a, n, i, path, (y) => a.builderKind(y))) return;
+      if (!componentRuns(a, n, i, path, (y) => a.builderKind(y))) return;
+      // (A function that is not told may write.)
+      if (!fn) return void (a.mayBeOwn(x) && out.add(nameAt(n)));
       start(fn, n, false);
       // (What it returns is patched into the row.)
       const table = path[0] === "migrateOne" ? o?.properties.find((p) => keyOf(p.name) === "table") : undefined;

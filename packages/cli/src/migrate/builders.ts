@@ -437,8 +437,12 @@ function readsClaims(a: Analysis, fn: FnNode, seen = new Set<FnNode>()): boolean
   const visit = (n: ts.Node): void => {
     if (hit) return;
     if (isIdentityCall(n)) hit = identityUses(a, n).some((u) => !isKept(a, u));
-    const f = ts.isCallExpression(n) ? a.functionOf(n.expression) : undefined;
-    if (f) hit ||= readsClaims(a, f, seen);
+    if (ts.isCallExpression(n)) {
+      const f = a.functionOf(n.expression);
+      const fns = f ? [f] : a.mayBeOwn(n.expression) ? a.callers.records.calledAt(skipOuter(n.expression)) : [];
+      // (One of the app that is not told may read any.)
+      hit ||= !fns || fns.some((g) => readsClaims(a, g, seen));
+    }
     ts.forEachChild(n, visit);
   };
   visit(fn);

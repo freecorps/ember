@@ -301,6 +301,8 @@ export class Callers {
       const called = ts.isCallExpression(outerOf(m).parent) && (outerOf(m).parent as ts.CallExpression).expression === outerOf(m);
       const own = called ? this.a.functionOf(m) : undefined;
       if (own) return this.hasCtx(own, seen);
+      // (Not told which: it may hold one. A method with no body here has it in the classes under it.)
+      if (called && this.a.mayBeOwn(m) && !(ts.isMethodDeclaration(this.a.declOf(m.name)!) && !this.a.fnOfDecl(this.a.declOf(m.name)))) return true;
       return ["auth", "db", "storage", "scheduler", "runQuery", "runMutation"].includes(m.name.text) || isCtx(checker.getTypeAtLocation(m), m, 2);
     };
     return fn.parameters.some((p) => isCtx(checker.getTypeAtLocation(p), p, 2)) || (!!fn.body && uses(fn.body));

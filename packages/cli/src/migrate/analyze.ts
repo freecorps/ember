@@ -467,6 +467,16 @@ export class Analysis {
     const d = this.declOf(ts.isPropertyAccessExpression(e) ? e.name : e);
     return d && !this.reassigned(d) ? this.fnOfDecl(d) : undefined;
   }
+  /**
+   * Whether what is called may be a function of the app. `functionOf` has no answer for one that is assigned again, or that is
+   * found by a key, or is a parameter: that says it is not known, not that it is a package's.
+   */
+  mayBeOwn(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    if (!ts.isIdentifier(x) && !ts.isPropertyAccessExpression(x)) return true;
+    const d = this.declOf(ts.isPropertyAccessExpression(x) ? x.name : x);
+    return !!d && this.inProject(d);
+  }
   /** The declarations of a name: one, or one per member of a union or an intersection (overloads count as one). */
   declaredAs(name: ts.Node): ts.Declaration[] {
     const out: ts.Declaration[] = [];

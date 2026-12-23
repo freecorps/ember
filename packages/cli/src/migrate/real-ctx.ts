@@ -158,6 +158,8 @@ function mayBeCtx(a: Analysis, e: ts.Expression, seen: Seen): boolean {
   // (`const held = (): Record<string, string> => ctx.auth as any`)
   const fn = ts.isCallExpression(x) ? a.functionOf(x.expression) : undefined;
   if (fn) return a.returnsOf(fn).some((y) => !y || mayBeCtx(a, y, seen));
+  // (One of the app that is not told may answer a `ctx`.)
+  if (ts.isCallExpression(x) && a.mayBeOwn(x.expression)) return true;
   if (ts.isPropertyAccessExpression(x) && ts.isIdentifier(x.expression)) {
     const of = a.constInit(x.expression);
     const value = of && memberOf(of, x.name.text);

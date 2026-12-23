@@ -464,7 +464,7 @@ function tellsNull(a: Analysis, value: ts.Node): boolean {
       const fns = calledBy(a, p.expression);
       const i = p.arguments.indexOf(x as ts.Expression);
       // (One of the app that may be another: nothing is known of it.)
-      if (!fns) return !!a.functionOf(p.expression);
+      if (!fns) return a.mayBeOwn(p.expression);
       return fns.some((f) => {
         const param = paramsOf(f)[i];
         return !!param && (!!param.initializer || named(param.name));
