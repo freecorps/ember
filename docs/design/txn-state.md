@@ -270,6 +270,8 @@ list of what is accepted, and anything else refuses.
   the first `get`, not when `input` runs, so what else that code does would run at another time or not at all.
 - **The literal given to `wrapDB`** is `...ctx`, keys written out, and spreads of an object whose keys are known and are none of these. `input`
   uses the value there and in `onSuccess` only.
+- **`input` is a function that only builders use.** One with a name that other code calls (`(await withRuns(ctx)).ctx`, a helper for tests) refuses:
+  what is written through that `ctx` is flushed there only if the caller runs `onSuccess`, and in Ember always. Its type may be used.
 - **`onSuccess` does nothing but flush**, each value once, one after the other, always: `await reindex(ctx, touched)`, there or in a function that
   only does that. `return` counts as the last statement of a function, never in a loop or a block. A condition, a call that is not awaited, a flush that
   uses `args` or `result`, `Promise.all` or any other work refuses. Several become slots with `order` 1, 2, 3 in the order they are flushed.

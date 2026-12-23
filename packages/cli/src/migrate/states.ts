@@ -25,7 +25,7 @@ import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, typ
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { Packaged } from "./packaged.ts";
 import { readsOutside, strayUse } from "./trigger-writes.ts";
-import { constantOf, freshName, isAssigned, isTopLevel, madeWith, onlyDecl, outer, readFn, triggerFns, triggerReads, usesOf, writtenBy } from "./builders.ts";
+import { constantOf, freshName, isAssigned, isTopLevel, madeWith, onlyDecl, outer, readFn, triggerFns, triggerReads, usedApart, usesOf, writtenBy } from "./builders.ts";
 
 export interface State {
   key: string;
@@ -66,6 +66,7 @@ const WHY = {
   use: (what: string, where: string) => `\`${what}\` (${where}) uses a \`ctx\` that has it in a way that is neither a read that can be rewritten, nor another member's name, nor an argument of functions that are followed`,
   packaged: (what: string, where: string) => `\`${what}\` (${where}) gives a \`ctx\` that has it to a package that may run a function of the app with it, or give it back: write each thing that the app gives that package in place, or in a constant that nothing else uses: a text or a number, or a literal of them. No type is enough (a \`{ name: string }\` may have a callback too)`,
   hidden: "not every function built with it can be seen",
+  apart: (what: string, where: string) => `\`${what}\` (${where}) uses the function that makes it for something else than the \`input\` of a builder: what calls it by itself is given a \`ctx\` of its own, and says itself whether \`onSuccess\` runs`,
   twice: (key: string) => `\`onSuccess\` flushes \`${key}\` more than once`,
   shape: "`input` does not return one object literal, with what it keeps in the literal given to `wrapDB`",
   several: (key: string) => `another builder adds \`${key}\` too: make both from one \`{ args, input }\``,
@@ -764,6 +765,8 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
       for (const x of r.reads) reads.add(x);
       s.name = nameFor(a, s);
     }
+    const apart = out === all ? usedApart(a, fn) : undefined;
+    if (apart) out = { why: WHY.apart(norm(outer(apart).parent, 60), a.where(apart)) };
     const made = out === all ? madeWith(a, fn) : undefined;
     const stray = made && strayUse(a, fn, all, reads, made);
     if (stray) out = { why: (Packaged.isCall(a, stray) ? WHY.packaged : WHY.use)(norm(stray, 60), a.where(stray)) };

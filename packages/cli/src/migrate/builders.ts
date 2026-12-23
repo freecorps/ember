@@ -371,6 +371,29 @@ export function madeWith(a: Analysis, fn: FnNode): ReadonlySet<ts.Node> | undefi
   a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   return ok ? out : undefined;
 }
+/**
+ * A use of a function given to builders as their `input` that is something else, `undefined` when there is none: what calls it by itself
+ * (`(await withRuns(ctx)).ctx`) writes through the `ctx` it answers, and calls its `onSuccess` or leaves it out.
+ */
+export function usedApart(a: Analysis, fn: FnNode): ts.Node | undefined {
+  if (ts.isMethodDeclaration(fn)) return undefined;
+  const held = outer(fn).parent;
+  const name = ts.isFunctionDeclaration(fn) ? fn.name : ts.isVariableDeclaration(held) ? held.name : undefined;
+  if (!name) return undefined;
+  const inputs = new Set<ts.Node>();
+  const visit = (n: ts.Node): void => {
+    const read = ts.isCallExpression(n) && n.arguments[1] && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "") ? readCustom(a, n.arguments[1]) : undefined;
+    if (read && typeof read === "object" && "custom" in read) {
+      const { input } = read.custom;
+      if (!ts.isMethodDeclaration(input)) inputs.add(ts.isPropertyAssignment(input) ? skipOuter(input.initializer) : input.name);
+    }
+    ts.forEachChild(n, visit);
+  };
+  a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
+  const uses = usesOf(a, name);
+  // (`ReturnType<typeof withRuns>` calls nothing.)
+  return uses ? uses.find((u) => !inputs.has(u) && !ts.isTypeQueryNode(u.parent)) : name;
+}
 const statesIn = (plan: BuilderPlan): BuilderStates | undefined => (plan.form === "base" && plan.of === "states" ? plan.states : plan.form === "object" ? plan.states : undefined);
 
 /** A customization: `customCtx(fn)`, `{ args, input }`, `NoOp`, or the constant that holds one; else why it is not read. */
