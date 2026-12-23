@@ -592,3 +592,39 @@ describe("restore of a shard refused by RuntimeSchemaTooNew, from the older runt
     expect(await admin("/api/_ember/bookmark", { method: "POST", body: { shard } })).toMatchObject({ status: 409, body: { error: { code: "RuntimeSchemaTooNew" } } });
   });
 });
+
+// The exit of a shard stopped by a stored open guard (docs/design/partial-writes.md §5): the same route, no flag needed.
+describe("restore of a shard stopped by PartialWrite", () => {
+  it("restores a bookmark writing nothing into the shard first, and the shard serves", async () => {
+    const shard = "pitr:partial-write";
+    await api("mutation", { fn: "messages:send", args: { channel: "c", body: "kept" }, shard });
+    const target = (await shardStub(shard).bookmarks(shard)).find((b) => b.reason.startsWith("deploy:"))!.bookmark;
+    await runInDurableObject(shardStub(shard), async (_i: Shard, state) => {
+      state.storage.sql.exec("UPDATE _ember_guard SET open = 1");
+      // Forgets the violation: the open guard is stored, which the guard itself never lets happen.
+      state.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
+      await state.storage.sync();
+    });
+    await evictDurableObject(shardStub(shard));
+    expect((await shardStub(shard).status(shard)).migrationError).toMatchObject({ code: "PartialWrite" });
+    const before = await sqlDump(shard);
+    // Its bookmarks are listed; no new one is taken.
+    expect((await admin(`/api/_ember/bookmarks?shard=${shard}`)).body.bookmarks.map((b: any) => b.bookmark)).toContain(target);
+    expect(await admin("/api/_ember/bookmark", { method: "POST", body: { shard } })).toMatchObject({ status: 409, body: { error: { code: "PartialWrite" } } });
+
+    // A bookmark that already holds the open guard: still stopped, still nothing written.
+    await fakePitr(shard, { restored: () => {} });
+    const still = await admin("/api/_ember/restore", { method: "POST", body: { shard, bookmark: target, label: "still" } });
+    expect(still).toMatchObject({ status: 409, body: { ok: false, error: { code: "restore_still_ahead" }, undo: UNDO } });
+    expect(still.body.error.message).toMatch(/still refuses to run \(PartialWrite\)/);
+    expect(await sqlDump(shard)).toEqual(before);
+
+    const fake = await fakePitr(shard, { restored: (sql) => void sql.exec("UPDATE _ember_guard SET open = NULL") });
+    const r = await admin("/api/_ember/restore", { method: "POST", body: { shard, bookmark: target, label: "back" } });
+    expect(r).toMatchObject({ status: 200, body: { ok: true, shard, restoredTo: target, undo: UNDO } });
+    expect(fake.scheduled).toEqual([target]);
+    expect(await shardStub(shard).status(shard)).toMatchObject({ ready: true, migrationError: null });
+    expect((await api("query", { fn: "messages:list", args: { channel: "c" }, shard })).body.value.map((m: { body: string }) => m.body)).toEqual(["kept"]);
+    expect((await shardStub(shard).bookmarks(shard)).map((b) => b.reason).filter((x) => /:back$/.test(x))).toEqual(["undo:back", "restore:back"]);
+  });
+});

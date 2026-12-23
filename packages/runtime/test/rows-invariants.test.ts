@@ -71,8 +71,9 @@ describe("mutation dedup (generation tables)", () => {
     expect(await runInDurableObject(stub, (i: Shard) => internals(i).rotateDedup(Date.now() + 3 * DEDUP_RETENTION_MS))).toBe(true);
     const names = (await sqlOf(shard, "SELECT name FROM sqlite_master WHERE name LIKE '_ember_dedup%' ORDER BY name")).map((r) => r.name);
     expect(names).toEqual(["_ember_dedup_2", "_ember_dedup_3"]);
-    // Rotation writes only the new table's schema rows and two meta rows, whatever the number of expired outcomes.
-    expect((await stub.inspect()).rows.written - w0).toBeLessThanOrEqual(6);
+    // Rotation writes only the new table's schema rows, its meta rows (5) and the transaction guard's two (turn-guard.ts,
+    // #493), whatever the number of expired outcomes.
+    expect((await stub.inspect()).rows.written - w0).toBe(7);
     // Past the window the mid is new again (the documented contract: retries within the window).
     const late = await mut(b.c, "m1", "runs:add", { label: "x" });
     expect(late.ok).toBe(true);

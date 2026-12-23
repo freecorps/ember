@@ -47,6 +47,7 @@ import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
 import type { RpcBudget } from "./directory-merge.ts";
 import { invocationBudget, readCatalogPage, readerLimits } from "./directory-reader.ts";
+import { refusedCommit } from "./turn-guard.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
@@ -150,6 +151,9 @@ export function actionDispatch(config: EmberConfig, fn: string): { dispatch?: "s
  */
 const errInfo = (e: unknown): WireError => {
   const w = errorInfo(e, "Error");
+  const refused = refusedCommit(w.message);
+  // The reset fails every pending call of the shard, one whose transaction was saved in an earlier turn included.
+  if (refused) w.message = `the shard ${refused}; the call may have run if it had finished before`;
   if (e instanceof ActionCallError && e.kind !== "app" && e.code === "Unavailable" && e.data !== undefined && w.data === undefined) w.data = e.data as WireData;
   return w;
 };
