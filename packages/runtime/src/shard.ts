@@ -67,6 +67,7 @@ import {
   type E2eeAllow,
 } from "@freecorps/ember-server";
 import type { DueArmAnswer, ShardPreflight } from "./admin-api.ts";
+import { alarmTime } from "./alarm-time.ts";
 import { runReadOnlySql, type SqlQueryInput, type SqlQueryOutcome } from "./admin-sql.ts";
 import {
   deliverIndexBatch,
@@ -1354,7 +1355,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async armDirAlarm(at: number | null): Promise<void> {
     if (at === null) return;
     const cur = await this.ctx.storage.getAlarm();
-    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(alarmTime(at));
   }
 
   /**
@@ -1665,7 +1666,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
-    if (stored === null || stored > target) this.writeAlarm(target);
+    if (stored === null || stored > alarmTime(target)) this.writeAlarm(target);
   }
 
   /**
@@ -3571,7 +3572,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     // A call that came in while this turn waited (a kind's first contact, a loss) armed the alarm for its own work: kept.
     const armed = root.takeArmed();
-    if (next !== null) await this.ctx.storage.setAlarm(armed === null ? next : Math.min(next, armed));
+    if (next !== null) await this.ctx.storage.setAlarm(alarmTime(armed === null ? next : Math.min(next, armed)));
   }
 
   /**
@@ -3597,7 +3598,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       console.error(`ember: bucket ${bucket.b}'s aggregates write failed`, e);
       at(Date.now() + 60_000);
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    if (next !== null) await this.ctx.storage.setAlarm(alarmTime(next));
   }
 
   /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
@@ -5427,15 +5428,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private armFirst(at: number): void {
     const target = Math.min(at, Date.now() + MAX_ALARM_AHEAD_MS);
-    if (this.storedAlarm !== null && this.storedAlarm <= target) return;
+    if (this.storedAlarm !== null && this.storedAlarm <= alarmTime(target)) return;
     this.lastArmed = target;
     this.writeAlarm(target);
   }
 
   /** Every write of the app shard's alarm (null: none). Issued in program order: the last call reflects the latest table state. */
   private writeAlarm(at: number | null): void {
-    this.storedAlarm = at;
-    void (at === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(at));
+    const time = at === null ? null : alarmTime(at);
+    this.storedAlarm = time;
+    void (time === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(time));
   }
 
   /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). */

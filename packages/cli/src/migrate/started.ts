@@ -115,11 +115,13 @@ export class StartedCalls {
   settle(): boolean {
     const a = this.a;
     const before = this.count;
+    a.at = undefined;
     this.awaits = new Awaits(a, ownCtx(a));
     const gives = new Map<FnNode, Candidate>();
     this.judged.clear();
     for (const c of a.candidates.values()) {
       if (!a.sync.has(c.node)) continue;
+      a.at = c.node;
       const root = rootOf(c);
       const waits = this.mayWait(c);
       forEachDirect(c.node, (n) => {
@@ -136,9 +138,13 @@ export class StartedCalls {
       if (!c.mixed && (isAsync(c.node) || promiseReturn(c.node)) && !(c.node as ts.FunctionDeclaration).asteriskToken) gives.set(c.node, root);
     }
     // Every place where one of them is called, by any name: also in code that is no function of a query's.
-    for (const [f, root] of gives) for (const e of a.callers.records.ends(f)) this.end(e, f, root, gives);
+    for (const [f, root] of gives) {
+      a.at = f;
+      for (const e of a.callers.records.ends(f)) this.end(e, f, root, gives);
+    }
     // Who calls one that stays as it is, and does not wait for it, stays too: nothing there would refuse.
     for (const f of this.found.keys()) {
+      a.at = f;
       const seen = new Set<ts.Node>();
       const up = (at: ts.Node): void => {
         if (seen.has(at)) return;
@@ -159,6 +165,7 @@ export class StartedCalls {
       };
       for (const { at } of a.callers.records.ends(f)) up(at);
     }
+    a.at = undefined;
     return this.count > before;
   }
 

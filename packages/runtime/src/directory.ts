@@ -12,6 +12,7 @@
 import { bucketOf, compareCodePoints, DIR_MAX_BUCKETS, DIR_PROTOCOL, DocSetHash, isDirBuckets, isDirIncarnation, negotiateDirProtocol, parseDirGen, parseDirLayout, REPLICATED_SOURCE, sameDirLayout, wellFormed, type DirGen, type DirLayout, type DirLayoutRecord } from "@freecorps/ember-server";
 import { guarded, type GuardedStorage, type SavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { isValidShardName } from "./config.ts";
+import { alarmTime } from "./alarm-time.ts";
 import { Admission, shedRecord, watchFire, watchStart, watchTouch, WATCH_PERIOD_MS, type AdmitClass, type ShedRow } from "./directory-recovery.ts";
 
 /** The root's instance name, and each bucket's (`b` decimal, unpadded). */
@@ -290,7 +291,7 @@ abstract class DirectoryObject {
 
   /** The alarm at once, in the transaction that makes its work: neither is saved without the other. */
   protected arm(): void {
-    this.armedAt = Date.now();
+    this.armedAt = alarmTime(Date.now());
     void this.storage.setAlarm(this.armedAt);
   }
   private armedAt: number | null = null;
