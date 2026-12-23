@@ -328,4 +328,39 @@ describe("EmberClient over a real WebSocket in workerd", () => {
     expect((s2.at(-1)!.value as Row[]).map((r) => r.body)).toEqual(["kept"]);
     b.close();
   });
+
+  it("claims too large for a socket (#541): the client is told, starts over once and runs signed out, with no loop", async () => {
+    const shard = `org:it-${crypto.randomUUID()}`;
+    SelfWebSocket.log = [];
+    const errors: string[] = [];
+    const client = new EmberClient({
+      url: "http://ember",
+      WebSocket: SelfWebSocket,
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => SELF.fetch(input as any, init as any)) as typeof fetch,
+      connectivity: null,
+      defaultShard: shard,
+      heartbeat: false,
+      httpFirst: false,
+      backoff: { initialMs: 5, maxMs: 20 },
+      auth: () => "good:alice",
+      onError: (e) => errors.push(e.code),
+    });
+    const seen: unknown[] = [];
+    client.subscribe(unsafeRef("auth:whoami"), {}, {}, (s: QuerySnapshot<unknown>) => s.status === "success" && seen.push(s.value));
+    await expect.poll(() => seen.at(-1)).toBe("alice");
+    // A fetcher that makes a new token at each call: the one that could loop.
+    let n = 0;
+    client.setAuth(() => `large:bob:${n++}`);
+    await expect.poll(() => seen.at(-1)).toBeNull();
+    await new Promise((r) => setTimeout(r, 500));
+    expect(SelfWebSocket.log).toHaveLength(2);
+    expect(errors).toEqual(["unauthenticated", "unauthenticated"]);
+    expect(n).toBeLessThanOrEqual(2);
+    expect(seen).not.toContain("bob");
+    // Smaller claims: signed in again, on the same socket.
+    client.setAuth(() => "good:carol");
+    await expect.poll(() => seen.at(-1)).toBe("carol");
+    expect(SelfWebSocket.log).toHaveLength(2);
+    client.close();
+  });
 });
