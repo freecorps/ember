@@ -19,7 +19,7 @@ const run = (ctx: unknown, s: string) => {
   if (identity?.claims?.banned) throw new Error("banned");
   return identity ? identity.subject : null;
 };
-const args = { s: v.string() };
+const args = { s: v.string(), pad: v.optional(v.string()) };
 const write = (ctx: unknown, s: string) => {
   const who = run(ctx, s);
   (ctx as Ctx).db.insert("wrote", { who: who ?? "" });
@@ -48,7 +48,16 @@ beforeAll(() => {
   const { crons: _c, triggers: _t, ...base } = config;
   setEmberConfig({
     ...base,
-    app: defineApp({}),
+    app: defineApp({
+      channels: {
+        "room:*": {
+          authorize: (identity, { shard }) => {
+            ran.set(shard, [...(ran.get(shard) ?? []), identity as Identity | null]);
+            return !identity?.claims?.banned;
+          },
+        },
+      },
+    }),
     schema: defineSchema({ tables: { wrote: defineTable({ who: v.string() }) } }),
     functions,
     auth: { verify: (token: string) => known.get(token) ?? null },
@@ -79,7 +88,23 @@ async function mutate(c: Client, shard: string, fn = "app:write") {
 const onlyWhole = (shard: string, identity: Identity) => {
   for (const i of ran.get(shard) ?? []) if (i !== null) expect(Object.keys(i.claims ?? {}).sort()).toEqual(Object.keys(identity.claims ?? {}).sort());
 };
-const REFUSED = { t: "err", code: "unauthenticated", message: expect.stringMatching(/claims are too large/) };
+const REFUSED = { t: "err", code: "unauthenticated", message: expect.stringMatching(/does not fit in this WebSocket: its claims and the channels/) };
+
+/** The attachment of the socket `clientId` as an older runtime may have left it. */
+const older = (shard: string, clientId: string, f: (att: Attachment) => object) =>
+  inside(shard, (_i, st) => {
+    for (const ws of st.getWebSockets()) {
+      const att = ws.deserializeAttachment() as Attachment;
+      if (att.clientId === clientId) ws.serializeAttachment(f(att));
+    }
+  });
+/** Its identity without the claims, as that runtime cut them off. */
+const cutClaims = (att: Attachment): Attachment => {
+  const { claims: _drop, ...identity } = att.identity!;
+  return { ...att, identity };
+};
+const closing = (c: Client) => new Promise<number>((r) => c.ws.addEventListener("close", (e) => r(e.code)));
+const wrote = (shard: string) => inside(shard, (_i, st) => st.storage.sql.exec("SELECT who FROM wrote").toArray().map((x) => x.who));
 
 describe("a socket's identity is whole, or it has none (#541)", () => {
   for (const [what, claims, pad] of [
@@ -176,54 +201,221 @@ describe("a socket's identity is whole, or it has none (#541)", () => {
     c.close();
   });
 
-  it("at every size around the limits: whole or refused, and with room for a later `hold`", async () => {
+  it("at every size around the limits: whole or refused, and with room for a later `hold` and `exp`", async () => {
     await inside(newShard(), (i) => {
-      const save = (i as unknown as { saveAttachment(ws: WebSocket, att: Attachment, signsIn?: boolean): boolean }).saveAttachment.bind(i);
+      const save = (i as unknown as { saveAttachment(ws: WebSocket, att: Attachment): boolean }).saveAttachment.bind(i);
       for (const [char, from, to] of [["x", 15_600, 16_100], [WIDE, 7_900, 8_200]] as const) {
         const seen = new Set<boolean>();
         for (let n = from; n <= to; n++) {
           const ws = new WebSocketPair()[1];
           const att: Attachment = { sid: "s", clientId: "c", hello: true, identity: { subject: "eve", claims: claimsOf(n, char) }, token: "t".repeat(n) };
-          const ok = save(ws, att, true);
+          const ok = save(ws, att);
           seen.add(ok);
-          if (!ok) expect(ws.deserializeAttachment()).toBeNull();
-          else {
-            save(ws, { ...(ws.deserializeAttachment() as Attachment), hold: Date.now() });
-            const kept = ws.deserializeAttachment() as Attachment;
-            expect(kept.identity).toEqual(att.identity);
-            expect(kept.hold).toBeGreaterThan(0);
+          if (!ok) {
+            expect(ws.deserializeAttachment()).toBeNull();
+            continue;
           }
+          const stored = ws.deserializeAttachment() as Attachment;
+          expect(save(ws, { ...stored, hold: Date.now() }), `${char} ${n} hold`).toBe(true);
+          expect(save(ws, { ...stored, hold: Date.now(), identity: { ...stored.identity!, exp: 0 } }), `${char} ${n} exp`).toBe(true);
+          expect((ws.deserializeAttachment() as Attachment).identity).toEqual({ ...att.identity, exp: 0 });
         }
         expect([...seen]).toEqual([true, false]);
       }
     });
   });
 
-  it("a socket kept by an older runtime with its claims cut off is closed at the wake; one without claims of its own stays", async () => {
+  it("a frame whose subscriptions do not fit for the platform: they go to rows, and what follows in the batch runs as it should", async () => {
+    for (const n of [7_000, 7_900]) {
+      const shard = newShard();
+      const c = await connect(shard);
+      await hello(c, "c1", tokenOf({ subject: "ann", claims: { pad: WIDE.repeat(n) } }, n === 7_000 ? 3_000 : 0), ["batch"]);
+      c.send(JSON.stringify([
+        { t: "sub", qid: "s", fn: "app:who", args: { s: shard, pad: "a".repeat(2_400) } },
+        { t: "auth", token: tokenOf({ subject: "bob", claims: {} }) },
+        { t: "mut", mid: "m", fn: "app:write", args: { s: shard } },
+      ]));
+      expect(await c.waitFor(is("mres"))).toMatchObject({ ok: true, value: "bob" });
+      expect(await wrote(shard)).toEqual(["bob"]);
+      expect(c.raw.filter((x) => x.includes('"err"'))).toEqual([]);
+      // In one store: the shard finds it after a wake.
+      await evictDurableObject(shardStub(shard));
+      expect((await shardStub(shard).inspect()).stats.rebuiltSubs).toBe(1);
+      c.close();
+    }
+  });
+
+  it("a subscription recorded beside claims that leave it no room is a row", async () => {
     const shard = newShard();
-    const cut = await connect(shard);
-    await hello(cut, "cut", tokenOf({ subject: "eve", claims: { banned: true } }));
-    const none = await connect(shard);
-    await hello(none, "none", tokenOf({ subject: "ann" }));
-    const out = await connect(shard);
-    await hello(out, "out");
+    const c = await connect(shard);
+    await hello(c, "c1", tokenOf({ subject: "ann", claims: { pad: WIDE.repeat(7_900) } }));
+    c.send({ t: "sub", qid: "s", fn: "app:who", args: { s: shard, pad: "a".repeat(2_400) } } as ClientMessage);
+    await c.waitFor(is("snap"));
+    expect(await ask(c, shard)).toBe("ann");
+    expect(await inside(shard, (_i, st) => st.storage.sql.exec("SELECT count(*) AS n FROM _ember_subs").one().n)).toBe(1);
+    c.close();
+  });
+
+  it("a channel never takes the token's room, nor the room a revocation needs", async () => {
+    for (const [n, pad] of [[7_900, 0], [7_850, 100]] as const) {
+      const shard = newShard();
+      const c = await connect(shard);
+      await hello(c, "c1", tokenOf({ subject: "ann", claims: { pad: WIDE.repeat(n) } }, pad), ["ephemeral"]);
+      const token = (await attachments(shard))[0]!.token;
+      const answers = new Set<string>();
+      for (let size = 500; size >= 380; size -= 3) {
+        c.send({ t: "join", ch: "room:a", state: "s".repeat(size) } as ClientMessage);
+        const a = await c.waitFor<ServerMessage & { code?: string }>((m) => m.t === "joined" || m.t === "left" || (m.t === "err" && "ch" in m));
+        answers.add(a.t);
+        if (a.t !== "joined") expect(a.code).toMatch(/too_large|rate_limited/);
+        if (a.code === "rate_limited") await sleep(60);
+        expect((await attachments(shard))[0]!.token).toBe(token);
+        if (a.t === "joined") break;
+      }
+      expect(answers.has("left")).toBe(true);
+      expect(await shardStub(shard).revokeSockets(shard, { subject: "ann" })).toEqual({ sockets: 1 });
+      expect(await mutate(c, shard)).toMatchObject({ code: "auth_expired" });
+      expect(await wrote(shard)).toEqual([]);
+      c.close();
+    }
+  });
+
+  it("a revocation reaches every socket, and closes one whose mark cannot be kept", async () => {
+    const shard = newShard();
+    const all: Client[] = [];
+    for (const id of ["a", "full", "z"]) {
+      const c = await connect(shard);
+      await hello(c, id, tokenOf({ subject: "ann", claims: {} }));
+      all.push(c);
+    }
+    // An older runtime filled it to the last byte.
+    await older(shard, "full", (att) => ({ ...att, identity: { subject: "ann", claims: { pad: WIDE.repeat(8_100) } }, token: undefined, x: "" }));
     await inside(shard, (_i, st) => {
-      for (const ws of st.getWebSockets()) {
-        const att = ws.deserializeAttachment() as Attachment;
-        if (att.clientId !== "cut") continue;
-        const { claims: _drop, ...identity } = att.identity!;
-        ws.serializeAttachment({ ...att, identity });
+      const ws = st.getWebSockets().find((w) => (w.deserializeAttachment() as Attachment).clientId === "full")!;
+      const att = ws.deserializeAttachment() as object;
+      let x = "";
+      try {
+        for (;;) ws.serializeAttachment({ ...att, x: (x += "x") });
+      } catch {
+        // full
       }
     });
     await evictDurableObject(shardStub(shard));
-    const closed = new Promise<number>((r) => cut.ws.addEventListener("close", (e) => r(e.code)));
-    cut.send({ t: "mut", mid: "x", fn: "app:write", args: { s: shard } } as ClientMessage);
+    const closed = closing(all[1]!);
+    expect(await shardStub(shard).revokeSockets(shard, { subject: "ann" })).toEqual({ sockets: 3 });
     expect(await closed).toBe(4401);
-    expect(await ask(none, shard)).toBe("ann");
-    expect(await ask(out, shard)).toBeNull();
-    expect((ran.get(shard) ?? []).filter((i) => i?.subject === "eve")).toEqual([]);
-    expect(await inside(shard, (_i, st) => st.storage.sql.exec("SELECT who FROM wrote").toArray())).toEqual([]);
-    none.close();
-    out.close();
+    for (const c of [all[0]!, all[2]!]) expect(await mutate(c, shard)).toMatchObject({ code: "auth_expired" });
+    expect(await wrote(shard)).toEqual([]);
+    for (const c of all) c.close();
+  });
+
+  it("an identity refused for its channels: the message names them, and the log too", async () => {
+    const shard = newShard();
+    const c = await connect(shard);
+    await hello(c, "c1", tokenOf({ subject: "ann", claims: {} }), ["ephemeral"]);
+    for (let k = 0; k < 8; k++) {
+      c.send({ t: "join", ch: `room:${k}`, state: "s".repeat(500) } as ClientMessage);
+      await c.waitFor(is("joined"));
+    }
+    const closed = closing(c);
+    c.send({ t: "auth", token: tokenOf({ subject: "ann", claims: { pad: "x".repeat(13_000) } }) });
+    expect(await closed).toBe(4401);
+    expect(c.frames.at(-1)).toMatchObject({ code: "unauthenticated", message: expect.stringMatching(/channels/) });
+    expect(logged.mock.calls.flat().join()).toMatch(/beside the \d+ of its channels/);
+  });
+
+  it("frames behind a refused `auth` run nothing, not even as anonymous, and the attachment says so too", async () => {
+    const shard = newShard();
+    const c = await connect(shard);
+    await hello(c, "c1", tokenOf({ subject: "ann", claims: {} }), ["batch"]);
+    let stored: Attachment | undefined;
+    await inside(shard, (i, st) => {
+      const x = i as unknown as { closeNow(ws: WebSocket, code: number, reason: string): void };
+      const close = x.closeNow.bind(i);
+      x.closeNow = (ws, code, reason) => ((stored = st.getWebSockets()[0]!.deserializeAttachment() as Attachment), close(ws, code, reason));
+    });
+    const closed = closing(c);
+    c.send(JSON.stringify([
+      { t: "auth", token: tokenOf({ subject: "eve", claims: claimsOf(17_000) }) },
+      { t: "q", qid: "q", fn: "app:who", args: { s: shard } },
+      { t: "sub", qid: "s", fn: "app:who", args: { s: shard } },
+      { t: "mut", mid: "m", fn: "app:write", args: { s: shard } },
+    ]));
+    expect(await closed).toBe(4401);
+    await sleep(100);
+    expect(ran.get(shard)).toBeUndefined();
+    expect(stored).toMatchObject({ identity: null, hello: false });
+  });
+
+  for (const [what, exp] of [["", undefined], [", even expired", 1]] as const) {
+    it(`a socket kept by an older runtime with its claims cut off${what} is closed at the wake, and its subscription gives nobody a value`, async () => {
+      const shard = newShard();
+      const eve = { subject: "eve", claims: { banned: true } };
+      const [cut, second] = [await connect(shard), await connect(shard)];
+      for (const [c, id] of [[cut, "cut"], [second, "second"]] as const) {
+        await hello(c, id, tokenOf(eve));
+        c.send({ t: "sub", qid: "s", fn: "app:who", args: { s: shard } } as ClientMessage);
+        await c.waitFor(is("err", (m) => m.qid === "s"));
+        await older(shard, id, (att) => {
+          const a = cutClaims(att);
+          return exp ? { ...a, identity: { ...a.identity, exp } } : a;
+        });
+      }
+      const none = await connect(shard);
+      await hello(none, "none", tokenOf({ subject: "ann" }));
+      const out = await connect(shard);
+      await hello(out, "out");
+      await evictDurableObject(shardStub(shard));
+      ran.delete(shard);
+      const closed = Promise.all([closing(cut), closing(second)]);
+      cut.send({ t: "mut", mid: "x", fn: "app:write", args: { s: shard } } as ClientMessage);
+      expect(await closed).toEqual([4401, 4401]);
+      // A commit wakes every subscription; the user signs in again, and subscribes to the same query.
+      expect(await mutate(out, shard)).toBeNull();
+      const again = await connect(shard);
+      await hello(again, "again", tokenOf(eve));
+      again.send({ t: "sub", qid: "s", fn: "app:who", args: { s: shard } } as ClientMessage);
+      expect(await again.waitFor((m) => (m.t === "snap" || m.t === "err") && m.qid === "s")).toMatchObject({ t: "err", message: "banned" });
+      // One whose hook gave no claims stays.
+      expect(await ask(none, shard)).toBe("ann");
+      for (const i of ran.get(shard)!) if (i?.subject === "eve") expect(i.claims).toEqual({ banned: true });
+      expect(await wrote(shard)).toEqual([""]);
+      for (const c of [none, out, again]) c.close();
+    });
+  }
+
+  it("a rollback in between: claims that the older runtime cut are known as cut, whatever the attachment said before", async () => {
+    const shard = newShard();
+    const c = await connect(shard);
+    await hello(c, "c1", tokenOf({ subject: "eve" }));
+    // The older runtime's `auth`: what the attachment held, with the new identity cut.
+    await older(shard, "c1", (att) => cutClaims({ ...att, identity: { subject: "eve", claims: { banned: true } } }));
+    await evictDurableObject(shardStub(shard));
+    const closed = closing(c);
+    c.send({ t: "q", qid: "q", fn: "app:who", args: { s: shard } });
+    expect(await closed).toBe(4401);
+    expect(ran.get(shard)).toBeUndefined();
+  });
+
+  it("a shard that wakes read-only closes such a socket too: it joins nothing, and is not taken for whole later", async () => {
+    const shard = newShard();
+    const c = await connect(shard);
+    await hello(c, "c1", tokenOf({ subject: "eve", claims: { banned: true } }), ["ephemeral"]);
+    await older(shard, "c1", cutClaims);
+    const version = (v?: string) =>
+      inside(shard, (_i, st) => {
+        const was = String(st.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'rt_schema'").one().v);
+        if (v !== undefined) st.storage.sql.exec("UPDATE _ember_rt_meta SET v = ? WHERE k = 'rt_schema'", v);
+        return was;
+      });
+    const was = await version();
+    await version("999");
+    await evictDurableObject(shardStub(shard));
+    const closed = closing(c);
+    c.send({ t: "join", ch: "room:a" } as ClientMessage);
+    expect(await closed).toBe(4401);
+    expect(await inside(shard, (i) => (i as unknown as { readOnlyStop: unknown }).readOnlyStop)).toBeTruthy();
+    expect(ran.get(shard)).toBeUndefined();
+    await version(was);
   });
 });
