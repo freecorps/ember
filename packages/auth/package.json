@@ -54,6 +54,11 @@
       "types": "./dist/remote.d.ts",
       "default": "./dist/remote.js"
     },
+    "./reserved-tables": {
+      "@freecorps/ember-source": "./src/reserved-tables.ts",
+      "types": "./dist/reserved-tables.d.ts",
+      "default": "./dist/reserved-tables.js"
+    },
     "./session-lookup": {
       "@freecorps/ember-source": "./src/session-lookup.ts",
       "types": "./dist/session-lookup.d.ts",

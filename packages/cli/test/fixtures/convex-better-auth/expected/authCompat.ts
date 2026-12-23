@@ -16,6 +16,10 @@ export type AuthUser = AuthDoc<"user">;
 
 type AuthWhere = Parameters<ActionCtx["authAdmin"]["user"]["findOne"]>[0];
 
+/** The models an action writes (`ctx.authAdmin`). */
+type AuthWritable = { [M in keyof ActionCtx["authAdmin"]]: ActionCtx["authAdmin"][M] extends { create: unknown } ? M : never }[keyof ActionCtx["authAdmin"]];
+type AuthData = Parameters<ActionCtx["authAdmin"]["user"]["create"]>[0];
+
 /** Gives a row its Better Auth id as `_id` (a copied row's own `_id` is local to the shard). */
 function authRow<D extends { id: string | number }>(row: D): AuthRow<D>;
 function authRow<D extends { id: string | number }>(row: D | null): AuthRow<D> | null;
@@ -133,7 +137,7 @@ function assertAdminAnswers(ctx: ActionCtx, model: string, where: AuthWhere): vo
   if (ctx.shard === "global:main") return;
   const [kind, field] = model === "user" ? ["user", "id"] : ["org", model === "organization" ? "id" : "organizationId"];
   // Named by a plain equality that every row must meet: no other operator, and no OR in the list.
-  const equal = (w: AuthWhere[number]) => w.field === field && (w.operator ?? "eq") === "eq" && ctx.shard === `${kind}:${String(w.value)}`;
+  const equal = (w: AuthWhere[number]) => w.field === field && (w.operator ?? "eq") === "eq" && typeof w.value === "string" && ctx.shard === `${kind}:${w.value}`;
   if (where.some(equal) && where.every((w) => w.connector !== "OR")) return;
   throw new EmberError("WrongShard", `auth:${model}: an action in ${ctx.shard} sees only that shard's own Better Auth rows, and what was asked for is not known to be one of them: run the action on global:main`);
 }
@@ -144,4 +148,119 @@ export async function authFindOne<M extends keyof ActionCtx["authAdmin"]>(ctx: A
   const row = await ctx.authAdmin[model].findOne(where);
   if (!row) assertAdminAnswers(ctx, model, where);
   return row && ({ ...row, _id: row.id } as unknown as AuthDoc<M>);
+}
+
+/**
+ * `ctx.authCommands.<model>` for a converted write. Better Auth applies a command after the mutation commits, with the
+ * authority of its shard: any row from `global:main`, its own organization's rows from an organization's shard. What it
+ * is known to refuse then throws here instead, so that nothing of the mutation commits without it.
+ */
+export function authCommands<M extends keyof MutationCtx["authCommands"]>(ctx: MutationCtx, model: M): MutationCtx["authCommands"][M] {
+  const commands = ctx.authCommands[model];
+  const allowed: MutationCtx["authCommands"][M] = {
+    create: (data, options) => (assertMayWrite(ctx, model, "create", [], data), commands.create(data, options)),
+    update: (where, data, options) => (assertMayWrite(ctx, model, "update", where, data), commands.update(where, data, options)),
+    delete: (where, options) => (assertMayWrite(ctx, model, "delete", where), commands.delete(where, options)),
+    deleteMany: (where, options) => (assertMayWrite(ctx, model, "deleteMany", where), commands.deleteMany(where, options)),
+  };
+  return allowed;
+}
+
+/**
+ * The fields of Better Auth's rows with this app's plugins: the type (`=a|b`: one of these), then `!` (a new row needs
+ * it), `=` (never null) or `?`. `-`: no mutation sets it, since Better Auth sets it itself, or finds out only after the
+ * mutation committed that the value is taken or not allowed. `^`: it says whose the row is, so an update never sets it.
+ */
+const AUTH_FIELDS: Record<string, Record<string, string> | undefined> = {
+  invitation: { organizationId: "^string!", email: "string!", role: "string?", status: "string=", expiresAt: "number!", createdAt: "number=", inviterId: "string!", teamId: "string?" },
+  member: { organizationId: "^string!", userId: "^string!", role: "string=", createdAt: "number!" },
+  organization: { name: "string!", slug: "-string!", logo: "string?", createdAt: "number!", metadata: "string?" },
+  session: { expiresAt: "number!", token: "-string!", createdAt: "number=", updatedAt: "number!", ipAddress: "string?", userAgent: "string?", userId: "^string!", activeOrganizationId: "-string?", activeTeamId: "-string?" },
+  team: { name: "string!", memberCount: "-number=", organizationId: "^string!", createdAt: "number!", updatedAt: "number?" },
+  teamMember: { teamId: "^string!", userId: "^string!", membershipKey: "-string?", createdAt: "number?" },
+  user: { name: "string!", email: "-string!", emailVerified: "boolean=", image: "string?", createdAt: "number=", updatedAt: "number=" },
+};
+function assertMayWrite(ctx: MutationCtx, model: string, op: "create" | "update" | "delete" | "deleteMany", where: readonly { field: string; value: unknown; operator?: string; connector?: string }[], data: object = {}): void {
+  const no = (code: string, why: string): never => {
+    throw new EmberError(code, `authCommands.${model}.${op}: ${why}`);
+  };
+  const fields = AUTH_FIELDS[model] ?? no("ValidationError", "Better Auth has no such model here, or no command writes it (AUTH_FIELDS in this file)");
+  const holds = (type: string, value: unknown): boolean => {
+    if (type.startsWith("=")) return typeof value === "string" && type.slice(1).split("|").includes(value);
+    if (type.endsWith("[]")) return Array.isArray(value) && value.every((x) => holds(type.slice(0, -2), x));
+    return typeof value === type && (type !== "number" || Number.isFinite(value));
+  };
+  const set = new Map(Object.entries(data).filter(([, value]) => value !== undefined));
+  for (const [name, value] of set) {
+    const spec = fields[name] ?? no("ValidationError", `${model} has no field "${name}" that a mutation sets`);
+    if (spec.startsWith("-")) no("ValidationError", `"${name}" is not written by a mutation: write it in an action`);
+    if (op === "update" && spec.startsWith("^")) no("ValidationError", `an update does not change "${name}", which says whose the row is`);
+    const type = spec.replace("^", "");
+    if (value === null ? !type.endsWith("?") : !holds(type.slice(0, -1), value)) no("ValidationError", `"${name}" does not hold this value`);
+  }
+  if (op === "create") for (const [name, type] of Object.entries(fields)) if (type.endsWith("!") && !type.startsWith("-") && !set.has(name)) no("ValidationError", `a new row needs "${name}"`);
+  if (op === "update" && !set.size) no("ValidationError", "nothing to set");
+  // `names`: what every row it writes must hold, so plain equalities only, and none of them where the list has an OR.
+  const names = new Map<string, unknown>(op === "create" ? set : []);
+  const either = where.some((w) => w.connector === "OR");
+  for (const w of where) {
+    const type = w.field === "id" ? "string!" : (fields[w.field] ?? no("ValidationError", `its where: ${model} has no field "${w.field}"`));
+    const kind = type.replace(/^[-^]/, "").slice(0, -1);
+    const operator = w.operator ?? "eq";
+    if (operator === "eq" && !holds(kind, w.value)) no("ValidationError", `its where: "${w.field}" does not hold this value`);
+    if (operator === "in" || operator === "not_in") {
+      if (!Array.isArray(w.value) || !w.value.every((x) => holds(kind, x))) no("ValidationError", `its where: "${w.field}" does not hold every value of this list`);
+    }
+    if (operator !== "eq" || either) continue;
+    if (names.has(w.field) && names.get(w.field) !== w.value) no("ValidationError", `its where names two values of "${w.field}"`);
+    names.set(w.field, w.value);
+  }
+  if (model === "organization" && op === "deleteMany") no("ValidationError", "delete an organization by its id");
+  // (No shard: a local run of the mutation, which sends nothing.)
+  if (ctx.shard === undefined) return;
+  const db = ctx.db as unknown as CopiedTables;
+  const copied = (table: string, id: unknown) => (typeof id === "string" ? db.query(table).withIndex("by_source_id", (q) => q.eq("id", id)).first() : null);
+  if (ctx.shard !== "global:main") {
+    const own = (organization: unknown) => typeof organization === "string" && ctx.shard === `org:${organization}`;
+    let may = false;
+    if (model === "organization") may = own(names.get("id"));
+    else if (["member", "invitation", "team", "organizationRole"].includes(model) && names.has("organizationId")) may = own(names.get("organizationId"));
+    else if (model === "teamMember" && names.has("teamId")) may = copied("auth:team", names.get("teamId")) !== null;
+    else if (["member", "invitation", "team", "teamMember"].includes(model)) may = copied(`auth:${model}`, names.get("id")) !== null;
+    if (!may) no("WrongShard", `${ctx.shard} may not write this row, or cannot tell that it is its organization's: run the function on global:main`);
+  }
+  // The component's `updateOne` threw when no row matched, which undid the mutation: so does this.
+  if (op === "update") {
+    if (ctx.shard === "global:main") no("WrongShard", "global:main has no copy of the row, so it cannot tell that there is one: run the function in the organization's shard, or write it in an action (ctx.authAdmin)");
+    if (db.replicaStatus(`auth:${model}`).state !== "ready") no("Unavailable", "this shard's copy of Better Auth's rows is not complete yet");
+    // Better Auth looks for the row by the whole `where`, so this does too, and refuses what it cannot answer as SQL does.
+    if (!names.has("id")) no("ValidationError", "an update names its row by its id (a plain equality, with no OR in the list), so that this shard's copy can tell that there is one");
+    for (const { field, value, operator = "eq" } of where) {
+      if (!["eq", "in", "not_in"].includes(operator)) no("ValidationError", `an update's where takes no "${operator}" here ("${field}"), only eq, in and not_in: read the row and check it first`);
+      if (/\[\].$/.test(fields[field] ?? "")) no("ValidationError", `an update's where takes no "${field}" here, which holds a list: read the row and check it first`);
+      // (A date is kept in whole milliseconds, so a row's may be the one a fraction is cut to.)
+      if (operator === "not_in" && (value as unknown[]).some((x) => typeof x === "number" && !Number.isInteger(x))) no("ValidationError", `an update's where: "${field}" not_in takes whole numbers here`);
+    }
+    const row = copied(`auth:${model}`, names.get("id"));
+    // A null field is not in the copy. It meets no clause but `not_in` with an empty list, as in SQL.
+    const meets = ({ field, value, operator = "eq" }: (typeof where)[number]): boolean => {
+      const list = operator === "eq" ? [value] : (value as unknown[]);
+      if (!list.length) return operator === "not_in";
+      const at = row?.[field] ?? null;
+      return at !== null && list.includes(at) === (operator !== "not_in");
+    };
+    if (!row || !where.every(meets)) no("NotFound", "no such row");
+  }
+}
+/** `ctx.db`, for a copied table named at run time. */
+interface CopiedTables {
+  query(table: string): { withIndex(index: string, range: (q: { eq(field: string, value: unknown): unknown }) => unknown): { first(): Record<string, unknown> | null } };
+  replicaStatus(table: string): { state: string };
+}
+
+/** Updates one Better Auth row from an action: the row as it is then. No row throws (`NotFound`), as `updateOne` of the component did. */
+export async function authUpdateOne<M extends AuthWritable>(ctx: ActionCtx, model: M, where: AuthWhere, data: AuthData): Promise<AuthDoc<M>> {
+  if (model === "user") assertAdminAnswers(ctx, model, where);
+  const row = await ctx.authAdmin[model].update(where, data);
+  return { ...row, _id: row.id } as unknown as AuthDoc<M>;
 }

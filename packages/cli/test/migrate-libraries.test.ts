@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { migrateCommand } from "../src/migrate/command.ts";
-import { checkLibraries, importSpecifiers, libraryLines, lookup, packageOf } from "../src/migrate/deps.ts";
+import { checkLibraries, importSpecifiers, libraryLines, librarySection, lookup, packageOf } from "../src/migrate/deps.ts";
 import { migrateConvex } from "../src/migrate/index.ts";
 import { LIBRARIES, VERDICTS } from "../src/migrate/libraries.ts";
 import { TMP } from "./helpers.ts";
@@ -112,6 +112,13 @@ describe("migrate convex: libraries", () => {
     expect(r.libraries.blocking.map((f) => f.module)).toEqual(["sharp"]);
     expect(r.report).toMatch(/## Libraries \(workerd \+ nodejs_compat\)/);
     expect(r.report).toMatch(/\| `sharp` \^0\.35\.5 \| \*\*does not run\*\* \| `images\.ts` \|/);
+  });
+
+  it("a library nobody checked that the functions import may wrap Convex: said once", () => {
+    const c = checkLibraries(FIXTURE);
+    expect(librarySection(c).join("\n").match(/may wrap Convex/g)).toHaveLength(1);
+    const known = { ...c, findings: c.findings.filter((f) => f.verdict !== "unknown") };
+    expect(librarySection(known).join("\n")).not.toContain("may wrap Convex");
   });
 
   it("--in-place: the check reads the original sources, not the files the conversion writes into them", () => {
