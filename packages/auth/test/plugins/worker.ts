@@ -268,12 +268,19 @@ export class Shard extends EmberShard {
     const events = sessionsFrom.get(ctx.id.toString())?.sessionEvents;
     if (events) own.cfg = { ...own.cfg, auth: { ...own.cfg.auth, sessionEvents: events } };
   }
+  override authInbox(...a: Parameters<EmberShard["authInbox"]>): ReturnType<EmberShard["authInbox"]> {
+    return hanging.has(a[0]) ? new Promise(() => {}) : super.authInbox(...a);
+  }
   override authSessionEvents(...a: Parameters<EmberShard["authSessionEvents"]>): ReturnType<EmberShard["authSessionEvents"]> {
+    if (hanging.has(a[0])) return new Promise(() => {});
     sessionWire.get(a[0])?.push(...a[2]);
     sessionCalls.get(a[0])?.push(a[2].length);
     return super.authSessionEvents(...a);
   }
 }
+
+/** The app shards that never answer an Auth object's delivery (#597, `slow-targets.test.ts`). */
+export const hanging = new Set<string>();
 
 /** #235: the commands' sender, with short waits (`commands.test.ts`). */
 export const COMMANDS = { batch: 4, timeoutMs: 400, backoffBaseMs: 20, backoffMaxMs: 100 };
