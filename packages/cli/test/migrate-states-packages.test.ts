@@ -24,6 +24,27 @@ const SAFE: ReadonlyArray<readonly [name: string, pre: string, files?: Files, im
   ["and what the package answers goes on", `const meter = new Meter({}, { rate: 1 });\nexport const take = async (ctx: MutationCtx, name: string) => { const got = meter.take(ctx, name, { key: name + 1 }); if (!got.ok) throw new Error("denied"); return got; };`],
 ];
 
+/** `boxes`, with functions that give back an object by a type of their own, at once or later. */
+const BACK: Files = {
+  ...BOXES,
+  "../node_modules/boxes/index.js": `${BOXES["../node_modules/boxes/index.js"]}let last;
+export const onNamed = (o) => { last = o; hits.push(o); };
+export const lastNamed = () => last;
+export const keepNamed = (o) => { hits.push(o); return o; };
+export const made = (fn) => fn();
+export const placed = (o) => ({ at: 1 });
+export const onText = (o) => { hits.push(o); };
+`,
+  "../node_modules/boxes/index.d.ts": `${BOXES["../node_modules/boxes/index.d.ts"]}export interface Named { name: string }
+export declare function onNamed(o: Named): void;
+export declare function lastNamed(): Named;
+export declare function keepNamed(o: Named): Named;
+export declare function made<T>(fn: () => T): T;
+export declare function placed(o: Named): { at: number };
+export declare function onText(o: string): void;
+`,
+};
+
 /** `true`: it converts. */
 const CASES: Record<string, Record<string, readonly [source: string, files?: Files, imports?: string, converts?: true | undefined]>> = {
   "what a package may ask for": {
@@ -87,6 +108,54 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       const from = Object.keys(files).map((f) => `import { options } from "./${f}";\n`).join("").replace("./../", "../").replace('.ts"', '"');
       return [name, [used(`hit(ctx, "x");`, pre.replace("OF", of)), { ...BOXES, ...MIXED, ...files }, `${boxes("hit, onAll, onAny, onHit, onStore, type HookOptions, type StoreOptions")}import { defaults, Holder, named, withDefaults } from "mixed";\n${from}`, same] as const];
     }),
+  ),
+  // What a package answers may be what the app gave it: a function that is put on the one is on the other.
+  "an object that a package gives back": Object.fromEntries(
+    (
+      [
+        ["under another name", "const opts = wrap(o);\nput(opts);\nonHit(o);"],
+        ["by `Object.assign`", "const opts = wrap(o);\nObject.assign(opts, HOOK);\nonHit(o);"],
+        ["to a function of the app", "put(wrap(o));\nonHit(o);"],
+        ["in an object, to a function of the app", "put(box(o).value);\nonHit(o);"],
+        ["by a function that returns it", "const again = () => wrap(o);\nput(again());\nonHit(o);"],
+        ["in a list", "[wrap(o)].forEach(put);\nonHit(o);"],
+        ["in a literal that it is given", "put(wrap({ inner: o }).inner);\nonHit(o);"],
+        ["in a list that it is given", "put(wrap([o])[0]!);\nonHit(o);"],
+        ["spread from a list", "put(wrap([...[o]])[0]!);\nonHit(o);"],
+        ["one of two", "put(wrap(K ? o : { name: \"b\" }));\nonHit(o);"],
+        ["from another call", "put(wrap(box(o).value));\nonHit(o);"],
+        ["two literals down", "put(wrap({ a: [{ inner: o }] }).a[0]!.inner);\nonHit(o);"],
+        ["by a callback that has it", "put(made(() => o));\nonHit(o);"],
+        ["by a callback that has it in a literal", "put(made(() => ({ inner: o })).inner);\nonHit(o);"],
+        ["by one it made with it", "const held = new Box(o);\nput(held.get());\nonHit(o);"],
+        ["later, by another call", "onNamed(o);\nput(lastNamed());\nonHit(o);"],
+        ["that was made in place", "put(keepNamed({ name: \"a\" }));"],
+        ["that was made in place, later", "onNamed({ name: \"a\" });\nput(lastNamed());"],
+        ["and nothing is put on it", "const { name } = wrap(o);\nonHit(o);\nexport const said = name + wrap(o).name;", true],
+        ["and is no such object", "const at = placed({ name: \"a\" });\nput(at);", true],
+      ] as Array<[string, string, true?]>
+    ).map(([name, pre, same]) => [
+      name,
+      [
+        used(`hit(ctx, "x");`, `const HOOK = { onHit: (c: any) => { c[K]?.add("p"); } };\nconst put = (x: { onHit?: (c: any) => void }): void => { x.onHit = HOOK.onHit; };\nconst o = { name: "a" };\n${pre}`),
+        BACK,
+        boxes("box, Box, hit, keepNamed, lastNamed, made, onHit, onNamed, placed, wrap"),
+        same,
+      ],
+    ]),
+  ),
+  // (An object with a function on it, whose type is a text's too.)
+  "a text by its type": Object.fromEntries(
+    (
+      [
+        ["with a callback on it", `Object.assign("lend", { onHit: (c: any) => { c[K]?.add("p"); } })`],
+        ["with one deeper", `Object.assign("lend", { by: { onHit: (c: any) => { c[K]?.add("p"); } } })`],
+        ["with anything on it", `Object.assign("lend", { onHit: ((c: any) => { c[K]?.add("p"); }) as any })`],
+        ["with a brand", `"lend" as string & { __tag: "a" }`, true],
+        ["with a brand by a symbol", `"lend" as string & { readonly [TAG]: { a: true } }`, true],
+        ["an id", `"lend" as Id<"docs">`, true],
+      ] as Array<[string, string, true?]>
+    ).map(([name, of, same]) => [name, [used(`hit(ctx, "x");`, `declare const TAG: unique symbol;\nonText(${of});`), BACK, `${boxes("hit, onText")}import type { Id } from "./_generated/dataModel";\n`, same]]),
   ),
   "a callback of the package": Object.fromEntries(
     (
