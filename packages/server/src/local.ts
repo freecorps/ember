@@ -359,7 +359,8 @@ export function prepareLocalDatabase(driver: SqlDriver, schema0: LocalSchema): {
   const schema: LocalSchema = { manifest: schema0.manifest, indexKinds: kinds };
   let reset = false;
   if (storedVersion(driver) !== schema.manifest.version) {
-    const plan = planMigration(driver, schema.manifest, schema.indexKinds);
+    // A replica keeps no file references: what a type change would do to their counts is the server's to refuse.
+    const plan = planMigration(driver, schema.manifest, schema.indexKinds, { countsFiles: false });
     if (!plan.ok) {
       wipeLocalDatabase(driver);
       reset = true;

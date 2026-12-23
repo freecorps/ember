@@ -46,6 +46,12 @@ export type EmberErrorCode =
   | "InvalidTrigger"
   /** Triggers ran more than the per-mutation cap (a trigger whose writes keep firing triggers). */
   | "TriggerLoop"
+  /** `defineTxnState` with a wrong option, two states of one name, or `ctx.txn` where there is none (a component's function). */
+  | "InvalidTxnState"
+  /** `ctx.txn.get(slot)` after the slot's turn to flush (in the flush of a later one, or after the mutation): it would be lost. */
+  | "TxnStateFlushed"
+  /** `ctx.txn` state used in a part of the mutation that was rolled back, its error caught: the engine cannot undo the value. */
+  | "TxnStateRolledBack"
   /** Import (`ember import`): a table number of the snapshot already names another table in this shard. */
   | "ImportConflict"
   /** Import: documents sent to a table that `import/begin` did not prepare. */

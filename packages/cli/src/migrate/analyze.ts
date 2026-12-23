@@ -1005,6 +1005,7 @@ export class Analysis {
    * The synchronous form of an awaited WebCrypto call (#238 item 7), or null. `digest("SHA-256", bytes)` →
    * `sha256(bytes)`; `importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, ...)` held in a const used only as the
    * key of `sign("HMAC", key, bytes)` in the same function → the bytes, and the signature → `hmacSha256(key, bytes)`.
+   * What WebCrypto refuses stays refused: an empty key by a check after it (`cryptoEdits`), one that may not sign here.
    * Only where the value changes nothing: the inputs are typed as bytes, and the result (a Uint8Array instead of an
    * ArrayBuffer) is read only through `new Uint8Array(x)` or `x.byteLength`, directly or through a const.
    */
@@ -1087,8 +1088,27 @@ export class Analysis {
       else return false; // `length` (a truncated key) or anything else
     }
     const uses = skipOuter(a[4]!);
-    const usesOk = ts.isArrayLiteralExpression(uses) && uses.elements.every((u) => ts.isStringLiteralLike(u) && (u.text === "sign" || u.text === "verify"));
-    return name && hash && usesOk && !!constOfAwait(awaitOf(call));
+    const usage = (u: ts.Expression, want: string) => ts.isStringLiteralLike(u) && u.text === want;
+    const usesOk = ts.isArrayLiteralExpression(uses) && uses.elements.every((u) => usage(u, "sign") || usage(u, "verify")) && uses.elements.some((u) => usage(u, "sign"));
+    const d = constOfAwait(awaitOf(call));
+    return name && hash && usesOk && !!d && ts.isVariableStatement(d.parent.parent);
+  }
+  /** A value made there, or a name of this function used nowhere else in it. */
+  private usedOnce(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    if (ts.isCallExpression(x) || ts.isNewExpression(x)) return true;
+    const homeOf = (n: ts.Node | undefined): ts.Node | undefined => (!n || isFnNode(n) ? n : homeOf(n.parent));
+    const d = ts.isIdentifier(x) ? this.declOf(x) : undefined;
+    const home = homeOf(x.parent);
+    if (!d || !home || homeOf(d.parent) !== home) return false;
+    const sym = this.symbolOf(x);
+    let once = true;
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n !== x && n.parent !== d && n.text === (x as ts.Identifier).text && this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym) once = false;
+      if (once) ts.forEachChild(n, visit);
+    };
+    visit(home);
+    return once;
   }
   /** `await crypto.subtle.sign("HMAC", key, bytes)` read as bytes, the key a plain name (its import is checked apart). */
   private signOk(call: ts.CallExpression): boolean {
@@ -1657,8 +1677,15 @@ export class Analysis {
     const sf = n.getSourceFile();
     const [x, y] = plan.args as [ts.Expression, ts.Expression | undefined];
     if (plan.fn === "key") {
-      e.delete(n.getStart(sf), x.getStart(sf));
-      e.delete(x.end, n.end);
+      // `importKey` copies the bytes: a name used elsewhere may be written after it (`secret.fill(0)`).
+      const copy = !this.usedOnce(x);
+      e.replace(n.getStart(sf), x.getStart(sf), copy ? "new Uint8Array(" : "");
+      e.replace(x.end, n.end, copy ? ")" : "");
+      // WebCrypto refuses an empty key (a secret that is not set); `hmacSha256` would sign with it.
+      const d = constOfAwait(awaitOf(n))!;
+      const stmt = d.parent.parent;
+      const indent = /^[ \t]*/.exec(sf.text.slice(sf.text.lastIndexOf("\n", stmt.getStart(sf) - 1) + 1))![0];
+      e.insert(stmt.end, `\n${indent}if (!${d.name.getText(sf)}.length) throw new DOMException("Zero-length key is not supported", "DataError");`);
       count("crypto.subtle.importKey(HMAC) → the key bytes");
       return;
     }
