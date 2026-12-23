@@ -16,7 +16,7 @@
 // - The arguments it declares do not reach the handlers, in the original: no handler may tell the difference.
 
 import ts from "typescript";
-import { isAsync, isFnNode, keyOf, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, norm, skipOuter, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall } from "./identity.ts";
 
@@ -292,9 +292,9 @@ class Reader {
 
   /** `most`: the parameters the converted code passes. */
   builder(fn: FnNode, most: number, result: (r: this) => void): void {
-    if (fn.parameters.length > most || fn.parameters.some((p) => p.dotDotDotToken || p.initializer) || usesArguments(fn)) this.reasons.add(HOW.extra);
+    if (paramsOf(fn).length > most || fn.parameters.some((p) => p.dotDotDotToken || p.initializer) || usesArguments(fn)) this.reasons.add(HOW.extra);
     this.returned = this.a.returnsOf(fn).filter((r) => r !== null);
-    const ctx = fn.parameters[0]?.name;
+    const ctx = paramsOf(fn)[0]?.name;
     this.ctx = ctx && this.a.checker.getSymbolAtLocation(ctx);
     result(this);
     // Again while it learns that a call is a Promise: `const load = (ctx, id) => ctx.db.get(id)`.
@@ -372,7 +372,7 @@ class Reader {
     if (!this.isAction && isAsync(fn) && !copied && !this.a.becomesSync(fn)) this.reasons.add(HOW.async);
     if (isAsync(fn)) this.promises.add(fn);
     const ctx = new Map<ts.Symbol, readonly string[]>();
-    const param = fn.parameters[at];
+    const param = paramsOf(fn)[at];
     if (param) {
       if (param.dotDotDotToken || param.initializer || usesArguments(fn)) this.reasons.add(HOW.ctx(norm(param, 40)));
       const bind = (n: ts.Node, p: readonly string[]) => {
@@ -418,7 +418,7 @@ class Reader {
     if (ts.isCallExpression(p) && p.expression !== at) {
       const i = p.arguments.indexOf(at as ts.Expression);
       const f = readFn(this.a, p.expression);
-      if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !f.parameters[i] || path.length > 2) return bad();
+      if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !paramsOf(f)[i] || path.length > 2) return bad();
       return this.read(f, i, path);
     }
     let members = path.slice(1);
@@ -572,7 +572,7 @@ function readsArgs(a: Analysis, fn: FnNode, beyond: (name: string) => boolean): 
       const name = x.propertyName ?? x.name;
       return !x.dotDotDotToken && (ts.isIdentifier(name) || ts.isStringLiteral(name)) && !beyond(name.text);
     });
-  const p = fn.parameters[1];
+  const p = paramsOf(fn)[1];
   if (usesArguments(fn) || fn.parameters.some((x) => x.dotDotDotToken)) return true;
   if (!p) return false;
   if (ts.isObjectBindingPattern(p.name)) return !byName(p.name);

@@ -40,6 +40,16 @@ const wrap = <T extends object>(reader: T): T => new Proxy(reader, { get(target,
 } });
 const root = wrap(tree);
 `;
+/** What is behind a `Base` has more than it says. */
+const BASE = `class Base { id = 1; constructor() { return new Proxy(this, { set(t: any, k, v) { t[k] = v; LOG.n++; return true; } }); } }
+class Model extends Base { title = "a"; }
+const m = new Model();
+`;
+const TRACK = `interface Base { id: number }
+interface Model extends Base { title: string }
+const plain: Model = { id: 1, title: "a" };
+const track = (x: Base): Base => new Proxy(x, ${TRAPS});
+`;
 const ROUTES = "const routes = { list() {}, open() {} };\n";
 const PUT: Files = {
   "node_modules/acme-put/package.json": '{ "name": "acme-put", "version": "1.0.0", "types": "index.d.ts" }',
@@ -275,12 +285,59 @@ const EFFECTS: Record<string, Effect> = {
   "a `Proxy`, put in what is printed, by a function": log("const row: Record<string, unknown> = {}; put(row); void print(row);", `${CLIENT}function put(x: Record<string, unknown>) { x.client = client; }\nfunction print(x: unknown) { return JSON.stringify(x); }\n`),
   "an accessor that a function gives to an object that is written there": log("void plain.name;", 'const plain = { name: "a" };\nfunction count(x: { name: string }) { Object.defineProperty(x, "name", { get: () => ++LOG.n }); }\ncount(plain);\n'),
   "an accessor of an object that is written there, by a parameter": log("void mask(plain);", 'const plain = { get name() { return ++LOG.n; } };\nfunction mask(x: object) { return { ...x }; }\n'),
+  // What it is made of has more members than its type says.
+  "a member of a class below the one whose constructor gives a `Proxy`": log("rename(m);", `${BASE}const rename = (p: { title: string }) => { p.title = "b"; };\n`),
+  "the same, by a type parameter": log("rename(m);", `${BASE}function rename<T extends { title: string }>(p: T) { p.title = "b"; }\n`),
+  "the same, in a list": log('for (const p of all) p.title = "b";', `${BASE}const all: Array<{ title: string }> = [m];\n`),
+  "the same, in a `Map`": log('all.get("a")!.title = "b";', `${BASE}const all = new Map<string, { title: string }>([["a", m]]);\n`),
+  "the same, in a field of a class": log("new Uses().rename();", `${BASE}class Uses { at: { title: string } = m; rename() { this.at.title = "b"; } }\n`),
+  "the same, in a variable of the module": log('last.title = "b";', `${BASE}let last: { title: string } = m;\n`),
+  "a member of what a function makes a `Proxy` of, by a cast at the call": log("void named.title;", `${TRACK}const named: { title: string } = track(plain) as Model;\n`),
+  "a member of what a function makes a `Proxy` of, by a cast later": log("void named.title;", `${TRACK}const base = track(plain);\nconst named: { title: string } = base as Model;\n`),
+  "a member of what a function makes a `Proxy` of, by `instanceof`": log("for (const p of all) void p.title;", `class Base { id = 1; }\nclass Model extends Base { title = "a"; }\nconst track = (x: Base): Base => new Proxy(x, ${TRAPS});\nconst w = track(new Model());\nconst all: Array<{ title: string }> = w instanceof Model ? [w] : [];\n`),
+  "an accessor that a function gives to more than its type says": log("void named.title;", `interface Base { id: number }\nconst plain = { id: 1, title: "a" };\nfunction count(x: Base) { Object.defineProperty(x, "title", { get: () => ++LOG.n }); }\ncount(plain);\nconst named: { title: string } = plain;\n`),
+  "a method that a function gives to more than its type says": log("named.open();", `interface Base { id: number }\nconst plain = { id: 1, open() {} };\nfunction count(x: Base) { Object.defineProperty(x, "open", { value: () => { LOG.n++; } }); }\ncount(plain);\nclass Named { open() {} }\nconst named: Named = plain;\n`),
+  "a generator that is given a member": log("for (const x of steps) void x;", `function* stepsOf() { while (LOG.n < 9) yield ++LOG.n; }\nconst steps = Object.assign(stepsOf(), { label: "s" });\n`),
+  "a generator behind an interface that has a member": log("for (const x of steps) void x;", `interface Steps extends Iterable<number> { label: string }\nfunction* stepsOf() { while (LOG.n < 9) yield ++LOG.n; }\nconst steps: Steps = Object.assign(stepsOf(), { label: "s" });\n`),
+  "an iterator that a list is given later": log("for (const x of nums) void x;", "const nums = [1];\n(nums as any)[Symbol.iterator] = () => { LOG.n++; return [2].values(); };\n"),
+  "a text that an object is given later": log("void `${row}`;", "const row = { a: 1 };\nObject.assign(row, { a: 2, toString() { return String(++LOG.n); } });\n"),
+  "a text that an object is given later, of no member it has": log("void `${row}`;", "const row = { a: 1 };\nObject.assign(row, { toString() { return String(++LOG.n); } });\n"),
+  "a text that an object is given later, by a parameter": log("void show(row);", "const row = { a: 1 };\nObject.assign(row, { a: 2, toString() { return String(++LOG.n); } });\nconst show = (x: object) => `${x}`;\n"),
+  "a `Proxy` by `Proxy.revocable`": log("void client.name;", `${CLIENT_TYPE}const { proxy } = Proxy.revocable<Client>({ name: "a", size: 1 }, ${TRAPS});\nconst client: Client = proxy;\n`),
+  "an accessor by `Object.create`": log("void client.name;", `${CLIENT_TYPE}const client: Client = Object.create(null, { name: { get: () => ++LOG.n } });\n`),
+  "a `Proxy` by another name": log("void client.name;", `${CLIENT_TYPE}const P = Proxy;\nconst client = new P<Client>({ name: "a", size: 1 }, ${TRAPS});\n`),
   "a method of what a function makes": { pre: "function makeHits() { let n = 0; return { hit: () => { n++; }, hits() { return n; } }; }\nconst { hit, hits } = makeHits();\n", act: "hit();", look: "hits()" },
   "a method of what a function makes, of what it is given": log("hit();", "function makeHits(at: { n: number }) { return { hit: () => { at.n++; } }; }\nconst { hit } = makeHits(LOG);\n"),
   // The parameter of a callback.
   "an object that the callback of a list gives": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { return xs.map((x) => x)[0]; }\n"),
   "an object that a callback keeps in a variable": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { let r: Box | undefined; xs.forEach((x) => { r = x; }); return r; }\n"),
 };
+
+// A `this` that a function declares is no argument of its calls: each way that a parameter is used, with it and without.
+const PLAIN = 'interface Other { title: string }\nconst other: Other = { title: "a" };\n';
+const THIS: Record<string, (self: string) => Effect> = {
+  "is changed": (self) => box("mark(box);", `function mark(${self}st: Box) { st.n++; }\n`),
+  "is changed, the second": (self) => box("mark(1, box);", `function mark(${self}by: number, st: Box) { st.n += by; }\n`),
+  "is changed, among the rest": (self) => box("mark(1, box);", `function mark(${self}by: number, ...all: Box[]) { all[0]!.n += by; }\n`),
+  "is changed, in a list of its own": (self) => box("mark([box]);", `function mark(${self}all: Box[]) { for (const st of all) st.n++; }\n`),
+  "is changed, by a second function": (self) => box("twice(box);", `function mark(${self}st: Box) { st.n++; }\nfunction twice(${self}st: Box) { mark(st); }\n`),
+  "is changed, of a callback": (self) => box("[box].forEach(mark);", `function mark(${self}st: Box) { st.n++; }\n`),
+  "is changed, of a callback that is written there": (self) => box(`[box].forEach(function (${self}st: Box) { st.n++; });`),
+  "is given back, and changed": (self) => box("same(box).n++;", `function same(${self}st: Box) { return st; }\n`),
+  "is put in what it is given": (self) => box("const into: { at?: Box } = {}; put(into, box); into.at!.n++;", `function put(${self}into: { at?: Box }, st: Box) { into.at = st; }\n`),
+  "is changed, by a method": (self) => box("tools.mark(box);", `const tools = { mark(${self}st: Box) { st.n++; } };\n`),
+  "is a `Proxy`": (self) => log("void label(client);", `${CLIENT}function label(${self}p: { name: string }) { return p.name; }\n`),
+  "is a `Proxy`, and `unknown`": (self) => log("void print(client);", `${CLIENT}function print(${self}x: unknown) { return JSON.stringify(x); }\n`),
+  "is a model behind a `Proxy`": (self) => log("rename(m);", `${BASE}function rename(${self}p: { title: string }) { p.title = "b"; }\n`),
+  "is made a `Proxy` of": (self) => log("void named.title;", `${PLAIN}function watch<T extends object>(${self}x: T): T { return new Proxy(x, ${TRAPS}); }\nconst named = watch(other);\n`),
+  "is given an accessor": (self) => log("void other.title;", `${PLAIN}function count(${self}x: object) { Object.defineProperty(x, "title", { get: () => ++LOG.n }); }\ncount(other);\n`),
+  "is given a `Proxy` later": (self) => log("const row: Record<string, unknown> = {}; put(row); void print(row);", `${CLIENT}function put(${self}x: Record<string, unknown>) { x.client = client; }\nfunction print(${self}x: unknown) { return JSON.stringify(x); }\n`),
+  "is given a text later": (self) => log("void show(row);", `const row = { a: 1 };\nfunction put(${self}x: object) { Object.assign(x, { toString() { return String(++LOG.n); } }); }\nput(row);\nfunction show(${self}x: object) { return \`\${x}\`; }\n`),
+};
+for (const [k, of] of Object.entries(THIS)) {
+  EFFECTS[`a parameter that ${k}`] = of("");
+  EFFECTS[`a parameter behind a \`this\` that ${k}`] = of("this: void, ");
+}
 
 /** Three functions: the effect in one of two calls, in the callback of a list, and in a function that both of these call. */
 const code = ({ pre, act, look }: Effect) => `${HEAD}${pre}
@@ -393,6 +450,8 @@ interface Store { insert(table: string): void; patch(table: string, row: object)
 const store: Store = { insert() {}, patch() {}, size: 0 };
 function insert() { n++; }
 export const watched = new Proxy(store, { get(target, name) { if (name === "insert") return insert; const v = Reflect.get(target, name, target); return typeof v === "function" ? v.bind(target) : v; } });
+class Audited { auditId = 1; constructor() { return new Proxy(this, { set(t: any, k, v) { t[k] = v; n++; return true; } }); } }
+export class Invoice extends Audited { total = 1; name = "a"; }
 interface Db { query(t: string): Cursor; system: Sys }
 interface Sys { query(t: string): Cursor; stats: { isReady: boolean } }
 interface Cursor { take(n: number): Promise<unknown[]> }

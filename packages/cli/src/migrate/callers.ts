@@ -12,7 +12,7 @@
 // has. References: references.ts.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
 import { BUILDERS, COMPONENT_CALLBACKS, CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { Records, type End } from "./records.ts";
 import { isInNamespace, isTest, textOf, type References } from "./references.ts";
@@ -286,7 +286,7 @@ export class Callers {
         e = d.initializer;
         continue;
       }
-      return !!d && ts.isParameter(d) && isFnNode(d.parent) && d.parent.parameters[0] === d && !d.initializer && this.isInPlace(d.parent);
+      return !!d && ts.isParameter(d) && isFnNode(d.parent) && paramsOf(d.parent)[0] === d && !d.initializer && this.isInPlace(d.parent);
     }
     return false;
   }

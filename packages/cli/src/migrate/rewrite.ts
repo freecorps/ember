@@ -4,7 +4,7 @@
 
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, keyOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, keyOf, skipOuter, type Analysis, type FnNode, type Severity, paramsOf } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { claimAdvice, claimRead, isTested, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, freshName, functionsBehind, helperArgs, isBuilder, planBuilder } from "./builders.ts";
@@ -668,7 +668,7 @@ export class FileRewriter {
       this.e.replace(fnExpr.end, stmt.end, ";");
       const fn = fnExpr as FnNode;
       const types = ["TriggerCtx", `Change<${JSON.stringify(r.table)}>`];
-      fn.parameters.slice(0, 2).forEach((p, i) => {
+      paramsOf(fn).slice(0, 2).forEach((p, i) => {
         const t = types[i]!;
         if (p.type) this.e.replace(p.type.getStart(sf), p.type.end, t);
         else if (sf.text[p.getStart(sf) - 1] === "(" || sf.text.slice(fn.getStart(sf), p.getStart(sf)).includes("(")) this.e.insert(p.name.end, `: ${t}`);
@@ -678,7 +678,7 @@ export class FileRewriter {
         }
       });
       this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
-      if (fn.parameters.length > 1) this.addImport(`${this.prefix}_generated/server`, "Change", true);
+      if (paramsOf(fn).length > 1) this.addImport(`${this.prefix}_generated/server`, "Change", true);
       this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
       this.count("triggers.register → export (ember/triggers.ts)");
     }
