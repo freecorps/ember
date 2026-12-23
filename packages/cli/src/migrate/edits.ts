@@ -6,6 +6,8 @@
 // range but outside every part are dropped with the text they edit. `renderWith` renders a range of the file with a
 // second set of edits merged in (a function's synchronous copy: the file's rewrites plus the copy's own).
 
+import ts from "typescript";
+
 export interface Edit {
   start: number;
   end: number;
@@ -90,4 +92,26 @@ export function skipSpace(text: string, i: number, lines = false): number {
   const re = lines ? /[ \t\r\n]/ : /[ \t]/;
   while (i < text.length && re.test(text[i]!)) i++;
   return i;
+}
+
+/**
+ * `code` (statements, or an object literal) with every line but the first moved `by` columns to the right, or to the left
+ * when negative. A line that starts inside a template literal or a string (`\\` at the end of a line) is part of its
+ * value and stays as it is; the code in a template's `${…}` moves.
+ */
+export function reindent(code: string, by: number): string {
+  if (!by || !code.includes("\n")) return code;
+  // An object literal is an expression: a statement that starts with `{` is a block.
+  const lead = code.startsWith("{") ? "(" : "";
+  const sf = ts.createSourceFile("code.ts", lead + code, ts.ScriptTarget.ES2022, false);
+  const values: Array<readonly [number, number]> = [];
+  const visit = (n: ts.Node): void => {
+    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isTemplateHead(n) || ts.isTemplateMiddleOrTemplateTail(n)) values.push([n.getStart(sf) - lead.length, n.end - lead.length]);
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  const inValue = (at: number) => values.some(([start, end]) => start < at && at < end);
+  return by > 0
+    ? code.replace(/\n(?=[^\n])/g, (nl, at: number) => (inValue(at) ? nl : nl + " ".repeat(by)))
+    : code.replace(new RegExp(`\\n[ \\t]{0,${-by}}`, "g"), (nl, at: number) => (inValue(at) ? nl : "\n"));
 }
