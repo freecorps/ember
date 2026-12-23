@@ -1,0 +1,344 @@
+/**
+ * #235 slice 5b (docs/design/auth-commands.md §9): session events end to end in workerd, from Better Auth's own writes on
+ * the user's Auth object to the subscriber on a real app shard, at one Auth DO (without profile sync) and at N = 2 (with
+ * it, through `emberAuthLazy`). The orders under failures are the walk's (`test/app-sync/session-events.test.ts`) and the
+ * app shard's own (`packages/runtime/test/auth-session-events.test.ts`); here: that the pieces are wired, what leaves the
+ * Auth object, that a restore is noticed by each queue for itself, and what a session write costs.
+ *
+ * Local workerd has no point-in-time restore: the tables are put back as they were, the object restarts, and the platform's
+ * bookmark generation moves on (as `packages/runtime/test/auth-outbox-lineage.test.ts` does, and why).
+ */
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { SESSION_JOURNAL_TABLE } from "../../src/session-journal.ts";
+import { sessionJournalDropDDL } from "../../src/session-journal.ts";
+import { shardOf } from "../../src/routing.ts";
+import { ORIGIN, password, rnd, until } from "./helpers.ts";
+import { sessionsOne, sessionsTwo, sessionWorld } from "./session-events-world.ts";
+import { sessionsFrom, sessionWire, type SessionsHost } from "./worker.ts";
+
+type Event = { kind: string; userId: string; session?: Record<string, unknown>; sessions?: Record<string, unknown>[]; reason?: string };
+const FIELDS = ["activeOrganizationId", "activeTeamId", "createdAt", "expiresAt", "id", "ipAddress", "userAgent", "userId"];
+const HOSTS = [
+  { name: "one Auth DO, without profile sync", key: "one", n: 1, host: sessionsOne, ns: () => env.AUTH_SESSIONS_ONE, kinds: ["create", "delete"] },
+  { name: "N = 2, with profile sync (emberAuthLazy)", key: "two", n: 2, host: sessionsTwo, ns: () => env.AUTH_SESSIONS_TWO, kinds: ["create", "update", "delete"] },
+] as const;
+type Host = (typeof HOSTS)[number];
+
+const inDO = runInDurableObject as unknown as <R>(stub: DurableObjectStub, f: (instance: Record<string, (...a: never[]) => unknown>, state: DurableObjectState) => R | Promise<R>) => Promise<R>;
+const authOf = (h: Host, k: number) => h.ns().get(h.ns().idFromName(k === 0 ? "auth" : `auth:${k}`));
+const homeOf = (h: Host, userId: string) => (h.n === 1 ? 0 : shardOf(userId, h.n));
+const shardStub = (name: string) => env.SHARD.get(env.SHARD.idFromName(name));
+const events = async (shard: string, userId: string): Promise<Event[]> => {
+  const res = await SELF.fetch(`${ORIGIN}/api/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fn: "app:sessionEvents", args: { userId }, shard }) });
+  const body = (await res.json()) as { value?: Event[] };
+  if (!body.value) throw new Error(JSON.stringify(body));
+  return body.value;
+};
+const got = async (shard: string, userId: string, n: number) => {
+  const e = await until(() => events(shard, userId), (x) => x.length >= n, 15_000);
+  expect(e.length, JSON.stringify(e.map((x) => x.kind))).toBe(n);
+  return e;
+};
+/** Nothing waits on `h`'s Auth object `k`. */
+const drained = (h: Host, k: number) => until(() => inDO(authOf(h, k), (_i, s) => Number(s.storage.sql.exec(`SELECT (SELECT COUNT(*) FROM "${SESSION_JOURNAL_TABLE}") + (SELECT COUNT(*) FROM "_ember_session_outbox") AS n`).one().n)), (n) => n === 0);
+
+/** Its error; not by `rejects`, which leaves an RPC's own promise unhandled. */
+const refusal = (call: Promise<unknown>) => call.then(() => "resolved", (e: Error) => e.message);
+/** An app shard that gets `h`'s session events: a new instance of it alone. */
+async function subscribe(name: string, h: Host | null) {
+  const id = env.SHARD.idFromName(name);
+  if (h) sessionsFrom.set(id.toString(), h.host as SessionsHost);
+  else sessionsFrom.delete(id.toString());
+  await runInDurableObject(shardStub(name), () => {});
+  await evictDurableObject(shardStub(name));
+}
+async function call(h: Host, path: string, body: unknown, cookie?: string) {
+  const res = (await h.host.fetch(new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, "user-agent": "agent/1", "cf-connecting-ip": "203.0.113.7", ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) }), env as never))!;
+  const text = await res.text();
+  expect(res.status, text).toBe(200);
+  return { json: JSON.parse(text) as { token: string; user: { id: string } }, cookie: res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") };
+}
+async function signUp(h: Host) {
+  const email = `sess-${rnd()}@example.test`;
+  const r = await call(h, "/sign-up/email", { email, password, name: "U" });
+  return { ...r, email, userId: r.json.user.id };
+}
+describe.each(HOSTS)("$name", (h) => {
+  const SHARD = `sess:${h.key}`;
+  beforeAll(async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await subscribe(SHARD, h);
+  });
+  beforeEach(() => void ((sessionWorld.to = (host) => `sess:${host}`), (sessionWorld.off = false)));
+  afterAll(async () => {
+    await subscribe(SHARD, null);
+    vi.restoreAllMocks();
+  });
+
+  it("sign-up, sign-in and sign-out reach the subscriber in order, with eight fields and never a token, on the wire or at rest", async () => {
+    const wire: Array<{ args: Record<string, unknown> }> = [];
+    sessionWire.set(SHARD, wire);
+    const u = await signUp(h);
+    const second = await call(h, "/sign-in/email", { email: u.email, password });
+    await call(h, "/sign-out", {}, second.cookie);
+    const e = await got(SHARD, u.userId, 3);
+    expect(e.map((x) => x.kind)).toEqual(["create", "create", "delete"]);
+    expect(e[2]!.session!.id).toBe(e[1]!.session!.id);
+    for (const x of e) {
+      expect(Object.keys(x).sort()).toEqual(["kind", "session", "userId"]);
+      expect(Object.keys(x.session!).sort()).toEqual(FIELDS);
+      expect(x.session).toMatchObject({ userId: u.userId, userAgent: "agent/1", activeOrganizationId: null });
+      expect(x.session!.expiresAt).toBeGreaterThan(Date.now());
+    }
+    await drained(h, homeOf(h, u.userId));
+    // A resync's answer, asked as an app shard does.
+    await h.host.sessionEvents!.resync(env as never, homeOf(h, u.userId), SHARD, [{ userId: u.userId, reason: "gap" }]);
+    await until(async () => wire.filter((r) => r.args.userId === u.userId).length, (n) => n === 4);
+    sessionWire.delete(SHARD);
+    const rows = wire.filter((r) => r.args.userId === u.userId);
+    expect(rows.at(-1)!.args).toMatchObject({ kind: "sessionsResync", sev: 3, sessions: [e[0]!.session] });
+    for (const r of rows) for (const s of [r.args.session ?? [], r.args.sessions ?? []].flat() as object[]) expect(Object.keys(s).sort()).toEqual(FIELDS);
+    const text = JSON.stringify(rows);
+    for (const token of [u.json.token, second.json.token]) {
+      expect(token.length).toBeGreaterThan(20);
+      expect(text).not.toContain(token);
+    }
+  });
+
+  it("an update is an event only when the app asks for it, and only when what it shows changed", async () => {
+    const u = await signUp(h);
+    const stub = authOf(h, homeOf(h, u.userId));
+    await got(SHARD, u.userId, 1);
+    const write = (set: string, value: string) => inDO(stub, (_i, s) => {
+      s.storage.sql.exec(`UPDATE "session" SET "${set}" = ? WHERE "userId" = ?`, value, u.userId);
+      return s.storage.sql.exec(`SELECT "kind" FROM "${SESSION_JOURNAL_TABLE}"`).toArray().map((r) => r.kind);
+    });
+    expect(await write("updatedAt", new Date().toISOString())).toEqual([]);
+    expect(await write("userAgent", "agent/2")).toEqual(h.kinds.includes("update" as never) ? ["update"] : []);
+    // This write went around every method that arms the alarm: a restart finds its journal row.
+    await evictDurableObject(stub);
+    await runInDurableObject(stub, () => {});
+    await drained(h, homeOf(h, u.userId));
+    if (h.kinds.includes("update" as never)) expect((await got(SHARD, u.userId, 2))[1]).toMatchObject({ kind: "update", session: { userAgent: "agent/2" } });
+    else await got(SHARD, u.userId, 1);
+  });
+
+  it("a deleted user: their sessions' deletes, then userGone, once, whatever is asked again", async () => {
+    const u = await signUp(h);
+    const k = homeOf(h, u.userId);
+    await got(SHARD, u.userId, 1);
+    await inDO(authOf(h, k), async (_i, s) => {
+      s.storage.sql.exec(`DELETE FROM "user" WHERE "id" = ?`, u.userId);
+      await s.storage.setAlarm(Date.now() + 1);
+    });
+    expect((await got(SHARD, u.userId, 3)).map((e) => e.kind)).toEqual(["create", "delete", "userGone"]);
+    await h.host.sessionEvents!.resync(env as never, k, SHARD, [{ userId: u.userId, reason: "gap" }]);
+    await drained(h, k);
+    const last = () => inDO(shardStub(SHARD), (_i, s) => Number(s.storage.sql.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_session_inbox"`).one().n));
+    await until(last, (n) => n === 0);
+    await got(SHARD, u.userId, 3);
+    expect(await h.host.sessionEvents!.targets(env as never, u.userId)).toEqual([SHARD]);
+  });
+
+  it("a `to` that fails holds the events, not the sign-in, and they come in order once it answers", async () => {
+    let bad = true;
+    sessionWorld.to = (host) => {
+      if (bad) throw new Error("no such shard yet");
+      return `sess:${host}`;
+    };
+    const u = await signUp(h);
+    const k = homeOf(h, u.userId);
+    const second = await call(h, "/sign-in/email", { email: u.email, password });
+    const status = () => inDO(authOf(h, k), (i) => i.authStatus!() as Promise<{ sessionEvents: { journal: number; convert: { failures: number; error: string } | null } }>);
+    const s = await until(status, (x) => (x.sessionEvents.convert?.failures ?? 0) >= 2);
+    expect(s.sessionEvents).toMatchObject({ journal: 2, convert: { error: "no such shard yet" } });
+    expect(await events(SHARD, u.userId)).toEqual([]);
+    // An alarm for something else does not try it before its backoff.
+    const tries = await inDO(authOf(h, k), async (i, s) => {
+      const key = `SELECT value FROM _ember_replication_meta WHERE key = 'session_convert'`;
+      const held = { ...(JSON.parse(String(s.storage.sql.exec(key).one().value)) as { failures: number }), retryAt: Date.now() + 60_000 };
+      s.storage.sql.exec(`UPDATE _ember_replication_meta SET value = ? WHERE key = 'session_convert'`, JSON.stringify(held));
+      await i.alarm!();
+      const after = JSON.parse(String(s.storage.sql.exec(key).one().value)) as { failures: number };
+      s.storage.sql.exec(`UPDATE _ember_replication_meta SET value = ? WHERE key = 'session_convert'`, JSON.stringify({ ...held, retryAt: 0 }));
+      await s.storage.setAlarm(Date.now() + 1);
+      return after.failures - held.failures;
+    });
+    expect(tries).toBe(0);
+    bad = false;
+    const e = await got(SHARD, u.userId, 2);
+    expect(e[0]!.session!.createdAt as number).toBeLessThanOrEqual(e[1]!.session!.createdAt as number);
+    expect(second.json.user.id).toBe(u.userId);
+    expect((await until(status, (x) => x.sessionEvents.convert === null)).sessionEvents.journal).toBe(0);
+  });
+
+  it("refuses a call it cannot answer: another shape of arguments", async () => {
+    const stub = authOf(h, 0) as unknown as { sessionResync(...a: unknown[]): Promise<void>; sessionAudit(...a: unknown[]): Promise<unknown> };
+    expect(await refusal(stub.sessionResync("no shard", []))).toMatch(/a shard name/);
+    expect(await refusal(stub.sessionResync(SHARD, Array.from({ length: 501 }, () => ({ userId: "u", reason: "gap" }))))).toMatch(/at most 500/);
+    expect(await refusal(stub.sessionResync(SHARD, [{ userId: "u", reason: "other" }]))).toMatch(/sessionResync/);
+    expect(await refusal(stub.sessionAudit(SHARD, -1, undefined, null))).toMatch(/invalid target/);
+  });
+
+  it("only one queue's lineage ends: the other's stays", async () => {
+    if (h.n === 1) return; // one lineage only
+    const stub = authOf(h, 1);
+    const epochs = () => inDO(stub, (_i, s) => Object.fromEntries(s.storage.sql.exec(`SELECT key, value FROM _ember_replication_meta WHERE key IN ('session_epoch', 'outbox_epoch')`).toArray().map((r) => [r.key, (JSON.parse(String(r.value)) as { epoch?: string }).epoch])));
+    let u = await signUp(h);
+    while (homeOf(h, u.userId) !== 1) u = await signUp(h);
+    await got(SHARD, u.userId, 1);
+    for (const [ends, stays] of [["session_epoch", "outbox_epoch"], ["outbox_epoch", "session_epoch"]] as const) {
+      const before = await until(epochs, (e) => !!e.session_epoch && !!e.outbox_epoch);
+      await inDO(stub, (_i, s) => void s.storage.sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.gen', '00000000-moved') WHERE key = ?`, ends));
+      await evictDurableObject(stub);
+      await inDO(stub, (_i, s) => s.storage.setAlarm(Date.now() + 1));
+      const after = await until(epochs, (e) => e[ends] !== before[ends]);
+      expect(after[ends]! > before[ends]!).toBe(true);
+      expect(after[stays]).toBe(before[stays]);
+    }
+  });
+
+  // Last: the generation it fakes is over with its instance, which every queue then takes for a restore too.
+  it("the Auth object restored: the session events' queue notices by itself, the app gets the sessions as they are, and what follows applies", async () => {
+    const u = await signUp(h);
+    const k = homeOf(h, u.userId);
+    const stub = authOf(h, k);
+    await got(SHARD, u.userId, 1);
+    await drained(h, k);
+    const lineages = () => inDO(stub, (_i, s) => Object.fromEntries(s.storage.sql.exec(`SELECT key, value FROM _ember_replication_meta WHERE key IN ('session_epoch', 'outbox_epoch')`).toArray().map((r) => [r.key, (JSON.parse(String(r.value)) as { epoch: string }).epoch])));
+    const before = await lineages();
+    // One Auth DO has no profile lineage at all (nothing else could tell session events).
+    expect(Object.keys(before).sort()).toEqual(h.n === 1 ? ["session_epoch"] : ["outbox_epoch", "session_epoch"]);
+    const point = await inDO(stub, (_i, s) => ({ session: s.storage.sql.exec(`SELECT * FROM "session" WHERE "userId" = ?`, u.userId).toArray(), sev: s.storage.sql.exec(`SELECT * FROM "_ember_auth_session_sev"`).toArray(), seq: Number(s.storage.sql.exec(`SELECT seq FROM sqlite_sequence WHERE name = '_ember_session_outbox'`).one().seq) }));
+    // The lineage the restore erases: a second session, which the app hears of.
+    await call(h, "/sign-in/email", { email: u.email, password });
+    const erased = (await got(SHARD, u.userId, 2))[1]!.session!.id;
+    await drained(h, k);
+    await inDO(stub, (_i, s) => {
+      const q = s.storage.sql;
+      q.exec(`DELETE FROM "session" WHERE "id" = ?`, erased);
+      q.exec(`DELETE FROM "${SESSION_JOURNAL_TABLE}"`);
+      q.exec(`DELETE FROM "_ember_auth_session_sev"`);
+      for (const r of point.sev) q.exec(`INSERT INTO "_ember_auth_session_sev" ("userId", "target", "sev", "pseq", "gone_at") VALUES (?, ?, ?, ?, ?)`, r.userId!, r.target!, r.sev!, r.pseq!, r.gone_at!);
+      q.exec(`UPDATE sqlite_sequence SET seq = ? WHERE name = '_ember_session_outbox'`, point.seq);
+    });
+    await evictDurableObject(stub);
+    await inDO(stub, async (_i, s) => {
+      const real = s.storage.getCurrentBookmark.bind(s.storage);
+      s.storage.getCurrentBookmark = async () => (await real()).replace(/^[0-9a-f]{8}/i, (g) => (parseInt(g, 16) + 1).toString(16).padStart(8, "0"));
+      await s.storage.setAlarm(Date.now() + 1);
+    });
+    const e = await got(SHARD, u.userId, 3);
+    expect(e[2]).toMatchObject({ kind: "sessionsResync", reason: "restore" });
+    expect(e[2]!.sessions!.map((s) => s.id)).toEqual(point.session.map((s) => s.id));
+    const after = await lineages();
+    for (const key of Object.keys(before)) expect(after[key]! > before[key]!, key).toBe(true);
+    // Numbered below what the app had applied before: told apart by the epoch.
+    await call(h, "/sign-in/email", { email: u.email, password });
+    expect((await got(SHARD, u.userId, 4))[3]!.kind).toBe("create");
+  });
+});
+
+describe("one Auth DO", () => {
+  const h = HOSTS[0];
+  const SHARD = "sess:one";
+  const stub = authOf(h, 0);
+  beforeAll(() => subscribe(SHARD, h));
+  afterAll(() => subscribe(SHARD, null));
+  beforeEach(() => void ((sessionWorld.to = () => SHARD), (sessionWorld.off = false)));
+
+  it("a subscription turned off leaves no table and no row; on again, it numbers from 1 under a newer epoch and the app shard asks for its users", async () => {
+    const u = await signUp(h);
+    await got(SHARD, u.userId, 1);
+    await drained(h, 0);
+    const epoch = () => inDO(stub, (_i, s) => JSON.parse(String(s.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'session_epoch'`).one().value)) as { epoch?: string; rebuilt?: true; after?: string });
+    const first = (await epoch()).epoch!;
+    // The class boots without the subscription: its own part of it is dropping the triggers (`sessionJournalDropDDL`).
+    await inDO(stub, (_i, s) => { for (const q of sessionJournalDropDDL()) s.storage.sql.exec(q); });
+    sessionWorld.off = true;
+    // The class of this test always has the triggers' DDL; the wrap is what runs without.
+    await evictDurableObject(stub);
+    const tables = () => inDO(stub, (_i, s) => s.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%session%' AND name LIKE '\\_ember%' ESCAPE '\\'`).toArray().map((r) => r.name));
+    expect(await tables()).toEqual([]);
+    expect(await epoch()).toEqual({ rebuilt: true, after: first });
+    expect(await refusal(h.host.sessionEvents!.targets(env as never, u.userId))).toMatch(/does not subscribe/);
+    await inDO(stub, (_i, s) => { for (const q of sessionJournalDropDDL()) s.storage.sql.exec(q); });
+    sessionWorld.off = false;
+    await evictDurableObject(stub);
+    await call(h, "/sign-in/email", { email: u.email, password });
+    const e = await got(SHARD, u.userId, 2);
+    expect(e[1]).toMatchObject({ kind: "sessionsResync", reason: "restore" });
+    expect(e[1]!.sessions).toHaveLength(2);
+    expect((await epoch()).epoch! > first).toBe(true);
+  });
+
+  it("an audit is from the mark under the queue's own epoch, and from the start under any other", async () => {
+    const u = await signUp(h);
+    await got(SHARD, u.userId, 1);
+    await drained(h, 0);
+    const { epoch, mark } = await inDO(stub, (_i, s) => ({
+      epoch: (JSON.parse(String(s.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'session_epoch'`).one().value)) as { epoch: string }).epoch,
+      mark: Number(s.storage.sql.exec(`SELECT MAX("pseq") AS m FROM "_ember_auth_session_sev"`).one().m),
+    }));
+    const audit = (from: number, of: string | null) => h.host.sessionEvents!.audit(env as never, 0, SHARD, from, undefined, of);
+    expect(await audit(mark, epoch)).toEqual({ sent: 0, next: null });
+    expect((await audit(mark, "0".repeat(32))).sent).toBeGreaterThan(0);
+    await drained(h, 0);
+  });
+
+  it("what an earlier instance left in the journal is sent once the object starts, with nothing else to wake it", async () => {
+    const u = await signUp(h);
+    await got(SHARD, u.userId, 1);
+    await drained(h, 0);
+    await inDO(stub, async (_i, s) => {
+      s.storage.sql.exec(`DELETE FROM "session" WHERE "userId" = ?`, u.userId); // around every method that sets the alarm
+      await s.storage.deleteAlarm();
+    });
+    await evictDurableObject(stub);
+    await runInDurableObject(stub, () => {});
+    expect((await got(SHARD, u.userId, 2))[1]!.kind).toBe("delete");
+  });
+
+  it("costs one row on the write, and nothing without a subscription", async () => {
+    const u = await signUp(h);
+    await got(SHARD, u.userId, 1);
+    await drained(h, 0);
+    /** Rows written by a session's create and delete, and by everything until its two events are delivered. */
+    const cost = await inDO(stub, async (i, s) => {
+      const q = s.storage.sql;
+      const write = () => {
+        const now = new Date().toISOString();
+        const id = crypto.randomUUID();
+        const c = q.exec(`INSERT INTO "session" ("id", "userId", "token", "createdAt", "updatedAt", "expiresAt") VALUES (?, ?, ?, ?, ?, ?)`, id, u.userId, id, now, now, now);
+        c.toArray();
+        const d = q.exec(`DELETE FROM "session" WHERE "id" = ?`, id);
+        d.toArray();
+        return c.rowsWritten + d.rowsWritten;
+      };
+      const on = write();
+      const cursors: Array<{ rowsWritten: number }> = [];
+      const real = q.exec;
+      (q as { exec: unknown }).exec = (...a: Parameters<typeof q.exec>) => {
+        const c = real.apply(q, a);
+        cursors.push(c);
+        return c;
+      };
+      try {
+        await i.alarm!();
+      } finally {
+        (q as { exec: unknown }).exec = real;
+      }
+      const drain = cursors.reduce((n, c) => n + c.rowsWritten, 0);
+      const ddl = q.exec(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE '${SESSION_JOURNAL_TABLE}%'`).toArray().map((r) => String(r.sql));
+      for (const t of sessionJournalDropDDL()) q.exec(t);
+      const off = write();
+      for (const t of ddl) q.exec(t);
+      return { on, off, drain };
+    });
+    console.log(`session events cost: ${JSON.stringify(cost)}`);
+    expect(cost.on - cost.off).toBe(2); // the two events' journal rows
+    expect(cost.drain).toBeGreaterThan(0);
+  });
+});

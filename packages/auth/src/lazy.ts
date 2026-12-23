@@ -43,6 +43,8 @@ import { assertPasswordRules, needsPasswordPlan, PASSWORD_RULES, type PasswordRu
 import { authStub, uncountedAuthStub } from "./stub.ts";
 import { AUTH_STOPPED, OWN_ALARM } from "./own-alarm.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, type AppSyncShard } from "./shards/app-sync.ts";
+import { SESSION_EVENTS, sessionEventsHook } from "./session-events.ts";
+import type { SessionSource } from "./session-journal.ts";
 import { apiShard, importPlaceKey, noRouteRedirect, notRoutable, place, queryShard, routeShard, shardOf, withoutRoutingHeaders, withRoutedShard, type AuthRouteOptions, type PlaceKey } from "./routing.ts";
 import { routedFetch, type RouteHost } from "./shards/route.ts";
 import { placeKeyIn, testShardsOf, withShardsOption } from "./shards/flag.ts";
@@ -71,6 +73,8 @@ export type { AuthRefreshStaticSettings } from "./settings.ts";
 export interface EmberAuthLazySettings extends EmberAuthSettings {
   /** From the CLI (`authStaticSettings(config)`); null or absent: the config is loaded to verify. */
   static?: AuthStaticSettings | null;
+  /** From the CLI: the config subscribes to session events (`ember.replicate.events`, #235). */
+  sessionEvents?: boolean;
 }
 
 /** The default export of ember/auth.config.ts, as `import()` gives it. */
@@ -100,6 +104,8 @@ export interface EmberAuthLazy {
   admin: EmberAuth["admin"];
   /** See `EmberAuth.appSync` (#217 c5c): absent at N = 1. */
   appSync?: EmberAuth["appSync"];
+  /** See `EmberAuth.sessionEvents` (#235). */
+  sessionEvents?: EmberAuth["sessionEvents"];
   /** See `EmberAuth.commands` (#235). */
   commands: EmberAuth["commands"];
   /**
@@ -119,7 +125,7 @@ export function emberAuthLazy(
   /** The full implementation (tests inject a counting loader). */
   impl: () => Promise<Pick<typeof import("./worker.ts"), "emberAuth">> = () => import("./worker.ts"),
 ): EmberAuthLazy {
-  const { static: known, ...rest } = settings;
+  const { static: known, sessionEvents, ...rest } = settings;
   if (settings.passwordRules) assertPasswordRules(settings.passwordRules, "emberAuthLazy: passwordRules");
   /** Built-in rules, then the config's (`ember.passwordRules`, carried in the static settings), then the settings'. */
   const rulesOf = (s: AuthStaticSettings): Record<string, PasswordRule> => {
@@ -441,6 +447,10 @@ export function emberAuthLazy(
     [APP_SYNC](): AppSyncShard | undefined {
       return (this.#inner as { [APP_SYNC]?(): AppSyncShard | undefined } | null)?.[APP_SYNC]?.();
     }
+    /** The full class's subscription to session events (#235), for the outbox wrap; undefined before the full class exists. */
+    [SESSION_EVENTS](): SessionSource | undefined {
+      return (this.#inner as { [SESSION_EVENTS]?(): SessionSource | undefined } | null)?.[SESSION_EVENTS]?.();
+    }
     override async alarm(info?: AlarmInvocationInfo, running?: number | null) {
       return (this.inner.alarm as ((info?: AlarmInvocationInfo, running?: number | null) => Promise<void>) | undefined)?.call(this.inner, info, running);
     }
@@ -548,6 +558,7 @@ export function emberAuthLazy(
     status: async (env = getEnv()) => (layout ? withStaticFingerprint(tierStatus(layout, (k) => stubOf(env, k).authStatus()), settings.jwks, () => parseJwksEnv(env.EMBER_AUTH_JWKS)) : stubOf(env).authStatus()),
     jwks: async (env = getEnv()) => (layout ? tierJwks(layout, (k) => stubOf(env, k).getJwks(), ownerShard) : stubOf(env).getJwks()),
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
+    ...(sessionEvents ? { sessionEvents: sessionEventsHook(layout?.n ?? 1, stubOf, ownerShard) } : {}),
     admin: {
       users: ((env: AuthEnv, q?: UserListQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],
       sessions: (env, userId) => stubOf(env, ownerShard(userId)).adminSessions(userId),

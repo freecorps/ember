@@ -1,6 +1,6 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks) and 4 (`ctx.authAdmin`) are built, and so is the app shard's half of slice 5 (5a, session events). contracts.md's "Auth commands", "`ctx.authAdmin`" and "Session events on an app shard" say what they do.
+Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks), 4 (`ctx.authAdmin`) and 5 (session events) are built. contracts.md's "Auth commands", "`ctx.authAdmin`" and "Session events" say what they do.
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
@@ -423,11 +423,24 @@ ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: in
 ### 9.2 Production on H
 
 - **The journal.** A SQLite trigger on `session`, in the same transaction as the write, journals each create and delete, and each update when `kinds` includes `update`. Each journal row holds the row's image: the new row for a create or an update, the old row for a delete, without the token. A deleted session has no current state for the conversion to read, and an updated one may have changed again by then. This is how the replica journal works today, so a write through any path is seen: endpoints, commands, cascades.
-- **Conversion.** The drain converts journal rows into outbox rows in journal order. Per row it computes the target `to(image)`, increments `sev` for (user, target) and writes `_ember_auth_user_sev(userId, target, "session", sev, source, pseq)`, all in one transaction. A user deleted on H gets `userGone` to every target that has a `session` row for it (auth-sharding.md §10.1).
+- **Conversion.** The drain converts journal rows into outbox rows in journal order. Per row it computes the target `to(image)`, increments `sev` for (user, target) and writes `_ember_auth_session_sev(userId, target, sev, pseq)`, all in one transaction. A user deleted on H gets `userGone` to every target that has a row for it (auth-sharding.md §10.1).
 - **Why at conversion.** §10.1 wrote the counter in the event's own transaction. Here that transaction writes only the journal row, and the counter follows at conversion.
   - The journal's order is the commit order, so `sev` is the same, and a restore of H rewinds the journal and the counters together.
   - The reason is that `to` is app code, which a SQLite trigger cannot run.
   - A Better Auth hook could run it, but it would have to cover every write path: endpoints, `deleteMany` cascades, commands. The trigger sees every row by construction.
+- **As built (slice 5b; `packages/auth/src/session-journal.ts`, `packages/runtime/src/auth-session-out.ts`):**
+  - **The image is made in SQL**, by one function for the triggers and for a resync's answer: eight fields by name, so a new column of the table is never in it. The user agent is cut at 512 characters and the address at 64, since a client chooses them. A date that does not parse is 0: a `null` there would make the event unreadable on T.
+  - **An update is journaled only when one of the eight fields changed.** Better Auth's own touch of `updatedAt`, or a rotated token, is no event.
+  - **The user's delete is a trigger too** (`gone`). It runs after the cascade that deletes their sessions, so it is their last journal row.
+  - **The journal has no `AUTOINCREMENT`**, one row less per write. Nothing remembers a journal number past the transaction that takes it.
+  - **`to` throwing, or naming no shard, stops the conversion** for every user of that H, in order, with a durable backoff that a log line and `authStatus().sessionEvents` tell. Passing over the event would lose it for good, and the user's next event would hide that.
+  - **The drain sends the subscriber's current name**, not the one the event was queued under, so a renamed function gets what waited.
+  - **A resync is written behind the user's own journal rows**, converted first in its transaction. The other users' rows stay in the journal: users are not ordered with each other.
+  - **A resync lists at most 500 sessions**, and a delivery carries at most 4 MB of events.
+  - **The two promises 5a needs** (§9.3): an announcement goes only to a target with nothing waiting in the queue, whose rows bring the epoch themselves; and a `deleted` answer is dated the user's deletion, 0 when H no longer knows it.
+  - **A deleted user's numbering stays 37 days**, a week past T's tombstone. The last row to a target is never pruned: the next row's `prev` is read from it.
+  - **Turning the subscription off** drops the triggers and the tables at H's next boot, and marks the lineage as rebuilt. On again, H starts from 1 under a newer epoch.
+  - **Measured on H** (`packages/auth/test/plugins/session-events.test.ts`): one row more per session write that is an event, none without a subscription (no trigger exists). Converting and delivering a session's create and delete together writes 20 rows, in the alarm.
 
 ### 9.3 Delivery and apply on T
 
@@ -443,21 +456,26 @@ ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: in
   - after a restore of T, `sevAudit(target, marks with their epochs)` is answered with one resync per user with a row above the mark, or with **every** user H sent to T when the mark's epoch is not H's current one;
   - a resync applies only above `last`; `_ember_auth_resyncs` records it.
 
-- **As built (slice 5a; `packages/runtime/src/auth-session-inbox.ts`):**
+- **As built on T (slice 5a; `packages/runtime/src/auth-session-inbox.ts`):**
   - A user's turn is one row, `_ember_auth_sev`: `last`, when it is next due, its failures, how long a gap has lasted, when a resync was asked for.
   - **A resync is asked for again** every 10 minutes while none has come. An Auth object that does not take the request backs off alone (at most 10 minutes), one call for up to 500 users.
   - **The event before the resync.** With `last + 1` and a resync both waiting, the event goes first; a resync it catches up with is dropped.
   - **`reason`** is `gap`, or `restore` for the audit and for a new epoch, which is a restore of H or a rebuild of its queue.
   - **A row T cannot read** (an unknown kind, no `sev`) has its user's sessions asked for in its place; one that names no user is logged and passed over. Nothing behind either waits. When the row it cannot read is the answer itself, the user waits the usual 10 minutes before the next request (asking at once would bring the same answer), and `status()` lists them under `unreadable`.
-  - **A lost row is noticed at once** when anything follows it: a row's `prev`, or the `tip` of a delivery without rows, above T's mark names a row T does not hold. T then audits that Auth object from its mark, as after a restore. So a lost last event of a user (a session's end) does not wait for an event that may never come. H sends a `tip` for session events only when nothing waits in its queue for T; slice 5b holds to it. A loss at the very end of the queue is audited twice, as the first audit's own answer follows the lost row too.
+  - **A lost row is noticed as soon as anything follows it from the same H**: a row's `prev`, or the `tip` of a delivery without rows, above T's mark names a row T does not hold. T then audits that Auth object from its mark, as after a restore. On a shard of many users the next event of any of them does it. On a `user:<id>` shard only that user's next event, or a `tip`, can: see "When a `tip` is sent" below. H sends a `tip` for session events only when nothing waits in its queue for T. A loss at the very end of the queue is audited twice, as the first audit's own answer follows the lost row too.
+  - **When a `tip` is sent** (decision 42): with a newer epoch of H, to every target, and at no other time. Nothing is sent to a shard because time passed.
+    - *What can still be lost unseen.* A loss needs T to forget rows it had acknowledged. Two things do that on purpose, and both end in an audit T owes by itself: Ember's restore, and an operator's `ember shards accept` of half-saved data, which asks every H for every user (their profile rows too), as both inboxes and what they applied may be cut. What is left is a storage put back outside Ember, by the platform. Then T learns of it at the next row from that H, or its next epoch; for a user who never has another session event, on a shard of their own, that is never.
+    - *Why not on a timer.* It would wake every idle user's shard and cost H a call for each, for ever: at a million users and one a day, 12 calls per second on H, against a loss nobody has seen. T asking as it wakes costs H a call per active user, on an object whose steady state has none (PLAN D16).
+    - *What idle users cost*: nothing, on either side.
   - **A re-send over entries without their mark** (a half-written delivery, accepted by the operator) replaces them, in profile sync's inbox too.
-  - **A deleted user** is told to the app once: after `userGone`, an answer that says `deleted` again only moves `last`. The tombstone counts 30 days from the event's own time, and is ignored once it is older, pruned or not, so a user imported again under the same id starts over. **So `at` on an answer that says `deleted` is the deletion's time**, not the answer's, and 0 when H no longer knows it: a later date would hide the first events of that new user, whose numbers start at 1 again.
+  - **A deleted user** is told to the app once: after `userGone`, an answer that says `deleted` again only moves `last`. So does one for a user the app never got an event of, which is also what a user is once their tombstone is over. The tombstone counts 30 days from the event's own time, and is ignored once it is older, pruned or not, so a user imported again under the same id starts over. **So `at` on an answer that says `deleted` is the deletion's time**, not the answer's, and 0 when H no longer knows it: a later date would hide the first events of that new user, whose numbers start at 1 again.
   - **A skip** passes the one event the user is stuck on; the ones after it go on. A `userGone`, and a session's `delete`, are skipped only with `--force`: the app would keep the user's data, or go on showing a session that ended.
   - **An app that stops subscribing**: what waited here (IP addresses and user agents included) is deleted at the shard's next alarm, which a waiting entry always has. The marks then belong to no known epoch, so subscribing again, or a rollback, gives every user held a resync.
   - **Retention is the maintenance's**, and an idle shard has none: rows kept 30 days stay longer there, until the shard is written to again. The same holds for profile sync.
   - **A subscriber that kills the shard** (out of memory or CPU time) is contained as a killed job is (#556, partial-writes.md §11), and so is profile sync's `users.sync`, by the same code:
-    - *The sign.* The platform says the alarm turn is a retry, the entry is over 5 s late, or its last failure was a kill. Without one, nothing is written.
+    - *The sign.* The platform says the alarm turn is a retry, the entry was over 5 s late when the turn began, or its last failure was a kill. Without one, nothing is written. Late is counted from the entry's arrival on T: a backlog of an Auth shard that was down is no sign, nor is what the turn itself waited for.
     - *After it*, each entry runs under a marker (one row, `auth_inflight`), made durable with `storage.sync()` before the subscriber runs. The outcome of the entry before it is durable with it.
+    - *A limit.* Under markers an inbox starts no further entry after 5 s, as a turn of job suspects does; the next turn goes on, under markers too. Else many slow healthy entries could reach the CPU limit together, and the last one would be blamed.
     - *The turn that finds a marker* counts the kill as a failed attempt of that entry alone, which backs off. It runs no subscriber, and no job, so the shard's Auth commands, maintenance, file GC and outbox get that turn whole. A turn that finds a job's marker runs no subscriber either. So the platform never sees more than two failed turns in a row, far from the 7 at which it drops the alarm.
     - *An entry is never given up.* A deploy or a restart at the wrong moment costs it one attempt and one backoff.
     - *Rows written per event on T* (measured, `killed-subscribers.test.ts`): 4 at apply (the app's own row, the change log's, the user's, the entry's delete), where the first version of this slice wrote 5; one more, and a `sync()`, only after a sign of a kill.
@@ -494,6 +512,8 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 **Residuals.**
 - A lost inbox entry with no later event for that user is noticed only at the user's next event. The model's E-quiescent exempts it; E-final, which writes one more event per user, shows that the next event closes it.
 - An Auth shard restored, outside Ember, to a point before its first row to T leaves nothing that names T (#396's residual 1). The model exempts that case.
+- After a restore of H, the rows its restored queue still held are sent behind the epoch, so a subscriber may get a resync and then the events before it, in order. What it holds goes back for a moment and ends right.
+- A subscription turned off and on again is told to no app shard that gets no further event: what that one holds stays as it was.
 
 ## 10. Subscription changes (Auth → org shard)
 
@@ -781,7 +801,7 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 | 3 | Tenant checks: classes, `ember.commands` with `orgMemberUsers`, the field filter on every model, Stripe ids system-only, system's credential refusals, the member read at O, `set-active`'s checks | ≈ 1,100 | the acceptance criterion (another org's row refused), a reparent refused, a removed member refused, a session pointed at another org refused, an org's Stripe id refused |
 | 4 | `ctx.authAdmin`: reads by class with the public filter, writes with the job-derived id and the `retry` loop | ≈ 800 | routed reads and writes, a system-only model refused to org authority, no secret in any result, `Unavailable`, the `authAdmin` allowlist entry |
 | 5a | Session events, the app shard: the wire format, the inbox, `_ember_auth_sev` by source, `_ember_auth_resyncs`, timer, `sevResync` and the audit as asked, `userGone`, the lineage reset, `ember auth events skip --kind session`. Inert until 5b: no Auth object sends one, and the tables come with the first delivery | ≈ 1,300 | runtime workerd, over a scripted Auth object: ordering per user, a gap's resync, a restore's audit, a switch, a failing subscriber not holding others, a session deleted after an update, each queue noticing a restore on its own |
-| 5b | Session events, the Auth object: `ember.replicate.events.session`, the journal with the row image, `sev` at conversion, the drain, the answers to `sevResync` and the audit, codegen's warning | ≈ 1,300 | end to end at N = 1 and N = 2; the rows written per session write, with and without a subscriber |
+| 5b | Session events, the Auth object: `ember.replicate.events.session`, the journal with the row image, `sev` at conversion, the drain, the answers to `sevResync` and the audit, codegen's warning | ≈ 1,300 | end to end at N = 1 and N = 2, a random walk over both halves; the rows written per session write, with and without a subscriber |
 | 6 | Subscription `replicate: true`, triggers on `auth:subscription` | ≈ 600 | an org shard's trigger fires on a subscription update (the acceptance criterion) |
 | 7 | The codemod | ≈ 600 | fixtures per pattern of §8 |
 | 8 | The public docs and this note's "as built". contracts.md is not left for here: each slice that ships updates its "Auth commands" section in the same PR | docs | — |
@@ -848,6 +868,13 @@ Made in slice 5, confirmed by the manager:
 36. **Session events in a queue, a mark, an epoch and an inbox of their own** (§9.3), instead of a kind `session` in profile sync's tables. The order per pair, the lineage's rules and the ordering contract are unchanged.
 37. **Slice 5 in two halves** (§15), the app shard's first.
 38. **No order between a user's profile row and their session events** (§9.1), said in the public docs.
+
+Made in slice 5b (§9.2 "As built"), for the review of its PR:
+
+39. **A `to` that fails stops the conversion** of its Auth object instead of passing the event over.
+40. **Client-chosen strings are cut**, unparsable dates are 0, and an update that shows nothing new is no event.
+41. **No event for the sessions that existed before the subscription.** An app that needs them reads them once, with `ctx.authAdmin.session` on a system shard.
+42. **A `tip` goes with a newer epoch only** (§9.3), never on a timer, and an acceptance of half-saved data owes both audits.
 
 ## 17. Open risks
 

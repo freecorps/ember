@@ -50,6 +50,7 @@
     "directoryProtocol": 1,
     "replicasLayout": 1,
     "authShards": 1,
+    "sessionEvents": 1,
     "dueIndexes": 1
   },
   "scripts": {

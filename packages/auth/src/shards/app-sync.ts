@@ -12,7 +12,7 @@
  *   after a restore selects the users with `pseq` above its restored mark (D-90). Pruned with the meta tombstone.
  */
 import { AUTH_MISROUTED, shardOf } from "../routing.ts";
-import type { ColumnSpec, SqlLike, TableSpec } from "../ddl.ts";
+import { dateMsSql, type ColumnSpec, type SqlLike, type TableSpec } from "../ddl.ts";
 import { eachShard } from "./admin.ts";
 
 /** The registered symbol of the Auth class's method answering its `AppSyncShard` (none at N = 1). */
@@ -125,12 +125,9 @@ export interface AppSyncShard {
 
 const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
-/**
- * A column as the hook's argument carries it after `plainUser`: dates as ms (integer arithmetic on the stored ISO text:
- * a `julianday` product is a float and truncates a millisecond away), booleans as JSON, JSON kinds parsed.
- */
+/** A column as the hook's argument carries it after `plainUser`: dates as ms, booleans as JSON, JSON kinds parsed. */
 function value(c: ColumnSpec, col: string): string {
-  if (c.kind === "date") return `(CAST(strftime('%s', ${col}) AS INTEGER) * 1000 + CAST(substr(strftime('%f', ${col}), 4, 3) AS INTEGER))`;
+  if (c.kind === "date") return dateMsSql(col);
   if (c.kind === "boolean") return `CASE WHEN ${col} IS NULL THEN NULL WHEN ${col} THEN json('true') ELSE json('false') END`;
   if (c.kind === "json" || c.kind?.endsWith("[]")) return `CASE WHEN ${col} IS NULL THEN NULL ELSE json(${col}) END`;
   return col;

@@ -6240,7 +6240,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const had = this.hasInbox();
     const answer = this.driver.transaction(() => {
       if (!had) for (const q of INBOX_DDL) this.driver.exec(q);
-      return lineage ? inboxRecord(this.driver, source, rows, lineage) : inboxRecord(this.driver, source, rows);
+      return lineage ? inboxRecord(this.driver, source, rows, lineage, Date.now()) : inboxRecord(this.driver, source, rows, undefined, Date.now());
     });
     this.inboxTables = true;
     this.nextInboxAt = undefined;
@@ -6272,11 +6272,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * In a restore's applied transaction: the audit is owed to every Auth shard, from the marks recorded with the bookmark
+   * In a restore's applied transaction (or an acceptance's: from 0): the audit is owed to every Auth shard, from the marks recorded with the bookmark
    * restored (never the marks held now: a delivery since the restart may have raised them, B2), merged with an audit
    * the restored state still owes (m1).
    */
-  private oweInboxAudit(info: RestoreFinishInfo): void {
+  private oweInboxAudit(info: Pick<RestoreFinishInfo, "rows" | "bookmark">): void {
     const n = this.cfg.auth?.appSync?.shards;
     if (n) this.setMeta(PROFILE_AUDIT, JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.auditOwed(PROFILE_AUDIT), crypto.randomUUID())));
     const m = this.cfg.auth?.sessionEvents?.shards;
@@ -6298,7 +6298,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const sync = this.cfg.auth!.appSync!;
       // #396: a page of a lineage sweep (the users held from an Auth shard whose outbox has a newer epoch), each its own
       // transaction; the rows it writes are reconciled below with the other due users.
-      if (inboxSweeping(this.driver)) this.driver.transaction(() => inboxSweep(this.driver, SWEEP_PAGE, sync.home));
+      if (inboxSweeping(this.driver)) this.driver.transaction(() => inboxSweep(this.driver, SWEEP_PAGE, sync.home, Date.now()));
       const due = inboxDueUsers(this.driver, Date.now(), MAX_JOBS_PER_ALARM);
       if (!due.length) return;
       if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) {
@@ -6314,7 +6314,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its id's tag), never
       // applied blindly: their homes are read together after (#396: `rows`, one call per home), then each is picked again.
       const late: InboxRow[] = [];
+      const from = Date.now();
       for (const userId of due) {
+        if (this.inboxCut(from)) break;
         const row = await this.applyInboxUser(userId);
         if (row) late.push(row);
       }
@@ -6408,8 +6410,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const p = this.driver.transaction(() => (before?.(), inboxPick(this.driver, userId, Date.now())));
       if (!p) return null;
       if (p.late) return p.row;
-      const { key, at } = p.row.args;
-      if (key === marked || !this.inboxCareful(Math.max(p.row.nextAt, at), p.row.error)) return this.applyInboxRow(p.row), null;
+      const { key } = p.row.args;
+      if (key === marked || !this.inboxCareful(p.row.nextAt, p.row.error)) return this.applyInboxRow(p.row), null;
       marked = key;
       await this.markSubscriber({ lane: "profile", userId, source: p.row.source, key });
     }
@@ -6430,8 +6432,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * The turn that finds a marker (`recordSubscriberKill`) runs no subscriber: the shard's other work gets that turn whole.
    * Nothing is written while there is no sign.
    */
-  private async authEventsTurn(retry: boolean): Promise<void> {
+  private async authEventsTurn(retry: boolean, started = Date.now()): Promise<void> {
     this.inboxMarking = retry || this.inboxSuspect;
+    this.inboxTurnAt = started;
     const marks = this.inboxMarks;
     if (this.cfg.auth?.appSync) await this.authInboxTurn();
     if (this.cfg.auth?.sessionEvents) await this.authSessionsTurn();
@@ -6444,10 +6447,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
   /** Markers written by this instance. */
   private inboxMarks = 0;
+  /** When this alarm turn began. */
+  private inboxTurnAt = 0;
 
-  /** Whether an entry due since `since` runs under a marker: a sign of a kill, its own lateness or last failure included. */
+  /**
+   * Whether an entry due since `since` runs under a marker: a sign of a kill, its own lateness or last failure included. Late
+   * is counted to the turn's start: what this turn waited for (an audit's call, the entries before) is no sign.
+   */
   private inboxCareful(since: number, error: string | null): boolean {
-    return this.inboxMarking || Date.now() - since > LATE_JOB_MS || subscriberKilled(error);
+    return this.inboxMarking || this.inboxTurnAt - since > LATE_JOB_MS || subscriberKilled(error);
+  }
+
+  /**
+   * Whether an inbox that began at `from` starts no further entry: each under a marker is there because one may be close to
+   * the shard's limits, and many slow ones would reach them together, with the last one blamed (as a job suspect's turn).
+   * What it leaves is late in the next turn, and so runs under markers too.
+   */
+  private inboxCut(from: number): boolean {
+    return this.inboxMarking && Date.now() - from > SUSPECTS_TURN_MS;
   }
 
   private async markSubscriber(m: SubscriberMark): Promise<void> {
@@ -6614,13 +6631,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.stuckWarned = 0;
       const asks = new Map<number, Array<{ userId: string; reason: ResyncReason }>>();
       let room = MAX_JOBS_PER_ALARM;
+      const from = Date.now();
       for (const { userId, source, at } of due) {
+        if (this.inboxCut(from)) break;
         // A user's events in a row while they apply; one that fails has backed off, and what is left past `room` is still due.
         for (let marked: string | null = null; room > 0; ) {
           const t = this.driver.transaction(() => sessionPick(this.driver, userId, source, now));
           if (t && "ask" in t) asks.set(source, [...(asks.get(source) ?? []), { userId, reason: t.ask }]);
           if (!t || "ask" in t) break;
           const { key } = t.apply.args;
+          if (key !== marked && this.inboxCut(from)) break;
           if (key !== marked && this.inboxCareful(at, t.apply.state.error)) {
             // Picked again after the wait: a delivery, or a skip, may have changed what comes next.
             marked = key;
@@ -7116,7 +7136,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (marked) await this.ctx.storage.sync();
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       if (this.due.active) await this.dueTurn(gateFailed);
-      if (kind === "normal") await this.authEventsTurn(retry);
+      if (kind === "normal") await this.authEventsTurn(retry, started);
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
       // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
       if (this.hasAuthCommands()) commands = this.authCommandsTurn();
@@ -8908,6 +8928,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
                 if (kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(shard))) this.setMeta(BCAST_PENDING, "resync");
                 if (this.otherSources().length) this.setMeta(COPIES_OWED, "1");
               }
+              // So is what Better Auth's inboxes hold and applied (#235): every user is asked for, their sessions in full.
+              if (this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length) sessionForget(this.driver);
+              this.oweInboxAudit({ rows: [], bookmark: "" });
               this.writeAlarm(Date.now() + 1_000);
             },
           },

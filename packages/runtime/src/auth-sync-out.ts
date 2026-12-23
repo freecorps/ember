@@ -143,16 +143,45 @@ function acknowledged(rows: ReadonlyArray<Record<string, unknown>>, answer: Send
   return { ack: answer.mark };
 }
 
+/**
+ * One of the Auth DO's queues to app shards: profile sync's here, session events' in `auth-session-out.ts` (#235). Each has
+ * its own numbering, so its own lineage.
+ */
+export interface OutQueue {
+  /** What a log line calls it. */
+  label: string;
+  /** Its rows (`outboxDDL`). */
+  table: string;
+  /** The last row per user and target: the targets an announcement tells, and each one's tip. */
+  sev: string;
+  /** The rows of `sev` that are this queue's, from Auth shard `source`. */
+  mine(source: number): string;
+  /** An announcement's `tip` says that every row up to it was taken: a target with rows waiting here gets none (`sessionBehind`). */
+  exactTip?: true;
+}
+export const PROFILE_QUEUE: OutQueue = { label: "profile sync", table: "_ember_outbox", sev: "_ember_auth_user_sev", mine: (source) => `AND "source" = ${Number(source)} AND "kind" = 'profile'` };
+
+/** The first of `rows` that fit in `max` bytes of arguments, at least one: an RPC and its transaction stay bounded. */
+function within(rows: Record<string, unknown>[], max: number): Record<string, unknown>[] {
+  let bytes = 0;
+  const n = rows.findIndex((r) => (bytes += String(r.args).length) > max);
+  return n === -1 ? rows : rows.slice(0, Math.max(1, n));
+}
+
 /** One delivery pass, every due target at once; answers when the next one is due (null: nothing queued). */
-export async function drainTargets(o: {
+export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   sql: StorageSql;
+  /** Default: profile sync's. */
+  queue?: OutQueue;
+  /** Characters of arguments per delivery (a session's resync is a list). Default: `batch` alone bounds it. */
+  maxBytes?: number;
   tx: (fn: () => void) => void;
   now: () => number;
   batch: number;
   delay: (attempts: number) => number;
   /** Warned once, when a target's head has failed this many times (it is never parked). */
   warnAfter: number;
-  send: (target: string, rows: InboxDelivery[], lineage?: InboxLineage) => Promise<SendAnswer>;
+  send: (target: string, rows: Array<{ pseq: number; fn: string; args: A }>, lineage?: InboxLineage) => Promise<SendAnswer>;
   /**
    * A send slower than this counts as a failed attempt (review A m5): a slow target backs off like a failing one and
    * never holds the pass, so the others' next pass, past their own acknowledgement. Its late answer is not waited for (a
@@ -169,17 +198,18 @@ export async function drainTargets(o: {
   /** #396: told when an answer proves the lineage over (nothing of that send is deleted; the caller mints and sends again). */
   onEnd?: (end: LineageEnd) => void;
 }): Promise<number | null> {
-  const { sql } = o;
-  const headsSql = `SELECT o."shard", o."seq", o."attempts", o."next_at" FROM _ember_outbox o WHERE o."seq" = (SELECT MIN("seq") FROM _ember_outbox WHERE "shard" = o."shard")`;
+  const { sql, queue = PROFILE_QUEUE } = o;
+  const { table } = queue;
+  const headsSql = `SELECT o."shard", o."seq", o."attempts", o."next_at" FROM ${table} o WHERE o."seq" = (SELECT MIN("seq") FROM ${table} WHERE "shard" = o."shard")`;
   const now = o.now();
   const due = sql.exec(headsSql).toArray().filter((h) => Number(h.next_at) <= now);
   await Promise.all(
     due.map(async (h) => {
       const target = String(h.shard);
-      const rows = sql.exec(`SELECT seq, fn, args FROM _ember_outbox WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray();
+      const rows = within(sql.exec(`SELECT seq, fn, args FROM ${table} WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray(), o.maxBytes ?? Infinity);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const deliveries = rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SyncRowArgs }));
+        const deliveries = rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as A }));
         const sent = o.lineage === undefined ? o.send(target, deliveries) : o.send(target, deliveries, o.lineage);
         const answer = o.timeoutMs === undefined ? await sent : await Promise.race([sent, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
         const a = acknowledged(rows, answer);
@@ -190,15 +220,15 @@ export async function drainTargets(o: {
         const ack = a.ack;
         if (o.counts) o.counts.delivered += rows.filter((r) => Number(r.seq) <= ack).length;
         o.tx(() => {
-          sql.exec(`DELETE FROM _ember_outbox WHERE shard = ? AND seq <= ?`, target, ack);
-          sql.exec(`UPDATE _ember_outbox SET attempts = 0, next_at = 0, last_error = NULL WHERE seq = (SELECT MIN(seq) FROM _ember_outbox WHERE shard = ?)`, target);
+          sql.exec(`DELETE FROM ${table} WHERE shard = ? AND seq <= ?`, target, ack);
+          sql.exec(`UPDATE ${table} SET attempts = 0, next_at = 0, last_error = NULL WHERE seq = (SELECT MIN(seq) FROM ${table} WHERE shard = ?) AND (attempts > 0 OR next_at > 0)`, target);
         });
       } catch (e) {
         if (o.counts) o.counts.failed++;
         const err = e instanceof Error ? e.message : String(e);
         const attempts = Number(h.attempts) + 1;
-        if (attempts === o.warnAfter) console.warn(`ember: auth profile sync to ${target} has failed ${attempts} times (retried, never parked): ${err}`);
-        o.tx(() => sql.exec(`UPDATE _ember_outbox SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, o.now() + o.delay(attempts), err.slice(0, 500), h.seq));
+        if (attempts === o.warnAfter) console.warn(`ember: auth ${queue.label} to ${target} has failed ${attempts} times (retried, never parked): ${err}`);
+        o.tx(() => sql.exec(`UPDATE ${table} SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, o.now() + o.delay(attempts), err.slice(0, 500), h.seq));
       } finally {
         // Undefined: no timeout was asked for (or the send threw before one started), so there is no timer to clear.
         if (timer !== undefined) clearTimeout(timer);
@@ -224,11 +254,13 @@ export const ANNOUNCE_PAGE = 50;
  */
 export async function announceLineage(o: {
   sql: StorageSql;
+  /** Default: profile sync's. */
+  queue?: OutQueue;
   /** This Auth shard: each target is told its last row from here (`tip`). */
   source: number;
   after: string;
   lineage: InboxLineage;
-  send: (target: string, rows: InboxDelivery[], lineage: InboxLineage) => Promise<SendAnswer>;
+  send: (target: string, rows: [], lineage: InboxLineage) => Promise<SendAnswer>;
   timeoutMs: number;
   onEnd?: (end: LineageEnd) => void;
   limit?: number;
@@ -236,12 +268,13 @@ export async function announceLineage(o: {
   only?: string[];
 }): Promise<{ after: string | null; failed: string[] }> {
   const limit = o.limit ?? ANNOUNCE_PAGE;
+  const { label, table, sev, mine, exactTip } = o.queue ?? PROFILE_QUEUE;
   const failed: string[] = [];
-  // No table yet (no profile row ever recorded here): no app shard to tell.
-  if (!o.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_ember_auth_user_sev'`).toArray().length) return { after: null, failed };
+  // No table yet (no row ever recorded here): no app shard to tell.
+  if (!o.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${sev}'`).toArray().length) return { after: null, failed };
   const targets: string[] = o.only ? [...o.only] : [];
   for (let after = o.after; !o.only && targets.length < limit; ) {
-    const t = o.sql.exec(`SELECT MIN("target") AS "t" FROM "_ember_auth_user_sev" WHERE "target" > ?`, after).toArray()[0]?.t;
+    const t = o.sql.exec(`SELECT MIN("target") AS "t" FROM "${sev}" WHERE "target" > ?`, after).toArray()[0]?.t;
     if (t === null || t === undefined) break;
     targets.push((after = String(t)));
   }
@@ -249,12 +282,14 @@ export async function announceLineage(o: {
     targets.map(async (target) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const tip = Number(o.sql.exec(`SELECT MAX("pseq") AS p FROM "_ember_auth_user_sev" WHERE "target" = ? AND "source" = ? AND "kind" = 'profile'`, target, o.source).toArray()[0]?.p ?? 0);
+        // Its rows waiting here bring it the epoch themselves; a `tip` above them would read as rows it lost.
+        if (exactTip && o.sql.exec(`SELECT 1 FROM ${table} WHERE "shard" = ? LIMIT 1`, target).toArray().length) return;
+        const tip = Number(o.sql.exec(`SELECT MAX("pseq") AS p FROM "${sev}" WHERE "target" = ? ${mine(o.source)}`, target).toArray()[0]?.p ?? 0);
         const answer = await Promise.race([o.send(target, [], { ...o.lineage, tip }), new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
         if (typeof answer === "object" && "refused" in answer) o.onEnd?.(answer.refused === "rewound" ? { why: "self-check" } : { why: "refused", above: answer.epoch });
       } catch (e) {
         failed.push(target);
-        console.warn(`ember: auth profile sync: announcing lineage ${o.lineage.epoch} to ${target} failed (retried with a backoff): ${e instanceof Error ? e.message : String(e)}`);
+        console.warn(`ember: auth ${label}: announcing lineage ${o.lineage.epoch} to ${target} failed (retried with a backoff): ${e instanceof Error ? e.message : String(e)}`);
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
