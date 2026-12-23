@@ -656,22 +656,30 @@ describe("#396: an Auth shard's outbox numbering or uver going backwards (N = 2)
     // The app shard down for the announcement: every change of its mark aborts.
     await sql(shard, `CREATE TRIGGER "down" BEFORE UPDATE ON "_ember_auth_inbox_hw" BEGIN SELECT RAISE(ABORT, 'down'); END`);
     await pitr(a, point);
-    const owed = () => inDO(a, (_i, st) => st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_announce'`).toArray().map((r) => JSON.parse(String(r.value)) as { epoch: string; after: string | null; retry?: Record<string, { tries: number; at: number }> })[0] ?? null);
-    await inDO(a, (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
+    type Owed = { epoch: string; after: string | null; retry?: Record<string, { tries: number; at: number }> } | null;
+    const owedIn = (st: DurableObjectState) => (st.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = 'outbox_announce'`).toArray().map((r) => JSON.parse(String(r.value)))[0] ?? null) as Owed;
+    // One turn, and what is owed before and after it, read in the same call: the shard's own alarm tries again 20 ms after a
+    // failed try, so a read in a later call may already see one more.
+    const turn = (due: boolean) =>
+      inDO(a, async (i, st) => {
+        if (due) st.storage.sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.retry."${shard}".at', 0) WHERE key = 'outbox_announce'`);
+        const before = owedIn(st);
+        await (i as unknown as { alarm(): Promise<void> }).alarm();
+        return { before, after: owedIn(st), alarm: await st.storage.getAlarm() };
+      });
+    const first = await turn(false);
     const e2 = (await lineageOf(a))!.epoch;
     expect(e2 > e1).toBe(true);
     expect(await heldEpoch(shard)).toBe(e1);
-    expect(await owed()).toEqual({ epoch: e2, after: null, retry: { [shard]: { tries: 1, at: expect.any(Number) } } });
+    expect(first.after).toEqual({ epoch: e2, after: null, retry: { [shard]: { tries: 1, at: expect.any(Number) } } });
     // Still down at the next try: one more, the backoff doubled; then it answers.
-    await inDO(a, (_i, st) => st.storage.sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.retry."${shard}".at', 0) WHERE key = 'outbox_announce'`));
-    await inDO(a, (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
-    expect((await owed())?.retry?.[shard]?.tries).toBe(2);
-    expect(await inDO(a, (_i, st) => st.storage.getAlarm())).not.toBeNull();
+    const again = await turn(true);
+    expect(again.after?.retry?.[shard]?.tries).toBe(again.before!.retry![shard]!.tries + 1);
+    expect(again.alarm).not.toBeNull();
     await sql(shard, `DROP TRIGGER "down"`);
-    await inDO(a, (_i, st) => st.storage.sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.retry."${shard}".at', 0) WHERE key = 'outbox_announce'`));
-    await inDO(a, (i) => (i as unknown as { alarm(): Promise<void> }).alarm());
+    await turn(true);
+    await until(() => inDO(a, (_i, st) => owedIn(st)), (x) => x === null);
     expect(await heldEpoch(shard)).toBe(e2);
-    expect(await owed()).toBeNull();
     expect((await lineageOf(a))!.epoch).toBe(e2);
   });
 
