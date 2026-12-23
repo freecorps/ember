@@ -37,7 +37,9 @@ export const progress = query({ args: { workId: v.string() }, handler: (ctx, a) 
   items run in parallel through the actions Queue (`ember.json` `resources.actions`); without it the shard runs action
   jobs one at a time in its alarm, so the cap holds but a pool never runs more than one action at once.
 - `onComplete` (a mutation) runs exactly once per item, in the transaction that records the result. If it throws,
-  its writes are undone, the error is stored on the item (`onCompleteError`) and the item still finishes.
+  its writes are undone, the error is stored on the item (`onCompleteError`) and the item still finishes. When the
+  item's job failed for good, or `cancelAll` had more than 200 items to cancel, it runs right after, in a job of its
+  own.
 - `status(ctx, id)`: `{ state: "pending", position }`, `{ state: "running", attempt, retryAt?, lastError? }` or
   `{ state: "finished", result }`; null once unknown. `stats(ctx)`: pending, running, finished by outcome, totals.
 - `cancel(ctx, id)`, `cancelAll(ctx)`: `onComplete` gets `{ kind: "canceled" }`.
@@ -58,7 +60,9 @@ export const progress = query({ args: { workId: v.string() }, handler: (ctx, a) 
   keeps its slot while it waits for a retry.
 - **Mutations** run exactly once: the work, its result and `onComplete` commit together. They are not retried
   unless the item asks (`retry` on the item); a failing one is rolled back and reported as `failed`.
-- A running item whose job is gone (it failed in the scheduler, ended without reporting, or vanished) is reclaimed by
+- A run job that the scheduler gives up on (its attempts used up by errors, or by kills when the work or `onComplete`
+  always exceeds a CPU or memory limit) counts as a failed attempt of its item at once.
+- A running item whose job is gone (it ended without reporting, or vanished) is reclaimed by
   the pool's periodic check (`reclaimIntervalMs`, default 5 min; a crashed run comes back sooner through its 15-minute
   scheduler lease): the attempt counts as failed, so the slot is never lost. The check is a scheduled job that runs
   only while the pool has running items. An idle pool keeps one job, for the retention GC of its oldest result, on a

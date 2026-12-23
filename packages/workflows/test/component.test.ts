@@ -279,6 +279,13 @@ function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name:
     resetCounters: () => Object.assign(counters, { rowsRead: 0, rowsWritten: 0, scheduled: {}, calls: {} }),
     jobs: () => jobs,
     pushJob: (j: Job) => jobs.push(j),
+    /** Takes the first job of `fn` out of the queue. */
+    takeJob: (fn: string): Job => {
+      const job = jobs.find((j) => j.fn === fn);
+      if (!job) throw new Error(`no job of ${fn}: ${jobs.map((j) => j.fn).join(", ")}`);
+      jobs = jobs.filter((j) => j !== job);
+      return job;
+    },
     /** Runs an action job's handler now, outside `tick` (to overlap two deliveries of one job). */
     runJob: (j: Job) => runAction(j.fn, j.args),
     mutate,
@@ -945,6 +952,76 @@ describe("workflows component", () => {
     await h2.tick();
     expect(h2.status(f)).toBeNull();
   });
+
+  /** Runs what is due but `fn`'s job, which fails for good: the component is told as the runtime tells it (`jobFailed`). */
+  const giveUp = (h: ReturnType<typeof harness>, fn: string, error = "JobKilled: x") => {
+    const job = h.takeJob(`@workflows/${fn}`);
+    h.mutate("@workflows/lib:jobFailed", { jobId: job.id, fn, args: job.args, error });
+  };
+
+  test("jobFailed: lib:runAction was one attempt of its step; the last one fails the step", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "remoteOnly" }) as string;
+    await h.tick(1);
+    giveUp(h, "lib:runAction");
+    expect(h.status(id)).toMatchObject({ status: "running", current: { attempts: 1 } });
+    h.advance(10);
+    giveUp(h, "lib:runAction");
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "failed", error: expect.stringContaining("JobKilled: x") });
+    expect(h.finished()).toHaveLength(1);
+    expect(h.jobs()).toEqual([]);
+  });
+
+  test("jobFailed: one step of a parallel batch: its siblings settle, and the last one drives on", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "fanOut", args: { n: 2 } }) as string;
+    await h.tick(1);
+    giveUp(h, "lib:runAction");
+    expect(h.status(id)).toMatchObject({ status: "running" });
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "failed", error: expect.stringContaining("JobKilled: x") });
+    expect(h.jobs()).toEqual([]);
+  });
+
+  test("jobFailed: lib:wake fails its step", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "waitOnly" }) as string;
+    await h.tick(1);
+    giveUp(h, "lib:wake");
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "failed", error: expect.stringContaining("JobKilled: x") });
+  });
+
+  test("jobFailed: lib:drive ends the workflow, with onComplete in a job of its own; a stale notice does nothing", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "mixed" }) as string;
+    const first = h.jobs()[0]!;
+    await h.tick(1); // up to the sleep
+    h.mutate("@workflows/lib:jobFailed", { jobId: first.id, fn: "lib:drive", args: first.args, error: "late" });
+    expect(h.status(id)).toMatchObject({ status: "running", stepCount: 3 });
+    h.advance(1000);
+    await h.tick(1); // the wake
+    giveUp(h, "lib:drive");
+    expect(h.status(id)).toMatchObject({ status: "failed", error: "JobKilled: x" });
+    expect(h.finished()).toEqual([]);
+    await h.tick();
+    expect(h.finished()).toEqual([{ outcome: { kind: "failed", error: "JobKilled: x" }, context: { flow: "mixed" } }]);
+  });
+
+  for (const [when, status] of [["before", { status: "failed", error: "JobKilled: x" }], ["after", { status: "completed" }]] as const) {
+    test(`jobFailed: a lib:runAction that dies in its inline run, ${when} the commit that schedules the next step: the workflow ${status.status}`, async () => {
+      const h = harness({ app: appWith(100), failMutation: (name, n) => (name === "@workflows/lib:advance" && n === 2 ? when : undefined) });
+      const id = h.mutate("api:start", { flow: "actions", args: { n: 2 } }) as string;
+      await h.tick(1);
+      const job = h.takeJob("@workflows/lib:runAction");
+      await expect(h.runJob(job)).rejects.toThrow(/injected/);
+      h.mutate("@workflows/lib:jobFailed", { jobId: job.id, fn: "lib:runAction", args: job.args, error: "JobKilled: x" });
+      await h.tick();
+      expect(h.status(id)).toMatchObject(status);
+      expect(h.finished()).toHaveLength(1);
+    });
+  }
 
   test("the app cannot reach the component's internal loop functions", () => {
     const h = harness();

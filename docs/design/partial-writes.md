@@ -614,12 +614,9 @@ alternating turns are what make it common, for a shard with a job that kills. A 
 - **The job:** state `failed`, `JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)`. The platform does not say which.
 - **`ctx.scheduler`:** the same `maxAttempts` and backoff as an error. `ctx.scheduler.get` shows it, and leased due rows are released.
 - **A cron:** each run is a job of its own. The failed one does not stop the next.
-- **Workpool:** hears at its next tick (5 minutes by default), and that tick runs `onComplete` in its own transaction. If `onComplete` is
-  what kills, the tick dies too.
-- **Workflows never hear:** if `lib:drive`, `lib:runAction` or `lib:wake` fails for good, by a kill or by an ordinary error, the workflow stays `running`.
-
-The last two are older than this change and are #549: a component names one internal mutation (`jobFailed`), which the transaction that
-fails a job schedules.
+- **A component** names one internal mutation (`jobFailed`, #549), which the transaction that fails one of its jobs schedules. The workpool
+  settles the item, and a workflow gets a failed step or ends as `failed`. `onComplete` then runs in a job of its own: if it is what
+  kills, only that job fails.
 
 ### 11.6 Cost
 

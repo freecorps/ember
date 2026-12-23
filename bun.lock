@@ -694,6 +694,7 @@
         "@freecorps/ember-auth": "workspace:*",
         "@freecorps/ember-rate-limit": "workspace:*",
         "@freecorps/ember-workflows": "workspace:*",
+        "@freecorps/ember-workpool": "workspace:*",
         "wrangler": "^4.157.0",
       },
     },

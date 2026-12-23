@@ -20,6 +20,7 @@ import {
   externalIndexes,
   FILES_DDL,
   FileStore,
+  jobFailedNotice,
   makeId,
   matchesFilter,
   outboxAck,
@@ -5546,8 +5547,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         : this.driver.exec("UPDATE _jobs SET attempts = ?, state = ?, run_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'dispatched' AND updated_at = ? RETURNING id", ...args, dispatchedAt);
     if (dispatchedAt === undefined || r.rows.length) {
       this.jobChanged(job.job_id as string | null);
-      if (final) this.due.jobEnded(job.job_id as string | null, now);
+      if (final) {
+        this.due.jobEnded(job.job_id as string | null, now);
+        this.tellJobFailed(job.id as number, args[3]);
+      }
     }
+  }
+
+  /** The component a failed job belongs to is told, in the transaction that failed it (`defineComponent({ jobFailed })`, #549). */
+  private tellJobFailed(row: number, error: string): void {
+    if (!this.cfg.jobFailed?.size) return;
+    const job = this.driver.exec("SELECT job_id, fn, args FROM _jobs WHERE id = ?", row).rows[0]!;
+    const notice = jobFailedNotice(this.cfg.jobFailed, { jobId: (job.job_id as string | null) ?? `#${row}`, fn: job.fn as string, error }, () => parse(job.args as string));
+    if (notice) this.insertJob(notice);
   }
 
   /**

@@ -15,6 +15,7 @@ import {
   httpAction,
   httpRouter,
   internalMutationGeneric as internalMutation,
+  jobFailedArgs,
   moduleEnv,
   mutationGeneric as mutation,
   queryGeneric as query,
@@ -695,5 +696,29 @@ describe("syncValue in actions", () => {
     process.off("unhandledRejection", seen);
     expect(unhandled).toEqual([]);
     expect(await t.run((ctx) => ctx.db.query("books").collect())).toEqual([]);
+  });
+});
+
+describe("defineComponent({ jobFailed })", () => {
+  it("the component is told of its failed job, as in production", async () => {
+    const c = componentBuilders<typeof schema, undefined>();
+    const schema = defineSchema({ tables: { heard: defineTable({ fn: v.string(), args: v.any(), error: v.string() }) } });
+    const lib = {
+      put: c.mutation({ args: {}, handler: (ctx) => ctx.scheduler.runAfter(0, "lib:work", { n: 1 }) }),
+      work: c.internalMutation({
+        args: { n: v.number() },
+        handler: () => {
+          throw new Error("no luck");
+        },
+      }),
+      heard: c.internalMutation({ args: jobFailedArgs, handler: (ctx, { fn, args, error }) => ctx.db.insert("heard", { fn, args, error }) }),
+      all: c.query({ args: {}, handler: (ctx) => ctx.db.query("heard").collect() }),
+    };
+    using t = emberTest({ schema: defineSchema({ tables: {} }), modules: {}, app: defineApp().use(defineComponent({ name: "box", schema, functions: { lib }, jobFailed: "lib:heard" })) });
+    const call = (kind: "runMutation" | "runQuery", fn: string) => t.run((ctx) => (ctx as unknown as Record<string, (ref: unknown, a: unknown) => unknown>)[kind]!(unsafeRef(fn), {}));
+    await call("runMutation", "@box/lib:put");
+    await expect(t.finishScheduled()).rejects.toThrow("no luck");
+    await t.finishScheduled();
+    expect(await call("runQuery", "@box/lib:all")).toMatchObject([{ fn: "lib:work", args: { n: 1 }, error: expect.stringContaining("no luck") }]);
   });
 });
