@@ -1,6 +1,6 @@
 // `defineComponent({ jobFailed })` (#549): a component is told when one of its scheduled jobs fails for good. A kill is a
 // real one, `ctx.abort()` inside the handler, which local workerd's own alarms then retry.
-import { runInDurableObject } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { anyComponents, componentBuilders, defineApp, defineComponent, defineSchema, defineTable, internalAction, internalMutation, jobFailedArgs, mutation, query, unsafeRef, v } from "@freecorps/ember-server";
 import { WorkflowManager, workflows, type WorkflowStep } from "@freecorps/ember-workflows";
@@ -71,6 +71,20 @@ const make = (name: string, jobFailed: boolean) =>
 const flow = new WorkflowManager(anyComponents.workflows);
 const pool = new Workpool(anyComponents.workpool, { maxParallelism: 1 });
 const forgetful = new Workpool(anyComponents.workpool, { maxParallelism: 1, retentionMs: 0 });
+/** Workflows wait here, in their handler, until the test lets them go. */
+const gates = new Map<string, { open: () => void; opened: Promise<void> }>();
+const gate = (s: string) => {
+  if (!gates.has(s)) {
+    let open = () => {};
+    const opened = new Promise<void>((ok) => (open = ok));
+    gates.set(s, { open, opened });
+  }
+  return gates.get(s)!;
+};
+const hold = (s: string) => {
+  called(s, "hold");
+  return gate(s).opened;
+};
 const ref = (name: string) => unsafeRef<"mutation">(name) as never;
 /** `ctx`, for calls by names that the types do not know. */
 type Loose = { runMutation(fn: unknown, args: unknown): unknown; runQuery(fn: unknown, args: unknown): unknown; scheduler: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
@@ -84,6 +98,8 @@ const complete = (ctx: unknown, c: Context, result: unknown) => {
 };
 /** Over the 1 MiB a stored value may have: the mutation that records it always throws. */
 const TOO_BIG = 3_000_000;
+/** The workflows that take their shard's name. */
+const WITH_S = new Set(["fan", "again", "event", "dies"]);
 const functions = {
   flows: {
     tooBig: flow.define({ handler: async () => "x".repeat(TOO_BIG) }),
@@ -98,12 +114,55 @@ const functions = {
       },
     }),
     quick: flow.define({ handler: async () => "ok" }),
+    fan: flow.define({
+      args: { s: v.string() },
+      handler: async (step: WorkflowStep, { s }) => {
+        await Promise.all([step.runAction("app:rest", { ms: 0 }), step.runAction("app:rest", { ms: 300 })]);
+        await step.runMutation("app:mark", { s });
+        await hold(s);
+        return "ok";
+      },
+    }),
+    again: flow.define({
+      args: { s: v.string() },
+      handler: async (step: WorkflowStep, { s }) => step.runAction("app:second", { s }, { retry: { maxAttempts: 2, initialBackoffMs: 2_000 } }),
+    }),
+    event: flow.define({
+      args: { s: v.string() },
+      handler: async (step: WorkflowStep, { s }) => {
+        await step.waitForEvent("go", { timeoutMs: 3_600_000 });
+        await step.runMutation("app:mark", { s });
+        await hold(s);
+        return "ok";
+      },
+    }),
+    dies: flow.define({
+      args: { s: v.string() },
+      handler: async (step: WorkflowStep, { s }) => {
+        await step.runAction("app:rest", { ms: 0 });
+        await step.runMutation("app:mark", { s });
+        await step.runMutation("app:die", { s });
+      },
+    }),
   },
   app: {
+    rest: internalAction({ args: { ms: v.number() }, handler: async (_ctx, a) => sleep(a.ms) }),
+    second: internalAction({
+      args: { s: v.string() },
+      handler: async (_ctx, a) => {
+        called(a.s, "second");
+        if (count(a.s, "second") === 1) throw new Error("the first attempt");
+        return "ok";
+      },
+    }),
+    mark: internalMutation({ args: { s: v.string() }, handler: () => null }),
+    die: internalMutation({ args: { s: v.string() }, handler: (_ctx, a) => kill(a.s) }),
+    go: mutation({ args: { id: v.string() }, handler: (ctx, a) => flow.sendEvent(ctx as never, a.id as never, "go" as never, null as never) }),
+    heardBy: query({ args: { fns: v.array(v.string()) }, handler: (ctx, a) => a.fns.map((fn) => loose(ctx).runQuery(unsafeRef(fn), {})) }),
     big: internalAction({ args: {}, handler: async () => "x".repeat(TOO_BIG) }),
     start: mutation({
       args: { flow: v.string(), contexts: v.array(context) },
-      handler: (ctx, a) => a.contexts.map((c) => flow.start(ctx as never, unsafeRef<"action">(`flows:${a.flow}`) as never, {} as never, { onComplete: ref("app:flowDone"), context: c } as never)),
+      handler: (ctx, a) => a.contexts.map((c) => flow.start(ctx as never, unsafeRef<"action">(`flows:${a.flow}`) as never, (WITH_S.has(a.flow) ? { s: c.s } : {}) as never, { onComplete: ref("app:flowDone"), context: c } as never)),
     }),
     flowDone: internalMutation({ args: { workflowId: v.string(), outcome: v.any(), context }, handler: (ctx, a) => complete(ctx, a.context, a.outcome) }),
     item: internalMutation({
@@ -129,7 +188,6 @@ const functions = {
         complete(ctx, c, a.result);
       },
     }),
-    heardBy: query({ args: { fns: v.array(v.string()) }, handler: (ctx, a) => a.fns.map((fn) => loose(ctx).runQuery(unsafeRef(fn), {})) }),
     putTold: mutation({ args: { fn: v.string(), a: v.any() }, handler: (ctx, { fn, a }) => loose(ctx).runMutation(unsafeRef(fn), a) }),
     putPlain: mutation({ args: {}, handler: (ctx) => loose(ctx).scheduler.runAfter(0, unsafeRef("app:plain"), {}) }),
     seen: query({
@@ -160,6 +218,26 @@ const app = {
   scheduler: { ...config.scheduler, backoffBaseMs: 20, maxAttempts: 2 },
 };
 
+let worker: ReturnType<typeof createEmberWorker>;
+/**
+ * From here on this shard's action jobs run in the Worker, as the Queue's consumer runs them: the shard's alarm does not
+ * wait for one that is still running, so the shard's other jobs run meanwhile. Until `stop`.
+ */
+async function consumer(s: string): Promise<{ stop: () => void }> {
+  const sent: unknown[] = [];
+  await inside(s, (i) => {
+    const x = i as unknown as { cfg: object };
+    x.cfg = { ...x.cfg, dispatchAction: async (_env: unknown, msg: unknown) => void sent.push(msg) };
+  });
+  let on = true;
+  void (async () => {
+    for (; on; await sleep(20)) {
+      for (const body of sent.splice(0)) void worker.queue!({ queue: "ember-actions", messages: [{ body, attempts: 1, timestamp: new Date(), ack: () => {}, retry: () => {} }] } as never, env as never, {} as never);
+    }
+  })();
+  return { stop: () => void (on = false) };
+}
+
 const realAlarm = Shard.prototype.alarm;
 beforeAll(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -168,7 +246,7 @@ beforeAll(() => {
     if (x.shardName) objects.set(x.shardName, x.ctx);
     return realAlarm.call(this, info);
   };
-  createEmberWorker(app as never);
+  worker = createEmberWorker(app as never);
 });
 afterAll(() => {
   Shard.prototype.alarm = realAlarm;
@@ -307,6 +385,65 @@ describe.concurrent("workflows", { timeout: 60_000 }, () => {
     expect(jobsOf(x, "@workflows/lib:runAction")).toMatchObject([{ state: "failed", attempts: 2 }]);
     expect(x.flows).toMatchObject([{ status: "completed", result: expect.stringMatching(/^caught: /) }]);
     expect(x.done).toMatchObject([{ label: "caught", result: { kind: "success" } }]);
+  });
+
+  /** The object that ran action job `n` is lost after the job's last commit, before it says so: its last attempt lapsed. */
+  const lapse = (s: string, n: number) =>
+    inside(s, async (_i, st) => {
+      const id = st.storage.sql.exec("SELECT id FROM _jobs WHERE fn = '@workflows/lib:runAction' ORDER BY id").toArray()[n]!.id as number;
+      st.storage.sql.exec("UPDATE _jobs SET state = 'running', attempts = 1, run_at = 1, last_error = 'JobKilled: before' WHERE id = ?", id);
+      await st.storage.setAlarm(Date.now() + 1);
+    });
+  const told = (x: Seen) => jobsOf(x, "@workflows/lib:jobFailed").some((j) => j.state === "success");
+  const held = async (s: string) => {
+    for (let n = 0; count(s, "hold") === 0; n++) {
+      if (n > 200) throw new Error(`${s}: not held: ${JSON.stringify(await look(s, [], []))}`);
+      await sleep(50);
+    }
+  };
+
+  it("whose lib:runAction is given up after its step settled: the sibling that drives on is left alone", async () => {
+    const s = "flow:sibling";
+    const queue = await consumer(s);
+    const flows = await start(s, "fan");
+    await held(s);
+    await lapse(s, 0);
+    expect((await until(s, told, { flows })).flows).toMatchObject([{ status: "running" }]);
+    gate(s).open();
+    expect((await until(s, over, { flows })).flows).toMatchObject([{ status: "completed", result: "ok" }]);
+    queue.stop();
+  });
+
+  it("whose lib:runAction is given up after it scheduled its step's next attempt: that one still counts", async () => {
+    const s = "flow:next";
+    const flows = await start(s, "again");
+    await until(s, (y) => jobsOf(y, "@workflows/lib:runAction").length === 2);
+    await lapse(s, 0);
+    expect((await until(s, told, { flows })).flows).toMatchObject([{ status: "running", current: { attempts: 1 } }]);
+    expect((await until(s, over, { flows })).flows).toMatchObject([{ status: "completed", result: "ok" }]);
+    expect(count(s, "second")).toBe(2);
+  });
+
+  it("whose lib:wake is given up as its event comes: the drive after the event is left alone", async () => {
+    const s = "flow:event";
+    const queue = await consumer(s);
+    const flows = await start(s, "event");
+    const x = await until(s, (y) => jobsOf(y, "@workflows/lib:wake").length === 1, { flows });
+    await call(s, "app:go", { id: flows[0] });
+    await held(s);
+    const args = { jobId: jobsOf(x, "@workflows/lib:wake")[0]!.job_id, fn: "lib:wake", args: { id: flows[0], index: 0 }, error: "JobKilled: x" };
+    await inside(s, (i) => i.enqueueJob(s, { fn: "@workflows/lib:jobFailed", args, runAt: Date.now() } as never));
+    expect((await until(s, told, { flows })).flows).toMatchObject([{ status: "running" }]);
+    gate(s).open();
+    expect((await until(s, (y) => y.flows[0]!.status !== "running", { flows })).flows).toMatchObject([{ status: "completed", result: "ok" }]);
+    queue.stop();
+  });
+
+  it("whose lib:runAction always kills as it drives on after its step: the workflow fails", async () => {
+    const s = "flow:dies";
+    const x = await until(s, (y) => over(y) && y.done.length === 1, { flows: await start(s, "dies") });
+    expect(jobsOf(x, "@workflows/lib:runAction")).toMatchObject([{ state: "failed", last_error: KILLED }]);
+    expect(x.flows).toMatchObject([{ status: "failed", stepCount: 2, error: KILLED }]);
   });
 
   it("an onComplete that always kills: only its own job fails, and the shard's other workflows go on", async () => {
