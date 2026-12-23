@@ -11,7 +11,7 @@
 //
 // Whatever cannot be shown to be none of these keeps the function as it was, with a manual item that says what to do.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, promiseReturn, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, paramsOf, promiseReturn, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { inTry, repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -1171,8 +1171,8 @@ export class Held {
     if (!f || x !== fn) return `its callback \`${norm(fn, 40)}\` is not a function the analysis can see`;
     if (isFnNode(x)) {
       if (!ts.isArrowFunction(x) || x.type) return "its callback is a `function`, or says what it returns. Write it as `(x) => { ... }`";
-    } else if (f.parameters.length > 2 || f.parameters.some((p) => p.dotDotDotToken)) return `its callback \`${norm(fn, 40)}\` takes the list. Write it as \`(x) => ${norm(fn, 40)}(x)\``;
-    plan.callbacks.push({ fn: x, params: f.parameters.length });
+    } else if (paramsOf(f).length > 2 || f.parameters.some((p) => p.dotDotDotToken)) return `its callback \`${norm(fn, 40)}\` takes the list. Write it as \`(x) => ${norm(fn, 40)}(x)\``;
+    plan.callbacks.push({ fn: x, params: paramsOf(f).length });
     return undefined;
   }
   /** What an element changes in a variable outside it, past its first step (or may change, handed to a function). */
@@ -1294,7 +1294,7 @@ export class Held {
         const h = q.name.text === "catch" ? q.parent.arguments[0] : q.name.text === "then" ? q.parent.arguments[1] : undefined;
         const f = h && this.a.callbackOf(h);
         if (h && !(f?.body && ts.isBlock(f.body) && rethrows(f.body))) {
-          yield caught(q.parent, p, !f || (!!f.parameters[0] && (!f.body || this.looksAt(f.parameters[0].name, f.body))));
+          yield caught(q.parent, p, !f || (!!paramsOf(f)[0] && (!f.body || this.looksAt(paramsOf(f)[0]!.name, f.body))));
           if (f?.body && !mayThrow(f.body)) return;
         } else if (f?.body) ran.push(f.body);
       } else if (ts.isCallExpression(q) && q.expression !== p && !this.passes(q) && !this.a.caches.storedBy(q, p)) return yield unseen(p);
@@ -1334,7 +1334,7 @@ export class Held {
   /** Where a project function runs the callback it is given (`quiet(() => wipe(ctx))`); undefined when it does more with it. */
   private runsOf(call: ts.CallExpression, given: ts.Expression): ts.CallExpression[] | undefined {
     const g = this.a.functionOf(call.expression);
-    const p = call.arguments.some(ts.isSpreadElement) ? undefined : g?.parameters[call.arguments.indexOf(given)];
+    const p = !g || call.arguments.some(ts.isSpreadElement) ? undefined : paramsOf(g)[call.arguments.indexOf(given)];
     if (!p || !ts.isIdentifier(p.name) || p.dotDotDotToken) return undefined;
     const uses = this.a.refsOf(p).map((r) => r.parent);
     return uses.every((u, i): u is ts.CallExpression => ts.isCallExpression(u) && u.expression === this.a.refsOf(p)[i]) ? uses : undefined;

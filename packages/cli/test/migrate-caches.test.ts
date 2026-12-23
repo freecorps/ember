@@ -224,6 +224,25 @@ ${sync(q("  return current(ctx, id)?.name;"))}`);
     expect(r.out).toContain("  ids.forEach((k) => cache.set(k, item(ctx, k)));\n  return [...cache.values()];");
   });
 
+  // A `this` that a function declares is no argument of its calls: the same code, and the same items, as without it.
+  const CACHED = `async function cached(SELFcache: Map<ItemId, Promise<Item | null>>, ctx: QueryCtx, id: ItemId): Promise<Item | null> {\n  let p = cache.get(id);\n  if (p === undefined) {\n    p = item(ctx, id);\n    cache.set(id, p);\n  }\n  return await p;\n}\n`;
+  const EACH = "async function each<B>(SELFids: ItemId[], fn: (id: ItemId) => Promise<B>): Promise<B[]> {\n  const out: Promise<B>[] = [];\n  for (const id of ids) out.push(fn(id));\n  return Promise.all(out);\n}\n";
+  it.each<[string, string, boolean]>([
+    ["a cache handed to a helper", `${CACHED}${q(`${NULLABLE}  return [await cached(cache, ctx, id), await cached(cache, ctx, id)];`)}`, true],
+    ["a cache handed to a helper that keeps it", `const kept: unknown[] = [];\nfunction keep(SELFcache: Map<ItemId, Promise<Item | null>>) {\n  kept.push(cache);\n}\n${CACHED}${q(`${NULLABLE}  const one = await cached(cache, ctx, id);\n  keep(cache);\n  return [one, await cached(cache, ctx, id)];`)}`, false],
+    ["a function handed to a helper", `${EACH}${q("  return await each(ids, async (id) => await item(ctx, id));")}`, true],
+    ["a function that waits for I/O, handed to a helper", `${EACH}${q("  return await each(ids, async (id) => { await fetch(id); return await item(ctx, id); });")}`, false],
+    ["the callback of a `.then()`", `function done(SELFx: Item | null) {\n  return x?.name;\n}\n${q("  return await item(ctx, id).then(done);")}`, true],
+    ["the callback of a `.then()` that takes nothing", `function done(SELFLAST) {\n  return 1;\n}\n${q("  return await item(ctx, id).then(done);")}`, true],
+    ["the callback of writes that may fail", `async function wipe(SELFctx: MutationCtx, id: ItemId) {\n  await ctx.db.delete(id);\n}\n${m("  try {\n    await Promise.all(ids.map((x) => wipe(ctx, x)));\n  } catch {\n    return 0;\n  }")}`, true],
+  ])("behind a `this`: %s", (_, text, converts) => {
+    const of = (self: string) => run(text.replaceAll("SELFLAST", self.replace(", ", "")).replaceAll("SELF", self));
+    const [plain, own] = [of(""), of("this: void, ")];
+    expect(own.out.replaceAll("this: void, ", "").replaceAll("this: void", "")).toBe(plain.out);
+    expect(own.why).toBe(plain.why);
+    expect(plain.manual.length === 0).toBe(converts);
+  });
+
   it("a second run changes nothing", () => {
     const once = run(q(`${NULLABLE}${LOAD("item")}  let one: Promise<Item | null> | null = null;\n  const get = () => (one ??= load(id));\n  return [await get(), await get()];`));
     const again = `${once.code}import { v } from "@freecorps/ember-server";\nexport const key = v.string();\n`; // (as an app that was converted has it)

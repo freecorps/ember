@@ -629,7 +629,7 @@ export class Analysis {
       const callee = skipOuter(call.expression);
       if (key === undefined && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === "Object" && !this.inProjectDecl(callee.expression)) return ["keys", "values", "entries", "freeze"].includes(callee.name.text);
       const f = this.made(callee);
-      const p = f?.parameters[call.arguments.indexOf(arg)];
+      const p = f && paramsOf(f)[call.arguments.indexOf(arg)];
       if (!p || p.dotDotDotToken || p.initializer || call.arguments.some(ts.isSpreadElement)) return false;
       if (key === undefined) return named(p.name, p);
       const b = ts.isObjectBindingPattern(p.name) && !p.name.elements.some((q) => q.dotDotDotToken) ? p.name.elements.filter((q) => keyOf(q.propertyName ?? q.name) === key) : undefined;
@@ -1312,7 +1312,7 @@ export class Analysis {
     const own = this.callbackParam(e);
     const refs = own && depth < 6 ? this.refsTo(own.c.node) : undefined;
     if (!own || !refs) return undefined;
-    const i = own.c.node.parameters.indexOf(own.p);
+    const i = paramsOf(own.c.node).indexOf(own.p);
     const out: FnNode[] = [];
     for (const r of refs) {
       if (inType(r)) continue;
@@ -1330,7 +1330,7 @@ export class Analysis {
   private siteBlock(c: Candidate, p: ts.ParameterDeclaration, depth: number): Klass | undefined {
     const name = (p.name as ts.Identifier).text;
     const refs = depth > 6 ? null : this.refsTo(c.node);
-    const i = c.node.parameters.indexOf(p);
+    const i = paramsOf(c.node).indexOf(p);
     for (const r of refs ?? [undefined]) {
       if (r && inType(r)) continue;
       const callee = r && upParens(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
@@ -1356,7 +1356,7 @@ export class Analysis {
   /** What keeps a call of a helper that takes callbacks from being synchronous at this place. */
   private callbacksBlock(call: ts.CallExpression, c: Candidate, depth: number): Klass | undefined {
     for (const p of c.callbacks ?? []) {
-      const i = c.node.parameters.indexOf(p);
+      const i = paramsOf(c.node).indexOf(p);
       if (call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return { k: "promise", why: `\`${c.name}\`, whose callback is in a spread`, root: { kind: "async-function", at: call, decl: c.node } };
       const b = this.callbackBlock(call.arguments[i], depth);
       if (b) return { ...b, why: `\`${c.name}\`, ${b.why}` };
@@ -3175,7 +3175,8 @@ export class Analysis {
     const R: Array<string | [number, number]> = check ? [`${check}(`, on, ")"] : [on];
     const h = n.arguments[0]!;
     const H: [number, number] = [h.getStart(sf), h.end];
-    const takes = (this.callbackOf(h)?.parameters.length ?? 1) > 0;
+    const f = this.callbackOf(h);
+    const takes = !f || paramsOf(f).length > 0;
     const call = (arg: Array<string | [number, number]>): Array<string | [number, number]> => (ts.isIdentifier(skipOuter(h)) ? [H, "(", ...arg, ")"] : ["(", H, ")(", ...arg, ")"]);
     // (Of `x.then(f).then(g)` only the last one starts the statement.)
     let last: ts.Node = n;

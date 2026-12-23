@@ -8,7 +8,7 @@
 // Here too: what a module-level variable keeps of the database (documents as much as Promises). One isolate serves
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
-import { isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 
 type Holder = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
@@ -247,7 +247,7 @@ export class Caches {
         if (promiseStatic(p) === "all" && isField(path[0])) return out(p, path);
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "set" && p.arguments[1] === x) return this.isMap(callee.expression) ? from(callee.expression, [GET, ...path]) : lost(p);
         const f = a.functionOf(callee);
-        const param = f?.parameters[p.arguments.indexOf(x)];
+        const param = f && paramsOf(f)[p.arguments.indexOf(x)];
         if (param && !param.dotDotDotToken && !p.arguments.some(ts.isSpreadElement)) return hold(param, path);
       }
       lost(p);
@@ -310,7 +310,7 @@ export class Caches {
         const f = v.parent;
         const calls = isFnNode(f) ? a.callsOf(f) : null;
         if (!calls) return fail(`it is handed to \`${isFnNode(f) ? a.nameOf(f) : norm(f, 40)}\` (${a.where(f)}), not every call of which can be followed`);
-        const i = f.parameters.indexOf(v);
+        const i = paramsOf(f).indexOf(v);
         for (const call of calls) {
           if (call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) lost(call);
           else if (call.arguments[i]) from(call.arguments[i]!, path);
@@ -914,7 +914,8 @@ export class Caches {
       return d && ts.isVariableDeclaration(d) && fnOf(d) ? [{ to: d, inside }] : [];
     }
     if (ts.isCallExpression(p) && p.expression !== x) {
-      const q = this.a.functionOf(p.expression)?.parameters[p.arguments.indexOf(x)];
+      const f = this.a.functionOf(p.expression);
+      const q = f && paramsOf(f)[p.arguments.indexOf(x)];
       return q && !q.dotDotDotToken ? named(q.name, q, inside) : [];
     }
     return [];
@@ -1021,7 +1022,7 @@ export class Caches {
     if (c?.role === "handler" || this.a.ctxPath(d.name as ts.Expression)) return []; // the client's arguments
     const uses = this.a.usesOf(f);
     if (!uses) return ["unseen"];
-    const i = f.parameters.indexOf(d);
+    const i = paramsOf(f).indexOf(d);
     return uses.flatMap((u) => {
       const call = u.parent as ts.CallExpression;
       if (call.expression === u) return call.arguments[i] ?? [];
