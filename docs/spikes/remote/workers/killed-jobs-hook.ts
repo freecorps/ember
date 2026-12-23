@@ -1,6 +1,7 @@
 // R26 (#505): the hook of the app that ../scripts/killed-jobs.ts deploys (plan: ../killed-jobs-r26.md). It logs each alarm
-// turn, each alarm it sets, and how long each marker's `sync()` took. The driver copies it into the app and replaces the
+// turn, each alarm it sets, what each boot read from `getAlarm()`, and how long each marker's `sync()` took. The driver copies it into the app and replaces the
 // constants. (It cannot wrap `Shard`: the app is also read outside workerd, where that file cannot be imported.)
+import { FileStore } from "@freecorps/ember-server";
 import { JobKills } from "__RUNTIME__/killed-jobs.ts";
 import { DoSqlDriver } from "__RUNTIME__/sql-driver.ts";
 
@@ -27,6 +28,29 @@ const exec = D.exec;
 D.exec = function (this: any, ...a: unknown[]) {
   g.current = this;
   return exec.apply(this, a);
+};
+const booted = new WeakSet<object>();
+/** Called by the shard's constructor, before its boot. The boot's `getAlarm()` is the object's first: `alarm` is null, or ms from now (negative: overdue). */
+const ofDriver = FileStore.ofDriver;
+(FileStore as any).ofDriver = function (this: any, driver: any, ...rest: any[]) {
+  const { storage } = driver;
+  if (!booted.has(storage)) {
+    booted.add(storage);
+    const real = storage.getAlarm.bind(storage);
+    let first = true;
+    storage.getAlarm = async (...a: unknown[]) => {
+      const at: number | null = await real(...a);
+      if (first) {
+        first = false;
+        // An object that has no name yet is booted by its first request: nothing to tell.
+        const named = storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = '_ember_rt_meta'").toArray().length > 0;
+        const shard = named ? storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'shard'").toArray()[0]?.v : undefined;
+        if (typeof shard === "string") say("boot", shard, { alarm: at === null ? null : at - Date.now() });
+      }
+      return at;
+    };
+  }
+  return (ofDriver as any).call(this, driver, ...rest);
 };
 const armed = new WeakSet<object>();
 /** Whether an instance is between the start of an alarm turn and the alarm it sets at the end. */

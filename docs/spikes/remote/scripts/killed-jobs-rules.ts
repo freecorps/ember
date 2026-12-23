@@ -9,8 +9,20 @@ export type Result = {
   quick?: { state: string; attempts: number; starts: number }; kills?: number; worst?: number; tries?: number[];
   /** How its alarm turns ended, as the tail tells it. */
   outcomes?: Record<string, number>;
+  /** What each boot read from `getAlarm()`: `alarm`, the boots an alarm turn followed at once; `other`, the rest. Reported, no rule. */
+  boots?: { alarm: Boots; other: Boots };
   error?: string;
 };
+export type Boots = { null: number; overdue: number; ahead: number };
+/** Counts a shard's boots over its lines, in order. */
+export function bootsOf(lines: ReadonlyArray<{ kind: string; alarm?: number | null }>): { alarm: Boots; other: Boots } {
+  const none = (): Boots => ({ null: 0, overdue: 0, ahead: 0 });
+  const out = { alarm: none(), other: none() };
+  lines.forEach((l, i) => {
+    if (l.kind === "boot") out[lines[i + 1]?.kind === "turn" ? "alarm" : "other"][typeof l.alarm !== "number" ? "null" : l.alarm <= 0 ? "overdue" : "ahead"]++;
+  });
+  return out;
+}
 /** `ok` null: not shown or not measured. Never retried. */
 export type Check = { q: string; rule: string; ok: boolean | null; got: unknown };
 
@@ -127,6 +139,8 @@ export async function selftest(): Promise<number> {
     if (kind) expect(`${k}: a killer pending`, judged((r) => (r[k]!.killers![0]!.state = "pending")), [`!1, ${kind}`, "!3"]);
     if (kind) expect(`${k}: started too often`, judged((r) => r[k]!.starts!++), [`!1, ${kind}`]);
   }
+  const boots = [{ kind: "boot", alarm: null }, { kind: "turn" }, { kind: "boot", alarm: -5 }, { kind: "turn" }, { kind: "try" }, { kind: "boot", alarm: 9 }, { kind: "boot", alarm: null }];
+  expect("what the boots read", bootsOf(boots), { alarm: { null: 1, overdue: 1, ahead: 0 }, other: { null: 1, overdue: 0, ahead: 1 } });
   const boom = () => {
     throw new Error("x");
   };

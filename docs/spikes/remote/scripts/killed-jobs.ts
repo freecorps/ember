@@ -15,7 +15,7 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { dev, type DevSession } from "../../../../packages/cli/src/dev.ts";
 import { init } from "../../../../packages/cli/src/init.ts";
 import { streamLogs, type TailEvent } from "../../../../packages/cli/src/logs.ts";
-import { guarded, judge, selftest, type Check, type Result } from "./killed-jobs-rules.ts";
+import { bootsOf, guarded, judge, selftest, type Check, type Result } from "./killed-jobs-rules.ts";
 
 const MODE = process.argv[2] ?? "";
 if (!["local", "remote", "destroy", "selftest"].includes(MODE)) throw new Error("usage: killed-jobs.ts selftest|local|remote|destroy <run id>");
@@ -153,7 +153,7 @@ async function run(shard: string, fn: string, args: unknown = {}): Promise<any> 
   if (res.status !== 200 || !body.ok) throw new Error(`${fn} ${shard}: ${res.status} ${JSON.stringify(body.error ?? body).slice(0, 300)}`);
   return body.value;
 }
-type Line = { kind: "turn" | "try" | "arm"; shard: string; at: number; fn?: string; n?: number; wait?: number | null; found?: string | number | null };
+type Line = { kind: "boot" | "turn" | "try" | "arm"; alarm?: number | null; shard: string; at: number; fn?: string; n?: number; wait?: number | null; found?: string | number | null };
 /** By its text: two tails listen, and a line counts once. */
 const lines = new Map<string, Line>();
 const lastHeard = new Map<string, number>();
@@ -161,7 +161,7 @@ const lastHeard = new Map<string, number>();
 const outcomes = new Map<string, Record<string, number>>();
 function heard(ls: string[], outcome: string) {
   for (const l of ls) {
-    const [, kind, rest] = /^r26 (turn|try|arm) (\{.*?\})/.exec(l) ?? [];
+    const [, kind, rest] = /^r26 (boot|turn|try|arm) (\{.*?\})/.exec(l) ?? [];
     if (!kind) continue;
     if (lines.has(l)) continue;
     const x = { kind, ...JSON.parse(rest!) } as Line;
@@ -229,6 +229,7 @@ async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }
     r.killers = seen.jobs.filter((j) => killer(j.fn)).map((j) => ({ n: j.n, state: j.state.kind, ...(j.state.error ? { error: j.state.error } : {}), attempts: j.attempts, starts: ls.filter((l) => l.kind === "try" && l.n === j.n).length }));
     r.starts = ls.filter((l) => l.kind === "try" && (l.fn === "cpu" || l.fn === "mem" || l.fn === "act")).length;
     r.outcomes = outcomes.get(shard) ?? {};
+    r.boots = bootsOf(ls.filter((l) => l.at < asked));
     const quick = seen.jobs.find((j) => /:quick$/.test(j.fn));
     if (quick) r.quick = { state: quick.state.kind, attempts: quick.attempts, starts: ls.filter((l) => l.kind === "try" && l.fn === "quick").length };
     const good = seen.jobs.filter((j) => !killer(j.fn) && j !== quick);
@@ -299,6 +300,8 @@ function rules() {
     (ev.checks as Check[]).push(c);
     say(`${c.ok === null ? "NOT SHOWN" : c.ok ? "PASS" : "FAIL"} ${c.q}: ${c.rule}`, c.got);
   }
+  ev.boots = Object.fromEntries(Object.entries(results).map(([k, r]) => [k, r.boots]));
+  say("reported: what each boot read from getAlarm():", ev.boots);
   const waits = of(`org:timed-${RUN}`).filter((l) => l.kind === "try" && typeof l.wait === "number").map((l) => l.wait!);
   ev.sync = { samples: waits.length, p50: q(waits, 0.5), p95: q(waits, 0.95), max: q(waits, 1) };
   say("5, reported: a marker's sync() inside an alarm (ms):", ev.sync);
