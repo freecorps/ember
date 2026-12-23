@@ -2080,6 +2080,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * rows no longer sit where the new size reuses them in version order. So the ring gives up its outcomes once: every
    * unacknowledged one spills to the dedup generations, then the trimmed rows go and the others lose `dedup`/`acks`.
    * The newest row carries the shard's version, so it is never dropped: it moves to the slot the new size gives it (#512).
+   * A row of version 0 only held a guard's mark (turn-guard.ts), which inserts it again when it needs one.
    */
   private trimRing(): void {
     const size = ringSize(this.cfg);
@@ -2093,7 +2094,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         for (const e of r.dedup ? (parse(r.dedup as string) as OutcomeEntry[]) : []) if (e[4] !== 1 && !acked.has(outcomeKey(e[0], e[1], e[2]))) this.spill(e, now);
       }
       const slot = this.version % size;
-      this.driver.exec("DELETE FROM _ember_changes WHERE version < ? AND (slot >= ? OR slot = ?)", this.version, size, slot);
+      this.driver.exec("DELETE FROM _ember_changes WHERE version = 0 OR (version < ? AND (slot >= ? OR slot = ?))", this.version, size, slot);
       this.driver.exec("UPDATE _ember_changes SET slot = ? WHERE version = ? AND slot >= 0", slot, this.version);
       this.driver.exec("UPDATE _ember_changes SET dedup = NULL, acks = NULL WHERE dedup IS NOT NULL OR acks IS NOT NULL");
     });
