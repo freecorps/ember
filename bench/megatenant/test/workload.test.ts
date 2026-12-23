@@ -1,7 +1,7 @@
 // The harness's workload pieces (#233): the PRNG and the operation plan, nearest-rank percentiles, the open-loop driver
 // and its saturation criteria, CPU per operation, the counter deltas, the run loop.
 
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { counterDelta } from "../harness.ts";
 import { collectRuns, retryWithTimeout, summarize } from "../runs.ts";
 import { cpuPerOp, latency, marginalCpuUs, percentile, spread } from "../stats.ts";
@@ -122,8 +122,17 @@ describe("percentiles (nearest rank)", () => {
 });
 
 describe("open loop", () => {
+  // On a simulated clock: on the real one a pause of the runner drops the last arrivals of the window (#326).
+  beforeEach(() => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] }));
+  afterEach(() => void vi.useRealTimers());
+  const loop = async (o: Parameters<typeof openLoop>[0]) => {
+    const r = openLoop(o);
+    await vi.runAllTimersAsync();
+    return r;
+  };
+
   it("sends at the target rate and measures from the intended send time", async () => {
-    const r = await openLoop({ rate: 200, ms: 300, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 5)) });
+    const r = await loop({ rate: 200, ms: 300, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 5)) });
     expect(r.intended).toBe(60);
     expect(r.sent).toBe(60);
     expect(r.ok).toBe(60);
@@ -131,15 +140,22 @@ describe("open loop", () => {
     expect(r.saturatedBy).toEqual([]);
   });
 
+  it("does not send the arrivals that are still due once the window is over", async () => {
+    // The process stands still from the 30th arrival until past the window's end, as on a busy machine.
+    const r = await loop({ rate: 200, ms: 300, maxInFlight: 100, fire: async (i) => void (i === 29 && vi.advanceTimersByTime(200)) });
+    expect(r).toMatchObject({ intended: 60, sent: 30, unsent: 30, ok: 30, saturated: true });
+    expect(r.saturatedBy).toContain("unsent");
+  });
+
   it("a server that keeps the rate but queues the arrivals is saturated", async () => {
     // Every request takes 150 ms: the throughput holds (enough in flight) but each one waits past SATURATED_MS.
-    const r = await openLoop({ rate: 100, ms: 200, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 150)) });
+    const r = await loop({ rate: 100, ms: 200, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 150)) });
     expect(r.saturatedBy).toContain("p50 > 100 ms");
   });
 
   it("a server slower than the rate shows up as latency and saturation, not as a lower rate", async () => {
     // One request in flight, each takes 20 ms, 200/s asked: requests queue behind each other and the wait counts.
-    const r = await openLoop({ rate: 200, ms: 200, maxInFlight: 1, fire: () => new Promise((ok) => setTimeout(ok, 20)) });
+    const r = await loop({ rate: 200, ms: 200, maxInFlight: 1, fire: () => new Promise((ok) => setTimeout(ok, 20)) });
     expect(r.saturated).toBe(true);
     expect(r.saturatedBy).toContain("achieved < 95 % of target");
     expect(r.ms.max!).toBeGreaterThan(100);
@@ -149,7 +165,7 @@ describe("open loop", () => {
   it("passes each arrival its intended send time", async () => {
     const dues: number[] = [];
     const t0 = performance.now();
-    await openLoop({
+    await loop({
       rate: 100,
       ms: 200,
       maxInFlight: 100,
@@ -159,22 +175,21 @@ describe("open loop", () => {
       },
     });
     // `due` is the schedule (one arrival every 10 ms from the start), not the moment the request left.
-    // (Under load the loop may drop the last arrivals once the window is over: they are unsent, not late.)
-    expect(dues.length).toBeGreaterThanOrEqual(15);
+    expect(dues.length).toBe(20);
     for (let i = 1; i < dues.length; i++) expect(dues[i]! - dues[i - 1]!).toBeCloseTo(10, 5);
     expect(dues[0]! - t0).toBeLessThan(5);
   });
 
   it("trend criterion: a p50 that more than doubles from the first third to the last is saturated", async () => {
-    const rising = await openLoop({ rate: 100, ms: 900, maxInFlight: 100, fire: (i) => new Promise((ok) => setTimeout(ok, i < 30 ? 2 : i < 60 ? 6 : 20)) });
+    const rising = await loop({ rate: 100, ms: 900, maxInFlight: 100, fire: (i) => new Promise((ok) => setTimeout(ok, i < 30 ? 2 : i < 60 ? 6 : 20)) });
     expect(rising.trend.lastThirdP50!).toBeGreaterThan(2 * rising.trend.firstThirdP50!);
     expect(rising.saturatedBy).toContain("p50 rising: last third > 2 × first third");
-    const flat = await openLoop({ rate: 100, ms: 900, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 5)) });
+    const flat = await loop({ rate: 100, ms: 900, maxInFlight: 100, fire: () => new Promise((ok) => setTimeout(ok, 5)) });
     expect(flat.saturatedBy).toEqual([]);
   });
 
   it("counts errors apart, with their own latency", async () => {
-    const r = await openLoop({ rate: 100, ms: 100, maxInFlight: 10, fire: (i) => (i % 2 ? Promise.reject(new Error("boom")) : Promise.resolve()) });
+    const r = await loop({ rate: 100, ms: 100, maxInFlight: 10, fire: (i) => (i % 2 ? Promise.reject(new Error("boom")) : Promise.resolve()) });
     expect(r.errors).toBe(5);
     expect(r.ok).toBe(5);
     expect(r.errorMs.n).toBe(5);
