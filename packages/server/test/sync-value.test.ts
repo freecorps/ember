@@ -141,7 +141,11 @@ describe("syncValue", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const list = [1, null, undefined, "x", { then: 1 }, () => 1];
     for (const x of list) expect(syncValue(x)).toBe(x);
-    expect(syncValues(list)).toBe(list);
+    // An array of its own, as `Promise.all` gives: emptying the list later does not empty it. An iterator is read once.
+    const copy = syncValues(list);
+    expect(copy).toEqual(list);
+    expect(copy).not.toBe(list);
+    expect(syncValues(new Set([1, 2]).values() as never)).toEqual([1, 2]);
     expect(log).not.toHaveBeenCalled();
     for (const x of [Promise.resolve(1), Promise.reject(new Error("late")), { then: () => {} }, Object.assign(() => {}, { then: () => {} })]) expect(thrown(() => syncValue(x))).toEqual(refused);
     expect(log).toHaveBeenCalledTimes(4);

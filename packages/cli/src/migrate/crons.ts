@@ -10,7 +10,7 @@
 
 import { CronJobs, DUE_BATCH_DEFAULT, DUE_BATCH_MAX, DUE_COALESCE_MAX_MS, nextCronMatch, parseCron, unsafeRef } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isFnNode, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, norm, skipOuter, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 
 /** `sweep`: `.due()` on its index. `scan`: the same after adding an index. `schedule`: a due row per tenant. */
@@ -220,7 +220,7 @@ class HandlerReader {
 
   private frame(fn: FnNode, args: Array<Value | undefined>, how: Reach, from: Frame, at?: ts.Node): Frame {
     const f: Frame = { bind: new Map(), ...how, stack: [...from.stack, fn], site: `${from.site}/${at ? `${at.getSourceFile().fileName}:${at.pos}` : ""}` };
-    fn.parameters.forEach((p, i) => {
+    paramsOf(fn).forEach((p, i) => {
       const v = args[i];
       if (v) f.bind.set(p, v.e === ABSENT && p.initializer ? { e: p.initializer, f } : v);
     });
@@ -230,7 +230,7 @@ class HandlerReader {
   private argsOf(n: ts.CallExpression, fn: FnNode, f: Frame): Array<Value | undefined> {
     const spread = n.arguments.findIndex(ts.isSpreadElement);
     const given: Array<Value | undefined> = n.arguments.slice(0, spread < 0 ? undefined : spread).map((e) => ({ e, f }));
-    if (spread < 0) for (const p of fn.parameters.slice(given.length)) given.push(p.dotDotDotToken ? undefined : { e: ABSENT, f });
+    if (spread < 0) for (const p of paramsOf(fn).slice(given.length)) given.push(p.dotDotDotToken ? undefined : { e: ABSENT, f });
     return given;
   }
 
@@ -255,10 +255,10 @@ class HandlerReader {
     if (ts.isCallExpression(n)) {
       this.call(n, f);
       const { rows, cb } = elementsOf(n);
-      const values = rows && cb && isFnNode(cb) && cb.body && cb.parameters[0] ? this.constants({ e: rows, f }) : undefined;
+      const values = rows && cb && isFnNode(cb) && cb.body && paramsOf(cb)[0] ? this.constants({ e: rows, f }) : undefined;
       if (values && cb && isFnNode(cb) && cb.body) {
         this.visit(n.expression, f);
-        for (const g of this.perValue(n, cb, cb.parameters[0]!, values, f)) this.visit(cb.body, g);
+        for (const g of this.perValue(n, cb, paramsOf(cb)[0]!, values, f)) this.visit(cb.body, g);
         return;
       }
     }
@@ -756,6 +756,7 @@ class HandlerReader {
       return s && (each ? { ...s, each: true } : s);
     };
     if (ts.isVariableDeclaration(d)) {
+      if (this.a.reassigned(d)) return undefined;
       if (d.initializer) return from(d.initializer, false);
       const loop = d.parent.parent;
       return ts.isForOfStatement(loop) ? from(loop.expression, true) : undefined;
@@ -767,7 +768,7 @@ class HandlerReader {
       const name = d.propertyName ?? d.name;
       return s && ts.isObjectBindingPattern(d.parent) && ts.isIdentifier(name) && name.text !== "page" ? { ...s, path: [...s.path, name.text] } : s;
     }
-    if (ts.isParameter(d) && isFnNode(d.parent) && d.parent.parameters[0] === d) {
+    if (ts.isParameter(d) && isFnNode(d.parent) && paramsOf(d.parent)[0] === d) {
       // A callback's element: `rows.map((row) => ...)`, `asyncMap(rows, (row) => ...)`.
       const call = outer(d.parent).parent;
       if (!ts.isCallExpression(call)) return undefined;
@@ -1299,7 +1300,7 @@ function everyPage(r: HandlerReader, q: Query): boolean {
 }
 /** Whether `fn`, run with `args`, certainly reads the first page again: its `.paginate()` takes no cursor from them. */
 function fromStart(r: HandlerReader, q: Query, fn: FnNode, args: Value): boolean {
-  const param = fn.parameters[1];
+  const param = paramsOf(fn)[1];
   // A query of another function gets the cursor through a call: not followed again.
   if (!param || !q.page || q.f.stack[q.f.stack.length - 1] !== fn) return false;
   const cursor = r.member({ e: q.page, f: { ...q.f, bind: new Map(q.f.bind).set(param, args) } }, "cursor");

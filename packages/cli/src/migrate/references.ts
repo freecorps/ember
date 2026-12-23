@@ -1,0 +1,213 @@
+// The uses of what the app declares (`ember migrate convex`), by symbol: every identifier of every file of the program
+// that is not a declaration file or a package, its aliases followed to the end (`import { a as b }`, `export { a as b }
+// from`, `export *`, through any number of modules). A module whose namespace leaves (`import()`, `require`,
+// `export * as`, `f(ns)`) exposes all it exports, what it exports from others included: their uses are not all here.
+// An import that does not resolve (a path alias of a tsconfig that is not read here) may be of whatever has that name.
+// `test/references-check.ts` holds this index to the language service's own `findReferences`.
+
+import ts from "typescript";
+import { outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
+
+/** A test is not deployed: what it calls is no caller. */
+export const isTest = (sf: ts.SourceFile): boolean => /\.(test|spec)\.[cm]?[jt]sx?$/.test(sf.fileName);
+
+/** The text a declaration is looked up by. A computed name (`["user"]`) has none: `of` would miss its uses. */
+export const textOf = (name: ts.Node | undefined): string | undefined => (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isPrivateIdentifier(name)) ? name.text : undefined);
+
+/** A namespace may go anywhere whole, with all that is in it. */
+export const isInNamespace = (n: ts.Node): boolean => {
+  let p: ts.Node | undefined = n.parent;
+  while (p && !ts.isModuleBlock(p)) p = p.parent;
+  return !!p;
+};
+
+export class References {
+  private readonly a: Analysis;
+  private readonly checker: ts.TypeChecker;
+  /** By the declaration they name; members (`x.name`) apart, by their text. */
+  private readonly plain = new Map<ts.Node, ts.Identifier[]>();
+  private readonly members = new Map<string, ts.Identifier[]>();
+  /** Every other name something is imported or exported under, in any file. */
+  private readonly renamed = new Map<string, Set<string>>();
+  private readonly exposures = new Map<ts.Node, ts.Node>();
+  /** Imports that do not resolve: by the name they ask for, and of a whole module, by the last part of its path. */
+  private readonly lost = { names: new Map<string, ts.Node>(), modules: new Map<string, ts.Node>() };
+  private readonly walked = new Set<ts.Symbol>();
+  private readonly resolved = new Map<ts.Identifier, readonly ts.Declaration[]>();
+  private readonly writes = new Map<ts.Node, boolean>();
+  private readonly found = new Map<ts.Node, readonly ts.Identifier[]>();
+
+  constructor(a: Analysis) {
+    this.a = a;
+    this.checker = a.checker;
+    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName) && !isTest(sf)) this.walk(sf);
+    this.guess();
+  }
+
+  /** The uses of what `d` declares: not its imports and exports, nor its types. */
+  of(d: ts.Node): readonly ts.Identifier[] {
+    const hit = this.found.get(d);
+    if (hit) return hit;
+    const own = textOf((d as ts.VariableDeclaration).name);
+    const names = new Set<string>(own === undefined ? [] : [own]);
+    if (ts.isExportAssignment(d) || ts.getCombinedModifierFlags(d as ts.Declaration) & ts.ModifierFlags.Default) names.add("default");
+    for (const n of names) for (const m of this.renamed.get(n) ?? []) names.add(m);
+    const out = [...(this.plain.get(d) ?? [])];
+    for (const name of names) for (const n of this.members.get(name) ?? []) if (this.declared(n).includes(d as ts.Declaration)) out.push(n);
+    this.found.set(d, out);
+    // (`q.note()` of a `Quiet`: that of a class that extends it, or implements it, too.)
+    for (const b of this.above(d)) for (const n of this.of(b)) if (!out.includes(n)) out.push(n);
+    return out;
+  }
+  /** Whether `r` names `d` itself, not what `d` overrides. */
+  names(r: ts.Identifier, d: ts.Declaration): boolean {
+    return this.declared(r).includes(d);
+  }
+  /** What a member of a class is another one of: of the class it extends, of an interface it implements. */
+  private above(d: ts.Node): readonly ts.Declaration[] {
+    const name = ts.isClassElement(d) && ts.isClassLike(d.parent) ? textOf(d.name) : undefined;
+    if (name === undefined) return [];
+    const types = ((d.parent as ts.ClassLikeDeclaration).heritageClauses ?? []).flatMap((h) => [...h.types]);
+    return types.flatMap((t) => this.checker.getTypeAtLocation(t).getProperty(name)?.declarations ?? []).filter((b) => b !== d && !b.getSourceFile().isDeclarationFile);
+  }
+  /** Whether one of its uses gives it another value. */
+  isWritten(d: ts.Node): boolean {
+    let hit = this.writes.get(d);
+    if (hit === undefined) this.writes.set(d, (hit = this.of(d).some((r) => writeOf(r) !== undefined)));
+    return hit;
+  }
+  /** Where the module that exports `d` is taken whole, if one is: uses of it may not be in `of`. */
+  exposed(d: ts.Node): ts.Node | undefined {
+    return this.exposures.get(d);
+  }
+
+  private walk(sf: ts.SourceFile): void {
+    const visit = (n: ts.Node): void => {
+      if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
+      if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return this.renames(n);
+      if (ts.isImportEqualsDeclaration(n)) {
+        if (ts.isExternalModuleReference(n.moduleReference)) this.open(n.moduleReference.expression, n);
+        else this.rename(ts.isIdentifier(n.moduleReference) ? n.moduleReference : n.moduleReference.right, n.name);
+        return;
+      }
+      if (ts.isExportAssignment(n) && ts.isIdentifier(skipOuter(n.expression))) this.rename(skipOuter(n.expression) as ts.Identifier, "default");
+      if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require"))) this.open(n.arguments[0], n);
+      if (ts.isIdentifier(n)) this.use(n);
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+  }
+  private use(n: ts.Identifier): void {
+    if (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) {
+      const list = this.members.get(n.text);
+      if (list) list.push(n);
+      else this.members.set(n.text, [n]);
+      return;
+    }
+    const s = this.symbolOf(n);
+    const ns = s?.declarations?.find(ts.isNamespaceImport);
+    if (ns) {
+      const x = outerOf(n);
+      if (!(ts.isPropertyAccessExpression(x.parent) && x.parent.expression === x && x === n)) this.open(ns.parent.parent.moduleSpecifier, n);
+      return;
+    }
+    // (Its own name in a declaration, that of an overload too.)
+    if (s?.declarations?.some((d) => (d as ts.VariableDeclaration).name === n)) return;
+    for (const d of s?.declarations ?? []) {
+      const list = this.plain.get(d);
+      if (list) list.push(n);
+      else this.plain.set(d, [n]);
+    }
+  }
+  private renames(n: ts.ImportDeclaration | ts.ExportDeclaration): void {
+    if (ts.isImportDeclaration(n)) {
+      if (n.importClause?.name) this.rename("default", n.importClause.name);
+      const b = n.importClause?.namedBindings;
+      // (All of a package that is not installed has a default, or a namespace: by the module's name.)
+      if ((n.importClause?.name || (b && ts.isNamespaceImport(b))) && !this.checker.getSymbolAtLocation(n.moduleSpecifier)) this.lose(n.moduleSpecifier, n);
+      if (b && ts.isNamedImports(b)) for (const s of b.elements) {
+        this.rename(s.propertyName ?? s.name, s.name);
+        this.seek(s);
+      }
+      return;
+    }
+    if (n.exportClause && ts.isNamespaceExport(n.exportClause)) return this.open(n.moduleSpecifier, n);
+    if (!n.exportClause && !this.checker.getSymbolAtLocation(n.moduleSpecifier!)) this.lose(n.moduleSpecifier!, n);
+    for (const s of n.exportClause ? n.exportClause.elements : []) {
+      this.rename(s.propertyName ?? s.name, s.name);
+      if (n.moduleSpecifier) this.seek(s);
+      // `import * as lib from "./x"; export { lib }`
+      const local = n.moduleSpecifier ? undefined : this.checker.getExportSpecifierLocalTargetSymbol(s)?.declarations?.find(ts.isNamespaceImport);
+      if (local) this.open(local.parent.parent.moduleSpecifier, s);
+    }
+  }
+  private rename(from: ts.ModuleExportName | string, to: ts.ModuleExportName | string): void {
+    const [f, t] = [from, to].map((x) => (typeof x === "string" ? x : x.text)) as [string, string];
+    if (f === t) return;
+    const list = this.renamed.get(f);
+    if (list) list.add(t);
+    else this.renamed.set(f, new Set([t]));
+  }
+
+  /** A module is taken whole: all it exports is exposed, through `export … from` too. */
+  private open(spec: ts.Node | undefined, at: ts.Node): void {
+    const m = spec && this.checker.getSymbolAtLocation(spec);
+    if (m) return this.expose(m, at);
+    if (spec && ts.isStringLiteralLike(spec)) return this.lose(spec, at);
+    // (`import(path)`: which one is not known.)
+    if (spec) for (const sf of this.a.program.getSourceFiles()) {
+      const s = this.a.files.has(sf.fileName) ? this.checker.getSymbolAtLocation(sf) : undefined;
+      if (s) this.expose(s, at);
+    }
+  }
+  private expose(m: ts.Symbol, at: ts.Node): void {
+    const sf = m.valueDeclaration?.getSourceFile();
+    if (this.walked.has(m) || !sf || sf.isDeclarationFile) return;
+    this.walked.add(m);
+    // (`export = f`: what `require` and `import()` answer.)
+    const whole = m.exports?.get(ts.InternalSymbolName.ExportEquals);
+    for (const e of [...this.checker.getExportsOfModule(m), ...(whole ? [whole] : [])]) {
+      const s = this.target(e);
+      if (s.flags & ts.SymbolFlags.Module) this.expose(s, at);
+      for (const d of s.declarations ?? []) if (!this.exposures.has(d)) this.exposures.set(d, at);
+    }
+  }
+
+  private lose(spec: ts.Node, at: ts.Node): void {
+    if (ts.isStringLiteralLike(spec)) this.lost.modules.set(stem(spec.text), at);
+  }
+  /** `import { x } from "…"`, when nothing is known to be that `x`. */
+  private seek(s: ts.ImportSpecifier | ts.ExportSpecifier): void {
+    const x = this.checker.getSymbolAtLocation(s.name);
+    if (!x || !this.target(x).declarations?.length) this.lost.names.set((s.propertyName ?? s.name).text, s);
+  }
+  private guess(): void {
+    const { names, modules } = this.lost;
+    if (names.size || modules.size) for (const sf of this.a.program.getSourceFiles()) {
+      const m = this.a.files.has(sf.fileName) ? this.checker.getSymbolAtLocation(sf) : undefined;
+      if (!m) continue;
+      const whole = modules.get(stem(sf.fileName));
+      if (whole) this.expose(m, whole);
+      for (const e of this.checker.getExportsOfModule(m)) {
+        const at = names.get(e.name);
+        if (at) for (const d of this.target(e).declarations ?? []) if (!this.exposures.has(d)) this.exposures.set(d, at);
+      }
+    }
+  }
+
+  private target(s: ts.Symbol): ts.Symbol {
+    return s.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(s) : s;
+  }
+  private symbolOf(n: ts.Identifier): ts.Symbol | undefined {
+    const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? n.parent : n);
+    return s && !s.declarations?.some(ts.isNamespaceImport) ? this.target(s) : s;
+  }
+  private declared(n: ts.Identifier): readonly ts.Declaration[] {
+    let out = this.resolved.get(n);
+    if (!out) this.resolved.set(n, (out = this.symbolOf(n)?.declarations ?? []));
+    return out;
+  }
+}
+
+/** `@/lib/auth.js`, `/app/convex/lib/auth/index.ts` → `auth` */
+const stem = (path: string): string => /([^/]*)$/.exec(path.replace(/\.[cm]?[jt]sx?$/, "").replace(/\/index$/, ""))![1]!;

@@ -24,7 +24,7 @@ import { renderReport } from "./report.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
-import { FileRewriter, type ErrorSite, type MigrationState } from "./rewrite.ts";
+import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
 export type { CronClass, CronReport, CronSuggestion } from "./crons.ts";
@@ -67,6 +67,8 @@ export interface MigrateResult {
   findings: Finding[];
   errors: ErrorSite[];
   triggers: Array<{ module: string; name: string; table: string }>;
+  /** The convex-helpers builders not converted, each refusing every call, with the functions behind it (builders.ts). */
+  refused: RefusedBuilder[];
   /** Functions made synchronous / that stay async, by role. */
   sync: { converted: number; handlers: number; helpers: number; blocked: number };
   /** Files written (absolute), empty on a dry run. */
@@ -197,9 +199,11 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const sibling = dirname(outDir) === dirname(src);
   const outside = outsideModules(src, code, all, sibling);
   const abs = new Map([...code, ...outside.copies.keys()].map((f) => [join(src, f), f]));
+  // (With what is not converted: its calls of the app's functions are read, callers.ts.)
+  const others = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts")).map((f) => join(src, f)).filter((f) => !abs.has(f));
   const compiler = compilerOptions(src, outside.options);
   const host = hostWith(new Map([...outside.texts].map(([f, text]) => [join(src, f), text])), compiler);
-  const program = ts.createProgram([...abs.keys()], compiler, host);
+  const program = ts.createProgram([...abs.keys(), ...others], compiler, host);
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
   /** The module of the app an import of one names (paths relative to the folder), and its source as the conversion starts from it. */
   const resolved = new Map<string, string | undefined>();
@@ -240,9 +244,10 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   if (auth.active) reportReservedTables(a, auth.optionsNode);
 
   const errorsModule = free("errors");
-  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], auth, routes };
+  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), auth, routes };
   if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
+  const dropped: Map<ts.Node, ts.Node | undefined> = new Map();
   /**
    * Says of each copy whether the output loads it, and of every module that Convex loaded with Better Auth and Ember does
    * not, what it did as it loaded (module-effects.ts).
@@ -335,6 +340,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     const moved = outside.texts.has(f);
     files.push({ file: f, status: text === null && !moved ? "unchanged" : "converted", changes: { ...Object.fromEntries(rw.counts), ...(moved ? { "import paths": 1 } : {}) }, ...(from ? { from } : {}) });
     if (text !== null || moved) outputs.set(f, text ?? sf.text);
+    for (const [node, kept] of rw.dropped) dropped.set(node, kept);
   }
   lostModules();
   a.reportBlocked();
@@ -351,6 +357,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   }
   if (auth.parts.size) generated(`${auth.compatModule}.ts`, compatFile(auth.parts, { copies: auth.copies, updateThrew: auth.updateThrew, writes: auth.writable() }, errorsModule), { functions: auth.parts.size });
   if (auth.placeholders) generated(`${auth.placeholderModule}.ts`, NOT_CONVERTED_FILE);
+  a.forget(dropped);
   if (options.inPlace && existsSync(join(src, "_generated"))) {
     a.findings.push({ file: "_generated", line: 1, severity: "review", code: "generated-dir", message: "the Convex _generated/ folder is still here: delete it before `ember codegen` (Ember writes its own)" });
   }
@@ -441,6 +448,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     findings,
     errors,
     triggers: st.triggers,
+    refused: st.refused,
     sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
     written,
     outputs: Object.fromEntries([...outputs].sort(([x], [y]) => x.localeCompare(y))),

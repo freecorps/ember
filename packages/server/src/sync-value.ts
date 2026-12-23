@@ -101,11 +101,15 @@ export function syncValue<T>(value: T): SyncValue<T> {
   return value as SyncValue<T>;
 }
 
-/** `syncValue` of each value of a list, and the list: `const [who, org] = syncValues([ctx.auth.getUserIdentity(), orgOf(ctx)])`. */
+/**
+ * `syncValue` of each value of a list (or of what an iterator gives), and a new array of them, as `Promise.all` makes one:
+ * `const [who, org] = syncValues([ctx.auth.getUserIdentity(), orgOf(ctx)])`.
+ */
 export function syncValues<T extends readonly unknown[] | []>(values: T): { -readonly [K in keyof T]: SyncValue<T[K]> } {
   if (isThenable(values)) refuse([values]);
-  for (const v of values) if (isThenable(v)) refuse((values as readonly unknown[]).filter(isThenable));
-  return values as { -readonly [K in keyof T]: SyncValue<T[K]> };
+  const list = [...values];
+  if (list.some(isThenable)) refuse(list.filter(isThenable));
+  return list as { -readonly [K in keyof T]: SyncValue<T[K]> };
 }
 
 /**

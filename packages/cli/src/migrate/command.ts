@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { relative } from "node:path";
 import { parseArgs } from "node:util";
 import { checkLibraries, libraryLines, migrateConvex, rootsJson } from "./index.ts";
+import { behind } from "./report.ts";
 import { verifyMigration } from "./verify.ts";
 
 export async function migrateCommand(argv: string[]): Promise<number> {
@@ -53,6 +54,7 @@ export async function migrateCommand(argv: string[]): Promise<number> {
   } else process.stdout.write(r.report);
   let code = values.check && r.manual > 0 ? 1 : 0;
   if (values.check && r.manual > 0) console.error(`migrate convex --check: ${r.manual} item(s) need a decision`);
+  if (values.check && r.refused.length) console.error(`migrate convex --check: ${r.refused.length} function builder(s) not converted; the ${behind(r.refused)} function(s) built with them refuse every call`);
   if (values.verify) {
     const v = await verifyMigration(r.outDir);
     if (v.codegenError) console.error(`codegen failed: ${v.codegenError}`);

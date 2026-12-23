@@ -26,7 +26,7 @@
 import { posix } from "node:path";
 import { authCommandRoute, placedBy, type AuthAdminReadModelName, type AuthCommandModelName, type AuthCommandOp, type AuthCommandWhere } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isFnNode, isTypeOnly, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
+import { isFnNode, isTypeOnly, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity, paramsOf } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
 import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, OWNED, plainModule, resolveModule, returned, type AuthConfigResult } from "./auth-config.ts";
 import { OptionsPath, quiet, type Problem } from "./auth-path.ts";
@@ -200,8 +200,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
   }
   /** The handlers of the component's `triggers`. */
   private readonly triggers = new Set<ts.Node>();
-  /** Component calls that were converted. */
-  private readonly converted = new Set<ts.Node>();
+  readonly triggerCalls = new Map<FnNode, ts.CallExpression>();
+  /** Component calls that were converted: other code is written in their place. */
+  readonly converted = new Set<ts.Node>();
   /** References to the component this class reports or removes itself (components.ts skips them). */
   private readonly followed = new Set<ts.Node>();
   /** Declarations the output does not have. */
@@ -371,8 +372,9 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           const fn = ts.isMethodDeclaration(p) ? p : ts.isPropertyAssignment(p) ? this.a.functionOf(p.initializer) : undefined;
           if (!fn) continue;
           this.triggers.add(fn);
+          this.triggerCalls.set(fn, c.call);
           this.a.add(fn, "mutation", "trigger", `Better Auth trigger ${m.name!.getText()}.${p.name!.getText()}`);
-          const ctx = fn.parameters[0];
+          const ctx = paramsOf(fn)[0];
           if (ctx) this.a.bind(ctx.name, ["ctx"]);
         }
       }
