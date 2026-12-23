@@ -51,6 +51,14 @@ export interface Cache {
   fail?: Klass;
 }
 
+/** One place where a variable is reached. `via`: the parameter it came in by, in the function that `e` is in. */
+interface Reached {
+  e: ts.Expression;
+  alias: boolean;
+  inside: boolean;
+  via: ts.ParameterDeclaration | undefined;
+}
+
 const MAPS = new Set(["Map", "WeakMap", "ReadonlyMap"]);
 /** Types that have the fields of the type they are given. */
 const WHOLE = new Set(["Readonly", "Partial", "Required", "NonNullable", "Promise", "PromiseLike", "Awaited"]);
@@ -896,6 +904,76 @@ export class Caches {
     this.once.set(f, at);
     return at;
   }
+  private readonly calls = new Map<FnNode, { all: ReadonlySet<ts.CallExpression>; spread: readonly ts.CallExpression[] }>();
+  /** Every call of `f`, and those that give a list in the place of arguments. */
+  private callsTo(f: FnNode): { all: ReadonlySet<ts.CallExpression>; spread: readonly ts.CallExpression[] } {
+    let hit = this.calls.get(f);
+    if (!hit) {
+      const all = this.a.callsOf(f) ?? [];
+      this.calls.set(f, (hit = { all: new Set(all), spread: all.filter((c) => c.arguments.some(ts.isSpreadElement)) }));
+    }
+    return hit;
+  }
+  /**
+   * Where a variable is reached, from where it is named (`first`): under other names too (`const m = cache`,
+   * `put(cache, id, doc)`), what is inside it (`const list = cache.get(id)`), and what a function gives (`given`:
+   * `const state = () => kept; state().ok = true`).
+   *
+   * What came in by a parameter (`via`) goes back only to the calls that gave it there: `const same = (x) => x` gives the
+   * variable at `same(kept)`, and nothing of it at the other thousand calls. So the walk stays near the variable: one that
+   * follows each constant to every call of a helper that all the app uses grows with the square of the app.
+   */
+  private reached(first: readonly ts.Expression[]): { refs: Reached[]; given: Reached[] } {
+    const a = this.a;
+    const refs: Reached[] = first.map((e) => ({ e, alias: false, inside: false, via: undefined }));
+    const given: Reached[] = [];
+    const seen = new Map<ts.Node, Set<ts.ParameterDeclaration | undefined>>();
+    const isNew = (n: ts.Node, via: ts.ParameterDeclaration | undefined): boolean => {
+      const by = seen.get(n) ?? new Set();
+      if (by.has(via)) return false;
+      seen.set(n, by.add(via));
+      return true;
+    };
+    const give = (call: ts.CallExpression, r: Reached): void => {
+      if (isNew(call, r.via)) given.push({ ...r, e: call, alias: true });
+    };
+    // The calls that something of it was given to, and the parameters whose value comes back.
+    const passed = new Map<ts.CallExpression, Array<{ i: number; r: Reached }>>();
+    const back = new Map<ts.ParameterDeclaration, { f: FnNode; i: number; inside: boolean }>();
+    const step = (r: Reached, all: Reached[]): void => {
+      const x = outer(r.e);
+      for (let n: ts.Node = x; n.parent; n = n.parent) {
+        const call = n.parent;
+        const i = ts.isCallExpression(call) ? call.arguments.indexOf(n as ts.Expression) : -1;
+        if (i < 0) continue;
+        passed.set(call as ts.CallExpression, [...(passed.get(call as ts.CallExpression) ?? []), { i, r }]);
+        for (const b of back.values()) if (b.i === i && this.callsTo(b.f).all.has(call as ts.CallExpression)) give(call as ts.CallExpression, { ...r, inside: b.inside });
+      }
+      const p = x.parent;
+      const f = ts.isReturnStatement(p) ? fnOf(p) : ts.isArrowFunction(p) && p.body === x ? p : undefined;
+      if (f && r.via?.parent === f) {
+        if (!back.has(r.via)) {
+          const b = { f, i: paramsOf(f).indexOf(r.via), inside: r.inside };
+          back.set(r.via, b);
+          const { all: calls, spread } = this.callsTo(f);
+          for (const [call, by] of passed) if (calls.has(call)) for (const y of by) if (y.i === b.i) give(call, { ...y.r, inside: b.inside });
+          for (const call of spread) give(call, { ...r, via: undefined });
+        }
+      } else if (f && isNew(f, r.via)) for (const call of this.callsTo(f).all) give(call, r);
+      for (const { to, inside } of this.namesFor(r.e)) {
+        let d: ts.Node = to;
+        while (ts.isBindingElement(d)) d = d.parent.parent;
+        // (By a call: `f(kept)`. A default, `(x = kept) => x`, is what every call without one has.)
+        const via = ts.isParameter(d) ? (d.initializer && r.e.pos >= d.pos && r.e.end <= d.end ? undefined : d) : r.via && isInside(d, r.via.parent) ? r.via : undefined;
+        if (isNew(to, via)) all.push(...a.refsOf(to).map((e) => ({ e, alias: true, inside: r.inside || inside, via })));
+      }
+    };
+    for (let [m, n] = [0, 0]; m < refs.length || n < given.length; ) {
+      if (m < refs.length) step(refs[m++]!, refs);
+      else step(given[n++]!, given);
+    }
+    return { refs, given };
+  }
   /** A variable that outlives the call and keeps what the database answered: what touches it stays as it was. */
   private moduleState(at: ts.Node, name: string, first: readonly ts.Expression[]): void {
     const a = this.a;
@@ -903,43 +981,7 @@ export class Caches {
     // (A builder of convex-helpers holds no row, and the type of one made from a thousand others is too deep for the checker.)
     const init = ts.isVariableDeclaration(at) && at.initializer ? skipOuter(at.initializer) : undefined;
     if (init && ts.isCallExpression(init) && CUSTOM_BUILDERS.has(a.importOf(init.expression)?.name ?? "")) return;
-    // Under other names too: `const m = cache`, `put(cache, id, doc)`, and what is inside it (`const list = cache.get(id)`).
-    const refs = first.map((e) => ({ e, alias: false, inside: false }));
-    const seen = new Set<ts.Node>();
-    // (`const state = () => kept; state().ok = true`: what a function gives.)
-    const given: Array<{ e: ts.Expression; alias: boolean; inside: boolean }> = [];
-    // (`const same = (x) => x`: what it gives back is the variable where it was given it, `same(kept)`, and not elsewhere.)
-    const back: Array<{ f: FnNode; i: number; inside: boolean }> = [];
-    const follow = (all: typeof refs, from: number): void => {
-      for (const r of all.slice(from)) {
-        const p = outer(r.e).parent;
-        const f = ts.isReturnStatement(p) ? fnOf(p) : ts.isArrowFunction(p) && p.body === outer(r.e) ? p : undefined;
-        const own = f && ts.isIdentifier(r.e) ? paramsOf(f).findIndex((q) => a.declOf(r.e) === q) : -1;
-        if (f && own >= 0) back.push({ f, i: own, inside: r.inside });
-        else if (f && !seen.has(f)) {
-          seen.add(f);
-          given.push(...(a.callsOf(f) ?? []).map((e) => ({ e, alias: true, inside: r.inside })));
-        }
-        for (const { to, inside } of this.namesFor(r.e)) {
-          if (seen.has(to)) continue;
-          seen.add(to);
-          all.push(...a.refsOf(to).map((e) => ({ e, alias: true, inside: r.inside || inside })));
-        }
-      }
-    };
-    for (let [m, n] = [0, 0]; m < refs.length || n < given.length; ) {
-      const [was, more] = [m, n];
-      [m, n] = [refs.length, given.length];
-      follow(refs, was);
-      follow(given, more);
-      for (const { f, i, inside } of back)
-        for (const call of a.callsOf(f) ?? []) {
-          const x = call.arguments[i];
-          if (seen.has(call) || (x && !call.arguments.slice(0, i + 1).some(ts.isSpreadElement) && ![...refs, ...given].some((r) => r.e.getSourceFile() === x.getSourceFile() && r.e.pos >= x.pos && r.e.end <= x.end))) continue;
-          seen.add(call);
-          given.push({ e: call, alias: true, inside });
-        }
-    }
+    const { refs, given } = this.reached(first);
     const whole = refs.filter((r) => !r.inside).map((r) => r.e);
     if (this.all.some((c) => (c.at === at || c.top === at) && c.problem)) return;
     if (whole.length && this.isWeak(whole[0]!) && whole.every((r) => this.keyedByCtx(r))) {
@@ -1047,6 +1089,7 @@ export function repeatable(a: Analysis, e: ts.Expression): boolean {
   if (ts.isElementAccessExpression(x)) return to(x.expression) && to(x.argumentExpression);
   return false;
 }
+const isInside = (n: ts.Node, of: ts.Node): boolean => n.getSourceFile() === of.getSourceFile() && n.pos >= of.pos && n.end <= of.end;
 /** Whether the name `x` of a class (declared as `own`) hands the class itself to something, which may make an instance of it. */
 function isGiven(x: ts.Identifier, own: ts.Identifier): boolean {
   const e = outer(x);

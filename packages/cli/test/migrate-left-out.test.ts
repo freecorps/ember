@@ -103,7 +103,7 @@ describe("a file that the codemod throws on", () => {
   it("is one that does not parse, too: the item has the line, and says to correct it", () => {
     const r = convert({ ...APP, "access.ts": ACCESS.replace("if (!user)", "if (!user") });
     expect(items(r).map((f) => [f.severity, f.file])).toEqual([["manual", "access.ts"]]);
-    expect(items(r)[0]!.message).toMatch(/\(it does not parse, line 6: '\)' expected\.\).* Correct it, and run the codemod again$/);
+    expect(items(r)[0]!.message).toMatch(/\(it does not parse, line 7: '\)' expected\.\).* Correct it, and run the codemod again$/);
     expect(items(r)[0]!.message).not.toContain("fault of the codemod");
     expect(r.outputs["access.ts"]!.split("\n").filter((x) => x && !x.startsWith("//"))).toEqual(["export {};", expect.stringMatching(/^throw new Error\(/)]);
     expect(r.outputs["notes.ts"]).toContain("handler: async (ctx) => { await requireUser(ctx);");
