@@ -23,6 +23,7 @@
 
 import ts from "typescript";
 import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { replacedMember } from "./own-ctx.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
 
@@ -516,7 +517,11 @@ export function wrapsOther(a: Analysis, registry: ts.Symbol): string | undefined
   for (const d of registry.declarations ?? []) for (const r of a.references.of(d)) {
     const m = outer(r).parent;
     const call = outer(m).parent;
-    if (ts.isPropertyAccessExpression(m) && ts.isCallExpression(call) && call.expression === outer(m) && a.isWrapDB(call) && !isOwn(call.arguments[0]!)) return `\`${norm(call, 60)}\`, ${a.where(call)}`;
+    if (ts.isPropertyAccessExpression(m) && ts.isCallExpression(call) && call.expression === outer(m) && a.isWrapDB(call) && !isOwn(call.arguments[0]!)) {
+      // (Then no `ctx` of the app is known to be Ember's.)
+      const by = replacedMember(a);
+      return `\`${norm(call, 60)}\`, ${a.where(call)}${by ? `, and \`${norm(by, 60)}\`, ${a.where(by)}, puts another member on what may be a \`ctx\`` : ""}`;
+    }
   }
   return undefined;
 }

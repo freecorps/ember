@@ -19,6 +19,7 @@ import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
+import { dbUsesItem } from "./db-uses.ts";
 import { errorText, FileError, inFile, isLeftOut, leftOutFile } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
@@ -411,6 +412,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => {
     a.reportBlocked();
     triggersItem(a);
+    dbUsesItem(a);
     claimsItem(a);
     unconvertedItems(a);
   });

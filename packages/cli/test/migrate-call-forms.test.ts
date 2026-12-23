@@ -2,7 +2,7 @@
 // and `ctx.db.get?.(id)` convert as `ctx.db.get(id)` does, with the same items.
 
 import { expect, it } from "vitest";
-import { app, HEAD } from "./migrate-app.ts";
+import { app, compare, HEAD } from "./migrate-app.ts";
 
 const fn = (kind: string, body: string) => `export const f = ${kind}({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${body} } });\n`;
 const NEED = `const need = async (ctx: any) => { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return {}; };\n`;
@@ -66,4 +66,21 @@ it("a call converts the same in every form it can be written in", async () => {
   const differ: unknown[] = [];
   for (const call of Object.keys(CALLS)) for (const form of Object.keys(FORMS)) if (JSON.stringify(of(call, form)) !== JSON.stringify(of(call, "plain"))) differ.push({ [`${call}_${form}`]: of(call, form), plain: of(call, "plain") });
   expect(differ).toEqual([]);
+}, 60_000);
+
+/** An object of the app's that is called `Promise`, and refuses what is empty: its calls are not the language's. */
+const OWN_PROMISE = `const Promise = { all: async (xs: any[]) => { for (const x of xs) if (!(await x)) throw new Error("denied"); return xs; }, resolve: async (x: any) => { if (!(await x)) throw new Error("denied"); return x; } };`;
+it.each([
+  ["of the file", `${OWN_PROMISE}\n`, {}],
+  ["of another file", "", { "lib.ts": `export ${OWN_PROMISE}\n` }],
+])("a `Promise` of the app, %s, is not the language's", async (where, pre, files) => {
+  const isIn = `const isIn = async (ctx: QueryCtx) => !!(await ctx.auth.getUserIdentity());\n`;
+  const uses = { all: "await Promise.all([isIn(ctx)]);", resolve: "await Promise.resolve(isIn(ctx));", then: "await Promise.resolve(isIn(ctx)).then((x: any) => x);" };
+  const fns = Object.entries(uses).map(([k, use]) => `export const ${k}Fn = query({ args: { id: v.id("docs") }, handler: async (ctx) => { ${use} return "secret"; } });\n`).join("");
+  const a = await app(`own-promise-${where.replace(/ /g, "-")}`, `${HEAD}${pre ? "" : `import { Promise } from "./lib";\n`}${pre}${isIn}${fns}`, files);
+  const out = await compare(a, Object.keys(uses).map((k) => ({ fn: `${k}Fn`, kind: "query" as const })));
+  for (const k of Object.keys(uses)) expect(out[`${k}Fn`]!.original, k).toEqual([{ error: "denied" }, { value: "secret" }]);
+  // (They stay `async`, each with its item: refused for everyone.)
+  for (const k of Object.keys(uses)) expect(out[`${k}Fn`]!.converted[0], a.text).toEqual({ error: expect.stringMatching(/denied|returned a Promise/) });
+  expect(a.r.findings.filter((f) => f.code === "async-handler" && f.severity === "manual")).toHaveLength(3);
 }, 60_000);

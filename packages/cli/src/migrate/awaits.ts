@@ -8,7 +8,7 @@
 // The `return` of an async function waits too, so it gets the same two answers. This is what makes a direct call plain:
 // whatever a function that was async returns now, it is no Promise.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, isSettle, LOGICAL, promiseStatic, skipOuter } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, isSettle, LOGICAL, skipOuter } from "./analyze.ts";
 import { rootOf } from "./own-ctx.ts";
 
 /** What a type of the language's own library is when it is no Promise. */
@@ -58,7 +58,7 @@ export class Awaits {
 
   private plainCall(x: ts.CallExpression, seen: Set<ts.Node>): boolean {
     const a = this.a;
-    const ps = promiseStatic(x);
+    const ps = this.a.promiseStatic(x);
     if (ps) return ps === "all" || ps === "reject" || (ps === "resolve" && (!x.arguments[0] || this.plain(x.arguments[0], seen))); // (the elements of an `all` are asked there)
     if (a.refusesInActions(x)) return true; // (checked by itself)
     if (a.auth?.converted.has(x)) return true; // (authCompat.ts gives a value, or fails)
@@ -191,7 +191,7 @@ export class Awaits {
       return !!init && this.isList(init, depth + 1);
     }
     if (!ts.isCallExpression(x)) return false;
-    if (promiseStatic(x) === "all") return true;
+    if (this.a.promiseStatic(x) === "all") return true;
     const callee = skipOuter(x.expression);
     if (!ts.isPropertyAccessExpression(callee)) return false;
     const name = callee.name.text;

@@ -162,7 +162,9 @@ describe("a file that the codemod throws on", () => {
     for (const r of [early, analysis]) expect([r.outputs, r.findings, r.errors, r.sync, r.files]).toEqual([late.outputs, late.findings, late.errors, late.sync, late.files]);
   });
 
-  it("is known in every loop over files and functions: one that throws in any of them names it", () => {
+  // (A whole conversion for each loop: a part of them in each case.)
+  const PARTS = 4;
+  it.each(Array.from({ length: PARTS }, (_, i) => i))("is known in every loop over files and functions: one that throws in any of them names it (part %i)", (part) => {
     const files = {
       "access.ts": `${ACCESS}import { Triggers } from "convex-helpers/server/triggers";
 import { customCtx, customMutation, customQuery } from "convex-helpers/server/customFunctions";
@@ -198,16 +200,18 @@ export const add = write({ args: { body: v.string() }, handler: async (ctx, a) =
     });
     expect(convert(files).notConverted).toEqual([]);
     const loops = calls;
-    let threw = 0;
-    for (let i = 0; i < loops; i++) {
+    const threw: number[] = [];
+    const tried: number[] = [];
+    for (let i = part; i < loops; i += PARTS) {
+      tried.push(i);
       [calls, at, hit] = [0, i, false];
       const r = convert(files);
-      if (hit) threw++;
+      if (hit) threw.push(i);
       else expect(r.notConverted).toEqual([]);
       if (hit) expect([r.notConverted, r.outputs, r.findings]).toEqual([out.notConverted, out.outputs, out.findings]);
     }
     // (Every loop has that file, and there are many.)
-    expect([threw, loops > 9]).toEqual([loops, true]);
+    expect([threw, loops > 9]).toEqual([tried, true]);
   });
 
   it("may be a copy of a module outside the folder: the item names the module", () => {

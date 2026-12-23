@@ -16,7 +16,7 @@ const WRITERS = new Set(["assign", "defineProperty", "defineProperties", "setPro
 
 /** The symbols bound to a ctx path (`Analysis.roots`) that are the ctx of Ember, or a part of it. */
 export function ownCtx(a: Analysis): Set<ts.Symbol> {
-  if (replacesMember(a)) return new Set();
+  if (replacedMember(a)) return new Set();
   const lost: ts.Symbol[] = [];
   /** From a ctx to the parameters and variables that are given it. */
   const given = new Map<ts.Symbol, ts.Symbol[]>();
@@ -110,18 +110,25 @@ function writes(call: ts.CallExpression): boolean {
   const callee = skipOuter(call.expression);
   return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && (callee.expression.text === "Object" || callee.expression.text === "Reflect") && WRITERS.has(callee.name.text);
 }
-/** Whether the app writes a member of a ctx on an object that is not known to be one, nor to be another: `box.ctx.db = guarded`. */
-function replacesMember(a: Analysis): boolean {
-  let hit = false;
+/** Where the app writes a member of a ctx on an object that is not known to be one, nor to be another: `box.ctx.db = guarded`. */
+export function replacedMember(a: Analysis): ts.Node | undefined {
+  let hit: ts.Node | undefined;
   const isCtx = (e: ts.Expression) => !a.ctxPath(e) && !!a.checker.getPropertyOfType(a.checker.getApparentType(a.checker.getTypeAtLocation(e)), "db");
   const visit = (n: ts.Node): void => {
     if (hit || ts.isTypeNode(n)) return;
-    if (ts.isPropertyAccessExpression(n) && MEMBERS.has(n.name.text) && writeOf(n) !== undefined) hit = skipOuter(n.expression).kind !== ts.SyntaxKind.ThisKeyword && !a.ctxPath(n.expression);
-    else if (ts.isCallExpression(n) && n.arguments[0] && writes(n)) hit = isCtx(n.arguments[0]);
+    if (ts.isPropertyAccessExpression(n) && MEMBERS.has(n.name.text) && writeOf(n) !== undefined) hit = skipOuter(n.expression).kind !== ts.SyntaxKind.ThisKeyword && !a.ctxPath(n.expression) && !isNew(a, n.expression) ? outerOf(n).parent : undefined;
+    else if (ts.isCallExpression(n) && n.arguments[0] && writes(n)) hit = isCtx(n.arguments[0]) ? n : undefined;
     ts.forEachChild(n, visit);
   };
   a.eachFile(visit);
   return hit;
+}
+/** A constant that is an object written there, with nothing in it that comes from elsewhere: `const cache: any = {}`. */
+function isNew(a: Analysis, e: ts.Expression): boolean {
+  const x = skipOuter(e);
+  const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
+  const made = init && skipOuter(init);
+  return !!made && ts.isObjectLiteralExpression(made) && !made.properties.some(ts.isSpreadAssignment);
 }
 
 /** What a builder is given besides its base, through a constant that holds it, and out of `customCtxAndArgs({ … })`. */

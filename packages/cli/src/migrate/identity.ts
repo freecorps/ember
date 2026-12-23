@@ -154,14 +154,9 @@ function itemOf(a: Analysis, d: ts.BindingElement): ts.Expression | undefined {
   const i = d.parent.elements.indexOf(d);
   let x = skipOuter(v.initializer);
   if (ts.isAwaitExpression(x)) x = skipOuter(x.expression);
-  if (ts.isCallExpression(x) && promiseStatic(a, x) === "all" && x.arguments[0]) x = skipOuter(x.arguments[0]);
+  if (ts.isCallExpression(x) && a.promiseStatic(x) === "all" && x.arguments[0]) x = skipOuter(x.arguments[0]);
   return ts.isArrayLiteralExpression(x) && !x.elements.slice(0, i + 1).some(ts.isSpreadElement) ? x.elements[i] : undefined;
 }
-/** `Promise.all(…)` → `all`. */
-const promiseStatic = (a: Analysis, c: ts.CallExpression): string | undefined => {
-  const f = skipOuter(c.expression);
-  return ts.isPropertyAccessExpression(f) && ts.isIdentifier(f.expression) && f.expression.text === "Promise" && !a.inProjectDecl(f.expression) ? f.name.text : undefined;
-};
 /** Every function a call may run, each of the app: none of a name that is written to, nor a method that may be another's (classes.ts). */
 function calledBy(a: Analysis, callee: ts.Expression): readonly FnNode[] | undefined {
   const fns = a.callers.records.calledAt(callee);
@@ -354,7 +349,7 @@ function followIdentity(a: Analysis, call: ts.Node, within: (n: ts.Node) => bool
       // `console.log("read by", JSON.stringify(who))`
       const to = outerOf(p).parent;
       if (p.expression.getText() === "JSON.stringify" && ts.isCallExpression(to) && to.expression !== outerOf(p) && isConsole(a, to.expression)) return void (all = false);
-      const how = promiseStatic(a, p);
+      const how = a.promiseStatic(p);
       if ((how === "all" && key !== undefined) || how === "resolve") return on(p);
       const i = p.arguments.indexOf(x as ts.Expression);
       if (!p.arguments.slice(0, i).some(ts.isSpreadElement)) return given(p.expression, i, p, path, own);
@@ -365,7 +360,7 @@ function followIdentity(a: Analysis, call: ts.Node, within: (n: ts.Node) => bool
   const listed = (list: ts.ArrayLiteralExpression, i: string, path: Path, own: Own): void => {
     let y = outerOf(list);
     const call = y.parent;
-    if (ts.isCallExpression(call) && call.arguments[0] === y && promiseStatic(a, call) === "all") y = outerOf(call);
+    if (ts.isCallExpression(call) && call.arguments[0] === y && a.promiseStatic(call) === "all") y = outerOf(call);
     if (ts.isAwaitExpression(y.parent)) y = outerOf(y.parent);
     const v = y.parent;
     const to = ts.isVariableDeclaration(v) && v.initializer === y && ts.isArrayBindingPattern(v.name) ? v.name.elements.slice(0, Number(i) + 1) : [];

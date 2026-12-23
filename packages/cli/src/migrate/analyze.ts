@@ -145,13 +145,6 @@ export const isSettle = (n: ts.Node): boolean => {
 };
 /** A `yield` of the function that `n` is in. */
 const hasYield = (n: ts.Node): boolean => ts.isYieldExpression(n) || (!ts.isFunctionLike(n) && !!ts.forEachChild(n, (x) => hasYield(x) || undefined));
-/** `Promise.<name>(...)` (the global, not a local binding). */
-export const promiseStatic = (e: ts.Expression): string | undefined => {
-  e = skipOuter(e);
-  if (!ts.isCallExpression(e)) return undefined;
-  const c = skipOuter(e.expression);
-  return ts.isPropertyAccessExpression(c) && skipOuter(c.expression).getText() === "Promise" ? c.name.text : undefined;
-};
 /** Whether `n` is written in `of`. */
 const isInside = (n: ts.Node, of: ts.Node): boolean => n === of || (!!n.parent && isInside(n.parent, of));
 export const promiseReturn = (fn: FnNode) => !!fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText()) && fn.type.typeArguments?.length === 1;
@@ -428,6 +421,13 @@ export class Analysis {
   /** The same for the files of the program: those that are converted, or those `of` names. */
   eachFile(run: (sf: ts.SourceFile) => void, of = (sf: ts.SourceFile): boolean => this.files.has(sf.fileName)): void {
     this.each(this.program.getSourceFiles().filter(of), (sf) => sf, run);
+  }
+  /** `Promise.<name>(...)` → `<name>`: of the language's `Promise`, not of one that the app has under that name. */
+  promiseStatic(e: ts.Expression): string | undefined {
+    const x = skipOuter(e);
+    const c = ts.isCallExpression(x) ? skipOuter(x.expression) : undefined;
+    const on = c && ts.isPropertyAccessExpression(c) ? skipOuter(c.expression) : undefined;
+    return on && ts.isIdentifier(on) && on.text === "Promise" && !this.inProjectDecl(on) ? (c as ts.PropertyAccessExpression).name.text : undefined;
   }
   inProject(n: ts.Node): boolean {
     return this.files.has(n.getSourceFile().fileName);
@@ -1015,7 +1015,7 @@ export class Analysis {
   private plainCall(x: ts.Expression): boolean {
     if (ts.isIdentifier(x)) return true;
     if (!(ts.isCallExpression(x) || ts.isPropertyAccessExpression(x)) || ts.isOptionalChain(x)) return false;
-    return !ts.isCallExpression(x) || !(promiseStatic(x) || isSettle(x) || this.subtleMethod(x));
+    return !ts.isCallExpression(x) || !(this.promiseStatic(x) || isSettle(x) || this.subtleMethod(x));
   }
   /** Whether `fn` awaits a WebCrypto call that has a synchronous form. */
   private awaitsCrypto(fn: FnNode): boolean {
@@ -1040,7 +1040,7 @@ export class Analysis {
       const p = u.parent;
       if (ts.isArrayLiteralExpression(p)) {
         const all = upParens(p).parent;
-        return ts.isCallExpression(all) && promiseStatic(all) === "all" && all.arguments[0] === upParens(p) && !!awaitOf(all);
+        return ts.isCallExpression(all) && this.promiseStatic(all) === "all" && all.arguments[0] === upParens(p) && !!awaitOf(all);
       }
       let home: ts.Node | undefined = p;
       if (ts.isReturnStatement(p)) while (home && !isFnNode(home)) home = home.parent;
@@ -1356,7 +1356,7 @@ export class Analysis {
       return init ? sub(init) : undefined;
     }
     if (!ts.isCallExpression(x)) return undefined;
-    const ps = promiseStatic(x);
+    const ps = this.promiseStatic(x);
     if (ps) return ps === "all" || ps === "resolve" ? (x.arguments[0] ? sub(x.arguments[0]) : undefined) : undefined;
     const callee = skipOuter(x.expression);
     if (isSettle(x)) return sub((callee as ts.PropertyAccessExpression).expression);
@@ -1416,7 +1416,7 @@ export class Analysis {
     }
     if (ts.isCallExpression(e)) {
       const callee = skipOuter(e.expression);
-      const ps = promiseStatic(e);
+      const ps = this.promiseStatic(e);
       if (ps) return this.classifyPromiseStatic(e, ps, depth);
       if (this.isSyncCtxCall(e) || this.isQueryTerminal(e)) return { k: "sync" };
       const sm = this.subtleMethod(e);
@@ -1672,7 +1672,7 @@ export class Analysis {
       else if (ts.isConditionalExpression(p) && p.condition !== n) n = p;
       else if (ts.isAwaitExpression(p) || ts.isReturnStatement(p)) return true;
       else if (ts.isArrowFunction(p)) return p.body === n;
-      else if (ts.isArrayLiteralExpression(p)) return ts.isCallExpression(p.parent) && promiseStatic(p.parent) === "all" && p.parent.arguments[0] === p;
+      else if (ts.isArrayLiteralExpression(p)) return ts.isCallExpression(p.parent) && this.promiseStatic(p.parent) === "all" && p.parent.arguments[0] === p;
       else return false;
     }
   }
@@ -2011,7 +2011,7 @@ export class Analysis {
     if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return;
     if (ts.isBinaryExpression(p) && COMPARISONS.has(p.operatorToken.kind)) return;
     if (ts.isCallExpression(p) && p.arguments[0] === n) {
-      const ps = promiseStatic(p);
+      const ps = this.promiseStatic(p);
       if (ps && ps !== "resolve" && ps !== "reject") return;
       if (ts.isPropertyAccessExpression(p.expression) && p.expression.expression.getText() === "Array" && ["from", "isArray"].includes(p.expression.name.text) && !this.inProjectDecl(p.expression.expression as ts.Identifier)) return;
     }
@@ -2198,7 +2198,7 @@ export class Analysis {
         if (ts.isAwaitExpression(n)) {
           // `await Promise.reject(e)` as a statement: the `throw` rewrite replaces the await with the rest.
           const x = n.expression;
-          if (!(ts.isCallExpression(x) && promiseStatic(x) === "reject" && this.rejectAnchor(x))) {
+          if (!(ts.isCallExpression(x) && this.promiseStatic(x) === "reject" && this.rejectAnchor(x))) {
             if (!this.awaits.plain(x)) check(n, x);
             else {
               e.delete(n.getStart(sf), x.getStart(sf));
@@ -2233,7 +2233,7 @@ export class Analysis {
           count("for await → for");
         } else if (ts.isCallExpression(n)) {
           const callee = skipOuter(n.expression);
-          const ps = promiseStatic(n);
+          const ps = this.promiseStatic(n);
           if (this.refusesInActions(n)) {
             e.insert(n.getStart(sf), `${imp(EMBER_SERVER, "syncValue")}(`);
             e.insert(n.end, ")");
@@ -2299,7 +2299,7 @@ export class Analysis {
     if (!this.isAfterOpen(n)) return false;
     const sf = n.getSourceFile();
     let x: ts.Expression = n.expression;
-    while (ts.isCallExpression(x) && promiseStatic(x) && x.arguments[0]) x = x.arguments[0];
+    while (ts.isCallExpression(x) && this.promiseStatic(x) && x.arguments[0]) x = x.arguments[0];
     return /[([`+\-/<]/.test(sf.text[x.getStart(sf)] ?? "") || isSettle(skipOuter(n.expression));
   }
 
@@ -2567,7 +2567,7 @@ export class Analysis {
       const init = depth < 8 ? this.constInit(x) : undefined;
       return !!init && this.isValueNow(init, depth + 1);
     }
-    if (!ts.isCallExpression(x) || promiseStatic(x) || isSettle(x)) return false;
+    if (!ts.isCallExpression(x) || this.promiseStatic(x) || isSettle(x)) return false;
     if (this.isSyncCtxCall(x) || this.isQueryTerminal(x)) {
       // (Not in a function that actions call too: there it is a Promise.)
       for (let p: ts.Node = x.parent; p; p = p.parent) if (isFnNode(p) && this.candidates.get(p)?.mixed) return false;
