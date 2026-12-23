@@ -313,6 +313,32 @@ const EFFECTS: Record<string, Effect> = {
   "an object that a callback keeps in a variable": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { let r: Box | undefined; xs.forEach((x) => { r = x; }); return r; }\n"),
 };
 
+// A `this` that a function declares is no argument of its calls: each way that a parameter is used, with it and without.
+const PLAIN = 'interface Other { title: string }\nconst other: Other = { title: "a" };\n';
+const THIS: Record<string, (self: string) => Effect> = {
+  "is changed": (self) => box("mark(box);", `function mark(${self}st: Box) { st.n++; }\n`),
+  "is changed, the second": (self) => box("mark(1, box);", `function mark(${self}by: number, st: Box) { st.n += by; }\n`),
+  "is changed, among the rest": (self) => box("mark(1, box);", `function mark(${self}by: number, ...all: Box[]) { all[0]!.n += by; }\n`),
+  "is changed, in a list of its own": (self) => box("mark([box]);", `function mark(${self}all: Box[]) { for (const st of all) st.n++; }\n`),
+  "is changed, by a second function": (self) => box("twice(box);", `function mark(${self}st: Box) { st.n++; }\nfunction twice(${self}st: Box) { mark(st); }\n`),
+  "is changed, of a callback": (self) => box("[box].forEach(mark);", `function mark(${self}st: Box) { st.n++; }\n`),
+  "is changed, of a callback that is written there": (self) => box(`[box].forEach(function (${self}st: Box) { st.n++; });`),
+  "is given back, and changed": (self) => box("same(box).n++;", `function same(${self}st: Box) { return st; }\n`),
+  "is put in what it is given": (self) => box("const into: { at?: Box } = {}; put(into, box); into.at!.n++;", `function put(${self}into: { at?: Box }, st: Box) { into.at = st; }\n`),
+  "is changed, by a method": (self) => box("tools.mark(box);", `const tools = { mark(${self}st: Box) { st.n++; } };\n`),
+  "is a `Proxy`": (self) => log("void label(client);", `${CLIENT}function label(${self}p: { name: string }) { return p.name; }\n`),
+  "is a `Proxy`, and `unknown`": (self) => log("void print(client);", `${CLIENT}function print(${self}x: unknown) { return JSON.stringify(x); }\n`),
+  "is a model behind a `Proxy`": (self) => log("rename(m);", `${BASE}function rename(${self}p: { title: string }) { p.title = "b"; }\n`),
+  "is made a `Proxy` of": (self) => log("void named.title;", `${PLAIN}function watch<T extends object>(${self}x: T): T { return new Proxy(x, ${TRAPS}); }\nconst named = watch(other);\n`),
+  "is given an accessor": (self) => log("void other.title;", `${PLAIN}function count(${self}x: object) { Object.defineProperty(x, "title", { get: () => ++LOG.n }); }\ncount(other);\n`),
+  "is given a `Proxy` later": (self) => log("const row: Record<string, unknown> = {}; put(row); void print(row);", `${CLIENT}function put(${self}x: Record<string, unknown>) { x.client = client; }\nfunction print(${self}x: unknown) { return JSON.stringify(x); }\n`),
+  "is given a text later": (self) => log("void show(row);", `const row = { a: 1 };\nfunction put(${self}x: object) { Object.assign(x, { toString() { return String(++LOG.n); } }); }\nput(row);\nfunction show(${self}x: object) { return \`\${x}\`; }\n`),
+};
+for (const [k, of] of Object.entries(THIS)) {
+  EFFECTS[`a parameter that ${k}`] = of("");
+  EFFECTS[`a parameter behind a \`this\` that ${k}`] = of("this: void, ");
+}
+
 /** Three functions: the effect in one of two calls, in the callback of a list, and in a function that both of these call. */
 const code = ({ pre, act, look }: Effect) => `${HEAD}${pre}
 export const element = mutation({ args: {}, handler: async (ctx) => {

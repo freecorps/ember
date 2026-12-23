@@ -146,6 +146,15 @@ export const promiseStatic = (e: ts.Expression): string | undefined => {
 };
 export const promiseReturn = (fn: FnNode) => !!fn.type && ts.isTypeReferenceNode(fn.type) && PROMISE_TYPES.has(fn.type.typeName.getText()) && fn.type.typeArguments?.length === 1;
 
+/**
+ * The parameters that a call gives something to, in the order of its arguments: a leading `this: T` is among
+ * `fn.parameters`, and no argument is for it. Whatever goes from an argument to its parameter, or back, goes by these.
+ */
+export function paramsOf(fn: { readonly parameters: ts.NodeArray<ts.ParameterDeclaration> }): readonly ts.ParameterDeclaration[] {
+  const first = fn.parameters[0];
+  return first && ts.isIdentifier(first.name) && first.name.text === "this" ? fn.parameters.slice(1) : fn.parameters;
+}
+
 /** Visits the nodes of a function's own code, its body and the defaults of its parameters: nested functions are not entered. */
 export function forEachDirect(fn: FnNode, cb: (n: ts.Node) => void): void {
   const body = fn.body;
@@ -642,11 +651,11 @@ export class Analysis {
       const q = obj.typeArguments?.[0];
       if (ref.text !== "Parameters" || !q || !ts.isTypeQueryNode(q)) return undefined;
       const fn = this.fnOfDecl(this.declOf(ts.isQualifiedName(q.exprName) ? q.exprName.right : q.exprName));
-      const p = fn?.parameters[Number(idx.literal.text)];
+      const p = fn && paramsOf(fn)[Number(idx.literal.text)];
       if (!fn || !p || this.overloads(fn).length) return undefined; // (`Parameters` reads the last overload)
       if (p.type) return this.ctxType(p.type, depth + 1);
       const c = this.candidates.get(fn);
-      return c && (c.role === "handler" || c.role === "middleware") && p === fn.parameters[0] ? { kinds: new Set([c.kind]), path: ["ctx"] } : undefined;
+      return c && (c.role === "handler" || c.role === "middleware") && p === paramsOf(fn)[0] ? { kinds: new Set([c.kind]), path: ["ctx"] } : undefined;
     }
     if (!ts.isStringLiteral(idx.literal)) return undefined;
     const r = this.ctxType(obj, depth + 1);
@@ -847,7 +856,7 @@ export class Analysis {
         continue;
       }
       this.add(fn, kind, "middleware", name);
-      const p = fn.parameters[0];
+      const p = paramsOf(fn)[0];
       if (p) this.bind(p.name, ["ctx"]);
     }
   }
@@ -1030,7 +1039,7 @@ export class Analysis {
       }
       this.add(h, kind, "handler", this.nameOf(n));
       this.builders.set(h, [...this.builtOver(h), n.expression]);
-      const p = h.parameters[0];
+      const p = paramsOf(h)[0];
       if (p) this.bind(p.name, ["ctx"]);
       return;
     }
@@ -1054,7 +1063,7 @@ export class Analysis {
       this.triggers.push({ table: t && ts.isStringLiteralLike(t) ? t.text : "*", fn });
       if (fn) {
         this.add(fn, "mutation", "trigger", `trigger ${t && ts.isStringLiteralLike(t) ? t.text : "?"}`);
-        const p = fn.parameters[0];
+        const p = paramsOf(fn)[0];
         if (p) this.bind(p.name, ["ctx"]);
       }
     }

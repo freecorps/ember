@@ -6,7 +6,7 @@
 // object is not seen (a package that is given `ctx`, `box.ctx["db"] = guarded`, a class that keeps it and writes to it later),
 // and the reads of that ctx get no check. docs/migrate-from-convex.md lists it with the other limits.
 import ts from "typescript";
-import { type Analysis, isFnNode, outerOf, skipOuter, writeOf } from "./analyze.ts";
+import { type Analysis, isFnNode, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 
 /** The members of a ctx whose calls the codemod makes synchronous. */
@@ -36,12 +36,12 @@ export function ownCtx(a: Analysis): Set<ts.Symbol> {
     else {
       const f = holder.parent;
       const c = a.candidates.get(f);
-      const filled = f.parameters[0] === holder && (c?.role === "handler" || c?.role === "middleware" || c?.role === "trigger");
+      const filled = paramsOf(f)[0] === holder && (c?.role === "handler" || c?.role === "middleware" || c?.role === "trigger");
       // (The synchronous copy of a helper that actions call too is called from queries and mutations only.)
       if ((a.callers.unseen(f) && !c?.mixed) || (filled && !a.builtOver(f).every((e) => keepsCtx(a, e)))) lost.push(s);
       // (A method of a class may be called through an interface.)
       if (ts.isClassLike((ts.isMethodDeclaration(f) ? f : outerOf(f).parent).parent)) lost.push(s);
-      const at = f.parameters.indexOf(holder);
+      const at = paramsOf(f).indexOf(holder);
       for (const e of a.callers.records.ends(f)) {
         const call = e.at.parent;
         if (c?.mixed && !a.callers.isKnown(e.at)) continue;
@@ -100,7 +100,7 @@ function changesOf(a: Analysis): (d: ts.Declaration) => boolean {
     if (!ts.isCallExpression(p) || p.expression === n) return false;
     const at = p.arguments.indexOf(n);
     if (writes(p)) return at === 0;
-    return (a.callers.records.calledAt(p.expression) ?? []).some((f) => !!f.parameters[at] && named(f.parameters[at].name));
+    return (a.callers.records.calledAt(p.expression) ?? []).some((f) => !!paramsOf(f)[at] && named(paramsOf(f)[at]!.name));
   };
   return changes;
 }

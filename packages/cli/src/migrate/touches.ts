@@ -13,7 +13,7 @@
 // no case of its own in `ownOf`, is `ALL`. So is each form that runs code without a call, where that code is not found by
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, promiseStatic, skipOuter, writeOf } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, promiseStatic, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 
 const ALL = "*";
@@ -224,9 +224,9 @@ export class Database {
       // (A callback: what the array, or the function of a package, has.)
       return this.functionOf(callee) ? [undefined] : [...on, ...args.filter((e) => !isFnNode(skipOuter(e)) && this.callback(e) !== f)];
     }
-    const i = f.parameters.indexOf(d as ts.ParameterDeclaration);
+    const i = paramsOf(f).indexOf(d as ts.ParameterDeclaration);
     const spread = args.findIndex((e) => ts.isSpreadElement(e));
-    const p = f.parameters[i];
+    const p = paramsOf(f)[i];
     if (!p) return [undefined];
     const all = spread >= 0 && spread <= i ? args.slice(spread) : p.dotDotDotToken ? args.slice(i) : args.slice(i, i + 1);
     return [...all, ...(p.initializer ? [p.initializer] : []), ...defaultsIn(p.name)];
@@ -257,12 +257,12 @@ export class Database {
     const changes = new Map<Held, string>();
     for (const x of all) for (const [d, how] of x.changes) change(changes, d, how);
     const sees = new Set(all.flatMap((x) => [...x.sees]));
-    const item = each.parameters[0];
+    const item = paramsOf(each)[0];
     const given = !!item && changes.delete(item);
     if (given) {
       const of = new Set<Held>();
       if (on) this.roots(on, each.body!, of);
-      if (each.parameters.length > 2 || [...of].some((d) => sees.has(d) || changes.has(d))) return { clash: true };
+      if (paramsOf(each).length > 2 || [...of].some((d) => sees.has(d) || changes.has(d))) return { clash: true };
     }
     let adds: ts.Node | undefined;
     for (const [d, how] of changes) {
@@ -481,7 +481,7 @@ export class Database {
     if (d.dotDotDotToken || a.reassigned(d) || !isFnNode(d.parent)) return undefined;
     const f = a.declName(d.parent)?.parent as ts.Declaration | undefined;
     if (!f || a.reassigned(f) || a.references.exposed(f)) return undefined;
-    const i = d.parent.parameters.indexOf(d);
+    const i = paramsOf(d.parent).indexOf(d);
     const out: Array<{ call: ts.CallExpression; x: ts.Expression | undefined }> = [];
     for (const r of a.references.of(f)) {
       const callee = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
@@ -558,7 +558,7 @@ export class Database {
       later.push(f);
       // (A function that is given it, and gives nothing back that it may be in: what it puts there counts too.)
       for (const { x: call, f: to, i } of f.given) {
-        const p = to.parameters[i];
+        const p = paramsOf(to)[i];
         if (p && ts.isIdentifier(p.name) && !p.dotDotDotToken && isValue(this.a.checker.getTypeAtLocation(call))) names.add(p);
         else f.open = true;
       }
@@ -585,7 +585,7 @@ export class Database {
     const isGet = ts.isCallExpression(x) && ts.isPropertyAccessExpression(x.expression) && x.expression.name.text === "get" && ts.isIdentifier(x.expression.expression) && x.expression.expression.text === "Reflect" && this.isLibrary(a.declOf(x.expression.expression));
     const on = isGet ? (x as ts.CallExpression).arguments[0] : ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) ? x.expression : undefined;
     const of = on && paramOf(a, on);
-    return !!of && (of === d || (of === trap.parameters[0] && !a.reassigned(of))) && this.goesBack(call, trap, new Set());
+    return !!of && (of === d || (of === paramsOf(trap)[0] && !a.reassigned(of))) && this.goesBack(call, trap, new Set());
   }
   /** Whether `e` goes nowhere but back from `f`: `return e;`, `kept ??= e; return kept;`. */
   private goesBack(e: ts.Expression, f: FnNode, seen: Set<ts.Node>): boolean {
@@ -824,7 +824,8 @@ export class Database {
       const y = outerOf(r);
       const p = y.parent;
       if (ts.isCallExpression(p) && p.expression !== y) {
-        const to = this.functionOf(p.expression)?.parameters[p.arguments.indexOf(y as ts.Expression)];
+        const f = this.functionOf(p.expression);
+        const to = f && paramsOf(f)[p.arguments.indexOf(y as ts.Expression)];
         const callee = skipOuter(p.expression);
         const name = memberName(callee) ?? (ts.isIdentifier(callee) ? callee.text : "");
         return to ? !names.has(to) : name === "assign" || !(isPure(name) || READS_TEXT.has(name) || READS_ALL.has(name)) || !this.isLibrary(this.a.checker.getResolvedSignature(p)?.declaration);
@@ -1263,7 +1264,7 @@ export class Database {
     this.making.add(d); // (`const { make } = make();`)
     const f = ts.isCallExpression(call) && !call.arguments.length ? this.functionOf(call.expression) : undefined;
     this.making.delete(d);
-    const all = f?.body && !f.parameters.length && !isAsync(f) && !f.asteriskToken ? this.a.returnsOf(f) : [];
+    const all = f?.body && !paramsOf(f).length && !isAsync(f) && !f.asteriskToken ? this.a.returnsOf(f) : [];
     const made = all.length === 1 && all[0] ? skipOuter(all[0]) : undefined;
     if (!made || !ts.isObjectLiteralExpression(made) || made.properties.some((p) => ts.isSpreadAssignment(p) || nameOf(p.name) === ANY_NAME)) return undefined;
     const m = made.properties.find((p) => nameOf(p.name) === nameOf(d.propertyName ?? d.name));
@@ -1396,7 +1397,7 @@ export class Database {
     if (open) to.add("any");
     put.forEach(visit);
     for (const { x, f, i } of given) {
-      const p = f.parameters[i];
+      const p = paramsOf(f)[i];
       if (!p || !f.body || p.dotDotDotToken || !ts.isIdentifier(p.name)) to.add("any");
       else this.through(x, f, p, to, visit, (y, all) => this.valuesOf(p, all, y, true));
     }
@@ -1558,7 +1559,7 @@ export class Database {
         const call = isFnNode(d.parent) ? outerOf(d.parent).parent : undefined;
         const callee = call && ts.isCallExpression(call) ? skipOuter(call.expression) : undefined;
         if (!callee || !ts.isPropertyAccessExpression(callee) || !ts.isCallExpression(call!) || !this.isLibrary(a.checker.getResolvedSignature(call)?.declaration)) return false;
-        const isFirst = d.parent.parameters[0] === d && callee.name.text.startsWith("reduce");
+        const isFirst = paramsOf(d.parent)[0] === d && callee.name.text.startsWith("reduce");
         if (isPart && !defaultsIn(d.name).every((v) => to(v, true))) return false;
         return isFirst ? !!call.arguments[1] && to(call.arguments[1], deep || isPart) : to(callee.expression, true);
       }
@@ -1675,7 +1676,7 @@ export class Database {
             if (isShared(new Set([table]), writes)) hit = { read: n, table: table === ALL ? [...writes][0]! : table, isWrite: !READS.has(op) };
           } else if (g) {
             const to = new Set<ts.Node>();
-            g.parameters.forEach((p, i) => !p.dotDotDotToken && isMine(n.arguments[i]) && rowIn(p, to));
+            paramsOf(g).forEach((p, i) => !p.dotDotDotToken && isMine(n.arguments[i]) && rowIn(p, to));
             run(g, to);
           }
         }
@@ -1684,7 +1685,8 @@ export class Database {
       visit(f.body);
     };
     const items = new Set<ts.Node>();
-    if (each.parameters[0]) rowIn(each.parameters[0], items);
+    const row = paramsOf(each)[0];
+    if (row) rowIn(row, items);
     run(each, items);
     return hit;
   }
@@ -1740,7 +1742,7 @@ function keysAt(a: Analysis, n: ts.Node): ReadonlySet<string> | "any" {
       if (!ts.isBinaryExpression(y)) return "any";
       if (y.operatorToken.kind === ts.SyntaxKind.BarBarToken) return joined(each(y.left), each(y.right));
       const k = paramOf(a, y.left);
-      return y.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && k && k === trap.parameters[1] && !a.reassigned(k) && ts.isStringLiteralLike(y.right) ? new Set([y.right.text]) : "any";
+      return y.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken && k && k === paramsOf(trap)[1] && !a.reassigned(k) && ts.isStringLiteralLike(y.right) ? new Set([y.right.text]) : "any";
     };
     const keys = of ? each(of) : "any";
     if (keys !== "any") return keys;

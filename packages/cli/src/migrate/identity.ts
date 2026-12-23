@@ -3,7 +3,7 @@
 // `undefined`, and a check that denies on a claim (`if (identity.banned) throw`) lets everyone in, in silence.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
 
 export interface IdentityUse {
   /** Where: the member read, or what the identity is handed to. */
@@ -76,7 +76,7 @@ export function identityUses(a: Analysis, call: ts.Node, within: (n: ts.Node) =>
     if (ts.isCallExpression(p) && p.expression !== x) {
       const f = a.functionOf(p.expression);
       const i = p.arguments.indexOf(x as ts.Expression);
-      const param = f?.parameters[i];
+      const param = f && paramsOf(f)[i];
       if (param && !param.dotDotDotToken && !p.arguments.slice(0, i).some(ts.isSpreadElement)) return named(param.name);
     }
     add(p);

@@ -28,7 +28,7 @@
 // - `for await` and `yield*` go over a query or a direct call of a generator that converted. Not over a list that is
 //   checked first: that would run a generator to its end.
 import ts from "typescript";
-import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, promiseStatic, skipOuter, writeOf } from "./analyze.ts";
+import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, promiseStatic, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { ownCtx } from "./own-ctx.ts";
@@ -315,7 +315,7 @@ export class StartedCalls {
     if (!d || !p || !ts.isParameter(p) || ts.isBindingElement(d) === ts.isPropertyAccessExpression(x) || a.reassigned(d)) return false;
     const name = ts.isBindingElement(d) ? (d.propertyName ?? d.name).getText() : (x as ts.PropertyAccessExpression).name.text;
     const def = ts.isPropertyAssignment(outerOf(p.parent).parent) ? outerOf(p.parent).parent.parent : p.parent.parent;
-    if (!ts.isObjectLiteralExpression(def) || p.parent.parameters[1] !== p || def.properties.some((y) => ts.isSpreadAssignment(y))) return false;
+    if (!ts.isObjectLiteralExpression(def) || paramsOf(p.parent)[1] !== p || def.properties.some((y) => ts.isSpreadAssignment(y))) return false;
     const call = outerOf(def).parent;
     const by = ts.isCallExpression(call) && call.arguments[0] && skipOuter(call.arguments[0]) === def ? a.importOf(call.expression) : undefined;
     if (!by || !BUILDERS[by.name] || !/(^|\/)_generated\/server(\.js)?$/.test(by.module) || memberOf(def, "handler") !== p.parent) return false;
@@ -409,7 +409,7 @@ export class StartedCalls {
       const h = call && (p as ts.PropertyAccessExpression).name.text !== "finally" ? call.arguments[(p as ts.PropertyAccessExpression).name.text === "catch" ? 0 : 1] : undefined;
       if (h) {
         const f = this.a.callbackOf(h);
-        return !f?.body || uses(f.body, f.parameters[0]?.name) ? h : undefined;
+        return !f?.body || uses(f.body, paramsOf(f)[0]?.name) ? h : undefined;
       }
       if (ts.isTryStatement(p) && p.tryBlock === n && p.catchClause) return uses(p.catchClause.block, p.catchClause.variableDeclaration?.name) ? p.catchClause : undefined;
     }
