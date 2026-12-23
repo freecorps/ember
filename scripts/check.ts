@@ -232,6 +232,7 @@ if (import.meta.main) {
     ...buildTestTasks(workspaces.filter((w) => w.hasTest).map((w) => w.name), workspaces),
     { label: "test:model (@freecorps/ember-runtime, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:job", "all"], weight: 15, slots: 2 },
     { label: "test:model:replicated (@freecorps/ember-runtime, replicated model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:replicated", "all"], weight: 15, slots: 2 },
+    { label: "test:model:gidx (@freecorps/ember-runtime, global index model)", cmd: "bun", args: ["run", "--cwd", "packages/runtime", "test:model:gidx"], weight: 15, slots: 2 },
     { label: "test:model (@freecorps/ember-auth, refresh model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model"], weight: 12, slots: 2 },
     { label: "test:model:directory (@freecorps/ember-auth, directory model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:directory", "ci"], weight: 18, slots: 2 },
     { label: "test:model:commands (@freecorps/ember-auth, commands model)", cmd: "bun", args: ["run", "--cwd", "packages/auth", "test:model:commands"], weight: 15, slots: 2 },
