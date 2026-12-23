@@ -88,7 +88,7 @@ export class Records {
     if (ts.isFunctionDeclaration(fn)) walk.uses(fn, []);
     else if (ts.isMethodDeclaration(fn)) {
       if (ts.isObjectLiteralExpression(fn.parent)) walk.member(fn, []);
-      else for (const r of this.references.of(fn)) walk.use(r, []);
+      else for (const r of [...this.references.of(fn), ...this.references.ofKin(fn)]) walk.use(r, []);
     } else {
       walk.follow(fn, []);
       // `async function me(ctx) { kept.f = me; … }`

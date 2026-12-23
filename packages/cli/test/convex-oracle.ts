@@ -3,6 +3,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { compareValues, type Value } from "convex/values";
 
 type Row = Record<string, unknown> & { _id: string };
 type Fn = { _handler: (ctx: unknown, args: unknown) => unknown; isQuery?: boolean; isMutation?: boolean };
@@ -50,10 +51,29 @@ export const CLAIMS: Record<string, unknown> = { banned: true, plan: "free", ema
 /** The one whose row has no name: no claim in Convex, `null` in Ember's JWT. */
 export const NAMELESS = "bo";
 
+/** The rows of an index's range: `eq` on its first fields, then a bound or two on the next. Anything else Convex refuses too. */
+function inRange(fields: readonly string[], range: (q: unknown) => unknown): (row: Row) => boolean {
+  const tests: Array<(row: Row) => boolean> = [];
+  const sides = new Set<string>();
+  let at = 0;
+  const bound = (op: string, holds: (order: number) => boolean) => (field: string, value: Value | undefined) => {
+    const side = op.slice(0, 2);
+    if (fields[at] !== field || (op === "eq" ? sides.size : sides.has(side))) throw new Error(`${op}("${field}") is out of the order of the index (${fields.join()})`);
+    if (op === "eq") at++;
+    else sides.add(side);
+    tests.push((row) => holds(compareValues(row[field] as Value | undefined, value)));
+    return q;
+  };
+  const q = { eq: bound("eq", (o) => o === 0), gt: bound("gt", (o) => o > 0), gte: bound("gte", (o) => o >= 0), lt: bound("lt", (o) => o < 0), lte: bound("lte", (o) => o <= 0) };
+  range(q);
+  return (row) => tests.every((test) => test(row));
+}
+
 const later = () => new Promise<void>((r) => setImmediate(r));
 
 export async function oracle(dir: string): Promise<Oracle> {
   const mod = (await import(pathToFileURL(join(dir, "convex", "b.ts")).href)) as Record<string, Fn>;
+  const schema = ((await import(pathToFileURL(join(dir, "convex", "schema.ts")).href)) as { default: { tables: Record<string, { " indexes"(): Array<{ indexDescriptor: string; fields: string[] }> }> } }).default;
   let tables: Record<string, Row[]> = {};
   let next = 0;
   const find = (id: string) => tables[id.split("|")[0]!]?.find((r) => r._id === id);
@@ -65,14 +85,33 @@ export async function oracle(dir: string): Promise<Oracle> {
       return row ? { ...row } : null;
     },
     query(table: string) {
-      const all = async () => (await later(), (tables[table] ?? []).map((r) => ({ ...r })));
+      let fields: readonly string[] = [];
+      let isIn = (_: Row) => true;
+      let way = "asc";
+      // (Rows of one key are in the order they were written.)
+      const all = async () => {
+        await later();
+        const rows = (tables[table] ?? []).filter(isIn).map((r) => ({ ...r }));
+        rows.sort((a, b) => fields.reduce((o, f) => o || compareValues(a[f] as Value | undefined, b[f] as Value | undefined), 0));
+        return way === "desc" ? rows.reverse() : rows;
+      };
       const q = {
-        withIndex: () => q,
+        withIndex(name: string, range?: (q: unknown) => unknown) {
+          const index = schema.tables[table]![" indexes"]().find((x) => x.indexDescriptor === name);
+          if (!index) throw new Error(`no index ${table}.${name}`);
+          fields = index.fields;
+          if (range) isIn = inRange(fields, range);
+          return q;
+        },
         fullTableScan: () => q,
-        order: () => q,
+        order: (to: string) => ((way = to), q),
         collect: all,
         first: async () => (await all())[0] ?? null,
-        unique: async () => (await all())[0] ?? null,
+        unique: async () => {
+          const rows = await all();
+          if (rows.length > 1) throw new Error("more than one row");
+          return rows[0] ?? null;
+        },
         take: async (n: number) => (await all()).slice(0, n),
         async *[Symbol.asyncIterator]() {
           yield* await all();

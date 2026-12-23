@@ -6,6 +6,7 @@
 import ts from "typescript";
 import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS } from "./apis.ts";
+import { isTest } from "./references.ts";
 
 type Test = (e: ts.Expression) => boolean;
 type Seen = Set<ts.Node>;
@@ -31,7 +32,7 @@ export function isRealCtx(a: Analysis, e: ts.Expression, seen: Seen = new Set())
 
 /** The `auth` of one: `ctx.auth`, `const { auth } = ctx`, a parameter that is given it. */
 export function isRealAuth(a: Analysis, e: ts.Expression, seen: Seen = new Set()): boolean {
-  return isAuthOfCtx(a, e, seen) && isAuthKept(a);
+  return isAuthKept(a) && isAuthOfCtx(a, e, seen);
 }
 function isAuthOfCtx(a: Analysis, e: ts.Expression, seen: Seen): boolean {
   const x = skipOuter(e);
@@ -54,28 +55,96 @@ function isAuthOfCtx(a: Analysis, e: ts.Expression, seen: Seen): boolean {
 }
 
 const kept = new WeakMap<Analysis, boolean>();
-/** Whether nothing in the app changes the `auth` of a real one: `ctx.auth = …`, `Object.assign(ctx, …)`. */
+/** The members that make a `ctx` answer who asks. */
+const WHO = new Set(["auth", "getUserIdentity"]);
+/** Of `Object` and `Reflect`: those that write to what they are given first, and those that call any function. */
+const WRITERS = new Set(["assign", "defineProperty", "defineProperties", "setPrototypeOf", "set", "deleteProperty", "apply", "construct"]);
+/**
+ * Whether nothing in the app may change the `auth` of a real one. Asked of the write, not of what it writes to: a `ctx` has too
+ * many ways to a name (`[ctx].forEach(become)`, `const box = { ctx }`, `this.c`), so a write of a member `auth` or
+ * `getUserIdentity` to any object counts, one by a computed name to what may be a `ctx` by its type too, and `Object.assign` and
+ * the like, unless what they write to is an object made there, or is seen to be other members. (Not a package that writes to
+ * the `ctx` it is given.)
+ */
 function isAuthKept(a: Analysis): boolean {
-  const hit = kept.get(a);
-  if (hit !== undefined) return hit;
-  // (Asked again on the way: of the same code.)
-  kept.set(a, true);
-  const isReal = (e: ts.Expression) => isRealCtx(a, e) || isAuthOfCtx(a, e, new Set());
-  const isChange = (n: ts.Node): boolean => {
-    if (ts.isPropertyAccessExpression(n) && !(n.name.text === "auth" || n.name.text === "getUserIdentity")) return false;
-    if (ts.isPropertyAccessExpression(n) || (ts.isElementAccessExpression(n) && !(ts.isStringLiteralLike(n.argumentExpression) && !["auth", "getUserIdentity"].includes(n.argumentExpression.text)))) return isWritten(outerOf(n)) && isReal(n.expression);
-    if (!ts.isCallExpression(n) || !ts.isPropertyAccessExpression(n.expression) || !n.arguments[0]) return false;
-    const of = n.expression.expression.getText();
-    return (of === "Object" || of === "Reflect") && /^(assign|define|set)/.test(n.expression.name.text) && isReal(n.arguments[0]);
+  let out = kept.get(a);
+  if (out === undefined) {
+    let changed = false;
+    const visit = (n: ts.Node): void => {
+      changed ||= changesAuth(a, n);
+      if (!changed) ts.forEachChild(n, visit);
+    };
+    for (const sf of a.program.getSourceFiles()) if (!changed && a.files.has(sf.fileName) && !isTest(sf)) visit(sf);
+    kept.set(a, (out = !changed));
+  }
+  return out;
+}
+function changesAuth(a: Analysis, n: ts.Node): boolean {
+  if (ts.isPropertyAccessExpression(n)) {
+    // (`_.assign(ctx, …)` is as good as `Object.assign`.)
+    if (/^(assign|defineProperty|defineProperties)$/.test(n.name.text) && !isGlobal(a, n.expression) && !a.functionOf(n)) return isWriter(a, n, n.name.text);
+    return /^__define[GS]etter__$/.test(n.name.text) || (WHO.has(n.name.text) && isWritten(outerOf(n)));
+  }
+  if (ts.isElementAccessExpression(n)) return isWritten(outerOf(n)) && mayName(a, n.argumentExpression) && mayBeCtx(a, n.expression);
+  return ts.isIdentifier(n) && isGlobal(a, n) && writesByName(a, n);
+}
+/** The global `Object` or `Reflect`. */
+const isGlobal = (a: Analysis, e: ts.Expression): boolean => ts.isIdentifier(e) && (e.text === "Object" || e.text === "Reflect") && !a.inProjectDecl(e);
+/** Whether a use of the global `Object` or `Reflect` may write one of the two: the call itself is read, any other use of a writer is not. */
+function writesByName(a: Analysis, n: ts.Identifier): boolean {
+  if (ts.isTypeNode(n.parent)) return false;
+  const x = outerOf(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n ? n.parent : n);
+  const p = x.parent;
+  // `Object(x)`, `x.constructor === Object`, `x instanceof Object`
+  if (ts.isCallExpression(p) && p.expression === x) return false;
+  if (ts.isBinaryExpression(p) && p.operatorToken.kind !== ts.SyntaxKind.EqualsToken && p.operatorToken.kind !== ts.SyntaxKind.CommaToken) return false;
+  const name = ts.isPropertyAccessExpression(p) ? p.name.text : ts.isElementAccessExpression(p) && ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : undefined;
+  if (name === undefined) return true;
+  return WRITERS.has(name) && isWriter(a, p, name);
+}
+/** Whether `f`, one of the writers, may write one of the two where it is used: called there, its arguments say. */
+function isWriter(a: Analysis, f: ts.Node, name: string): boolean {
+  const call = outerOf(f).parent;
+  if (!ts.isCallExpression(call) || call.expression !== outerOf(f) || call.arguments.some(ts.isSpreadElement)) return true;
+  const [to, ...rest] = call.arguments;
+  if (!to || isMade(a, to)) return false;
+  if (name === "assign") return !rest.every(isOther);
+  if (name === "defineProperties") return !rest[0] || !isOther(rest[0]);
+  return !["defineProperty", "set", "deleteProperty"].includes(name) || !rest[0] || mayName(a, rest[0]);
+}
+/** An object literal, each member of it by a name that is neither. */
+const isOther = (e: ts.Expression): boolean => {
+  const o = skipOuter(e);
+  return ts.isObjectLiteralExpression(o) && o.properties.every((p) => (ts.isSpreadAssignment(p) ? isOther(p.expression) : !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) && !WHO.has(p.name.text)));
+};
+/** An object written there, or a constant that is one: no `ctx` of Convex's, whatever it holds. */
+const isMade = (a: Analysis, e: ts.Expression): boolean => {
+  const x = skipOuter(e);
+  const o = ts.isIdentifier(x) ? a.constInit(x) : x;
+  return !!o && [ts.SyntaxKind.ObjectLiteralExpression, ts.SyntaxKind.ArrayLiteralExpression].includes(skipOuter(o).kind);
+};
+/** Whether a computed name may be one of the two: by its text, or its type. */
+function mayName(a: Analysis, e: ts.Expression): boolean {
+  const x = skipOuter(e);
+  if (ts.isStringLiteralLike(x)) return WHO.has(x.text);
+  const t = a.checker.getTypeAtLocation(x);
+  return (t.isUnion() ? t.types : [t]).some((u) => (u.isStringLiteral() ? WHO.has(u.value) : !(u.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.ESSymbolLike))));
+}
+/** Whether what is written to may be a `ctx` or an `auth`: of no type, of any object, or of a type that has one of the two. */
+function mayBeCtx(a: Analysis, e: ts.Expression): boolean {
+  if (isMade(a, e)) return false;
+  const isOpen = (t: ts.Type): boolean => {
+    if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.NonPrimitive)) return true;
+    if (t.isUnionOrIntersection()) return t.types.some(isOpen);
+    if ([...WHO].some((m) => t.getProperty(m))) return true;
+    const of = t.getStringIndexType();
+    return !!of && isOpen(of);
   };
-  let changed = false;
-  const visit = (n: ts.Node): void => {
-    changed ||= isChange(n);
-    if (!changed) ts.forEachChild(n, visit);
-  };
-  for (const sf of a.program.getSourceFiles()) if (!changed && a.files.has(sf.fileName)) visit(sf);
-  kept.set(a, !changed);
-  return !changed;
+  // (What it was before a cast: `(c as Record<string, number>)[k] = …`.)
+  for (let x = e; ; x = (x as ts.AsExpression).expression) {
+    if (isOpen(a.checker.getTypeAtLocation(x))) return true;
+    if (x === skipOuter(x)) return false;
+  }
 }
 
 /** The one declaration of a local name. */

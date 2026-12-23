@@ -498,6 +498,70 @@ describe("ember migrate convex: who may call a function", () => {
     }
   }, 60_000);
 
+  // (`property`: a function in a field of a class is never converted.)
+  // A query makes the object and keeps it, so nothing in the action names its class; only the class it is typed by.
+  const NIGHT: Record<string, { members: string; made?: string; args?: string }> = {
+    param: { members: "async check(ctx: QueryCtx) { CHECK }", args: "ctx" },
+    property: { members: "check = async (ctx: QueryCtx) => { CHECK };", args: "ctx" },
+    among: { members: "async check({ ctx }: { ctx: QueryCtx; seat: number }) { CHECK }", args: "{ ctx, seat: 1 }" },
+    deeper: { members: "async check(o: { at: { ctx: QueryCtx } }) { const { ctx } = o.at; CHECK }", args: "{ at: { ctx } }" },
+    listed: { members: "async check([ctx]: [QueryCtx]) { CHECK }", args: "[ctx]" },
+    untyped: { members: "async check(o: { c: any }) { const ctx: QueryCtx = o.c; CHECK }", args: "{ c: ctx }" },
+    field: { members: "constructor(private readonly ctx: QueryCtx) { super(); } async check() { const { ctx } = this; CHECK }", made: "ctx" },
+    fieldOf: { members: "constructor(private readonly auth: Auth) { super(); } async check() { const ctx = { auth: this.auth }; CHECK }", made: "ctx.auth" },
+    helper: { members: "constructor(private readonly ctx: QueryCtx) { super(); } async check() { await this.inner(); } async inner() { const { ctx } = this; CHECK }", made: "ctx" },
+  };
+  it("a method that an action calls by the type of the class it overrides keeps its check, wherever its ctx is", async () => {
+    for (const [name, { members, made = "", args = "" }] of Object.entries(NIGHT)) {
+      const { r } = await app(
+        `callers-heir-${name}`,
+        `${HEAD}class Desk { ${name === "property" ? "check: (_: any) => Promise<any> = async () => {};" : "async check(_?: any): Promise<any> {}"} }\nclass Night extends Desk { ${members.replace("CHECK", CHECK)} }\nlet kept: Desk | undefined;\n${fnOf("query", "q", `const desk = new Night(${made}); kept = desk; await desk.check(${args});`)}${fnOf("action", "a", `await kept!.check(${args});`)}`,
+        {},
+        true,
+      );
+      expect(r.outputs["b.ts"], name).toContain("await ctx.auth.getUserIdentity()");
+      expect(r.findings.filter((f) => f.severity === "manual").map((f) => f.message).join("\n"), name).toMatch(name === "property" ? /q stays async/ : /not only queries and mutations may call it \(`(this|kept!)\.(check|inner)/);
+    }
+  }, 120_000);
+  it("not one that has no ctx: who calls it by the class above says nothing of the others", async () => {
+    const { r } = await app(
+      "callers-heir-data",
+      `${HEAD}abstract class Shelf { abstract isOpen(row: { body: string }): boolean; first(rows: { body: string }[]) { return rows.find((x) => this.isOpen(x)); } }
+class Books extends Shelf { rows = [{ body: "secret" }]; isOpen(row: { body: string }) { return row.body.length > this.rows.length; } static async load(ctx: QueryCtx) { ${CHECK} } }
+const kept: { shelf?: Shelf } = {};
+${fnOf("query", "q", "await Books.load(ctx); kept.shelf = new Books();")}${fnOf("action", "a", `kept.shelf?.first([{ body: "x" }]);`)}`,
+      {},
+      true,
+    );
+    expect(r.outputs["b.ts"]).toContain("static load(ctx: QueryCtx)");
+    expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  }, 60_000);
+  // The limit of the index: a call by a type that only looks like the class, or by none. The check fails there, for everyone.
+  it("a method that an action calls by another type, or by `any`, refuses there: no check passes unseen", async () => {
+    const LIKE: Record<string, [string, string, string]> = {
+      any: ["let kept: any;", "kept = desk;", "await kept.check(ctx);"],
+      caught: ["let kept: any;", "kept = desk;", "try { await kept.check(ctx); } catch {}"],
+      typed: ["let kept: { check(ctx: any): Promise<unknown> } | undefined;", "kept = desk;", "await kept!.check(ctx);"],
+      twin: ["class Like { async check(_: any): Promise<any> {} }\nlet kept: Like | undefined;", "kept = desk;", "await kept!.check(ctx);"],
+      listed: ["const kept: any[] = [];", "kept[0] = desk;", "await kept[0].check(ctx);"],
+      byName: ["const kept = new Map<string, any>();", `kept.set("a", desk);`, `await kept.get("a").check(ctx);`],
+      given: ["let kept: any; const by = async (d: { check(ctx: any): Promise<unknown> }, ctx: any) => await d.check(ctx);", "kept = desk;", "await by(kept, ctx);"],
+    };
+    const pre = Object.entries(LIKE).map(([n, [before]]) => before.replace(/\b(kept|by|Like)\b/g, `$1_${n}`)).join("\n");
+    const own = (n: string, text: string) => text.replace(/\b(kept|by|Like)\b/g, `$1_${n}`);
+    const a = await app(
+      "callers-like",
+      `${HEAD}class Desk { async check(ctx: QueryCtx) { ${CHECK} } }\nclass Night extends Desk {}\n${pre}\n${Object.entries(LIKE).map(([n, [, keep, call]]) => fnOf("query", `${n}Q`, `const desk = new ${n === "any" ? "Night" : "Desk"}(); ${own(n, keep)} await desk.check(ctx);`) + fnOf("action", `${n}A`, own(n, call))).join("")}`,
+    );
+    const names = Object.keys(LIKE);
+    const out = await answered(a, names.flatMap((n): Call[] => [{ fn: `${n}Q`, kind: "query" }, { fn: `${n}A`, kind: "action" }]));
+    for (const n of names) {
+      expect(out[`${n}Q`]!.converted, n).toEqual(RIGHT);
+      expect(out[`${n}A`]!.original, n).toEqual(n === "caught" ? [{ value: "secret" }, { value: "secret" }] : RIGHT);
+      expect(out[`${n}A`]!.converted, n).toEqual([{ error: expect.stringContaining("syncValue() was given a Promise") }, { error: expect.stringContaining("syncValue() was given a Promise") }]);
+    }
+  }, 60_000);
+
   // (The rest of its registry is not converted, so the builder over it refuses.)
   it("a trigger registered in a loop or by a function runs in a mutation; one of another registry does not", async () => {
     const text = (made: string) => `${HEAD}${made}

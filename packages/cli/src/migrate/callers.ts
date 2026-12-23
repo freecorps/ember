@@ -243,7 +243,10 @@ export class Callers {
       // (A field that holds no function is only data: `this.engineId`.)
       for (const m of u.members) {
         if (!isFnNode(m) && !(ts.isPropertyDeclaration(m) && m.initializer && isFnNode(skipOuter(m.initializer)))) continue;
-        const at = m.name && textOf(m.name) === undefined ? m : this.references.of(m).find((r) => !this.isCall(r));
+        // (One that has no ctx, of a parameter or of the object, only reads data: who calls it by another class says nothing.)
+        const fn = isFnNode(m) ? m : (skipOuter((m as ts.PropertyDeclaration).initializer!) as FnNode);
+        const kin = this.hasCtx(fn) ? this.references.ofKin(m) : [];
+        const at = m.name && textOf(m.name) === undefined ? m : [...this.references.of(m), ...kin].find((r) => !this.isCall(r));
         if (at) return lost(at);
       }
       return undefined;
@@ -273,6 +276,31 @@ export class Callers {
         return ts.isCallExpression(x.parent) ? x.parent.arguments[0] === x : ts.isPropertyAccessExpression(x.parent) ? on.has(x.parent.name.text) : ts.isSpreadAssignment(x.parent) || ts.isVariableDeclaration(x.parent);
       });
     });
+  }
+  /** Whether a method may have a ctx: a parameter is one or holds one (`{ ctx, id }`), or the object does (`this.ctx`, `this.db`). */
+  private hasCtx(fn: FnNode, seen = new Set<FnNode>()): boolean {
+    if (seen.has(fn)) return false;
+    seen.add(fn);
+    const { checker } = this.a;
+    /** `depth`: how far inside it is looked for. */
+    const isCtx = (t: ts.Type, at: ts.Node, depth: number): boolean => {
+      if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) return true;
+      if (t.isUnionOrIntersection()) return t.types.some((x) => isCtx(x, at, depth));
+      if (!(t.flags & ts.TypeFlags.Object)) return false;
+      if (checker.isArrayType(t) || checker.isTupleType(t)) return checker.getTypeArguments(t as ts.TypeReference).some((x) => isCtx(x, at, depth));
+      return ["auth", "db", "runQuery"].some((k) => t.getProperty(k)) || (depth > 0 && t.getProperties().some((p) => isCtx(checker.getTypeOfSymbolAtLocation(p, at), at, depth - 1)));
+    };
+    const uses = (n: ts.Node): boolean => {
+      if (n.kind !== ts.SyntaxKind.ThisKeyword) return !!ts.forEachChild(n, (x) => uses(x) || undefined);
+      const m = outerOf(n).parent;
+      // (The object itself, given to something.)
+      if (!ts.isPropertyAccessExpression(m)) return true;
+      const called = ts.isCallExpression(outerOf(m).parent) && (outerOf(m).parent as ts.CallExpression).expression === outerOf(m);
+      const own = called ? this.a.functionOf(m) : undefined;
+      if (own) return this.hasCtx(own, seen);
+      return ["auth", "db", "storage", "scheduler", "runQuery", "runMutation"].includes(m.name.text) || isCtx(checker.getTypeAtLocation(m), m, 2);
+    };
+    return fn.parameters.some((p) => isCtx(checker.getTypeAtLocation(p), p, 2)) || (!!fn.body && uses(fn.body));
   }
   /**
    * Whether the ctx a call is made on is that of a function written where it is registered (`query({ handler: async (ctx)

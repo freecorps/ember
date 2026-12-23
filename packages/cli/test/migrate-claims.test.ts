@@ -42,7 +42,7 @@ const READS: Record<string, [string, string?, RegExp?]> = {
 
   // What is written to the identity is under the name it had: none of its claims moves.
   assigned: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; Object.assign(who, { email: "desk@library.test" }); return who.email;`, "", /who\.email/],
-  computed: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; for (const k of ["email"]) who[k] = "desk@library.test"; return who.email;`, "", /who\.email/],
+  computed: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; for (const k of ["email"] as const) who[k] = "desk@library.test"; return who.email;`, "", /who\.email/],
   computedRead: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; const k = "plan" as string; return [who.email, typeof who[k]];`, "", /who\.email/],
   normalized: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; who.name = (who.name ?? "").toLowerCase(); return who.name;`, "", /who\.name/],
   otherClaim: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; who.email = "desk@library.test"; return [who.email, who.emailVerified];`, "", /who\.emailVerified/],
@@ -167,7 +167,7 @@ export const two = others({ args: { id: v.id("docs") }, handler: async () => "se
         if (act === "read") body.push(`const r${n} = ${me}.${k}; if (r${n} === 7) return 7;`);
         if (act === "write") body.push(`${pick(["who", me])}.${k} = "changed";`);
         if (act === "assign") body.push(`Object.assign(${me}, { ${k}: "changed" });`);
-        if (act === "computed") body.push(`for (const k of ["${k}"]) ${me}[k] = "changed";`);
+        if (act === "computed") body.push(`for (const k of ["${k}"] as const) ${me}[k] = "changed";`);
         if (act === "helper") before.push(`const sign${i}_${n} = (x: any) => { ${pick([`x.${k} = "signed";`, `if (x.${k} === 7) throw new Error("denied");`, `const y = x; y["${k}"] = "signed";`])} };`), body.push(`sign${i}_${n}(${me});`);
         // (A parameter is a variable.)
         if (act === "param") before.push(`const read${i}_${n} = (x: any) => { ${chance(0.6) ? `x = { ${k}: "other" };` : ""} return x.${k}; };`), body.push(`if (read${i}_${n}(${me}) === "other") return ["other"];`);

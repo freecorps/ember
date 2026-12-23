@@ -12,6 +12,7 @@ import type { MigrateResult } from "../src/migrate/index.ts";
 import { notMigratedWarning } from "../src/not-migrated.ts";
 import { migrateCommand } from "../src/migrate/command.ts";
 import { app, compare, HEAD, holes, outcome, REFUSED, root, type App, type Call } from "./migrate-app.ts";
+import { oracle } from "./convex-oracle.ts";
 import { missedReferences } from "./references-check.ts";
 
 const reasons = (r: MigrateResult, builder: string) => r.findings.find((f) => f.code === "custom-builder" && f.message.startsWith(`${builder} (`))?.message;
@@ -680,6 +681,54 @@ export const set = org({ args: {}, handler: async (ctx, { doc }) => { await ctx.
     expect(r.findings.filter((f) => f.file.endsWith("b.ts")).map((f) => f.code)).toEqual(["custom-builder"]);
     expect(text).toContain("handler: (ctx, { doc }) => { ctx.db.patch(doc");
     expect(text).toMatch(/^\/\/ .*await fetch\(/m);
+  }, 60_000);
+
+  it("lists the functions of a refused builder whatever its definitions are written as, and none that only makes a builder", async () => {
+    const { r } = await app(
+      "behind",
+      `${HEAD}export const authed = customQuery(query, later as any) as any;
+const base = { args: {}, returns: v.null() };
+const whole = { ...base, handler: async () => null };
+const all = [whole] as const;
+const named = (role: string) => (def: any) => authed({ ...def, role });
+export const written = authed({ args: {}, handler: async () => null });
+export const plain = authed(async () => null);
+export const spread = authed({ ...whole });
+export const over = authed({ ...base, handler: async () => null });
+export const list = authed(...all);
+export const constant = authed(whole);
+export const more = customQuery(authed, customCtx(async () => ({ x: 1 })));
+declare const later: unknown;
+`,
+      {},
+      true,
+    );
+    const [found] = r.findings.filter((f) => f.code === "custom-builder" && f.message.startsWith("authed ")).map((f) => /The \d+ functions? built with it: (.*?)\.(\s|$)/.exec(f.message)?.[1]?.split(", ") ?? f.message);
+    expect(found).toEqual(["b.ts:named", "b.ts:written", "b.ts:plain", "b.ts:spread", "b.ts:over", "b.ts:list", "b.ts:constant"]);
+  }, 60_000);
+
+  // (What every app of these tests is compared under: its queries answer as Convex's.)
+  it("the stand-in for Convex reads an index's range in its order, as Ember does", async () => {
+    const RANGES: Record<string, string> = {
+      all: ``, prefix: `, (q) => q.eq("shelf", "a")`, two: `, (q) => q.eq("shelf", "a").eq("row", 2)`, gt: `, (q) => q.eq("shelf", "a").gt("row", 1)`, gte: `, (q) => q.eq("shelf", "a").gte("row", 2)`,
+      lt: `, (q) => q.eq("shelf", "a").lt("row", 2)`, lte: `, (q) => q.eq("shelf", "a").lte("row", 2)`, between: `, (q) => q.eq("shelf", "a").gt("row", 0).lt("row", 3)`, first: `, (q) => q.gt("shelf", "a")`, none: `, (q) => q.eq("shelf", "z")`,
+    };
+    const reads = Object.values(RANGES).flatMap((range) => [".collect()", `.order("desc").collect()`, ".first()", ".take(2)"].map((end) => `await ctx.db.query("books").withIndex("by_shelf"${range})${end}`));
+    const source = `${HEAD}const said = (x: any): any => (Array.isArray(x) ? x.map(said) : x && [x.shelf, x.row, x.title]);
+export const read = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => {
+  for (const [shelf, row, title] of [["b", 1, "h"], ["a", 3, "e"], ["a", 1, "b"], ["a", 2, "c"], ["a", 2, "d"], ["b", 0, "g"], ["a", 0, "a"], ["c", 1, "i"]] as Array<[string, number, string]>) await ctx.db.insert("books", { shelf, row, title });
+  return [${reads.map((x) => `said(${x})`).join(",\n")}];
+} });
+export const twice = query({ args: { id: v.id("docs") }, handler: async (ctx) => said(await ctx.db.query("books").withIndex("by_shelf", (q) => q.eq("shelf", "a").eq("row", 2)).unique()) });
+`;
+    const a = await app("ranges", source, { "schema.ts": `import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ docs: defineTable({ body: v.string() }), audit: defineTable({ by: v.string() }), books: defineTable({ shelf: v.string(), row: v.number(), title: v.string() }).index("by_shelf", ["shelf", "row"]) });\n` });
+    const out = await compare(a, [{ fn: "read", kind: "mutation" }], ["ana"]);
+    expect(out.read!.converted).toEqual(out.read!.original);
+    const [all, desc, one] = (out.read!.original[0] as { value: unknown[][] }).value;
+    expect([all!.map((x) => (x as unknown[])[2]).join(""), desc!.map((x) => (x as unknown[])[2]).join(""), one![2]]).toEqual(["abcdeghi", "ihgedcba", "a"]);
+    const { call } = await oracle(a.dir);
+    await call("read", {});
+    await expect(call("twice", {})).rejects.toThrow("more than one row");
   }, 60_000);
 
   it("`--check` prints how many refuse, and the functions behind them", async () => {

@@ -40,7 +40,7 @@ export function missedReferences(dir: string): { missed: string[]; checked: numb
       const at = isFnNode(n) ? nameOf(n) : undefined;
       if (isFnNode(n) && at) {
         checked++;
-        const index = new Set<ts.Node>([...a.callers.references.of(at.of)]);
+        const index = new Set<ts.Node>([...a.callers.references.of(at.of), ...a.callers.references.ofKin(at.of)]);
         const unseen = a.callers.unseen(n);
         // (`o.run`, by the type of a parameter that is given the object: found by its value, records.ts.)
         const followed = (u: ts.Node) => a.callers.records.ends(n).some((e) => e.call && e.at.getSourceFile() === u.getSourceFile() && e.at.pos <= u.pos && u.end <= e.at.end);

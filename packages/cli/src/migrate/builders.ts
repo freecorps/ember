@@ -1182,15 +1182,11 @@ export function functionsBehind(a: Analysis): ReadonlyMap<ts.CallExpression, str
   for (const sf of a.program.getSourceFiles()) {
     if (!a.files.has(sf.fileName)) continue;
     const visit = (n: ts.Node): void => {
-      // A builder's call (never the call that makes one): `authed({ args, handler })`, `authed(async (ctx) => ...)`.
-      if (ts.isCallExpression(n) && n.arguments.length === 1) {
-        const def = skipOuter(n.arguments[0]!);
-        const makes = ts.isObjectLiteralExpression(def) ? def.properties.some((p) => p.name?.getText() === "handler") : isFnNode(def);
-        if (makes) for (const c of customs(n.expression)) {
-          const names = out.get(c) ?? [];
-          names.push(`${a.rel(sf.fileName)}:${a.nameOf(n)}`);
-          out.set(c, names);
-        }
+      // A builder's call (never the call that makes one), whatever it is given: `authed({ args, handler })`, `authed(...def)`.
+      if (ts.isCallExpression(n) && n.arguments.length && a.builderKind(n.expression) && !a.builderKind(n)) for (const c of customs(n.expression)) {
+        const names = out.get(c) ?? [];
+        names.push(`${a.rel(sf.fileName)}:${a.nameOf(n)}`);
+        out.set(c, names);
       }
       ts.forEachChild(n, visit);
     };

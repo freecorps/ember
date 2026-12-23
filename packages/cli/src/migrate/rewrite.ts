@@ -4,7 +4,7 @@
 
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, norm, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, extraOf, freshName, functionsBehind, helperArgs, innerReads, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -384,7 +384,15 @@ export class FileRewriter {
     const u = usesOfIdentities(this.a).get(n);
     if (u && movesClaim(this.a, u)) this.moveClaim(n);
     else if (u?.field !== undefined) this.identityField(n, u.field, !!u.tested);
+    else if (u) this.identityWhole(n, !!u.taken);
     else if (ts.isPropertyAccessExpression(n)) this.identityParam(n);
+  }
+  /** It goes where what is read of it is not seen, or `getUserIdentity` itself does. */
+  private identityWhole(n: ts.Node, taken: boolean): void {
+    const how = taken
+      ? "what this answers when it is called is not followed: call `ctx.auth.getUserIdentity()` where the identity is needed"
+      : "the identity goes there whole, and what is read of it is not seen. Every other claim of Convex's is `undefined` on it: read what is needed by name (`identity.claims?.email`), and hand that on";
+    this.find(n, "manual", "identity-whole", `\`${norm(n, 60)}\`: Ember's Identity is { subject, issuer?, claims? }: ${how}`);
   }
   /** `who.email` → `who.claims?.email`; the claims of a pattern move together. */
   private moveClaim(n: ts.Node): void {

@@ -21,6 +21,8 @@ export const isInNamespace = (n: ts.Node): boolean => {
   return !!p;
 };
 
+type Heritage = Record<"up" | "down", Map<ts.Node, Set<ts.Node>>>;
+
 export class References {
   private readonly a: Analysis;
   private readonly checker: ts.TypeChecker;
@@ -56,6 +58,50 @@ export class References {
     this.found.set(d, out);
     return out;
   }
+  /**
+   * The uses of a method by the type of a class that it overrides it in, or of one that overrides it: `desk.whoIs(ctx)`, of
+   * a `Desk` that is a `NightDesk`. (Not one by a type that only looks the same: `named` has all.)
+   */
+  ofKin(d: ts.Node): readonly ts.Identifier[] {
+    const name = ts.isClassElement(d) ? textOf(d.name) : undefined;
+    if (name === undefined || !this.members.has(name)) return [];
+    const kin = this.kinOf(d as ts.ClassElement, name).filter((m) => m !== d);
+    return kin.length ? this.named(name).filter((n) => this.declared(n).some((x) => kin.includes(x)) && !this.declared(n).includes(d as ts.Declaration)) : [];
+  }
+  /** Every `x.name` in the app, whatever it is of. */
+  named(name: string): readonly ts.Identifier[] {
+    return this.members.get(name) ?? [];
+  }
+  /** A member of a class, and those of its name in what the class extends or implements, and in what extends it, at any depth. */
+  private kinOf(d: ts.ClassElement, name: string): ts.Node[] {
+    const isStatic = (m: ts.Node) => !!(ts.getCombinedModifierFlags(m as ts.Declaration) & ts.ModifierFlags.Static);
+    const { up, down } = this.heritage;
+    return [up, down].flatMap((next) => {
+      const seen = new Set<ts.Node>([d.parent]);
+      for (const c of seen) for (const other of next.get(c) ?? []) seen.add(other);
+      return [...seen].flatMap((c) => (ts.isClassLike(c) || ts.isInterfaceDeclaration(c) ? (c.members as ts.NodeArray<ts.ClassElement | ts.TypeElement>).filter((m) => textOf(m.name) === name && isStatic(m) === isStatic(d)) : []));
+    });
+  }
+  /** Each class and interface of the app: those that it names in `extends` or `implements`, and those that name it there. */
+  private get heritage(): Heritage {
+    if (this.related) return this.related;
+    const out: Heritage = { up: new Map(), down: new Map() };
+    const link = (of: Map<ts.Node, Set<ts.Node>>, a: ts.Node, b: ts.Node) => void of.set(a, (of.get(a) ?? new Set()).add(b));
+    const visit = (n: ts.Node): void => {
+      if (ts.isClassLike(n) || ts.isInterfaceDeclaration(n))
+        for (const t of (n.heritageClauses ?? []).flatMap((h) => h.types)) {
+          const type = this.checker.getTypeAtLocation(t);
+          for (const b of (type.isIntersection() ? type.types : [type]).flatMap((x) => x.symbol?.declarations ?? [])) {
+            link(out.up, n, b);
+            link(out.down, b, n);
+          }
+        }
+      ts.forEachChild(n, visit);
+    };
+    for (const sf of this.a.program.getSourceFiles()) if (this.a.files.has(sf.fileName)) visit(sf);
+    return (this.related = out);
+  }
+  private related: Heritage | undefined;
   /** Where the module that exports `d` is taken whole, if one is: uses of it may not be in `of`. */
   exposed(d: ts.Node): ts.Node | undefined {
     return this.exposures.get(d);
