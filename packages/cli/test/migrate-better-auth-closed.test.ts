@@ -134,6 +134,25 @@ describe("options on the way to betterAuth()", () => {
     expect(config(plugins)).toContain("plugins: [organization()],");
   });
 
+  it("a comment after the last option does not take the settings that follow with it", async () => {
+    for (const tail of ["// shown in mail", "/* shown in mail */", ", // shown in mail", ", /* shown in mail */", '// not "closed, `or this'])
+      for (const last of ['appName: "x"', "trustedOrigins: [`https://a.test`]", "emailAndPassword: { enabled: true, /* on */ }"]) {
+        const r = factory(`({ database: authComponent.adapter(ctx), plugins: [organization(), convex({ jwtExpirationSeconds: 3600 })], ${last} ${tail}\n })`);
+        expect(config(r)).toContain(tail.replace(/^, /, ""));
+        expect((await load(config(r))).ember, `${last} ${tail}`).toMatchObject({ jwtTtl: "3600s", replicate: { organization: true } });
+      }
+  });
+
+  it("a condition with a branch not known here leaves the option out: an item, and a file that does not load", async () => {
+    const more = "const pluginsOf = (ctx: GenericCtx<DataModel>) => (ctx ? [organization()] : []);\n";
+    for (const plugins of ["ctx ? [...pluginsOf(ctx), convex()] : [organization(), convex()]", "ctx ? pluginsOf(ctx) : [organization(), convex()]"]) {
+      const r = factory(LITERAL.replace("[organization(), convex()]", plugins), undefined, more);
+      expect(manual(r, "auth-config").join("\n"), plugins).toContain("`plugins` did not move to ember/auth.config.ts: it needs `ctx`");
+      expect(config(r)).toContain("replicate: { organization: true }");
+      await expect(load(config(r)), plugins).rejects.toThrow(/plugins/);
+    }
+  });
+
   it("plugins given by a constant, a spread or a condition are read; organizations are never ruled out silently", async () => {
     const shared = factory(LITERAL.replace("[organization(), convex()]", "[...shared, convex()]"), undefined, "const shared = [organization({ teams: { enabled: true } })];\n");
     expect(config(shared)).toContain("replicate: { organization: true }");

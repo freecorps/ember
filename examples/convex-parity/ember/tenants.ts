@@ -43,6 +43,9 @@ export const seed = mutation({
     ctx.db.insert("tickets", { tenantId: tenant, title: name });
     ctx.db.insert("activity", { kind: "signup", tenantId: tenant });
     ctx.db.insert("activity", { kind: "deploy", version: name });
+    ctx.db.insert("settings", { kind: "theme", value: name });
+    ctx.db.insert("settings", { kind: "limit", value: 7 });
+    ctx.db.insert("settings", { kind: "owner", value: tenant });
     ctx.db.insert("boards", { name, sharedWith: [{ tenant, role: "viewer" }] });
     ctx.db.insert("boards", { name });
     return tenant;
@@ -62,6 +65,17 @@ export const eraseFrom = mutation({
     for (const row of rows) ctx.db.delete(row._id);
     return rows.length;
   },
+});
+
+/** The settings with this value, whichever variant holds it: the index tells `7` from `"7"`. */
+export const settingsOf = query({
+  args: { value: v.union(v.string(), v.number()) },
+  returns: v.array(schema.doc("settings")),
+  handler: (ctx, { value }) =>
+    ctx.db
+      .query("settings")
+      .withIndex("by_value", (q) => q.eq("value", value))
+      .collect(),
 });
 
 export const activity = query({
