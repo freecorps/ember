@@ -5644,6 +5644,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       // Cancelled, failed for good, or run by an older runtime meanwhile.
       const kept = [...suspects.values()].filter(([row, jobId]) => this.driver.exec("SELECT 1 AS x FROM _jobs WHERE id = ? AND job_id IS ? AND state = 'pending'", row, jobId).rows.length > 0);
+      // Nobody charged: this is the only write, so a stop here has nothing to cut in half.
+      if (!charged) this.driver.guard.loneWrite();
       this.jobKills.save({ suspects: kept });
     });
     this.reportKill(charged, keys.length, now);
