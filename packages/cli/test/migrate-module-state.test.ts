@@ -5,7 +5,7 @@
 // names it stays async, which Ember does not run. The cases are the files of one app, converted once.
 import { beforeAll, describe, expect, it } from "vitest";
 import type { MigrateResult } from "../src/migrate/index.ts";
-import { load, runConvex, runEmber } from "./convex-sim.ts";
+import { load, type Outcome, runConvex, runEmber } from "./convex-sim.ts";
 import { migrateFiles } from "./migrate-oracle.ts";
 
 const HEAD = `import { action, query, type QueryCtx } from "./_generated/server";
@@ -265,13 +265,19 @@ beforeAll(() => {
 }, 60_000);
 const about = (file: string) => r.findings.filter((x) => x.severity === "manual" && x.file === file).map((x) => x.message);
 const ofState = (all: MigrateResult) => all.findings.filter((x) => x.code === "module-state");
-/** What the call of a tenant whose row allows it leaves for the call of one whose row does not: in Convex, nothing. */
-async function secondTenant(before: string, after: string): Promise<{ convex: unknown; ember: unknown }> {
-  const rows = { items: [0, 1].map((n) => ({ _id: `i${n}`, _creationTime: n, n, name: `row ${n}` })) };
-  const run = load(after, "f", { zod: { z: { object: () => ({ parse: (x: unknown) => x }), string: () => 0 } } });
-  runEmber(run, { id: "i0", on: true }, rows);
-  const ember = runEmber(run, { id: "i1", on: false }, rows);
-  return { convex: await runConvex(load(before, "f", { zod: { z: { object: () => ({ parse: (x: unknown) => x }), string: () => 0 } } }), { id: "i1", on: false }, rows), ember };
+/** What the cases import: a schema that keeps nothing, and an index that keeps what it is given, by its own key. */
+const PACKAGES = () => ({
+  zod: { z: { object: () => ({ parse: (x: unknown) => x }), string: () => 0 } },
+  "some-index": { Index: class { private all = new Map<string, unknown>(); add(_: unknown, x: { id: string }) { this.all.set(x.id, x); } of(id: string) { return this.all.get(id) ?? null; } } },
+});
+/** What the call of a tenant whose row allows it leaves for the call of one whose row, by the same id, does not: in Convex, nothing. */
+async function secondTenant(before: string, after: string): Promise<{ convex: Outcome; first: Outcome; ember: Outcome }> {
+  const rows = (n: number) => ({ items: [{ _id: "items:0", _creationTime: 1, n, name: `row ${n}` }] });
+  const args = (on: boolean) => ({ id: "items:0", on });
+  const run = load(after, "f", PACKAGES());
+  const first = runEmber(run, args(true), rows(0));
+  const ember = runEmber(run, args(false), rows(1));
+  return { convex: await runConvex(load(before, "f", PACKAGES()), args(false), rows(1)), first, ember };
 }
 
 describe("a value that outlives the call", () => {
@@ -289,8 +295,9 @@ describe("a value that outlives the call", () => {
     const file = fileOf("left", i);
     expect(about(file)).toEqual([]);
     expect(r.outputs[file]).toContain("export const f = query({ args: {}, handler: (ctx");
-    if (/from "some-index"/.test(r.outputs[file]!)) return;
-    const { convex, ember } = await secondTenant(HEAD + Object.values(LEFT)[i]!, r.outputs[file]!);
+    const { convex, first, ember } = await secondTenant(HEAD + Object.values(LEFT)[i]!, r.outputs[file]!);
+    // (Both found their row: a case that fails, or that reads nothing, compares nothing.)
+    for (const x of [convex, first, ember]) expect(x).not.toHaveProperty("error");
     expect(ember).toEqual(convex);
   });
 

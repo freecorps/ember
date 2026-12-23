@@ -11,7 +11,7 @@ const ts = createRequire(import.meta.url)("typescript") as typeof tsTypes;
 
 export type Row = { _id: string; _creationTime: number; [k: string]: unknown };
 export type Rows = Record<string, Row[]>;
-type Outcome = { value?: unknown; error?: string; rows: Rows };
+export type Outcome = { value?: unknown; error?: string; rows: Rows };
 
 /** A database of rows by table; ids are `<table>:<n>`. */
 class Db {
