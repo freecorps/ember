@@ -83,7 +83,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
     "any key": [used(`markAny(ctx, "x");`), BOXES, boxes("markAny")],
     "an object to put it in": [used(`const out: any = {}; fill(ctx, out); out.c[K]?.add("x");`), BOXES, boxes("fill")],
     "an object of the package": [used(`limiter.limit(ctx, "x");`, `const use = (l: any) => { l.on((c: any) => { c[K]?.add("p"); }); };\nuse(limiter);`), BOXES, boxes("limiter")],
-    "a name, given to another package with a function": [used("meter.limit(ctx, name);", `const name = "x";\nconst meter = new Meter();\nonNamed(name, (c: any) => { c[K]?.add("p"); });`), BOXES, `${boxes("onItem")}import { Meter } from "meters";\n`, true],
+    "a name, given to another package with a function": [used("meter.limit(ctx, name);", `const name = "x";\nconst meter = new Meter();\nonNamed(name, (c: any) => { c[K]?.add("p"); });`), BOXES, `${boxes("onNamed")}import { Meter } from "meters";\n`, true],
     "an object that holds one": [used(`deps.own.limit(ctx, "x");`, `const deps = { own: new Limiter({}) };\ndeps.own.on((c: any) => { c[K]?.add("p"); });`), BOXES, boxes("Limiter")],
   },
   "options with a callback, by a type of the package": Object.fromEntries(
