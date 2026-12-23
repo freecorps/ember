@@ -98,6 +98,8 @@ import {
   type ActionJobMessage,
   type ActionQueue,
   type AppSyncRead,
+  type AuditCursor,
+  type AuditPage,
   type EmberConfig,
   type EmberEnv,
   type ReplicationSourceRpc,
@@ -156,6 +158,7 @@ import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemer
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
 import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, sessionAsked, sessionAskFailed, sessionBookmarkMarks, sessionDefer, sessionDue, sessionEvent, sessionFailed, sessionMarks, sessionNextAt, sessionPick, sessionPrune, sessionRecord, sessionSkip, sessionStatus, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEntry, type SessionSkipAnswer, type SessionStatus } from "./auth-session-inbox.ts";
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
@@ -686,6 +689,8 @@ export interface ShardStatus {
     /** How many users are stuck (exact). */
     stuck: number;
   };
+  /** #235 (docs/design/auth-commands.md §9): session events, once this shard got one (`ember auth events skip --kind session`). */
+  authSessions?: SessionStatus;
 }
 
 export interface ShardInspection {
@@ -1238,6 +1243,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private nextInboxAt: number | null | undefined = undefined;
   /** #217 c5c: whether this shard holds `_ember_auth_inbox` (probed once, only at N Auth shards: `cfg.auth.appSync`). */
   private inboxTables: boolean | undefined = undefined;
+  /** #235: when session events (or their restore audit) are next due, and whether their tables exist here: as the two above. */
+  private nextSessionAt: number | null | undefined = undefined;
+  private sessionTables: boolean | undefined = undefined;
   /** #235: whether this shard holds `_ember_auth_commands` (its first command creates it), probed once, set by a commit that wrote one. */
   private cmdTables: boolean | undefined = undefined;
   /** #235: when the Auth commands' first pair is next due, as `armAlarm` last read it; dropped by a commit that wrote one and by each send. */
@@ -5346,6 +5354,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Every subsystem is read again on the next arm (an alarm turn, an outbox flush, a restore, a boot). */
   private resetAlarmCache(): void {
     this.nextInboxAt = undefined;
+    this.nextSessionAt = undefined;
     this.nextCmdAt = undefined;
     this.nextJobAt = undefined;
     this.nextFilesAt = undefined;
@@ -5475,6 +5484,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.cfg.auth?.appSync) {
       if (this.nextInboxAt === undefined) this.nextInboxAt = this.inboxAlarmAt();
       if (this.nextInboxAt !== null) candidates.push(Math.max(this.nextInboxAt, now));
+    }
+    // #235: session events, only where the app subscribes to them (else nothing is read).
+    if (this.cfg.auth?.sessionEvents) {
+      if (this.nextSessionAt === undefined) this.nextSessionAt = this.sessionAlarmAt();
+      if (this.nextSessionAt !== null) candidates.push(Math.max(this.nextSessionAt, now));
     }
     if (this.hasExternal && !this.flushing) {
       if (!jobsOnly || this.nextOutboxAt === undefined) {
@@ -6040,7 +6054,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** The inbox's next due user, a lineage sweep (now), or the restore audit's next try. */
   private inboxAlarmAt(): number | null {
-    const at = [this.hasInbox() ? inboxNextAt(this.driver) : null, this.hasInbox() && inboxSweeping(this.driver) ? Date.now() : null, this.inboxAudit()?.at ?? null].filter((t): t is number => t !== null);
+    const at = [this.hasInbox() ? inboxNextAt(this.driver) : null, this.hasInbox() && inboxSweeping(this.driver) ? Date.now() : null, this.auditOwed(PROFILE_AUDIT)?.at ?? null].filter((t): t is number => t !== null);
     return at.length ? Math.min(...at) : null;
   }
 
@@ -6055,8 +6069,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const n = this.cfg.auth?.appSync?.shards;
     if (!n || this.readOnlyStop) throw new Error("authInbox: this deployment has no Auth shards (N = 1), or the shard refuses to run");
     if (!Number.isSafeInteger(source) || source < 0 || source >= n || !Array.isArray(rows)) throw new Error(`authInbox: source ${source} is not an Auth shard of ${n}, or no rows`);
-    const l: unknown = lineage;
-    if (l !== undefined && !(typeof l === "object" && l !== null && typeof (l as InboxLineage).epoch === "string" && LINEAGE_EPOCH.test((l as InboxLineage).epoch) && typeof (l as InboxLineage).why === "string" && typeof (l as InboxLineage).fn === "string" && ((l as InboxLineage).tip === undefined || Number.isSafeInteger((l as InboxLineage).tip)))) throw new Error(`authInbox: invalid lineage ${JSON.stringify(l)} from Auth shard ${source}`);
+    if (lineage !== undefined && !isLineage(lineage)) throw new Error(`authInbox: invalid lineage ${JSON.stringify(lineage)} from Auth shard ${source}`);
     const had = this.hasInbox();
     const answer = this.driver.transaction(() => {
       if (!had) for (const q of INBOX_DDL) this.driver.exec(q);
@@ -6078,15 +6091,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
-  /** The restore audit owed (meta `auth_audit`): the marks to ask from, the Auth shards left to ask, the next try. */
-  private inboxAudit(): InboxAudit | null {
-    const v = this.getMeta("auth_audit");
+  /** A restore audit owed (profile sync's or session events'): the marks to ask from, the Auth shards left to ask, the next try. */
+  private auditOwed(key: AuditKey): InboxAudit | null {
+    const v = this.getMeta(key);
     return v === null ? null : (JSON.parse(v) as InboxAudit);
   }
 
-  /** The inbox's marks now, for a bookmark about to be taken (null at N = 1 or before any delivery: 0 everywhere). */
+  /** The inboxes' marks now, for a bookmark about to be taken (null before any delivery: 0 everywhere). */
   private inboxMarksNow(): InboxMarks | null {
-    return this.hasInbox() ? inboxMarks(this.driver) : null;
+    const marks: InboxMarks | null = this.hasInbox() ? inboxMarks(this.driver) : null;
+    return this.hasSessions() ? { ...marks, s: sessionMarks(this.driver) } : marks;
   }
 
   /**
@@ -6096,9 +6110,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private oweInboxAudit(info: RestoreFinishInfo): void {
     const n = this.cfg.auth?.appSync?.shards;
-    if (!n) return;
-    this.setMeta("auth_audit", JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.inboxAudit(), crypto.randomUUID())));
+    if (n) this.setMeta(PROFILE_AUDIT, JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.auditOwed(PROFILE_AUDIT), crypto.randomUUID())));
+    const m = this.cfg.auth?.sessionEvents?.shards;
+    if (m) this.setMeta(SESSION_AUDIT, JSON.stringify(inboxAuditOwed(m, sessionBookmarkMarks(info.rows), info.bookmark, this.auditOwed(SESSION_AUDIT), crypto.randomUUID())));
     this.nextInboxAt = undefined;
+    this.nextSessionAt = undefined;
   }
 
   /**
@@ -6107,7 +6123,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async authInboxTurn(): Promise<void> {
     try {
-      await this.authAuditTurn();
+      const appSync = this.cfg.auth!.appSync!;
+      // #396: with the epoch each mark belongs to (an audit owed before #396 has none: asked as before).
+      await this.authAuditTurn(PROFILE_AUDIT, (k, target, mark, after, epoch) => (epoch === undefined ? appSync.audit(this.env, k, target, mark, after) : appSync.audit(this.env, k, target, mark, after, epoch)));
       if (!this.hasInbox()) return;
       const sync = this.cfg.auth!.appSync!;
       // #396: a page of a lineage sweep (the users held from an Auth shard whose outbox has a newer epoch), each its own
@@ -6184,23 +6202,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * its last page answered (#382 M2). The answers are written back in one transaction, and only into the audit this
    * turn read (review B M-B): a `restoreFinish` that owed a new audit during the awaits keeps it whole.
    */
-  private async authAuditTurn(): Promise<void> {
-    const audit = this.inboxAudit();
+  private async authAuditTurn(key: AuditKey, ask: (k: number, target: string, mark: number, after?: AuditCursor, epoch?: string | null) => Promise<AuditPage>): Promise<void> {
+    const audit = this.auditOwed(key);
     const now = Date.now();
     if (!audit || audit.at > now || !this.shardName) return;
-    const sync = this.cfg.auth!.appSync!;
     const shardName = this.shardName;
     const answers = await auditCalls(
       auditDue(audit, now),
-      // #396: with the epoch each mark belongs to (an audit owed before #396 has none: asked as before).
-      (k) => (audit.epochs ? sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k], audit.epochs[k] ?? null) : sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k])),
+      (k) => ask(k, shardName, audit.marks[k] ?? 0, audit.after?.[k], audit.epochs ? (audit.epochs[k] ?? null) : undefined),
       AUDIT_CALL_TIMEOUT_MS,
-      (k, e) => console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`),
+      (k, e) => console.error(`ember: ${key === PROFILE_AUDIT ? "auth inbox" : "session events"} audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`),
     );
     this.driver.transaction(() => {
-      const next = auditAfterTurn(this.inboxAudit(), audit.id, answers, Date.now(), (t) => this.backoff(t));
-      if (next) this.setMeta("auth_audit", JSON.stringify(next));
-      else if (next === null) this.deleteMeta("auth_audit");
+      const next = auditAfterTurn(this.auditOwed(key), audit.id, answers, Date.now(), (t) => this.backoff(t));
+      if (next) this.setMeta(key, JSON.stringify(next));
+      else if (next === null) this.deleteMeta(key);
     });
   }
 
@@ -6218,26 +6234,34 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** The app's `internal.users.sync` for one row, under `_ember_auth_sync`'s check, in one transaction (as a mutation job). */
   private applyInboxRow(row: InboxRow): void {
+    const { event, user, key } = row.args;
+    this.applyAuthRow(row.fn, { event, user, key }, () => inboxApplied(this.driver, row, Date.now()), (e, count) => this.inboxFail(row, e, count));
+  }
+
+  /**
+   * Runs the app's internal mutation `name` for a row an Auth object sent, in one transaction with `applied` (what
+   * records it as such), or with `failed` when it throws (`count` false: nothing ran). Answers whether it committed.
+   */
+  private applyAuthRow(name: string, args: unknown, applied: () => void, failed: (e: { code: string; message: string }, count: boolean) => void): boolean {
     this.warmAll();
     let committed: { v: number; changes: RowChange[] } | null = null;
     let cmds = false;
-    const { event, user, key } = row.args;
     try {
       committed = this.committing(() => this.driver.transaction(() => {
-        const [r] = this.engine.runMutationBatch([{ name: row.fn, args: { event, user, key }, ctx: SYSTEM }]);
+        const [r] = this.engine.runMutationBatch([{ name, args, ctx: SYSTEM }]);
         if (!r) throw new Error("engine returned no result");
         if (!r.ok) {
-          this.inboxFail(row, r.error);
+          failed(r.error, true);
           return null;
         }
-        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? [], () => inboxApplied(this.driver, row, Date.now()));
+        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? [], applied);
         if (r.authCommands) cmds = true;
         return { v, changes: r.changes };
       }));
     } catch (e) {
       this.ringPending = null;
       // The replicas' pause refused the commit: nothing ran, so it is not an attempt (#370 A-M1).
-      this.driver.transaction(() => this.inboxFail(row, errInfo(e, "internal"), !isPauseError(e)));
+      this.driver.transaction(() => failed(errInfo(e, "internal"), !isPauseError(e)));
     }
     if (committed) {
       this.applyRing();
@@ -6247,6 +6271,130 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.publish(committed.v, committed.changes);
       if (this.touchesExternal(committed.changes)) this.kickOutbox();
     } else this.ringPending = null;
+    return committed !== null;
+  }
+
+  // ------------------------------------------------------------------ session events (#235, auth-commands.md §9)
+
+  /** Whether the session events' tables exist here (a first delivery creates them): read only where the app subscribes. */
+  private hasSessions(): boolean {
+    if (!this.cfg.auth?.sessionEvents || this.readOnlyStop) return false;
+    this.sessionTables ??= this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length > 0;
+    return this.sessionTables;
+  }
+
+  /** The next due user, the users of an older epoch (now), or the restore audit's next try. */
+  private sessionAlarmAt(): number | null {
+    const has = this.hasSessions();
+    const at = [has ? sessionNextAt(this.driver) : null, has && sessionSweeping(this.driver) ? Date.now() : null, this.auditOwed(SESSION_AUDIT)?.at ?? null].filter((t): t is number => t !== null);
+    return at.length ? Math.min(...at) : null;
+  }
+
+  /**
+   * RPC from an Auth object's session queue: a delivery recorded (no app code runs), answered as `authInbox` answers one
+   * with a lineage. A queue, a mark and an epoch of its own: neither this nor `authInbox` tells the other of a restore.
+   */
+  async authSessionEvents(shard: string, source: number, rows: SessionDelivery[], lineage: InboxLineage): Promise<InboxAnswer> {
+    this.setShardName(shard);
+    const n = this.cfg.auth?.sessionEvents?.shards;
+    if (!n || this.readOnlyStop) throw new Error("authSessionEvents: this deployment subscribes to no session events, or the shard refuses to run");
+    if (!Number.isSafeInteger(source) || source < 0 || source >= n || !Array.isArray(rows)) throw new Error(`authSessionEvents: source ${source} is not an Auth object of ${n}, or no rows`);
+    if (!isLineage(lineage)) throw new Error(`authSessionEvents: invalid lineage ${JSON.stringify(lineage)} from Auth object ${source}`);
+    const had = this.hasSessions();
+    const answer = this.driver.transaction(() => {
+      if (!had) for (const q of SESSION_INBOX_DDL) this.driver.exec(q);
+      return sessionRecord(this.driver, source, rows, lineage, Date.now());
+    });
+    this.sessionTables = true;
+    this.nextSessionAt = undefined;
+    this.armAlarm();
+    return answer;
+  }
+
+  /** RPC (`ember auth events skip --kind session`): the event a stuck user fails on, skipped and recorded, or `notStuck`. */
+  async authSessionSkip(shard: string, userId: string, force = false): Promise<SessionSkipAnswer> {
+    this.setShardName(shard);
+    if (!this.hasSessions()) return { notStuck: true };
+    const r = this.driver.transaction(() => sessionSkip(this.driver, userId, Date.now(), force));
+    this.nextSessionAt = undefined;
+    this.armAlarm();
+    return r;
+  }
+
+  /**
+   * One alarm turn of the session events: a page of the restore audit, a page of the users of an older epoch, then the due
+   * users, each event in a transaction of its own, and last the resyncs they ask for, one call per Auth object. Isolated
+   * from the rest of the alarm, as `authInboxTurn` is.
+   */
+  private async authSessionsTurn(): Promise<void> {
+    try {
+      const hook = this.cfg.auth!.sessionEvents!;
+      await this.authAuditTurn(SESSION_AUDIT, (k, target, mark, after, epoch) => hook.audit(this.env, k, target, mark, after, epoch ?? null));
+      if (!this.hasSessions()) return;
+      const now = Date.now();
+      if (sessionSweeping(this.driver)) this.driver.transaction(() => sessionSweep(this.driver, now));
+      const due = sessionDue(this.driver, now, MAX_JOBS_PER_ALARM);
+      if (!due.length) return;
+      if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) {
+        const at = Date.now();
+        this.driver.transaction(() => sessionDefer(this.driver, at, at + CATALOG_JOB_RETRY_MS));
+        return;
+      }
+      this.stuckWarned = 0;
+      const asks = new Map<number, Array<{ userId: string; reason: ResyncReason }>>();
+      let room = MAX_JOBS_PER_ALARM;
+      for (const { userId, source } of due) {
+        // A user's events in a row while they apply; one that fails has backed off, and what is left past `room` is still due.
+        while (room > 0) {
+          const t = this.driver.transaction(() => sessionPick(this.driver, userId, source, now));
+          if (t && "ask" in t) asks.set(source, [...(asks.get(source) ?? []), { userId, reason: t.ask }]);
+          if (!t || "ask" in t) break;
+          room--;
+          if (!this.applySessionEntry(t.apply)) break;
+        }
+      }
+      await Promise.all([...asks].map(([source, users]) => this.askSessions(hook, source, users, now)));
+    } catch (e) {
+      console.error(`ember: session events turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
+    } finally {
+      this.nextSessionAt = undefined;
+    }
+  }
+
+  /** The resyncs `users` ask of `source`, a page per call, each bounded; the first that fails backs the source off. */
+  private async askSessions(hook: NonNullable<NonNullable<EmberConfig["auth"]>["sessionEvents"]>, source: number, users: Array<{ userId: string; reason: ResyncReason }>, askedAt: number): Promise<void> {
+    for (let i = 0; i < users.length; i += SESSION_ASK_PAGE) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const call = hook.resync(this.env, source, this.shardName!, users.slice(i, i + SESSION_ASK_PAGE));
+        call.catch(() => {}); // an answer after the timeout is dropped: its resyncs come as any delivery
+        await Promise.race([call, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${AUDIT_CALL_TIMEOUT_MS} ms`)), AUDIT_CALL_TIMEOUT_MS)))]);
+      } catch (e) {
+        console.error(`ember: session events: Auth object ${source} did not take a resync request (retried): ${errInfo(e, "internal").message}`);
+        this.driver.transaction(() => sessionAskFailed(this.driver, source, users.slice(i).map((u) => u.userId), askedAt, Date.now(), (t) => Math.min(this.backoff(t), SESSION_GAP_MS)));
+        return;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    this.driver.transaction(() => sessionAsked(this.driver, source));
+  }
+
+  /** One entry: the app's subscriber (nothing to run for a deleted user it knows of), recorded with it. Answers whether it applied. */
+  private applySessionEntry(e: SessionEntry): boolean {
+    const event = sessionEvent(e);
+    if (event) return this.applyAuthRow(e.fn, event, () => sessionApplied(this.driver, e, Date.now()), (err, count) => this.sessionFail(e, err, count));
+    this.driver.transaction(() => sessionApplied(this.driver, e, Date.now()));
+    return true;
+  }
+
+  /** A failed attempt, warned about as `inboxFail` does: once per user, `STUCK_WARNINGS` per turn. */
+  private sessionFail(e: SessionEntry, err: { code: string; message: string }, count: boolean): void {
+    const attempts = sessionFailed(this.driver, e, `${err.code}: ${err.message}`, Date.now(), (a) => this.backoff(a), count);
+    if (!count || attempts !== STUCK_AFTER) return;
+    this.stuckWarned++;
+    if (this.stuckWarned <= STUCK_WARNINGS) console.warn(`ember: stuckSessionEvents: user ${e.state.userId}'s ${e.args.kind} event failed ${attempts} times (retried; \`ember auth events skip --kind session\`): ${err.message}`);
+    else if (this.stuckWarned === STUCK_WARNINGS + 1) console.warn("ember: stuckSessionEvents: more users became stuck in this turn (status().authSessions counts them)");
   }
 
   /**
@@ -6678,6 +6826,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       if (this.due.active) await this.dueTurn(gateFailed);
       if (this.cfg.auth?.appSync) await this.authInboxTurn();
+      if (this.cfg.auth?.sessionEvents) await this.authSessionsTurn();
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
       // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
       if (this.hasAuthCommands()) commands = this.authCommandsTurn();
@@ -6898,6 +7047,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.expireBookmarks(cutoff);
       if (this.subIdentInUse()) this.driver.exec("DELETE FROM _ember_sub_ident WHERE at < ?", cutoff);
       if (this.hasInbox()) inboxPrune(this.driver, now);
+      if (this.hasSessions()) sessionPrune(this.driver, now);
       this.setMeta("maint_version", version);
       if (active) this.setMeta("next_maint", String(now + HOUR));
       else this.deleteMeta("next_maint");
@@ -8063,6 +8213,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       databaseSize: this.ctx.storage.sql.databaseSize,
       ...(accepted.length ? { accepted } : {}),
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
+      ...(this.hasSessions() ? { authSessions: sessionStatus(this.driver) } : {}),
       ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
     };
   }
@@ -8164,7 +8315,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!a) throw e;
       throw new EmberError(a.code, `${a.message} The bookmarks cannot be read by this runtime either (${errInfo(e, "Error").message}).`);
     }
-    const inbox = this.hasInbox() ? inboxBookmarkMarks(this.driver) : null;
+    const inbox = this.hasInbox() || this.hasSessions() ? inboxBookmarkMarks(this.driver) : null;
     return rows.map((r) => {
       const marks = inbox?.get(String(r.bookmark));
       return { id: Number(r.id), at: Number(r.at), bookmark: String(r.bookmark), reason: String(r.reason), ...(marks ? { inbox: marks } : {}) };
@@ -8521,6 +8672,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // #396 re-check: a mark restored without an epoch is of a lineage no longer known here (`UNKNOWN_LINEAGE`).
           inboxRestored(this.driver);
           this.inboxTables = true;
+        }
+        this.sessionTables = undefined;
+        if (this.cfg.auth?.sessionEvents) {
+          for (const q of SESSION_INBOX_DDL) this.driver.exec(q);
+          this.sessionTables = true;
+        }
+        if (this.hasInbox() || this.hasSessions()) {
           for (const r of info.rows) if (r.inbox) inboxNoteBookmark(this.driver, r.bookmark, r.at, r.inbox);
           const pre = info.rows.filter((r) => r.reason === `pre-restore:${info.label}` && r.inbox).at(-1);
           if (info.undo && pre) inboxNoteBookmark(this.driver, info.undo, at, pre.inbox!);
@@ -8531,6 +8689,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (this.reportsLive()) this.reports.owe(info.nonce);
         // #217 c5c (§10.1, D-90): the profile rows acknowledged after the bookmark are gone here, and their homes deleted
         // them: every Auth shard is asked for them, from the marks recorded with the bookmark (owed in this transaction).
+        // Session events' audit is their own, from their own marks (#235): neither answers for the other.
         this.oweInboxAudit(info);
       });
       this.epoch = epoch;
@@ -8921,6 +9080,8 @@ export const SHARD_ENTRY_POINTS = [
   "revokeSockets",
   "authInbox",
   "authInboxSkip",
+  "authSessionEvents",
+  "authSessionSkip",
   "checkIdentity",
   "enqueueJob",
   "cancelJob",
@@ -8962,6 +9123,15 @@ export const SHARD_ENTRY_POINTS = [
   "fileOrphansDone",
   "fileDelete",
 ] as const satisfies readonly (keyof Shard)[];
+/** Meta: the restore audit owed for profile sync's rows, and for session events (#235). */
+const PROFILE_AUDIT = "auth_audit";
+const SESSION_AUDIT = "session_audit";
+type AuditKey = typeof PROFILE_AUDIT | typeof SESSION_AUDIT;
+/** A delivery's lineage as an Auth object's RPC carries it (#396). */
+const isLineage = (l: unknown): l is InboxLineage => {
+  const x = l as Partial<InboxLineage> | null;
+  return typeof x === "object" && x !== null && typeof x.epoch === "string" && LINEAGE_EPOCH.test(x.epoch) && typeof x.why === "string" && typeof x.fn === "string" && (x.tip === undefined || Number.isSafeInteger(x.tip));
+};
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
 /** Meta: the replica sources (`cfg.replicas`: the Auth DO) have not been asked for a fresh copy yet. */

@@ -187,11 +187,12 @@ Commands:
   shards directory ack-loss <L> --env name [--force]
                                           Acknowledge catalog loss L once it is recovered (every active version
                                           bucketed, its holding period over); --force waives the time conditions only
-  auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json]
-                                          Skip a user's profile row that an app shard's subscriber keeps refusing
-                                          (status().authInbox.stuckProfileSync; N Auth shards only). Each app shard
-                                          skips only a user it reports stuck; a stuck delete only with --force (the
-                                          app keeps the user's data: remove it yourself). --kind session comes with #235
+  auth events skip <userId> --kind profile|session [--app-shard S] [--force] [--env name | --url URL] [--json]
+                                          Skip a user's profile row (status().authInbox.stuckProfileSync; N Auth shards
+                                          only) or session event (status().authSessions.stuckSessionEvents) that an app
+                                          shard's subscriber keeps refusing. Each app shard skips only a user it reports
+                                          stuck; a stuck delete or userGone only with --force (the app keeps the user's
+                                          data: remove it yourself)
   auth shards status [--inbox] [--env name | --url URL] [--json]
                                           Every Auth shard (N > 1): users, sessions, directory and pending entries,
                                           queues, rates, AUTH_BUSY count; --inbox: profile sync's stuck users over the
@@ -1021,7 +1022,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     case "auth": {
       const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { kind: { type: "string" }, "app-shard": { type: "string" }, force: { type: "boolean" }, inbox: { type: "boolean" }, env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" } } });
-      const usage = "usage: ember auth events skip <userId> --kind profile [--app-shard S] [--force] [--env name | --url URL] [--json] | ember auth shards status [--inbox] [--env name | --url URL] [--json] | ember auth shards restore-place-key --env name";
+      const usage = "usage: ember auth events skip <userId> --kind profile|session [--app-shard S] [--force] [--env name | --url URL] [--json] | ember auth shards status [--inbox] [--env name | --url URL] [--json] | ember auth shards restore-place-key --env name";
       if (positionals[0] === "shards" && positionals[1] === "restore-place-key") {
         if (positionals.length !== 2 || !values.env || values.kind || values["app-shard"] || values.force || values.inbox || values.json) throw new Error(usage);
         const project = loadProject();
@@ -1060,7 +1061,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const env = values.env ? resolveEnv(project, values.env).name : undefined;
       const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env ? { env } : {}) });
       const rows = await skipAuthEvents({ url, adminToken, ...(env ? { headers: { "x-ember-env": env } } : {}) }, { userId: positionals[2], kind: values.kind, ...(values["app-shard"] ? { appShard: values["app-shard"] } : {}), ...(values.force ? { force: true } : {}) });
-      console.log(values.json ? JSON.stringify(rows, null, 2) : formatSkip(positionals[2], rows));
+      console.log(values.json ? JSON.stringify(rows, null, 2) : formatSkip(positionals[2], rows, values.kind));
       return skipExitCode(rows);
     }
     case "replicas": {

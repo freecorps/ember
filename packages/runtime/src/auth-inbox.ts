@@ -83,6 +83,9 @@ export const SYNC_TOMBSTONE_MS = 30 * 86_400_000;
 /** §5.2: a user's newest row is reported after this many failures. */
 export const STUCK_AFTER = 10;
 
+/** The marks recorded with each bookmark, and the skips: shared with the session events' inbox (`auth-session-inbox.ts`). */
+export const BOOKMARK_MARKS_DDL = `CREATE TABLE IF NOT EXISTS "_ember_auth_bookmark_marks" ("bookmark" TEXT PRIMARY KEY, "at" INTEGER NOT NULL, "marks" TEXT NOT NULL) WITHOUT ROWID`;
+export const SKIPS_DDL = `CREATE TABLE IF NOT EXISTS "_ember_auth_skips" ("userId" TEXT NOT NULL, "kind" TEXT NOT NULL, "event" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "error" TEXT)`;
 /**
  * The inbox's tables, created whole the first time an Auth shard delivers (`Shard.hasInbox` checks only
  * `_ember_auth_inbox`, so a table or column added here later reaches no inbox that already exists: `inboxUpgrade`, run
@@ -100,8 +103,8 @@ export const INBOX_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_auth_sync" ("userId" TEXT PRIMARY KEY, "uver" INTEGER NOT NULL, "deleted" INTEGER NOT NULL, "at" INTEGER NOT NULL, "source" INTEGER, "lgen" INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sync_deleted" ON "_ember_auth_sync" ("at") WHERE "deleted" = 1`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sync_source" ON "_ember_auth_sync" ("source", "userId")`,
-  `CREATE TABLE IF NOT EXISTS "_ember_auth_bookmark_marks" ("bookmark" TEXT PRIMARY KEY, "at" INTEGER NOT NULL, "marks" TEXT NOT NULL) WITHOUT ROWID`,
-  `CREATE TABLE IF NOT EXISTS "_ember_auth_skips" ("userId" TEXT NOT NULL, "kind" TEXT NOT NULL, "event" TEXT NOT NULL, "uver" INTEGER NOT NULL, "at" INTEGER NOT NULL, "error" TEXT)`,
+  BOOKMARK_MARKS_DDL,
+  SKIPS_DDL,
 ];
 
 /**
@@ -202,6 +205,26 @@ export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelive
   return a.mark;
 }
 
+/**
+ * Whether a delivery under the mark's own epoch is of a numbering that went back (a lineage's deliveries only: `prev` is
+ * part of it), checked before anything is written (a refusal records nothing): a row at the mark that is not the row
+ * recorded there (another key, or no key to tell: a mark recorded before #396 kept the key column, so it cannot vouch for
+ * the row), or a row above it whose `prev` is below it, or a `tip` below it. Refused here, not by the sender's check on the
+ * answer: rows above the mark in the same delivery would be recorded and lift the mark past the row passed over.
+ */
+export function deliveryRewound(rows: ReadonlyArray<{ pseq: number; args: { key?: unknown; prev?: unknown } }>, mark: number, key: string | null, tip?: number): boolean {
+  let at = mark;
+  for (const r of rows) {
+    if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq)) continue;
+    if (r.pseq === mark && mark > 0 && (key === null || !isObject(r.args as unknown) || r.args.key !== key)) return true;
+    if (r.pseq <= at) continue;
+    const prev = isObject(r.args as unknown) ? r.args.prev : undefined;
+    if (typeof prev === "number" && prev < at) return true;
+    at = r.pseq;
+  }
+  return typeof tip === "number" && tip < mark;
+}
+
 function record(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage?: InboxLineage): InboxAnswer {
   const hw = sql.exec(`SELECT "pseq", "epoch", "gen", "key" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0];
   const stored = typeof hw?.epoch === "string" ? hw.epoch : null;
@@ -223,21 +246,7 @@ function record(sql: Sql, source: number, rows: readonly InboxDelivery[], lineag
       inboxSwitch(sql, source, gen, held, lineage);
     }
   }
-  // The rows' chain (with a lineage only: `prev` is part of it), checked before anything is written (a refusal records
-  // nothing): a row at the mark that is not the row recorded there (another key, or no key to tell: a mark recorded
-  // before #396 kept the key column, so it cannot vouch for the row), or a row above it whose `prev` is below it, is of
-  // a numbering that went back under this epoch. Refused here, not by the sender's check on the answer: rows above the
-  // mark in the same delivery would be recorded and lift the mark past the row passed over.
-  for (let at = mark, i = 0; lineage && i < rows.length; i++) {
-    const r = rows[i]!;
-    if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq)) continue;
-    if (r.pseq === mark && mark > 0 && (key === null || !isObject(r.args as unknown) || r.args.key !== key)) return { refused: "rewound", epoch };
-    if (r.pseq <= at) continue;
-    const prev = isObject(r.args as unknown) ? r.args.prev : undefined;
-    if (typeof prev === "number" && prev < at) return { refused: "rewound", epoch };
-    at = r.pseq;
-  }
-  if (lineage && typeof lineage.tip === "number" && lineage.tip < mark) return { refused: "rewound", epoch };
+  if (lineage && deliveryRewound(rows, mark, key, lineage.tip)) return { refused: "rewound", epoch };
   for (const r of rows) {
     if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq) || r.pseq <= mark) continue;
     mark = r.pseq;
@@ -363,7 +372,11 @@ export function inboxSweeping(sql: Sql): boolean {
  * The marks per source (what an audit after a restore sends), and under `e` the epoch each belongs to (#396: null, a mark
  * without one; `e` absent, marks recorded before #396). A runtime before #396 reads the numbered keys alone.
  */
-export type InboxMarks = Record<number, number> & { e?: Record<number, string | null> };
+export type InboxMarks = Record<number, number> & {
+  e?: Record<number, string | null>;
+  /** #235: the session events' marks, each with its epoch: a queue of their own (`auth-session-inbox.ts`). */
+  s?: Record<number, { mark: number; epoch: string }>;
+};
 
 /** The marks per source now, with their epochs. */
 export function inboxMarks(sql: Sql): InboxMarks {

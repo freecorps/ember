@@ -41,6 +41,7 @@ const WORDS = "text busy second never job x";
 export const later = 3_600_000;
 export const realNow = Date.now;
 export const INBOX = [1, 2].map((n) => ({ pseq: n, fn: "t:nothing", args: { event: "create", user: { id: `u${n}` }, key: `create:u${n}:1`, uver: 1, at: 1 } }));
+const SESSIONS = [1, 2].map((n) => ({ pseq: n, fn: "t:nothing", args: { kind: "userGone", userId: `u${n}`, key: `k${n}`, sev: 1, at: 1 } }));
 export const functions = {
   t: {
     add: mutation({ args: { room: v.string(), n: v.number() }, handler: (ctx, a) => app(ctx).db.insert("docs", { body: `text ${a.n}`, ...a }) }),
@@ -140,7 +141,7 @@ export const withTables = (t: Record<string, unknown>): EmberConfig => ({
   schema: defineSchema({ tables: t as never, privateSql: { ddl: ["CREATE TABLE IF NOT EXISTS notes (v INTEGER NOT NULL)"], tables: ["notes"] } }),
   functions,
   files: { gcGraceMs: 0 },
-  auth: { ...config.auth!, appSync: { shards: 2, row: async () => null as never, targets: async () => [] as never, audit: async () => ({}) as never }, commands: { apply: async (_e, _t, _s, batch) => batch.map((c) => ({ id: c.id, ok: true as const })) } },
+  auth: { ...config.auth!, appSync: { shards: 2, row: async () => null as never, targets: async () => [] as never, audit: async () => ({}) as never }, sessionEvents: { shards: 1, resync: async () => {}, audit: async () => ({}) as never, targets: async () => [] }, commands: { apply: async (_e, _t, _s, batch) => batch.map((c) => ({ id: c.id, ok: true as const })) } },
 });
 export const v1 = withTables(tables);
 /** The next deploy: a new index over existing rows (staged above its limit or not), another that gets one more field, and a due binding gone. */
@@ -186,7 +187,7 @@ let deployed: EmberConfig | undefined;
 // ------------------------------------------------------------------ driving a shard
 
 /** What the turns call: the shard's RPCs and its private boot. */
-export type Inst = Pick<Shard, "alarm" | "authInbox" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
+export type Inst = Pick<Shard, "alarm" | "authInbox" | "authSessionEvents" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
 export const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 export const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 export const mutate = (i: Inst, shard: string, fn: string, args: unknown = {}) => i.mutation(shard, fn, args, null, true);
@@ -421,6 +422,9 @@ export const turns: Record<string, Turn> = {
   },
   "an Auth inbox delivery": {
     run: (i, _s, shard) => i.authInbox(shard, 1, INBOX as never),
+  },
+  "a session events delivery": {
+    run: (i, _s, shard) => i.authSessionEvents(shard, 0, SESSIONS as never, { epoch: "1".repeat(32), why: "first", fn: "t:nothing" }),
   },
   "the file GC": {
     setup: async (i, s, shard) => {

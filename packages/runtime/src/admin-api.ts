@@ -14,6 +14,7 @@ import type { SqlParam, SqlQueryInput, SqlQueryOutcome } from "./admin-sql.ts";
 import type { ProfileResult, ReactivityReport } from "./reactivity.ts";
 import { revokeMatchError, type RevokeMatch } from "./shard.ts";
 import { STUCK_LISTED, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import type { SessionSkipAnswer } from "./auth-session-inbox.ts";
 import { dirStub, hasSystemBinding, rootStub } from "./stubs.ts";
 import { dirGenOf, dirLayoutOf, type DirAnswer, type DirBucketStatus, type DirLossesArgs, type DirOccupancyAnswer, type DirRootStatus, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { invocationBudget, readCatalogPage, type CatalogPage, type CatalogRange } from "./directory-reader.ts";
@@ -26,7 +27,7 @@ import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 41;
+export const ADMIN_API_LEVEL = 42;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -224,6 +225,10 @@ export const ADMIN_FEATURES = [
   // level 41 (#493 slice 4): `POST partial-write/accept { shard, by }` brings back a shard stopped by `PartialWrite` with
   // its data as it is (restore.ts `handleAccept`); `status` answers `accepted`, who did it and when (partial-writes.md §5)
   "partial-write/accept",
+  // level 42 (#235 slice 5): `POST auth/events/skip` takes `kind: "session"` too, at any N, where the app subscribes to
+  // session events: the event a user reported in an app shard's `status().authSessions.stuckSessionEvents` fails on
+  // (auth-commands.md §9.3); a stuck `userGone` answers `needsForce` unless `force` is set
+  "auth/events/skip-session",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -316,6 +321,7 @@ export interface AdminShardRpc {
   profileQuery(shard: string, key: string): Promise<ProfileResult | null>;
   importBegin(shard: string, o: { foreignIds?: ForeignIds; tables: string[] }): Promise<ImportOutcome<{ converted: string[] }>>;
   authInboxSkip(shard: string, userId: string, force?: boolean): Promise<SkipAnswer>;
+  authSessionSkip(shard: string, userId: string, force?: boolean): Promise<SessionSkipAnswer>;
   importBatch(shard: string, o: { table: string; docs?: unknown[]; deletes?: string[]; strict?: boolean }): Promise<ImportOutcome<ImportBatchResult & { deleted: number }>>;
   importFiles(shard: string, rows: ImportFileRow[]): Promise<ImportOutcome<{ written: number }>>;
   importFinish(shard: string): Promise<ImportOutcome<ImportFinishResult>>;
@@ -1390,15 +1396,17 @@ async function revokeSocketsEndpoint(request: Request, deps: AdminDeps): Promise
 }
 
 /**
- * `POST auth/events/skip { userId, kind, appShard? }` (#217 c5c, §5.2): the last resort for a subscriber that keeps
- * throwing. Only `kind: "profile"` (session events are #235's, D-89). Each app shard skips only a user it reports stuck.
+ * `POST auth/events/skip { userId, kind, appShard? }` (#217 c5c, §5.2; `kind: "session"`: #235, auth-commands.md §9.3): the
+ * last resort for a subscriber that keeps throwing. Each app shard skips only a user it reports stuck.
  */
 async function eventsSkipEndpoint(request: Request, deps: AdminDeps): Promise<Response> {
   if (request.method !== "POST") return deps.error(405, "method_not_allowed", "use POST");
   const b = await jsonBody(request);
-  if (!b || typeof b.userId !== "string" || !b.userId || (b.appShard !== undefined && typeof b.appShard !== "string") || (b.force !== undefined && typeof b.force !== "boolean")) return deps.error(400, "bad_request", 'body must be { userId, kind: "profile", appShard?, force? }');
-  if (b.kind !== "profile") return deps.error(400, "bad_kind", `kind ${JSON.stringify(b.kind)}: only "profile" (session events come with #235)`);
-  const sync = deps.config.auth?.appSync;
+  if (!b || typeof b.userId !== "string" || !b.userId || (b.appShard !== undefined && typeof b.appShard !== "string") || (b.force !== undefined && typeof b.force !== "boolean")) return deps.error(400, "bad_request", 'body must be { userId, kind: "profile" | "session", appShard?, force? }');
+  if (b.kind !== "profile" && b.kind !== "session") return deps.error(400, "bad_kind", `kind ${JSON.stringify(b.kind)}: "profile" or "session"`);
+  const session = b.kind === "session";
+  const sync = session ? deps.config.auth?.sessionEvents : deps.config.auth?.appSync;
+  if (!sync && session) return deps.error(404, "no_session_events", "the app subscribes to no session events (ember.replicate.events in auth.config.ts): nothing to skip");
   if (!sync) return deps.error(404, "no_app_sync", "profile rows reach an app shard's inbox only with N Auth shards: nothing to skip");
   if (b.appShard !== undefined && !deps.validShard(b.appShard)) return deps.error(400, "bad_shard", `invalid shard ${JSON.stringify(b.appShard)}`);
   const userId = b.userId;
@@ -1412,12 +1420,13 @@ async function eventsSkipEndpoint(request: Request, deps: AdminDeps): Promise<Re
   for (const shard of shards) {
     try {
       // A stuck delete is skipped only with `force` (review A m2): the app keeps the deleted user's data.
-      results.push({ shard, ...(await deps.stub(shard).authInboxSkip(shard, userId, b.force === true)) });
+      const stub = deps.stub(shard);
+      results.push({ shard, ...(await (session ? stub.authSessionSkip(shard, userId, b.force === true) : stub.authInboxSkip(shard, userId, b.force === true))) });
     } catch (e) {
       results.push({ shard, error: e instanceof Error ? e.message : String(e) });
     }
   }
-  return deps.json({ ok: true, value: { userId, kind: "profile", shards: results } });
+  return deps.json({ ok: true, value: { userId, kind: b.kind, shards: results } });
 }
 
 /** `POST auth/revoke`'s catalog lookups (catalog §7.2): the layout this Worker knows, read as `GET shards` reads it. */
