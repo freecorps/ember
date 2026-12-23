@@ -240,7 +240,21 @@ const replication: AuthOutboxOptions["replication"] = {
   },
 };
 const replicaOutbox = authOutbox({ fn: "test:noProfileSync", replicate: replicaSpec, replication });
-class ReplicaBase extends DurableObject {}
+/** Its methods named as the Auth class's: each leaves the journal row a write of organization `org` leaves. */
+class ReplicaBase extends DurableObject {
+  #write(org: string) {
+    this.ctx.storage.sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, org, at) VALUES ('organization', ?, 'upsert', ?, 0)`, org, org);
+  }
+  async handle(org: string) {
+    this.#write(org);
+  }
+  async remote(org: string) {
+    this.#write(org);
+  }
+  async deliver(org: string) {
+    this.#write(org);
+  }
+}
 export class ReplicaBox extends (replicaOutbox.wrap(ReplicaBase) as unknown as new (ctx: DurableObjectState, env: unknown) => ReplicaBase) {}
 export type ReplicaBoxInstance = ReplicaBase & {
   alarm(): Promise<void>;
