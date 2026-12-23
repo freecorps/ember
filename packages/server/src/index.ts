@@ -231,5 +231,23 @@ export {
   type SigV4Credentials,
   type SignInput,
 } from "./sigv4.ts";
+export {
+  tokenHash,
+  tokenKeys,
+  mintToken,
+  verifyToken,
+  actionTokens,
+  equalText,
+  TOKEN_PREFIX,
+  MIN_TOKEN_SECRET_BYTES,
+  type ActionTokens,
+  type MintedToken,
+  type TokenKeys,
+  type TokenMinter,
+  type TokenMintOptions,
+  type TokenRefusal,
+  type TokenVerifyOptions,
+  type VerifiedToken,
+} from "./tokens.ts";
 export * from "./replica.ts";
 export * from "./cron-expr.ts";

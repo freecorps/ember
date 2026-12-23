@@ -115,6 +115,7 @@ import {
   type Id,
   type ServerMessage,
 } from "./protocol.ts";
+import { tokenKeysOf } from "./tokens.ts";
 import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
@@ -1560,6 +1561,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       now: () => Date.now(),
       random: Math.random,
       storage: this.storageOpts,
+      tokens: () => tokenKeysOf(this.env as Record<string, unknown>),
       ...(this.cfg.triggers !== undefined ? { triggers: this.cfg.triggers } : {}),
       // #235: `ctx.authCommands` routes by the app's Auth shards.
       ...(this.cfg.auth?.commands?.shards !== undefined ? { authShards: this.cfg.auth.commands.shards } : {}),

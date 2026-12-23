@@ -73,6 +73,10 @@ import {
   type SchemaDefinition,
   type TriggersDefinition,
   type Usage,
+  actionTokens,
+  tokenKeys,
+  type TokenVerifyOptions,
+  type VerifiedToken,
 } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import {
@@ -252,6 +256,13 @@ export interface EmberTest {
      */
     failRegistration(n: number): void;
   };
+  /** Routable tokens (`ctx.tokens`). The harness has a secret of its own; they expire by its clock (`advance`). */
+  tokens: {
+    /** `ctx.tokens.verify` of the app's own functions, from outside any function. */
+    verify(token: unknown, options: TokenVerifyOptions): Promise<VerifiedToken>;
+    /** A new key generation, as `ember keys rotate --tokens`: older tokens keep working. `emergency`: they stop. */
+    rotate(o?: { emergency?: boolean }): void;
+  };
   /**
    * Frees the harness: closes its SQLite databases, drops pending jobs and stored files. Later calls throw. Also
    * `using t = emberTest(...)`, or `await using` to wait for calls still running first.
@@ -297,6 +308,9 @@ function openHarnessEnv(values: Record<string, unknown>): () => void {
   };
 }
 
+/** The runtime's `isValidShardName`. */
+const isShardName = (s: string): boolean => /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/.test(s);
+
 export function emberTest(options: EmberTestOptions): EmberTest {
   let own = options.now ?? 1_700_000_000_000;
   const external = options.clock;
@@ -310,6 +324,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
   /** `ctx.env`: the same object in every action, as in a Worker's isolate. */
   const actionEnv = options.env ?? {};
   const engines = new Map<string, Engine>();
+  /** `EMBER_TOKEN_SECRET`'s generations (`t.tokens.rotate`), the same in every run: nothing here is secret. */
+  let tokenSecrets: Array<[number, string]> = [[0, "ember-testing-token-secret-generation-0"]];
+  const tokensOf = (component: string, shard: string | null) => actionTokens({ keys: () => tokenKeys(tokenSecrets), component, shard, isShard: isShardName, now });
   /** Each shard's catalog `registeredAt`: the test clock's time of its first touch (deterministic, catalog W23). */
   const touched = new Map<string, number>();
   /** Catalog reads left to fail (`t.directory.failNext`). */
@@ -559,6 +576,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         scheduledFunctions: readerOf(shard),
         // `ctx.storage` of queries and mutations over the shard's `_files`, with the test deployment's URLs.
         storage: { shard: () => shard, signer: testSigner },
+        tokens: () => tokenKeys(tokenSecrets),
         ...(limits ? { limits } : {}),
       });
       e.migrate();
@@ -840,6 +858,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           bucket,
           now,
         }),
+        tokens: tokensOf(scope.join("/"), shard),
         images: unsupported("ctx.images"),
         browser: unsupported("ctx.browser"),
         authAdmin: new Proxy({}, { get: (_t, m) => (typeof m === "string" && m !== "then" ? unsupported(`ctx.authAdmin.${m}`) : undefined) }),
@@ -953,7 +972,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       if ("methodMismatch" in hit) return new Response(JSON.stringify({ ok: false, error: { code: "method_not_allowed", message: `${request.method} is not allowed on ${url.pathname}` } }), { status: 405 });
       const route = hit.route;
       const shard = typeof route.shard === "function" ? route.shard(request) : (route.shard ?? defaultShard);
-      const res = await actionRun((own) => route.handler.handler(own(actionCtx(shard, route.scope)) as never, request));
+      const res = await actionRun((own) => route.handler.handler(own({ ...actionCtx(shard, route.scope), tokens: tokensOf(route.scope.join("/"), null) }) as never, request));
       if (!(res instanceof Response)) throw new Error(`fetch(): ${route.method} ${url.pathname} did not return a Response`);
       return res;
     };
@@ -1081,6 +1100,13 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         return { value, stats: statsOf(c) };
       },
       lastStats: () => (last ? { ...last } : null),
+      tokens: {
+        verify: (token, o) => tokensOf("", null).verify(token, o),
+        rotate: (o = {}) => {
+          const gen = tokenSecrets[0]![0] + 1;
+          tokenSecrets = [[gen, `ember-testing-token-secret-generation-${gen}`], ...(o.emergency ? [] : tokenSecrets)];
+        },
+      },
       directory: {
         failNext(n: number, reason: "directory" | "subrequests" = "directory") {
           if (!Number.isInteger(n) || n < 0) throw new Error("t.directory.failNext: n must be a non-negative integer");

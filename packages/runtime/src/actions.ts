@@ -34,17 +34,20 @@ import {
   type FanOutResult,
   type ShardsApi,
   ownIdentity,
+  actionTokens,
+  type ActionTokens,
 } from "@freecorps/ember-server";
 import { validate, withDefaults } from "@freecorps/ember-values";
 import { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
 import { appEnv, indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
-import { recordCall, recordExecution } from "./metrics.ts";
+import { recordCall, recordExecution, recordTokenEvent } from "./metrics.ts";
 import { reportFunctionError } from "./on-error.ts";
 import type { aiSearch, ExternalIndexRpc, SearchDeps, vectorSearch } from "./ai-indexes.ts";
 import type { JobInput, MutationOutcome } from "./shard.ts";
 import { singletonScopesReady } from "./singletons.ts";
+import { tokenKeysOf } from "./tokens.ts";
 import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
 import type { RpcBudget } from "./directory-merge.ts";
@@ -380,7 +383,8 @@ export class ActionRunner {
     try {
       shard = typeof route.shard === "function" ? route.shard(request) : (route.shard ?? "global:main");
       if (!isValidShardName(shard)) throw new ActionCallError("bad_shard", `Invalid shard ${JSON.stringify(shard)} for ${label}`);
-      const ctx = this.ctx(shard, identity, scope);
+      // No `mint`: its shard is only its calls' target, `global:main` by default, where no token should lead.
+      const ctx = { ...this.ctx(shard, identity, scope), tokens: this.tokens(scope, null) };
       const res = await runHandler((own) => route.handler.handler(own(ctx), request));
       if (!(res instanceof Response)) throw new Error(`${label} did not return a Response`);
       status = res.status;
@@ -420,6 +424,7 @@ export class ActionRunner {
     return {
       ...handle,
       storage,
+      tokens: this.tokens(scope, shard),
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {
@@ -461,6 +466,18 @@ export class ActionRunner {
       },
       ...(scope.path.length ? { component: { name: scope.key, config: scope.config } } : {}),
     } as unknown as ActionCtx;
+  }
+
+  /** `ctx.tokens` (#248): reads only this Worker's env, and makes no request. */
+  private tokens(scope: Scope, shard: string | null): ActionTokens {
+    return actionTokens({
+      keys: () => tokenKeysOf(this.env as Record<string, unknown>),
+      component: scope.path.join("/"),
+      shard,
+      isShard: isValidShardName,
+      now: Date.now,
+      onRefused: (why) => recordTokenEvent(this.env, why),
+    });
   }
 
   /**

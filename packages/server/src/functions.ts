@@ -39,6 +39,7 @@ import { checkLimits, QUERY_LIMIT_KEYS, type Limits, type MutationMeta, type Que
 import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
 import type { StorageReader, StorageWriter } from "./files.ts";
+import type { ActionTokens, TokenMinter } from "./tokens.ts";
 import type { ListScheduledOptions, ScheduledFunction, SchedulerReader } from "./scheduled.ts";
 import type { AggregateRangeOptions } from "./aggregate.ts";
 import type { FieldTypeFromPath, IndexRange, IndexRangeBuilder, QueryInitializer } from "./query.ts";
@@ -219,6 +220,11 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
   scheduler: Scheduler;
   /** Upload tickets, download URLs, metadata, delete (PLAN §7). Refcounts follow `v.file()` fields automatically. */
   storage: StorageWriter;
+  /**
+   * Routable tokens (contracts.md "Routable tokens"): `ctx.tokens.mint({ purpose, ttlMs })` makes a string that leads back
+   * to this shard with no directory. Store its `hash` in a row, which decides access. Not in a local run (offline, optimistic).
+   */
+  tokens: TokenMinter;
   /** Runs a query in this transaction (see `QueryCtx.runQuery`). */
   runQuery<F extends FunctionReference<"query", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
   /**
@@ -360,6 +366,11 @@ export interface ActionCtx<DM extends GenericDataModel = AnyDataModel, Claims = 
   now: number;
   /** Files of this action's shard: read bytes, store new ones, URLs (PLAN §7). */
   storage: ActionStorage;
+  /**
+   * Routable tokens (contracts.md "Routable tokens"): `await ctx.tokens.verify(raw, { purpose, kind })` checks one and reads
+   * its shard with no request. `mint` as in a mutation, for this action's shard (not in an HTTP action).
+   */
+  tokens: ActionTokens;
   /** Images binding helpers (thumbnails). Throws when the Worker has no `EMBER_IMAGES` binding. */
   images: ActionImages;
   /**
