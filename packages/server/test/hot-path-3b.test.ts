@@ -13,7 +13,7 @@ const schema = defineSchema({
 });
 
 /** An engine over node:sqlite whose driver counts `transaction()` calls (top level and savepoints). */
-function counted() {
+function counted(functions: Record<string, any> = {}) {
   const inner = createNodeSqliteDriver();
   const stats = { transactions: 0, top: 0, depth: 0 };
   const driver: SqlDriver = {
@@ -30,7 +30,7 @@ function counted() {
     },
   };
   let clock = 1_700_000_000_000;
-  const engine = createEngine({ schema, driver, now: () => (clock += 1) });
+  const engine = createEngine({ schema, functions, driver, now: () => (clock += 1) });
   engine.migrate();
   const count = () => Number(inner.exec(`SELECT count(*) AS n FROM "t"`).rows[0]!.n);
   return { engine, stats, inner, count };
@@ -104,6 +104,36 @@ describe("commitMutationBatch: one transaction while no item fails", () => {
       }),
     ).toThrow("commit failed");
     expect(count()).toBe(0);
+  });
+
+  it("`maxBytes`: no item starts once the ones that ran have read, written and scheduled that much, failed ones included", () => {
+    const { engine, count } = counted({ t: { later: mutationGeneric({ args: { a: v.string() }, handler: () => {} }) } });
+    const item = (name: any) => ({ name, args: {}, ctx: { identity: null } as any });
+    const big = (kb: number, fail = false) =>
+      item(mutationGeneric({
+        handler: (ctx: any) => {
+          ctx.db.insert("t", { a: "x".repeat(kb * 1024), n: 1 });
+          if (fail) throw new Error("boom");
+        },
+      }));
+    const id = engine.runMutation(insert("y".repeat(3 * 1024))).value as string;
+    const reading = item(mutationGeneric({ handler: (ctx: any) => void ctx.db.get(id) }));
+    const scheduling = item(mutationGeneric({ handler: (ctx: any) => void ctx.scheduler.runAfter(1000, "t:later", { a: "x".repeat(3 * 1024) }) }));
+    const maxBytes = 8 * 1024;
+    const oks = (rs: MutationBatchResult[]) => rs.map((r) => r.ok);
+    for (const run of [(items: any[]) => engine.commitMutationBatch(items, oks, { maxBytes }), (items: any[]) => oks(engine.runMutationBatch(items, { maxBytes })), (items: any[]) => oks(engine.runMutationBatch(items, { maxBytes, savepointEach: true }))]) {
+      const before = count();
+      expect(run([big(3), big(3), big(3), big(3)])).toEqual([true, true, true]);
+      expect(count() - before).toBe(3);
+      expect(run([reading, big(3), reading, big(3)])).toEqual([true, true, true]);
+      expect(run([scheduling, scheduling, scheduling, scheduling])).toEqual([true, true, true]);
+      // The pass that keeps the others counts from zero, and what the failed one read and wrote too.
+      expect(run([big(3), big(3, true), big(3), big(3)])).toEqual([true, false, true]);
+      // One at least; no second after it.
+      expect(run([big(20), big(1)])).toEqual([true]);
+      expect(run([big(1), big(1)])).toEqual([true, true]);
+    }
+    expect(engine.commitMutationBatch([big(3), big(3), big(3), big(3)], oks)).toEqual([true, true, true, true]);
   });
 
   it("a nested ctx.runMutation that fails is still undone alone inside the single transaction", () => {

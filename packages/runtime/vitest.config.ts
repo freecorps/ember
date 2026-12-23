@@ -4,7 +4,7 @@ import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.share
 
 // The bucketed catalog's slice-2 test flag (catalog §13, W24) is a build-time constant of the `catalog` project only:
 // every other runtime test runs the build that ships (the flag off), never a Worker var or secret.
-const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reports.test.ts", "test/directory-reader.test.ts", "test/catalog-gate-buckets.test.ts", "test/catalog-replica-targets.test.ts", "test/directory-migrate.test.ts", "test/directory-born.test.ts", "test/directory-migrate-bench.test.ts", "test/directory-losses.test.ts", "test/directory-recovery.test.ts", "test/directory-admission-bench.test.ts", "test/directory-root-loss.test.ts", "test/directory-upsert-switch.test.ts", "test/directory-acceptance.test.ts", "test/directory-acceptance-list.test.ts"];
+const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reports.test.ts", "test/directory-reader.test.ts", "test/catalog-gate-buckets.test.ts", "test/catalog-replica-targets.test.ts", "test/directory-migrate.test.ts", "test/directory-born.test.ts", "test/directory-migrate-bench.test.ts", "test/directory-losses.test.ts", "test/directory-recovery.test.ts", "test/directory-admission-bench.test.ts", "test/directory-root-loss.test.ts", "test/directory-upsert-switch.test.ts", "test/directory-acceptance.test.ts", "test/directory-acceptance-boots.test.ts", "test/directory-acceptance-list.test.ts"];
 // The replicated tables' test flag (#220, docs/design/replicated-snapshots.md D-r15; since slice 3 its test knobs and the
 // default layout only, D-73): the same kind of
 // build-time constant, of the `replicas` project only. That project carries the directory's test knobs too (knobs
@@ -15,43 +15,56 @@ const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replica
 const DUE_FLAG_ON = ["test/due-indexes.test.ts"];
 // The transaction guard's test hook (#493, src/cut-test.ts): stops a turn at a write, as a kill by the memory limit does.
 // A build-time constant of the `cut` project only, inert unless a test sets a target.
-const CUT_FLAG_ON = ["test/turn-guard.test.ts"];
+const CUT_FLAG_ON = ["test/turn-guard.test.ts", "test/accept-sweep-boots.test.ts", "test/accept-sweep-turns.test.ts", "test/accept-sweep-rollback.test.ts", ...[1, 2, 3, 4].map((n) => `test/accept-sweep-twice-${n}.test.ts`)];
 // In both projects (#218 slice 8, D-87): the singleton guard runs the `global` layout with pushed replicas in
 // `runtime` (an environment created before slice 8) and a new environment in `replicas` (born bucketed, #218 slice 8,
 // and in the pull layout, #220 slice 3), each with its own exact expectations.
 const GUARD_BOTH = "test/singleton-guard.test.ts";
-// Recorded CI durations (seconds, including cold-import cost) for balanced `--shard=i/n` packing: the mean per file
-// over two green runs on main (49573189445, 49579524772), every file at 2 s or more; any other file counts as 1.5 s (each
-// took under 2 s). Packed with these, the four shards come to 189, 119, 105 and 102 s of tests, the first being
-// directory-acceptance alone.
+// Recorded CI durations (seconds) for balanced `--shard=i/n` packing: from the end of the file before to the end of this one
+// in the log, so with its start and imports, which are most of a small file. One run (51129843605, all rows); any other
+// file counts as 5 s, the median. singleton-guard runs in two projects: this is one of them. directory-acceptance*
+// takes twice as long on some runners as on others (120 to 320 s over 9 runs, one file then); that run had a slow one.
 // Re-record when a file grows past that: an unlisted 190 s file packed as 4 s put shard 1 past its 10-minute job
 // timeout on a slow runner (#447).
 const RUNTIME_WEIGHTS: Record<string, number> = {
-  "test/directory-acceptance.test.ts": 189,
-  "test/directory-acceptance-list.test.ts": 108,
-  "test/queue-partitions.test.ts": 34,
-  "test/singleton-guard.test.ts": 23,
-  "test/due-indexes.test.ts": 22,
-  "test/rows-written.test.ts": 18,
-  "test/replicated-pull-shard.test.ts": 16,
-  "test/turn-guard.test.ts": 12,
-  "test/catalog-gate-buckets.test.ts": 8,
-  "test/directory-reader.test.ts": 6,
-  "test/scheduler.test.ts": 6,
-  "test/directory-root-loss.test.ts": 5,
-  "test/lease-batch.test.ts": 5,
-  "test/singleton-guard-pull.test.ts": 5,
-  "test/directory-reports.test.ts": 4,
-  "test/files.test.ts": 4,
-  "test/perf-counters.test.ts": 4,
-  "test/replicated-migrate.test.ts": 4,
-  "test/shared-cache.test.ts": 4,
-  "test/directory-migrate.test.ts": 3,
-  "test/restore.test.ts": 3,
-  "test/auth-inbox.test.ts": 2,
-  "test/auth.test.ts": 2,
-  "test/dedup-ring.test.ts": 2,
-  "test/replicated-publish.test.ts": 2,
+  "test/directory-acceptance-boots.test.ts": 252,
+  "test/directory-acceptance-list.test.ts": 150,
+  "test/directory-acceptance.test.ts": 88,
+  "test/turn-guard.test.ts": 67,
+  "test/accept-sweep-twice-4.test.ts": 62,
+  "test/accept-sweep-twice-1.test.ts": 59,
+  "test/due-indexes.test.ts": 51,
+  "test/due-model/due.test.ts": 51,
+  "test/accept-sweep-twice-2.test.ts": 43,
+  "test/accept-sweep-turns.test.ts": 40,
+  "test/queue-partitions.test.ts": 39,
+  "test/accept-sweep-boots.test.ts": 34,
+  "test/singleton-guard.test.ts": 33,
+  "test/accept-sweep-twice-3.test.ts": 30,
+  "test/accept-sweep-rollback.test.ts": 26,
+  "test/replicated-pull-shard.test.ts": 25,
+  "test/rows-written.test.ts": 22,
+  "test/auth-commands.test.ts": 15,
+  "test/due-model/due-bugs.test.ts": 14,
+  "test/catalog-gate-buckets.test.ts": 13,
+  "test/directory-root-loss.test.ts": 13,
+  "test/singleton-guard-pull.test.ts": 13,
+  "test/directory-migrate.test.ts": 12,
+  "test/directory-reports.test.ts": 12,
+  "test/replicated-migrate.test.ts": 12,
+  "test/turn-guard-shipped.test.ts": 11,
+  "test/auth-inbox.test.ts": 10,
+  "test/auth-outbox-lineage.test.ts": 10,
+  "test/files.test.ts": 10,
+  "test/scheduler.test.ts": 10,
+  "test/directory-losses.test.ts": 9,
+  "test/directory-reader.test.ts": 9,
+  "test/replicated-pull.test.ts": 9,
+  "test/restore.test.ts": 9,
+  "test/lease-batch.test.ts": 8,
+  "test/perf-counters.test.ts": 8,
+  "test/shared-cache.test.ts": 8,
+  "test/dedup-ring.test.ts": 7,
 };
 
 // A commit that writes after its change record throws in every project of this suite; in the build that ships it only costs
@@ -74,7 +87,7 @@ export default defineConfig({
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
-    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 1.5) },
+    sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 5) },
     projects: [
       { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
       { extends: true, define: { ...STRICT, __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },

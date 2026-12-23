@@ -91,8 +91,8 @@ export interface AuthShardStatus extends AuthKeyStatus {
 /** The status hook's answer at N > 1: the whole tier's key fields, each shard's, and the shards that did not answer. */
 export type ShardedAuthStatus = AuthKeyStatus & {
   shards: AuthShardStatus[];
-  /** A shard that serves nothing (`AuthShardsChanged`, #217 c6d) is missing too, with its boot record's N and fingerprint. */
-  missingShards?: Array<{ shard: number; error: string; bootShards?: number; bootHint?: string; placeKeyFp?: string }>;
+  /** A shard that serves nothing (`AuthShardsChanged`, #217 c6d) is missing too, with its boot record's N and fingerprint, and a transaction saved halfway. */
+  missingShards?: Array<{ shard: number; error: string; bootShards?: number; bootHint?: string; placeKeyFp?: string; savedHalfway?: AuthKeyStatus["savedHalfway"] }>;
   /** #217 c6c (B-1 on #419): the serving isolate's static set's fingerprint (`staticFingerprint`), null without one. */
   staticJwks?: string | null;
   /** Where that set comes from (C-2 on #419): the `jwks` option in code, `EMBER_AUTH_JWKS`, or none. */
@@ -122,8 +122,8 @@ export function mergeStatus(answers: ShardAnswer<AuthShardStatus>[]): ShardedAut
       const got = typeof a.value.shard === "number" ? `AuthMisrouted: Auth shard ${a.shard} answered as shard ${a.value.shard}` : `Auth shard ${a.shard} answered without its shard lines (an older @freecorps/ember-auth)`;
       missing.push({ shard: a.shard, error: got });
     } else if (typeof a.value.shardsChanged === "string") {
-      const { bootShards, bootHint, placeKeyFp } = a.value;
-      missing.push({ shard: a.shard, error: `AuthShardsChanged: ${a.value.shardsChanged}`, ...(bootShards === undefined ? {} : { bootShards }), ...(bootHint === undefined ? {} : { bootHint }), ...(placeKeyFp === undefined ? {} : { placeKeyFp }) });
+      const { bootShards, bootHint, placeKeyFp, savedHalfway } = a.value;
+      missing.push({ shard: a.shard, error: `AuthShardsChanged: ${a.value.shardsChanged}`, ...(bootShards === undefined ? {} : { bootShards }), ...(bootHint === undefined ? {} : { bootHint }), ...(placeKeyFp === undefined ? {} : { placeKeyFp }), ...(savedHalfway === undefined ? {} : { savedHalfway }) });
     } else shards.push({ ...a.value, grantKey: grantKeyOf(a.value.grantKey), wrappedUnder: typeof a.value.wrappedUnder === "number" ? a.value.wrappedUnder : null });
   }
   // A shard that serves nothing still answered (its line is in `missing`): the tier's status says why (#217 c6d).

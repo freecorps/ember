@@ -107,7 +107,7 @@ export default defineConfig({
         resolve: { alias: { samlify } },
         test: {
           name: "auth",
-          include: ["test/*.test.ts"],
+          include: ["test/*.test.ts", "test/cut/*.test.ts"],
           exclude: ISOLATED_AUTH,
           server: { deps: { inline: ["@better-auth/sso"] } },
         },

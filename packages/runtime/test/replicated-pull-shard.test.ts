@@ -694,6 +694,7 @@ describe("targets pull under the test flag", () => {
       expect(await recorded(t)).toEqual([]);
       expect(await rpc(t).fileGenerateUpload(t, {})).toMatchObject({ ok: true });
       expect(await recorded(t)).toEqual(["t:ratesIfNoted"]);
+      expect(await reopened(t)).toBe(0);
       c.close();
     });
 
@@ -701,9 +702,15 @@ describe("targets pull under the test flag", () => {
       const t = target();
       expect(await rpc(t).mutation(t, "t:note", {}, null)).toMatchObject({ ok: true });
       await failAfterArm(t);
-      expect(await rpc(t).mutation(t, "t:command", {}, null)).toMatchObject({ ok: false });
+      const commandTables = () => runInDurableObject(stub(t), (_i, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_ember\\_auth\\_command%' ESCAPE '\\'").toArray().length);
+      expect(await rpc(t).mutation(t, "t:command", {}, null)).toMatchObject({ ok: false, error: { message: expect.stringContaining("after the arm") } });
+      expect(await commandTables()).toBe(0);
       expect(await rpc(t).mutation(t, "t:note", {}, null)).toMatchObject({ ok: true });
       expect((await rpc(t).fileGenerateUpload(t, {})).ok).toBe(true);
+      expect(await reopened(t)).toBe(0);
+      // And the next one makes them.
+      expect(await rpc(t).mutation(t, "t:command", {}, null)).toMatchObject({ ok: true });
+      expect(await commandTables()).toBeGreaterThan(0);
     });
 
     it("a commit while the instance's first check still reads the head keeps it too; the check's end arms its own", async () => {

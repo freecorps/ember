@@ -12,21 +12,20 @@ import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { indexFields, indexKey, ownedObjects, dbIndexesOf } from "./ddl.ts";
 import { EmberError } from "./errors.ts";
 import { isExternalKind, outboxEnqueue } from "./external.ts";
-import { collectFiles, FILES_DDL, FILES_TABLE, fileKey, shapeHasFiles } from "./files.ts";
+import { FILES_DDL, FILES_TABLE, fileKey, shapeHasFiles } from "./files.ts";
 import { checkE2eeDoc, e2eePlan, storedDocument, type E2eeManifest, type E2eeWritePlan } from "./e2ee.ts";
 import { FOREIGN_IDS_META, mergeForeignIds, parseForeignIds, type ForeignIds } from "./foreignIds.ts";
 import { parseId } from "./ids.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeRow, encodeFields, keyColumn, tableLayout, type Layout } from "./layout.ts";
-import { BACKFILL_START, classicTables, toClassic } from "./migrate.ts";
+import { classicTables, toClassic } from "./migrate.ts";
+import { jsonChunks, recountFiles, restageIndex } from "./rebuild.ts";
 import type { SchemaManifest, TableManifest } from "./schema.ts";
 import { sha256 } from "./sha256.ts";
 import type { Doc, RowChange } from "./types.ts";
 
 /** `_ember_meta` key: tables written by import batches since the last `finish()` (JSON array). */
 const TOUCHED_META = "import_touched";
-/** Largest JSON parameter of one bulk statement (DO SQLite caps a value at 2 MB). */
-const BULK_JSON_MAX = 900_000;
 
 export type ImportInvalid = { index: number; id: string | null; message: string };
 export type ImportBatchResult = { written: number; invalid: ImportInvalid[] };
@@ -325,22 +324,15 @@ export class Importer {
         if (!t) continue;
         if (shapeHasFiles(t.document)) files = true;
         const layout = tableLayout(table, t);
-        const until = Number(this.rows(`SELECT coalesce(max("_rowid"), 0) AS m FROM ${q(table)}`)[0]!.m);
         const aggs = new Set(aggregatesOf(t).map((a) => a.name));
         for (const { index, objects } of ownedObjects(table, t, this.d.kinds, layout, false)) {
           const external = isExternalKind(this.d.kinds.get(index.kind));
           if (!(index.kind === AGGREGATE_KIND && aggs.has(index.name)) && !external) continue;
-          // Cleared and re-created: the backfill adds every row once.
-          for (const o of [...objects].reverse()) this.d.driver.exec(`DROP ${o.type.toUpperCase()} IF EXISTS ${q(o.name)}`);
-          for (const o of objects) this.d.driver.exec(o.sql);
-          this.d.driver.exec(
-            `INSERT INTO "_ember_indexes" ("tbl", "name", "kind", "cursor", "until") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("tbl", "name") DO UPDATE SET "kind" = excluded."kind", "cursor" = excluded."cursor", "until" = excluded."until"`,
-            table, index.name, index.kind, BACKFILL_START, until,
-          );
+          restageIndex(this.d.driver, table, index.name, index.kind, objects);
           staged.push({ table, index: index.name });
         }
       }
-      const refcounts = files ? this.recount() : null;
+      const refcounts = files ? recountFiles(this.d.driver, this.d.manifest) : null;
       this.d.driver.exec(`DELETE FROM "_ember_meta" WHERE key = ?`, TOUCHED_META);
       return { staged, refcounts };
     });
@@ -460,55 +452,4 @@ export class Importer {
       }
     }
   }
-
-  /** Every `_files` refcount from the documents of every table with file fields (the whole truth of the shard). */
-  private recount(): number {
-    const counts = new Map<string, number>();
-    for (const [table, t] of Object.entries(this.d.manifest.tables)) {
-      if (!shapeHasFiles(t.document)) continue;
-      const exists = this.rows(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?`, table).length > 0;
-      if (!exists) continue;
-      const layout = tableLayout(table, t);
-      let after = -Number.MAX_SAFE_INTEGER;
-      for (;;) {
-        const rs = this.rows(`SELECT * FROM ${q(table)} WHERE "_rowid" > ? ORDER BY "_rowid" LIMIT 1000`, after);
-        for (const r of rs) for (const id of collectFiles(layout.document, decodeRow(layout, r))) counts.set(id, (counts.get(id) ?? 0) + 1);
-        if (rs.length < 1000) break;
-        after = Number(rs[rs.length - 1]!._rowid);
-      }
-    }
-    const now = Date.now();
-    // Rows that lose every reference here start the GC grace period; imported rows never referenced stay kept.
-    this.d.driver.exec(
-      `UPDATE ${q(FILES_TABLE)} SET "zero_since" = CASE WHEN "refcount" > 0 THEN ? ELSE "zero_since" END, "refcount" = 0 WHERE "refcount" != 0`,
-      now,
-    );
-    // One join per chunk (`UPDATE … FROM`): each `_files` row is found by its key, no correlated scan of the chunk
-    // per row (quadratic in the chunk's size). The ids are unique (`counts` is a map).
-    for (const chunk of jsonChunks([...counts].map(([id, n]) => JSON.stringify([id, n])))) {
-      this.d.driver.exec(
-        `UPDATE ${q(FILES_TABLE)} SET "refcount" = "c"."n", "zero_since" = NULL ` +
-          `FROM (SELECT json_extract(value, '$[0]') AS "fid", json_extract(value, '$[1]') AS "n" FROM json_each(?1)) AS "c" ` +
-          `WHERE ${q(FILES_TABLE)}."id" = "c"."fid"`,
-        chunk,
-      );
-    }
-    return counts.size;
-  }
-}
-
-/** JSON array texts of at most ~BULK_JSON_MAX characters from already-encoded items. */
-function* jsonChunks(items: string[]): Generator<string> {
-  let cur: string[] = [];
-  let size = 2;
-  for (const x of items) {
-    if (cur.length && size + x.length + 1 > BULK_JSON_MAX) {
-      yield `[${cur.join(",")}]`;
-      cur = [];
-      size = 2;
-    }
-    cur.push(x);
-    size += x.length + 1;
-  }
-  if (cur.length) yield `[${cur.join(",")}]`;
 }

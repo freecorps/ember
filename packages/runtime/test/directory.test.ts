@@ -69,6 +69,8 @@ const rootCalls = (fn: () => Promise<unknown>) => async () => {
   return singletonCallsBetween(before, singletonTotals()).filter((c) => c.startsWith("root."));
 };
 
+/** The guard against half-saved transactions (docs/design/partial-writes.md §4): every object with its own SQLite has it. */
+const GUARD_TABLES = ["_ember_guard", "_ember_never"];
 const BUCKET_TABLES = [
   "_ember_dir_gen_counts",
   "_ember_dir_kinds",
@@ -79,6 +81,7 @@ const BUCKET_TABLES = [
   "_ember_dir_shards_size",
   "_ember_dir_shed", // the shed record (slice 6a′), served by the build that ships since 6b′
   "_ember_dir_stats",
+  ...GUARD_TABLES,
   "_ember_rt_meta",
 ];
 
@@ -102,7 +105,7 @@ describe("directory roles (catalog §2.1)", () => {
     expect(meta.boot_check).toBe("done");
     expect(meta).not.toHaveProperty("restores_lost");
     expect(meta).not.toHaveProperty("reset_loss");
-    expect(await schemaOf(root())).toEqual(["_ember_dir_occupancy", "_ember_rt_meta"]);
+    expect(await schemaOf(root())).toEqual(["_ember_dir_occupancy", ...GUARD_TABLES, "_ember_rt_meta"]);
     expect(await rowsOf(root(), "SELECT * FROM _ember_dir_occupancy")).toEqual([]); // nothing occupied before adoption
     // A bucket's first write against a root with no layout is refused, holds nothing, and asks again next time.
     const b = 20;
@@ -135,7 +138,7 @@ describe("directory roles (catalog §2.1)", () => {
     expect(await schemaOf(bucket(3))).toEqual(BUCKET_TABLES);
   });
 
-  it("I9 by statement log: every statement a bucket and the root run names only _ember_rt_meta or _ember_dir_* tables", async () => {
+  it("I9 by statement log: every statement a bucket and the root run names only _ember_rt_meta, _ember_dir_* or the guard's tables", async () => {
     await adopted();
     const b = 21;
     await bucket(b).dirKinds(b); // booted: its first transaction is checked by the schema test above
@@ -164,7 +167,7 @@ describe("directory roles (catalog §2.1)", () => {
     for (const q of statements) {
       const tables = [...q.matchAll(/\b(?:FROM|INTO|UPDATE|JOIN|TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ON)\s+([A-Za-z_][A-Za-z0-9_]*)/gi)].map((m) => m[1]!).filter((t) => !/^(CONFLICT|SET)$/i.test(t)); // `ON CONFLICT`, `DO UPDATE SET`
       expect(tables.length, q).toBeGreaterThan(0);
-      for (const t of tables) expect(t, q).toMatch(/^_ember_(rt_meta|dir_[a-z_]+)$/);
+      for (const t of tables) expect(t, q).toMatch(/^_ember_(rt_meta|dir_[a-z_]+|guard|never)$/);
     }
   });
 

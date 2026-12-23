@@ -11,6 +11,7 @@ import { env as betterAuthEnv } from "@better-auth/core/env";
 import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import type { BetterAuthOptions } from "better-auth";
 import type { JSONWebKeySet } from "jose";
+import type { SavedHalfway } from "@freecorps/ember-server/turn-guard";
 import { tableSpecs, type SqlLike } from "../ddl.ts";
 import { jwtTtlSeconds } from "../settings.ts";
 import type { AuthFeedPage, ClaimsVersionRecord } from "./feed.ts";
@@ -46,6 +47,8 @@ export interface AuthKeyStatus {
    * when there is no such material.
    */
   wrappedUnder: number | null;
+  /** Transactions of the Auth object found saved halfway (docs/design/partial-writes.md §4): its data may be inconsistent. Absent: none. */
+  savedHalfway?: SavedHalfway;
   /**
    * From b5, while the DO serves `ember.refresh` mode `"worker"` (§11 row 10): the claims version record with whether
    * its rollout (`open`) and the one before it (`previousOpen`: a bump now drops `cv2`'s unturned grants) are open.

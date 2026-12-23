@@ -22,6 +22,8 @@ export const cutTest: {
   abort?: (() => void) | undefined;
   /** No guard: what these tests must catch. */
   unguarded?: boolean | undefined;
+  /** Runs once the cut turn's transactions have ended, before what they left is stored. */
+  atEnd?: ((storage: DurableObjectStorage) => void) | undefined;
   /** Writes seen. */
   writes: number;
   cut: boolean;
@@ -76,6 +78,7 @@ export function cutCheck(storage: DurableObjectStorage, write: boolean, depth: n
   void (async () => {
     // Once the transactions have ended: a `sync()` called inside one has nothing to wait for yet.
     await Promise.resolve();
+    cutTest.atEnd?.(storage);
     // Awaited: an abort at once would lose the turn with or without a guard.
     await storage.sync().catch(() => undefined);
     cutTest.abort?.();
