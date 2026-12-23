@@ -38,7 +38,8 @@ const HERE = import.meta.dirname;
 const TMP = join(HERE, "../../../../packages/cli/.tmp");
 const ROOT = join(TMP, `ember-${PROJECT}`);
 const EVIDENCE = join(HERE, "../evidence");
-const FILE = `killed-jobs-r26${LOCAL ? "-local" : ""}`;
+/** Each run writes files of its own: no run replaces another's evidence. */
+const FILE = `killed-jobs-r26${LOCAL ? "-local" : ""}-${RUN}`;
 const RUNTIME = join(HERE, "../../../../packages/runtime/src");
 const TOKEN = randomBytes(24).toString("base64url"); // memory only
 /** What stops a run (the plan's caps): the time from the first shard on, the alarm turns of one shard, and all rows written as Cloudflare counts them. */
@@ -100,22 +101,24 @@ const args = { s: v.string(), n: v.number() };
 export const cpu = internalMutation({ args, handler: (ctx, { s, n }) => { started(s, "cpu", n); ctx.db.insert("ran", { n }); die("cpu"); } });
 export const mem = internalMutation({ args, handler: (ctx, { s, n }) => { started(s, "mem", n); ctx.db.insert("ran", { n }); die("mem"); } });
 export const act = internalAction({ args, handler: async (_ctx, { s, n }) => { started(s, "act", n); die("cpu"); return null; } });
+export const quick = internalAction({ args, handler: async (_ctx, { s, n }) => { started(s, "quick", n); return null; } });
 export const good = internalMutation({ args, handler: (ctx, { s, n }) => { started(s, "good", n); ctx.db.insert("ran", { n }); } });
 export const costly = internalMutation({ args: { ...args, rounds: v.number() }, handler: (ctx, { s, n, rounds }) => { started(s, "costly", n); if (burn(rounds) !== 0.5) ctx.db.insert("ran", { n }); } });
 export const wake = internalMutation({ args: dueArgs("wakes"), handler: (ctx, { ids }) => { for (const id of ids) ctx.db.patch(id, { at: null, deliveries: ctx.db.get(id)!.deliveries + 1 }); } });
-export const load = internalMutation({ args: { s: v.string(), jobs: v.array(v.object({ fn: v.string(), n: v.number(), at: v.number() })), rounds: v.number(), wakes: v.number(), at: v.number() }, handler: (ctx, a) => {
+export const load = internalMutation({ args: { s: v.string(), jobs: v.array(v.object({ fn: v.string(), n: v.number(), at: v.number() })), rounds: v.number(), wakes: v.number(), far: v.number(), at: v.number() }, handler: (ctx, a) => {
   for (const { fn, n, at } of a.jobs) {
     if (fn === "costly") ctx.scheduler.runAt(at, internal.bench.costly, { s: a.s, n, rounds: a.rounds });
-    else ctx.scheduler.runAt(at, fn === "cpu" ? internal.bench.cpu : fn === "mem" ? internal.bench.mem : fn === "act" ? internal.bench.act : internal.bench.good, { s: a.s, n });
+    else ctx.scheduler.runAt(at, fn === "cpu" ? internal.bench.cpu : fn === "mem" ? internal.bench.mem : fn === "act" ? internal.bench.act : fn === "quick" ? internal.bench.quick : internal.bench.good, { s: a.s, n });
   }
   for (let i = 0; i < a.wakes; i++) ctx.db.insert("wakes", { at: a.at, deliveries: 0 });
+  for (let i = 0; i < a.far; i++) ctx.db.insert("wakes", { at: a.at + 86_400_000, deliveries: 0 });
 } });
 export const burned = internalMutation({ args: { rounds: v.number() }, handler: (_ctx, { rounds }) => burn(rounds) });
 export const look = internalQuery({ args: { nonce: v.number(), s: v.string() }, handler: (ctx, { s }) => ({
   kept: kept(s),
   jobs: ctx.scheduler.list({ limit: 200 }).map((j) => ({ fn: j.name, n: (j.args as { n: number }).n, state: j.state, attempts: j.attempts })),
   ran: ctx.db.query("ran").collect().map((r) => r.n),
-  wakes: ctx.db.query("wakes").collect().map((w) => ({ due: w.at !== null, deliveries: w.deliveries })),
+  wakes: ctx.db.query("wakes").collect().map((w) => ({ due: w.at !== null, far: w.at !== null && w.at > Date.now() + 3_600_000, deliveries: w.deliveries })),
 }) });
 `;
 const complaints: string[] = [];
@@ -182,7 +185,7 @@ const tail = () =>
 // ------------------------------------------------------------------ the shards
 
 type Job = { fn: string; n: number; at: number };
-type Look = { kept: string[]; jobs: Array<{ fn: string; n: number; state: { kind: string; error?: string }; attempts: number }>; ran: number[]; wakes: Array<{ due: boolean; deliveries: number }> };
+type Look = { kept: string[]; jobs: Array<{ fn: string; n: number; state: { kind: string; error?: string }; attempts: number }>; ran: number[]; wakes: Array<{ due: boolean; far: boolean; deliveries: number }> };
 const results: Record<string, Result> = (ev.shards = {});
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 /** Why the run stops here: no other shard starts. */
@@ -201,14 +204,14 @@ async function caps(shard: string) {
   if (stopped) throw new Error(stopped);
 }
 /** Runs one shard to its end without a request to it: only the tail says when it is quiet. `atLeastMs`: it is quiet for minutes on the way. */
-async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }>, o: { wakes?: number; rounds?: number; limitMs?: number; atLeastMs?: number } = {}): Promise<Look | null> {
+async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }>, o: { wakes?: number; far?: number; rounds?: number; limitMs?: number; atLeastMs?: number } = {}): Promise<Look | null> {
   if ((ONLY && name !== ONLY) || stopped) return null;
   const shard = `org:${name}-${RUN}`;
   const r: Result = (results[name] = { shard: name });
   try {
     await caps(shard);
     const at = Date.now() + 5_000;
-    await run(shard, "load", { s: shard, jobs: jobs.map((j, n): Job => ({ fn: j.fn, n, at: at + (j.after ?? 0) })), rounds: o.rounds ?? 0, wakes: o.wakes ?? 0, at });
+    await run(shard, "load", { s: shard, jobs: jobs.map((j, n): Job => ({ fn: j.fn, n, at: at + (j.after ?? 0) })), rounds: o.rounds ?? 0, wakes: o.wakes ?? 0, far: o.far ?? 0, at });
     const latest = at + Math.max(LOCAL ? 0 : (o.atLeastMs ?? 0), ...jobs.map((j) => j.after ?? 0));
     const quiet = 60_000;
     // Locally there is no tail: the lines come with a read, which is a request (rule 3 is not shown there).
@@ -226,14 +229,18 @@ async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }
     r.killers = seen.jobs.filter((j) => killer(j.fn)).map((j) => ({ n: j.n, state: j.state.kind, ...(j.state.error ? { error: j.state.error } : {}), attempts: j.attempts, starts: ls.filter((l) => l.kind === "try" && l.n === j.n).length }));
     r.starts = ls.filter((l) => l.kind === "try" && (l.fn === "cpu" || l.fn === "mem" || l.fn === "act")).length;
     r.outcomes = outcomes.get(shard) ?? {};
-    const good = seen.jobs.filter((j) => !killer(j.fn));
+    const quick = seen.jobs.find((j) => /:quick$/.test(j.fn));
+    if (quick) r.quick = { state: quick.state.kind, attempts: quick.attempts, starts: ls.filter((l) => l.kind === "try" && l.fn === "quick").length };
+    const good = seen.jobs.filter((j) => !killer(j.fn) && j !== quick);
+    // The row a day away is no work left: it is there so that an alarm set for it alone would show.
+    const wakes = seen.wakes.filter((w) => !w.far);
     r.good = good.length;
     r.notSucceeded = good.filter((j) => j.state.kind !== "success").length;
     // What the first request found unfinished, and the jobs that started only because it woke the shard.
-    r.open = seen.jobs.filter((j) => j.state.kind !== "success" && j.state.kind !== "failed").length + seen.wakes.filter((w) => w.due).length;
+    r.open = seen.jobs.filter((j) => j.state.kind !== "success" && j.state.kind !== "failed").length + wakes.filter((w) => w.due).length;
     r.woken = ls.filter((l) => l.kind === "try" && l.at >= asked).length;
     r.goodWrong = good.filter((j) => j.state.kind !== "success" || j.attempts !== 1 || seen.ran.filter((n) => n === j.n).length !== 1).slice(0, 20);
-    r.due = { rows: seen.wakes.length, wrong: seen.wakes.filter((w) => w.due || w.deliveries !== 1).length };
+    r.due = { rows: wakes.length, far: seen.wakes.length - wakes.length, wrong: wakes.filter((w) => w.due || w.deliveries !== 1).length };
     // Turns that set no alarm were killed; the most of them in a row.
     let row = 0;
     r.worst = 0;
@@ -263,7 +270,8 @@ async function measure() {
   measuring = Date.now();
   const n = LOCAL ? 1 : 4;
   const bad = [...range(n).map((i) => ["cpu", i] as const), ...range(n).map((i) => ["mem", i] as const)];
-  for (const [how, i] of bad) await shardRun(`${how}-${i}`, [{ fn: how }, ...range(69).map(() => ({ fn: "good" }))], { wakes: 5 });
+  for (const [how, i] of bad) await shardRun(`${how}-${i}`, [{ fn: how }, ...range(69).map(() => ({ fn: "good" }))], { wakes: 5, far: i < 2 ? 1 : 0 });
+  await shardRun("acted", [{ fn: "quick" }, { fn: "cpu" }, ...range(20).map(() => ({ fn: "good" }))]);
   // Its turn is found 5 minutes after it was lost, twice.
   await shardRun("act", [{ fn: "act" }, ...range(20).map(() => ({ fn: "good" }))], { atLeastMs: 11 * 60_000, limitMs: 15 * 60_000 });
   await shardRun("eight", [...range(8).map(() => ({ fn: "cpu" })), ...range(42).map(() => ({ fn: "good" }))], { limitMs: 12 * 60_000 });

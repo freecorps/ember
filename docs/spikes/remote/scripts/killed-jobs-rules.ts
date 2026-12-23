@@ -4,7 +4,9 @@
 type Killer = { state: string; error?: string; attempts: number };
 export type Result = {
   shard: string; quietMs?: number; overMs?: number; killers?: Killer[]; starts?: number; good?: number; goodWrong?: unknown[]; notSucceeded?: number; open?: number; woken?: number;
-  due?: { rows: number; wrong: number }; kills?: number; worst?: number; tries?: number[];
+  due?: { rows: number; far?: number; wrong: number };
+  /** The action that ends before a killer runs in the same turn. */
+  quick?: { state: string; attempts: number; starts: number }; kills?: number; worst?: number; tries?: number[];
   /** How its alarm turns ended, as the tail tells it. */
   outcomes?: Record<string, number>;
   error?: string;
@@ -12,16 +14,18 @@ export type Result = {
 /** `ok` null: not shown or not measured. Never retried. */
 export type Check = { q: string; rule: string; ok: boolean | null; got: unknown };
 
-const CPU = ["cpu-0", "cpu-1", "cpu-2", "cpu-3", "eight"];
+const CPU = ["cpu-0", "cpu-1", "cpu-2", "cpu-3", "eight", "acted"];
 const MEM = ["mem-0", "mem-1", "mem-2", "mem-3"];
 /** Locally one shard of each kind runs. */
-const LOCAL_ONLY = ["cpu-0", "eight", "mem-0"];
-const JOBS: Record<string, { killers: number; good: number; attempts: number; starts: number }> = {
-  ...Object.fromEntries([...CPU, ...MEM].map((k) => [k, { killers: 1, good: 69, attempts: 5, starts: 7 }])),
-  eight: { killers: 8, good: 42, attempts: 5, starts: 42 },
-  act: { killers: 1, good: 20, attempts: 2, starts: 3 },
-  together: { killers: 0, good: 50, attempts: 0, starts: 0 },
-  timed: { killers: 0, good: 100, attempts: 0, starts: 0 },
+const LOCAL_ONLY = ["cpu-0", "eight", "acted", "mem-0"];
+/** `due`: rows due with the jobs. `far`: rows due a day later. */
+const JOBS: Record<string, { killers: number; good: number; attempts: number; starts: number; due: number; far: number }> = {
+  ...Object.fromEntries([...CPU, ...MEM].map((k) => [k, { killers: 1, good: 69, attempts: 5, starts: 7, due: 5, far: /-[01]$/.test(k) ? 1 : 0 }])),
+  eight: { killers: 8, good: 42, attempts: 5, starts: 42, due: 0, far: 0 },
+  acted: { killers: 1, good: 20, attempts: 5, starts: 8, due: 0, far: 0 },
+  act: { killers: 1, good: 20, attempts: 2, starts: 3, due: 0, far: 0 },
+  together: { killers: 0, good: 50, attempts: 0, starts: 0, due: 0, far: 0 },
+  timed: { killers: 0, good: 100, attempts: 0, starts: 0, due: 0, far: 0 },
 };
 
 export function judge(results: Record<string, Result>, local: boolean): Check[] {
@@ -34,7 +38,7 @@ export function judge(results: Record<string, Result>, local: boolean): Check[] 
   };
   const got = (names: string[], f: (r: Result) => object) => names.flatMap((k) => (results[k] ? [{ shard: k, ...f(results[k]), error: results[k].error }] : []));
   const failed = (r: Result, w: (typeof JOBS)[string]) => r.killers!.length === w.killers && r.killers!.every((k) => k.state === "failed" && k.attempts === w.attempts && /^JobKilled: /.test(k.error ?? "")) && r.starts! <= w.starts;
-  const others = (r: Result, w: (typeof JOBS)[string]) => r.good === w.good && r.goodWrong!.length === 0 && r.due!.wrong === 0;
+  const others = (r: Result, w: (typeof JOBS)[string]) => r.good === w.good && r.goodWrong!.length === 0 && r.due!.wrong === 0 && r.due!.rows === w.due && (r.due!.far ?? 0) === w.far;
   /** Memory is shown only if at least one of these turns was really ended by the memory limit: never locally. */
   const byMemory = MEM.some((k) => (results[k]?.outcomes?.exceededMemory ?? 0) > 0);
   const mem = (x: boolean | null) => (x && !byMemory ? null : x);
@@ -44,7 +48,7 @@ export function judge(results: Record<string, Result>, local: boolean): Check[] 
   const t = results.together;
   const four = local || !t ? null : ok(["together"], (r, w) => r.good === w.good && r.notSucceeded === 0);
   return [
-    { q: "1, CPU", rule: "every killer fails with JobKilled after 5 counted attempts, started at most 7 times (eight: 42)", ok: ok(CPU, failed), got: got(CPU, starts) },
+    { q: "1, CPU", rule: "every killer fails with JobKilled after 5 counted attempts, started at most 7 times (eight: 42, acted: 8)", ok: ok(CPU, failed), got: got(CPU, starts) },
     { q: "1, memory", rule: "the same, and the memory limit ended at least one of these turns", ok: mem(ok(MEM, failed)), got: got(MEM, starts) },
     { q: "1, action", rule: "an action that kills before its first I/O fails with JobKilled after its 2 counted attempts, started at most 3 times", ok: ok(["act"], failed), got: got(["act"], starts) },
     { q: "2, CPU", rule: "every other job ran once with no attempt charged, and every due row was delivered once", ok: ok(CPU, others), got: got(CPU, wrong) },
@@ -55,6 +59,7 @@ export function judge(results: Record<string, Result>, local: boolean): Check[] 
       ok: local ? null : ok(all, (r) => Number.isFinite(r.overMs) && r.open === 0 && r.woken === 0 && (r.shard === "together" || r.goodWrong!.length + r.killers!.filter((k) => k.state !== "failed").length === 0)),
       got: got(all, (r) => ({ overMs: r.overMs, open: r.open, woken: r.woken, kills: r.kills, worst: r.worst })),
     },
+    { q: "6", rule: "an action that ended before a killer in the same turn started once", ok: ok(["acted"], (r) => r.quick?.state === "success" && r.quick.attempts === 1 && r.quick.starts === 1), got: got(["acted"], (r) => ({ quick: r.quick })) },
     // With no kill, the 50 were not over the limit together: nothing was shown.
     { q: "4", rule: "50 jobs that are over the limit only together: all succeed", ok: four && !t!.kills ? null : four, got: t && { error: t.error, notSucceeded: t.notSucceeded, kills: t.kills, charged: t.goodWrong } },
   ];
@@ -87,7 +92,7 @@ export async function selftest(): Promise<number> {
     Object.fromEntries(
       Object.entries(JOBS).map(([shard, w]): [string, Result] => [
         shard,
-        { shard, overMs: 1, killers: Array.from({ length: w.killers }, () => ({ state: "failed", error: "JobKilled: x", attempts: w.attempts })), starts: w.starts, good: w.good, goodWrong: [], notSucceeded: 0, open: 0, woken: 0, due: { rows: 0, wrong: 0 }, kills: 3, worst: 2, outcomes: shard.startsWith("mem") ? { exceededCpu: 1, exceededMemory: 1 } : {} },
+        { shard, overMs: 1, killers: Array.from({ length: w.killers }, () => ({ state: "failed", error: "JobKilled: x", attempts: w.attempts })), starts: w.starts, good: w.good, goodWrong: [], notSucceeded: 0, open: 0, woken: 0, due: { rows: w.due, far: w.far, wrong: 0 }, ...(shard === "acted" ? { quick: { state: "success", attempts: 1, starts: 1 } } : {}), kills: 3, worst: 2, outcomes: shard.startsWith("mem") ? { exceededCpu: 1, exceededMemory: 1 } : {} },
       ]),
     );
   /** The rules that do not pass once `change` was made, `!` for a failure and `?` for not shown. */
@@ -105,10 +110,15 @@ export async function selftest(): Promise<number> {
   expect("no turn ended by memory", judged((r) => MEM.forEach((k) => (r[k]!.outcomes = { exceededCpu: 7 }))), ["?1, memory", "?2, memory"]);
   expect("one turn ended by memory", judged((r) => MEM.slice(1).forEach((k) => (r[k]!.outcomes = {}))), []);
   expect("no turn ended by memory, and one charged", judged((r) => MEM.forEach((k) => Object.assign(r[k]!, { outcomes: {}, goodWrong: [1] }))), ["?1, memory", "!2, memory", "!3"]);
-  const own: Record<string, string> = { "cpu-2": "CPU", eight: "CPU", "mem-3": "memory", act: "action", timed: "", together: "" };
+  expect("the action that ended started again", judged((r) => (r.acted!.quick!.starts = 2)), ["!6"]);
+  expect("the action that ended was charged", judged((r) => (r.acted!.quick!.attempts = 2)), ["!6"]);
+  expect("a row due a day later is delivered now", judged((r) => (r["cpu-1"]!.due = { rows: 6, far: 0, wrong: 0 })), ["!2, CPU"]);
+  expect("a row due a day later is not there", judged((r) => (r["mem-0"]!.due!.far = 0)), ["!2, memory"]);
+  expect("a due row is lost", judged((r) => (r["cpu-3"]!.due!.rows = 4)), ["!2, CPU"]);
+  const own: Record<string, string> = { "cpu-2": "CPU", acted: "CPU", eight: "CPU", "mem-3": "memory", act: "action", timed: "", together: "" };
   for (const [k, kind] of Object.entries(own)) {
     const both = (s: string) => (kind ? [`${s}1, ${kind}`, `${s}2, ${kind}`] : []);
-    const four = (s: string) => (k === "together" ? [`${s}4`] : []);
+    const four = (s: string) => (k === "together" ? [`${s}4`] : k === "acted" ? [`${s}6`] : []);
     for (const [how, x] of Object.entries({ "no turn ended": { overMs: NaN }, "a job left": { open: 1 }, "woken by the request": { woken: 1 } })) expect(`${k}: ${how}`, judged((r) => Object.assign(r[k]!, x)), ["!3"]);
     expect(`${k}: an error`, judged((r) => (r[k] = { shard: k, error: "x" })), [...both("!"), "!3", ...four("!")]);
     expect(`${k}: not read to its end`, judged((r) => (r[k] = { shard: k, overMs: 1 })), [...both("!"), "!3", ...four("!")]);
