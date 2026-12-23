@@ -14,6 +14,9 @@ import { passes } from "./filter.ts";
 import { externalChanged, externalClearOnly, isExternalKind, OUTBOX_DDL, outboxEnqueue } from "./external.ts";
 import {
   authApi,
+  markTokenRead,
+  TOKEN_FIELDS,
+  type IdentityTrack,
   checkShard,
   failApi,
   flattenFunctions,
@@ -163,6 +166,8 @@ export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: 
  * `identity`: set to `read: true` when any part of the run (middlewares, `authorize`, the handler, nested
  * `ctx.runQuery`) called `ctx.auth.getUserIdentity()` or `ctx.auth.require()`, even when it throws. A run that did not
  * read the identity returns the same value (or error) for every caller: the runtime shares it between identities.
+ * Its `token` is set when it read a field that belongs to the token (`TOKEN_FIELDS`); a value that carries the identity
+ * itself sets it when the value is encoded, after the run.
  * `phase` (queries declared with `authorize`): `"authorize"` runs only the per-identity check (middlewares +
  * `authorize`, value undefined) and records its own read set; `"handler"` runs only the handler, without the check.
  * The runtime gates every `"handler"` result behind a passing `"authorize"` of the same caller; nothing else may skip it.
@@ -172,7 +177,7 @@ export type MutationResult = { value: unknown; changes: RowChange[]; scheduled: 
  * data cannot have changed (the runtime keeps one per shard version): a nested `ctx.runQuery` of such a query costs a
  * copy of its value instead of a run (see `NestedQueryMemo`).
  */
-export type RunQueryOptions = { touched?: Set<string>; identity?: { read: boolean }; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo };
+export type RunQueryOptions = { touched?: Set<string>; identity?: IdentityTrack; phase?: "authorize" | "handler"; readSet?: ReadSet; profile?: QueryProfile; nested?: NestedQueryMemo };
 
 /** Default byte budget of a `NestedQueryMemo` (estimated: `copyValue`'s meter): a bounded share of a 128 MB isolate. */
 export const NESTED_MEMO_MAX_BYTES = 12 * 1024 * 1024;
@@ -1848,7 +1853,7 @@ class EngineImpl implements Engine {
     };
   }
 
-  private authOf(ctx: AuthCtx | undefined, scope: Scope, db: Record<string, unknown>, track?: { read: boolean }) {
+  private authOf(ctx: AuthCtx | undefined, scope: Scope, db: Record<string, unknown>, track?: IdentityTrack) {
     return authApi(ctx?.identity ?? null, track, (identity) => this.signedInUser(identity, scope, db as unknown as DatabaseReader<AnyDataModel>));
   }
 
@@ -1906,7 +1911,7 @@ class EngineImpl implements Engine {
       auth: AuthCtx | undefined;
       touched: Set<string> | undefined;
       depth: number;
-      track?: { read: boolean } | undefined;
+      track?: IdentityTrack | undefined;
       profile?: QueryProfile | undefined;
       memo?: NestedQueryMemo | undefined;
     },
@@ -1915,6 +1920,7 @@ class EngineImpl implements Engine {
     args = withDefaults(fn.args, args ?? {});
     this.checkArgs(fnName, fn.args, args);
     // The claim of a `fromAuth` shard is the caller's: checked with `authorize`, not in the shared handler phase.
+    if (phase !== "handler" && fn.shard?.fromClaim !== undefined && TOKEN_FIELDS.has(fn.shard.fromClaim)) markTokenRead(st.track);
     checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { claims: phase !== "handler" });
     if (phase === "authorize" && !fn.authorize) return undefined;
     const scope = this.scopeOf(fnName);
@@ -1975,7 +1981,7 @@ class EngineImpl implements Engine {
       return copyValue(hit.value);
     }
     memo.misses++;
-    const track = { read: false };
+    const track: IdentityTrack = { read: false, ...(st.track ? { parent: st.track } : {}) };
     const touched = new Set<string>();
     const from = st.tx.readSet ? st.tx.readSet.length : 0;
     let value: unknown;

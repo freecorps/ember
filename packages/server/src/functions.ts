@@ -675,20 +675,70 @@ export interface ComponentBuilders<DM extends GenericDataModel, Config> {
 }
 
 /**
- * `ctx.auth` of queries and mutations. With `track`, every read of the identity sets `track.read` (the engine shares a
- * query result between identities only when its run never read one). `userOf`: the row `user()` answers for a caller.
+ * The fields of an identity (at its top or in its claims) that belong to the token, not to the caller: a refresh of the
+ * same session changes them.
  */
-export function authApi(identity: Identity | null, track: { read: boolean } | undefined, userOf: (identity: Identity) => Doc | null): Auth {
+export const TOKEN_FIELDS: ReadonlySet<string> = new Set(["exp", "iat", "nbf", "jti"]);
+
+/**
+ * What a query run read of its caller. `read`: it asked who the caller is (whatever it then did with the answer).
+ * `token`: it read one of `TOKEN_FIELDS`, directly or by copying or encoding the identity. `parent`: the run it is
+ * nested in, which has read what the nested one did (also a value encoded after both ended).
+ */
+export type IdentityTrack = { read: boolean; token?: boolean; parent?: IdentityTrack };
+
+export function markTokenRead(track: IdentityTrack | undefined): void {
+  for (let t = track; t && !t.token; t = t.parent) t.token = true;
+}
+
+/** A copy of `o` whose token fields are accessors that call `mark` (`o` itself when it has none). */
+function watched<T extends object>(o: T, mark: () => void): T {
+  const props = Object.getOwnPropertyDescriptors(o) as Record<string, PropertyDescriptor>;
+  let any = false;
+  for (const k of TOKEN_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
+    any = true;
+    const value = (o as Record<string, unknown>)[k];
+    props[k] = {
+      enumerable: props[k]!.enumerable ?? true,
+      configurable: true,
+      get() {
+        mark();
+        return value;
+      },
+      // The copy is the function's own, as writable as the object was.
+      set(this: object, v: unknown) {
+        Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true });
+      },
+    };
+  }
+  return any ? (Object.create(Object.getPrototypeOf(o) as object | null, props) as T) : o;
+}
+
+function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {
+  const mark = () => markTokenRead(track);
+  const claims = identity.claims && typeof identity.claims === "object" ? watched(identity.claims, mark) : identity.claims;
+  return watched(claims === identity.claims ? identity : ({ ...identity, claims } as Identity), mark);
+}
+
+/**
+ * `ctx.auth` of queries and mutations. With `track`, every read of the identity sets `track.read` (the engine shares a
+ * query result between identities only when its run never read one), and a read of a token field `track.token`.
+ * `userOf`: the row `user()` answers for a caller.
+ */
+export function authApi(identity: Identity | null, track: IdentityTrack | undefined, userOf: (identity: Identity) => Doc | null): Auth {
   if (track) {
+    let seen: Identity | undefined;
+    const see = (who: Identity) => (seen ??= watchedIdentity(who, track));
     return {
       getUserIdentity: () => {
         track.read = true;
-        return identity;
+        return identity && see(identity);
       },
       require: () => {
         track.read = true;
         if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
-        return identity;
+        return see(identity);
       },
       user: () => {
         track.read = true;
