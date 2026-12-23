@@ -225,6 +225,12 @@ const REFUSED: Record<string, string> = {
   "by a function of a table, by the name of a pair": `const TABLE: Record<string, any> = {};\nTABLE.a = Object.fromEntries([["n", 0], ["go", function (this: any) { this.n++; }]]);\n${q('if (TABLE.a.n) return "yes"; const d = await item(ctx, id); if (d?.n === 0) TABLE.a.go(); return "no";')}`,
   "by a function of a table, that a function put there": `const TABLE: Record<string, any> = {};\nfunction define(k: string, x: any) { TABLE[k] = x; }\ndefine("a", { n: 0, go() { this.n++; } });\n${q('if (TABLE.a.n) return "yes"; const d = await item(ctx, id); if (d?.n === 0) TABLE.a.go(); return "no";')}`,
   "by a function of a table, that is put there by another name of an entry": `const TABLE: Record<string, any> = { a: { n: 0, go() {} } };\nconst first = TABLE.a;\nfirst.go = function () { this.n++; };\n${q('if (TABLE.a.n) return "yes"; const d = await item(ctx, id); if (d?.n === 0) TABLE.a.go(); return "no";')}`,
+  "a decoder that extends the language's": `class Counts extends TextDecoder { n = 0; decode(b?: any) { this.n++; return super.decode(b); } }\nconst decoder: TextDecoder = new Counts();\n${q('if ((decoder as Counts).n) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { decoder.decode(new Uint8Array([97])); } return "no";')}`,
+  "what is said to be a decoder": `const decoder = { n: 0, decode() { this.n++; return ""; } } as unknown as TextDecoder;\n${q('if ((decoder as any).n) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { decoder.decode(new Uint8Array([97])); } return "no";')}`,
+  "in a function of a table, by its own name": `const OPS: Record<string, { check(): boolean }> = { a: { check: function me() { const was = !!(me as any).was; (me as any).was = true; return was; } } };\n${q('const d = await item(ctx, id); if (d?.n === 0) { OPS[id.slice(0, 0) || "a"]!.check(); return "no"; } return OPS["a"]!.check() ? "yes" : "no";')}`,
+  "by a function that is put there by another name, whose type says nothing": `const ops = { ok: false, go() {} };\nconst o2: any = ops;\no2.go = function () { this.ok = true; };\n${q('if (ops.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { ops.go(); } return "no";')}`,
+  "by the list that is put in the place of the first": `const SEEN = [{ ok: false }];\n${q('if (SEEN[0]!.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { const l: any[] = []; const by: Record<string, any[]> = { x: [] }; by.x = l; for (const t of SEEN) by["x"]!.push(t); l[0].ok = true; } return "no";')}`,
+  "by the list that is put in the place of the first, in an object": `const SEEN = [{ ok: false }];\n${q('if (SEEN[0]!.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) { const l: any[] = []; const o: any = { all: [] }; o.all = l; o.all.push(SEEN[0]); l[0].ok = true; } return "no";')}`,
 };
 const LEFT: Record<string, string> = {
   "a local of a function that a list calls as the module loads": `const uses: Record<string, (s: Set<string>) => number> = { size: (s) => s.size };\nconst SIZES = ["a", "b"].map((k) => { const seen = new Set<string>(); seen.add(k); return uses["size"]!(seen); });\n${q("const d = await item(ctx, id); return [SIZES, d!.n];")}`,
@@ -279,6 +285,7 @@ const LEFT: Record<string, string> = {
   "returned in a `try`, by a function too": `const NOT_FOUND = { status: 404, tags: ["x"] };\nconst none = () => { try { return NOT_FOUND; } catch { return null; } };\n${q('try { const d = await item(ctx, id); if (!d) return NOT_FOUND; return [none()?.status, d.n]; } catch { return "retry"; }')}`,
   "a record of functions, walked by its keys": `type Sink = { create(n: number): string[]; flush(all: string[]): number; pending: (all: string[]) => boolean };\nconst SINKS: Record<string, Sink> = { mail: { create: (n) => [String(n)], flush: (all) => all.length, pending: (all) => all.length > 0 }, log: { create: () => [], flush: () => 0, pending: () => false } };\nfunction all(n: number) { const out: Record<string, unknown> = {}; for (const k of Object.keys(SINKS)) { const s = SINKS[k]!; const made = s.create(n); out[k] = [s.pending(made), s.flush(made)]; } return out; }\n${q("const d = await item(ctx, id); return all(d!.n);")}`,
   "a cursor whose field is a function that the caller gives": `type Input = { at: number; wanted: () => boolean };\nconst START: Input = { at: 0, wanted: () => true };\nfunction walk(input: Input) { return input.wanted() ? input.at + 1 : input.at; }\n${q("const d = await item(ctx, id); return [walk(START), walk({ ...START, wanted: () => d!.n > 0 }), walk({ at: 5, wanted: () => false })];")}`,
+  "put in an object of the call that is given to a function that reads it": `const KINDS = [{ k: "a" }, { k: "b" }];\nconst size = (o: Record<string, unknown[]>) => Object.keys(o).length + o.a!.length;\n${q('const by: Record<string, { k: string }[]> = { a: [], b: [] }; for (const t of KINDS) by[t.k]!.push(t); const d = await item(ctx, id); return [size(by), d!.n];')}`,
 };
 
 /**
@@ -311,6 +318,9 @@ const THROWS: ReadonlySet<string> = new Set([
   "by a function of a table, that is put there by another name of an entry",
   "by a function of a table, whose `this` is the entry",
   "by the inner list of a map, with another name",
+  "what is said to be a decoder",
+  "by a function that is put there by another name, whose type says nothing",
+  "by the list that is put in the place of the first, in an object",
 ]);
 /** Constants that nothing writes to, by uses that cannot be followed to the end: each converts, and is frozen. */
 const FROZEN: Record<string, string> = {
@@ -327,13 +337,20 @@ const FROZEN: Record<string, string> = {
 };
 
 /** A cache and a list that a package has: `REFUSED`, for what a type says of it, and for `any`. */
-const LIBRARY = 'declare module "some-cache" { export class Cache<K, V> { has(k: K): boolean; get(k: K): V | undefined; set(k: K, v: V): this } export class List { allow(k: string): void; is(k: string): boolean; info(k: string): void } export function send(what: unknown): Promise<number> }\n';
+const LIBRARY = 'declare module "some-cache" { export class Cache<K, V> { has(k: K): boolean; get(k: K): V | undefined; set(k: K, v: V): this } export class Store { get(k: string): boolean | undefined; set(k: string, v: boolean): Promise<void> } export class List { allow(k: string): void; is(k: string): boolean; info(k: string): void } export function send(what: unknown): Promise<number> }\n';
 const BY_PACKAGE: Record<string, string> = {
   "given to a helper with its load": `const cache = new Cache<string, boolean>();\nasync function cached(c: Cache<string, boolean>, k: string, load: () => Promise<boolean>) { if (c.has(k)) return c.get(k)!; const d = await load(); c.set(k, d); return d; }\n${q('return (await cached(cache, id, async () => (await item(ctx, id))?.n === 0)) ? "yes" : "no";')}`,
   "by another name": `const cache = new Cache<string, boolean>();\n${q('const c = cache; if (c.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) c.set(id, true); return "no";')}`,
   "by a function that gives it": `const cache = new Cache<string, boolean>();\nconst get = () => cache;\n${q('if (get().get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) get().set(id, true); return "no";')}`,
   "in an object": `const cache = new Cache<string, boolean>();\nconst all = { cache };\n${q('if (all.cache.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) all.cache.set(id, true); return "no";')}`,
   "by a method that is not known, whose result nobody has": `const list = new List();\n${q('if (list.is(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) list.allow(id); return "no";')}`,
+  "in an object, waited for": `const all = { cache: new Cache<string, boolean>() };\n${q('if (all.cache.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) await all.cache.set(id, true); return "no";')}`,
+  "in an object, with `void`": `const all = { cache: new Cache<string, boolean>() };\n${q('if (all.cache.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) void all.cache.set(id, true); return "no";')}`,
+  "in a list, waited for": `const all = [new Cache<string, boolean>()];\n${q('if (all[0]!.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) await all[0]!.set(id, true); return "no";')}`,
+  "in a static field, waited for": `class All { static cache = new Cache<string, boolean>(); }\n${q('if (All.cache.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) await All.cache.set(id, true); return "no";')}`,
+  "by a function that gives it, waited for": `const cache = new Cache<string, boolean>();\nconst get = () => cache;\n${q('if (get().get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) await get().set(id, true); return "no";')}`,
+  "by an action, which gives a Promise nobody waits for": `const all = { store: new Store() };\nexport const g = action({ args: {}, handler: async (_ctx: any, { id }: any) => { all.store.set(id, true); } });\n${q('if (all.store.get(id)) return "yes"; const d = await item(ctx, id); return d ? "no" : "none";')}`,
+  "in an object of the call, waited for": `const cache = new Cache<string, boolean>();\n${q('const mine = { cache }; if (mine.cache.get(id)) return "yes"; const d = await item(ctx, id); if (d?.n === 0) await mine.cache.set(id, true); return "no";')}`,
 };
 
 /** The app of a case that is more than one file; `a.ts` has the query. */
@@ -442,14 +459,22 @@ describe("a value that outlives the call", () => {
   });
 
   it.each(Object.entries(BY_PACKAGE).flatMap(([k, src]) => [true, false].map((typed) => [k, typed, src] as const)))("refused: in a cache of a package, %s (with its types: %s)", (_, typed, src) => {
-    const all = migrateFiles({ ...(typed && { "library.d.ts": LIBRARY }), "a.ts": `import { Cache, List, send } from "some-cache";\n${HEAD}${typed ? src : src.replace(/<string, boolean>/g, "").replace(/c: Cache/, "c: any")}` });
+    const all = migrateFiles({ ...(typed && { "library.d.ts": LIBRARY }), "a.ts": `import { Cache, List, Store, send } from "some-cache";\n${HEAD}${typed ? src : src.replace(/<string, boolean>/g, "").replace(/c: Cache/, "c: any")}` });
     expect(ofState(all).map((x) => x.message).join("\n")).toMatch(ITEM);
     expect(all.outputs["a.ts"] ?? src).toContain("export const f = query({ args: {}, handler: async (ctx");
   });
   it("what a package made is left alone where it is only asked, says something, or is waited for", () => {
-    const all = migrateFiles({ "library.d.ts": LIBRARY, "a.ts": `import { Cache, List, send } from "some-cache";\n${HEAD}const list = new List();\nconst is = (l: List, k: string) => { l.info(k); return l.is(k); };\nexport const g = action({ args: {}, handler: async () => { await send({ list, a: 1 }); } });\n${q("const d = await item(ctx, id); return [is(list, id), d!.n];")}` });
+    const all = migrateFiles({ "library.d.ts": LIBRARY, "a.ts": `import { Cache, List, Store, send } from "some-cache";\n${HEAD}const list = new List();\nconst is = (l: List, k: string) => { l.info(k); return l.is(k); };\nexport const g = action({ args: {}, handler: async () => { await send({ list, a: 1 }); } });\n${q("const d = await item(ctx, id); return [is(list, id), d!.n];")}` });
     expect(ofState(all)).toEqual([]);
     expect(all.outputs["a.ts"]).toContain("export const f = query({ args: {}, handler: (ctx");
+  });
+
+  it("a part of a package's client that is waited for is left alone, by any name of the client", () => {
+    const types = 'declare module "some-api" { export class Api { users: { update(id: string): Promise<{ id: string }> } } }\n';
+    for (const typed of [true, false]) {
+      const all = migrateFiles({ ...(typed && { "api.d.ts": types }), "a.ts": `import { Api } from "some-api";\n${HEAD}const api = new Api();\nfunction same() { return api; }\nconst up = async (x: Api) => { await x.users.update("a"); };\nexport const g = action({ args: {}, handler: async () => { await api.users.update("a"); await same().users.update("a"); await up(api); } });\n${q("return await item(ctx, id);")}` });
+      expect(ofState(all), String(typed)).toEqual([]);
+    }
   });
 
   it("a constant that is given to what may write to it, where a `try` or a `.catch()` has what that throws: frozen, with an item of its own", async () => {
@@ -472,6 +497,26 @@ describe("a value that outlives the call", () => {
     // Seen to be written to: never frozen, in a `try` or not.
     const written = migrateFiles({ "a.ts": source("try { C.a.n++; uses[id]!(C); } catch {}") });
     expect([ofState(written).map((x) => x.severity), /deepFreeze/.test(written.outputs["a.ts"] ?? "")]).toEqual([["manual"], false]);
+  });
+
+  it("a constant that a nested call gives or is given is frozen: Convex copies it there, and Ember does not", async () => {
+    const plans = (caller: string) => ({
+      "plans.ts": `import { internalQuery, query } from "./_generated/server";\nconst PLANS = { free: { n: 0 } };\nconst OTHER = { free: { n: 0 } };\nexport const get = internalQuery({ args: {}, handler: async () => PLANS });\nexport const other = query({ args: {}, handler: async () => OTHER });\n`,
+      "a.ts": `import { api, components, internal } from "./_generated/api";\nimport type { ActionCtx } from "./_generated/server";\n${HEAD}const GIVEN = { a: { n: 1 } };\n${caller}`,
+    });
+    const frozen = (caller: string) => {
+      const all = migrateFiles(plans(caller));
+      expect(ofState(all), caller).toEqual([]);
+      return Object.values(all.outputs).flatMap((x) => [...x.matchAll(/^deepFreeze\(\{ (.*) \}\);$/gm)].map((m) => m[1])).sort();
+    };
+    expect(frozen(q("return await ctx.runQuery(internal.plans.get, {});"))).toEqual(["PLANS"]);
+    expect(frozen(q("const ref = internal.plans; return await ctx.runQuery(ref.get, {});"))).toEqual(["PLANS"]);
+    expect(frozen(q("return await ctx.runQuery(api.plans.other, { given: GIVEN });"))).toEqual(["GIVEN", "OTHER"]);
+    // (Which one is not known: any.)
+    expect(frozen("const run = async (ctx: QueryCtx, f: any) => await ctx.runQuery(f, {});\n" + q("return await run(ctx, internal.plans.get);"))).toEqual(["PLANS, OTHER"]);
+    expect(frozen(q("return await ctx.runQuery(components.mail.lib.get, {});"))).toEqual([]);
+    // (Nor what an action asks for: it is another object's, which sends a copy.)
+    expect(frozen("export const g = action({ args: {}, handler: async (ctx: ActionCtx) => await ctx.runQuery(internal.plans.get, {}) });\n" + q("return await item(ctx, id);"))).toEqual([]);
   });
 
   it("one item for what a file freezes, which names the first use that is not followed; a second run adds nothing", () => {
