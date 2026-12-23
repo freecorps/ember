@@ -2676,6 +2676,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const result = { ok: true as const, imported: {} as Record<string, number>, skipped: 0 };
       const journaled = this.#db.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
       const importedUsers: string[] = [];
+      const subscriptionsCopied = !!(config as EmberAuthConfig).ember?.replicate?.subscription;
       // Auth shards: the keys of every row are reserved before the transaction, owned by the row's id (§5.2).
       const wanted: Array<{ kind: string; key: string; owner: string }> = [];
       for (const [model, list] of Object.entries(tables)) {
@@ -2700,6 +2701,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               if (await tx.findOne({ model, where: [{ field: "id", value: row.id as string }] })) {
                 result.skipped++;
                 continue;
+              }
+              const twin = model === "user" ? "organization" : model === "organization" ? "user" : null;
+              if (twin && subscriptionsCopied && (await tx.findOne({ model: twin, where: [{ field: "id", value: row.id as string }] }))) {
+                throw new Error(`a user and an organization would both have the id ${JSON.stringify(row.id)}: with ember.replicate.subscription, a subscription's referenceId must say which one it is of. Give one of the two another id, in the rows that name it too, and import again`);
               }
               await tx.create({ model, data: convert(spec, row), forceAllowId: true });
               result.imported[model] = (result.imported[model] ?? 0) + 1;

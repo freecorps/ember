@@ -4,9 +4,9 @@
  * triggers write for each statement is `test/codegen.test.ts`'s; which rows a snapshot carries, the runtime's
  * `replication.test.ts`'s.
  */
-import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { importPlaceKey, shardOf } from "../../src/routing.ts";
+import { bucketOfTag, importPlaceKey, shardOf, taggedRandom } from "../../src/routing.ts";
 import type { AuthRpc } from "../../src/worker.ts";
 import { PRICE_PRO, stripeClient } from "./auth.config.ts";
 import { stripeApi } from "./fakes.ts";
@@ -113,6 +113,74 @@ describe.each([1, SUBS_SHARDS])("N = %i", (N) => {
     await until(() => home.replicaStatus(), (s) => s.journal === 0 && s.targets.some((t) => t.target === `org:${w.org}`), 15_000);
     expect((await home.replicaStatus()).targets.map((t) => t.target)).not.toContain(`org:${w.user}`);
     expect(await copies(w.org)).toEqual([]);
+  });
+
+  it("a subscription given to another organization, or to a user: the first one's shard sees it leave, never the other's row", async () => {
+    const [a, b] = [await world(), await world()];
+    const home = authAt(homeOf(a.org));
+    const send = async (id: string, op: string, ...datas: Array<Record<string, unknown>>) => {
+      const batch = datas.map((data) => ({ id: rnd(), model: "subscription", op, where: op === "create" ? [] : [{ field: "id", value: id }], data, createdAt: Date.now() }));
+      const answers = await home.applyCommands("global:main", batch as never);
+      expect(answers, JSON.stringify(answers)).toEqual(batch.map((c) => expect.objectContaining({ id: c.id, ok: true })));
+    };
+    for (const to of [b.org, a.user]) {
+      const id = N === 1 ? rnd() : taggedRandom(bucketOfTag(a.org)!);
+      await send(id, "create", { id, plan: "pro", referenceId: a.org, status: "active", stripeSubscriptionId: `sub_${rnd()}` });
+      const before = await until(() => log(a.org), (l) => l.at(-1)?.[0] === "insert", 15_000);
+      await send(id, "update", { status: "past_due" }, { referenceId: to });
+      expect(await changes(a.org, before.length + 1)).toEqual([...before, ["delete", "active", null, null]]);
+      expect(await copies(a.org)).toEqual([]);
+    }
+    expect(await until(() => copies(b.org), (r) => r.length > 0, 15_000)).toEqual([expect.objectContaining({ referenceId: b.org, status: "past_due" })]);
+  });
+
+  /** The boot of a version without these triggers, then this one's: what is written between them is in no journal. */
+  async function away(home: DurableObjectStub & AuthRpc, triggers: string, run: () => Promise<unknown>) {
+    await until(() => (home as ReturnType<typeof authAt>).replicaStatus(), (s) => s.journal === 0, 15_000);
+    await runInDurableObject(home, (_i, s) => {
+      const names = s.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_ember_replica_journal_*'`).toArray().map((r) => String(r.name)).filter((n) => new RegExp(triggers).test(n));
+      expect(names.length).toBeGreaterThan(2);
+      for (const n of names) s.storage.sql.exec(`DROP TRIGGER "${n}"`);
+    });
+    await run();
+    await evictDurableObject(home);
+  }
+
+  it("a version from before subscriptions, for a while: what it wrote reaches the shards", async () => {
+    const w = await world();
+    const home = authAt(homeOf(w.org));
+    const named = () => inShard(w.org, `SELECT "name" FROM "auth:organization"`);
+    await until(named, (r) => r[0]?.name === "Synthetic", 15_000);
+    // It drops every trigger it knows, and leaves the subscriptions' and the organization's BEFORE DELETE.
+    await away(home, "_(organization|member|invitation|team|teamMember|user)_(ins|upd|del)$|_team_bdel$", () => call("/organization/update", w.token, { organizationId: w.org, data: { name: "Renamed" } }));
+    await home.replicaStatus();
+    expect(await until(named, (r) => r[0]?.name === "Renamed", 15_000)).toEqual([{ name: "Renamed" }]);
+  });
+
+  it("an organization deleted while the subscriptions were off: its shard loses them when they are on again", async () => {
+    const w = await world();
+    const sub = await checkout(w.token, { customerType: "organization", referenceId: w.org });
+    await sub.ended();
+    await until(() => copies(w.org), (r) => r[0]?.status === "canceled", 15_000);
+    const home = authAt(homeOf(w.org));
+    await away(home, "_subscription_|_organization_bdel$", () => call("/organization/delete", w.token, { organizationId: w.org }));
+    await home.replicaStatus();
+    expect(await until(() => copies(w.org), (r) => r.length === 0, 15_000)).toEqual([]);
+  });
+
+  it("an import refuses a user and an organization of one id, in one call or against the rows there", async () => {
+    const home = authAt(0);
+    const user = (id: string) => ({ id, name: "Imported", email: `subs-${rnd()}@example.test`, emailVerified: true, createdAt: Date.now(), updatedAt: Date.now() });
+    const organization = (id: string) => ({ id, name: "Imported", slug: `subs-${rnd()}`, createdAt: Date.now() });
+    const [both, first, other] = [rnd(), rnd(), rnd()];
+    const refused = (id: string) => ({ ok: false, error: expect.stringMatching(new RegExp(`a user and an organization would both have the id "${id}".*another id`)) });
+    expect(await home.importAuthTables({ tables: { user: [user(both), user(rnd())], organization: [organization(both)] } })).toEqual(refused(both));
+    expect(await runInDurableObject(home, (_i, s) => s.storage.sql.exec(`SELECT 1 FROM "user" WHERE "id" = ?`, both).toArray())).toEqual([]);
+    expect(await home.importAuthTables({ tables: { user: [user(first)], organization: [organization(other)] } })).toMatchObject({ ok: true, imported: { user: 1, organization: 1 } });
+    expect(await home.importAuthTables({ tables: { organization: [organization(first)] } })).toEqual(refused(first));
+    expect(await home.importAuthTables({ tables: { user: [user(other)] } })).toEqual(refused(other));
+    // Rows already there are skipped as ever.
+    expect(await home.importAuthTables({ tables: { user: [user(first)], organization: [organization(other)] } })).toMatchObject({ ok: true, skipped: 2 });
   });
 
   // At N = 4 on shard 0, where rows with ids from elsewhere live (`placement.ts`).

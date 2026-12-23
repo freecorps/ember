@@ -491,9 +491,9 @@ export function replicaJournalDDL(options: BetterAuthOptions, copy: string | nul
     // `row_id`, `org`, `user_id` without a type: numeric ids stay numbers.
     `CREATE TABLE IF NOT EXISTS ${J} (seq INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL, row_id NOT NULL, event TEXT NOT NULL, org, user_id, at INTEGER NOT NULL)`,
     // Replication just turned on (first time, or again after being off: the previous boot left no triggers): writes
-    // made meanwhile were never journaled, so the journal asks the runtime for a resync of every organization. The
-    // subscriptions' triggers are only there with the organization's, so theirs stand for both.
-    `INSERT INTO ${J} (model, row_id, event, org, user_id, at) SELECT '*', '*', '${REPLICA_RESYNC_EVENT}', NULL, NULL, ${now} WHERE NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = '${replicaTrigger(subscription ? "subscription" : "organization", "ins").slice(1, -1)}')`,
+    // made meanwhile were never journaled, so the journal asks the runtime for a resync of every organization. Each kind
+    // of trigger is looked for: a version from before `subscriptions` drops the organization's and leaves the others.
+    `INSERT INTO ${J} (model, row_id, event, org, user_id, at) SELECT '*', '*', '${REPLICA_RESYNC_EVENT}', NULL, NULL, ${now} WHERE ${(subscription ? ["organization", "subscription"] : ["organization"]).map((m) => `NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = '${replicaTrigger(m, "ins").slice(1, -1)}')`).join(" OR ")}`,
     ...replicaJournalDropDDL(),
   ];
   const trigger = (model: string, what: "ins" | "upd" | "del" | "bdel", t: TableSpec, body: string[]) => {

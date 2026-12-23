@@ -351,6 +351,33 @@ describe("organization replication (PLAN §22 L3)", () => {
       expect(() => authReplicaSpec(billing({ fn: "x" }))).toThrow(/subscription\.fn: unknown option \(indexes\)/);
     });
 
+    it("a boot of a version from before the subscriptions, and this one again: a resync, for the organizations written meanwhile", async () => {
+      await runInDurableObject(env.SQLBOX.get(env.SQLBOX.idFromName(`replication-${crypto.randomUUID()}`)), (_i, state) => {
+        const sql = state.storage.sql;
+        const o = codegenOptions(billing(true));
+        migrate(sql, o);
+        const boot = () => replicaJournalDDL(o, null, true).forEach((s) => sql.exec(s));
+        const journal = () => sql.exec(`SELECT model, row_id, event FROM _ember_replica_journal ORDER BY seq`).toArray().map((r) => `${r.model} ${r.row_id} ${r.event}`);
+        const org = (id: string) => sql.exec(`INSERT INTO "organization" (id, name, slug, createdAt) VALUES (?, ?, ?, '2026-01-01T00:00:00.000Z')`, id, id, id);
+        boot();
+        org("o1");
+        sql.exec(`DELETE FROM _ember_replica_journal`);
+        // That version with replication off drops the triggers it knows, and only those (main before #235's slice 6).
+        for (const m of REPLICATED_MODELS) if (m !== "subscription") for (const w of ["ins", "upd", "del"]) sql.exec(`DROP TRIGGER IF EXISTS "_ember_replica_journal_${m}_${w}"`);
+        sql.exec(`DROP TRIGGER IF EXISTS "_ember_replica_journal_team_bdel"`);
+        // No journal for the organizations. The triggers it left still write one row per write of an organization's
+        // subscription: the table is there (nothing drops it), and its reader comes back with this version.
+        org("o2");
+        sql.exec(`INSERT INTO "subscription" (id, plan, referenceId, status) VALUES ('s1', 'pro', 'o1', 'active'), ('su', 'pro', 'u1', 'active')`);
+        sql.exec(`DELETE FROM "organization" WHERE id = 'o1'`);
+        expect(journal()).toEqual(["subscription s1 upsert", "subscription s1 delete"]);
+        boot();
+        expect(journal()).toEqual(["subscription s1 upsert", "subscription s1 delete", "* * resync"]);
+        boot();
+        expect(journal()).toHaveLength(3);
+      });
+    });
+
     it("the triggers journal an organization's subscriptions and never a user's", async () => {
       await runInDurableObject(env.SQLBOX.get(env.SQLBOX.idFromName(`replication-${crypto.randomUUID()}`)), (_i, state) => {
         const sql = state.storage.sql;

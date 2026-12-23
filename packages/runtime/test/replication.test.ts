@@ -321,15 +321,39 @@ describe("auth replication: journal conversion", () => {
       sql.exec(`INSERT INTO _ember_replication_meta VALUES ('auth', 'v1')`);
       await box.alarm();
       expect((await box.replicaStatus()).targets).toEqual([]);
+      // Deleted while replication was off: its shard still has its rows.
+      sql.exec(`INSERT INTO _ember_replication_targets (target, last_seq, dead) VALUES ('org:gone', 7, 1)`);
       // What the Auth DO's first boot with replication on again journals (replicaJournalDDL of @freecorps/ember-auth).
       sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, at) VALUES ('*', '*', 'resync', 0)`);
       probes.replicaDeliveries.length = 0;
       for (let i = 0; i < 5 && (i === 0 || (await state.storage.getAlarm()) !== null); i++) await box.alarm();
       const snapshots = probes.replicaDeliveries.filter((d) => "snapshot" in d.args && d.args.snapshot);
-      expect([...new Set(snapshots.map((d) => d.target))].sort()).toEqual(["org:o1", "org:o2"]);
+      expect([...new Set(snapshots.map((d) => d.target))].sort()).toEqual(["org:gone", "org:o1", "org:o2"]);
+      expect(snapshots.filter((d) => d.target === "org:gone").map((d) => (d.args as { snapshot: unknown }).snapshot)).toEqual([expect.objectContaining({ first: true, rows: [], end: expect.anything() })]);
       const o1 = snapshots.filter((d) => d.target === "org:o1").flatMap((d) => (d.args as { snapshot: { rows: Array<{ table: string; id: unknown }> } }).snapshot.rows.map((r) => `${r.table}/${r.id}`));
       expect(o1.sort()).toEqual(["auth:member/m1", "auth:organization/o1"]);
       expect(await box.replicaStatus()).toMatchObject({ journal: 0, convert: null });
+    });
+  });
+});
+
+describe("auth replication: a row that changed organization since its journal row", () => {
+  const table = (model: string, owner: string) => ({ name: `auth:${model}`, source: "auth", idType: "string", fields: [{ name: owner, type: "string", optional: false }], model, table: model, columns: { [owner]: { column: `${owner}_col`, kind: "string" } } });
+  const owners: Array<[string, string]> = [["member", "organizationId"], ["invitation", "organizationId"], ["team", "organizationId"], ["subscription", "referenceId"], ["teamMember", "teamId"]];
+  const spec = { ...replicaSpec, tables: [replicaSpec.tables[0], ...owners.map(([m, o]) => table(m, o))] } as typeof replicaSpec;
+
+  it.each(owners)("%s: the first organization gets its delete and never the row of the second", async (model, owner) => {
+    await runInDurableObject(replicaBox(), (_box, state) => {
+      const sql = state.storage.sql;
+      sql.exec(JOURNAL);
+      ensureReplicationTables(sql);
+      for (const [m, o] of owners) sql.exec(`CREATE TABLE "${m}" (id TEXT PRIMARY KEY, "${o}_col" TEXT)`);
+      sql.exec(`INSERT INTO team VALUES ('t2', 'o2')`);
+      sql.exec(`INSERT INTO "${model}" (id, "${owner}_col") VALUES ('x', ?)`, model === "teamMember" ? "t2" : "o2");
+      // One batch: a field of `o1`'s row, then the row moved to `o2`.
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, org, at) VALUES (?1, 'x', 'upsert', 'o1', 0), (?1, 'x', 'delete', 'o1', 0), (?1, 'x', 'upsert', 'o2', 0)`, model);
+      expect(authReplicaReader(spec).convert(sql)).toBe(3);
+      expect(sql.exec(`SELECT target, op FROM _ember_replication ORDER BY seq`).toArray().map((r) => `${r.op} ${r.target}`)).toEqual(["delete org:o1", "upsert org:o2"]);
     });
   });
 });
@@ -453,6 +477,21 @@ describe("auth replication at N > 1: a member's user fields not current yet (#21
     const shard = { self: 0, n: 2, homeOf: (id: string) => (id.startsWith("u") ? 1 : 0), replicaUser: (id: string) => (current.has(id) ? { name: id.toUpperCase() } : "stale" as const), askHome: async (k: number) => (asked.push(k), "asked"), read: () => ({}) };
     return { current, asked, reader: authReplicaReader(spec, () => shard as never) };
   };
+
+  it("a resync of all asks for a deleted organization's shard only where it is homed (D-95), on a new spec and on a `resync` row", async () => {
+    await runInDurableObject(box(), async (_i, state) => {
+      const sql = state.storage.sql;
+      const { reader } = world(sql); // ids that begin with `u` are homed on Auth shard 1
+      sql.exec(`INSERT INTO _ember_replication_targets (target) VALUES ('org:gone'), ('org:u-elsewhere'), ('other:gone')`);
+      const asked = () => sql.exec(`SELECT target FROM _ember_replication_targets WHERE snapshot = 1 ORDER BY target`).toArray().map((r) => r.target);
+      expect(reader.bootstrap(sql)).toBe(2);
+      expect(asked()).toEqual(["org:gone", "org:o1"]);
+      expect(reader.snapshot(sql, "org:gone")).toEqual([]);
+      sql.exec(`UPDATE _ember_replication_targets SET snapshot = 0`);
+      sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, at) VALUES ('*', '*', 'resync', 0)`);
+      expect([reader.convert(sql), asked()]).toEqual([1, ["org:gone", "org:o1"]]);
+    });
+  });
 
   it("the snapshot waits (no rows, no user missing); a member event asks for the org's snapshot; a user event waits for its current fields", async () => {
     await runInDurableObject(box(), async (_i, state) => {
