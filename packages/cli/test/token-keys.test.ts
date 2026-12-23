@@ -83,7 +83,7 @@ describe("ember keys rotate --tokens", () => {
     expect(await a.rotate({ emergency: true, yes: true })).toEqual({ tokens: { added: `${S}_R2`, removed: [S, `${S}_R1`] } });
     expect(a.writes).toEqual([`PUT ${S}_R2`, `DELETE ${S}`, `DELETE ${S}_R1`]);
     expect(a.lines[0]).toMatch(/let no deploy run until this ends/);
-    expect(a.lines.join("\n")).toMatch(/Rolling the Worker back .* brings the leaked key back: after such a rollback run `ember deploy`, then this command again/);
+    expect(a.lines.join("\n")).toMatch(/Rolling the Worker back .* brings the leaked key back: after such a rollback run `ember deploy`, then `ember keys rotate --tokens --emergency --yes`/);
   });
 
   it("a refused write changes nothing; one without an answer that landed is the rotation's, which goes on", async () => {

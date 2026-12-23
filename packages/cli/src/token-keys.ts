@@ -52,6 +52,7 @@ export interface RotateTokensOptions {
   log: (line: string) => void;
   /** The command that repeats this rotation, and no other kind of the same run. */
   command: string;
+  deployCommand: string;
 }
 
 /** Refuses a run that would delete keys without `--yes`. Before any change, of this kind or of another in the same run. */
@@ -78,12 +79,12 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
   const put = await putNewSecret(client, worker, next, newTokenSecret());
   if (put.state !== "written") {
     const failed = `keys rotate --tokens: ${next} could not be written (${put.error})`;
-    if (put.state === "refused") throw new Error(`${failed}; nothing was changed`);
+    if (put.state === "refused") throw new Error(`${failed}; nothing was changed. Once the cause is fixed, run ${o.command}`);
     // Another run would take a write that landed for the generation that signed until now, and
     // `--prune-old-generations` would delete the one that did.
     throw new Error(
       `${failed}, and it is not known whether it was. No generation was deleted. Before anything else, look for ${next} in \`bunx wrangler secret list --name ${worker}\`. ` +
-        `If it is there, it signs${remove.length ? `: finish with ${deleteCommands(remove, worker)}, not with another rotation` : " and the rotation is done"}. If it is not, wait a minute and look again; only then run \`${o.command}\``,
+        `If it is there, it signs${remove.length ? `: finish with ${deleteCommands(remove, worker)}, not with another rotation` : " and the rotation is done"}. If it is not, wait a minute and look again; only then run ${o.command}`,
     );
   }
   if (put.error) log(`  tokens: the write of ${next} failed (${put.error}), but ${next} is there`);
@@ -106,7 +107,8 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
 
   const kept = gens.filter((g) => !remove.includes(g.name)).map((g) => g.name);
   if (removed.length) log(`  tokens: deleted ${removed.join(", ")}: the tokens and links signed by ${removed.length === 1 ? "it" : "them"} no longer work`);
+  if (o.pruneOldGenerations && current) log(`  tokens: run --prune-old-generations once: a second run is a second rotation, and deletes ${current.name}, which signed until now`);
   if (kept.length) log(`  tokens: ${kept.join(", ")} still verif${kept.length === 1 ? "ies" : "y"} the tokens already sent`);
-  if (o.emergency) log(`  warning: secrets belong to Worker versions. Rolling the Worker back to a version from before now brings the leaked key back: after such a rollback run \`ember deploy\`, then this command again`);
+  if (o.emergency) log(`  warning: secrets belong to Worker versions. Rolling the Worker back to a version from before now brings the leaked key back: after such a rollback run ${o.deployCommand}, then ${o.command}`);
   return { added: next, removed };
 }

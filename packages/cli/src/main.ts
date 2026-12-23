@@ -39,6 +39,7 @@ import { importConvex, verifyConvex, type ConvexImportReport } from "./import-co
 import { importConvexDeltas } from "./import-convex-delta.ts";
 import { exportEmber, importEmber } from "./export.ts";
 import { keysStatus, keysStatusExitCode, rotateKeys, type RotateKind } from "./keys.ts";
+import { emberCommand } from "./ember-command.ts";
 import { formatSkip, skipAuthEvents, skipExitCode } from "./auth-events.ts";
 import { authShardsExitCode, authShardsStatus, formatAuthShards, restorePlaceKey } from "./auth-shards.ts";
 import { PLACE_KEY_SECRET } from "./deploy/auth-shards.ts";
@@ -1838,8 +1839,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         },
       });
       if (positionals[0] !== "rotate" && positionals[0] !== "status") throw new Error("usage: ember keys rotate [--env name] [--jwt [--emergency --yes | --emergency --resume]] [--files] [--auth-secret --yes [--prune-old-generations]] [--tokens [--prune-old-generations --yes | --emergency --yes]] | ember keys status [--env name]");
-      if (values.emergency && (values.files || values["auth-secret"] || !values.jwt === !values.tokens)) throw new Error("--emergency goes with --jwt alone (ember keys rotate --jwt --emergency --yes) or with --tokens alone");
-      if (values.resume && positionals[0] === "rotate" && !(values.emergency && values.jwt)) throw new Error("--resume finishes an emergency rotation: ember keys rotate --jwt --emergency --resume");
+      const asked = values.env ? { env: values.env, ...(values.url ? { url: values.url } : {}) } : undefined;
+      if (values.emergency && (values.files || values["auth-secret"] || !values.jwt === !values.tokens)) throw new Error(`--emergency goes with --jwt alone (${emberCommand(asked, "keys rotate --jwt --emergency --yes")}) or with --tokens alone`);
+      if (values.resume && positionals[0] === "rotate" && !(values.emergency && values.jwt)) throw new Error(`--resume finishes an emergency rotation: ${emberCommand(asked, "keys rotate --jwt --emergency --resume")}`);
       if (positionals[0] === "status") {
         const rotateOnly = (["jwt", "files", "auth-secret", "tokens", "prune-old-generations", "emergency", "resume", "yes"] as const).filter((k) => values[k]);
         if (rotateOnly.length) throw new Error(`keys status takes no ${rotateOnly.map((k) => `--${k}`).join(", ")} (those are \`keys rotate\` flags)`);
@@ -1850,6 +1852,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const tokensOnly = positionals[0] === "rotate" && values.tokens === true && !values.jwt && !values.files && !values["auth-secret"];
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN ?? "";
       if (!adminToken && !tokensOnly) throw new Error(`keys ${positionals[0]} needs the project's admin token: set EMBER_ADMIN_TOKEN (or pass --admin-token)`);
+      const target = { env: env.name, ...(values.url ? { url: values.url } : {}) };
       if (positionals[0] === "status") {
         const worker = workerName(project.config.project, env.name);
         console.log(`auth keys of ${worker}`);
@@ -1861,6 +1864,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
           client = undefined;
         }
         const st = await keysStatus({
+          target,
           ...(client ? { client } : {}),
           worker,
           url: resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), env: env.name }),
@@ -1881,7 +1885,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.emergency ? { emergency: true } : {}),
         ...(values.resume ? { resume: true } : {}),
         ...(values["prune-old-generations"] ? { pruneOldGenerations: true } : {}),
-        commandFlags: `--env ${env.name}${values.url ? ` --url ${values.url}` : ""}`,
+        target,
       });
       return 0;
     }

@@ -48,6 +48,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
 import type { CfClient } from "./deploy/cf.ts";
+import { emberCommand, type CommandTarget } from "./ember-command.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { checkRotateTokens, rotateTokens } from "./token-keys.ts";
 import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
@@ -73,8 +74,8 @@ export interface RotateOptions {
    * With `--tokens` and `yes`: the same for the token keys (generation 0 included).
    */
   pruneOldGenerations?: boolean;
-  /** Flags the commands in the messages need besides those of the rotation (`--env prod`). Never the admin token. */
-  commandFlags?: string;
+  /** What the commands in the messages must name (`emberCommand`). */
+  target?: CommandTarget;
   fetch?: typeof fetch;
   log?: (line: string) => void;
   sleep?: (ms: number) => Promise<void>;
@@ -121,16 +122,19 @@ export interface RotateResult {
   tokens?: { added: string; removed: string[] };
 }
 
+/** A rotation call the runtime refused before it minted anything. */
+class JwtRefused extends Error {}
+
 /** The order in which a run rotates its kinds. `--auth-secret` mints a JWT key itself, which is what `--jwt` asks. */
 const ORDER: RotateKind[] = ["tokens", "files", "auth-secret", "jwt"];
 const ordered = (kinds: ReadonlySet<RotateKind>): RotateKind[] => ORDER.filter((k) => kinds.has(k) && !(k === "jwt" && kinds.has("auth-secret")));
 
 /** The command that rotates these kinds of a run, with the flags the run was given for them. */
-function rotateCommand(o: Pick<RotateOptions, "pruneOldGenerations" | "emergency" | "commandFlags">, kinds: RotateKind[]): string {
+function rotateCommand(o: Pick<RotateOptions, "pruneOldGenerations" | "emergency" | "target">, kinds: RotateKind[]): string {
   // With both, `rotateKeys` refuses --prune-old-generations: it is for the one of the two the run has.
   const prune = o.pruneOldGenerations === true && kinds.some((k) => k === "auth-secret" || k === "tokens");
   const yes = prune || o.emergency === true || kinds.includes("auth-secret");
-  return `ember keys rotate${kinds.map((k) => ` --${k}`).join("")}${prune ? " --prune-old-generations" : ""}${o.emergency ? " --emergency" : ""}${yes ? " --yes" : ""}${o.commandFlags ? ` ${o.commandFlags}` : ""}`;
+  return emberCommand(o.target, `keys rotate${kinds.map((k) => ` --${k}`).join("")}${prune ? " --prune-old-generations" : ""}${o.emergency ? " --emergency" : ""}${yes ? " --yes" : ""}`);
 }
 
 export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
@@ -141,9 +145,9 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   const kinds = new Set(o.kinds.length ? o.kinds : (["jwt"] as RotateKind[]));
   // One of the two: what is lost differs, and one --yes must not confirm both.
   if (o.pruneOldGenerations && kinds.has("auth-secret") === kinds.has("tokens")) {
-    throw new Error("--prune-old-generations goes with --auth-secret or with --tokens, one at a time: ember keys rotate --auth-secret --prune-old-generations --yes");
+    throw new Error("--prune-old-generations goes with --auth-secret or with --tokens, one at a time");
   }
-  const tokenOptions = { client: o.client, worker: o.worker, yes: o.yes === true, emergency: o.emergency === true, pruneOldGenerations: o.pruneOldGenerations === true, log, command: rotateCommand(o, ["tokens"]) };
+  const tokenOptions = { client: o.client, worker: o.worker, yes: o.yes === true, emergency: o.emergency === true, pruneOldGenerations: o.pruneOldGenerations === true, log, command: rotateCommand(o, ["tokens"]), deployCommand: emberCommand(o.target, "deploy") };
   if (kinds.has("tokens")) checkRotateTokens(tokenOptions);
   if (kinds.size === 1 && kinds.has("tokens")) return { tokens: await rotateTokens(tokenOptions) };
   if (o.emergency) {
@@ -169,7 +173,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     // N Auth shards (#217 c6c, auth-sharding.md §7.3): every shard must answer before a secret is written, and the
     // runtime must rotate on every shard (else the rotation could not be confirmed, and everyone is signed out for nothing).
     if (st.missing.length) {
-      throw new Error(`keys rotate --auth-secret: Auth shard ${st.missing.join(", ")} did not answer auth/status, so no rotation could be confirmed on it; nothing was changed: run it again once every shard answers (\`ember auth shards status\`)`);
+      throw new Error(`keys rotate --auth-secret: Auth shard ${st.missing.join(", ")} did not answer auth/status, so no rotation could be confirmed on it; nothing was changed: run it again once every shard answers (${emberCommand(o.target, "auth shards status")})`);
     }
     if (st.sharded) {
       shardedTier = true;
@@ -193,14 +197,16 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("jwt") && !kinds.has("auth-secret")) {
     // A status that cannot be read is no reason to stop: the old route, once, as before #217 c6c. `readAuthStatus`
     // answers a failure rather than throwing; the `.catch` is a defence only (Mira 4905686079).
-    const st = await readAuthStatus(f, o.url, o.adminToken).catch((e: unknown) => ({ ok: false as const, message: (e as Error).message, permanent: false }));
+    const st = await readAuthStatus(f, o.url, o.adminToken).catch((e: unknown) => ({ ok: false as const, message: (e as Error).message, permanent: false, unauthorized: undefined }));
+    // A refused admin token is refused again after the other kinds have rotated.
+    if (!st.ok && st.unauthorized) throw new Error(`keys rotate --jwt: ${st.message}; nothing was changed`);
     jwtOnce = st.ok;
     // N Auth shards: only a runtime that rotates every shard (and says which did not) is asked, and only while every
     // shard answers (m-3 on #419: a missing one would fail all 20 attempts).
     if (st.ok && st.sharded) {
       jwtSharded = true;
       if (st.missing.length) {
-        throw new Error(`keys rotate --jwt: Auth shard ${st.missing.join(", ")} did not answer auth/status, so the rotation would fail on it; nothing was changed: run it again once every shard answers (\`ember auth shards status\`)`);
+        throw new Error(`keys rotate --jwt: Auth shard ${st.missing.join(", ")} did not answer auth/status, so the rotation would fail on it; nothing was changed: run it again once every shard answers (${emberCommand(o.target, "auth shards status")})`);
       }
       await checkFeature(o, f, SHARDS_FEATURE, "--jwt");
       if (st.staticSource === "settings") log(`  warning: ${IN_CODE}`);
@@ -214,6 +220,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   // error names the kinds that finished, and the command for those that did not start.
   const order = ordered(kinds);
   const finished: string[] = [];
+  const done = () => `Finished in this run, not to be repeated: ${finished.join("; ")}`;
   const step = async (kind: RotateKind, rotate: () => Promise<string>): Promise<void> => {
     try {
       finished.push(await rotate());
@@ -222,8 +229,8 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       if (!finished.length && !rest.length) throw e;
       throw new Error(
         (e as Error).message +
-          (finished.length ? `. Finished in this run, not to be repeated: ${finished.join("; ")}` : "") +
-          (rest.length ? `. Not started in this run: ${rest.map((k) => `--${k}`).join(", ")}. Once --${kind} is settled, run \`${rotateCommand(o, rest)}\`` : ""),
+          (finished.length ? `. ${done()}` : "") +
+          (rest.length ? `. Not started in this run: ${rest.map((k) => `--${k}`).join(", ")}. Once --${kind} is settled, run ${rotateCommand(o, rest)}` : ""),
         { cause: e },
       );
     }
@@ -231,7 +238,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   /** The secrets right before a write of `name`: a generation another run added meanwhile would be overwritten. */
   const beforeWrite = async (kind: "files" | "auth-secret", name: string, next: string, keep0: boolean) => {
     const fresh = await secretNames(o.client, o.worker).catch((e: unknown) => {
-      throw new Error(`keys rotate --${kind}: the Worker's secrets could not be listed (${(e as Error).message}); ${name} was not changed. Run \`${rotateCommand(o, [kind])}\``);
+      throw new Error(`keys rotate --${kind}: the Worker's secrets could not be listed (${(e as Error).message}); ${name} was not changed. Run ${rotateCommand(o, [kind])}`);
     });
     const plan = planRotation(fresh, name, keep0);
     if (fresh.includes(next) || plan.next !== next) {
@@ -263,10 +270,12 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     let answered = false;
     // Every 404 so far came from a runtime without the route: then nothing was minted by any call.
     let olderOnly = true;
+    let calls = 0;
     const attempts = once ? 20 : 1;
     for (let i = 0; i < attempts; i++) {
       // The Worker may still be rolling out (or rolling back), or the Auth DO restarting under it.
       if (i > 0) await sleep(1500);
+      calls++;
       try {
         const r = await f(apiUrl(o.url, once ? "/api/_ember/keys/rotate-once" : "/api/_ember/keys/rotate"), {
           method: "POST",
@@ -283,19 +292,22 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
           failure = "not_found: this version of the runtime does not serve keys/rotate-once (an older @freecorps/ember-runtime)";
           continue;
         }
-        olderOnly = false;
-        if (r.status === 400 || r.status === 401 || r.status === 403 || r.status === 404 || r.status === 501) throw new Error(`keys rotate: ${body.error?.code ?? r.status}: ${body.error?.message ?? ""}`);
+        const refused = r.status === 400 || r.status === 401 || r.status === 403 || r.status === 404 || r.status === 501;
         failure = `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`;
+        // Another call would be refused too. Nothing was minted, unless a call before this one failed with no such answer.
+        if (refused && olderOnly) throw new JwtRefused(`keys rotate: ${failure}; no JWT key was minted. Once the cause is fixed, run ${rotateCommand(o, ["jwt"])}`);
+        olderOnly = false;
+        if (refused) break;
       } catch (e) {
-        if ((e as Error).message.startsWith("keys rotate: ")) throw e;
+        if (e instanceof JwtRefused) throw e;
         olderOnly = false;
         failure = `no answer (${(e as Error).message})`;
       }
     }
     if (!answered) {
       const jwks = names.includes("EMBER_AUTH_JWKS") ? "; EMBER_AUTH_JWKS was not refreshed (the Worker verifies a key it lacks through the Auth DO)" : "";
-      if (once && olderOnly) throw new Error(`keys rotate: no version that serves keys/rotate-once answered in ${attempts} attempts (${failure}); nothing was minted`);
-      throw new Error(`keys rotate: the rotation did not answer (${failure})${once ? ` after ${attempts} attempts with one rotation id` : " and was not retried (this runtime has no keys/rotate-once: a retry could mint a second key)"}; it may have committed${jwks}`);
+      if (once && olderOnly) throw new Error(`keys rotate: no version that serves keys/rotate-once answered in ${attempts} attempts (${failure}); nothing was minted. Once it is updated, run ${rotateCommand(o, ["jwt"])}`);
+      throw new Error(`keys rotate: the rotation did not answer (${failure})${once ? ` after ${calls} attempts with one rotation id` : " and was not retried (this runtime has no keys/rotate-once: a retry could mint a second key)"}; it may have committed${jwks}`);
     }
     if (once && body.rotationId !== rotationId) log("  warning: the rotation's answer does not echo its rotation id: the handler that answered did not apply it");
     const kids = body.kids ?? [];
@@ -331,12 +343,12 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       throw new Error(
         `keys rotate --files: ${next} could not be written (${put.error}); ` +
           (put.state === "refused"
-            ? `EMBER_STORAGE_SECRET was not changed. Once the cause is fixed, run \`${rotateCommand(o, ["files"])}\``
-            : `it may have been written: look for it in \`bunx wrangler secret list --name ${o.worker}\`. If it is there, it signs and the rotation is done; another run would delete the generation that signed the download URLs already out. If it is not, wait a minute and look again; only then run \`${rotateCommand(o, ["files"])}\``),
+            ? `EMBER_STORAGE_SECRET was not changed. Once the cause is fixed, run ${rotateCommand(o, ["files"])}`
+            : `it may have been written: look for it in \`bunx wrangler secret list --name ${o.worker}\`. If it is there, it signs and the rotation is done; another run would delete the generation that signed the download URLs already out. If it is not, wait a minute and look again; only then run ${rotateCommand(o, ["files"])}`),
       );
     }
     if (put.error) log(`  files: the write of ${next} failed (${put.error}), but ${next} is there`);
-    log(`  files: ${next} signs from now on (the previous generation keeps verifying until the next rotation)`);
+    log(`  files: ${next} signs from now on (the previous generation keeps verifying until the next rotation: run --files once, a second run is a second rotation and deletes it)`);
     const removed: string[] = [];
     for (const n of remove) {
       try {
@@ -376,11 +388,13 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
         `keys rotate --auth-secret: ${plan.next} could not be written (${put.error}); ` +
           (put.state === "refused"
             ? "the auth secret was not changed and nobody was signed out. "
-            : `it may have been written: check with \`ember keys status\` before anything else. If ${plan.next} is bound, it signs and everyone was signed out: finish with \`${rotateCommand(o, ["jwt"])}\`, ` +
-              `not with another --auth-secret, which would sign everyone out again. If it is not, wait a minute and look again; only then run \`${rotateCommand(o, ["auth-secret"])}\`. `) +
-          `The Worker had ${fresh.length} secrets bound (vars not counted), ${older.length} of them EMBER_AUTH_SECRET generations, all kept. If Cloudflare refused it for the Worker's limit on variables and secrets (${WORKER_VARS_CAP}), ` +
-          `free a slot (\`ember env rm\` an app secret or var you no longer need) and run \`${rotateCommand(o, ["auth-secret"])}\`. No generation is deleted to make room: ` +
-          `--prune-old-generations deletes only after the new generation is confirmed (before that the grant key could become unreadable), and ${PRUNE_LOSS}`,
+            : `it may have been written: check with ${emberCommand(o.target, "keys status")} before anything else. If ${plan.next} is bound, it signs and everyone was signed out: finish with ${rotateCommand(o, ["jwt"])}, ` +
+              `not with another --auth-secret, which would sign everyone out again. If it is not, wait a minute and look again; only then run ${rotateCommand(o, ["auth-secret"])}. `) +
+          `The Worker had ${fresh.length} secrets bound (vars not counted), ${older.length} of them EMBER_AUTH_SECRET generations, all kept` +
+          (put.state === "refused"
+            ? `. If Cloudflare refused it for the Worker's limit on variables and secrets (${WORKER_VARS_CAP}), free a slot (${emberCommand(o.target, "env rm <NAME>")} for an app secret or var you no longer need). Then run ${rotateCommand(o, ["auth-secret"])}. No generation is deleted to make room: ` +
+              `--prune-old-generations deletes only after the new generation is confirmed (before that the grant key could become unreadable), and ${PRUNE_LOSS}`
+            : ""),
       );
     }
     if (put.error) log(`  auth-secret: the write of ${plan.next} failed (${put.error}), but ${plan.next} is there`);
@@ -393,7 +407,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       ? ` ${remove.join(", ")} stay${remove.length === 1 ? "s" : ""} bound: that is safe (older generations only decrypt; ${plan.next} signs); only a later --auth-secret --prune-old-generations rotation that is confirmed deletes ${remove.length === 1 ? "it" : "them"}.`
       : "";
     // Do not repeat the rotation: a second --auth-secret adds another generation and signs everyone out again.
-    const next = `Wait for the new version to serve and check \`ember keys status\`: it should name generation ${gen} with the grant key not unreadable.${leftBound} Do not run --auth-secret again to finish this one: it would sign everyone out again`;
+    const next = `Wait for the new version to serve and check ${emberCommand(o.target, "keys status")}: it should name generation ${gen} with the grant key not unreadable.${leftBound} Do not run --auth-secret again to finish this one: it would sign everyone out again`;
     // Let the new version (with the new secret) take traffic before minting the key that must be encrypted with it.
     await sleep(8000);
     // A JWT key encrypted with the new secret (the old ones are retired, still published for verification).
@@ -407,7 +421,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     if (typeof rotated.wrappedUnder !== "number") {
       // At N Auth shards the generation is absent when a shard reported none (c6c-1), not only from an older runtime.
       const who = shardedTier
-        ? "an Auth shard reported no generation (`ember auth shards status` names it)"
+        ? `an Auth shard reported no generation (${emberCommand(o.target, "auth shards status")} names it)`
         : "an older runtime answered the rotation";
       throw new Error(`keys rotate: the runtime did not confirm which secret generation the Auth DO's keys are wrapped under (${who}); ${plan.next} is bound and signs; ${kept}. ${shardedTier ? "Check that shard's status and auth package" : "Update @freecorps/ember-runtime and @freecorps/ember-auth"} and redeploy. ${next}`);
     }
@@ -463,7 +477,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
         const left = remove.filter((x) => !pruned.includes(x) && x !== n);
         throw new Error(
           `keys rotate --auth-secret: the rotation is confirmed and ${plan.next} signs, but pruning failed (${(e as Error).message}): ` +
-            `${pruned.length ? `deleted ${pruned.join(", ")}; ` : ""}${n} may or may not have been deleted (\`ember keys status\` lists the generations bound); ` +
+            `${pruned.length ? `deleted ${pruned.join(", ")}; ` : ""}${n} may or may not have been deleted (${emberCommand(o.target, "keys status")} lists the generations bound); ` +
             `${left.length ? `still bound: ${left.join(", ")}. That is safe (older generations only decrypt); only a later --auth-secret --prune-old-generations rotation that is confirmed deletes ${left.length === 1 ? "it" : "them"} (it signs everyone out again). ` : ""}` +
             `Do not run --auth-secret again to finish this one`,
         );
@@ -489,8 +503,8 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
       // that rotated, a plain rotation's cost); at one Auth DO a re-run would only mint another key.
       throw new Error(
         jwtSharded
-          ? `${m}. At N Auth shards it is safe to run again: check \`ember auth shards status\`, then run \`${rotateCommand(o, ["jwt"])}\` again (the shards that rotated mint one more key; their older keys stay published for their grace period)`
-          : `${m}. Wait for the deployment to settle and check \`ember keys status\`; do not run the rotation again to finish this one (it would mint another key)`,
+          ? `${m}. At N Auth shards it is safe to run again: check ${emberCommand(o.target, "auth shards status")}, then run ${rotateCommand(o, ["jwt"])} again (the shards that rotated mint one more key; their older keys stay published for their grace period)`
+          : `${m}. Wait for the deployment to settle and check ${emberCommand(o.target, "keys status")}; do not run the rotation again to finish this one (it would mint another key)`,
       );
     }
     return "--jwt";
@@ -505,7 +519,7 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     jwt: rotateJwtAlone,
   };
   for (const kind of order) await step(kind, rotations[kind]);
-  if (unserved) throw new Error(`keys rotate: the rotation is done and EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${SETTLE}${finished.length > 1 ? `. Finished in this run, not to be repeated: ${finished.join("; ")}` : ""}`);
+  if (unserved) throw new Error(`keys rotate: the rotation is done and EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${settle(o)}${finished.length > 1 ? `. ${done()}` : ""}`);
   return out;
 }
 
@@ -517,13 +531,13 @@ const EMERGENCY_FEATURE = "keys/rotate-emergency";
  */
 const BEFORE_ANY_CHANGE = new Set([400, 401, 403, 404, 405]);
 /** The command that finishes a committed emergency rotation without rotating again (`resumeEmergency`). */
-const RESUME = "ember keys rotate --jwt --emergency --resume";
+const resumeCommand = (o: Pick<RotateOptions, "target">) => emberCommand(o.target, "keys rotate --jwt --emergency --resume");
 /**
  * How to finish once the rotation committed but `EMBER_AUTH_JWKS` may still hold the deleted keys. Neither a deploy
  * (it writes the secret only when the Worker has none) nor `ember env rm` (it refuses every `EMBER_*` name) does it.
  */
-const resumeHint = (_url: string) =>
-  `run \`${RESUME}\` (with the same --env): it rotates nothing, and rewrites EMBER_AUTH_JWKS from the Auth DO's current keys (read through the admin API, never a cached /api/auth/jwks)`;
+const resumeHint = (o: Pick<RotateOptions, "target">) =>
+  `run ${resumeCommand(o)}: it rotates nothing, and rewrites EMBER_AUTH_JWKS from the Auth DO's current keys (read through the admin API, never a cached /api/auth/jwks)`;
 
 /** The admin feature a rotation at N Auth shards needs (#217 c6c, level 38): every shard rotated, or a 503 naming the ones that did not. */
 const SHARDS_FEATURE = "keys/rotate-shards";
@@ -655,14 +669,14 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
   const auth = { authorization: `Bearer ${o.adminToken}` };
   // An unclear failure (no answer, a proxy's 502/504, a 500): at N Auth shards --resume cannot finish it (m-5 on #419).
   const unclear = async (why: string) => {
-    if (!shardsAware) return `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids`;
+    if (!shardsAware) return `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o)}, and lists their kids`;
     const st = await readAuthStatus(f, o.url, o.adminToken).catch(() => null);
-    if (st?.ok && !st.sharded) return `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids`;
-    const atShards = `check \`ember auth shards status\`, then run \`ember keys rotate --jwt --emergency --yes\` again (not --resume: it rotates nothing, so a shard that did not rotate would keep its keys published)`;
+    if (st?.ok && !st.sharded) return `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o)}, and lists their kids`;
+    const atShards = `check ${emberCommand(o.target, "auth shards status")}, then run ${rotateCommand(o, ["jwt"])} again (not --resume: it rotates nothing, so a shard that did not rotate would keep its keys published)`;
     // N unknown (c6c-5): one Auth DO's words exactly as before, then the N shards' way out as a sentence of its own.
     return st?.ok
       ? `keys rotate --emergency: ${why}; it may have committed on some Auth shards: ${atShards}`
-      : `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o.url)}, and lists their kids. With N Auth shards (\`ember auth shards status\` lists them), ${atShards}`;
+      : `keys rotate --emergency: ${why}; it may have committed: ${resumeHint(o)}, and lists their kids. With N Auth shards (${emberCommand(o.target, "auth shards status")} lists them), ${atShards}`;
   };
   type Answer = { ok?: boolean; emergency?: unknown; deletedKids?: unknown; grantKid?: unknown; kids?: unknown; keys?: unknown; order?: unknown; shards?: unknown; missingShards?: unknown; error?: { code?: string; message?: string } };
   let r: Response;
@@ -676,7 +690,7 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
   if (!r.ok || !body.ok) {
     const why = `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`;
     // N Auth shards (§7.3): some shards may have rotated; --resume would not rotate the others, a re-run does.
-    if (r.status === 503 && body.error?.code === "auth_shards_missing") throw new Error(shardsMissing(body, await partialRewrite(o, body, log, f, sleep)));
+    if (r.status === 503 && body.error?.code === "auth_shards_missing") throw new Error(shardsMissing(body, await partialRewrite(o, body, log, f, sleep), o));
     if (BEFORE_ANY_CHANGE.has(r.status) || (r.status === 502 && body.error?.code === "emergency_unconfirmed")) throw new Error(`keys rotate --emergency: ${why}`);
     // Another failure may come after the commit (the mint after the delete, say): the old keys may be gone already.
     // No read of the public set can tell: a cached one would show the old keys after a commit.
@@ -695,7 +709,7 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
   let jwksSecret = false;
   // Never "run it again" past this point: that is a second emergency rotation (the key just minted deleted, the grant key
   // replaced again). `--resume` finishes it.
-  const committed = (why: string) => new Error(`keys rotate --emergency: the rotation committed, but ${why}: ${resumeHint(o.url)}; do not run the emergency rotation again`);
+  const committed = (why: string) => new Error(`keys rotate --emergency: the rotation committed, but ${why}: ${resumeHint(o)}; do not run the emergency rotation again`);
   let names: string[];
   try {
     names = await secretNames(o.client, o.worker);
@@ -715,7 +729,7 @@ async function rotateEmergency(o: RotateOptions, log: (l: string) => void, sleep
     jwksSecret = true;
     log(`  jwt: EMBER_AUTH_JWKS rewritten from the Auth DO (${fit.kept} key${fit.kept === 1 ? "" : "s"})`);
     // N Auth shards (B-1 on #419): not done until the Worker serves it, so a re-run never meets the set it replaced.
-    if (seen === "timeout") throw new Error(`keys rotate --emergency: the rotation committed on every Auth shard and EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${SETTLE}`);
+    if (seen === "timeout") throw new Error(`keys rotate --emergency: the rotation committed on every Auth shard and EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${settle(o)}`);
     if (seen === "settings") throw new Error(`keys rotate --emergency: the rotation committed on every Auth shard and EMBER_AUTH_JWKS was rewritten, but ${IN_CODE}: until then every isolate keeps trusting the deleted keys`);
   }
   // The public set: every isolate answers it from a copy at most 60 s old (`publicJwks`), the new version's from the
@@ -737,7 +751,7 @@ function fingerprintOf(text: string): string {
 const SETTLE_READS = 40;
 const SETTLE_RUN = 3;
 /** Past the settle wait. Each read waits for the slowest Auth shard's status, so 40 reads can take longer than 60 s (C-n1 on #419). */
-const SETTLE = `within ${SETTLE_READS} reads ${1.5} s apart (about ${(SETTLE_READS * 1.5).toFixed(0)} s, longer while an Auth shard is slow to answer; a deploy still settling): wait for it to settle (\`ember auth shards status\`) before running an emergency rotation again`;
+const settle = (o: Pick<RotateOptions, "target">) => `within ${SETTLE_READS} reads ${1.5} s apart (about ${(SETTLE_READS * 1.5).toFixed(0)} s, longer while an Auth shard is slow to answer; a deploy still settling): wait for it to settle (${emberCommand(o.target, "auth shards status")}) before running an emergency rotation again`;
 /** The app sets `jwks` in code (C-2 on #419): the Worker trusts that set, whatever EMBER_AUTH_JWKS holds. */
 const IN_CODE = "the Worker trusts the JWKS set in the app's code (emberAuth's `jwks` option), not EMBER_AUTH_JWKS: change that set (or drop the option, so EMBER_AUTH_JWKS is what it trusts) and redeploy";
 
@@ -775,13 +789,13 @@ async function writeJwks(o: RotateOptions, f: typeof fetch, sleep: (ms: number) 
 }
 
 /** The error of an emergency rotation some Auth shards did not confirm: what the others deleted, `EMBER_AUTH_JWKS`, and the re-run (§7.3). */
-function shardsMissing(body: { shards?: unknown; missingShards?: unknown; error?: { message?: string } }, rewrite: string): string {
+function shardsMissing(body: { shards?: unknown; missingShards?: unknown; error?: { message?: string } }, rewrite: string, o: RotateOptions): string {
   const missing = (Array.isArray(body.missingShards) ? body.missingShards : []) as Array<{ shard?: unknown; error?: unknown }>;
   const done = ((Array.isArray(body.shards) ? body.shards : []) as ShardLine[]).filter((s) => s.static !== true);
   const ran = done.map((s) => `shard ${String(s.shard)} (deleted ${Array.isArray(s.deletedKids) ? s.deletedKids.join(", ") || "none" : "?"})`).join(", ");
   return (
     `keys rotate --emergency: Auth shard ${missing.map((m) => `${String(m.shard)} (${String(m.error)})`).join(", ")} did not confirm the emergency rotation; ` +
-    `it ran on ${ran || "no shard"}, and ${rewrite}. Run \`ember keys rotate --jwt --emergency --yes\` again once every shard answers (\`ember auth shards status\`): ` +
+    `it ran on ${ran || "no shard"}, and ${rewrite}. Run ${rotateCommand(o, ["jwt"])} again once every shard answers (${emberCommand(o.target, "auth shards status")}): ` +
     `the shards that rotated rotate again, an accepted cost in an incident (not --resume: it rotates nothing, so the keys of the shards that did not confirm would stay published)`
   );
 }
@@ -836,7 +850,7 @@ async function partialRewrite(o: RotateOptions, body: { shards?: unknown; missin
   return (
     `EMBER_AUTH_JWKS was rewritten without the ${deleted.size} deleted key(s)` +
     (held.length ? `; shard ${held.join(", ")}'s keys were kept from the EMBER_AUTH_JWKS the Worker served, not confirmed live (a key of ${held.length === 1 ? "that shard" : "those shards"} stays trusted until it rotates)` : "") +
-    (served ? "" : `; the Worker was not seen serving the rewritten set ${SETTLE}, then run it`)
+    (served ? "" : `; the Worker was not seen serving the rewritten set ${settle(o)}, then run it`)
   );
 }
 
@@ -861,7 +875,7 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, sleep
       new Error(
         written
           ? `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written but not verified: the Auth DO's keys could not be read ${when} (${why}); ` +
-              `run \`${RESUME}\` again once no other rotation is running`
+              `run ${resumeCommand(o)} again once no other rotation is running`
           : `keys rotate --emergency --resume: the Auth DO's keys could not be read ${when} (${why}); nothing was changed`,
       );
     let r: Response;
@@ -879,7 +893,7 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, sleep
     if (!keys.length) {
       throw new Error(
         written
-          ? `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written but not verified: the Auth DO lists no key ${when}; run \`${RESUME}\` again once no other rotation is running`
+          ? `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written but not verified: the Auth DO lists no key ${when}; run ${resumeCommand(o)} again once no other rotation is running`
           : `keys rotate --emergency --resume: the Auth DO lists no key ${when}; nothing was changed`,
       );
     }
@@ -903,7 +917,7 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, sleep
   if (sharded) {
     const st = await readAuthStatus(f, o.url, o.adminToken);
     // A failed read is no evidence of the source (D-2 on #419): nothing is written.
-    if (!st.ok) throw new Error(`keys rotate --emergency --resume: auth/status could not be read (${st.message}), so what the Worker trusts is unknown; nothing was changed: run it again once \`ember auth shards status\` answers`);
+    if (!st.ok) throw new Error(`keys rotate --emergency --resume: auth/status could not be read (${st.message}), so what the Worker trusts is unknown; nothing was changed: run it again once ${emberCommand(o.target, "auth shards status")} answers`);
     if (st.staticSource === "settings") throw new Error(`keys rotate --emergency --resume: ${IN_CODE}; nothing was changed`);
   }
   // The last write's wait (C-1 on #419): at N Auth shards the run is done only once the Worker serves what it wrote.
@@ -915,7 +929,7 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, sleep
     try {
       seen = await writeJwks(o, f, sleep, fit.text, sharded);
     } catch (e) {
-      throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message}): run \`${RESUME}\` again (it rotates nothing)`);
+      throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS could not be rewritten (${(e as Error).message}): run ${resumeCommand(o)} again (it rotates nothing)`);
     }
     log(`  jwt: EMBER_AUTH_JWKS rewritten from the Auth DO (${fit.kept} key${fit.kept === 1 ? "" : "s"}: ${held.join(", ")})`);
     return held;
@@ -930,13 +944,13 @@ async function resumeEmergency(o: RotateOptions, log: (l: string) => void, sleep
     if (i === 3) {
       throw new Error(
         `keys rotate --emergency --resume: EMBER_AUTH_JWKS was written, but the Auth DO keeps dropping keys it holds (${gone.join(", ")}; rotations meanwhile?): ` +
-          `run \`${RESUME}\` again once they stop`,
+          `run ${resumeCommand(o)} again once they stop`,
       );
     }
     log(`  jwt: the Auth DO no longer has ${gone.join(", ")}: rewriting EMBER_AUTH_JWKS`);
     written = await write(last);
   }
-  if (seen === "timeout") throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${SETTLE}`);
+  if (seen === "timeout") throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS was rewritten, but the Worker was not seen serving it ${settle(o)}`);
   if (seen === "settings") throw new Error(`keys rotate --emergency --resume: EMBER_AUTH_JWKS was rewritten, but ${IN_CODE}`);
   log(`  jwt: a token a deleted key signed stops verifying in an isolate once it refreshes its key set (up to jwks.ttlMs, 15 min by default); Satellites that embed this JWKS (SSO) need a redeploy`);
   return { kids, jwksSecret: true };
@@ -952,7 +966,7 @@ async function readAuthStatus(
   adminToken: string,
 ): Promise<
   | { ok: true; status: AuthKeyStatus; sharded: boolean; missing: number[]; gens: Array<{ shard: number; wrappedUnder: number | null }>; staticJwks?: string | null; staticSource?: "settings" | "env" | null }
-  | { ok: false; message: string; permanent: boolean; network?: true }
+  | { ok: false; message: string; permanent: boolean; network?: true; unauthorized?: true }
 > {
   let r: Response;
   try {
@@ -966,7 +980,7 @@ async function readAuthStatus(
     if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy", permanent: true };
     // A 4xx other than a timeout or a rate limit answers the same next time (a refused token, no local Auth DO).
     const permanent = r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429;
-    return { ok: false, message: `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`, permanent };
+    return { ok: false, message: `${body.error?.code ?? `HTTP ${r.status}`}: ${body.error?.message ?? ""}`, permanent, ...(r.status === 401 || r.status === 403 ? { unauthorized: true as const } : {}) };
   }
   const grantKey = body.grantKey === "ok" || body.grantKey === "unreadable" || body.grantKey === "absent" ? body.grantKey : null;
   const wrappedUnder = typeof body.wrappedUnder === "number" ? body.wrappedUnder : body.wrappedUnder === null ? null : undefined;
@@ -988,6 +1002,8 @@ export interface KeysStatusOptions {
   worker?: string;
   url: string;
   adminToken: string;
+  /** What the commands in the messages must name (`emberCommand`). */
+  target?: CommandTarget;
   fetch?: typeof fetch;
   log?: (line: string) => void;
 }
@@ -1041,7 +1057,7 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   if (wrappedUnder !== null && out.newestGeneration !== undefined && wrappedUnder < out.newestGeneration) {
     log("  note: older than the newest bound generation; the Auth DO re-wraps it at its next boot or key rotation. Do not delete older generations by hand");
   }
-  if (st.missing.length) log(`  warning: Auth shard ${st.missing.join(", ")} did not answer: this status is partial (\`ember auth shards status\` lists each shard)`);
+  if (st.missing.length) log(`  warning: Auth shard ${st.missing.join(", ")} did not answer: this status is partial (${emberCommand(o.target, "auth shards status")} lists each shard)`);
   if (grantKey === "unreadable") {
     log("  warning: the grant key cannot be unwrapped (a secret generation was deleted or overwritten by hand): no grant is issued, every JWT refresh takes the Auth DO path, and `keys rotate --auth-secret` refuses to run; it reads again only once the generation it is wrapped under is bound again with its old value");
   }
