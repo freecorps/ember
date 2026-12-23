@@ -614,6 +614,7 @@ export async function cluster(
       ...(router ? { need: (kind: string, key: string, owner: string) => router.needReservation(kind, key, owner), inTransaction: () => router.inTransaction() } : {}),
       apply: (msg) => refs!.apply(msg) || mirror!.apply(msg),
       prune: (now) => refs!.prune(now),
+      pruneDue: (now) => refs!.pruneDue(now),
       nextPrune: () => refs!.nextPrune(),
       ...(o.noFlush ? {} : { flushTargets: (own: ReadonlyArray<readonly [number, number]>) => (shard.flushes++, mirror!.flushTargets(own)) }),
       flushDeadline: () => c.deadline?.("flush"),

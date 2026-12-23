@@ -76,4 +76,4 @@ export {
   type KtGossipOptions,
   type KtGossipTransport,
 } from "./gossip.ts";
-export { KT_SPLIT_VIEW_REASONS, KT_SUPERSEDED_REASONS, KT_UNAUTHENTICATED_REASONS, KT_WITNESS_REASONS } from "../errors.ts";
+export { KT_SPLIT_VIEW_REASONS, KT_SUPERSEDED_REASONS, KT_UNAUTHENTICATED_REASONS, KT_WITNESS_REASONS, KT_WITNESS_STORAGE_REASONS } from "../errors.ts";

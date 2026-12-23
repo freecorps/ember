@@ -3515,6 +3515,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const raw = this.env as unknown as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === "string" && v ? v : "unknown");
     let next: number | null = null;
+    root.takeArmed();
     try {
       next = await root.alarm({ db: raw.EMBER_REGISTRY as Parameters<DirRoot["alarm"]>[0]["db"], project: str(raw.EMBER_PROJECT), env: str(raw.EMBER_ENV) });
     } catch (e) {
@@ -3529,7 +3530,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       console.error("ember: the directory root's alarm duties failed", e);
       next = next ?? Date.now() + 60_000;
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    // A call that came in while this turn waited (a kind's first contact, a loss) armed the alarm for its own work: kept.
+    const armed = root.takeArmed();
+    if (next !== null) await this.ctx.storage.setAlarm(armed === null ? next : Math.min(next, armed));
   }
 
   /**

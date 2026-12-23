@@ -40,7 +40,7 @@ import { linkRef, verifyUserSigchain } from "../src/sigchain.ts";
 import { append, makeUser, pub, signer } from "./chains.ts";
 import { signSth, verifyIdpAssertion } from "../src/kt/sth.ts";
 import { assertWitnessForMode, verifyUserWithKt } from "../src/kt/verify.ts";
-import { compareGossip } from "../src/kt/witness.ts";
+import { compareGossip, sqlWitnessStorage } from "../src/kt/witness.ts";
 import { newLog } from "./kt-world.ts";
 import { e2eeClient } from "../src/client-plugin.ts";
 import { manifest, world } from "./client-world.ts";
@@ -245,6 +245,8 @@ describe("errors never carry secrets", () => {
       verifyIdpAssertion({ issuer: PASSPHRASE, jti: LINK_TOKEN, exp: 1, token: DEK }, { chain: "user", entity: PLAINTEXT, chainGen: 1, rootKey: pub(SIGNER) }, { [PASSPHRASE]: pub(SIGNER) }),
     );
     await check("KtWitnessRequired", () => assertWitnessForMode("strict", undefined));
+    const half = { exec: () => ({ toArray: () => [{ open: PLAINTEXT }] }) };
+    await check("KtWitnessStorageRefused", () => sqlWitnessStorage(half, (fn) => fn()));
     const sthA = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: DEK, timestamp: 1 }, signer(SIGNER));
     const sthB = signSth({ logId: PLAINTEXT, treeSize: 1, logRoot: DEK, mapRoot: SCOPE_KEY, timestamp: 1 }, signer(SIGNER));
     await check("KtSplitViewDetected", () => compareGossip(sthA, sthB));
