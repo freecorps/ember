@@ -204,6 +204,7 @@ export class ModuleState {
     const whole = ts.isPropertyDeclaration(d) ? this.takenWhole(d.parent) : this.a.references.exposedAt(d);
     const at = (use: ts.Node | undefined, more?: Partial<State>): State | undefined => use && { at: d, name, use, refs, whole, ...more };
     if (init && (this.isRegistered(init) || this.isReference(init))) return undefined;
+    if (init && isConstant(d) && ts.isRegularExpressionLiteral(init) && /g[a-z]*$/.test(init.text) && !/y[a-z]*$/.test(init.text) && !whole.length && !this.a.references.exposed(d) && refs.every((r) => isResetAt(r, refs))) return undefined;
     if (ts.isFunctionDeclaration(d) || ts.isClassDeclaration(d) || (init && isFnNode(init))) {
       // (`get.cache ??= {}`: a field that a function is given.)
       const of = refs.map((r) => outer(r).parent).filter((p): p is Member => isMember(p) && !OF_FUNCTION.has(nameOf(p) ?? "") && !(ts.isPropertyAccessExpression(p) && ts.isClassElement(this.a.declOf(p.name) ?? p)));
@@ -222,7 +223,7 @@ export class ModuleState {
     if (!use || q.write || f || once || !isConstant(d) || ![...q.loads].every((n) => this.isBeforeEnd(n, d.getSourceFile()) && this.isPutData(n))) return at(use);
     // (What is in a map can be frozen, and the map cannot: nothing else may have it.)
     const isMap = init && ts.isNewExpression(init) && /^(Map|Set)$/.test(init.expression.getText()) && this.isGlobal(init.expression);
-    const freeze = isMap ? !whole.length && !this.a.references.exposed(d) && refs.every((r) => this.isReadThere(r)) && (init.arguments ?? []).every((y) => this.isData(y)) && `${name}: [...${name}]` : this.isDataOf(d as Declared) && name;
+    const freeze = isMap ? !whole.length && !this.a.references.exposed(d) && refs.every((r) => this.isReadThere(r, q.loads)) && (init.arguments ?? []).every((y) => this.isData(y)) && `${name}: [...${name}]` : this.isDataOf(d as Declared) && name;
     if (!freeze) return at(use);
     return refs.some((r) => this.isFrozenAt(r)) ? undefined : at(use, { freeze, caught: q.caught });
   }
@@ -820,9 +821,17 @@ export class ModuleState {
     return all.length > 0 && all.every((r) => !r || (this.isData(r, new Map([...given, ...own]), depth + 1) && !this.isIterator(r)));
   }
   /** Whether a map is only read there: `BY_KEY.get(id)`, `for (const x of BY_KEY)`, `[...BY_KEY]`. */
-  private isReadThere(r: ts.Expression): boolean {
+  private isReadThere(r: ts.Expression, loads: ReadonlySet<ts.Node>, depth = 0): boolean {
     const x = outer(r);
     const p = x.parent;
+    if (isMember(p) && p.expression === x && loads.has(outer(p).parent)) return true; // (filled as its module loads)
+    // (Given to a function of the app that only reads it.)
+    if (ts.isCallExpression(p) && p.arguments.includes(x) && depth < 4) {
+      const f = this.a.functionOf(p.expression);
+      const z = f && !p.arguments.some(ts.isSpreadElement) && this.withOverrides(f).length === 1 ? paramsOf(f)[p.arguments.indexOf(x)] : undefined;
+      const isOwn = !!z && !z.dotDotDotToken && ts.isIdentifier(z.name) && !(isMember(skipOuter(p.expression)) && this.isReplaced((skipOuter(p.expression) as Member).expression, skipOuter(p.expression) as Member));
+      return isOwn && !mentions(f!, (n) => ts.isIdentifier(n) && n.text === "arguments") && this.a.refsOf(z!).every((y) => !isTarget(y) && this.isReadThere(y, loads, depth + 1));
+    }
     if (isMember(p)) return p.expression === x && (nameOf(p) === "size" || (isCalled(p) && ["get", "has", "keys", "values", "entries", "forEach"].includes(nameOf(p) ?? "")));
     return (ts.isForOfStatement(p) && p.expression === x) || (ts.isSpreadElement(p) && ts.isArrayLiteralExpression(p.parent));
   }
@@ -1157,6 +1166,31 @@ const flat = (own: string): string[] => (own.includes("/") ? [own, step(own)!] :
 const isMember = (n: ts.Node): n is Member => ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n);
 const nameOf = (p: Member): string | undefined => (ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : undefined);
 const isAssign = (op: ts.SyntaxKind): boolean => op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment;
+/** `CELL.lastIndex = 0;`: a statement of a block. */
+const isReset = (r: ts.Expression): boolean => {
+  const p = outer(r).parent;
+  const set = isMember(p) ? outer(p).parent : p;
+  const isZero = ts.isBinaryExpression(set) && set.operatorToken.kind === ts.SyntaxKind.EqualsToken && set.left === outer(p as ts.Expression) && set.right.getText() === "0";
+  return isZero && isMember(p) && p.expression === outer(r) && nameOf(p) === "lastIndex" && ts.isExpressionStatement(set.parent) && ts.isBlock(set.parent.parent);
+};
+/**
+ * Whether the use `r` of a `/g` regular expression finds the index where its own function put it: `CELL.lastIndex = 0` is a
+ * statement before it, of a block around it, and nothing waits from there on, so that no other call has it in between.
+ */
+const isResetAt = (r: ts.Expression, refs: readonly ts.Expression[]): boolean => {
+  if (isReset(r)) return true;
+  const p = outer(r).parent;
+  if (!isMember(p) || p.expression !== outer(r) || !isCalled(p) || !["exec", "test"].includes(nameOf(p) ?? "")) return false;
+  const waits = (n: ts.Node): boolean => ts.isAwaitExpression(n) || ts.isYieldExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier) || (!ts.isFunctionLike(n) && !!ts.forEachChild(n, (y) => waits(y) || undefined));
+  return refs.some((z) => {
+    if (z === r || !isReset(z) || fnOf(z) !== fnOf(r)) return false;
+    let at: ts.Node = outer(z);
+    while (!ts.isExpressionStatement(at)) at = at.parent;
+    const all = (at.parent as ts.Block).statements;
+    const [from, to] = [all.indexOf(at as ts.Statement), all.findIndex((y) => y.pos <= r.pos && r.end <= y.end)];
+    return to > from && !all.slice(from, to + 1).some(waits);
+  });
+};
 /** `function me() { me.n = 1; }`: it may keep something in itself, which nothing freezes. */
 const hasOwnName = (f: ts.Node): boolean => ts.isFunctionExpression(f) && !!f.name && mentions(f.body, (n) => ts.isIdentifier(n) && n.text === f.name!.text && !(ts.isCallExpression(n.parent) && n.parent.expression === n));
 /** What it gives is one of its sides: `a ?? b`, `a ??= b`, `a = b`. */
