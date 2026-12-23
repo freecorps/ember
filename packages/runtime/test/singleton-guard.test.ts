@@ -414,7 +414,12 @@ describe("singleton guard: the allowed calls, counted exactly", () => {
     try {
       const shard = newShard();
       await registered(shard);
-      const run = (k: number) => async () => expect((await api("mutation", { fn: "guard:issue", args: { n: k }, shard })).body).toMatchObject({ ok: true });
+      // Every batch is out before the window's last pause: a second one leaves in an alarm turn of its own, after the first is answered.
+      const run = (k: number) => async () => {
+        const want = sent.length + Math.ceil(k / 32);
+        expect((await api("mutation", { fn: "guard:issue", args: { n: k }, shard })).body).toMatchObject({ ok: true });
+        await until(() => sent.length, (x) => x >= want);
+      };
       expect(await singletonCalls(run(3)), "3 commands: one batch").toEqual(ALLOWED.authCommands.expect);
       expect(sent).toEqual([{ target: 0, source: shard, ids: [expect.any(String), expect.any(String), expect.any(String)] }]);
       expect(await singletonCalls(run(0)), "warm, no command").toEqual(NONE);

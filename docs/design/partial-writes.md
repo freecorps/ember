@@ -618,12 +618,9 @@ Now no alarm is set earlier than 1 ms from now (§2).
 - **The job:** state `failed`, `JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)`. The platform does not say which.
 - **`ctx.scheduler`:** the same `maxAttempts` and backoff as an error. `ctx.scheduler.get` shows it, and leased due rows are released.
 - **A cron:** each run is a job of its own. The failed one does not stop the next.
-- **Workpool:** hears at its next tick (5 minutes by default), and that tick runs `onComplete` in its own transaction. If `onComplete` is
-  what kills, the tick dies too.
-- **Workflows never hear:** if `lib:drive`, `lib:runAction` or `lib:wake` fails for good, by a kill or by an ordinary error, the workflow stays `running`.
-
-The last two are older than this change and are #549: a component names one internal mutation (`jobFailed`), which the transaction that
-fails a job schedules.
+- **A component** names one internal mutation (`jobFailed`, #549), which the transaction that fails one of its jobs schedules. The workpool
+  settles the item, and a workflow gets a failed step or ends as `failed`. `onComplete` then runs in a job of its own: if it is what
+  kills, only that job fails.
 
 ### 11.6 Cost
 
@@ -637,6 +634,8 @@ fails a job schedules.
 A backlog more than 5 s late pays the second line: at most 10 groups a turn, so about 20 rows and 0.2 s per 500 jobs. No change of `RUNTIME_SCHEMA`: an older runtime ignores the row.
 
 **What it cannot tell apart:** a request that kills the shard during the marker's `sync()` looks like the job, and so does another object of the same isolate, which every kill ends too. The rule on the first kill covers one such case per job.
+
+**The auth inboxes' subscribers** (profile sync's `users.sync`, session events; #235) run under markers of the same kind since then: `SubscriberKills` in `killed-jobs.ts`, auth-commands.md §9.3. A turn that finds either kind of marker runs neither jobs nor subscribers, so 11.2's bound of two failed turns in a row holds for both together.
 
 ### 11.7 Tests, and one run on Cloudflare
 

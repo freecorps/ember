@@ -6,6 +6,7 @@
 // Pure TS (runs in the shard, in tests under Node, nowhere near Cloudflare APIs).
 
 import { validate, type GenericValidator, type Infer } from "@freecorps/ember-values";
+import { ownIdentity } from "./functions.ts";
 import type { Identity } from "./types.ts";
 
 /** Channel names: 1 to 128 of `A-Z a-z 0-9 _ . : @ / -`. */
@@ -89,7 +90,7 @@ export function matchChannel(channels: Readonly<ChannelsConfig> | undefined, nam
 /** Runs `authorize`: only a literal `true` allows; a throw refuses. */
 export function authorizeChannel(def: ChannelDefinition, identity: Identity | null, request: ChannelRequest): boolean {
   try {
-    return def.authorize(identity, request) === true;
+    return def.authorize(identity && ownIdentity(identity), request) === true;
   } catch {
     return false;
   }

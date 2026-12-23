@@ -1,0 +1,599 @@
+# Routing: routable tokens and global indexes (#248)
+
+> **Status:** revision 3 (2026-12-23), after the independent security review and its recheck (PR #576 lists each finding
+> with its answer). §2 (tokens) is slice 1a, in review. §3 (global indexes) is not implemented. Numbers marked *expected*
+> are derived from the storage layout and are measured by the slice that §6 names.
+
+**Goal.** An HTTP request with no session has to find the tenant's shard. In a single-database app one table answers,
+since it is indexed by token. In Ember that row lives in `org:<id>`, and the request does not name the org. Two cases:
+
+- **The app made the value** (OAuth state, download ticket, setup link, invitation, share link, push-action token): the
+  value itself can carry the route. **Routable tokens**, §2: no directory, no write, no Durable Object before the shard.
+- **Somebody else made the value** (the mailbox address in a Gmail push, a Microsoft Graph subscription id, a device push
+  token): only an index over every shard can answer. **Global indexes**, §3: entries in bucketed directory objects,
+  written by each shard's outbox after its commit.
+
+The issue predates Hyperscale. It put the index in `global:main`; [`catalog.md`](catalog.md) §3.1 since reserved the
+`gidx` namespace in the buckets for it, and D16 keeps singletons off the write and the lookup path.
+
+Neither half changes the wire protocol or what an acknowledged mutation means: a token is a string the app carries, and
+an index entry is derived data delivered after the commit, as external indexes are.
+
+## 1. Decisions
+
+| # | Question | Recommendation | Main alternative, and why not |
+|---|---|---|---|
+| T1 | What a valid token proves | Only that this deployment minted it, for this purpose, and when it expires. **The row in the shard decides access** | A self-contained grant (a JWT with claims): it cannot be revoked or used once without a row, and a leaked key would grant access. With T1 a leaked key only routes |
+| T2 | Is the shard name visible? | **Never.** One format, with the name encrypted (§2.2) | A readable `<shard>.<random>` with an opaque option: the default then leaks tenant ids in every shared link, to save one HMAC |
+| T3 | Which key | Its own: `EMBER_TOKEN_SECRET[_R<n>]` | The file-URL secret: `--files` drops all but one older generation and is documented as harmless (its URLs live an hour). Two such rotations would kill every open invitation |
+| T4 | What a rotation does to live tokens | `ember keys rotate --tokens`: the new generation signs, **every older one keeps verifying**. Deleting them is a separate, explicit act | Keep two generations, as `--files`: silent loss of links that live for months |
+| T5 | Expiry | Inside the token, authenticated, **required** at mint: `ttlMs`, or the word `"never"` | A default: whoever forgets it gets either a link that dies too soon or one that never does |
+| T6 | Purpose | Required, authenticated, **not carried**. A token of another purpose is simply `invalid` | Carried in clear: tells a stranger what the link is, and invites code that branches on it |
+| T7 | Binding to a browser or a user | Optional `bind`, authenticated, not carried | None: OAuth `state` needs it (§2.5), and without it each app invents its own |
+| T8 | One-time use | The row's job, in one mutation of the token's shard (§2.6) | A runtime table of spent tokens: a second truth next to the row, and a write for tokens that do not need it |
+| G1 | Where entries live | **Index buckets**: N Durable Objects of their own, `_dir:gidx:<b>`, one per key (§3.2) | The catalog's buckets: strangers can drive lookups, and those objects gate new tenants. `global:main` (D16); D1 (one writer for the environment); KV (up to 60 s stale, no conditional write) |
+| G2 | What is delivered | **State, not operations:** "at version v, this row has / does not have this key" | A log of operations with sequence numbers: one more row per write in the source, and a gap means a full resync |
+| G3 | Privacy of keys | The bucket stores a **keyed digest**, never the key. Equality lookups only | Clear keys: a dump of 32 objects would list every customer's mailboxes. #228 adds clear, ordered keys for the indexes that ask for ranges |
+| G4 | Two claimants of a key | Both are returned, **one claimant per shard**; the caller proves each one in its shard | First claim wins: needs a synchronous claim in another object before the commit. Out of scope (§8) |
+| G5 | Who may look up | HTTP actions and **internal** actions. A public `action()` is refused | Any action: one forgotten check makes a public "which tenant has this mailbox?" oracle |
+| G6 | Staleness | `complete` is false while any shard owes the bucket a resend or a backlog; a bucket that cannot answer is an error, never an empty list | Silence: a webhook handler would drop events while an index is being built |
+| G7 | Existing tables, removal, lost buckets, restores | One mechanism: the shard **resends** an index, asked by a **build number** (with `ember deploy`'s walk, as `.due()` has) or by a broken history (§3.6) | Lazy, at each shard's next wake: an idle tenant would be missing with nobody told |
+
+**Needs the bucketed catalog.** As catalog.md §3.1 says, deploy and codegen refuse a `{ global: true }` index on an
+environment in the `global` layout. Tokens need nothing and work everywhere.
+
+## 2. Routable tokens (slice 1)
+
+### 2.1 API
+
+```ts
+// In a mutation of org:<id> (or an action that runs in it): the token routes to the shard that mints it.
+const t = ctx.tokens.mint({ purpose: "invite", ttlMs: 7 * DAY });      // { token, hash, expiresAt }
+ctx.db.insert("invites", { tokenHash: t.hash, email, expiresAt: t.expiresAt, usedAt: null });   // null = never expires
+
+// In an HTTP action or an action, with no shard known yet:
+const r = await ctx.tokens.verify(raw, { purpose: "invite", kind: "org" });
+if (!r.ok) return new Response(null, { status: r.reason === "expired" ? 410 : 404 });
+await ctx.onShard(r.shard).runMutation(internal.invites.accept, { tokenHash: r.hash });
+```
+
+- **`mint({ purpose, ttlMs, bind? })`** exists in mutations and in actions that have a shard (an HTTP action has none and
+  runs a mutation). It is synchronous. It always names the caller's own shard: no argument can choose another. The
+  randomness is `crypto.getRandomValues`, never `ctx.random()`, which a client can replay. A local run (offline,
+  optimistic) cannot mint, as it cannot use `ctx.storage`: the secret is not on the client.
+- **`verify(token, { purpose, kind, bind? })`** exists in actions and HTTP actions. It is async, reads only the Worker's
+  env and makes no request of any kind. It answers `{ ok: true, shard, hash, expiresAt }` or `{ ok: false, reason }`.
+- **`kind` is required**, one shard kind or a list. Otherwise a handler written for `org` could take a token minted in a
+  `user` shard, and trust a row that its user controls.
+- **`ttlMs`** is finite and above 0, and the expiry fits the format; anything else throws. The token holds whole seconds,
+  rounded up. **`expiresAt`** is that number times 1,000, the same from `mint` and `verify`, or `null` for `"never"`. A
+  token is expired when `expiresAt <= now`.
+- **`bind`**: when the option is present but `undefined`, `mint` throws, so a missing cookie never makes an unbound token.
+  In `verify` a bad `bind` (missing, not a string, too long) is `invalid`, never a throw.
+- **`tokenHash(token)`** is a pure export for code that already knows the shard. `null` when the string is not in the
+  token format.
+- Inside a component both sign the component's install path too (`"email/links"` for a nested one), so `invite` in the app
+  and in a component never accept each other's tokens.
+
+The issue's `bytes` option is dropped: 128 random bits are enough for every use, and one size means one format.
+
+### 2.2 Format
+
+`et1_` followed by base64url, without padding, of:
+
+| Bytes | Field | |
+|---|---|---|
+| 2 | `gen` | key generation that signed (the `n` of `_R<n>`; 0 for the name without it), so exactly one key is tried |
+| 4 | `exp` | expiry in Unix seconds; `0xFFFFFFFF` = never |
+| 16 | `nonce` | random |
+| 32·k | `body` | encrypted: 2-byte length, the shard's name in UTF-8, zeros up to a multiple of 32 |
+| 16 | `tag` | HMAC-SHA256, truncated to 128 bits |
+
+A shard `org:<ULID>` is 30 bytes, so its token is 70 bytes, **98 characters**. The longest legal shard name (635 bytes)
+gives about 910. `verify` refuses anything longer before decoding. The prefix lets secret scanners and Ember's own log
+scrubbing (`@freecorps/ember-sentry`) recognize a token; it also carries the format's version.
+
+**Keys.** From the secret of the generation, two subkeys: `Kenc = HMAC(secret, "ember/token/1/enc")` and
+`Kmac = HMAC(secret, "ember/token/1/mac")`.
+
+**Encryption.** `body = plain XOR HMAC(Kenc, nonce ‖ counter)`, one block per 32 bytes: a pseudorandom function in
+counter mode. **Then the MAC**, over `Kmac`, of these fields in this order: `"et1"`, the component path, the purpose,
+`bind`, `gen ‖ exp ‖ nonce`, `body`. Encrypt-then-MAC, so nothing is decrypted before the tag is checked.
+
+**The encoding, pinned** (fixed vectors check every line, §2.7):
+
+- Integers are unsigned and big-endian: `gen` 2 bytes, `exp` 4, the name's length 2, `counter` 4, starting at 0.
+- In the MAC each field is a 4-byte length and its bytes. An absent `bind` is the length `0xFFFFFFFF` and no bytes, so
+  absent and empty differ. The app's own component path is the empty string.
+- Text is UTF-8 and strict: `mint` refuses a shard name, a purpose or a `bind` that is not well-formed (a lone
+  surrogate would come back as another name) and an empty purpose, and decoding refuses invalid bytes. The secret is
+  the UTF-8 bytes of the variable.
+- `hash` is the SHA-256 of the whole token's characters, prefix included, in base64url (43 characters).
+
+*Why not AES-GCM:* `mint` runs inside a mutation, which is synchronous (D6), and WebCrypto is not. The server package
+already has a synchronous HMAC-SHA256 (`sigv4.ts`). GCM would bring a new dependency and a 96-bit nonce for no gain. The
+security review accepted this construction.
+
+**What the token shows a stranger:** that it is an Ember token, how many times the key was rotated, when it expires, and
+the length of the shard's name rounded up to 32, which can tell its kind (`org:<ULID>` gives 98 characters,
+`user:<ULID>` 140). Not the tenant, the purpose or the app's row.
+
+### 2.3 Verification, in order
+
+1. A string, at most the maximum length, with the prefix.
+2. Strict base64url: decoding and encoding again gives the same characters, so one token has one spelling.
+3. A length the format allows.
+4. The key of `gen`. An unknown generation is refused without trying others.
+5. The tag, compared in constant time (XOR of all 16 bytes, one comparison at the end).
+6. The expiry, by the Worker's clock. Checked after the tag, so `expired` is only ever said to someone holding a token
+   that was real.
+7. Decryption; length and zero padding checked; `isValidShardName` (which refuses the directory's `_dir:` names).
+8. The shard's kind against `kind`.
+
+Steps 1 to 5 and 7 to 8 all answer `reason: "invalid"`. There is one other reason, `expired`. The caller of the API cannot
+tell a forged token from one of another purpose, and neither can whoever sent it. A counter per reason goes into the
+Worker's metrics. Ember's own logs and errors never hold a token, **but Cloudflare's do**: a deploy turns Workers Logs on,
+and it records each request's URL. So the docs say to keep a link's expiry short, and for a sensitive one to put the token
+in the URL's fragment, from which the page sends it in a `POST`.
+
+**Refused before any Durable Object request:** `verify` has no stub to call. The acceptance test counts requests (§7).
+
+### 2.4 Key and rotation
+
+- **Name.** `EMBER_TOKEN_SECRET`, generations `EMBER_TOKEN_SECRET_R<n>` (contracts.md "Key rotation"). `ember deploy`
+  generates it once when no generation is bound, as it does for `EMBER_STORAGE_SECRET`.
+- **`ember keys rotate --tokens`** adds the next generation. New tokens use it, live ones keep working.
+- **`--prune-old-generations --yes`** (with `--tokens`) deletes every generation below the previous one, and says that
+  links signed by them stop working, `"never"` ones included. Same flag and meaning as with `--auth-secret`.
+- **`--tokens --emergency --yes`**, for a leaked key: a new generation, and every other deleted. Every link already
+  sent stops working. Rarely needed, because of T1: with the key alone an attacker can make a request reach a shard,
+  where no row has that hash.
+- **During a rotation** a Worker isolate still on the older version can see a token of the newer one for some seconds and
+  answers `invalid`. File URLs have the same window today. It is counted apart (`generation ahead`), so it can be seen.
+- **A Worker rollback after `--emergency` brings the leaked key back**, since secrets belong to versions. The command and
+  the docs say so: rotate again after such a rollback.
+- **At least 32 bytes.** A token lets its holder guess the secret offline, so a shorter one, set by hand, is refused
+  like a missing one. The deploy generates 32 random bytes.
+- **No secret bound:** `mint` and `verify` throw `TokenSecretMissing`. Only with `EMBER_ENV = "local"` is there a fixed
+  development secret. File URLs warn and use the development secret instead; for tokens that would mean anyone could mint.
+- **Previews** have their own secret, so a production link does not open in a preview with copied data.
+
+### 2.5 `bind`
+
+OAuth's `state` must belong to the browser that started the flow. Otherwise an attacker starts it, stops before the
+callback, and sends the callback's URL to a victim, whose session gets linked to the attacker's account. A signature
+does not help: that token is real. So the app sets a random cookie, passes its value as `bind`, and passes the cookie
+again when verifying. The cookie is one per flow, `__Host-`, `Secure`, `HttpOnly` and `SameSite=Lax`. **`state` needs a
+row too**, as every token (T1): without one, a leaked key could forge it. The same option serves "only this user may
+open the link" (`bind: userId`). At most 256 bytes.
+
+### 2.6 One-time use, revocation and races
+
+The row holds `tokenHash`, indexed, and whatever makes it spent. One mutation reads and spends it:
+
+```ts
+const row = ctx.db.query("invites").withIndex("by_token_hash", (q) => q.eq("tokenHash", args.tokenHash)).unique();
+const expired = row && row.expiresAt !== null && row.expiresAt <= ctx.now;   // null: minted with "never"
+if (!row || expired || row.usedAt !== null) throw new InviteGone();
+ctx.db.patch(row._id, { usedAt: ctx.now, usedBy: args.userId });
+```
+
+- **Two requests at once.** A shard runs its mutations one at a time, so exactly one sees `usedAt === null`. Nothing more
+  is needed, and nothing weaker works: a check in the action followed by a mutation is a race.
+- **The answer is lost and the client retries.** The second call finds the row spent. An app that wants to answer "yes,
+  that was you" compares `usedBy`.
+- **The row checks the expiry too.** The token's own expiry is judged by the Worker's clock some time before the mutation.
+- **Revoking** is deleting or marking the row. Nothing has to be told to anyone.
+- **A restore brings spent tokens back.** After `ember restore` to a point before the use, the row is unspent again. The
+  expiry bounds it, which is one more reason to keep it short; the restore's documentation gets this line.
+- **Store the hash, not the token,** so that a dump of the table opens nothing. It is SHA-256 of the token's
+  characters; a salt would add nothing to a value with 128 random bits. The token does pass through the result of the
+  mutation that minted it, which the shard keeps for deduplication until it is acknowledged or expires, as upload
+  tickets do.
+- **Mail scanners open links.** A `GET` must not spend a token: show a page whose button sends a `POST`. The docs also say
+  to answer with `Referrer-Policy: no-referrer`.
+
+### 2.7 Development and tests
+
+- **`ember dev`:** works with no configuration (the development secret).
+- **`emberTest`:** `ctx.tokens` works in every function, by the harness's clock (`t.advance`); `t.tokens.verify(...)` and
+  `t.tokens.rotate()`.
+- **Vectors:** the format is pinned by fixed test vectors, checked in Node, Bun and workerd, so no refactor changes it.
+
+### 2.8 Cost
+
+One mint is two HMACs for a name of up to 30 bytes, plus one SHA-256, and `verify` runs the same code: one
+implementation is one format. In local workerd, on a laptop under load, `mint` took 55 µs, `verify` 59 µs, a forged
+token 28 µs and junk 2 µs (slice 1a). No row is written by Ember, and no request is made.
+
+## 3. Global indexes (slice 2)
+
+### 3.1 API
+
+```ts
+defineTable({ provider: v.string(), address: v.string(), /* … */ })
+  .index("by_provider_and_address", ["provider", "address"], { global: true });
+
+// in an HTTP action or an internal action
+const r = await ctx.directory.lookup("mailboxes.by_provider_and_address", ["google", address]);
+// { claimants: [{ shard, ids, more }], cursor: string | null, complete: boolean }
+```
+
+The option keeps the ordinary index in each shard and adds one entry in the directory per row. The name and the key are
+typed from the schema. A lookup takes **every** field of the index, by equality. A row in which any indexed field is
+missing has no entry (as with `sparse`): "which tenant has no address?" is not a routing question.
+
+**Refused at codegen, each with its reason:** encrypted fields and `_bi_*` columns of an `.e2ee()` table (a blind index is
+keyed per organization, so it cannot match across them); `.replicated()` and replica tables (every shard already has the
+row); more than 64 global indexes in an app.
+
+### 3.2 Where entries live
+
+**Index buckets** are N Durable Objects named `_dir:gidx:<b>`: the same class as the catalog's buckets, with the same
+N, as one more role. They are apart from the catalog's because lookups are the one load that strangers can drive, and
+those buckets gate new tenants. First contact needs no call to the root, since a lookup computes its bucket (#228's
+range reads will need the list), and neither kind of bucket can lose the other's data. The price is one role in
+`directory.ts` and N more names in sizes, metrics and refusals; an idle object costs only its storage.
+
+- **Every call carries the layout** (N and the incarnation) and is refused on a mismatch, as in the catalog. Stubs come
+  from a helper beside `dirStub`.
+- **The name decides the role.** An older runtime does not know it, and would boot the empty object as an app shard and
+  create the app's tables. Such an object takes its role back and drops them, **only if no table holds a row, a file or a
+  job**. Otherwise it refuses every call, and `ember index status` names it. No app shard can have the name (shard names
+  begin with a letter), but nothing is deleted on that assumption alone.
+- **`ember deploy --gradual`** is refused when the two versions differ in index-bucket support, as for the catalog's.
+
+**In an index bucket:**
+
+| Table | Row | Written |
+|---|---|---|
+| `_ember_gidx` | `(ix, dk, src, id)` primary key, `WITHOUT ROWID`; `ep` | once per change |
+| `_ember_gidx_sources` | `src` (`AUTOINCREMENT`, so a number never names a second tenant), `(shard, ix)` unique; `ep`, `nonce`, `ver`, `more` (with a partial index), `floor`, `build` | once per delivered batch |
+| `_ember_gidx_indexes` | `ix`, `index_id` unique; `inc` (random), `build`, `ready`, `check` | per build |
+
+**In the source shard:**
+
+| Table | Row | Written |
+|---|---|---|
+| `_ember_gidx_out` | `(b, index_id, key, id)` primary key, `WITHOUT ROWID`; `ver`, `at` | inserted with the change, deleted once delivered |
+| `_ember_gidx_lanes` | `(index_id, b)`; `ep`, `nonce`, `owed`, `attempts`, `next_at`, `last_error` | at first contact and on failures |
+| `_ember_gidx_state` | `index_id`; `epoch` (the engine's), `build`: the one the last finished resend covered, 0 = a resend is owed | per resend |
+| `_ember_gidx_job` | the one resend in progress: index, `epoch`, `build`, cursor; after a broken history, the buckets still to ask | during a resend |
+
+- A **lane** is one index of one shard in one bucket. Everything below is per lane.
+- **`index_id`**: 8 bytes of the SHA-256 of (component path, table, index name, fields, key mode, format of the key
+  encoding), each preceded by its length. Any isolate computes it. A rename or a change of fields is a new index.
+- **`b`**: `murmur3x86_32` over the route key's bytes (catalog.md §3: `fmt ‖ indexId ‖ 0x00 ‖ encodedKey`), mod N. It is
+  synchronous, so the mutation computes it, and it is not keyed: a key would not stop someone who repeats one address.
+- **`dk`**: `HMAC-SHA256(EMBER_DIRECTORY_SECRET, index_id ‖ encodedKey)`, truncated to 16 bytes. Computed **at
+  delivery**, with WebCrypto. In the mutation it would cost about 0.1 ms of JavaScript per row.
+- The outbox holds the key in clear. That is the tenant's own shard, which has the row itself.
+- **Every write of either side goes through the turn guard** (#493), since a memory kill can keep part of a transaction. A
+  shard found half saved waits for the operator, as today. An index bucket found half saved empties itself, which is the
+  loss of §3.6: its data can always be sent again.
+
+**Differences from catalog.md §3 and §3.1**, to be written there with slice 2: objects of their own, no occupancy group,
+the digest in the place of `encodedKey` for this key mode, the source as a number, and resends asked by build rather than
+by `EMBER_DIR_GEN`, which wakes no idle shard.
+
+### 3.3 From the commit to the bucket
+
+1. **In the mutation's transaction**, for every changed row whose key differs before and after, one outbox row for the
+   old key and one for the new: "this pair has to be looked at". A pair already waiting only gets its `ver` raised, so ten
+   edits are one delivery. An unrelated edit of the row writes nothing.
+2. **After the commit** the shard drains in the background, with the alarm as fallback. The alarm is set in the turn
+   that writes the pairs, when none is due within 30 s, and a boot that finds pairs waiting sets it. Up to 500 pairs
+   per batch, **one batch in flight per lane**, at least 200 ms between two batches of a lane, up to 8 lanes at once. A
+   lane that fails backs off alone, from 1 to 60 s. Nothing is ever parked: a batch cannot fail because of its data.
+3. **When a batch is sent**, in one synchronous step the shard reads its current version `v` and, for each pair, whether
+   the row has that key **now**. The batch says the lane's `(ep, nonce)`, `v`, `present` or `absent` per pair, and `more`:
+   the lane has other pairs waiting, or a resend of it is **owed or running**.
+4. **The bucket applies it in one transaction** if `ep` and `nonce` are exactly the source's and `v` is not below its
+   mark `ver`: it upserts the present pairs, deletes the absent ones and raises the mark. It stores `more`; at an equal
+   `v` only from true to false. Otherwise it changes nothing and answers `behind`, or `unknown` when it has no such
+   source.
+5. **On the ack** the shard deletes each outbox row whose `ver` is still at most `v`. A row changed meanwhile stays.
+
+**First contact: an opening.** Only an opening creates or renews a source, never a batch. The shard stores a random
+nonce and sends it with `was`, the source's nonce that it replaces (none at first). If `was` is right, the bucket sets
+the new nonce, `ep + 1` and a fresh mark. For a nonce it already has, it answers the same `ep`, and applies the batch
+below by the usual check. Otherwise it answers the nonce it holds, and the shard tries again with that one. So a
+repeated opening is harmless and a late one is refused. An opening carries the first batch, which makes first contact
+one call.
+
+**`floor`.** When a batch or an opening of epoch `ep` says `more: false`, the bucket sets `floor = ep`: the entries this
+source left from earlier epochs are void. A new tenant's first contact says so at once, since its outbox holds everything.
+
+**Why this is exact.** What a batch says is a function of the shard's state at `v`, and versions only grow in a lane.
+
+- *Delivered twice, or a crash before the ack is recorded:* the same or a newer state is applied again.
+- *An abandoned call lands late:* it carries a lower `v`, or an old nonce, and is refused. With an equal `v` it says the
+  same thing, and it cannot turn `more` back on.
+- *Two pages at the same version:* both apply, since equal is not below.
+- *A change during the delivery:* its `ver` is above `v`, so its row survives the ack.
+- *Many shards writing one key:* each owns its own entries and its own mark, so no order between them is needed.
+
+### 3.4 A key that moves, or that two shards claim
+
+- **Within a shard**, the old key and the new one may be in different buckets. For a moment a lookup can find the row
+  under both or under neither. **From one tenant to another** it is a delete in one shard and an insert in the other, with
+  the same moment.
+- **Two claims:** the lookup returns both, always. A tenant can type somebody else's address into its own row, so **a
+  claimant is a candidate, never proof.** The caller asks each shard, and the shard checks something the impostor does not
+  have: the `clientState` stored with the Graph subscription, an OAuth grant that works for the mailbox.
+- **A flood of false claims** must not hide the true one. The answer has **one claimant per shard**, with up to 5 ids and
+  `more`, so 5,000 rows of one tenant are one claimant; the shard's own index has the rest. A page looks at up to 100
+  shards. It can be empty and still have a `cursor` (the shards it looked at had only void entries). A handler that must
+  not miss one reads to the end, and passes the cursor to a scheduled action before Cloudflare's limit of 1,000 Durable
+  Object calls per invocation. The docs' example does.
+
+### 3.5 Lookup: authority, staleness, limits
+
+- **One request to one bucket.** No singleton, no root. The Worker computes the bucket and the digest, and sends the build
+  its version expects and a check value of its secret.
+- **A valid entry** has `ep` at or above its source's `floor`, and a source whose `build` is not below the index's
+  `ready`.
+- **`complete`** is true only if the index is `ready` for the build asked, the secret's check matches, and no source of
+  this index in this bucket has `more` set. It has to be true on **every** page read. A webhook handler that finds nothing
+  and reads `complete: false` answers 503, and the provider tries again.
+- **`[]` with `complete: true` means "not now", not "no such tenant":** a commit of the last seconds may still be on
+  its way. How late, per index, is in `ember index status`; a failing drain also shows in that shard's `inspect`. A
+  handler for which a lost event matters lets the provider retry, or runs the provider's own resync when the mailbox is
+  added.
+- **A bucket that shed a delivery says `complete: false`** for that index until 90 s after the last one: a shard tries
+  again within 60 s, and the refused batch may be the first news of a backlog. It is kept in memory; after a restart,
+  the next shed or the next batch tells it again.
+- **Authority.** The answer crosses tenants, so `ctx.directory` works in HTTP actions and internal actions. A public
+  `action()` gets `DirectoryForbidden`, also when a cron or the scheduler runs it, and has to call an internal action on
+  purpose. In a component the same rule holds, and it sees only its own tables' indexes.
+- **What a rule cannot check,** the docs say: verify the webhook's signature first where the provider signs; never return
+  the list; and give the same answer for no claimant, a false claimant and a failed proof.
+- **Load.** An index bucket counts lookups and deliveries apart: up to 400 lookups/s and 500 deliveries/s, openings
+  included, so neither takes the other's share. **A shed lookup is not retried**: it is `Unavailable`, and the isolate
+  answers the same for that bucket without a call until the bucket's `retry-after` has passed. A call that fails for
+  another reason is tried twice. Never an empty list. Someone who repeats one address can still exhaust the lookups of
+  1/N of the keys, not deliveries and not sign-ups. The numbers are starting values; slice 2b measures them.
+
+### 3.6 One rule for a broken history
+
+The engine already has a random `epoch` that changes whenever a shard's past stops describing its data: at the end of a
+restore, when an operator accepts a half-saved transaction, at every step of an import. §3.3 is exact only within one
+such history. So `_ember_gidx_state` names the epoch its lanes belong to, and there is one rule:
+
+> **A shard whose `epoch` is not the one in its state does this in one transaction: it forgets every lane and any
+> resend in progress, and its state takes the new epoch with `build = 0`, a resend owed, for every index.** Nothing
+> sent before counts.
+
+It is checked in the transaction that changes the epoch and at every boot, so a restore done by an older runtime is seen
+as well. Since the state takes the epoch at once, the rule runs once per broken history, and a restart goes on with the
+resend where it was.
+
+**The resend**, after a broken history, first asks **all N buckets, for all indexes, before the first page of any**:
+"if you know me, open a new epoch with `more: true`". All N, because the shard may have forgotten a bucket: a lane
+opened after the restore's bookmark is rolled back with everything else. A bucket that does not know the shard writes
+nothing and says so. For a new build, the shard opens again the lanes it holds. From then on `complete` is false in
+those buckets.
+
+It then goes over the table in pages of 500 rows from the alarm, in the same lanes and with the same versions as §3.3,
+opens other lanes when a row needs them, and ends each lane with `more: false`. Last, the state takes the build **the
+job started with**. A job is never widened: what is owed since it began still differs from the state when it ends, and
+starts the next job from the first row.
+
+| Event | What happens |
+|---|---|
+| `ember restore` of the shard | The rule. `restoreFinish` sends the openings before it answers; what fails is left to the alarm |
+| An operator accepted a half-saved transaction | The rule |
+| `ember import` | **No resend.** Each step writes its pairs to the outbox in its transaction, as a commit does, and takes a version, stored in the meta row the boot reads. The state and a running job that named the old epoch take the new one there too. A backlog above one batch says `more`, so the buckets are not complete while it drains |
+| An import by an older runtime | The rule, at the next boot of this one, since nothing carried the state over |
+| A bucket answers `behind`: the shard went back without a new epoch | The rule, as if the epoch had changed |
+| A bucket answers `unknown`: it lost its data, or was told to forget the shard | The lane is marked `owed` and is resent after any running job. After a loss `complete` is false, since the index is not `ready` there; the operator starts a rebuild (§3.7) for the idle shards |
+
+**A shard that lost writes the platform had confirmed**, with no new epoch, is noticed only if it delivers below its
+mark. If it has moved past the mark by then, an entry can be missing or stale. It takes a storage incident, since a batch
+leaves only after the state it describes is durable (Cloudflare's output gate). After one, run `ember index rebuild`.
+
+### 3.7 Builds: a new index, a removed one, a lost bucket
+
+`ember deploy` gives each global index a build number when the index was not in the version that was live, or when it
+cannot be sure (the cases `.due()` lists for its own walk, due-indexes.md §6.1). It is one number per index, it only goes
+up, and it travels with the version in the var `EMBER_GIDX`, so a shard learns it from its env, at no cost.
+
+1. **The shard** owes a resend while its state's build is below its env's. The migration that adds the index to a shard
+   writes its state row anew, whatever the shard had before: done if the table is empty, else owed.
+2. **The bucket stamps by itself.** `build` in `_ember_gidx_indexes` is the highest it has heard of, from a call or from
+   the walk, and every call it accepts gives the source that number, which only rises. A shard's env decides nothing: what
+   an accepted call says is true now, so an older version still in service, or a rollback, can never make an entry void.
+3. **The walk** first announces the build to each index bucket and takes back its `inc`. Then it calls every shard of the
+   catalog (`POST directory/arm`, 50/s), which wakes the idle ones and says when each is done, and at the end reads the
+   catalog again for new ones. Same code, record and resume as the `.due()` walk. A lossy catalog is walked and reported,
+   never marked ready.
+4. **`ready`**: once every shard is done, the CLI sends each bucket the build with its `inc`. A bucket that was emptied
+   since has another `inc` or none and refuses, and the CLI starts over with the next number, since the shards already
+   said they are done with this one. From `ready` on, the sources that did not call since the build began are void:
+   their shards have no rows for this bucket.
+5. A shard that cannot finish (a refused migration) keeps the index incomplete. The deploy names it. After reading the
+   list an operator can run `ember index ready <index> --accept-missing --yes`.
+
+**A version without the index** writes rows and tells nobody, so `ready` must not survive it. Before such a version
+takes any traffic, a gradual split included, the CLI withdraws `ready` in every bucket and changes its `inc`, so that a
+late `ready` is refused; the index needs a new build to be complete again. The CLI does not see a rollback made
+elsewhere (`wrangler rollback`, the Cloudflare dashboard). The next deploy detects one still in place and builds again.
+If it was also undone elsewhere, with no deploy in between, shards that slept since are missing while `complete` is
+true: **run `ember index rebuild` after any rollback made outside the CLI**, as with `ember due arm`.
+
+**Removal:** when the version without the index is alone in service, the deploy tells each bucket to drop it **up to
+build B**. That is a range delete in pages, and each page checks that the bucket has heard of no later build. A bucket
+never decides this from its env, where a rollback would look the same.
+
+**A lost bucket, or any doubt:** `ember index rebuild <index> --yes` starts a new build of the whole index. Like
+`reregister` (catalog.md §4.3), it deploys the running version again with the new var, which restarts every Durable
+Object.
+
+**While a build runs, `complete` is false in all N buckets**, and handlers answer 503 for keys they do not find: about
+33 minutes per 100,000 shards at 50/s. A changed secret counts as "cannot be sure" (due-indexes.md §6.1), so it starts
+one at the next deploy. The docs say so.
+
+### 3.8 Deletion and tenant erasure
+
+Deleting the rows deletes the entries, by the normal path, and that is how an app erases a tenant. The shard's name
+stays in the buckets it used, as it does in the catalog, until `forget`. For a shard that is simply abandoned, or to
+remove the name, `ember index forget <shard> --yes` makes each index bucket end the source's epoch by itself: `ep + 1`,
+a nonce nobody has, `floor = ep`, `more` off. Its entries are void at once. If the shard does write again, it is
+answered `behind` or `unknown`, and resends what it has. The sweep deletes the entries and then the source's row, which
+holds the tenant's name. The command waits for it and says when it ended.
+
+The sweep reads the bucket's entries in key order, 1,000 rows per alarm turn, and runs only when a floor or a build
+changed. An index by source would make it cheaper and double the cost of every write; this event is rare. Cloudflare keeps
+30 days of history of a Durable Object, which Ember cannot shorten, for buckets as for shards.
+
+### 3.9 Privacy and inspection
+
+- **A bucket holds** digests, shard names (as the catalog does) and document ids. Without the secret, nobody can test
+  whether an address is in it.
+- **An operator asks, and cannot browse:** `ember index lookup <index> '["google","a@b.example"]'` through the admin API.
+  The key goes in a `POST` body, never in a URL, an error, a `last_error` or the audit log, which records that a lookup
+  was made. In the dashboard it takes the admin role.
+- **`ember index status`** and the dashboard show per index: entries, build, completeness and which sources hold it back
+  and since when, lag, void entries left to sweep, and shards that are failing to deliver.
+- **`EMBER_DIRECTORY_SECRET`** is generated by the deploy and is not rotated by `ember keys rotate`: a new secret means
+  new digests. If it changes, its check value differs from the one stored with `ready`, so lookups say `complete: false`
+  until a rebuild. If it leaks **together with** a bucket's content, addresses can be guessed and tested; nothing can be
+  forged. Rotation is a follow-up.
+- **Without the secret**, a mutation does not fail: its pairs wait in the outbox, the shard logs it once, and lookups
+  throw `DirectorySecretMissing`.
+
+### 3.10 Cost
+
+*Expected* rows written, for one row with one global index:
+
+| Change | In the shard | In the buckets |
+|---|---|---|
+| Insert or delete, imports included | 2 (outbox row in and out) | 1 |
+| Update that changes the key | 4 | 2 |
+| Update that does not | 0 | 0 |
+| Per batch of up to 500 pairs | 0, plus at most one alarm per 30 s | 1 (the mark) |
+| First contact of a lane | 1 | 2 |
+| A restored shard | 1 per lane it uses, 1 per index | its entries again, and 2 to 3 per bucket that knew it |
+
+A lone insert is therefore 3 rows and one mark, and one request to a bucket. "One directory write per indexed write"
+(the issue's criterion) holds for entries; the mark is paid once per batch and cannot be avoided without losing exactness.
+A restored shard makes N calls (one per bucket, all its indexes in it), and a second one to each bucket that knew it.
+
+*Expected* size: about 85 to 100 bytes per entry and 110 per lane. 100M indexed rows are about 10 GB, or 300 MB in each of
+32 buckets, against the same 7 GB alert the catalog's buckets have.
+
+### 3.11 Development and tests
+
+`ember dev` creates bucketed state by default, so global indexes work there; a local state still in the `global` layout
+refuses them like any other environment. Its reload walks the local shards when a build changes.
+
+`emberTest` runs the same bucket and source code over its own SQLite (`packages/server/src/gidx.ts`, no Cloudflare
+API). By default a delivery follows each mutation. `t.directory.hold()` and `t.directory.deliver()` let a test see the
+lag, and `t.directory.failNext(n)` (which exists) also covers lookups.
+
+## 4. Invariants and the model
+
+1. A valid entry of source `s` was true of `s`'s committed state at some version not below any older delivered one.
+2. When `s` has delivered everything and nothing else is written, the valid entries of `s` are exactly its rows' keys.
+3. An acknowledged outbox row whose pair changed after the batch was read is never deleted.
+4. **If a lookup says `complete: true`, every row that has the key has a valid entry**, except: (a) a pair that waits
+   in an outbox whose backlog the bucket has not been told of; (b) a broken history whose openings are not yet
+   acknowledged; (c) what an operator accepted as missing or told the buckets to forget, a rollback made and undone
+   outside the CLI, and confirmed writes the platform lost (§3.6).
+5. No lookup and no delivery calls a singleton.
+6. No failure of a bucket delays or fails a mutation.
+7. With no further event but restarts, every resend that is owed ends, and `complete` becomes true.
+
+A small exhaustive model (`packages/runtime/test/gidx-model/`, a CI row, under a minute, split into jobs if it needs
+more) covers 1 to 4 and 7: two sources, two buckets, two indexes, one key that moves, with lost, duplicated and late
+calls and a crash at every step. Its events, besides mutations:
+
+- a restore, also to before the first contact with a bucket; an import step; writes lost without a new epoch, followed by
+  new commits up to and past the mark (past it, only what §3.6 promises);
+- a second reason to resend while one is running: another build, a lane, a restore; an import step while one is running;
+- a rollback to an older build, and shards at two builds at the same version; a version without
+  the index, through the CLI;
+- a bucket emptied at any point, between "done" and `ready` too; a late or paged `drop`; `forget` and then a write.
+
+It must catch these seeded bugs: `ack-ignores-ver`, `mark-strict` (equal refused), `no-mark`, `nonce-not-checked`,
+`late-opening-accepted`, `floor-before-last-page`, `late-more-reopens`, `page-outside-the-lane`,
+`ready-without-the-walk`, and the review's eight: `boot-drops-job`, `owed-says-done`, `stamp-from-env`,
+`complete-ignores-open-resend`, `ready-after-wipe`, `drop-without-build`, `job-widened-keeps-cursor`,
+`restore-known-buckets-only`.
+
+## 5. Crash tests
+
+In workerd, with an object killed at the step, each ending in invariant 2:
+
+- the shard after the commit and before the drain; after the bucket's apply and before the ack; after the ack;
+- the bucket in the middle of an apply (all or nothing), and between an opening and the first row;
+- the shard in the middle of a resend's page, and between the last page and the state's update;
+- a restore of the shard: to before the insert, to before the delete, of the undo, and **to a bookmark older than its
+  first contact with a bucket**, whose entries must become void;
+- a late duplicate of a batch after a newer one, after a new epoch, and after the bucket was emptied;
+- one bucket down for a minute: the others keep up, mutations do not notice, and it catches up;
+- a resend of many pages, restarted again and again: it ends;
+- an empty index bucket that an older runtime booted, and one that holds a row;
+- an import interrupted and left: what it wrote is found, and nothing waits for its end;
+- a half-saved transaction in a shard (accepted by the operator) and in an index bucket (it empties itself).
+
+## 6. Slices and measurements
+
+| Slice | Contents | Size (source + tests) |
+|---|---|---|
+| **1a** | `packages/server/src/tokens.ts`, `ctx.tokens`, runtime secret, `emberTest`, vectors | ≈ 500 + 600 |
+| **1b** | CLI: secret at deploy, `keys rotate --tokens`; docs; invitations in `examples/files-auth-jobs` | ≈ 250 + 350 |
+| **2a** | `gidx.ts` (source and bucket, pure), the model, schema option, types, codegen. Deploys refuse the option until 2c | ≈ 900 + 1,000 |
+| **2b** | Runtime: the index buckets' role, drain, admission, `ctx.directory`, restore, import, accept; crash tests; singleton guard rows | ≈ 1,000 + 1,300 |
+| **2c** | CLI: builds, walk, `ember index status, lookup, rebuild, ready, forget`; admin endpoints; dashboard | ≈ 900 + 700 |
+| **2d** | Docs, a webhook example, the Cloudflare run, the criteria one by one | ≈ 200 + 300 |
+
+1a and 1b do not depend on 2. The codemod's part (recognizing the nine patterns) belongs to #238 and comes after.
+
+**Measured:**
+
+| Number | Where | Bar |
+|---|---|---|
+| CPU of `mint` and `verify`; characters of a token | 1a, workerd | reported; `verify` of junk under 0.1 ms |
+| Durable Object requests for a refused token | 1a, workerd | 0 |
+| Rows written in the shard and the bucket, per case of §3.10 | 2b, workerd | the table |
+| Singleton calls of a lookup and of a delivery | 2b, singleton guard | 0 |
+| Deliveries admitted while lookups arrive at 2 to 10 times their limit | 2b, workerd | all, up to their own limit |
+| Cost added to a mutation, with and without a global index | 2b, local benchmark | reported |
+| Bytes per entry; rows per second of a resend | 2b, local | reported |
+| Commit to lookup, p50 and p99, at 100 and 5,000 indexed writes/s over many shards; lookup p50 and p99, also under a flood of one key; what the admission limits should be | 2d, Cloudflare | p99 under 1 s at 5,000/s (#228's target) |
+
+The Cloudflare run gets its plan, cost and pass criteria approved first, as every remote run.
+
+## 7. Acceptance criteria of the issue
+
+| Criterion | Shown by |
+|---|---|
+| A forged, expired or rotated-out token is refused in the Worker without a Durable Object request | 1a, counting stubs; also wrong purpose, wrong `bind`, wrong kind, each byte flipped, and every shorter length |
+| The 6 app-minted patterns route by the token alone; the 3 provider patterns through the directory | 1b and 2d, one test per pattern |
+| An entry appears after an insert, moves on an update, disappears on a delete; crash and resync tests match `.replicated()` | §4, §5 |
+| One directory write per indexed write, measured | 2b (§3.10) |
+
+## 8. What others may build on, and what stays out
+
+**#228 (global secondary indexes)** may rely on: the index buckets, state-based batches in lanes, the outbox, builds and
+the walk, `complete`, and the names `ctx.directory` and `{ global: … }`. `global: true` is its `"async"` with
+hashed keys. It has to add: clear and ordered keys, projected fields, range reads over all buckets, and `"sync"`, which
+means a claim before the commit.
+
+**#229 (mergeable aggregates)** may rely on the same transport. A shard's partial result for a group is state, so sending
+"my sum at version v is 41" in a lane is exact without counting deliveries. It must not send increments.
+
+**#225 (range-partitioned shards)** may rely on tokens: they carry the **logical** shard's name, so splitting a shard does
+not break a link. It may use a global index as a *hint* for foreign ids. It must **not** route correctness through one: an
+entry may arrive after the row. Its fallback needs either a registration before the commit, as the catalog's gate, or its
+`WrongRange` retry.
+
+**Out of scope:** unique keys across tenants (an app that needs one gives the key its own shard, `mailbox:<address>`,
+whose mutations are serialized); reactive lookups, and lookups in queries or mutations; ranges and prefixes; reading one's
+own write through the directory; tokens that carry data; routing a public function by its token argument, which would need
+the client to know the shard before it opens a socket. Embedded runtimes have no global indexes, since they have no
+bucketed catalog (catalog.md §3.1).
+
+**Found on the way:** the file-URL signature is compared with `===` (`packages/runtime/src/files.ts`), which is not
+constant time. Not known to be exploitable over a network; slice 1a adds the comparison helper and uses it there too.

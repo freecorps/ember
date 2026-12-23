@@ -8,6 +8,9 @@
 //       mutation item → job lib:runMutation: the work, its result and onComplete in one transaction (exactly once)
 //   settle ─ success / final failure / cancel: status, result, totals and the onComplete handle in that transaction,
 //       then pump again; a failure with attempts left keeps the slot and schedules the next attempt after a backoff.
+//   lib:jobFailed ─ a run job used up its scheduler attempts (errors, or kills by a limit): settles its item as a failed
+//       attempt. An onComplete that this, the tick or the pump sets off runs as a job of its own (lib:onComplete): one
+//       that always kills the shard then fails alone, not the job that settled the item.
 //   lib:tick (a mutation job, while the pool has work or retained results) ─ reclaims running items whose job is gone
 //       (finished without reporting, failed, vanished): the slot never leaks; deletes results past retentionMs.
 //
@@ -20,6 +23,7 @@ import {
   defineSchema,
   defineTable,
   EmberError,
+  jobFailedArgs,
   paginationOptsValidator,
   runActionAs,
   unsafeRef,
@@ -73,7 +77,7 @@ const schema = defineSchema({
       onComplete: v.optional(v.string()),
       context: v.optional(v.any()),
       key: v.optional(v.string()),
-      /** The job of the current attempt. */
+      /** The job of the current attempt; of a finished item, that of its onComplete when it has one of its own. */
       job: v.optional(v.string()),
       /** When the current attempt's job is due (a retry waits for its backoff). */
       attemptAt: v.optional(v.number()),
@@ -330,8 +334,12 @@ function gcAt(t: number, retentionMs: number): number {
 
 /** When the oldest retained result expires (on a GC boundary), or Infinity. */
 function nextGc(ctx: ReadCtx, set: Settings): number {
-  if (set.retentionMs <= 0) return Infinity;
   let next = Infinity;
+  if (set.retentionMs <= 0) {
+    // Nothing is retained: a finished item left waits for its onComplete's job, or lost it (`left`).
+    for (const s of FINISHED) if (ctx.db.query("work").withIndex("by_finished", (q) => q.eq("status", s)).first()) next = ctx.now + set.reclaimIntervalMs;
+    return next;
+  }
   for (const s of FINISHED) {
     const oldest = ctx.db.query("work").withIndex("by_finished", (q) => q.eq("status", s)).first();
     if (oldest?.finishedAt !== undefined) next = Math.min(next, gcAt(oldest.finishedAt + set.retentionMs + 1, set.retentionMs));
@@ -388,14 +396,16 @@ function startItem(ctx: Ctx, w: Work, set: Settings) {
   ensureTick(ctx, ctx.now + set.reclaimIntervalMs);
 }
 
+/** How `finish` runs the item's onComplete: in this transaction, or in a job of its own (`later`). */
+type Callback = "here" | "later";
+
 /** Starts queued items while there is room (a canceled-by-cancelAll head is finished instead). */
 function pump(ctx: Ctx) {
   batched(ctx, () => pumpBuffered(ctx));
 }
 
 function pumpBuffered(ctx: Ctx) {
-  // As many heads as there are free slots, in one read; starting one changes nothing the next depends on. A canceled
-  // head's onComplete may enqueue (and pump) or change the settings: everything is read again after one.
+  // As many heads as there are free slots, in one read; starting or canceling one changes nothing the next depends on.
   for (let budget = PUMP_BUDGET; budget > 0; ) {
     const p = pool(ctx);
     const set = settingsOf(ctx, p);
@@ -406,9 +416,8 @@ function pumpBuffered(ctx: Ctx) {
     for (const head of heads) {
       budget--;
       if (head.seq < p.cancelBefore) {
-        finish(ctx, head, { kind: "canceled" });
-        // Without onComplete nothing the rest of the heads depend on changed (it took no slot).
-        if (head.onComplete) break;
+        // Another item's transaction, maybe: that one must not end with this one's onComplete.
+        finish(ctx, head, { kind: "canceled" }, {}, "later");
         continue;
       }
       startItem(ctx, head, set);
@@ -416,16 +425,17 @@ function pumpBuffered(ctx: Ctx) {
   }
 }
 
-/** The item is done: status, result, totals and onComplete in this transaction. Does not pump. */
-function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Partial<Work> = {}) {
+/** The item is done: status, result, totals and onComplete (`Callback`) in this transaction. Does not pump. */
+function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Partial<Work> = {}, how: Callback = "here") {
   bump(ctx, result.kind === "success" ? "succeeded" : result.kind === "failed" ? "failed" : "canceled");
   // Without onComplete nothing reads the finished row before it goes: with no retention it is deleted unpatched.
   if (!w.onComplete && settingsOf(ctx, pool(ctx)).retentionMs === 0) {
     ctx.db.delete(w._id);
     return;
   }
-  ctx.db.patch(w._id, { ...extra, status: result.kind, result, finishedAt: ctx.now, job: undefined, attemptAt: undefined, cancelRequested: undefined });
-  if (w.onComplete) {
+  const job = w.onComplete && how === "later" ? ctx.scheduler.runAfter(0, "lib:onComplete", { fn: w.onComplete, id: w._id, context: w.context ?? null, result }) : undefined;
+  ctx.db.patch(w._id, { ...extra, status: result.kind, result, finishedAt: ctx.now, job, attemptAt: undefined, cancelRequested: undefined });
+  if (w.onComplete && job === undefined) {
     const onComplete = w.onComplete;
     // In a savepoint: a failing callback is undone and recorded; the item stays finished and its slot is freed.
     unbuffered(ctx, () => {
@@ -438,7 +448,11 @@ function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Partial<Work> = {}
     });
   }
   const set = settingsOf(ctx, pool(ctx));
-  if (set.retentionMs === 0) ctx.db.delete(w._id);
+  // An onComplete still to run finds its item: `callbackOver` deletes it, or the tick if that job never gets there.
+  if (set.retentionMs === 0) {
+    if (job === undefined) ctx.db.delete(w._id);
+    else ensureTick(ctx, ctx.now + set.reclaimIntervalMs);
+  }
   // The tick armed while items ran stays, even when the pool goes idle: moving it to the GC of the oldest result here
   // cancelled one job and scheduled another on every burst's end (and the next start moved it back). The reclaim tick
   // finds nothing running and moves itself to the GC (`lib:tick`), once. It is brought sooner when this result's GC
@@ -454,20 +468,20 @@ function backoff(ctx: Ctx, r: RetryBehavior, failures: number) {
 }
 
 /** The outcome of the running attempt of `w` (already fenced). Pumps. */
-function settle(ctx: Ctx, w: Work, o: RunOutcome) {
-  batched(ctx, () => settleBuffered(ctx, w, o));
+function settle(ctx: Ctx, w: Work, o: RunOutcome, how: Callback = "here") {
+  batched(ctx, () => settleBuffered(ctx, w, o, how));
 }
 
-function settleBuffered(ctx: Ctx, w: Work, o: RunOutcome) {
-  if (w.cancelRequested || "canceled" in o) finish(ctx, w, { kind: "canceled" });
-  else if (o.ok) finish(ctx, w, { kind: "success", returnValue: o.value ?? null });
+function settleBuffered(ctx: Ctx, w: Work, o: RunOutcome, how: Callback) {
+  if (w.cancelRequested || "canceled" in o) finish(ctx, w, { kind: "canceled" }, {}, how);
+  else if (o.ok) finish(ctx, w, { kind: "success", returnValue: o.value ?? null }, {}, how);
   else if (w.retry && w.attempts < w.retry.maxAttempts) {
     const at = ctx.now + backoff(ctx, w.retry, w.attempts);
     const attempt = w.attempts + 1;
     const job = ctx.scheduler.runAt(at, w.kind === "action" ? "lib:run" : "lib:runMutation", { id: w._id, attempt });
     ctx.db.patch(w._id, { attempts: attempt, job, attemptAt: at, lastError: o.error });
     bump(ctx, "retries");
-  } else finish(ctx, w, { kind: "failed", error: o.error }, { lastError: o.error });
+  } else finish(ctx, w, { kind: "failed", error: o.error }, { lastError: o.error }, how);
   pump(ctx);
 }
 
@@ -502,12 +516,12 @@ function fencedRef(ctx: ReadCtx, r: RunRef): Work | null {
   return null;
 }
 
-function cancelItem(ctx: Ctx, id: WId): boolean {
+function cancelItem(ctx: Ctx, id: WId, how: Callback = "here"): boolean {
   // Fresh: an earlier cancel's onComplete may have changed this item.
   const w = ctx.db.get(id);
   if (!w) return false;
   if (w.status === "pending") {
-    finish(ctx, w, { kind: "canceled" });
+    finish(ctx, w, { kind: "canceled" }, {}, how);
     return true;
   }
   if (w.status !== "running") return false;
@@ -520,21 +534,21 @@ function cancelItem(ctx: Ctx, id: WId): boolean {
   }
   // Not started (or waiting for a retry): the job is cancelled; a run that starts anyway finds the item finished.
   if (w.job) ctx.scheduler.cancel(w.job);
-  finish(ctx, w, { kind: "canceled" });
+  finish(ctx, w, { kind: "canceled" }, {}, how);
   return true;
 }
 
 /** Cancels up to CANCEL_PAGE items enqueued before `before`; continues in a job when there may be more. */
-function cancelPage(ctx: Ctx, before: number): number {
-  return batched(ctx, () => cancelPageBuffered(ctx, before));
+function cancelPage(ctx: Ctx, before: number, how: Callback = "here"): number {
+  return batched(ctx, () => cancelPageBuffered(ctx, before, how));
 }
 
-function cancelPageBuffered(ctx: Ctx, before: number): number {
+function cancelPageBuffered(ctx: Ctx, before: number, how: Callback): number {
   let n = 0;
   for (const s of ["running", "pending"] as const) {
     for (const w of ctx.db.query("work").withIndex("by_queue", (q) => q.eq("status", s)).take(CANCEL_PAGE * 2)) {
       if (n >= CANCEL_PAGE) break;
-      if (w.seq < before && !w.cancelRequested && cancelItem(ctx, w._id)) n++;
+      if (w.seq < before && !w.cancelRequested && cancelItem(ctx, w._id, how)) n++;
     }
   }
   if (n >= CANCEL_PAGE) ctx.scheduler.runAfter(0, "lib:cancelAllNext", { before });
@@ -600,7 +614,8 @@ export const functions = {
               continue;
             }
             const same = byKey(ctx, it.key);
-            if (same) {
+            if (same && set.retentionMs === 0 && left(ctx, same)) ctx.db.delete(same._id);
+            else if (same) {
               ids.push(same._id);
               continue;
             }
@@ -766,22 +781,26 @@ export const functions = {
 
     // ------------------------------------------------------------------------------------------- internal
 
-    cancelAllNext: internalMutation({ args: { before: v.number() }, handler: (ctx, { before }) => void cancelPage(ctx, before) }),
+    cancelAllNext: internalMutation({ args: { before: v.number() }, handler: (ctx, { before }) => void cancelPage(ctx, before, "later") }),
 
     load: internalQuery({
       args: runRefArgs,
       handler: (ctx, ref) => {
         const w = fencedRef(ctx, ref);
-        return w ? { id: w._id, fn: w.fn, args: w.args, cancel: w.cancelRequested === true } : null;
+        return w ? { id: w._id, fn: w.fn, args: w.args, cancel: w.cancelRequested === true, again: !!w.job && ctx.scheduler.get(w.job)?.lastError !== undefined } : null;
       },
     }),
 
-    /** Runs attempt `attempt` of an action item, then reports (at least once: a lease that runs out runs it again). */
+    /**
+     * Runs attempt `attempt` of an action item, then reports (at least once: a lease that runs out runs it again). An
+     * onComplete that kills the shard takes the report back with it, so once a report failed, or an earlier run of this
+     * job was lost (`again`), the item is reported with its onComplete in a job of its own.
+     */
     run: internalAction({
       args: runRefArgs,
       leaseMs: RUN_LEASE_MS,
       handler: async (ctx, ref) => {
-        const w = (await ctx.runQuery(unsafeRef<"query">("lib:load"), ref)) as { id: WId; fn: string; args: Record<string, unknown>; cancel: boolean } | null;
+        const w = (await ctx.runQuery(unsafeRef<"query">("lib:load"), ref)) as { id: WId; fn: string; args: Record<string, unknown>; cancel: boolean; again: boolean } | null;
         if (!w) return;
         const { id } = w;
         const { attempt } = ref;
@@ -795,16 +814,23 @@ export const functions = {
             outcome = { ok: false, error: message(e) };
           }
         }
-        // If this report fails, the job fails and the scheduler runs it again (the work runs again: at least once).
-        await ctx.runMutation(unsafeRef<"mutation">("lib:complete"), { id, attempt, outcome });
+        const report = (apart: boolean) => ctx.runMutation(unsafeRef<"mutation">("lib:complete"), { id, attempt, outcome, ...(apart ? { apart } : {}) });
+        try {
+          return void (await report(w.again));
+        } catch (e) {
+          console.warn(`workpool: the report of ${id} failed: ${message(e)}; reporting it apart from its onComplete`);
+        }
+        // Fenced by the attempt: nothing to do if the first one committed and only its answer was lost. If this one
+        // fails too, the job fails and the scheduler runs it again (the work runs again: at least once).
+        await report(true);
       },
     }),
 
     complete: internalMutation({
-      args: { id: v.id("work"), attempt: v.number(), outcome: v.any() },
-      handler: (ctx, { id, attempt, outcome }) => {
+      args: { id: v.id("work"), attempt: v.number(), outcome: v.any(), apart: v.optional(v.boolean()) },
+      handler: (ctx, { id, attempt, outcome, apart }) => {
         const w = fenced(ctx, id, attempt);
-        if (w) settle(ctx, w, outcome as RunOutcome);
+        if (w) settle(ctx, w, outcome as RunOutcome, apart ? "later" : "here");
       },
     }),
 
@@ -825,6 +851,36 @@ export const functions = {
       },
     }),
 
+    /** An onComplete in a job of its own (`Callback`). If it throws, its writes are undone and the item records it. */
+    onComplete: internalMutation({
+      args: { fn: v.string(), id: v.id("work"), context: v.any(), result: v.any() },
+      handler: (ctx, { fn, id, context, result }) => {
+        let error: string | undefined;
+        try {
+          ctx.runMutation(unsafeRef<"mutation">(fn), { workId: id, context, result });
+        } catch (e) {
+          error = message(e);
+        }
+        callbackOver(ctx, id, error);
+      },
+    }),
+
+    /** One of this component's jobs failed for good (`defineComponent({ jobFailed })`). */
+    jobFailed: internalMutation({
+      args: jobFailedArgs,
+      handler: (ctx, { jobId, fn, args, error }) => {
+        // A notice too big for a row comes without the arguments: a lost run is the tick's.
+        if (!args) return console.error(`workpool ${ctx.component.name}: job ${jobId} (${fn}) failed: ${error}`);
+        if (fn === "lib:run" || fn === "lib:runMutation") {
+          const w = fencedRef(ctx, args as RunRef);
+          if (w) settle(ctx, w, { ok: false, error }, "later");
+        } else if (fn === "lib:onComplete") callbackOver(ctx, (args as { id: WId }).id, error);
+        // At the tick's pace, so that one that always fails does not keep the shard busy.
+        else if (fn === "lib:cancelAllNext") ctx.scheduler.runAfter(settingsOf(ctx, readPool(ctx)).reclaimIntervalMs, "lib:cancelAllNext", args as { before: number });
+        else if (fn === "lib:tick") ensureTick(ctx, ctx.now + settingsOf(ctx, readPool(ctx)).reclaimIntervalMs);
+      },
+    }),
+
     /** Reclaims lost slots, deletes expired results, pumps, and schedules the next tick while there is work. */
     tick: internalMutation({
       args: {},
@@ -832,6 +888,21 @@ export const functions = {
     }),
   },
 };
+
+/** The end of an item's `lib:onComplete` job: the item records its error, and goes now when the pool keeps none. */
+function callbackOver(ctx: Ctx, id: WId, error?: string) {
+  if (error !== undefined) console.error(`workpool ${ctx.component.name}: onComplete of ${id} failed: ${error}`);
+  if (!ctx.db.get(id)) return; // past its retention
+  if (settingsOf(ctx, readPool(ctx)).retentionMs === 0) ctx.db.delete(id);
+  else if (error !== undefined) ctx.db.patch(id, { onCompleteError: error });
+}
+
+/** A finished item whose onComplete's job is over (or was never needed): with no retention, nothing else deletes it. */
+function left(ctx: ReadCtx, w: Work): boolean {
+  if (w.status === "pending" || w.status === "running") return false;
+  const state = w.job ? ctx.scheduler.get(w.job)?.state.kind : undefined;
+  return state !== "pending" && state !== "inProgress";
+}
 
 /** `lib:tick`: reclaims lost slots, deletes expired results, pumps, and schedules the next tick while there is work. */
 function tickBuffered(ctx: Ctx) {
@@ -849,19 +920,16 @@ function tickBuffered(ctx: Ctx) {
     console.warn(`workpool ${ctx.component.name}: reclaiming ${w._id} (attempt ${w.attempts}): ${lost}`);
     bump(ctx, "reclaimed");
     const fresh = ctx.db.get(w._id);
-    if (fresh && fresh.status === "running") settle(ctx, fresh, { ok: false, error: `lost: ${lost}` });
+    if (fresh && fresh.status === "running") settle(ctx, fresh, { ok: false, error: `lost: ${lost}` }, "later");
   }
   set = settingsOf(ctx, pool(ctx));
-  let more = false;
-  if (set.retentionMs > 0) {
-    let left = GC_BATCH;
-    for (const s of FINISHED) {
-      const old = ctx.db.query("work").withIndex("by_finished", (q) => q.eq("status", s).lt("finishedAt", ctx.now - set.retentionMs)).take(left);
-      for (const w of old) ctx.db.delete(w._id);
-      left -= old.length;
-    }
-    more = left <= 0;
+  let budget = GC_BATCH;
+  for (const s of FINISHED) {
+    const old = ctx.db.query("work").withIndex("by_finished", (q) => (set.retentionMs > 0 ? q.eq("status", s).lt("finishedAt", ctx.now - set.retentionMs) : q.eq("status", s))).take(budget);
+    for (const w of old) if (set.retentionMs > 0 || left(ctx, w)) ctx.db.delete(w._id);
+    budget -= old.length;
   }
+  const more = budget <= 0;
   pump(ctx);
   set = settingsOf(ctx, pool(ctx));
   // Next: soon while items run (reclaim) or a GC batch was full; else when the oldest retained result expires.
@@ -899,6 +967,7 @@ export const workpool = defineComponent({
   schema,
   functions,
   config: installConfigValidator,
+  jobFailed: "lib:jobFailed",
   // The pool's screen in the Ember Dashboard (contracts.md "Declarative screens"): per shard, like its tables.
   dashboard: {
     label: "Work pool",

@@ -6,7 +6,8 @@
 // stopped, and accepting again ends the same.
 
 import { AUTH_COMMANDS_DDL, DUE_DDL, EmberError, FILES_DDL, forgetReplicas, rebuildDerived, type IndexKind, type RebuildReport, type SqlDriver } from "@freecorps/ember-server";
-import { INBOX_DDL } from "./auth-inbox.ts";
+import { BOOKMARK_MARKS_DDL, INBOX_DDL, SKIPS_DDL } from "./auth-inbox.ts";
+import { SESSION_INBOX_DDL } from "./auth-session-inbox.ts";
 import { BROADCAST_DDL } from "./replicated.ts";
 import { PUBLISH_DDL } from "./replicated-publish.ts";
 
@@ -87,7 +88,9 @@ export function acceptHalfSaved(host: AcceptHost, accepted: PartialWriteAccepted
  * Tables that a transaction makes when they are first needed, several at once. The code that uses them looks for one and
  * takes the rest for granted, so what a cut left of a group is made whole here.
  */
-const GROUPS: ReadonlyArray<readonly string[]> = [INBOX_DDL, AUTH_COMMANDS_DDL, DUE_DDL, BROADCAST_DDL, PUBLISH_DDL];
+const GROUPS: ReadonlyArray<readonly string[]> = [INBOX_DDL, SESSION_INBOX_DDL, AUTH_COMMANDS_DDL, DUE_DDL, BROADCAST_DDL, PUBLISH_DDL];
+/** In two groups, so neither tells which one a cut left. */
+const SHARED: ReadonlySet<string> = new Set([BOOKMARK_MARKS_DDL, SKIPS_DDL]);
 const tableOf = (ddl: string): string | undefined => /^CREATE TABLE IF NOT EXISTS "?(\w+)/.exec(ddl)?.[1];
 
 function completeTables(host: AcceptHost): void {
@@ -103,7 +106,7 @@ function completeTables(host: AcceptHost): void {
   driver.exec(host.runtimeDdl);
   for (const s of FILES_DDL) driver.exec(s);
   for (const group of GROUPS) {
-    if (group.some((s) => have.has(tableOf(s) ?? ""))) for (const s of group) driver.exec(s);
+    if (group.some((s) => !SHARED.has(s) && have.has(tableOf(s) ?? ""))) for (const s of group) driver.exec(s);
   }
   // A rotation drops the previous generation before it makes the next one.
   const n = Number(host.getMeta("dedup_gen") ?? "0");
