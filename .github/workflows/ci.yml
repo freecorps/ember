@@ -235,7 +235,7 @@ jobs:
           retention-days: 14
 
   test_cli:
-    name: test (cli ${{ matrix.shard }}/5)
+    name: test (cli ${{ matrix.shard }}/7)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_cli != 'false' }}
     runs-on: ubuntu-latest
@@ -243,11 +243,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/5
+      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/7
 
   test_auth:
     name: test (${{ matrix.name }})
