@@ -167,8 +167,9 @@ export class FileRewriter {
     /** What is written for a statement, without comments: nothing for one that is removed. */
     const written = (st: ts.Statement): string => {
       const [start, end] = [st.getStart(this.sf), st.end];
-      const over = all().find((e) => !e.parts && e.end > e.start && e.start <= start && e.end >= end);
-      return (over ? over.text : this.e.renderWith(start, end, own?.list ?? [])).replace(/^(\s|\/\/.*(\n|$)|\/\*[^]*?\*\/)+/, "").trimEnd();
+      // (Also by a rearrange that keeps none of the code there: one that takes a statement out has the space after it too.)
+      const over = all().find((e) => e.end > e.start && e.start <= start && e.end >= end && (e.parts ?? []).every((p) => typeof p === "string"));
+      return (over ? (over.parts?.join("") ?? over.text) : this.e.renderWith(start, end, own?.list ?? [])).replace(/^(\s|\/\/.*(\n|$)|\/\*[^]*?\*\/)+/, "").trimEnd();
     };
     const visit = (n: ts.Node): void => {
       const list = ts.isBlock(n) || ts.isSourceFile(n) || ts.isCaseOrDefaultClause(n) || ts.isModuleBlock(n) ? n.statements : undefined;

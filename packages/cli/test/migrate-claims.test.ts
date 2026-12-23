@@ -56,7 +56,7 @@ const READS: Record<string, [string, string?, RegExp?]> = {
   givenIn: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; const all = [who]; all[0].email = "desk@library.test"; return who.email;`, "", /who\.email/],
   spreadToo: [`const who: any = await ctx.auth.getUserIdentity(); if (!who) return "denied"; const { ...rest } = who; return [who.email, !!rest];`, "", /who\.email/],
   returnedToo: [`const who: any = await meOf(ctx); if (!who) return "denied"; who.email = "desk@library.test"; return who.email;`, `const meOf = async (ctx: QueryCtx) => { const me = await ctx.auth.getUserIdentity(); return me; };`, /who\.email/],
-  returnedAside: [`const who: any = await itself(ctx); return [who?.email ?? null, [ctx].map(itself).length];`, `const itself = async (ctx: QueryCtx) => await ctx.auth.getUserIdentity();`, /who\?\.email/],
+  returnedAside: [`const who: any = await itself(ctx); const all = await Promise.all([ctx].map(itself)); return [who?.email ?? null, all.length];`, `const itself = async (ctx: QueryCtx) => await ctx.auth.getUserIdentity();`, /who\?\.email/],
 
   // The global `console` only reads it. One of the app's own is a function like any other.
   logged: [`const who = await ctx.auth.getUserIdentity(); console.assert(!who || !!who.subject, "nobody", who); if (!who) return "denied"; return [who.email, who.name ?? null];`],

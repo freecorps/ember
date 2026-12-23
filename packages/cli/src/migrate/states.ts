@@ -25,7 +25,7 @@ import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, typ
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { Packaged } from "./packaged.ts";
 import { readsOutside, strayUse } from "./trigger-writes.ts";
-import { constantOf, freshName, isAssigned, isTopLevel, madeWith, onlyDecl, outer, readFn, triggerFns, triggerReads, usesOf, writtenBy } from "./builders.ts";
+import { constantOf, freshName, isAssigned, isTopLevel, madeWith, onlyDecl, outer, readFn, triggerFns, triggerReads, usedApart, usesOf, writtenBy } from "./builders.ts";
 
 export interface State {
   key: string;
@@ -43,8 +43,8 @@ export interface BuilderStates {
   states: State[];
   /** What the builder does not do any more: nothing in it is read, and it is taken out where the builder stays. */
   gone: ReadonlySet<ts.Node>;
-  /** The functions that flush, which parameter of each is `ctx`, and whether that `ctx` fires triggers in Convex. */
-  flushes: Array<{ fn: FnNode; at: number; fires: boolean }>;
+  /** The functions that flush, which parameter of each is `ctx`, and the `Triggers` whose triggers that `ctx` fires in Convex. */
+  flushes: Array<{ fn: FnNode; at: number; fires: ts.VariableDeclaration | false }>;
   /** Nothing else is left of the builder. */
   whole: boolean;
 }
@@ -64,8 +64,9 @@ const WHY = {
   check: (what: string) => `in \`onSuccess\`, \`${what}\` is a check that cannot be kept in the flush of one value: it must come after that flush, ask only about that value (a comparison with a literal, or a function that returns one), not hold for a value that nothing used, and \`throw new Error("…")\``,
   reads: (what: string, field: string) => `\`${what}\` reads ${field} of its \`ctx\`, which Convex does not give it and a builder may: a flush has the \`ctx\` of every mutation`,
   use: (what: string, where: string) => `\`${what}\` (${where}) uses a \`ctx\` that has it in a way that is neither a read that can be rewritten, nor another member's name, nor an argument of functions that are followed`,
-  packaged: (what: string, where: string) => `\`${what}\` (${where}) gives a \`ctx\` that has it to a package that may run a function of the app with it, or give it back: write what the app gives that package in place, or give it a type of plain data (no \`any\`, no \`unknown\`, no callback)`,
+  packaged: (what: string, where: string) => `\`${what}\` (${where}) gives a \`ctx\` that has it to a package that may run a function of the app with it, or give it back: write each thing that the app gives that package in place, or in a constant that nothing else uses: a text or a number, or a literal of them. No type is enough (a \`{ name: string }\` may have a callback too)`,
   hidden: "not every function built with it can be seen",
+  apart: (what: string, where: string) => `\`${what}\` (${where}) uses the function that makes it for something else than the \`input\` of a builder: what calls it by itself is given a \`ctx\` of its own, and says itself whether \`onSuccess\` runs`,
   twice: (key: string) => `\`onSuccess\` flushes \`${key}\` more than once`,
   shape: "`input` does not return one object literal, with what it keeps in the literal given to `wrapDB`",
   several: (key: string) => `another builder adds \`${key}\` too: make both from one \`{ args, input }\``,
@@ -699,13 +700,13 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   }
   // In Convex a value that a flush fills again, itself or through a trigger, stays there: in Ember its own is written out as
   // well, and with one flushed before the mutation fails (`TxnStateFlushed`), also where a check after it would let it through.
-  const regs = a.triggerRegistrations.filter((r) => registry && r.registry.declarations?.includes(registry));
+  // (In Ember a write runs the triggers of every `Triggers`.)
   for (const [i, f] of m.order.entries()) {
     const before = new Set(m.order.slice(0, i + 1).map((x) => x.key));
     const run = new Set<FnNode>();
     const fire = (from: FnNode, at: number): void => {
       const tables = writtenBy(a, from, at);
-      for (const r of regs) if (r.fn && !run.has(r.fn) && (tables.has(r.table) || tables.has(undefined))) {
+      for (const r of a.triggerRegistrations) if (r.fn && !run.has(r.fn) && (tables.has(r.table) || tables.has(undefined))) {
         run.add(r.fn);
         fire(r.fn, 0);
       }
@@ -726,7 +727,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   }
   const left = given.properties.filter((p) => !m.gone.has(p));
   const whole = isEmpty && left.every((p) => ts.isSpreadAssignment(p) && a.symbolOf(skipOuter(p.expression)) === (paramsOf(fn)[0] && a.checker.getSymbolAtLocation(paramsOf(fn)[0]!.name))) && isOnly(fn, m.gone, answer!);
-  return { states, gone: m.gone, flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires })), whole };
+  return { states, gone: m.gone, flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires && registry! })), whole };
 }
 /** Whether `input` does nothing but make them and answer. */
 function isOnly(fn: FnNode, gone: ReadonlySet<ts.Node>, answer: ts.Expression): boolean {
@@ -764,6 +765,8 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
       for (const x of r.reads) reads.add(x);
       s.name = nameFor(a, s);
     }
+    const apart = out === all ? usedApart(a, fn) : undefined;
+    if (apart) out = { why: WHY.apart(norm(outer(apart).parent, 60), a.where(apart)) };
     const made = out === all ? madeWith(a, fn) : undefined;
     const stray = made && strayUse(a, fn, all, reads, made);
     if (stray) out = { why: (Packaged.isCall(a, stray) ? WHY.packaged : WHY.use)(norm(stray, 60), a.where(stray)) };
