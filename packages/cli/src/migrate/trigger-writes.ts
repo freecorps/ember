@@ -188,7 +188,7 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
         if (d) extended!.add(d);
         ts.forEachChild(n, visit);
       };
-      for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+      a.eachFile(visit);
     }
     return extended.has(c);
   };
@@ -324,7 +324,7 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
     };
     n.arguments.forEach((x, i) => void (ts.isSpreadElement(x) || find(x, i, [])));
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  a.eachFile(visit);
   a.followed = before;
   return [...out];
 }

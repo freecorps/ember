@@ -3,6 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import type ts from "typescript";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { codegen } from "../src/codegen/index.ts";
 import { loadProject } from "../src/config.ts";
@@ -161,6 +162,54 @@ describe("a file that the codemod throws on", () => {
     for (const r of [early, analysis]) expect([r.outputs, r.findings, r.errors, r.sync, r.files]).toEqual([late.outputs, late.findings, late.errors, late.sync, late.files]);
   });
 
+  it("is known in every loop over files and functions: one that throws in any of them names it", () => {
+    const files = {
+      "access.ts": `${ACCESS}import { Triggers } from "convex-helpers/server/triggers";
+import { customCtx, customMutation, customQuery } from "convex-helpers/server/customFunctions";
+import type { DataModel } from "./_generated/dataModel";
+const triggers = new Triggers<DataModel>();
+triggers.register("notes", async (ctx, change) => { await ctx.db.insert("log", { by: change.id }); });
+export const write = customMutation(mutation, customCtx(triggers.wrapDB));
+export const read = customQuery(query, { args: {}, input: async (ctx) => ({ ctx: { user: await requireUser(ctx) }, args: {} }) });
+`,
+      "notes.ts": `${SERVER}import { read, write } from "./access";
+export const list = read({ args: {}, handler: async (ctx) => (await ctx.db.query("notes").collect()).filter((n) => n.body !== ctx.user) });
+export const add = write({ args: { body: v.string() }, handler: async (ctx, a) => { await ctx.db.insert("notes", { body: a.body }); } });
+`,
+      "plain.ts": PLAIN,
+    };
+    failing(["access.ts"], "before");
+    const out = convert(files);
+    fails.clear();
+    const real = Analysis.prototype.each;
+    let calls = 0;
+    /** The call of `each` that throws at what is in access.ts. */
+    let at = -1;
+    let hit = false;
+    vi.spyOn(Analysis.prototype, "each").mockImplementation(function (this: Analysis, all, where, run) {
+      const mine = calls++ === at;
+      real.call(this, all, where as (x: unknown) => ts.Node, (x) => {
+        if (mine && where(x as never).getSourceFile().fileName.endsWith("/access.ts")) {
+          hit = true;
+          throw new RangeError("Maximum call\nstack `size` exceeded");
+        }
+        run(x as never);
+      });
+    });
+    expect(convert(files).notConverted).toEqual([]);
+    const loops = calls;
+    let threw = 0;
+    for (let i = 0; i < loops; i++) {
+      [calls, at, hit] = [0, i, false];
+      const r = convert(files);
+      if (hit) threw++;
+      else expect(r.notConverted).toEqual([]);
+      if (hit) expect([r.notConverted, r.outputs, r.findings]).toEqual([out.notConverted, out.outputs, out.findings]);
+    }
+    // (Every loop has that file, and there are many.)
+    expect([threw, loops > 9]).toEqual([loops, true]);
+  });
+
   it("may be a copy of a module outside the folder: the item names the module", () => {
     const files = { "../backend/access.ts": ACCESS.replaceAll("./_generated", "../convex/_generated"), "notes.ts": NOTES.replace("./access", "../backend/access") };
     const src = join(write(files), "convex");
@@ -197,8 +246,21 @@ describe("a file that the codemod throws on", () => {
     const r = convert(files);
     expect([r.triggers, Object.keys(r.outputs).includes("triggers.ts")]).toEqual([[], false]);
     expect(items(r)[0]!.message).toContain("the triggers it registers go in ember/triggers.ts");
+    expect(items(r)[0]!.message).toContain("also of those built without `wrapDB`: check what else writes to their tables");
     // A builder that is not known makes no query or mutation known: its handler is as it was.
     expect(r.outputs["notes.ts"] ?? files["notes.ts"]).toContain("handler: async (ctx, a) => { await ctx.db.insert");
+  });
+
+  it("may register triggers: a builder's `input` that writes is not known to fire none", () => {
+    const files = {
+      "hooks.ts": `import { Triggers } from "convex-helpers/server/triggers";\nimport type { DataModel } from "./_generated/dataModel";\nexport const triggers = new Triggers<DataModel>();\ntriggers.register("notes", async (ctx, change) => { await ctx.db.insert("log", { by: change.id }); });\n`,
+      "fns.ts": `import { customMutation } from "convex-helpers/server/customFunctions";\nimport { mutation as raw } from "./_generated/server";\nexport const mutation = customMutation(raw, { args: {}, input: async (ctx) => { await ctx.db.insert("log", { by: "input" }); return { ctx: {}, args: {} }; } });\n`,
+      "notes.ts": `import { v } from "convex/values";\nimport { mutation } from "./fns";\nexport const add = mutation({ args: { body: v.string() }, handler: async (ctx, a) => { await ctx.db.insert("notes", { body: a.body }); } });\n`,
+    };
+    // `log` has no trigger, and it is known.
+    expect(items(convert(files), "custom-builder")).toEqual([]);
+    failing(["hooks.ts"]);
+    expect(items(convert(files), "custom-builder").map((f) => [f.severity, f.file])).toEqual([["manual", "fns.ts"]]);
   });
 
   it("may have a part of Better Auth: ember/auth.config.ts refuses too", () => {

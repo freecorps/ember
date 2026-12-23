@@ -353,7 +353,10 @@ export class Analysis {
   /** There may be triggers that the analysis does not read. */
   unknownTrigger(): void {
     this.triggers.push({ table: "*", fn: undefined });
+    this.unreadTriggers = true;
   }
+  /** `unknownTrigger` was called: a file that is left out may register some. */
+  unreadTriggers = false;
   /** Whether it is known that a write to `table` fires one. */
   hasTriggers(table: string): boolean {
     return table !== "*" && this.triggers.some((t) => t.table === table);
@@ -413,6 +416,19 @@ export class Analysis {
   }
   /** Where the loops over files and functions are: what throws there is a fault with that file, which can be left out (left-out.ts). */
   at: ts.Node | undefined;
+  /** Runs `run` on each of `all`, with `at` where it is: a throw names that file. (What asked for it is `at` again after it.) */
+  each<T>(all: Iterable<T>, at: (x: T) => ts.Node, run: (x: T) => void): void {
+    const before = this.at;
+    for (const x of all) {
+      this.at = at(x);
+      run(x);
+    }
+    this.at = before;
+  }
+  /** The same for the files of the program: those that are converted, or those `of` names. */
+  eachFile(run: (sf: ts.SourceFile) => void, of = (sf: ts.SourceFile): boolean => this.files.has(sf.fileName)): void {
+    this.each(this.program.getSourceFiles().filter(of), (sf) => sf, run);
+  }
   inProject(n: ts.Node): boolean {
     return this.files.has(n.getSourceFile().fileName);
   }
@@ -955,7 +971,7 @@ export class Analysis {
    */
   private addMiddlewares(): void {
     for (const fn of this.actionMiddlewares) for (const hook of this.hooksOf(fn)) this.hookKinds.set(hook, "action");
-    for (const { fn, kind, name } of this.middlewares) {
+    this.each(this.middlewares, (m) => m.fn, ({ fn, kind, name }) => {
       for (const hook of this.hooksOf(fn)) this.hookKinds.set(hook, kind);
       const caller = this.callers.unseen(fn);
       if (caller) {
@@ -966,7 +982,7 @@ export class Analysis {
           this.add(fn, kind, "helper", this.nameOf(fn)).mixed = { ...copy, caller };
           this.bind(p!.name, ["ctx"]);
         } else if (!this.candidates.get(fn)?.mixed) this.sharedWithActions.add(fn);
-        continue;
+        return;
       }
       this.add(fn, kind, "middleware", name);
       const p = paramsOf(fn)[0];
@@ -978,7 +994,7 @@ export class Analysis {
         if (got && ts.isObjectBindingPattern(got)) for (const x of got.elements) if (!x.dotDotDotToken && keyOf(x.propertyName ?? x.name) === "ctx") this.bind(x.name, ["ctx"]);
         if (!isInside(hook, fn)) this.add(hook, kind, "middleware", `${name}'s onSuccess`);
       }
-    }
+    });
   }
   /** Who may call a function besides queries and mutations: `` `check(ctx as any)`, users.ts:12 ``. */
   useWhat(fn: FnNode): string {

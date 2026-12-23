@@ -120,7 +120,7 @@ function replacesMember(a: Analysis): boolean {
     else if (ts.isCallExpression(n) && n.arguments[0] && writes(n)) hit = isCtx(n.arguments[0]);
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  a.eachFile(visit);
   return hit;
 }
 

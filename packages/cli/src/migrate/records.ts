@@ -150,7 +150,7 @@ export class Records {
       if (text !== undefined) out.get(text)?.push(n) ?? out.set(text, [n]);
       ts.forEachChild(n, visit);
     };
-    for (const sf of this.a.program.getSourceFiles()) if (this.a.files.has(sf.fileName)) visit(sf);
+    this.a.eachFile(visit);
     return out;
   }
 

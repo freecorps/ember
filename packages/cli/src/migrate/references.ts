@@ -64,7 +64,7 @@ export class References {
   constructor(a: Analysis) {
     this.a = a;
     this.checker = a.checker;
-    for (const sf of a.program.getSourceFiles()) if (isOwn(sf) && !isTest(a.program, sf)) this.walk(sf);
+    a.eachFile((sf) => this.walk(sf), (sf) => isOwn(sf) && !isTest(a.program, sf));
     this.guess();
   }
 
@@ -123,7 +123,7 @@ export class References {
         }
       ts.forEachChild(n, visit);
     };
-    for (const sf of this.a.program.getSourceFiles()) if (this.a.files.has(sf.fileName)) visit(sf);
+    this.a.eachFile(visit);
     return (this.related = out);
   }
   private related: Heritage | undefined;

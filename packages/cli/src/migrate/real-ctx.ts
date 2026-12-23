@@ -75,7 +75,7 @@ function isAuthKept(a: Analysis): boolean {
       changed ||= changesAuth(a, n);
       if (!changed) ts.forEachChild(n, visit);
     };
-    for (const sf of a.program.getSourceFiles()) if (!changed && isOwn(sf) && !isTest(a.program, sf)) visit(sf);
+    a.eachFile(visit, (sf) => isOwn(sf) && !isTest(a.program, sf));
     kept.set(a, (out = !changed));
   }
   return out;
@@ -250,7 +250,7 @@ function registrations(a: Analysis): Map<FnNode, Set<ts.Node>> {
     }
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  a.eachFile(visit);
   return out;
 }
 const isCustomBuilder = (a: Analysis, e: ts.Expression): boolean => {

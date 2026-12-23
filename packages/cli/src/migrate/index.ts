@@ -298,7 +298,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       code: "file-not-converted",
       message:
         `the codemod failed on this file (${error}), and left all of it out. The module in its place throws as it loads, with the original in comments, so the app cannot run until you port it by hand` +
-        `${registers(f) ? "; the triggers it registers go in ember/triggers.ts" : ""}. ` +
+        `${registers(f) ? "; the triggers it registers go in ember/triggers.ts, where they run on the writes of every mutation, also of those built without `wrapDB`: check what else writes to their tables" : ""}. ` +
         `${users.length ? `${users.join(", ")} import${users.length === 1 ? "s" : ""} it: what ${users.length === 1 ? "it calls" : "they call"} there is taken as not known, and stays as it was, \`await\` included. ` : ""}` +
         "This is a fault of the codemod, not of your code: report it with the error, or change what it fails on and run the codemod again",
     });

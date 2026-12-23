@@ -385,7 +385,7 @@ function usesOf(a: Analysis, d: ts.Node): ts.Identifier[] | undefined {
       ts.forEachChild(n, visit);
     };
     // (Those of the app, and what it imports from outside its folder.)
-    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && !/\/(node_modules|_generated)\//.test(sf.fileName)) visit(sf);
+    a.eachFile(visit, (sf) => !sf.isDeclarationFile && !/\/(node_modules|_generated)\//.test(sf.fileName));
     references.set(a, (index = all));
   }
   const s = targetOf(a, d);
@@ -569,7 +569,8 @@ function triggeredTables(a: Analysis): Set<string> | undefined {
   let hit = triggered.get(a);
   if (!hit) {
     const tables = new Set<string>(a.triggerRegistrations.map((r) => r.table));
-    let all = true;
+    // (One in a file that is left out is not read.)
+    let all = !a.unreadTriggers;
     const visit = (n: ts.Node): void => {
       if (ts.isNewExpression(n) && (a.exportOf(n.expression)?.name ?? n.expression.getText()) === "Triggers") {
         const d = outer(n).parent;
@@ -577,7 +578,7 @@ function triggeredTables(a: Analysis): Set<string> | undefined {
       }
       ts.forEachChild(n, visit);
     };
-    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && a.files.has(sf.fileName) && /\bTriggers\b/.test(sf.text)) visit(sf);
+    a.eachFile(visit, (sf) => !sf.isDeclarationFile && a.files.has(sf.fileName) && /\bTriggers\b/.test(sf.text));
     triggered.set(a, (hit = { tables: all ? tables : undefined }));
   }
   return hit.tables;
@@ -1203,8 +1204,7 @@ export function functionsBehind(a: Analysis): ReadonlyMap<ts.CallExpression, str
     const d = a.declOf(ts.isPropertyAccessExpression(x) ? x.name : x);
     return d && (ts.isVariableDeclaration(d) || ts.isPropertyAssignment(d)) && d.initializer && a.inProject(d) ? customs(d.initializer, seen) : [];
   };
-  for (const sf of a.program.getSourceFiles()) {
-    if (!a.files.has(sf.fileName)) continue;
+  a.eachFile((sf) => {
     const visit = (n: ts.Node): void => {
       // A builder's call (never the call that makes one), whatever it is given: `authed({ args, handler })`, `authed(...def)`.
       if (ts.isCallExpression(n) && n.arguments.length && a.builderKind(n.expression) && !a.builderKind(n)) for (const c of customs(n.expression)) {
@@ -1215,7 +1215,7 @@ export function functionsBehind(a: Analysis): ReadonlyMap<ts.CallExpression, str
       ts.forEachChild(n, visit);
     };
     visit(sf);
-  }
+  });
   return out;
 }
 

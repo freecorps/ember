@@ -198,8 +198,8 @@ export function claimsItem(a: Analysis): void {
 export function unconvertedItems(a: Analysis): void {
   const isBeside = (sf: ts.SourceFile) => a.rel(sf.fileName).startsWith("../") && !/\/node_modules\//.test(sf.fileName);
   const why = "What it reads of an identity besides `subject` and `issuer` is `undefined` in Ember, where the other claims are in `claims`, so a check of one may let everyone through";
-  for (const sf of a.program.getSourceFiles()) {
-    if (a.files.has(sf.fileName) || !isOwn(sf) || !isBeside(sf) || isTest(a.program, sf) || !sf.text.includes("getUserIdentity")) continue;
+  a.eachFile((sf) => {
+    if (a.files.has(sf.fileName) || !isOwn(sf) || !isBeside(sf) || isTest(a.program, sf) || !sf.text.includes("getUserIdentity")) return;
     const at: ts.Node[] = [];
     const visit = (n: ts.Node): void => {
       if (isIdentityCall(n) ? followIdentity(a, n).uses.some((u) => u.field !== "subject" && u.field !== "issuer") : isTaken(n)) at.push(n);
@@ -207,7 +207,7 @@ export function unconvertedItems(a: Analysis): void {
     };
     visit(sf);
     if (at.length) a.find(at[0]!, "manual", "outside-identity", `\`${norm(at[0]!, 60)}\` (${at.length === 1 ? "line" : "lines"} ${[...new Set(at.map((n) => a.line(n)))].join(", ")}): this module is outside the functions folder and was not converted, since it imports nothing of Convex's. ${why}. Give its \`ctx\` its type from \`_generated/server\` and run the codemod again, or port it by hand`);
-  }
+  }, () => true);
   const said = new Set<ts.Node>();
   const isCtx = (e: ts.Expression): boolean => {
     const t = a.checker.getTypeAtLocation(e);
@@ -225,7 +225,7 @@ export function unconvertedItems(a: Analysis): void {
     }
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  a.eachFile(visit);
 }
 
 /** `….getUserIdentity`, `…["getUserIdentity"]` */
@@ -421,7 +421,7 @@ function identitiesOf(a: Analysis): Identities {
     if (isTaken(n)) uses.set(n, { node: n, taken: true });
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && sf.text.includes("getUserIdentity")) visit(sf);
+  a.eachFile(visit, (sf) => a.files.has(sf.fileName) && sf.text.includes("getUserIdentity"));
   for (const n of other) named.delete(n);
   return out;
 }
