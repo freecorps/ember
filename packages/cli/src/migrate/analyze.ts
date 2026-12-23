@@ -2022,7 +2022,7 @@ export class Analysis {
           count("await removed");
           // `(await f(x)).name` → `f(x).name`: the parentheses were the await's.
           const paren = n.parent;
-          if (ts.isParenthesizedExpression(paren) && (this.plainCall(x) || ts.isParenthesizedExpression(x)) && !ts.isNewExpression(paren.parent) && !/[\w$]/.test(text[paren.getStart(sf) - 1] ?? "")) {
+          if (ts.isParenthesizedExpression(paren) && this.plainCall(x) && !ts.isNewExpression(paren.parent) && !/[\w$]/.test(text[paren.getStart(sf) - 1] ?? "")) {
             e.delete(paren.getStart(sf), n.getStart(sf));
             e.delete(x.end, paren.end);
           }

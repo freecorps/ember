@@ -37,7 +37,8 @@ describe("the parentheses of `(await x).y`", () => {
       "(await (() => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
       "(await (async () => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
       "((await (async () => (await ctx.db.get(id))!)()))._id": "((() => ctx.db.get(id)!)())._id",
-      "(await ctx.db.get((await (async () => id)())))!._id": "ctx.db.get((() => id)())!._id",
+      // (`id` is of no known type: what the function gives is checked.)
+      "(await ctx.db.get((await (async () => id)())))!._id": "ctx.db.get((() => syncValue(id))())!._id",
       "(await (one)(ctx, id)).length": "(one)(ctx, id).length",
     };
     for (const [from, to] of Object.entries(forms)) {
@@ -510,20 +511,32 @@ ${body}
     }
   });
 
-  it("every value synchronous: converts, whatever way it gets in, and reads of the array change nothing", () => {
-    const body = `    const ps = [ctx.db.get(ids[0] as never)];
-    for (const id of ids) ps.push(load(ctx, id));
-    ps.push(...ids.map((id) => load(ctx, id)), ...ps);
-    ps.unshift(load(ctx, "a"));
-    ps.splice(0, 1, load(ctx, "b"));
-    ps[0] = load(ctx, "c");
+  /** Every way a value gets into the list, each given by `load`. */
+  const everyWay = (load: (id: string) => string) => `    const ps = [${load("ids[0]!")}];
+    for (const id of ids) ps.push(${load("id")});
+    ps.push(...ps);
+    ps.unshift(${load('"a"')});
+    ps.splice(0, 1, ${load('"b"')});
+    ps[0] = ${load('"c"')};
     const also = ps;
-    also.push(load(ctx, "d"));
+    also.push(${load('"d"')});
     if (ps.length === 0) return [];
     ps.length = 3;`;
-    const { r, out } = run(`${body}\n    return await Promise.all(ps);`, "query");
+
+  it("every value synchronous: converts, whatever way it gets in, and reads of the array change nothing", () => {
+    const { r, out } = run(`${everyWay((id) => `await load(ctx, ${id})`)}\n    return await Promise.all(ps);`, "query");
     expect(manual(r)).toEqual([]);
-    expect(out).toContain(`handler: (ctx, { ids }) => {\n${body}\n    return ps;`);
+    expect(out).toContain(`handler: (ctx, { ids }) => {\n${everyWay((id) => `load(ctx, ${id})`)}\n    return `);
+    expect(out.slice(out.indexOf("export const m"))).not.toMatch(/\bawait\b|Promise\.all/);
+  });
+
+  // The same calls, started and not awaited where they are made: what is done with them in the list is not followed.
+  it("the same, put in the list as Promises: the function stays as it was, with an item that says to await them first", () => {
+    const body = everyWay((id) => `load(ctx, ${id})`);
+    const { r, out, why } = run(`${body}\n    return await Promise.all(ps);`, "query");
+    expect(manual(r)).toEqual(["15:async-handler"]);
+    expect(out).toContain(`handler: async (ctx, { ids }) => {\n${body}\n    return await Promise.all(ps);`);
+    expect(why).toContain("without waiting for `load(ctx, id)`: it is a Promise there, and what is done with it is not followed. Await it first");
   });
 
   it("one value of many that stays a Promise is the one named", () => {

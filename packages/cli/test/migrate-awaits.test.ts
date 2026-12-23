@@ -178,6 +178,16 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "a `.finally()` on a name",
     "an array that is pushed to",
     "an array written by index",
+    // (What may add to an array where the analysis does not look: `Analysis.arrayUse`.)
+    "an array under another name",
+    "an array handed to a function",
+    "an array pushed to by apply",
+    "N5: an array handed on by its shorthand",
+    "N5: an array in an object",
+    "N5: an `any[]` handed to a function",
+    "N5: an `any[]` under another name",
+    "N5: an `any[]` written by a callback",
+    "N5: a method by its name in quotes",
     "a part of an array",
     "a returned call of no known type",
     "the same, of an `any`",
@@ -249,6 +259,15 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     expect(r.roots.roots.filter((x) => x.kind !== "finding").map((x) => [x.kind, x.label, x.blastRadius])).toEqual([["unknown-type", "svc.allowed", 5]]);
   });
 
+  it("a list whose `push` is only named is not followed: it stays as it is, with an item", async () => {
+    const app = files(`const named = (..._xs: unknown[]) => {};\n${handler('const ps = [await local(ctx, id)];\n  named(ps.push, remote(id));\n  const all = await Promise.all(ps);\n  if (!all[0]) return "denied";')}`);
+    expect(await onConvex(app)).toBe("secret");
+    const r = migrateFiles(app);
+    expect(manual(r)).toHaveLength(1);
+    expect(r.findings.find((f) => f.code === "async-handler")?.message).toContain("may add to `ps` where the analysis does not look");
+    expect(await onEmber({ ...app, ...r.outputs })).toBe("AsyncHandler");
+  });
+
   // What is proven converts: the same answer, and nothing left to do.
   const CONVERTS: Record<string, string> = {
     "a field of any value": `async function field(ctx: QueryCtx, id: string) {\n  const row: any = await ctx.db.get(id as never);\n  return row?.open;\n}\n${unless("await field(ctx, id)")}`,
@@ -259,7 +278,6 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "a function of a type parameter, given a value": `async function first<T>(ctx: QueryCtx, v: T, id: string) {\n  await ctx.db.get(id as never);\n  return v;\n}\n${unless("await first(ctx, id, id)")}`,
     "a function that returns nothing": `async function touch(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  console.log(id);\n}\n${handler("await touch(ctx, id);\n  await local(ctx, id).then((x) => console.log(x));")}`,
     "a generator": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) yield await local(ctx, x);\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
-    "a list whose `push` is only named": `const named = (..._xs: unknown[]) => {};\n${handler('const ps = [await local(ctx, id)];\n  named(ps.push, remote(id));\n  const all = await Promise.all(ps);\n  if (!all[0]) return "denied";')}`,
     "a ctx with more in it": unless("await local({ ...ctx, user: id } as QueryCtx, id)"),
     "a ctx with its own db": unless("await local({ ...ctx, db: ctx.db }, id)"),
   };
