@@ -93,14 +93,14 @@ export default defineConfig({
       },
     }),
   ],
-  // test/directory-model and test/replicated-model are the Node model checks (vitest.model.config.ts).
+  // test/directory-model, test/replicated-model and test/gidx-model are the Node model checks (vitest.model.config.ts).
   test: {
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 5) },
     projects: [
-      { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
+      { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", "test/gidx-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
       { extends: true, define: { ...STRICT, __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },
       { extends: true, define: { ...STRICT, __EMBER_CUT_TEST__: "true", __EMBER_DUE_TEST__: "true" }, test: { name: "cut", include: CUT_FLAG_ON } },
       { extends: true, define: { ...STRICT, __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },

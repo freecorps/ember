@@ -15,6 +15,7 @@ import { refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
 import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
+import { sessionSubscriptionOf, type SessionEventKind } from "./session-events.ts";
 import { AUTH_TABLE_PREFIX, isReservedAuthTable } from "./reserved-tables.ts";
 
 export type AuthFieldType = "string" | "number" | "boolean" | "date" | "json" | "string[]" | "number[]" | { enum: string[] };
@@ -256,6 +257,7 @@ function declaredIndexes(replicate: unknown): Map<string, Record<string, unknown
   if (typeof replicate !== "object" || Array.isArray(replicate)) throw new Error("auth: ember.replicate must be an object like { organization: true }");
   const models: readonly string[] = REPLICATED_MODELS;
   for (const [model, options] of Object.entries(replicate)) {
+    if (model === "events") continue; // `session-events.ts`
     const at = `auth: ember.replicate.${model}`;
     if (!models.includes(model)) throw new Error(`${at}: ${model} is not copied into the organization shards (models that are: ${models.join(", ")})`);
     if (options === undefined || (model === "organization" && typeof options === "boolean")) continue;
@@ -356,6 +358,12 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
     t.indexes.push(...appIndexes(model, indexes, t, new Set(descriptors.get(model)!.fields.filter((f) => f.hidden).map((f) => f.name))));
   }
   return { shardKind, version, journal: REPLICA_JOURNAL_TABLE, tables };
+}
+
+/** The app's subscription to session events (`ember.replicate.events.session`, #235) as the CLI reads it, or null. */
+export function authSessionEvents(config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions): { fn: string; kinds: readonly SessionEventKind[] } | null {
+  const sub = sessionSubscriptionOf((resolveAuthConfig(config, {}) as { ember?: unknown }).ember, "auth");
+  return sub && { fn: sub.fn, kinds: sub.kinds };
 }
 
 /** The replica tables alone (`emberTest({ replicas })`, `createEmberWorker({ replicas })`). */
