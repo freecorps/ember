@@ -778,6 +778,12 @@ export class Analysis {
     this.findings.push(f);
     this.nodeOf.set(f, n);
   }
+  /** Adds to what an item says of a call that its handler was not found; false: there is none. */
+  addToUnread(call: ts.CallExpression, text: string): boolean {
+    const f = this.findings.find((x) => x.code === "unread-handler" && this.nodeOf.get(x) === call);
+    if (f && !f.message.endsWith(text)) f.message += text;
+    return !!f;
+  }
   /** Drops the findings about code the output only has in a comment: inside a key of `gone` and outside its value. */
   forget(gone: ReadonlyMap<ts.Node, ts.Node | undefined>): void {
     if (!gone.size) return;

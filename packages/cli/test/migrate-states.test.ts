@@ -105,11 +105,6 @@ const CONVERTS: Record<string, Case> = {
   inObject: { source: lend(input(), `${TRIGGER}\n${INDEX}\nconst put = ({ run, by }: { run: Set<string>; by: string }) => { run.add(by); };`, `put({ run: ctx.touched, by: "p" });`), has: ["run: ctx.txn.get(touchedState)"] },
   // A hook of a builder over this one runs before the flush, in both.
   b3Over: { source: `${lend(input())}export const over = customMutation(lend, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { await ctx.db.insert("audit", { by: "rows " + (await ctx.db.query("audit").collect()).length }); } }) });\nexport const overFn = ${ADD("over")};\n`, calls: ["lendFn", "overFn"] },
-  // Built without the builder, with a handler that is not written in place: the item names each.
-  m1Handlers: {
-    source: `${lend(input(), `${MARK}\nconst logged = (f: any) => (ctx: any, args: any) => f(ctx, args);\nconst make = (by: string) => async (ctx: MutationCtx) => { mark(ctx, by); return 1; };\nconst def = { args: {}, handler: async (ctx: MutationCtx) => { mark(ctx, "d"); return 1; } };`, `mark(ctx, "n");`)}export const m1 = mutation({ args: {}, returns: v.number(), handler: logged(async (ctx: MutationCtx) => { mark(ctx, "l"); return 1; }) });\nexport const m2 = mutation({ args: {}, handler: make("m") });\nexport const m3 = mutation(def);\nexport const m4 = query({ args: {}, returns: v.number(), handler: logged(async () => 1) });\n`,
-    manual: /: `m1` \(\w+\.ts:\d+\), whose handler is not followed, `m2` \(\w+\.ts:\d+\), whose handler is not followed, `m3` \(\w+\.ts:\d+\), whose handler is not followed, `m4` \(\w+\.ts:\d+\), whose handler is not followed\. A query or an action among them has no `ctx\.txn`/,
-  },
   // A query comes to the helper by a way that is not followed: it fails there, and the item says so.
   b6Query: {
     source: `${lend(input(), `${MARK}\nconst TOOLS = new Map([["mark", mark]]);`, `mark(ctx, "n");`)}export const seen = query({ args: {}, handler: async (ctx) => { (TOOLS.get("mark") as any)(ctx, "q"); return 1; } });\n`,
@@ -171,6 +166,26 @@ const STOPS: Record<string, Case> = {
 
 describe("ember migrate convex: what a builder keeps for its triggers", () => {
   it.each(Object.entries(CONVERTS))("%s", async (name, c) => void (await check(name, c)), 60_000);
+  // Built without the builder, with a handler that is not written in place. One item for each: its own, when it has one.
+  it("names the functions whose handler is not found, each in one item", async () => {
+    const a = await app(
+      "states-handlers",
+      `${HEAD}${PRE}${lend(input(), `${MARK}\nconst logged = (f: any) => (ctx: any, args: any) => f(ctx, args);\nconst make = (by: string) => async (ctx: MutationCtx) => { mark(ctx, by); return 1; };\nconst def = { args: {}, handler: async (ctx: MutationCtx) => { mark(ctx, "d"); return 1; } };`, `mark(ctx, "n");`)}export const m1 = mutation({ args: {}, handler: logged(async (ctx: MutationCtx) => { mark(ctx, "l"); return 1; }) });\nexport const m2 = mutation({ args: {}, handler: make("m") });\nexport const m3 = mutation(def);\nexport const q1 = query({ args: {}, handler: logged(async () => 1) });\nexport const a1 = action({ args: {}, handler: logged(async () => 1) });\n`,
+      {},
+      true,
+    );
+    const items = (code: string, what = /./) => a.r.findings.filter((f) => f.code === code && f.severity === "manual" && what.test(f.message)).map((f) => f.message);
+    expect(reasons(a)).toBeUndefined();
+    const state = items("txn-state");
+    expect(state).toHaveLength(1);
+    expect(state[0]).toMatch(/: `m3` \(\w+\.ts:\d+\), `a1` \(\w+\.ts:\d+\), whose handler is not followed\. A query or an action among them has no `ctx\.txn`/);
+    const own = items("unread-handler");
+    expect(own.map((m) => /^\w+ (\w+)/.exec(m)![1])).toEqual(["m1", "m2", "q1"]);
+    for (const m of own.slice(0, 2)) expect(m).toMatch(/may come to a read of it: it had none, and now it has one.*its writes fired no trigger, and in Ember they do \(`docs`\)|its writes fired no trigger, and in Ember they do \(`docs`\).*it had none, and now it has one/);
+    expect(own[2]).toMatch(/may come to a read of it: it has no `ctx\.txn`, so that read fails$/);
+    // (`m3` writes to no table itself, and what is not known of the others is said there.)
+    expect(items("trigger-builder")).toEqual([]);
+  }, 60_000);
   it("fails in both when a later flush fills one flushed before, and the check says so", async () => {
     const a = await app("states-late", `${HEAD}${PRE}${LATER("", CHECK, true)}`);
     const { lendFn } = await compare(a, [{ fn: "lendFn", kind: "mutation" }]);

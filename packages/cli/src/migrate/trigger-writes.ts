@@ -61,7 +61,7 @@ interface Watch {
   /** The kind of a function whose handler is followed. */
   kind?(name: string, kind: BuilderKind): void;
   /** One whose handler is not found: `handler: logged(async (ctx) => …)`, `mutation(def)`. */
-  unread?(name: string, kind: BuilderKind, fires: boolean, isRun: boolean): void;
+  unread?(name: string, kind: BuilderKind, fires: boolean, isRun: boolean, call: ts.CallExpression): void;
   /** A write inside a `try` with a `catch`, or a promise with one. */
   caught?(name: string, call: ts.CallExpression, method: string): void;
   /** Only of the `ctx` that `states` are kept in, before any plan is made; `use`: one that is not a member's name, nor followed. */
@@ -75,7 +75,9 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
     from: new Set(["mutation"]),
     write: (name, call, method) => void (mayBeOf(a, call, method, tables) && out.add(name)),
     lost: (name) => void out.add(name),
-    unread: (name, _kind, fires, isRun) => void (isRun && !fires && out.add(name)),
+    unread: (name, _kind, fires, isRun, call) => {
+      if (isRun && !fires && !a.addToUnread(call, `. In Convex its writes fired no trigger, and in Ember they do (${[...tables].map((t) => `\`${t}\``).join(", ")})`)) out.add(name);
+    },
     // (What a migration returns is patched into the row.)
     patches: (name, table) => void (tables.has(table) && out.add(name)),
   });
@@ -432,7 +434,7 @@ function follow(a: Analysis, watch: Watch): void {
       } else if (kind && watch.from.has(kind) && !h && !a.builderKind(n)) {
         const { refuses, fires } = kind === "mutation" ? runsWith(a, n.expression) : { refuses: false, fires: false };
         name = `\`${a.nameOf(n)}\` (${a.where(n)})`;
-        watch.unread?.(name, kind, fires, !refuses);
+        watch.unread?.(name, kind, fires, !refuses, n);
       } else if (h && kind !== "mutation") {
         start(h, n, false);
         watch.kind?.(name, kind!);
@@ -558,14 +560,15 @@ export function stateReadsItems(a: Analysis): void {
   const starts = new Set<ts.Node>();
   const away = new Map(states.map((s) => [s.key, new Set<string>()]));
   const outside = new Set<string>();
+  const unread: Array<{ name: string; call: ts.CallExpression; kind: BuilderKind }> = [];
   follow(a, {
     start: (fn) => void starts.add(fn),
     lost: (name, keeps, isRun) => {
       if (isRun) for (const [key, names] of away) if (!keeps.has(key)) names.add(`${name}, whose \`ctx\` goes where it is not followed`);
     },
     // (One of the builder's own has none that is not found: `strayUse`.)
-    unread: (name, kind, _fires, isRun) => {
-      if (isRun) for (const names of away.values()) names.add(`${name}, whose handler is not followed`);
+    unread: (name, kind, _fires, isRun, call) => {
+      if (isRun) unread.push({ name: `${name}, whose handler is not followed`, call, kind });
       if (kind !== "mutation") outside.add(name);
     },
     kind: (name, kind) => void (kind !== "mutation" && outside.add(name)),
@@ -579,8 +582,11 @@ export function stateReadsItems(a: Analysis): void {
     const without = [...by.get(s.key)!];
     const { reads } = readsOfState(a, s.key);
     for (const r of reads) if (!told.has(r)) without.push(`what calls ${a.where(r)}, which is not seen`);
+    const isShared = reads.some((r) => !ts.findAncestor(r, (n) => starts.has(n)));
+    // (What has an item that its handler was not found is told there.)
+    for (const u of isShared ? unread : []) if (!a.addToUnread(u.call, `. It is built without the builder that made \`ctx.${s.key}\`, and may come to a read of it: ${u.kind === "mutation" ? "it had none, and now it has one" : "it has no `ctx.txn`, so that read fails"}`)) away.get(s.key)!.add(u.name);
     // (One whose `ctx` goes out of sight may come to a read in a function that others call.)
-    if (reads.some((r) => !ts.findAncestor(r, (n) => starts.has(n)))) without.push(...[...away.get(s.key)!].filter((n) => !without.some((w) => n.startsWith(w))));
+    if (isShared) without.push(...[...away.get(s.key)!].filter((n) => !without.some((w) => n.startsWith(w))));
     if (!without.length) continue;
     a.find(reads.find((r) => !told.has(r)) ?? s.at, "manual", "txn-state", `\`ctx.${s.key}\` was there only in what is built with the builder that made it, and \`ctx.txn.get(${s.name})\` is there in every mutation. So where the code does without it (\`?.\`, \`if (ctx.${s.key})\`, a parameter that may be missing), it now has it, and ${s.flush ? "what it puts there is flushed" : "keeps what it puts there"}: ${list(without)}. ${without.some((w) => [...outside].some((n) => w.startsWith(n))) ? "A query or an action among them has no `ctx.txn`, and fails if it comes to one. " : ""}Decide what these do`);
   }
