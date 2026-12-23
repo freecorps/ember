@@ -296,13 +296,16 @@ describe("the token's own fields (#570)", () => {
     const tabs = [await open(shard, issue("eve")), await open(shard, issue("eve")), await open(shard, issue("bob"))];
     for (const s of tabs) for (const fn of ["later", "laterGate"]) await s.sub(fn);
     expect(await inspect(shard)).toMatchObject({ queries: 3, gates: 2 });
+    // One of the two tokens of eve is on the list before anything reads it: their checks differ in the pass that splits.
+    await put(shard, "deny", known.get(tabs[1]!.token!)!.claims!.jti as string);
     await put(shard, "strict", "on");
     await expectTruth(shard, tabs);
+    expect(tabs.map((s) => "error" in s.held.get("laterGate")!)).toEqual([false, true, false]);
     expect(new Set(tabs.map((s) => JSON.stringify(s.held.get("later")))).size).toBe(3);
     expect(await inspect(shard)).toMatchObject({ gates: 3 });
-    await put(shard, "deny", known.get(tabs[1]!.token!)!.claims!.jti as string);
+    await put(shard, "deny", known.get(tabs[0]!.token!)!.claims!.jti as string);
     await expectTruth(shard, tabs);
-    expect(tabs.map((s) => "error" in s.held.get("laterGate")!)).toEqual([false, true, false]);
+    expect(tabs.map((s) => "error" in s.held.get("laterGate")!)).toEqual([true, true, false]);
     await put(shard, "strict", "off");
     await expectTruth(shard, tabs);
     // A new tab joins its caller's entry again, whatever its token.
@@ -370,10 +373,42 @@ describe("the token's own fields (#570)", () => {
     await put(shard, "deny", known.get(first.token!)!.claims!.jti as string);
     first.c.close();
     await second.auth(issue("eve"));
+    await put(shard, "val", "1");
+    const runsAs = await runInDurableObject(shardStub(shard), (i) => {
+      const { queries, gates } = i as unknown as Record<"queries" | "gates", Map<string, { who: string; ctx: { identity: Identity | null } }>>;
+      return [...queries.values(), ...gates.values()].filter((e) => e.who !== "*").map((e) => e.ctx.identity?.claims?.jti);
+    });
+    expect(runsAs).toEqual([known.get(second.token!)!.claims!.jti, known.get(second.token!)!.claims!.jti]);
     await put(shard, "strict", "on");
     await expectTruth(shard, [second]);
-    expect(second.held.get("laterGate")).toEqual({ value: "laterGate 0" });
+    expect(second.held.get("laterGate")).toEqual({ value: "laterGate 1" });
     second.c.close();
+  });
+
+  it("how many results are kept: one for everyone signed out, one per caller however many tabs and refreshes", async () => {
+    const kept = async (name: string, tokens: Array<() => string | undefined>) => {
+      const shard = `tokens:kept-${name}`;
+      await put(shard, "val", "0");
+      const socks = await Promise.all(tokens.map((t) => open(shard, t())));
+      await Promise.all(socks.flatMap((s) => [s.sub("open"), s.sub("mine"), s.sub("gated")]));
+      const count = async () => {
+        const { queries, gates } = await inspect(shard);
+        return { queries, gates };
+      };
+      const first = await count();
+      for (const [i, s] of socks.entries()) if (s.token) await s.auth(tokens[i]!()!);
+      await put(shard, "val", "1");
+      expect(await count()).toEqual(first);
+      await expectTruth(shard, socks);
+      for (const s of socks) s.c.close();
+      return first;
+    };
+    // `open` and `gated` are one result for all; `mine` and the check of `gated` are each caller's.
+    expect(await kept("signed-out", Array.from({ length: 6 }, () => () => undefined))).toEqual({ queries: 3, gates: 1 });
+    const tabs = (sid: (user: number, tab: number) => string) => [0, 1].flatMap((u) => [0, 1, 2].map((t) => () => issue(`u${u}`, { sid: sid(u, t) })));
+    expect(await kept("one-session", tabs((u) => `s${u}`))).toEqual({ queries: 2 + 2, gates: 2 });
+    // Sessions are told apart: a function may read `sid`.
+    expect(await kept("sessions", tabs((u, t) => `s${u}${t}`))).toEqual({ queries: 2 + 6, gates: 6 });
   });
 
   it("an HTTP query's tag is that of a subscription of the same caller, and of another token when it read one", async () => {
@@ -465,6 +500,9 @@ describe("whatever happens, each socket holds what its own identity gets", () =>
         return s;
       };
       const socks = [await join(), await join(), await join(), await join()];
+      // Two tabs of one caller, always.
+      who.set(socks[1]!, ["eve", {}]).set(socks[2]!, ["eve", {}]);
+      for (const s of socks.slice(1, 3)) await s.auth(issue("eve"));
       for (let i = 0; i < 45; i++) {
         const s = socks[rnd(socks.length)]!;
         const op = rnd(12);
