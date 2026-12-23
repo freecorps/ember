@@ -71,6 +71,35 @@ export const authCommandResult = {
   result: v.optional(v.any()),
 };
 
+/** A session as a session event shows it (`ember.replicate.events.session`): never its token. Times are ms since epoch. */
+const authSession = v.object({
+  id: v.string(),
+  userId: v.string(),
+  createdAt: v.number(),
+  expiresAt: v.number(),
+  ipAddress: v.nullable(v.string()),
+  userAgent: v.nullable(v.string()),
+  activeOrganizationId: v.nullable(v.string()),
+  activeTeamId: v.nullable(v.string()),
+});
+
+/**
+ * The `args` validator of the internal mutation that gets session events (`events.session.fn`, auth-commands.md §9):
+ * - `create`, `update`, `delete`: `session`, as it is after the write (a delete: as it was);
+ * - `sessionsResync`: `sessions`, all the user has on this shard now, in place of events that were lost (`reason`: `gap` or
+ *   `restore`). Replace what you hold of the user with it. `truncated`: not all of them (the latest to
+ *   expire of more than 500), so add these and drop none;
+ * - `userGone`: the user was deleted. Their last event.
+ */
+export const authSessionEvent = {
+  kind: v.union(v.literal("create"), v.literal("update"), v.literal("delete"), v.literal("sessionsResync"), v.literal("userGone")),
+  userId: v.string(),
+  session: v.optional(authSession),
+  sessions: v.optional(v.array(authSession)),
+  reason: v.optional(v.union(v.literal("gap"), v.literal("restore"))),
+  truncated: v.optional(v.boolean()),
+};
+
 export type AuthCommandOp = "create" | "update" | "delete" | "deleteMany";
 const OPS: ReadonlySet<string> = new Set<AuthCommandOp>(["create", "update", "delete", "deleteMany"]);
 const OPERATORS: ReadonlySet<string> = new Set(["eq", "ne", "lt", "lte", "gt", "gte", "in", "not_in", "contains", "starts_with", "ends_with"]);
