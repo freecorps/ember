@@ -179,7 +179,7 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
  * `tenantHooks.on` is the app's `before` hooks (its answer included), `down` an Auth shard no other can read.
  */
 export const tenantCommands: { system?: string[]; userShard?: string; orgMemberUsers?: boolean } = {};
-export const tenantHooks: { /** Better Auth's own hooks around a member's removal. */ removing?: ((when: "before" | "after") => void) | undefined; on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
+export const tenantHooks: { /** Better Auth's own hooks around a member's removal. */ removing?: ((when: "before" | "after") => void | Promise<void>) | undefined; on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
 const tenantHooksOf = (model: string) => Object.fromEntries(["create", "update", "delete"].map((op) => [op, { before: async (row: Record<string, unknown>) => tenantHooks.on?.(model, op, row) }]));
 const tenantOptions = {
   emailAndPassword: { enabled: true },

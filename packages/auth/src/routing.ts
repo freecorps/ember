@@ -546,11 +546,21 @@ export function apiShard(input: { body?: unknown; query?: Record<string, unknown
 }
 
 /**
- * The endpoints a server-side `api()` call runs on the organization's home (#589): each deletes `member` or `teamMember`
- * rows with `deleteMany` in a transaction and uses the count, which a transaction on another shard cannot have (§4.2).
- * Over HTTP every organization route goes there already.
+ * The endpoints a server-side `api()` call runs on the organization's home (#589, #604), by path (`addMember` has none:
+ * by its name), and what names the organization there, as Better Auth reads it: the body's `organizationId` alone, that or
+ * the session's active one, or the invitation (its id is its organization's bucket). Each writes `member`, `teamMember` or
+ * `team` rows in a transaction and uses the answer (`deleteMany`, `incrementOne`), which a transaction on another shard
+ * cannot have (§4.2). Over HTTP every organization route goes there already.
  */
-export const ORG_HOME_PATHS: ReadonlySet<string> = new Set(["/organization/remove-member", "/organization/leave", "/organization/remove-team", "/organization/delete"]);
+export const ORG_HOME_CALLS: ReadonlyMap<string, "organizationId" | "organizationId or active" | "invitationId"> = new Map([
+  ["addMember", "organizationId or active"],
+  ["/organization/remove-member", "organizationId or active"],
+  ["/organization/add-team-member", "organizationId or active"],
+  ["/organization/remove-team", "organizationId or active"],
+  ["/organization/leave", "organizationId"],
+  ["/organization/delete", "organizationId"],
+  ["/organization/accept-invitation", "invitationId"],
+] as const);
 
 /**
  * The shard of a session lookup (`AuthRpc.lookupSession`): a JWT's `sid` by its tag (a session id, or an API key's id
