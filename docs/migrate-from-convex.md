@@ -4,6 +4,8 @@
 
 Ember follows the Convex API (D2), with one difference that touches almost every line of server code: **queries and mutations are synchronous inside** (D6). `ctx.db.get`, query chains, `ctx.runQuery`, `ctx.runMutation`, `ctx.storage.getUrl`, `ctx.scheduler.*`, `ctx.auth.getUserIdentity()`, and `ctx.meta.getTransactionMetrics()` return the value directly, not a Promise. In an app with thousands of `await ctx.db...` calls, the codemod performs that conversion mechanically and lists everything that requires a human decision.
 
+A mutation is atomic, as in Convex: all of its writes are saved, or none, whether it returns, throws or exceeds the CPU limit. There is one exception on Cloudflare: if the shard runs out of memory (128 MB) while a mutation is running, the writes it had already made can be saved without the rest, with no error in the data. Keep mutations small, and do large work in actions or in pages.
+
 ```sh
 ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--force] [--report report.md] [--json roots.json] [--check] [--verify]
 ```

@@ -253,6 +253,18 @@ export class DueIndexes {
     this.news = [];
   }
 
+  /** The transaction whose arm read the bindings (`candidates`) committed: what it cached stays, and `ember dev` is told. */
+  settled(now: number): void {
+    if (!this.states.length) return;
+    this.unsettled.clear();
+    this.tell(now);
+  }
+
+  private tell(now: number): void {
+    this.tellDev();
+    if (this.host.dev()) for (const st of this.states) this.tellNext(st, now);
+  }
+
   /** Whether something the alarm reads moved since the last arm (a commit's, a settled job's, an import's decision). */
   get needsArm(): boolean {
     return this.dirty;
@@ -346,9 +358,8 @@ export class DueIndexes {
       if (this.halted(st) || c.at === null) continue;
       out.push(Math.max(c.at + st.b.coalesceMs, this.gateDeferral() ?? -Infinity, this.importDeferral() ?? -Infinity, this.pauseDeferral(st) ?? -Infinity));
     }
-    if (!this.host.inTransaction()) this.unsettled.clear();
-    this.tellDev();
-    if (this.host.dev() && !this.host.inTransaction()) for (const st of this.states) this.tellNext(st, now);
+    // Inside a transaction (the arm of a commit): `settled`, once it committed.
+    if (!this.host.inTransaction()) this.settled(now);
     return out;
   }
 
