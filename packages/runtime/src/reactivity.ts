@@ -92,7 +92,8 @@ export interface EntryLike {
   key: string;
   fn: string;
   args: unknown;
-  shared: boolean;
+  /** Who shares it: `*` everyone. */
+  who: string;
   json: string;
   value: unknown;
   readSet: Array<{ table: string; index: string }> | null;
@@ -156,7 +157,7 @@ export function reactivityReport(o: {
       key: e.key,
       fn: e.fn,
       args: args.length > 200 ? `${args.slice(0, 197)}...` : args,
-      shared: e.shared,
+      shared: e.who === "*",
       subscribers: e.subs.size,
       returned: e.error ? 0 : returnedOf(e.value),
       bytes: e.error ? 0 : e.json.length,

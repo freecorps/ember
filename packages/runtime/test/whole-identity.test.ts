@@ -280,6 +280,24 @@ describe("a socket's identity is whole, or it has none (#541)", () => {
     }
   });
 
+  it("a member state as long as the one before, but wider in the platform's encoding, is refused: the socket stays", async () => {
+    const shard = newShard();
+    const c = await connect(shard);
+    await hello(c, "c1", tokenOf({ subject: "ann", claims: { pad: WIDE.repeat(7_800) } }, 100), ["ephemeral"]);
+    const token = (await attachments(shard))[0]!.token;
+    const join = async (state: string) => {
+      c.send({ t: "join", ch: "room:a", state } as ClientMessage);
+      return c.waitFor<ServerMessage>((m) => m.t === "joined" || m.t === "left" || m.t === "err");
+    };
+    expect(await join("s".repeat(370))).toMatchObject({ t: "joined" });
+    expect(await join(WIDE.repeat(370))).toMatchObject({ ch: "room:a", code: "too_large" });
+    // What it had is kept, and leaving still works.
+    expect((await attachments(shard))[0]).toMatchObject({ token, eph: { ch: [["room:a", JSON.stringify("s".repeat(370))]] } });
+    c.send({ t: "leave", ch: "room:a" } as ClientMessage);
+    expect(await join("t")).toMatchObject({ t: "joined" });
+    c.close();
+  });
+
   it("a revocation reaches every socket, and closes one whose mark cannot be kept", async () => {
     const shard = newShard();
     const all: Client[] = [];
