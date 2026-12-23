@@ -82,6 +82,12 @@ export interface Twin {
 /** What a WebCrypto call becomes: `sha256(data)`, `hmacSha256(key, data)`, or the raw key bytes (`importKey`). */
 type CryptoPlan = { fn: "sha256" | "hmacSha256" | "key"; args: ts.Expression[] };
 
+/** What `make` gives, made when it is first asked for. */
+export function lazy<T>(make: () => T): () => T {
+  let made: { value: T } | undefined;
+  return () => (made ??= { value: make() }).value;
+}
+
 /** One reason a candidate stays async: `why` is the sentence (`awaits \`loadUser\` (lib/users.ts:4), which ...`). */
 interface Blocker {
   /** It is only that not all its callers are known. */
@@ -404,6 +410,22 @@ export class Analysis {
   typeless = false;
   /** The synchronous copies to add, by the mixed-ctx helper they copy (`planTwins`). */
   readonly twins = new Map<FnNode, Twin>();
+  /** The copies that each file declares or names, and where it names them. */
+  private readonly twinsIn = lazy(() => {
+    const out = new Map<ts.SourceFile, Map<Twin, Twin["refs"]>>();
+    const of = (n: ts.Node, t: Twin): Twin["refs"] => {
+      const sf = n.getSourceFile();
+      const all = out.get(sf) ?? new Map<Twin, Twin["refs"]>();
+      const refs = all.get(t) ?? [];
+      out.set(sf, all.set(t, refs));
+      return refs;
+    };
+    for (const t of this.twins.values()) {
+      of(t.c.node, t);
+      for (const r of t.refs) of(r.id, t).push(r);
+    }
+    return out;
+  });
   /** Set before `run` in an app that uses `@convex-dev/better-auth`. */
   auth: AuthHooks | undefined;
   /** Promises held before they are awaited. */
@@ -2764,10 +2786,9 @@ export class Analysis {
       for (const m of mixed) if (n.pos >= m.mixed!.stmt.pos && n.end <= m.mixed!.stmt.end) return this.twins.get(m.node)?.edits ?? null;
       return main;
     };
-    for (const t of this.twins.values()) {
+    for (const [t, refs] of this.twinsIn().get(sf) ?? []) {
       if (t.c.node.getSourceFile() === sf) this.twinOwnEdits(t);
-      for (const r of t.refs) {
-        if (r.id.getSourceFile() !== sf) continue;
+      for (const r of refs) {
         target(r.id)!.replace(r.id.getStart(sf), r.id.end, ts.isShorthandPropertyAssignment(r.id.parent) ? `${r.id.text}: ${r.local}` : r.local);
         if (r.module) imp(r.module, t.name, r.local);
       }
@@ -3061,8 +3082,9 @@ export class Analysis {
       const name = (skipOuter(take.expression) as ts.PropertyAccessExpression).name;
       return `${sf.text.slice(take.getStart(sf), name.getStart(sf))}has${sf.text.slice(name.end, take.end)}`;
     };
-    for (const s of this.caches.states) if (s.at.getSourceFile() === sf) this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
-    for (const c of this.caches.all) {
+    const { states, caches } = this.caches.inFile().get(sf) ?? { states: [], caches: [] };
+    for (const s of states) this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
+    for (const c of caches) {
       if (c.fail) continue;
       if (c.at.getSourceFile() === sf) count("cache of Promises → cache of values");
       for (const t of c.types) {

@@ -8,7 +8,7 @@
 // Here too: what a module-level variable keeps of the database (documents as much as Promises). One isolate serves
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
-import { inType, isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { inType, isAsync, promiseText, isFnNode, keyOf, lazy, LOGICAL, norm, paramsOf, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
@@ -75,6 +75,8 @@ export const MODULE_WHY = "one isolate serves several shards, so one tenant's ro
 
 export class Caches {
   readonly all: Cache[] = [];
+  /** Those of `all` that a function touches. */
+  private readonly touched = new Map<FnNode, Cache[]>();
   private readonly a: Analysis;
   private readonly held: Held;
   /** `.get(key)` calls, and `.values()` calls, by the cache they read. */
@@ -131,6 +133,7 @@ export class Caches {
         visit(sf);
       }
     }
+    for (const c of this.all) for (const f of c.touches.keys()) this.touched.set(f, [...(this.touched.get(f) ?? []), c]);
     if (this.a.candidates.size) this.moduleStates(sources);
   }
 
@@ -770,7 +773,7 @@ export class Caches {
   /** What keeps a function that uses a cache of Promises, or that touches what a module-level variable keeps, as it was. */
   blocks(f: FnNode, own: readonly Klass[]): Array<{ node: ts.Node; klass: Klass }> {
     const out = (this.kept.get(f) ?? []).filter((x) => !own.some((k) => k.root?.at === x.klass.root!.at));
-    for (const c of this.all) {
+    for (const c of this.touched.get(f) ?? []) {
       const node = c.fail && c.touches.get(f);
       const klass = node && this.klass(c, f);
       if (klass && klass.k !== "sync" && !own.some((k) => k.why?.includes(this.what(c)))) out.push({ node: node!, klass });
@@ -796,6 +799,19 @@ export class Caches {
 
   /** What outlives a call and is not known to stay as it is (module-state.ts): each function that names it stays as it was. */
   readonly states: State[] = [];
+  /** What each file has to be edited for: the caches that it declares, types or asks, and its states. */
+  readonly inFile = lazy(() => {
+    const out = new Map<ts.SourceFile, { caches: Set<Cache>; states: State[] }>();
+    const of = (n: ts.Node) => {
+      const sf = n.getSourceFile();
+      const x = out.get(sf) ?? { caches: new Set(), states: [] };
+      out.set(sf, x);
+      return x;
+    };
+    for (const c of this.all) for (const n of [c.at, ...c.types, ...c.asks]) of(n).caches.add(c);
+    for (const s of this.states) of(s.at).states.push(s);
+    return out;
+  });
   private moduleStates(sources: readonly ts.SourceFile[]): void {
     for (const s of new ModuleState(this.a).find(sources)) {
       if (this.all.some((c) => (c.at === s.at || c.top === s.at) && c.problem)) continue;
@@ -892,7 +908,7 @@ export class Caches {
   }
   /** Whether `f` touches what a module-level variable keeps of the database. */
   touchesModule(f: FnNode): boolean {
-    return this.kept.has(f) || this.all.some((c) => c.problem && c.touches.has(f) && c.top);
+    return this.kept.has(f) || !!this.touched.get(f)?.some((c) => c.problem && c.top);
   }
 }
 
