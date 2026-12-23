@@ -335,14 +335,14 @@ Markdown, in English like the rest of the CLI: summary with counts (converted fu
 
 ### A file the codemod fails on
 
-A fault of the codemod (or a crash of TypeScript) while it works on one file does not stop the run. That file is left out, whole:
+A syntax error in a file, or a fault of the codemod (or a crash of TypeScript) while it works on one, does not stop the run. That file is left out, whole:
 
 - One manual item, `file-not-converted`, names the file and the error, and the files that import it. `--check` fails, and so does the command without it; stderr names the file too.
 - In its place is a module that throws as it loads, with the original in comments. It exports nothing, and none of its code is in another file (`errors.ts`, `triggers.ts`, `auth.config.ts`). `ember codegen` loads every module, so it refuses the app, and nothing is deployed until someone ports the file and deletes the `throw`.
 - Everything else is converted again from the start, as an app in which that file is code that is not known. No other file keeps what the first try made for it: a caller of its functions keeps its `await` and stays async (with an item of its own), a helper gets no synchronous copy for a call in it, and if it registers triggers, a write to any table counts as one that may fire a trigger. Nothing is written until a conversion got to its end.
 - Another run over the output says it again while the `throw` is there.
 
-The item is a fault to report, with the error. A fault that is not about one file (Better Auth's setup, the crons) still stops the run, and then nothing is written. The corpus scripts never leave a file out: there it is `error=migrate`.
+For a syntax error the item has the line: correct it in the Convex source and run the codemod again. Any other is a fault to report, with the error. A fault that is not about one file (Better Auth's setup, the crons) still stops the run, and then nothing is written. The corpus scripts never leave a file out: there it is `error=migrate`.
 
 ### The root-cause report
 
