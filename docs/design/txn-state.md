@@ -369,7 +369,7 @@ const page = mergeStreams([
   is about `max(8, 2(N+1)/k)`, at most `N + 1`. For 3 streams and a page of 50: 153 rows at most.
 - **A document in two streams** is returned once. convex-helpers returns it twice; the item says so.
 - **Codemod.** `stream(ctx.db, schema)` (and `paginator`, the same function) becomes `ctx.db`, and `mergedStream(streams, order)` becomes
-  `mergeStreams`. `for await` over either reads `.collect()`. `filterWith`, `map`, `flatMap` and `distinct` stay manual, each with an item
+  `mergeStreams`. `for await` over either reads `.collect()`. `filterWith`, `map`, `flatMap`, `distinct` and `narrow` stay manual, each with an item
   where it is called; so does a `stream` over a database that is not `ctx.db`.
 
 Acceptance: 3 ranges paginated under random concurrent inserts and deletes against an oracle, with no gap and no duplicate; the same

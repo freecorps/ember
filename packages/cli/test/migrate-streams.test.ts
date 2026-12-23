@@ -113,6 +113,8 @@ describe("ember migrate convex: convex-helpers streams", () => {
       distinct: `return ns(await stream(ctx.db, schema).query("loans").withIndex("by_reader").distinct(["reader"]).collect());`,
       filtered: `return ns(await mergedStream([stream(ctx.db, schema).query("loans").withIndex("by_at")], ["at"]).filterWith(async (d) => d.n > 3).take(2));`,
       mapped: `const q = stream(ctx.db, schema).query("loans").withIndex("by_at"); return await q.map(async (d) => d.n).collect();`,
+      // What a query read is a list, and its \`map\` the language's.
+      list: `const q = ctx.db.query("loans").withIndex("by_at"); const rows = await q.collect(); const late = (await ctx.db.query("loans").collect()).map((d) => d.n); return [...rows.map((d) => d.n), ...late, ...(await stream(ctx.db, schema).query("loans").withIndex("by_at").take(3)).map((d) => d.n)];`,
       other: `return ns(await stream(secured(ctx) as any, schema).query("loans").withIndex("by_at").collect());`,
     };
     const { r } = await app("left-streams", run(fns), files);
