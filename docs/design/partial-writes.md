@@ -599,7 +599,7 @@ fails a job schedules.
 
 A backlog more than 5 s late pays the second line: at most 10 groups a turn, so about 20 rows and 0.2 s per 500 jobs. No change of `RUNTIME_SCHEMA`: an older runtime ignores the row.
 
-**What it cannot tell apart:** a request that kills the shard during the marker's `sync()` looks like the job. The rule on the first kill covers one such case per job.
+**What it cannot tell apart:** a request that kills the shard during the marker's `sync()` looks like the job, and so does another object of the same isolate, which every kill ends too. The rule on the first kill covers one such case per job.
 
 ### 11.7 Tests, and one run on Cloudflare
 
@@ -609,9 +609,9 @@ of 60, two in one group, 8 in a row; next to a due row that always kills; an ala
 its own turn, a lost action job.
 
 **R26, once, after the review and before the merge.** Not measured yet: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an
-alarm, that an alarm turn has a CPU limit of its own, and the whole case. One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 25 minutes, under 20,000 rows written, no new kind of paid resource.
+alarm, that an alarm turn has a CPU limit of its own, and the whole case. The plan and the rules are in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md). One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 25 minutes, under 20,000 rows written, no new kind of paid resource.
 
-- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind it and 5 due rows; 1 shard with 8 killers in one group;
+- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind the group and 5 due rows; 1 shard with 8 killers in one group;
   1 shard with 50 jobs that are each well under the limit and together over it; 100 turns under a marker without a kill, timed.
 - **Passes if** every killer ends `failed` with `JobKilled` after 5 counted attempts and at most 7 kills (the shard with 8: at most 42); every other job runs exactly
   once and none of the killers' neighbours is charged; the 50 all succeed and none fails; the due rows are delivered; no shard is left with work and no alarm. The `sync()` time is reported, with no limit.

@@ -66,13 +66,15 @@ const spent = new Map<string, number>();
 const taskDies = new Map<string, (kind: JobTurn) => boolean>();
 const duringSync = new Map<string, () => Promise<void> | void>();
 const badDue = new Set<string>();
+/** Shards whose alarm is never told that it is a retry: something set it again after each kill. */
+const noRetries = new Set<string>();
 
 const realAlarm = Shard.prototype.alarm;
 beforeAll(() => {
   Shard.prototype.alarm = async function (this: Shard, info?: AlarmInvocationInfo) {
     const name = (this as unknown as { shardName?: string }).shardName;
     const before = turnsOf(name ?? "").length;
-    await realAlarm.call(this, info);
+    await realAlarm.call(this, noRetries.has(name ?? "") ? undefined : info);
     const mine = turnsOf((this as unknown as { shardName?: string }).shardName ?? "")[before];
     if (mine) mine.ended = true;
   };
@@ -228,15 +230,12 @@ describe.concurrent("a job that is always killed", { timeout: 90_000 }, () => {
 
   it("an alarm set again after each kill, so that no turn is a retry: the job is late soon enough", async () => {
     const s = "kill:rearmed";
+    noRetries.add(s);
     await schedule(s, [["die", 1, { maxAttempts: 2 }], ["fine", 2]]);
-    let last: Seen | undefined;
-    for (const end = Date.now() + 60_000; Date.now() < end && !(last && over(last)); await sleep(300)) {
-      await inside(s, (_i, st) => st.storage.setAlarm(Date.now())).catch(() => undefined);
-      last = await look(s).catch(() => last);
-    }
-    expect(last && over(last)).toBe(true);
-    expect(last!.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 2, last_error: KILLED });
-    once(last!, [2]);
+    const x = await until(s, "all over", over);
+    expect(x.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 2, last_error: KILLED });
+    once(x, [2]);
+    expect(turnsOf(s).some((t) => t.retry)).toBe(false);
   });
 
   it("next to a due row whose handler always kills: each is counted by its own rule, and both end", async () => {
