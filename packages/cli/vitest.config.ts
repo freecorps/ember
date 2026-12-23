@@ -18,6 +18,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/auth-todo.test.ts": 72.9,
   "test/migrate-callers.test.ts": 64.8,
   "test/migrate-auth-load.test.ts": 63.1,
+  "test/migrate-states.test.ts": 62,
   "test/migrate-caches.test.ts": 62.2,
   "test/migrate-customizations.test.ts": 52,
   "test/migrate-wrapped.test.ts": 49.1,
