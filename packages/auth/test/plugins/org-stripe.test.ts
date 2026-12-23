@@ -128,6 +128,19 @@ describe.each([1, ORG_STRIPE_SHARDS])("N = %i", (N) => {
     expect([await status(), (await w.members()).sort()]).toEqual(["accepted", members]);
   });
 
+  it("two open invitations accepted at once make one member (#596)", async () => {
+    const w = await world();
+    const first = await w.invite();
+    const second = N === 1 ? randomAlnum(32) : taggedRandom(bucketOfTag(w.id)!);
+    // Better Auth's invite refuses a second open one: from before that rule, or an import.
+    const [row] = await on(at(w.id), `SELECT * FROM "invitation" WHERE "id" = ?`, first);
+    const columns = Object.keys(row!);
+    await on(at(w.id), `INSERT INTO "invitation" (${columns.map((c) => `"${c}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, ...columns.map((c) => (c === "id" ? second : row![c]!)));
+    const both = await Promise.all([first, second].map((invitationId) => req("/organization/accept-invitation", w.user.token, { invitationId })));
+    expect(both.map((r) => [r.status, r.json.code]).sort()).toEqual([[200, undefined], [400, "USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION"]]);
+    expect((await w.members()).sort()).toEqual([w.owner.id, w.user.id].sort());
+  });
+
   it("afterAddMember (the server-only addMember): the app's hooks, then Stripe's seats", async () => {
     const w = await world();
     orgLog.length = 0;

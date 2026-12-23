@@ -443,8 +443,8 @@ type HookData<K extends keyof OrgHooks> = Parameters<NonNullable<OrgHooks[K]>>[0
  * `beforeCreateOrganization`, `beforeCreateInvitation`, `beforeAcceptInvitation`, `beforeAddMember` and
  * `beforeAddTeamMember` after its checks, outside any transaction, with the ids it read and verified (the session's
  * user, the user row), on every path (HTTP and `api()`). accept-invitation's hook runs before it marks the invitation
- * accepted, so a registration that fails answers with the invitation still pending; before it, somebody who is a member
- * already is refused (#596, `accept-invitation.ts`). The app's own hooks run after it;
+ * accepted, so a registration that fails answers with the invitation still pending; after it, somebody who is a member
+ * already is refused (#596, `accept-invitation.ts`). The app's own hooks run after both;
  * a row an app hook or another path writes for another user is registered by the router's check before each create.
  * Only the organization's shard registers: its id's tag (a new organization is placed on the shard creating it).
  * Its invitation email waits for the run that commits (RC17, `shards/sends.ts`).
@@ -459,8 +459,9 @@ function rebuildOrganization(p: BetterAuthPlugin, refAdd: ShardHooks["refAdd"]):
     const over: OrgHooks = {};
     const first = <K extends keyof OrgHooks>(name: K, users: (d: HookData<K>) => [user: unknown, org: unknown], check?: (d: HookData<K>) => Promise<void>) =>
       wrapped(over, name, () => app[name], (hook) => (async (d: HookData<K>) => {
-        await check?.(d);
+        // First: it may wait for another shard, and what `check` reads must still hold when Better Auth writes.
         await register(...users(d));
+        await check?.(d);
         return (hook as ((d: HookData<K>) => unknown) | undefined)?.call(app, d);
       }) as OrgHooks[K]);
     first("beforeCreateOrganization", (d) => [d.user.id, null]);
