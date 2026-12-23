@@ -734,6 +734,9 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           // The Auth class's own alarm (the uniqueness directory's on Auth shards, #217 c2; none at N = 1), last: the
           // turns above may move the alarm later, and it moves it back to what it still needs.
           if (typeof own === "function") await own.call(this, info, hasWork ? (rearmed ? null : running) : undefined);
+          // Org data written since the replication turn ended: by that alarm (D-94's backfill), or by a request while it
+          // ran, which leaves an alarm already due as it is, and that alarm then replaces it with its own next one (#584).
+          if (reader && typeof own === "function") await armForJournal(storage);
           // A waiting snapshot's asks (one per home, each bounded) never hold the turns above (re-check C m-1).
           await turn?.asked;
         }
@@ -862,9 +865,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         }
       }
       // Org data a request or an Auth command (#235) wrote (journaled by the triggers in its transaction): deliver it now,
-      // not at the next alarm.
+      // not at the next alarm. At N > 1 also what another Auth shard's request wrote here (`remote`) and what its queue
+      // brought (`deliver`: a member's profile, a deleted user's memberships), #584.
       if (reader) {
-        for (const name of ["fetch", "handle", "api", "importAuthTables", "importUsers", "adminRevoke", "applyCommands"]) {
+        for (const name of ["fetch", "handle", "api", "importAuthTables", "importUsers", "adminRevoke", "applyCommands", "remote", "deliver"]) {
           const orig = (Auth.prototype as Record<string, unknown>)[name];
           if (typeof orig !== "function") continue;
           Object.defineProperty(WithOutbox.prototype, name, {

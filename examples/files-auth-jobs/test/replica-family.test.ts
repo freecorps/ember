@@ -12,13 +12,13 @@
  *   shard, one that does not answer in time reported alone (the deadline is the test's, no clock).
  *
  * Deliveries are driven by running each Auth shard's alarm handler (never reading alarm state, #372) until its outbox
- * is idle; no timer is waited on.
+ * is idle; no timer is waited on. One test is about the alarms themselves (#584): it runs no handler after the request.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { selfFetch } from "@freecorps/ember-example-testing";
 import { fromInternet } from "@freecorps/ember-example-testing/edge";
 import { requestSnapshot, type AuthReplicationStatus } from "@freecorps/ember-runtime";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { importPlaceKey, shardOf } from "../../../packages/auth/src/routing.ts";
 import { REPLICAS_DEADLINE, SHARDS_PLACE_KEY, SHARDS_RPCS, shardsAuth } from "./worker.ts";
 
@@ -148,6 +148,26 @@ describe("the replica family at N = 4 (#217 c5b2)", () => {
     await settle();
     expect((await users(w.org)).find((u) => u.id === w.member.id)).toMatchObject({ name: "Again" });
     expect(await states(w.org)).toEqual([{ source: "auth", snapshot: null }]);
+  });
+
+  // Each write reaches the org's home from the member's (`deliver`), which must wake itself: no handler is run here.
+  // Margin: due now, against a home whose next alarm is more than a minute away before the request (awaited first), so
+  // without the wake-up the 15 s always pass. A home shard with nothing recent waits for its daily audit.
+  it.each([
+    ["renames themselves", (m: { token: string }) => call(true, "/update-user", m.token, { name: "Woken" }), ["Owner", "Woken"]],
+    ["deletes their account", (m: { token: string }) => call(true, "/delete-user", m.token, { password: PASSWORD }), ["Owner"]],
+  ] as const)("a member homed on 1 who %s: the org shard hears it from 3 at once (#584)", async (_what, write, names) => {
+    const w = await world(true);
+    const memberNames = () => sql<{ name: string }>(w.org, `SELECT u."name" FROM "auth:member" m JOIN "auth:user" u ON u."id" = m."userId" ORDER BY u."name"`).then((r) => r.map((u) => u.name));
+    await settle();
+    expect(await memberNames()).toEqual(["Member", "Owner"]);
+    await vi.waitFor(async () => {
+      const next = await runInDurableObject(authAt(O), (_i, st) => st.storage.getAlarm());
+      expect(next! - Date.now()).toBeGreaterThan(60_000);
+      expect(await backlog(authAt(O))).toBe(0);
+    }, { timeout: 10_000, interval: 100 });
+    await write(w.member);
+    await vi.waitFor(async () => expect(await memberNames()).toEqual(names), { timeout: 15_000, interval: 100 });
   });
 
   it("D-95: a resync reaching another shard is refused (no wipe); the admin hook routes to the home; `all` reports a silent shard alone", async () => {
