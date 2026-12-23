@@ -299,10 +299,17 @@ const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity doe
 const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
 /**
  * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
- * structured clone keeps it, JSON leaves it out).
+ * structured clone keeps it, JSON leaves it out). A clone, since the app's `verify` may keep, and change, the one it gave;
+ * a structured one, as its attachment is, so an instance of an app's class is plain data from the start and every
+ * function gets a copy of it (`ownIdentity`).
  */
 const kept = (identity: Identity): Identity => {
-  const own = ownIdentity(identity); // the app's `verify` may keep, and change, the one it gave
+  let own: Identity;
+  try {
+    own = structuredClone(identity);
+  } catch {
+    own = ownIdentity(identity); // a function in the claims: no attachment takes it, and the client is told so
+  }
   return { ...own, claims: own.claims } as Identity;
 };
 /**
@@ -907,6 +914,8 @@ export const MAX_LEASE_BATCH = 100;
 export type ActionJobOutcome = ({ jobId: string; error: { code: string; message: string } | null } | { jobId: string; released: true }) & { leaseUntil?: number };
 /** What `Shard.claimActionJobs` answers per job. `checked`: this shard takes an outcome only under the claim it names. */
 export type ActionJobClaim = { run: boolean; leaseMs?: number; leaseUntil?: number; checked?: true };
+/** What `Shard.settleActionJobs` answers. `final`: the shard refused that outcome (`EmberError`): sending it again is no use. */
+export type SettleAnswer = { stale: string[]; failed?: Array<{ jobId: string; message: string; final?: true }> };
 
 /** Changes of one delivery pass, per socket; `skip`: subscribers handled at the end of the pass. */
 type Delivery = { perSocket: Map<string, string[]>; skip: Set<string>; diffs?: Map<QueryEntry, { from: EntrySnapshot; json: string | null }> };
@@ -6670,10 +6679,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    *
    * An outcome that names its claim (`leaseUntil`) is taken only while that claim is the job's current one, so a report
    * sent again after its answer was lost never settles a later claim (#566). The claim is the row's `run_at`: while a job
-   * is `claimed`, only the claim and `released` write it, and a later claim's lease ends later. `stale`: the jobs whose
-   * outcome named a claim that is over.
+   * is `claimed`, only the claim and `released` write it. A later claim's lease ends at another time: after the earlier
+   * lease, or, when that claim was `released`, maybe before it (a deploy shortened `leaseMs`). `stale`: the jobs whose
+   * outcome named a claim that is over. `failed`: those whose outcome could not be written, which does not hold
+   * back the others; a consumer that names no claim is told by a throw, at the end.
    */
-  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<{ stale: string[] }> {
+  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<SettleAnswer> {
     this.setShardName(shard);
     // The consumer logs it and acks: the jobs are still `claimed`, and run again when their lease runs out (at least once).
     this.assertNotAhead();
@@ -6683,14 +6694,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let settled = false;
     let arm = false;
     const stale: string[] = [];
-    for (const o of outcomes) {
-      if (!o || typeof o.jobId !== "string") continue;
+    const failed: NonNullable<SettleAnswer["failed"]> = [];
+    let thrown: unknown;
+    const settle = (o: ActionJobOutcome) => {
       const job = this.driver.exec("SELECT * FROM _jobs WHERE job_id = ? AND state = 'claimed'", o.jobId).rows[0];
       if (typeof o.leaseUntil === "number" && job?.run_at !== o.leaseUntil) {
         stale.push(o.jobId);
-        continue;
+        return;
       }
-      if (!job) continue;
+      if (!job) return;
       settled = true;
       if ("released" in o && o.released === true) {
         this.warmAll();
@@ -6699,7 +6711,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.driver.exec("UPDATE _jobs SET run_at = ?, updated_at = ? WHERE id = ? AND state = 'claimed'", now, now, job.id as number);
         this.jobChanged(o.jobId);
         arm = true;
-        continue;
+        return;
       }
       const error = "error" in o ? o.error : null;
       if (error === null) {
@@ -6710,16 +6722,30 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.driver.transaction(() => this.failJob(job, error));
         arm = true;
       }
+    };
+    for (const o of outcomes) {
+      if (!o || typeof o.jobId !== "string") continue;
+      try {
+        settle(o);
+      } catch (e) {
+        thrown ??= e;
+        failed.push({ jobId: o.jobId, message: errorInfo(e).message, ...(e instanceof EmberError ? { final: true as const } : {}) });
+        settled = arm = true; // its row is as it was, `claimed`: the alarm of its lease stands
+      }
     }
-    if (!settled) return { stale };
+    const answer = (): SettleAnswer => {
+      if (failed.length && !outcomes.every((o) => typeof o?.leaseUntil === "number")) throw thrown;
+      return failed.length ? { stale, failed } : { stale };
+    };
+    if (!settled) return answer();
     // A settled job released the rows it leased (due-indexes.md §8.2): their next time may come first.
     if (this.due.needsArm) arm = true;
     if (!arm) {
       this.nextJobAt = known;
-      return { stale };
+      return answer();
     }
     this.armAlarm(undefined, true);
-    return { stale };
+    return answer();
   }
 
   /**
