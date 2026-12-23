@@ -52,7 +52,7 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
   const review = r.findings.filter((f) => f.severity === "review" && f.code !== "use-node");
   const useNode = r.findings.filter((f) => f.code === "use-node");
   out.push("## Summary", "", "| | |", "|---|---|");
-  out.push(`| Files | ${r.files.length}: ${by("converted")} converted, ${by("unchanged")} unchanged, ${by("copied")} copied, ${by("generated")} generated, ${by("skipped")} skipped |`);
+  out.push(`| Files | ${r.files.length}: ${by("converted")} converted, ${by("unchanged")} unchanged, ${by("copied")} copied, ${by("generated")} generated, ${by("skipped")} skipped${r.notConverted.length ? `, **${r.notConverted.length} not converted**` : ""} |`);
   out.push(`| Made synchronous | ${r.sync.converted} functions (${r.sync.handlers} query/mutation handlers, ${r.sync.helpers} helpers) |`);
   out.push(`| Stay async | ${r.sync.blocked} (listed below) |`);
   for (const [k, n] of [...totals].sort((x, y) => y[1] - x[1])) out.push(`| ${esc(k)} | ${n} |`);
