@@ -27,6 +27,7 @@ import { QueryImpl, type QueryEnv, type ScannedRow, type TableRuntime } from "./
 import type { Doc, Identity, ReadSet } from "./types.ts";
 import { DEFAULT_LIMITS } from "./limits.ts";
 import { localAuthCommands } from "./auth-commands.ts";
+import { syncRun } from "./sync-value.ts";
 
 const unsupported = (what: string) => new EmberError(OFFLINE_UNSUPPORTED, `${what} is not available in mutations run on the client`);
 
@@ -415,7 +416,8 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   // The server's transaction budget: a replica has none.
   const meta = { getTransactionMetrics: call("ctx.meta.getTransactionMetrics") };
   // `ctx.authCommands` (#235, docs/design/auth-commands.md §2): a local run records nothing; the server's run writes the command.
-  const value = fn.handler({ db, auth: authApi(identity, undefined, call("ctx.auth.user")), fail: failApi(fn), now, random, scheduler, storage, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta, authCommands: localAuthCommands() }, a);
+  const ctx = { db, auth: authApi(identity, undefined, call("ctx.auth.user")), fail: failApi(fn), now, random, scheduler, storage, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta, authCommands: localAuthCommands() };
+  const value = syncRun("mutation", "(local)", () => fn.handler(ctx, a));
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});
     throw new EmberError("AsyncHandler", "mutation handlers must be synchronous");

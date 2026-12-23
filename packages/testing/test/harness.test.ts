@@ -1,6 +1,6 @@
 // PR 5b (v0.10): ctx.storage in memory, measure / lastStats, close / dispose, advance syncing replicas between jobs,
 // and convexTest forwarding app / triggers / replicas / limits.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   actionGeneric as action,
   anyApi,
@@ -17,6 +17,7 @@ import {
   moduleEnv,
   mutationGeneric as mutation,
   queryGeneric as query,
+  syncValue,
   unsafeRef,
   v,
   type ApiFromModules,
@@ -295,6 +296,31 @@ describe("measure / lastStats", () => {
     expect(m.stats.rowsWritten).toBe(3);
   });
 
+  it("t.run: a synchronous callback's ctx ends with it, as a mutation's (#518)", async () => {
+    const t = emberTest({
+      schema: defineSchema({ items: defineTable({ n: v.number() }) }),
+      modules: {
+        m: {
+          late: mutation({
+            handler: (async (ctx: any) => {
+              await null;
+              ctx.db.insert("items", { n: 1 });
+            }) as any,
+          }),
+        },
+      },
+    });
+    await t.run((ctx) => {
+      try {
+        (ctx as any).runMutation("m:late");
+      } catch {
+        // refused: it returned a Promise
+      }
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await t.run((ctx) => ctx.db.query("items").collect())).toEqual([]);
+  });
+
   it("t.run: what an async callback writes after its first await counts too (once)", async () => {
     using t = emberTest({ schema, modules: { items } });
     const { stats } = await t.measure(() =>
@@ -563,5 +589,46 @@ describe("emberTest({ env }) and the module-level env", () => {
     expect(active()).toBeUndefined();
     outer.close();
     expect(active()).toBeUndefined();
+  });
+});
+
+describe("syncValue in actions", () => {
+  it("an action and an HTTP action that ignore its error fail, as in the runtime", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const gate = (ctx: { auth: { getUserIdentity(): unknown } }) => {
+      try {
+        if (!syncValue(ctx.auth.getUserIdentity())) return "denied";
+      } catch {}
+      return "secret";
+    };
+    const modules = { books: { act: action({ args: {}, handler: async (ctx) => gate(ctx) }), read: query({ args: {}, handler: (ctx) => gate(ctx) }) } };
+    const http = httpRouter().route({ path: "/gate", method: "GET", handler: httpAction(async (ctx) => new Response(gate(ctx))) });
+    const t = emberTest({ schema: defineSchema({ tables: {} }), modules, http });
+    await expect(t.action(unsafeRef("books:act"), {})).rejects.toMatchObject({ code: "AsyncHandler" });
+    await expect(t.fetch("/gate")).rejects.toMatchObject({ code: "AsyncHandler" });
+    expect(await t.query(unsafeRef("books:read"), {})).toBe("denied");
+    expect(log).toHaveBeenCalledTimes(2);
+    log.mockRestore();
+  });
+
+  it("t.run: a refusal that an async callback ignores fails it, and nothing it wrote before is kept", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }) } });
+    using t = emberTest({ schema, modules: {} });
+    const unhandled: unknown[] = [];
+    const seen = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", seen);
+    const refusedRun = t.run(async (ctx) => {
+      ctx.db.insert("books", { title: "early" });
+      try {
+        syncValue(Promise.resolve(1));
+      } catch {}
+      await Promise.resolve();
+      throw new Error("late");
+    });
+    await expect(refusedRun).rejects.toMatchObject({ code: "AsyncHandler", message: expect.stringContaining("in mutation t.run") });
+    await new Promise((r) => setTimeout(r, 0));
+    process.off("unhandledRejection", seen);
+    expect(unhandled).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("books").collect())).toEqual([]);
   });
 });

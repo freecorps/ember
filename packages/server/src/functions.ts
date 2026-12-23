@@ -938,7 +938,9 @@ function withMiddlewares(type: FunctionType, chain: readonly AnyMiddleware[], ha
     if (thenable(out) || !runHooks) return out; // a Promise: the engine refuses it (AsyncHandler)
     for (const f of hooks) {
       const r = f(c, out);
-      if (thenable(r)) throw new EmberError("AsyncHandler", `${type}.use(): onSuccess of queries and mutations must be synchronous`);
+      if (!thenable(r)) continue;
+      Promise.resolve(r).catch(() => {});
+      throw new EmberError("AsyncHandler", `${type}.use(): onSuccess of queries and mutations must be synchronous`);
     }
     return out;
   };
