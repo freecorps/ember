@@ -3,14 +3,14 @@
 // state, sub-model A1a's S jobs (every scenario, crash fault, safety and liveness, each printing its statistics), and
 // the seeded bugs, each of which must produce a counterexample within 30 s at S bounds or the run fails.
 
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { BudgetExceeded, check, formatStats, Violation, type Model, type Step } from "./checker.ts";
 import { a1aModel, a1aSJobs, A1A_S, type A1aBug } from "./a1a.ts";
 
 const S_BUDGET = 2_500_000;
 
 /** A counter 0..max; `fault` steps, a `loop` back edge and a `stuck` state are switchable. */
-function toy(o: { max: number; badAt?: number; loop?: boolean; stuck?: number; faultLoop?: boolean; stutterAt?: number; slowGoal?: number; bytes?: number }): Model<number> {
+function toy(o: { max: number; badAt?: number; loop?: boolean; stuck?: number; faultLoop?: boolean; stutterAt?: number; onGoal?: () => void; bytes?: number }): Model<number> {
   return {
     name: "toy",
     initial: () => [0],
@@ -31,8 +31,7 @@ function toy(o: { max: number; badAt?: number; loop?: boolean; stuck?: number; f
     show: String,
     invariant: (n) => (n === o.badAt ? `reached ${n}` : null),
     goal: (n) => {
-      // Only the liveness pass asks for goals: a slow goal makes that pass, not the safety pass, outlast a time limit.
-      for (const t = performance.now(); performance.now() - t < (o.slowGoal ?? 0); );
+      o.onGoal?.(); // (only the liveness pass asks for goals)
       return n === o.max;
     },
     vector: [["n", o.max + 1]],
@@ -75,9 +74,19 @@ describe("the checker", () => {
   });
 
   test("the time limit covers the liveness pass too", () => {
-    // Safety (no goal calls) is well within 200 ms; liveness calls the 5 ms goal at least once per state (≥ 255 ms).
-    expect(() => check(toy({ max: 50, slowGoal: 5 }), { budget: 100, timeLimitMs: 200 })).toThrow(/over 200 ms/);
-    expect(check(toy({ max: 50, slowGoal: 5 }), { budget: 100, liveness: false, timeLimitMs: 200 }).states).toBe(51);
+    // The clock moves only here, 5 ms for each goal that is asked: never in the safety pass, and at least once per state
+    // (≥ 255 ms) in the liveness pass. By the real clock, a runner that stood still for 200 ms failed the safety pass.
+    let ms = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => ms);
+    try {
+      const slow = toy({ max: 50, onGoal: () => void (ms += 5) });
+      expect(check(slow, { budget: 100, liveness: false, timeLimitMs: 200 }).states).toBe(51);
+      expect(ms).toBe(0);
+      expect(() => check(slow, { budget: 100, timeLimitMs: 200 })).toThrow(/over 200 ms/);
+      expect(ms).toBeGreaterThan(200);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("a state too large for the frontier's encoding fails the run instead of corrupting it", () => {
