@@ -1902,10 +1902,10 @@ export class Analysis {
     return [...out, ...this.started.of(fn)];
   }
 
-  /** Whether `fn` waits on what it returns: an async function. (What a handler returns, Ember refuses itself.) */
+  /** Whether `fn` waits on what it returns: an async function, a generator too. (What a handler returns, Ember refuses itself.) */
   waitsOnReturn(fn: FnNode): boolean {
     const role = this.candidates.get(fn)?.role;
-    return isAsync(fn) && !(fn as ts.FunctionDeclaration).asteriskToken && role !== "handler" && role !== "middleware" && role !== "trigger";
+    return isAsync(fn) && role !== "handler" && role !== "middleware" && role !== "trigger";
   }
   /** `svc.allowed(id)` of a package that is not resolved, or of an `any`: most likely it waits. */
   private callsUnknown(n: ts.Node | undefined): boolean {
