@@ -65,7 +65,7 @@ await ctx.onShard(r.shard).runMutation(internal.invites.accept, { tokenHash: r.h
   env and makes no request of any kind. It answers `{ ok: true, shard, hash, expiresAt }` or `{ ok: false, reason }`.
 - **`kind` is required**, one shard kind or a list. Otherwise a handler written for `org` could take a token minted in a
   `user` shard, and trust a row that its user controls.
-- **`ttlMs`** is finite and above 0, and the expiry fits the format; anything else throws. The token holds whole seconds,
+- **`ttlMs`** is finite and at least 1, and the expiry fits the format; anything else throws. The token holds whole seconds,
   rounded up. **`expiresAt`** is that number times 1,000, the same from `mint` and `verify`, or `null` for `"never"`. A
   token is expired when `expiresAt <= now`.
 - **`bind`**: when the option is present but `undefined`, `mint` throws, so a missing cookie never makes an unbound token.
@@ -154,8 +154,9 @@ in the URL's fragment, from which the page sends it in a `POST`.
   the docs say so: rotate again after such a rollback.
 - **At least 32 bytes.** A token lets its holder guess the secret offline, so a shorter one, set by hand, is refused
   like a missing one. The deploy generates 32 random bytes.
-- **No secret bound:** `mint` and `verify` throw `TokenSecretMissing`. Only with `EMBER_ENV = "local"` is there a fixed
-  development secret. File URLs warn and use the development secret instead; for tokens that would mean anyone could mint.
+- **No secret bound:** `mint` and `verify` throw `TokenSecretMissing`. Only under `ember dev` (`EMBER_LOCAL_DEV=1`)
+  is there a fixed development secret: `EMBER_ENV` is `local` in a deployed environment of that name too. File URLs warn
+  and use the development secret instead; for tokens that would mean anyone could mint.
 - **Previews** have their own secret, so a production link does not open in a preview with copied data.
 
 ### 2.5 `bind`

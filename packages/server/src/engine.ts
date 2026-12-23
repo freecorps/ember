@@ -74,6 +74,7 @@ import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_IND
 import { idMicros } from "./ids.ts";
 
 import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
+import { mintToken, tokenKeys, type MintedToken, type TokenKeys, type TokenMintOptions } from "./tokens.ts";
 import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMAND_PENDING_SQL, AUTH_COMMANDS_DDL, authCommandContent, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
 
 /** The copied table `ctx.auth.user()` reads. */
@@ -109,6 +110,8 @@ export interface CreateEngineOptions {
   compactFormat?: CompactFormat;
   /** The shard this engine serves (`<kind>:<key>`), for functions declared with `shard:`; unknown = not checked. */
   shardName?: () => string | null | undefined;
+  /** The secrets `ctx.tokens.mint` signs with (`tokenKeys`), read at each use. Without it, `mint` throws `TokenSecretMissing`. */
+  tokens?: () => TokenKeys;
   /** The app's Auth shards (`ember.shards`, default 1): `ctx.authCommands` routes each command at insert (#235, §4.2). */
   authShards?: number;
   /**
@@ -719,6 +722,7 @@ class EngineImpl implements Engine {
   private readonly scopes: ComponentScopes;
   private readonly shardName: () => string | null | undefined;
   private readonly authShards: number;
+  private readonly tokenKeys: () => TokenKeys;
   /** Physical table -> its triggers (app tables only). */
   private readonly triggers: ReadonlyMap<string, readonly TriggerFn[]>;
   /** `ctx.txn` states used so far, by name: a second one of the same name is refused. */
@@ -748,6 +752,7 @@ class EngineImpl implements Engine {
     this.storageOpts = { shard: () => null, ...o.storage };
     this.shardName = o.shardName ?? (() => this.storageOpts.shard());
     this.authShards = o.authShards ?? 1;
+    this.tokenKeys = o.tokens ?? (() => tokenKeys([]));
     this.jobs = o.scheduledFunctions;
     this.scopes = scopesOf(o.schema);
     this.compact = (o.tableStorage ?? "compact") === "compact";
@@ -2265,6 +2270,7 @@ class EngineImpl implements Engine {
       random: st.random,
       scheduler: this.mutationScheduler(scope, st),
       storage: this.mutationStorage(st, filesExec),
+      tokens: { mint: (options: TokenMintOptions) => this.mintToken(scope, st, options) },
       runQuery: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "query");
@@ -2286,6 +2292,14 @@ class EngineImpl implements Engine {
     if (component) c.component = component;
     if (applier) (c as Record<symbol, unknown>)[REPLICA_SQL] = (statement: string, ...params: SqlValue[]) => st.tx.exec(statement, ...params);
     return c;
+  }
+
+  /** `ctx.tokens.mint` of a mutation (docs/design/routing.md §2). The nonce is never `ctx.random()`, which a client can replay. */
+  private mintToken(scope: Scope, st: MutationState, options: TokenMintOptions): MintedToken {
+    alive(st.tx);
+    const shard = this.shardName();
+    if (!shard) throw new EmberError("InvalidFunction", "ctx.tokens.mint: this shard's name is not known yet");
+    return mintToken(this.tokenKeys(), { shard, component: scope.path.join("/"), now: st.now }, options);
   }
 
   private checkDepth(st: MutationState): void {
