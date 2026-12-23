@@ -702,12 +702,22 @@ export function markTokenRead(track: IdentityTrack | undefined): void {
   for (let t = track; t && !t.token; t = t.parent) t.token = true;
 }
 
-/** A deep copy of what a function could change in place. Anything else, such as an instance of an app's class, is shared. */
+/**
+ * A deep copy of the data a function could change in place. An instance of any other class is shared, methods and all: an
+ * action may get one from the app's `verify`, a socket keeps none (the runtime's `kept`).
+ */
 function copyOf<T>(x: T): T {
   if (typeof x !== "object" || x === null) return x;
   if (Array.isArray(x)) return x.map(copyOf) as T;
   if (x instanceof Date) return new Date(x.getTime()) as T;
   if (x instanceof Uint8Array) return Uint8Array.prototype.slice.call(x) as T; // a Node Buffer's own `slice` shares its memory
+  if (x instanceof ArrayBuffer) return x.slice(0) as T;
+  if (ArrayBuffer.isView(x)) {
+    // The other typed arrays and `DataView`: each on the bytes it covers, not the whole buffer behind it.
+    const view = x as ArrayBufferView & { length?: number };
+    const bytes = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+    return new (x.constructor as new (b: ArrayBufferLike, at: number, n: number) => T)(bytes, 0, view.length ?? view.byteLength);
+  }
   if (x instanceof Map) return new Map(Array.from(x, copyOf)) as T;
   if (x instanceof Set) return new Set(Array.from(x, copyOf)) as T;
   const proto = Object.getPrototypeOf(x) as object | null;

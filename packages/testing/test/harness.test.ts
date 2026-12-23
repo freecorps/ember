@@ -658,6 +658,28 @@ describe("transaction state (defineTxnState)", () => {
   });
 });
 
+describe("the identity an action gets", () => {
+  it("is a copy of its own: what the action or an HTTP action changes in it reaches nothing it calls, nor the test's own", async () => {
+    type Who = { auth: { getUserIdentity(): unknown }; runQuery(f: unknown, a: object): Promise<unknown> };
+    const promote = async (ctx: unknown) => {
+      const c = ctx as Who;
+      const me = (await c.auth.getUserIdentity()) as { claims: { role: string } };
+      me.claims.role = "admin";
+      expect(await c.auth.getUserIdentity()).toBe(me);
+      return c.runQuery(unsafeRef("books:role"), {});
+    };
+    const role = query({ args: {}, handler: (ctx) => (ctx.auth.getUserIdentity()?.claims as { role: string } | undefined)?.role ?? null });
+    const http = httpRouter().route({ path: "/promote", method: "GET", handler: httpAction(async (ctx) => new Response(String(await promote(ctx)))) });
+    const t = emberTest({ schema: defineSchema({ tables: {} }), modules: { books: { promote: action({ args: {}, handler: promote }), role } }, http });
+    const identity = { subject: "eve", issuer: "test", claims: { role: "guest" } };
+    const eve = t.withIdentity(identity);
+    expect(await eve.action(unsafeRef("books:promote"), {})).toBe("guest");
+    expect(await (await eve.fetch("/promote")).text()).toBe("guest");
+    expect(identity.claims.role).toBe("guest");
+    t.close();
+  });
+});
+
 describe("syncValue in actions", () => {
   it("an action and an HTTP action that ignore its error fail, as in the runtime", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});

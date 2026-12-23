@@ -12,7 +12,7 @@ import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
 import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
-import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
+import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
@@ -259,7 +259,7 @@ interface LeaseRpc {
   settleActionJob(shard: string, jobId: string, error: { code: string; message: string } | null): Promise<void>;
   claimActionJobs(shard: string, jobIds: string[]): Promise<ActionJobClaim[]>;
   /** Nothing is answered by a shard of the runtime before #566. */
-  settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<{ stale: string[] } | undefined>;
+  settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<SettleAnswer | undefined>;
 }
 
 /** A queued action job's run: a system one, as the job (`#<row>` names none: a shard's old row without an id). */
@@ -343,17 +343,24 @@ const reportAgain = (e: unknown) => (e as { name?: unknown } | null)?.name !== "
 /**
  * Reports outcomes to their shard, each try on a new stub: one whose object was killed fails every later call, though the
  * shard runs again (#566). A report that failed may have arrived, so it is sent again only for the jobs whose shard
- * checks the claim (`until`), while their lease lasts and `mayTry` allows it. An overloaded shard gets only the last
- * try. Never throws: a job left unreported runs again when its lease runs out (at least once).
+ * checks the claim (`until`), while their lease lasts and `mayTry` allows it; of an answered one, only those that the
+ * shard could not write (`failed`). An overloaded shard gets only the last try. Never throws: a job left unreported runs again when its lease runs out (at least once).
  */
 async function reportOutcomes(owner: () => LeaseRpc, shard: string, items: Settling[], mayTry: (at: number) => boolean): Promise<void> {
+  const say = (l: readonly Settling[], why: string) => console.error(`ember: could not report ${l.length} action job(s) on ${shard} (${jobsText(l)}): ${why}`);
   for (let tried = 0; ; ) {
     let thrown: unknown;
     try {
       const r = await owner().settleActionJobs(shard, items.map((i) => i.o));
       const stale = items.filter((i) => r?.stale.includes(i.o.jobId));
       if (stale.length) console.warn(`ember: ${stale.length} action job outcome(s) not taken by ${shard}: the claim is over (its lease ran out${tried ? ", or an earlier try of this report arrived" : ""}): ${jobsText(stale)}`);
-      return;
+      const why = new Map(r?.failed?.map((f) => [f.jobId, f]));
+      if (!why.size) return;
+      const refused = items.filter((i) => why.get(i.o.jobId)?.final);
+      if (refused.length) say(refused, why.get(refused[0]!.o.jobId)!.message);
+      items = items.filter((i) => why.has(i.o.jobId) && !refused.includes(i));
+      if (!items.length) return;
+      thrown = new Error(why.get(items[0]!.o.jobId)!.message);
     } catch (e) {
       thrown = e;
     }
@@ -371,7 +378,7 @@ async function reportOutcomes(owner: () => LeaseRpc, shard: string, items: Settl
     const at = Date.now() + wait;
     const again = waits.length && reportAgain(thrown) && mayTry(at) ? items.filter((i) => i.until !== undefined && at < i.until) : [];
     const left = items.filter((i) => !again.includes(i));
-    if (left.length) console.error(`ember: could not report ${left.length} action job(s) on ${shard} (${jobsText(left)}): ${messageOf(thrown)}`);
+    if (left.length) say(left, messageOf(thrown));
     if (!again.length) return;
     items = again;
     tried += waits.length;
