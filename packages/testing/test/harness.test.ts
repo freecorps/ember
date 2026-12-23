@@ -1,6 +1,6 @@
 // PR 5b (v0.10): ctx.storage in memory, measure / lastStats, close / dispose, advance syncing replicas between jobs,
 // and convexTest forwarding app / triggers / replicas / limits.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   actionGeneric as action,
   anyApi,
@@ -11,12 +11,14 @@ import {
   defineShard,
   defineTable,
   defineTriggers,
+  defineTxnState,
   httpAction,
   httpRouter,
   internalMutationGeneric as internalMutation,
   moduleEnv,
   mutationGeneric as mutation,
   queryGeneric as query,
+  syncValue,
   unsafeRef,
   v,
   type ApiFromModules,
@@ -295,6 +297,31 @@ describe("measure / lastStats", () => {
     expect(m.stats.rowsWritten).toBe(3);
   });
 
+  it("t.run: a synchronous callback's ctx ends with it, as a mutation's (#518)", async () => {
+    const t = emberTest({
+      schema: defineSchema({ items: defineTable({ n: v.number() }) }),
+      modules: {
+        m: {
+          late: mutation({
+            handler: (async (ctx: any) => {
+              await null;
+              ctx.db.insert("items", { n: 1 });
+            }) as any,
+          }),
+        },
+      },
+    });
+    await t.run((ctx) => {
+      try {
+        (ctx as any).runMutation("m:late");
+      } catch {
+        // refused: it returned a Promise
+      }
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(await t.run((ctx) => ctx.db.query("items").collect())).toEqual([]);
+  });
+
   it("t.run: what an async callback writes after its first await counts too (once)", async () => {
     using t = emberTest({ schema, modules: { items } });
     const { stats } = await t.measure(() =>
@@ -563,5 +590,97 @@ describe("emberTest({ env }) and the module-level env", () => {
     expect(active()).toBeUndefined();
     outer.close();
     expect(active()).toBeUndefined();
+  });
+});
+
+describe("transaction state (defineTxnState)", () => {
+  it("is flushed by mutations, t.run and each write of an async t.run", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }), index: defineTable({ titles: v.string() }) } });
+    const added = defineTxnState("added", { create: () => [] as string[], flush: (ctx, xs) => void ctx.db.insert("index", { titles: xs.join() }) });
+    const triggers = defineTriggers({ books: (ctx, c) => void ctx.txn.get(added).push(String(c.newDoc?.title)) });
+    const add = mutation({ args: { titles: v.array(v.string()) }, handler: (ctx, { titles }) => { for (const title of titles) ctx.db.insert("books", { title }); } });
+    const t = emberTest({ schema, modules: { books: { add } }, triggers });
+    const index = () => t.run((ctx) => ctx.db.query("index").collect().map((d) => d.titles));
+    await t.mutation(unsafeRef<"mutation">("books:add"), { titles: ["a", "b"] });
+    await t.run((ctx) => { ctx.db.insert("books", { title: "c" }); });
+    expect(await index()).toEqual(["a,b", "c"]);
+    await t.run(async (ctx) => {
+      ctx.db.insert("books", { title: "d" });
+      ctx.db.insert("books", { title: "e" });
+      await Promise.resolve();
+      ctx.db.insert("books", { title: "f" });
+      ctx.db.insert("books", { title: "g" });
+      expect(() => ctx.txn.get(added)).toThrow(expect.objectContaining({ code: "TxnStateFlushed" }));
+    });
+    expect(await index()).toEqual(["a,b", "c", "d,e", "f", "g"]);
+    t.close();
+  });
+
+  it("fails an async t.run whose flush throws: nothing of it is written, before its first await or after", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }), notes: defineTable({ text: v.string() }) } });
+    const strict = defineTxnState("strict", { create: () => ({}), flush: () => { throw new Error("cannot index"); } });
+    const t = emberTest({ schema, modules: {}, triggers: defineTriggers({ books: (ctx) => void ctx.txn.get(strict) }) });
+    const unhandled: unknown[] = [];
+    const on = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", on);
+    let after: unknown;
+    try {
+      await expect(
+        t.run(async (ctx) => {
+          ctx.db.insert("books", { title: "a" });
+          await Promise.resolve();
+          try { ctx.db.insert("notes", { text: "kept?" }); } catch (e) { after = e; }
+          throw new Error("later");
+        }),
+      ).rejects.toThrow("cannot index");
+      await new Promise((r) => setTimeout(r, 5));
+    } finally {
+      process.off("unhandledRejection", on);
+    }
+    expect(after).toMatchObject({ code: "AsyncHandler" });
+    expect(unhandled).toEqual([]);
+    expect(await t.run((ctx) => [...ctx.db.query("books").collect(), ...ctx.db.query("notes").collect()])).toEqual([]);
+    t.close();
+  });
+});
+
+describe("syncValue in actions", () => {
+  it("an action and an HTTP action that ignore its error fail, as in the runtime", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const gate = (ctx: { auth: { getUserIdentity(): unknown } }) => {
+      try {
+        if (!syncValue(ctx.auth.getUserIdentity())) return "denied";
+      } catch {}
+      return "secret";
+    };
+    const modules = { books: { act: action({ args: {}, handler: async (ctx) => gate(ctx) }), read: query({ args: {}, handler: (ctx) => gate(ctx) }) } };
+    const http = httpRouter().route({ path: "/gate", method: "GET", handler: httpAction(async (ctx) => new Response(gate(ctx))) });
+    const t = emberTest({ schema: defineSchema({ tables: {} }), modules, http });
+    await expect(t.action(unsafeRef("books:act"), {})).rejects.toMatchObject({ code: "AsyncHandler" });
+    await expect(t.fetch("/gate")).rejects.toMatchObject({ code: "AsyncHandler" });
+    expect(await t.query(unsafeRef("books:read"), {})).toBe("denied");
+    expect(log).toHaveBeenCalledTimes(2);
+    log.mockRestore();
+  });
+
+  it("t.run: a refusal that an async callback ignores fails it, and nothing it wrote before is kept", async () => {
+    const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }) } });
+    using t = emberTest({ schema, modules: {} });
+    const unhandled: unknown[] = [];
+    const seen = (e: unknown) => void unhandled.push(e);
+    process.on("unhandledRejection", seen);
+    const refusedRun = t.run(async (ctx) => {
+      ctx.db.insert("books", { title: "early" });
+      try {
+        syncValue(Promise.resolve(1));
+      } catch {}
+      await Promise.resolve();
+      throw new Error("late");
+    });
+    await expect(refusedRun).rejects.toMatchObject({ code: "AsyncHandler", message: expect.stringContaining("in mutation t.run") });
+    await new Promise((r) => setTimeout(r, 0));
+    process.off("unhandledRejection", seen);
+    expect(unhandled).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("books").collect())).toEqual([]);
   });
 });

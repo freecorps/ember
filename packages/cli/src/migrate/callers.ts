@@ -39,6 +39,7 @@ export class Callers {
     this.references = new References(a);
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(sf));
     for (const sf of app) this.register(sf, guarded);
+    for (const [fn, call] of a.auth?.triggerCalls ?? []) this.registered.set(fn, new Set([call]));
     for (const fn of this.registered.keys()) this.units.add(fn);
     for (const sf of app) this.declare(sf);
     // Greatest fixed point: all are known until a reference says otherwise.

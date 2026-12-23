@@ -1,9 +1,13 @@
 import { describe, expect, test } from "vitest";
 import {
+  composeApp,
   createEngine,
+  defineApp,
+  defineComponent,
   defineSchema,
   defineShard,
   defineTable,
+  defineTxnState,
   EmberError,
   internalMutationGeneric,
   makeId,
@@ -315,4 +319,127 @@ describe("the source family (auth, auth:<k>)", () => {
     // The control: the same row from `global:main` itself applies.
     expect(engine.runMutation("_ember:replicaApply", { source: REPLICATED_SOURCE, prev: 0, rows: [row] }).value).toMatchObject({ applied: 1 });
   });
+});
+
+// `ctx.auth.user()` (contracts.md "ctx.auth.user()"): the caller's row in the shard's copy of `auth:user`, null for who
+// is not in it, and an error where no copy says so.
+describe("ctx.auth.user()", () => {
+  const me = queryGeneric({ args: {}, handler: (ctx) => ctx.auth.user() });
+  const app = {
+    "_ember:replicaApply": replicaApplyFunction(() => schema.manifest),
+    "t:me": me,
+    "t:rename": internalMutationGeneric({ args: {}, handler: (ctx) => ctx.auth.user()?.name ?? null }),
+    "t:gated": queryGeneric({ args: {}, authorize: (ctx) => void ctx.auth.user(), handler: () => "ok" }),
+  };
+  const as = (subject: string) => ({ identity: { subject } });
+  const seeded = (shard: string) => {
+    const e = createEngine({ schema, functions: app, driver: createNodeSqliteDriver(), shardName: () => shard });
+    e.migrate();
+    return e;
+  };
+  const ana = { table: "auth:user", id: "u1", doc: { name: "Ana" } };
+  const deliver = (e: ReturnType<typeof seeded>, end: { end?: { cut: number } } = { end: { cut: 1 } }) => e.runMutation("_ember:replicaApply", { source: "auth", snapshot: { id: "s1", first: true, rows: [ana], ...end } });
+  const code = (f: () => unknown) => {
+    try {
+      f();
+      return "ok";
+    } catch (e) {
+      return (e as EmberError).code;
+    }
+  };
+
+  test("answers the caller's copied row, null for a stranger and for nobody", () => {
+    const e = seeded("org:acme");
+    deliver(e);
+    expect(e.runQuery("t:me", {}, as("u1")).value).toMatchObject({ id: "u1", name: "Ana" });
+    expect(e.runMutation("t:rename", {}, as("u1")).value).toBe("Ana");
+    expect(e.runQuery("t:me", {}, as("u2")).value).toBeNull();
+    expect(e.runQuery("t:me", {}).value).toBeNull();
+  });
+
+  test("reads the identity (no shared result) and the row (reactive)", () => {
+    const e = seeded("org:acme");
+    deliver(e);
+    for (const ctx of [as("u1"), as("u2"), {}]) {
+      const identity = { read: false };
+      const r = e.runQuery("t:me", {}, ctx as any, { identity });
+      expect(identity.read).toBe(true);
+      expect(r.readSet.some((x) => x.table === "auth:user")).toBe("identity" in ctx);
+    }
+  });
+
+  test("throws where the shard has no copy, instead of answering signed out", () => {
+    expect(code(() => seeded("global:main").runQuery("t:me", {}, as("u1")))).toBe("WrongShard");
+    expect(code(() => seeded("org:acme").runQuery("t:me", {}, as("u1")))).toBe("Unavailable");
+    expect(code(() => seeded("org:acme").runQuery("t:gated", {}, as("u1")))).toBe("Unavailable");
+    // While the first copy arrives, a row that is here answers; a missing one may still come.
+    const half = seeded("org:acme");
+    deliver(half, {});
+    expect(half.runQuery("t:me", {}, as("u1")).value).toMatchObject({ name: "Ana" });
+    expect(code(() => half.runQuery("t:me", {}, as("u2")))).toBe("Unavailable");
+    expect(seeded("global:main").runQuery("t:me", {}).value).toBeNull();
+    const plain = createEngine({ schema: base, functions: { "t:me": me }, driver: createNodeSqliteDriver() });
+    plain.migrate();
+    expect(code(() => plain.runQuery("t:me", {}, as("u1")))).toBe("InvalidFunction");
+  });
+
+  test("a shard of a kind that never gets the copy is the wrong shard; one that does, before the first copy, is not ready yet", () => {
+    const at = (shard: string, shardKind: string | undefined) => {
+      const e = createEngine({ schema: withReplicas(base, [{ ...member, shardKind }, { ...user, shardKind }]), functions: app, driver: createNodeSqliteDriver(), shardName: () => shard });
+      e.migrate();
+      return code(() => e.runQuery("t:me", {}, as("u1")));
+    };
+    expect(at("user:u1", "org")).toBe("WrongShard");
+    expect(at("org:acme", "org")).toBe("Unavailable");
+    expect(at("org:acme", "workspace")).toBe("WrongShard");
+    expect(at("workspace:acme", "workspace")).toBe("Unavailable");
+    // A Worker built by an older ember-auth does not say the kind.
+    expect(at("user:u1", undefined)).toBe("Unavailable");
+    // The kind is not part of the schema: naming it changes no deployed app's version.
+    expect(withReplicas(base, [{ ...user, shardKind: "org" }]).manifest).toEqual(withReplicas(base, [user]).manifest);
+  });
+
+  test("refuses a component's function, which has no table of the app's", () => {
+    const c = defineComponent({ name: "c", schema: defineSchema({ tables: { rows: defineTable({ n: v.number() }) } }), functions: { lib: { me } } });
+    const { schema: all, functions } = composeApp({ schema, functions: { t: { me } }, app: defineApp().use(c) });
+    const e = createEngine({ schema: all, functions: { ...functions, "_ember:replicaApply": replicaApplyFunction(() => all.manifest) }, driver: createNodeSqliteDriver(), shardName: () => "org:acme" });
+    e.migrate();
+    deliver(e as never);
+    expect(e.runQuery("t:me", {}, as("u1")).value).toMatchObject({ name: "Ana" });
+    const name = [...Object.keys(functions)].find((f) => f.endsWith("lib:me"))!;
+    expect(() => e.runQuery(name, {}, as("u1"))).toThrow(/a component takes the user as an argument/);
+  });
+
+  test("finds a user with a numeric id (the token's subject is text)", () => {
+    const numeric = withReplicas(base, [{ ...user, idType: "number" }]);
+    const e = createEngine({ schema: numeric, functions: { "_ember:replicaApply": replicaApplyFunction(() => numeric.manifest), "t:me": me }, driver: createNodeSqliteDriver(), shardName: () => "org:acme" });
+    e.migrate();
+    e.runMutation("_ember:replicaApply", { source: "auth", snapshot: { id: "s1", first: true, rows: [{ table: "auth:user", id: 7, doc: { name: "Ana" } }], end: { cut: 1 } } });
+    expect(e.runQuery("t:me", {}, as("7")).value).toMatchObject({ id: 7, name: "Ana" });
+    expect(e.runQuery("t:me", {}, as("8")).value).toBeNull();
+  });
+});
+
+test("a delivery flushes the transaction state its triggers filled; a flush that throws fails the delivery whole, for a retry", () => {
+  let fail = true;
+  const roles = defineTxnState("roles", {
+    create: () => [] as string[],
+    flush: (ctx, xs) => {
+      ctx.db.insert("notes", { text: xs.join() });
+      if (fail) throw new Error("not yet");
+    },
+  });
+  const triggers = { "auth:member": (ctx: any, c: any) => void ctx.txn.get(roles).push(`${c.newDoc.userId} ${c.newDoc.role}`) };
+  const all = { ...fns, "t:notes": queryGeneric({ args: {}, handler: (ctx) => (ctx.db as any).query("notes").collect().map((n: any) => n.text) }) };
+  const engine = createEngine({ schema, functions: all, driver: createNodeSqliteDriver(), now: () => 1000, triggers });
+  engine.migrate();
+  const rows = [up(1, "m1", { userId: "u1", role: "admin", createdAt: 1 }), up(2, "m2", { userId: "u2", role: "member", createdAt: 1 })];
+  const deliver = () => engine.runMutation("_ember:replicaApply", { source: "auth", prev: 0, rows } satisfies ReplicaApplyArgs);
+  const read = (fn: string) => engine.runQuery(fn).value as unknown[];
+  expect(deliver).toThrow("not yet");
+  expect([read("t:all"), read("t:notes")]).toEqual([[], []]);
+  fail = false;
+  deliver();
+  expect(read("t:all")).toHaveLength(2);
+  expect(read("t:notes")).toEqual(["u1 admin,u2 member"]);
 });

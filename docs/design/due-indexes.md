@@ -290,7 +290,8 @@ candidate is `now` only through `at`: a binding never asks for `now` merely beca
 candidate that comes sooner. Other subsystems' next times are not all known yet (a target's puller is made by the shard's first request, and
 the publisher of `global:main` boots in its first turn), so a boot that wrote its own minimum would erase the alarm one of
 them set: a shard with a live subscription to a `.replicated()` table, woken by an admin read, stopped pulling until the
-hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables. **The arms after the boot**
+hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables. A stored time in the past is left alone:
+it is firing, or the platform holds its retry, and its turn arms for the due rows too (partial-writes.md §2). **The arms after the boot**
 follow the same rule for as long as a live subscription's pull time is unknown (`replicated-snapshots.md` §6.1, #482).
 
 ## 4. The turn

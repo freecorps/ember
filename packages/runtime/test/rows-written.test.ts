@@ -126,7 +126,7 @@ describe("rows written per operation", () => {
 
     // Scheduler: scheduling one job a minute out (job row only), then scheduling one that runs now (the alarm
     // fires on its own: schedule + run, the run inserting one `runs` row and deleting the job).
-    row("mutation scheduling 1 job, 60 s out (WS)", await perOp(shard, N, (i) => mut(c, "jobs:later", { label: `l${i}` })));
+    const later = row("mutation scheduling 1 job, 60 s out (WS)", await perOp(shard, N, (i) => mut(c, "jobs:later", { label: `l${i}` })));
     const pendingBefore = (await shardStub(shard).inspect()).jobs.length;
     const sched = await perOp(shard, N, async (i) => {
       await mut(c, "jobs:schedule", { items: [{ delayMs: 0, label: `j${i}` }] });
@@ -139,25 +139,29 @@ describe("rows written per operation", () => {
     const report = `rows written per operation (shard ${shard})\n| operation | rows |\n|---|---|\n${table.map(([k, v]) => `| ${k} | ${v} |`).join("\n")}`;
     console.error(report);
     await annotate(report);
-    // Guards at the measured budgets (docs/spikes/rows-written.md), with half a row of slack for averaging: a
-    // regression to the classic-storage costs (5 / 4 / 8) fails.
+    // The measured budgets (docs/spikes/rows-written.md), exact, plus 2 rows for every transaction that writes: the
+    // transaction guard's opening and closing (turn-guard.ts, docs/design/partial-writes.md §1, #493).
+    const GUARD = 2;
     expect(wsRuns).toBeGreaterThan(0); // the counter works here; 0 would make every guard vacuous
     // A sparse index skips the entry of a document without its field: one row less than the plain index.
     expect(sparseAbsent).toBeLessThanOrEqual(plainAbsent - 0.5);
     // With the field it holds the entry, as the plain index does: the same cost as a plain insert with the field.
     expect(Math.abs(sparsePresent - plainPresent)).toBeLessThanOrEqual(0.5);
     expect(sparseEnter).toBeLessThanOrEqual(plainEnter);
-    expect(wsRuns).toBeLessThanOrEqual(3.5);
-    expect(wsAcked).toBeLessThanOrEqual(2.5);
-    expect(httpRuns).toBeLessThanOrEqual(2.5);
+    expect(wsRuns).toBe(3 + GUARD);
+    expect(wsAcked).toBe(2 + GUARD);
+    expect(httpRuns).toBeCloseTo(2.13 + GUARD, 1); // 0.13: the 5 outcomes the WebSocket mutations left in the ring (its size here) become dedup rows
     // Was 1 (a dedup row per outcome).
     expect(noopWs).toBe(0);
     expect(failWs).toBe(0);
-    expect(noopNoAck).toBe(1);
-    expect(failNoAck).toBe(1);
-    expect(wide).toBeLessThanOrEqual(6.5);
+    expect(noopNoAck).toBe(1 + GUARD);
+    expect(failNoAck).toBe(1 + GUARD);
+    expect(wide).toBe(6 + GUARD);
     // Doc + by_b entry + ring row + dedup row: an UPDATE of every column would also rewrite by_a and by_c (6).
-    expect(bump).toBeLessThanOrEqual(4.5);
+    expect(bump).toBe(4 + GUARD);
+    // The job row, its index entry, the ring row and the dedup row; then the run's own, less its shared turns.
+    expect(later).toBe(4 + GUARD);
+    expect(sched).toBeCloseTo(8.13 + 2 * GUARD, 1);
   }, 240_000);
 
   it("compact format 3 in a Durable Object: no `_k_by_creation_time` column, marker 3, same rows written", async ({ annotate }) => {
@@ -181,7 +185,7 @@ describe("rows written per operation", () => {
     const report = `compact format 3 (shard ${shard}): insert (WS, dedup) ${Math.round(insert * 100) / 100} rows written; ${info.keyBytes} bytes of by_creation_time key no longer stored per document`;
     console.error(report);
     await annotate(report);
-    // The column was never indexed: rows written are the format 2 budget (insert test above).
-    expect(insert).toBeLessThanOrEqual(3.5);
+    // The column was never indexed: rows written are the format 2 budget (insert test above, with the guard's two rows).
+    expect(insert).toBe(5);
   }, 120_000);
 });

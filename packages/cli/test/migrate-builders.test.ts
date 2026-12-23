@@ -169,6 +169,7 @@ const SHAPES: Record<string, Shape> = {
   ctxReads: { is: ctxOf(`const who = await ctx.auth.getUserIdentity(); const doc = await ctx.db.query("docs").first(); if (!who || !doc) throw new Error("denied"); return { who: who.subject, role: doc.body };`) },
   inline: { is: inputOf(`${SIGNED} return { ctx: { role: 1 }, args: {} };`) },
   inlineNoArgs: { is: `customQuery(query, { input: async (ctx) => { ${SIGNED} return { ctx: { role: 1 }, args: {} }; } })` },
+  inlineQuoted: { is: `customQuery(query, { "args": {}, "input": async (ctx) => { ${SIGNED} return { ctx: { role: 1 }, args: {} }; } })` },
   inlineConst: { is: `customMutation(mutation, { args: {}, input: async (ctx) => { ${SIGNED} const out = { ctx: { role: 1 }, args: {} }; return out; } })` },
   act: { is: `customAction(action, { args: {}, input: async (ctx) => { ${SIGNED} return { ctx: {}, args: {} }; } })` },
   actCtx: { is: `customAction(action, customCtx(async (ctx) => { const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject }; }))` },
@@ -776,6 +777,15 @@ describe("the warning of codegen, dev and deploy", () => {
     const [a, unused] = [stub("orgMutation"), stub("adminMutation")];
     expect(notMigratedWarning({ x: { unused } })).toMatch(/^1 function builder is not migrated yet, so the 0 functions built with it refuse every call: adminMutation \(0\)\. /);
     expect(notMigratedWarning({ x: { a, unused, more: a.use(() => ({ ctx: {} })), one: fn(a) } })).toMatch(/^2 function builders are not migrated yet, so the 1 function built with them refuses every call: orgMutation \(1\), adminMutation \(0\)\. /);
+  });
+
+  it("an export that throws when it is read is none: the codemod's `notConverted()`", () => {
+    const fail = () => {
+      throw new Error("not converted");
+    };
+    const left = new Proxy(() => {}, { get: fail, has: fail, ownKeys: fail });
+    expect(notMigratedWarning({ x: { left } })).toBeUndefined();
+    expect(notMigratedWarning({ x: { left, one: fn(stub("orgMutation")) } })).toMatch(/^1 function builder is not migrated yet/);
   });
 
   it("counts those of the app's components, and of theirs", () => {

@@ -1,4 +1,4 @@
-import { claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { actionRun, claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
@@ -19,6 +19,7 @@ import type { RestoreJournalRow } from "./system.ts";
 import { CRON_HEARTBEAT_MINUTES, cronWakeDue } from "./cron.ts";
 import { installModuleEnv } from "./module-env.ts";
 import { parse, stringify } from "./wire.ts";
+import { READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
 installModuleEnv();
@@ -480,7 +481,10 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     if (code === "internal") return error(500, code, "internal error");
     if (code === "auth_unavailable") return retryLater(code, "the session could not be checked: retry");
     const where = call.shard ?? "the shard";
-    // Over HTTP a mutation carries no id the shard deduplicates: one that failed on the way may have committed.
+    // Over HTTP a mutation carries no id the shard deduplicates: one that failed on the way may have committed. The
+    // reset fails every pending call, one whose own transaction was saved in an earlier turn included.
+    const refused = refusedCommit(messageOf(thrown));
+    if (refused) return retryLater(code, call.kind === "mutation" ? `${where} ${refused}; this mutation may have run if it had finished before: retry` : `${where} ${refused}: retry`);
     return retryLater(code, call.kind === "mutation" ? `${where} did not answer; the mutation may have run: retry` : `${where} could not be reached: retry`);
   };
   const componentQueueFor = (name: string, env: EmberEnv): ComposedQueue | undefined => {
@@ -909,10 +913,9 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
           const body: StatusResponse = { ok: true, expectedVersion: manifest.version, shards, restores };
           return json(body);
         } catch (e) {
-          // A shard refused because its runtime tables are newer (RuntimeSchemaTooNew) answers admin RPCs by throwing:
-          // the same 409 the data calls give.
+          // A shard that stopped at boot and only reads answers admin RPCs by throwing: the same 409 the data calls give.
           const code = (e as { code?: unknown } | null)?.code;
-          if (code === "RuntimeSchemaTooNew") return error(409, code, (e as Error).message);
+          if (typeof code === "string" && READ_ONLY_CODES.includes(code)) return error(409, code, (e as Error).message);
           throw e;
         }
       }
@@ -1072,7 +1075,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       if (own) {
         try {
           const ctx = runner.scopedCtx(own.scope, hookShard(own.def.shard, own.config));
-          await own.def.handler(ctx as never, batch as never);
+          await actionRun((mine) => own.def.handler(mine(ctx) as never, batch as never));
         } catch (e) {
           console.error(`ember: queue ${batch.queue} (component ${own.scope.join("/")}) failed: ${(e as Error).message}`);
           batch.retryAll();
@@ -1251,7 +1254,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
       const ctx = actions(env).scopedCtx(hook.scope, hookShard(hook.def.shard, hook.config));
       try {
-        await hook.def.handler(ctx as never, message);
+        await actionRun((own) => hook.def.handler(own(ctx) as never, message));
       } catch (e) {
         // Thrown out of email(): Email Routing does not accept the message (the sender's server sees a failure).
         console.error(`ember: email() for ${to} (component ${hook.scope.join("/")}) failed: ${(e as Error).message}`);
