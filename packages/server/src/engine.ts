@@ -193,11 +193,13 @@ const OVER_BUDGET = Symbol("over budget");
  * per-user query calling `ctx.runQuery` of a list every user sees runs the list once, not once per user. Valid only
  * while the data does not change (the runtime makes a new one per shard version). Each hit gets its own copy of the
  * value (a handler may change what it got) and adds the nested read set and tables to the caller's; the nested
- * query's `authorize` still runs per caller. At most `max` entries and about `maxBytes` (estimated while copying):
- * the oldest go first, and a result over a quarter of the budget is not kept (that call runs every time).
+ * query's `authorize` still runs per caller. `relied`: the claims whose check the run left to the queries around it
+ * (`claimOf`); only a run whose own enclosing queries declare all of them may take the entry. At most `max` entries and
+ * about `maxBytes` (estimated while copying): the oldest go first, and a result over a quarter of the budget is not kept
+ * (that call runs every time).
  */
 export class NestedQueryMemo {
-  readonly entries = new Map<string, { value: unknown; readSet: ReadSet; touched: string[]; bytes: number }>();
+  readonly entries = new Map<string, { value: unknown; readSet: ReadSet; touched: string[]; relied: string[]; bytes: number }>();
   /** Nested calls answered from the memo / run (and stored when they did not read the identity). */
   hits = 0;
   misses = 0;
@@ -213,7 +215,7 @@ export class NestedQueryMemo {
   get(key: string) {
     return this.entries.get(key);
   }
-  set(key: string, value: unknown, readSet: ReadSet, touched: Iterable<string>): void {
+  set(key: string, value: unknown, readSet: ReadSet, touched: Iterable<string>, relied: string[] = []): void {
     const ts = [...touched];
     // The key, the read set (bounds, names, filter literals, plugin data) and tables: what the entry holds besides its
     // value, counted against the same quarter of the budget.
@@ -226,6 +228,7 @@ export class NestedQueryMemo {
         if (e.data !== undefined) measureValue(e.data, meter);
       }
       for (const t of ts) meter.bytes += t.length * 2 + 16;
+      for (const c of relied) meter.bytes += c.length * 2 + 16;
       if (meter.bytes > meter.limit) return;
       copy = copyValue(value, meter);
     } catch {
@@ -242,7 +245,7 @@ export class NestedQueryMemo {
       this.entries.delete(k);
       this.bytes -= e.bytes;
     }
-    this.entries.set(key, { value: copy, readSet: [...readSet], touched: ts, bytes: meter.bytes });
+    this.entries.set(key, { value: copy, readSet: [...readSet], touched: ts, relied, bytes: meter.bytes });
     this.bytes += meter.bytes;
   }
 }
@@ -331,6 +334,9 @@ export type FunctionInfo = {
 
 /** Queries the runtime gates per caller (`phase: "authorize"`) before sharing the handler's result. */
 const gated = (fn: AnyRegisteredFunction): boolean => fn.type === "query" && (!!fn.authorize || fn.shard?.fromClaim !== undefined);
+
+/** The claim that a `fromAuth` function's caller must hold, with its shard's kind; undefined for any other function. */
+const claimOf = (fn: AnyRegisteredFunction): string | undefined => (fn.shard?.fromClaim === undefined ? undefined : `${fn.shard.kind}\u0000${fn.shard.fromClaim}`);
 
 type Tx = { exec(sql: string, ...params: SqlValue[]): SqlRow[] };
 type TxState = ReturnType<EngineImpl["tx"]>;
@@ -1919,6 +1925,10 @@ class EngineImpl implements Engine {
       track?: IdentityTrack | undefined;
       profile?: QueryProfile | undefined;
       memo?: NestedQueryMemo | undefined;
+      /** Claims of the queries around this call (`claimOf`): each was checked for every caller who gets the result. */
+      vouched?: readonly string[] | undefined;
+      /** Filled with the claims of `vouched` whose check a nested call skipped (`NestedQueryMemo`'s `relied`). */
+      relied?: Set<string> | undefined;
     },
     phase?: "authorize" | "handler",
   ): unknown {
@@ -1926,11 +1936,18 @@ class EngineImpl implements Engine {
     this.checkArgs(fnName, fn.args, args);
     // The claim of a `fromAuth` shard is the caller's: checked with `authorize`, not in the shared handler phase.
     // It is a read of the identity like the function's own: a query that calls this one answers for this caller only.
-    if (phase !== "handler" && fn.shard?.fromClaim !== undefined && st.track) {
-      st.track.read = true;
-      if (TOKEN_FIELDS.has(fn.shard.fromClaim)) markTokenRead(st.track);
+    // Unless a query around this one declares the same claim: that check gave the only answer this one could give, so
+    // it is not repeated, and the caller's result stays one for everyone (#575).
+    const claim = claimOf(fn);
+    const vouched = claim !== undefined && st.vouched?.includes(claim) === true;
+    if (phase !== "handler" && claim !== undefined) {
+      if (vouched) st.relied?.add(claim);
+      else if (st.track) {
+        st.track.read = true;
+        if (TOKEN_FIELDS.has(fn.shard!.fromClaim!)) markTokenRead(st.track);
+      }
     }
-    checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { claims: phase !== "handler" });
+    checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { claims: phase !== "handler" && !vouched });
     if (phase === "authorize" && !fn.authorize) return undefined;
     const scope = this.scopeOf(fnName);
     const { db } = this.reader(st.tx, st.touched, scope, st.profile);
@@ -1944,9 +1961,10 @@ class EngineImpl implements Engine {
       if (st.depth >= MAX_CALL_DEPTH) throw new EmberError("InvalidFunction", `Too many nested calls (limit ${MAX_CALL_DEPTH})`);
       const target = this.resolveCall(scope, ref, "query");
       this.nestedNames.add(target.name);
+      const from = claim === undefined || vouched ? st : { ...st, vouched: [...(st.vouched ?? []), claim] };
       const memo = st.memo;
-      if (!memo) return this.query(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1 });
-      return this.nestedQuery(target.name, target.fn, a ?? {}, st, memo);
+      if (!memo) return this.query(target.name, target.fn, a ?? {}, { ...from, depth: st.depth + 1 });
+      return this.nestedQuery(target.name, target.fn, a ?? {}, from, memo);
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
     const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
@@ -1973,7 +1991,9 @@ class EngineImpl implements Engine {
   /**
    * A nested `ctx.runQuery` with a memo: its `authorize` runs for this caller (its reads are the caller's); its handler
    * is reused from the memo when an earlier run did not read the identity (a copy of the value, its read set and
-   * tables added to the caller's), else run with its own identity tracking and stored when it did not read it.
+   * tables added to the caller's), else run with its own identity tracking and stored when it did not read it. A result
+   * that left a claim's check to the queries around it is reused only where they declare that claim too; its own claim
+   * is not one of them, since its own check runs for every caller.
    */
   /** Functions some query has called with `ctx.runQuery` (their top-level results seed the memo too). */
   private readonly nestedNames = new Set<string>();
@@ -1983,8 +2003,9 @@ class EngineImpl implements Engine {
     if (gated(fn)) this.query(name, fn, args, inner, "authorize");
     const key = NestedQueryMemo.key(name, args);
     const hit = memo.get(key);
-    if (hit) {
+    if (hit && hit.relied.every((c) => st.vouched?.includes(c))) {
       memo.hits++;
+      for (const c of hit.relied) st.relied?.add(c);
       if (st.tx.readSet) for (const e of hit.readSet) st.tx.readSet.push(e);
       if (st.touched) for (const t of hit.touched) st.touched.add(t);
       return copyValue(hit.value);
@@ -1992,16 +2013,20 @@ class EngineImpl implements Engine {
     memo.misses++;
     const track: IdentityTrack = { read: false, ...(st.track ? { parent: st.track } : {}) };
     const touched = new Set<string>();
+    const relied = new Set<string>();
+    const own = claimOf(fn);
     const from = st.tx.readSet ? st.tx.readSet.length : 0;
     let value: unknown;
     try {
-      value = this.query(name, fn, args, { ...inner, track, touched }, gated(fn) ? "handler" : undefined);
+      value = this.query(name, fn, args, { ...inner, track, touched, relied }, gated(fn) ? "handler" : undefined);
     } finally {
       // What the nested run read is the caller's too.
       if (track.read && st.track) st.track.read = true;
       if (st.touched) for (const t of touched) st.touched.add(t);
+      if (own !== undefined) relied.delete(own);
+      for (const c of relied) st.relied?.add(c);
     }
-    if (!track.read && st.tx.readSet) memo.set(key, value, st.tx.readSet.slice(from), touched);
+    if (!track.read && st.tx.readSet) memo.set(key, value, st.tx.readSet.slice(from), touched, [...relied]);
     return value;
   }
 
