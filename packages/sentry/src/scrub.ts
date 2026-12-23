@@ -11,6 +11,8 @@
 //   inside a string, a name of any length: "[Filtered]" (it leaks equality);
 // - a link key in a URL fragment, first or not (`#k=…`, `#x=1&k=…`, `#x=1;k=…`, `# k=…`), in values AND property
 //   names: "k=[Filtered]" (invariant §2.2.4: link keys never reach the server);
+// - a routable token (`ctx.tokens`, `et1_…`, docs/design/routing.md §2): "et1_[Filtered]". Not E2EE, but the same rule:
+//   whoever reads it can use the link, and it travels in URLs, which SDKs attach to every event;
 // - all of these also percent-encoded (once or more: `%23k%3D…`, `%2523k%253D…`, `%5Fbi_…`, URL-encoded JSON), as
 //   HTML entities (`&#35;`, `&amp;`, `&num;`…) or as `\u00XX` escapes: such a string comes back DECODED (ASCII
 //   escapes only, at most 3 rounds) with the secret filtered, the original only when its decoded form holds nothing.
@@ -48,12 +50,18 @@ const BLIND_INDEX = /((?<!\w)_bi_(?=(\w+))\2(?=(\\*))\3["']?(?=(\s*))\4(?:=>|[:=
 const ENVELOPE_JSON = /(?<![\w$])__e2ee(?=(\\*))\1["']?(?=(\s*))\2:/i;
 
 /**
+ * A routable token: 98 characters or more. From 60 on, so that one cut short is filtered too: what is missing from a
+ * shorter piece cannot be guessed, and an ordinary name such as `asset1_url` stays.
+ */
+const TOKEN = /et1_[A-Za-z0-9_-]{60,}/g;
+
+/**
  * Whether an event (as its JSON) may hold something to scrub: substring checks only (linear; case-insensitive; a false
  * positive only costs a walk).
  */
 export function mayHoldE2ee(json: string): boolean {
   const j = json.toLowerCase();
-  if (j.includes("e2ee") || j.includes("bi_")) return true;
+  if (j.includes("e2ee") || j.includes("bi_") || j.includes("et1_")) return true;
   // A fragment's `k=` in any of the notations `normalize` decodes (`%23`/`%2523`, `&#35;`, `&num;`, `\u0023`…).
   const hash = ["#", "%23", "%2523", "&#35;", "&num;", "u0023", "x23"].some((m) => j.includes(m));
   return hash && ["k=", "k%3d", "k%253d", "k&#61;", "k&#x3d;", "k&equals;", "u003d", "x3d"].some((m) => j.includes(m));
@@ -143,6 +151,7 @@ function scrubPlain(x: string): string {
     s = r;
   }
   if (/_bi_/i.test(s)) s = s.replace(BLIND_INDEX, `$1${FILTERED}`);
+  if (s.includes("et1_")) s = s.replace(TOKEN, `et1_${FILTERED}`);
   if (/#|%23/i.test(s)) s = s.replace(FRAGMENT, (frag) => frag.replace(FRAGMENT_KEY, `$1k=${FILTERED}`));
   return s;
 }

@@ -55,27 +55,33 @@ describe("EMBER_LOCAL_DEV: ember dev only", () => {
     expect(uploaded(cf).map((b) => b.name)).not.toContain(LOCAL_DEV_VAR);
   });
 
-  it("so the Worker of that deploy has no token secret of its own: what the repository publishes signs nothing there", async () => {
+  it("so what the repository publishes signs no token there: only the secret that the deploy generated does", async () => {
     const { tokenKeysOf } = (await import(TOKENS)) as { tokenKeysOf(env: Record<string, unknown>): { newest: number } };
     const cf = fakeAccount({ namespaces: true, versions: true });
     await run(cf, repo(), "local");
     const vars = Object.fromEntries(uploaded(cf).flatMap((b) => (b.text === undefined ? [] : [[b.name, b.text]])));
     expect(vars.EMBER_ENV).toBe("local");
-    expect(() => tokenKeysOf(vars)).toThrow(expect.objectContaining({ code: "TokenSecretMissing" }));
-    expect(tokenKeysOf({ ...vars, [LOCAL_DEV_VAR]: "1" }).newest).toBe(0);
+    expect(tokenKeysOf(vars).newest).toBe(0);
+    const { EMBER_TOKEN_SECRET: generated, ...without } = vars;
+    expect(generated).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(() => tokenKeysOf(without)).toThrow(expect.objectContaining({ code: "TokenSecretMissing" }));
+    expect(tokenKeysOf({ ...without, [LOCAL_DEV_VAR]: "1" }).newest).toBe(0);
   });
 
-  it("ember deploy refuses a token secret in ember.json vars (a committed file), and says how to set it", async () => {
-    for (const name of ["EMBER_TOKEN_SECRET", "EMBER_TOKEN_SECRET_R3"]) {
+  it("ember deploy refuses a token secret in ember.json vars (a committed file), and offers no command that would replace a bound one", async () => {
+    for (const name of ["EMBER_TOKEN_SECRET", "EMBER_TOKEN_SECRET_R3", "EMBER_TOKEN_SECRET_R0", "EMBER_TOKEN_SECRET_R01"]) {
       const cf = fakeAccount({ namespaces: true, versions: true });
-      await expect(run(cf, repo({ environments: { prod: { vars: { [name]: "x".repeat(40) } } } }), "prod")).rejects.toThrow(new RegExp(`${name} signs the app's tokens.*wrangler secret put EMBER_TOKEN_SECRET --name ember-chat-prod`));
+      const e = (await run(cf, repo({ environments: { prod: { vars: { [name]: "x".repeat(40) } } } }), "prod").catch((x: Error) => x)) as Error;
+      expect(e.message).toContain(`ember.json vars: ${name} would hold a key of ctx.tokens in a committed file; remove it and do not reuse the value`);
+      expect(e.message).not.toContain("secret put");
+      expect(e.message.includes(`${name} is not a valid name`), name).toBe(/_R0/.test(name));
       expect(cf.calls).toEqual([]);
     }
   });
 
   it("ember deploy refuses it in ember.json vars (before any Cloudflare call), and as a component binding", async () => {
     const cf = fakeAccount({ namespaces: true, versions: true });
-    await expect(run(cf, repo({ environments: { prod: { vars: { EMBER_LOCAL_DEV: "1" } } } }), "prod")).rejects.toThrow(/ember\.json vars: EMBER_LOCAL_DEV marks the Worker `ember dev` runs/);
+    await expect(run(cf, repo({ environments: { prod: { vars: { EMBER_LOCAL_DEV: "1" } } } }), "prod")).rejects.toThrow(/ember\.json vars: EMBER_LOCAL_DEV marks the Worker `ember dev` runs \(it turns Better Auth's rate limiter off, signs ctx\.tokens with a key anybody can read/);
     expect(cf.calls).toEqual([]);
     expect(() => componentBindings({ x: { bindings: [{ type: "ratelimit", name: LOCAL_DEV_VAR, limit: 1, period: 60 }] } }, "chat", "prod")).toThrow(/reserved/);
   });
