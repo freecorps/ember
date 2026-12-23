@@ -1076,7 +1076,7 @@ The table follows each endpoint of the organization plugin (`BA:plugins/organiza
 | `remove-member` | O | `member where id` (271-276, own id), or by email: `user where email` (160, copy), then `member where organizationId and userId` (168-175) | as `leave` |
 | `update-member-role` | O | `member where id` (301-309, own id) | mirror update |
 | `invite-member` | O | `user where email` (160: the copy for a member, else the directory, +2 calls); `invitation where email and organizationId and status` (762-779); `invitation` create (736-751) | the inviter's `refAdd` if new on O |
-| `accept-invitation` | O (`invitationId` tag) | `invitation where id` (753-760); `member` create; `updateInvitation` (802-815); `setActiveTeam` on H deferred (§4.2) | `refAdd` RPC to H, pre-registered by the route before the endpoint runs (§6.2, RC2, RB3-8); mirror upsert |
+| `accept-invitation` | O (`invitationId` tag) | `invitation where id` (753-760); `member where organizationId, userId`, Ember's own, before the first write (#596); `member` create; `updateInvitation` (802-815); `setActiveTeam` on H deferred (§4.2) | `refAdd` RPC to H, pre-registered by the route before the endpoint runs (§6.2, RC2, RB3-8); mirror upsert |
 | `reject-invitation`, `cancel-invitation`, `get-invitation` | O (`invitationId` tag) | `invitation where id` (753-760), `updateInvitation` (802) | none |
 | `list-invitations` | O | `invitation where organizationId` (793-800) | none |
 | `list-user-invitations` | every shard | `invitation where email` (723-734): the listed scatter (§4.4) | N calls |
