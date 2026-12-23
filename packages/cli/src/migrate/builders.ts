@@ -125,6 +125,7 @@ const HOW = {
   extraWhole: "its function changes what each definition passes, or hands it on whole, and builders made from this one share it: read what it needs by name",
   extraGiven: (where: string) => `its function takes a parameter more, which each definition passes, and what ${where} passes cannot be read: make the builder a function of it, \`withRole({ role })({ args, handler })\``,
   onSuccess: "its `onSuccess` cannot be read: write it as one function that takes `({ ctx, args, result })`",
+  onSuccessUnder: "what it is built on has an `onSuccess`, which convex-helpers runs after this one's: it sees what this one flushed, and in Ember every flush is after the `onSuccess` of all of them. Put it in a builder over this one, or keep one",
   onSuccessArgs: "its `onSuccess` uses `args` as a whole, or an argument a builder takes away: name the ones it needs",
   onSuccessTwice: "what it is built on has an `onSuccess` too: convex-helpers runs the last builder's first, and Ember the first one's. Keep one",
   noArgs: (where: string) => `its \`input\` may read arguments it does not declare, and ${where} declares none, so nothing checks them: declare them in both`,
@@ -243,6 +244,41 @@ export function keepsOf(a: Analysis, builder: ts.Expression): ReadonlySet<string
   }
   return out;
 }
+/** Whether a builder is made with the customization whose own function is `fn`, itself or under others. */
+export function isMadeWith(a: Analysis, builder: ts.Expression, fn: FnNode): boolean {
+  for (let e: ts.Expression | undefined = builder; e; ) {
+    const x = madeBy(a, e);
+    const which = x !== "cycle" && ts.isCallExpression(x) ? a.importOf(x.expression)?.name : undefined;
+    if (!which || !CUSTOM_BUILDERS.has(which)) return false;
+    const [base, mod] = (x as ts.CallExpression).arguments;
+    if (mod && a.middlewareOf(mod) === fn) return true;
+    e = base;
+  }
+  return false;
+}
+/** Whether each builder made with it is only called to define functions, or is what another one is made from. */
+export function isInSight(a: Analysis, fn: FnNode): boolean {
+  let ok = true;
+  const seen = new Set<ts.Node>();
+  const follow = (value: ts.Node): void => {
+    if (seen.has(value)) return;
+    seen.add(value);
+    let x = outer(value);
+    if (ts.isPropertyAccessExpression(x.parent) && x.parent.name === x) x = outer(x.parent); // (`builders.lend`)
+    const p = x.parent;
+    if (ts.isCallExpression(p) && p.expression === x) return;
+    if (ts.isCallExpression(p) && p.arguments[0] === x && CUSTOM_BUILDERS.has(a.importOf(p.expression)?.name ?? "")) return follow(p);
+    const uses = ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const ? usesOf(a, p.name) : undefined;
+    if (uses) uses.forEach(follow);
+    else ok = false;
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "") && n.arguments[1] && a.middlewareOf(n.arguments[1]) === fn) follow(n);
+    ts.forEachChild(n, visit);
+  };
+  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+  return ok;
+}
 const statesIn = (plan: BuilderPlan): BuilderStates | undefined => (plan.form === "base" && plan.of === "states" ? plan.states : plan.form === "object" ? plan.states : undefined);
 
 /** A customization: `customCtx(fn)`, `{ args, input }`, `NoOp`, or the constant that holds one; else why it is not read. */
@@ -326,7 +362,10 @@ function makePlan(a: Analysis, n: ts.CallExpression, which: string): BuilderPlan
   const declared = declaredArgs(a, custom.args);
   const kept = kind === "mutation" ? statesOf(a, fn, declared?.names?.length === 0) : undefined;
   if (kept && "why" in kept) reasons.add(HOW.states(kept.why));
-  else if (kept) reader.states = kept;
+  else if (kept) {
+    reader.states = kept;
+    if (kept.flushes.length && below.onSuccess) reasons.add(HOW.onSuccessUnder);
+  }
   const extra = reader.builder(fn, 2, (r) => r.inputResult());
   if (extra) checkExtra(a, n, reasons);
   if (!declared) return refuse(HOW.unknownArgs);

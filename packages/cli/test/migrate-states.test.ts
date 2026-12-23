@@ -2,34 +2,12 @@
 // docs/design/txn-state.md §3 "Codemod mapping"). Each app runs twice, as it was written and converted: what each
 // function answers and writes is the same, or it refuses.
 import { describe, expect, it } from "vitest";
-import { app, compare, HEAD, holes, type App } from "./migrate-app.ts";
-
-const reasons = (a: App, builder = "lend") => a.r.findings.find((f) => f.code === "custom-builder" && f.message.startsWith(`${builder} (`))?.message;
-const SIGNED = `if (!(await ctx.auth.getUserIdentity())) throw new Error("denied");`;
-/** Two books, and what the state has by then. */
-const ADD = (builder: string, more = "") => `${builder}({ args: { id: v.id("docs") }, handler: async (ctx: any, { id }: any) => { const book = await ctx.db.get(id); for (const n of [1, 2]) await ctx.db.insert("docs", { body: book.body + n }); ${more} return book.body; } } as any)`;
-const TRIGGER = `triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.touched.add(change.newDoc!.body); });`;
-const INDEX = `const reindex = async (ctx: MutationCtx, bodies: Set<string>) => { for (const by of bodies) await ctx.db.insert("audit", { by }); };`;
-/** (Not the row the test itself writes.) */
-const NEW = `const isNew = (change: any) => change.operation === "insert" && change.newDoc.body !== "secret";\n`;
-const PRE = `const triggers = new Triggers<any, any>();\n${NEW}`;
-const input = (o: { made?: string; ctx?: string; hook?: string; before?: string; more?: string } = {}) =>
-  `{ args: {}, input: async (ctx) => { ${o.before ?? ""} ${o.made ?? "const touched = new Set<string>();"} return { ctx: ${o.ctx ?? "triggers.wrapDB({ ...ctx, touched })"}, args: {}, onSuccess: ${o.hook ?? "async () => { await reindex(ctx, touched); }"} ${o.more ?? ""} }; } }`;
-
-interface Case {
-  source: string;
-  files?: Record<string, string>;
-  /** The functions called, `lendFn` when none is said. */
-  calls?: string[];
-  stops?: RegExp;
-  /** What the one manual item about the state says. */
-  manual?: RegExp;
-  has?: Array<string | RegExp>;
-}
-const lend = (custom: string, pre = `${TRIGGER}\n${INDEX}`, more = "") => `${pre}\nexport const lend = customMutation(mutation, ${custom});\nexport const lendFn = ${ADD("lend", more)};\n`;
+import { app, compare, HEAD } from "./migrate-app.ts";
+import { ADD, check, INDEX, input, lend, NEW, PRE, reasons, SIGNED, TRIGGER, type Case } from "./migrate-states-app.ts";
 
 /** A helper that takes what is kept as an optional field of `ctx`, and one more function that calls it, built without the builder. */
 const NOTE = (use: string, type = "MutationCtx & { touched?: Set<string> }") => `${TRIGGER}\n${INDEX}\nconst note = async (ctx: ${type}, by: string) => { ${use} };`;
+const MARK = `${TRIGGER}\n${INDEX}\nconst mark = (ctx: MutationCtx & { touched?: Set<string> }, by: string): void => { ctx.touched?.add(by); };`;
 const both = (pre: string, call = `await note(ctx, "n");`) => `${lend(input(), pre, call)}export const plainFn = ${ADD("mutation", call)};\n`;
 const DIFFERS = /^`ctx\.touched` was there only in what is built with the builder that made it.*: `plainFn` \(\w+\.ts:\d+\)\. Decide/;
 
@@ -48,6 +26,13 @@ const FINISH = `const finish = async (ctx: RunCtx) => { for (const k of Object.k
 const RUNNING = (o: { start?: string; finish?: string; ctx?: string; hook?: string } = {}) =>
   lend(`{ args: {}, input: async (ctx) => { const running = triggers.wrapDB(${o.ctx ?? "{ ...ctx, ...start() }"}); return { ctx: running, args: {}, onSuccess: ${o.hook ?? "async () => { await finish(running as any); }"} }; } }`, `${RUNS}\n${o.start ?? START}\n${o.finish ?? FINISH}`);
 
+/** What the second flush writes runs a trigger that names the first value: `rows` rows are not added to it, unless `any`. */
+const CHECK = `if (touched.size > 2) throw new Error("late");`;
+const LATER = (between: string, after: string, any = false) =>
+  lend(
+    `{ args: {}, input: async (ctx) => { const touched = new Set<string>(); const totals = { n: 0 }; const c = triggers.wrapDB({ ...ctx, touched, totals }); return { ctx: c, args: {}, onSuccess: async () => { await reindex(c, touched); ${between} await sum(c, totals); ${after} } }; } }`,
+    `triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)${any ? "" : ` && !change.newDoc!.body.startsWith("rows")`}) ctx.touched.add(change.newDoc!.body); });\ntriggers.register("audit", async (ctx: any, change: any) => { if (change.operation === "insert") ctx.totals.n++; });\n${INDEX}\nasync function sum(ctx: MutationCtx, totals: { n: number }) { const { n } = totals; if (n) await ctx.db.insert("docs", { body: "rows " + n }); }`,
+  );
 /** Triggers on both tables, and flushes that fire them. */
 const TWICE = (check: string) =>
   lend(
@@ -79,8 +64,16 @@ const CONVERTS: Record<string, Case> = {
     ),
     has: ["order: 1,", "order: 2,"],
   },
-  checked: { source: TWICE(`if (totals.n > 0) throw new Error("late");`) },
+  // A check stays, at the end of the flush of what it asks about. One flushed before may be used after it: then it is
+  // `TxnStateFlushed` that says so.
+  b1Check: { source: lend(input({ hook: `async () => { await reindex(ctx, touched); if (touched.size > 1) throw new Error("denied"); }` })), calls: ["lendFn"], fails: true, has: [`flush: (ctx, state) => {\n    reindex(ctx, state);\n    if (state.size > 1) throw new Error("denied");\n  },`] },
+  b1Passes: { source: lend(input({ hook: `async () => { await reindex(ctx, touched); if (touched.size > 2) { throw new Error("denied"); } }` })), has: ["if (state.size > 2) throw"] },
+  // A later flush uses one flushed before, in a branch that never runs: the check is what says that it may not.
+  checkedAfter: { source: LATER("", CHECK) },
+  checkedByTheEntry: { source: RUNNING({ finish: `const finish = async (ctx: any) => { for (const k of KEYS) await RUNS[k].flush(ctx, ctx[k] as never); for (const k of KEYS) if (RUNS[k].pending(ctx[k] as never)) throw new Error(\`late ${"$"}{k}\` + "!"); };\nconst KEYS = Object.keys(RUNS) as (keyof typeof RUNS)[];` }), has: ["if (RUNS.totals.pending(state)) throw new Error(`late ${\"totals\"}` + \"!\");"] },
   throughHelper: { source: lend(input({ hook: "async ({ ctx: c }) => { await finish(c, touched); }" }), `${TRIGGER}\n${INDEX}\nasync function finish(ctx: MutationCtx, touched: Set<string>) { await reindex(ctx, touched); }`), has: ["flush: (ctx, state) => finish(ctx, state)"] },
+  // What is taken out is right above where the state goes.
+  startAbove: { source: lend(input({ made: "", ctx: "triggers.wrapDB({ ...ctx, ...start() })", hook: "undefined" }).replace(", onSuccess: undefined", ""), `${TRIGGER}\nconst start = () => ({ touched: new Set<string>() });`), has: ["create: () => new Set<string>(),\n});"] },
   quoted: { source: lend(`{ "args": {}, "input": async (ctx) => { const touched = new Set<string>(); return { "ctx": triggers.wrapDB({ ...ctx, "touched": touched }), "args": {}, "onSuccess": async ({ "ctx": c }) => { await reindex(c as any, touched); } }; } }`), has: ["export const lend = mutation;"] },
   // Built without the builder, and its `ctx` goes to the helper by a way that is not followed.
   outOfSight: {
@@ -110,6 +103,22 @@ const CONVERTS: Record<string, Case> = {
   // Handed to a helper, alone or in an object.
   argument: { source: lend(input(), `${TRIGGER}\n${INDEX}\nconst put = (run: Set<string>, by: string) => { run.add(by); };`, `put(ctx.touched, "p");`), has: ["put(ctx.txn.get(touchedState), \"p\")"] },
   inObject: { source: lend(input(), `${TRIGGER}\n${INDEX}\nconst put = ({ run, by }: { run: Set<string>; by: string }) => { run.add(by); };`, `put({ run: ctx.touched, by: "p" });`), has: ["run: ctx.txn.get(touchedState)"] },
+  // A hook of a builder over this one runs before the flush, in both.
+  b3Over: { source: `${lend(input())}export const over = customMutation(lend, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { await ctx.db.insert("audit", { by: "rows " + (await ctx.db.query("audit").collect()).length }); } }) });\nexport const overFn = ${ADD("over")};\n`, calls: ["lendFn", "overFn"] },
+  // Built without the builder, with a handler that is not written in place: the item names each.
+  m1Handlers: {
+    source: `${lend(input(), `${MARK}\nconst logged = (f: any) => (ctx: any, args: any) => f(ctx, args);\nconst make = (by: string) => async (ctx: MutationCtx) => { mark(ctx, by); return 1; };\nconst def = { args: {}, handler: async (ctx: MutationCtx) => { mark(ctx, "d"); return 1; } };`, `mark(ctx, "n");`)}export const m1 = mutation({ args: {}, returns: v.number(), handler: logged(async (ctx: MutationCtx) => { mark(ctx, "l"); return 1; }) });\nexport const m2 = mutation({ args: {}, handler: make("m") });\nexport const m3 = mutation(def);\nexport const m4 = query({ args: {}, returns: v.number(), handler: logged(async () => 1) });\n`,
+    manual: /: `m1` \(\w+\.ts:\d+\), whose handler is not followed, `m2` \(\w+\.ts:\d+\), whose handler is not followed, `m3` \(\w+\.ts:\d+\), whose handler is not followed, `m4` \(\w+\.ts:\d+\), whose handler is not followed\. A query or an action among them has no `ctx\.txn`/,
+  },
+  // A query comes to the helper by a way that is not followed: it fails there, and the item says so.
+  b6Query: {
+    source: `${lend(input(), `${MARK}\nconst TOOLS = new Map([["mark", mark]]);`, `mark(ctx, "n");`)}export const seen = query({ args: {}, handler: async (ctx) => { (TOOLS.get("mark") as any)(ctx, "q"); return 1; } });\n`,
+    manual: /`seen` \(\w+\.ts:\d+\), whose `ctx` goes where it is not followed\. A query or an action among them has no `ctx\.txn`, and fails if it comes to one/,
+  },
+  // The error of a write whose trigger may have filled it is caught.
+  m2Caught: { source: lend(input(), undefined, `try { await ctx.db.insert("docs", { body: "third" }); } catch { await ctx.db.insert("audit", { by: "caught" }); }`), manual: /^a write that may fill `touchedState` is inside a `try` with a `catch`: `lendFn` \(\w+\.ts:\d+\)\. .*`TxnStateRolledBack`/ },
+  m2InHelper: { source: lend(input(), `${TRIGGER}\n${INDEX}\nconst put = async (ctx: MutationCtx, body: string) => { await ctx.db.insert("docs", { body }); };`, `try { await put(ctx, "third"); } catch (e) { throw e; }`), manual: /is inside a `try` with a `catch`: `lendFn`/ },
+  m2OtherTable: { source: lend(input(), undefined, `try { await ctx.db.insert("audit", { by: "third" }); } catch { throw new Error("denied"); }`) },
   // An optional field that every caller has: nothing changes. One that a caller has not: what that one does is said.
   optional: { source: lend(input(), NOTE(`if (ctx.touched) ctx.touched.add(by); else await reindex(ctx, new Set([by]));`), `await note(ctx, "n");`) },
   chained: { source: both(NOTE(`ctx.touched?.add(by);`)), manual: DIFFERS },
@@ -122,8 +131,21 @@ const CONVERTS: Record<string, Case> = {
 const STOPS: Record<string, Case> = {
   // Only a mutation has `ctx.txn`.
   inQuery: { source: `${lend(input(), NOTE(`ctx.touched?.add(by); await ctx.db.query("docs").first();`, "QueryCtx & { touched?: Set<string> }"), `await note(ctx, "n");`)}export const seen = query({ args: {}, handler: async (ctx) => { await note(ctx, "q"); return 1; } });\n`, stops: /`ctx\.touched` is read at .* for `seen` \(\w+\.ts:\d+\) too, which is no mutation/ },
-  fromCtx: { source: lend(input({ made: "const touched = new Set<string>([(await ctx.db.query(\"docs\").collect()).length + \"\"]);" })), stops: /`touched` is made from the call/ },
-  sharedByAll: { source: lend(input({ made: "" }), `const touched = new Set<string>();\n${TRIGGER}\n${INDEX}`), stops: /`touched` is made from the call/ },
+  b1Empty: { source: lend(input({ hook: `async () => { await reindex(ctx, touched); if (touched.size === 0) throw new Error("denied"); }` })), stops: /is a check that cannot be kept in the flush of one value/ },
+  // The flush empties the value and fills it again: in Convex the check throws, in Ember that is a second round.
+  b1Refills: { source: lend(input({ made: "const touched = new Set<string>(); const c = triggers.wrapDB({ ...ctx, touched });", ctx: "c", hook: `async () => { await again(c, touched); if (touched.size) throw new Error("denied"); }` }), `${TRIGGER}\nconst again = async (ctx: MutationCtx, touched: Set<string>) => { const all = [...touched]; touched.clear(); for (const by of all) if (by.length < 9) await ctx.db.insert("docs", { body: by + "x" }); };`), stops: /uses `touched` while it is flushed/ },
+  // The value of the check that is asked before a later flush does not say what that one does to it.
+  b1TooEarly: { source: LATER(CHECK, ""), stops: /uses `touched` after it was flushed/ },
+  b2Start: { source: lend(input({ made: "", ctx: "triggers.wrapDB({ ...ctx, ...start() })", hook: "async ({ ctx: c }: any) => { await reindex(c, new Set()); }" }), `const closed = true;\nconst start = () => { if (closed) throw new Error("denied"); return { touched: new Set<string>() }; };\n${TRIGGER}\n${INDEX}`), stops: /what makes `touched` is more than literals/ },
+  b2Throws: { source: lend(input({ made: "const touched = open();" }), `const open = (): Set<string> => { throw new Error("denied"); };\n${TRIGGER}\n${INDEX}`), stops: /what makes `touched` is more than literals/ },
+  b2Counts: { source: lend(input({ made: "const touched = open();", hook: "async () => { await tell(ctx, touched); }" }), `let n = 0;\nconst open = () => ({ n: ++n, all: new Set<string>() });\ntriggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.touched.all.add("x"); });\nconst tell = async (ctx: MutationCtx, t: { n: number }) => { await ctx.db.insert("audit", { by: "n" + t.n }); };`), stops: /what makes `touched` is more than literals/ },
+  b2Shared: { source: lend(input({ made: "const touched = open();" }), `const shared = new Set<string>();\nconst open = () => shared;\n${TRIGGER}\n${INDEX}`), stops: /what makes `touched` is more than literals/ },
+  b3Under: { source: `${TRIGGER}\n${INDEX}\nconst staff = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async () => { await ctx.db.insert("audit", { by: "rows " + (await ctx.db.query("audit").collect()).length }); } }) });\nexport const lend = customMutation(staff, ${input()});\nexport const lendFn = ${ADD("lend")};\n`, stops: /what it is built on has an `onSuccess`, which convex-helpers runs after this one's/ },
+  b4InLoop: { source: RUNNING({ finish: `const finish = async (ctx: RunCtx) => { for (const k of Object.keys(RUNS) as (keyof typeof RUNS)[]) { return await RUNS[k].flush(ctx, ctx[k] as never); } };` }), stops: /`return await RUNS\[k\]\.flush\(.*is not a call that flushes one of them, always/ },
+  b5Reads: { source: `${TRIGGER}\nconst reindex = async (ctx: MutationCtx & { readOnly?: boolean }, t: Set<string>) => { if (ctx.readOnly && t.size) throw new Error("denied"); for (const by of t) await ctx.db.insert("audit", { by }); };\nconst staff = customMutation(mutation, customCtx(async (ctx) => ({ readOnly: !(await ctx.auth.getUserIdentity()) })));\nexport const lend = customMutation(staff, ${input()});\nexport const lendFn = ${ADD("lend")};\n`, stops: /`reindex\(ctx, state\)` reads `readOnly` of its `ctx`/ },
+  b6OtherFile: { source: `import { note } from "./notes";\n${lend(input(), undefined, `note(ctx, "n");`)}`, files: { "notes.ts": "export const note = (ctx: any, by: string): void => { ctx.touched?.add(by); };\n" }, stops: /`touched` is used at notes\.ts:1 in a way that is not a read/ },
+  fromCtx: { source: lend(input({ made: "const touched = new Set<string>([(await ctx.db.query(\"docs\").collect()).length + \"\"]);" })), stops: /what makes `touched` is more than literals/ },
+  sharedByAll: { source: lend(input({ made: "" }), `const touched = new Set<string>();\n${TRIGGER}\n${INDEX}`), stops: /what makes `touched` is more than literals/ },
   usedBefore: { source: lend(input({ made: `const touched = new Set<string>(); touched.add("first");` })), stops: /uses `touched` for more than/ },
   condition: { source: lend(input({ hook: "async () => { if (touched.size > 1) await reindex(ctx, touched); }" })), stops: /is not a call that flushes one of them, always/ },
   andMore: { source: lend(input({ hook: `async () => { await reindex(ctx, touched); await ctx.db.insert("audit", { by: "after" }); }` })), stops: /is not a call that flushes/ },
@@ -140,38 +162,21 @@ const STOPS: Record<string, Case> = {
   // In Ember every write fires triggers: a flush that wrote to a table of theirs through a plain `ctx` would run them.
   firesNow: { source: lend(input({ hook: "async () => { await back(ctx, touched); }" }), `${TRIGGER}\nconst back = async (ctx: MutationCtx, touched: Set<string>) => { if (touched.size) await ctx.db.insert("docs", { body: "index" }); };`), stops: /writes through a `ctx\.db` that fires no triggers/ },
   // `audit`'s trigger counts what the flush writes there, after the count was written out.
-  refills: { source: TWICE(""), stops: /`sum\(ctx, state\)`, or a trigger that its writes run, uses `totals` after it was flushed/ },
+  refills: { source: TWICE(""), stops: /`sum\(ctx, state\)`, or a trigger that its writes run, uses `totals` while it is flushed/ },
+  refillsBefore: { source: LATER("", ""), stops: /`sum\(ctx, state\)`, or a trigger that its writes run, uses `touched` after it was flushed/ },
   recordOrder: { source: RUNNING({ finish: `const finish = async (ctx: any) => { await Promise.all(Object.keys(RUNS).map((k) => (RUNS as any)[k].flush(ctx, ctx[k]))); };` }), stops: /is not a call that flushes/ },
   recordSome: { source: RUNNING({ finish: `const finish = async (ctx: any) => { for (const k of Object.keys(RUNS)) if (k !== "totals") await (RUNS as any)[k].flush(ctx, ctx[k]); };` }), stops: /is not a call that flushes/ },
   recordUsed: { source: `${RUNNING()}export const more = finish;\n`, stops: /uses `finish` for more/ },
 };
 
-async function check(name: string, c: Case) {
-  const a = await app(`states-${name}`, `${HEAD}${/export const triggers/.test(Object.values(c.files ?? {}).join()) ? "" : PRE}${c.source}`, c.files);
-  const calls = c.calls ?? ["lendFn"];
-  const why = reasons(a);
-  if (c.stops) {
-    expect(why, a.text).toMatch(c.stops);
-    expect(calls.filter((fn) => !a.refuses(fn))).toEqual([]);
-    expect(a.text).not.toContain("defineTxnState(");
-    // The trigger that would find nothing refuses too.
-    expect(a.r.findings.some((f) => f.code === "trigger" && f.severity === "manual")).toBe(true);
-    return a;
-  }
-  expect(why, a.text).toBeUndefined();
-  const out = await compare(a, calls.map((fn) => ({ fn, kind: "mutation" as const })));
-  expect(holes(out), a.text).toEqual({});
-  for (const x of Object.values(out)) expect(x.converted.some((r) => "value" in r)).toBe(true);
-  // (`as any`, in every handler here.)
-  expect((a.gen.warnings ?? []).filter((w) => !/return type could not be inferred/.test(w))).toEqual([]);
-  // (A function built without the builder also has the item about the triggers its writes fire now.)
-  expect(a.r.findings.filter((f) => f.severity === "manual" && !(c.manual && f.code === "trigger-builder")).map((f) => f.message)).toEqual(c.manual ? [expect.stringMatching(c.manual)] : []);
-  expect(a.r.findings.some((f) => f.code === "txn-state")).toBe(true);
-  for (const h of c.has ?? []) expect(a.text).toMatch(typeof h === "string" ? new RegExp(h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) : h);
-  return a;
-}
-
 describe("ember migrate convex: what a builder keeps for its triggers", () => {
   it.each(Object.entries(CONVERTS))("%s", async (name, c) => void (await check(name, c)), 60_000);
+  it("fails in both when a later flush fills one flushed before, and the check says so", async () => {
+    const a = await app("states-late", `${HEAD}${PRE}${LATER("", CHECK, true)}`);
+    const { lendFn } = await compare(a, [{ fn: "lendFn", kind: "mutation" }]);
+    expect(reasons(a)).toBeUndefined();
+    expect(lendFn!.original).toEqual([{ error: "threw: late" }, { error: "threw: late" }]);
+    for (const x of lendFn!.converted) expect(x).toMatchObject({ error: expect.stringMatching(/used touched \(order 1\), whose turn to flush is over/) as string });
+  }, 60_000);
   it.each(Object.entries(STOPS))("refuses: %s", async (name, c) => void (await check(name, c)), 60_000);
 });
