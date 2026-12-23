@@ -88,8 +88,10 @@ function objectsIn(a: Analysis, t: ts.Type, to: Set<ts.Type> = new Set(), depth 
   if (t.isUnion() || isPrimitive(a, t) || t.getCallSignatures().length) return to;
   // (`T`: it may be any.)
   to.add(t);
-  if (checker.isArrayType(t) || checker.isTupleType(t) || t.symbol?.name === "Promise") checker.getTypeArguments(t as ts.TypeReference).forEach(into);
-  else if (!t.symbol?.declarations?.some((d) => a.program.isSourceFileDefaultLibrary(d.getSourceFile()))) [...t.getProperties().map((p) => checker.getTypeOfSymbol(p)), ...checker.getIndexInfosOfType(t).map((i) => i.type)].forEach(into);
+  // (Of the language's own, such as `PromiseLike<Item>` and `Map<string, Item>`, by what they are of. `Record<string, Item>` is no type of its own: by its members.)
+  const isLanguage = !!t.symbol && !!(t.symbol.flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.Class)) && !!t.symbol.declarations?.some((d) => a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
+  if (checker.isArrayType(t) || checker.isTupleType(t) || isLanguage) (t as ts.TypeReference).target && checker.getTypeArguments(t as ts.TypeReference).forEach(into);
+  else [...t.getProperties().map((p) => checker.getTypeOfSymbol(p)), ...checker.getIndexInfosOfType(t).map((i) => i.type)].forEach(into);
   return to;
 }
 
@@ -304,7 +306,9 @@ export class Packaged {
       const names = (n: ts.BindingName, d: ts.Declaration): ts.Declaration[] => (ts.isIdentifier(n) ? [d] : n.elements.flatMap((y) => (ts.isOmittedExpression(y) ? [] : names(y.name, y))));
       return isConst(p) && names(p.name, p).every((d) => this.isKept(d, by, from));
     }
-    if (from && isDataType(this.a, this.a.checker.getTypeAtLocation(x)) && !this.mayGiveBack(from, by)) return true;
+    const type = this.a.checker.getTypeAtLocation(x);
+    // (Its own type too: what the package's own promise is of is only seen once it is awaited.)
+    if (from && isDataType(this.a, type) && !this.mayGiveBack(from, by) && !this.isGiven(type, by)) return true;
     return this.isHandedTo(x, by);
   }
   /**
@@ -317,13 +321,16 @@ export class Packaged {
     let out = this.gives.get(n);
     if (out === undefined) {
       out = !n.arguments?.some((x) => ctxPathOf(this.a, skipOuter(x))?.length === 1) || n.arguments.some((x) => this.hasNamed(x));
-      const answers = out ? [] : [...objectsIn(this.a, this.a.checker.getTypeAtLocation(n))];
-      out ||= answers.some((to) => [...this.givenTo(by)].some((of) => this.a.checker.isTypeAssignableTo(of, to)));
+      out ||= this.isGiven(this.a.checker.getTypeAtLocation(n), by);
       this.gives.set(n, out);
     }
     return out;
   }
   private readonly gives = new Map<Call, boolean>();
+  /** Whether something that the app gave the package has the type, or one in it. */
+  private isGiven(t: ts.Type, by: string): boolean {
+    return [...objectsIn(this.a, t)].some((to) => [...this.givenTo(by)].some((of) => this.a.checker.isTypeAssignableTo(of, to)));
+  }
   /** Whether an argument is, or has at any depth, a value that the app has another name for: neither a primitive nor the `ctx`. */
   private hasNamed(e: ts.Expression, depth = 0): boolean {
     const x = inner(e);
