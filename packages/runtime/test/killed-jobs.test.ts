@@ -64,9 +64,14 @@ type Turn = { kind: JobTurn; retry: boolean; ended: boolean };
 const turns = new Map<string, Turn[]>();
 const turnsOf = (shard: string) => turns.get(shard) ?? [];
 const kinds = (shard: string) => turnsOf(shard).map((t) => t.kind);
-const kills = (shard: string) => turnsOf(shard).filter((t) => !t.ended).length;
+/** Waits for the turn that is running, or it would count as killed. One that was killed never ends, and the platform starts the next. */
+const settled = async (shard: string): Promise<Turn[]> => {
+  for (const end = Date.now() + 10_000; turnsOf(shard).at(-1)?.ended === false && Date.now() < end; ) await sleep(20);
+  return turnsOf(shard);
+};
+const kills = async (shard: string) => (await settled(shard)).filter((t) => !t.ended).length;
 /** The most turns in a row that did not end. The platform drops an alarm after 7. */
-const worst = (shard: string) => turnsOf(shard).reduce(([now, most], t) => (t.ended ? [0, most] : [now + 1, Math.max(most, now + 1)]) as [number, number], [0, 0] as [number, number])[1];
+const worst = async (shard: string) => (await settled(shard)).reduce(([now, most], t) => (t.ended ? [0, most] : [now + 1, Math.max(most, now + 1)]) as [number, number], [0, 0] as [number, number])[1];
 const calls = new Map<string, number[]>();
 const markers = new Map<string, number>();
 const killsLeft = new Map<string, number>();
@@ -200,7 +205,7 @@ describe.concurrent("a job that is always killed", { timeout: 90_000 }, () => {
     expect(x.ran).toEqual([]);
     // One kill with no marker, then each one counted.
     expect(timesCalled(s, 1)).toBe(6);
-    expect(worst(s)).toBeLessThanOrEqual(2);
+    expect(await worst(s)).toBeLessThanOrEqual(2);
     await schedule(s, [["fine", 2]]);
     once(await until(s, "the next job", (y) => y.jobs[id(2)]?.state === "success"), [2]);
   });
@@ -218,8 +223,8 @@ describe.concurrent("a job that is always killed", { timeout: 90_000 }, () => {
       expect(x.ran).toHaveLength(59);
       // 1 with no marker, 1 for its group, 5 counted.
       expect(timesCalled(s, at)).toBe(7);
-      expect(kills(s)).toBe(7);
-      expect(worst(s)).toBeLessThanOrEqual(2);
+      expect(await kills(s)).toBe(7);
+      expect(await worst(s)).toBeLessThanOrEqual(2);
       alternate(s);
       expect(await inside(s, (_i, st) => Number(st.storage.sql.exec("SELECT v FROM _ember_rt_meta WHERE k = 'next_maint'").one().v))).toBeGreaterThan(Date.now());
     });
@@ -231,7 +236,7 @@ describe.concurrent("a job that is always killed", { timeout: 90_000 }, () => {
     const x = await until(s, "all over", over);
     for (const n of [1, 3]) expect(x.jobs[id(n)]).toMatchObject({ state: "failed", attempts: 3, last_error: KILLED });
     once(x, [0, 2, 4]);
-    expect(worst(s)).toBeLessThanOrEqual(2);
+    expect(await worst(s)).toBeLessThanOrEqual(2);
     alternate(s);
   });
 
@@ -246,8 +251,8 @@ describe.concurrent("a job that is always killed", { timeout: 90_000 }, () => {
     for (const n of range(0, 8)) expect(x.jobs[id(n)]).toMatchObject({ state: "failed", attempts: 1, last_error: KILLED });
     once(x, [100]);
     expect(open).toBeGreaterThan(5);
-    expect(kills(s)).toBeLessThanOrEqual(2 + 8 * 2);
-    expect(worst(s)).toBeLessThanOrEqual(2);
+    expect(await kills(s)).toBeLessThanOrEqual(2 + 8 * 2);
+    expect(await worst(s)).toBeLessThanOrEqual(2);
     alternate(s);
   });
 
@@ -275,7 +280,7 @@ describe.concurrent("a job that is always killed", { timeout: 90_000 }, () => {
     expect(x.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 3, last_error: KILLED });
     expect(x.due).toMatchObject([{ state: "parked", attempts: 3 }]);
     once(x, [2]);
-    expect(worst(s)).toBeLessThan(7);
+    expect(await worst(s)).toBeLessThan(7);
   });
 
   it("a cron's run does not stop the next one", async () => {
@@ -311,7 +316,7 @@ describe.concurrent("a job that is not to blame", { timeout: 90_000 }, () => {
     await schedule(s, [["throws", 1, { maxAttempts: 2 }]]);
     const x = await until(s, "over", over);
     expect(x.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 2, last_error: expect.stringMatching(/an ordinary failure/) });
-    expect(kills(s)).toBe(0);
+    expect(await kills(s)).toBe(0);
   });
 
   it("a late backlog with no kill: markers, no charge, and nothing left of them", async () => {
@@ -326,7 +331,7 @@ describe.concurrent("a job that is not to blame", { timeout: 90_000 }, () => {
     once(x, range(0, 120));
     expect(x.ran).toEqual(range(0, 120));
     expect(markers.get(s)).toBe(3);
-    expect(kills(s)).toBe(0);
+    expect(await kills(s)).toBe(0);
   });
 
   it("jobs on time: no marker, no wait", async () => {
@@ -532,8 +537,8 @@ describe.concurrent("an action that kills the shard before its first I/O", { tim
       once(x, [2]);
       // One with no sign, then each one counted.
       expect(timesCalled(s, 1)).toBe(4);
-      expect(kills(s)).toBe(4);
-      expect(worst(s)).toBeLessThanOrEqual(2);
+      expect(await kills(s)).toBe(4);
+      expect(await worst(s)).toBeLessThanOrEqual(2);
     });
 
   it("a late job that ran before it in the turn is not charged, nor run again", async () => {
@@ -569,7 +574,7 @@ describe.concurrent("an action that kills the shard before its first I/O", { tim
       // no retry. Then as ever: 1 for the group, 5 counted.
       expect(turnsOf(s).slice(0, 3).map((t) => [t.kind, t.retry, t.ended])).toEqual([["normal", false, false], ["normal", false, false], ["normal", true, false]]);
       expect(timesCalled(s, 1)).toBe(8);
-      expect(worst(s)).toBeLessThanOrEqual(3);
+      expect(await worst(s)).toBeLessThanOrEqual(3);
     });
 });
 
@@ -589,11 +594,11 @@ describe.concurrent("the boot of a killed turn leaves the platform's retry alone
           for (const end = Date.now() + 25_000; !timesCalled(s, 2) && Date.now() < end; ) await sleep(100);
           expect(timesCalled(s, 2)).toBeGreaterThan(0);
           // 1 with no sign, 1 with the job behind it, 2 counted. With an alarm set again at each boot it was over 100.
-          expect(kills(s)).toBeLessThanOrEqual(4);
+          expect(await kills(s)).toBeLessThanOrEqual(4);
           const x = await untilGivenBack(s, "all over", over);
           expect(x.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 2, last_error: KILLED });
           once(x, [2]);
-          expect(kills(s)).toBeLessThanOrEqual(4);
+          expect(await kills(s)).toBeLessThanOrEqual(4);
         });
 });
 
