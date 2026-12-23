@@ -41,6 +41,8 @@ export interface Cache {
   value: Answer | undefined;
   /** What tells whether a load was kept: `has`, `size`, `keys`, a read. */
   sees: ts.Node[];
+  /** Something takes an entry out, or empties a field. */
+  resets?: boolean;
   /** Why it cannot be followed or rewritten: a reason of its own. */
   problem?: string;
   /** Why it keeps its Promises: `problem`, or a value or a user of it that stays async. */
@@ -76,6 +78,8 @@ export class Caches {
   /** `.get(key)` calls, and `.values()` calls, by the cache they read. */
   private readonly reads = new Map<ts.Expression, Cache>();
   private readonly sets = new Map<ts.Node, ts.Expression>();
+  /** Each `get`, `has` and `set` of a cache or of a map around it, each read of its field and each assignment to it. */
+  private readonly used = new Map<ts.Node, Cache>();
   /** Module-level variables that keep what the database answered: the functions that touch them, and where. */
   readonly kept = new Map<FnNode, Array<{ node: ts.Node; klass: Klass }>>();
   constructor(a: Analysis, held: Held) {
@@ -87,9 +91,18 @@ export class Caches {
   readBy(e: ts.Expression): Cache | undefined {
     return this.reads.get(skipOuter(e));
   }
+  /** The cache of which `n` asks for an entry, or puts one there. */
+  usedBy(n: ts.Node): Cache | undefined {
+    return this.used.get(n);
+  }
   /** Whether `n` is the value that `.set(key, n)` or `caches.pending = n` puts in a cache. */
   storedBy(by: ts.Node, n: ts.Node): boolean {
     return this.sets.get(by) === n;
+  }
+
+  /** The cache it puts it in, while the cache converts: `Held.ofCache` answers for what is put there. */
+  storedIn(by: ts.Node, n: ts.Node): Cache | undefined {
+    return this.storedBy(by, n) ? this.all.find((c) => !c.fail && c.starts.some((s) => s.set === by && s.e === n)) : undefined;
   }
 
   /** Finds the caches of the app, before anything is classified. */
@@ -400,7 +413,7 @@ export class Caches {
     /** What a field that holds one Promise is given. */
     const start = (e: ts.Expression, by: ts.Node): void => {
       const x = skipOuter(e);
-      if (isNull(x) || isUndefined(x)) return;
+      if (isNull(x) || isUndefined(x)) return void (c.resets ||= ts.isBinaryExpression(by));
       if (ts.isPropertyAccessExpression(x) && a.declOf(x.name) === c.slot) return lost(x); // (copied from another)
       c.starts.push({ e, set: by });
       this.sets.set(by, e);
@@ -411,7 +424,8 @@ export class Caches {
       if (f && !c.touches.has(f)) c.touches.set(f, p);
       const x = outer(p);
       const w = x.parent;
-      if (ts.isDeleteExpression(w)) return;
+      if (ts.isDeleteExpression(w)) return void (c.resets = true);
+      this.used.set(ts.isBinaryExpression(w) && w.left === x && writeOf(x) !== undefined ? w : p, c);
       if (!ts.isBinaryExpression(w) || w.left !== x || writeOf(x) === undefined) {
         c.takes.push(p);
         c.asks.push(p);
@@ -442,7 +456,7 @@ export class Caches {
         if (c.slot && !rest.length) return slotUse(p);
         const x = outer(p);
         const w = x.parent;
-        if (ts.isDeleteExpression(w)) return;
+        if (ts.isDeleteExpression(w)) return void (c.resets = true);
         if (!ts.isBinaryExpression(w) || w.left !== x || writeOf(x) === undefined) return out(p, rest);
         if (!GIVES.has(w.operatorToken.kind)) return lost(w);
         from(w.right, rest);
@@ -459,6 +473,8 @@ export class Caches {
       if (settle && !inner) return fail(`the \`.${settle}\` at ${a.where(call)} changes it when a load ends (\`${norm(call, 40)}\`). Once synchronous the load ends before it is put in the cache, so that runs first: remove it, the cache lives as long as the call`);
       const key = call.arguments[0];
       if (key && this.isWeak(p.expression) && !c.problem && !this.isCtx(key)) weak.push(p);
+      if (m === "get" || m === "set" || m === "has") this.used.set(call, c);
+      if (m === "delete" || m === "clear") c.resets = true;
       if (HARMLESS.has(m)) return;
       if (m === "get" && key) {
         if (inner) return out(call, path.slice(1));

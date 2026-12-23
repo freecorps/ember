@@ -353,7 +353,7 @@ export class Held {
     return this.leaves(x).flatMap((y) => (isNull(y) || isUndefined(y) || this.a.caches.readBy(y) ? [] : [y]));
   }
   /** Where the Promise `e` gives is awaited, returned or handed on. */
-  private ends(e: ts.Expression, seen = new Set<ts.Node>()): ts.Expression[] {
+  ends(e: ts.Expression, seen = new Set<ts.Node>()): ts.Expression[] {
     const x = outer(e);
     if (seen.has(x) || testOf(x)) return [];
     seen.add(x);
@@ -582,6 +582,54 @@ export class Held {
     if (ts.isConditionalExpression(x)) return [...this.leaves(x.whenTrue), ...this.leaves(x.whenFalse)];
     if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return [...this.leaves(x.left), ...this.leaves(x.right)];
     return [x];
+  }
+  /**
+   * Whether `r` asks a held Promise for nothing but whether it was started, in a way that is rewritten or says the same
+   * once synchronous (`slot`, `Caches.presence`; started.ts refuses the rest).
+   */
+  answers(r: ts.Expression): boolean {
+    const x = skipOuter(r);
+    if (this.a.typeless) return false;
+    const p = outer(r).parent;
+    const right = ts.isBinaryExpression(p) && p.left === outer(r) && p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken;
+    if (!testOf(r) && !this.orOf(r) && !right) return false;
+    const c = this.a.caches.readBy(x);
+    if (c) {
+      const how = c.fail ? undefined : this.a.caches.presence(c, x);
+      return how === "" || (!!how && !("why" in how));
+    }
+    let d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
+    for (let i = 0; i < 8 && d && ts.isVariableDeclaration(d) && d.initializer && d.parent.flags & ts.NodeFlags.Const; i++) {
+      const from = skipOuter(d.initializer);
+      const of = ts.isIdentifier(from) ? this.a.declOf(from) : undefined;
+      if (!of || !ts.isVariableDeclaration(of)) break;
+      d = of;
+    }
+    return this.isFollowed(d);
+  }
+  /** Whether one load alone fills a cache, or a variable that a function inside fills, and nothing asks what it holds in all. */
+  isMemo(of: Cache | ts.Node | undefined): boolean {
+    if (this.a.typeless || !of) return false;
+    if ("kind" in of) {
+      if (!ts.isVariableDeclaration(of) || !ts.isVariableDeclarationList(of.parent) || of.parent.flags & ts.NodeFlags.Const || !fnOf(of) || !this.isFollowed(of)) return false;
+      return this.leavesOf(of)!.filter((x) => !isNull(x) && !isUndefined(x)).length === 1;
+    }
+    if (of.fail || of.problem || of.resets || !of.starts.length) return false;
+    const [first, ...others] = of.starts.flatMap((x) => this.begun(x.e));
+    const twins = first ? this.twinLoads(first, of) : [];
+    return others.every((x) => twins.includes(x)) && (!!of.slot || of.sees.every((x) => ts.isPropertyAccessExpression(x) && ["get", "has"].includes(x.name.text)));
+  }
+  /** Whether every value of a variable is known, and what it is asked can be answered. */
+  isFollowed(d: ts.Node | undefined): boolean {
+    return !this.a.typeless && !!d && ts.isVariableDeclaration(d) && !!this.leavesOf(d) && this.isPromise(d) && typeof this.slot(d) !== "string";
+  }
+  /** Whether `by` puts the Promise `x` in a cache or a variable that is followed (`ofCache`, `ofLet`): what is done with it is judged there. */
+  keeps(by: ts.Node, x: ts.Node): boolean {
+    if (this.a.typeless) return false;
+    if (this.a.caches.storedIn(by, x)) return true;
+    if (!ts.isBinaryExpression(by) || by.right !== x || ![ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken].includes(by.operatorToken.kind)) return false;
+    const to = skipOuter(by.left);
+    return ts.isIdentifier(to) && this.isFollowed(this.a.declOf(to));
   }
   /** The values a variable may hold, itself left out (`p = p ?? load()`). */
   leavesOf(d: ts.VariableDeclaration): ts.Expression[] | null {
@@ -1514,82 +1562,6 @@ export class Held {
       names.add(n.value);
     }
     return names.size === 1 ? [...names][0]! : "*";
-  }
-
-  /**
-   * A read, in what `each` runs for one element, of a row that does not come from the element (nothing in the read
-   * mentions it), in a table `each` also writes: every element reads and writes the same row.
-   */
-  sharedRow(each: FnNode): { read: ts.Node; table: string } | undefined {
-    const writes = this.total(each).writes;
-    if (!writes.size) return undefined;
-    let hit: { read: ts.Node; table: string } | undefined;
-    const seen = new Set<FnNode>();
-    const run = (f: FnNode, given: ReadonlySet<ts.Symbol>): void => {
-      if (seen.has(f)) return;
-      seen.add(f);
-      const own = new Set(given);
-      const mentions = (n: ts.Node | undefined): boolean => {
-        let yes = false;
-        const look = (x: ts.Node): void => {
-          if (ts.isIdentifier(x)) {
-            const s = this.a.symbolOf(ts.isShorthandPropertyAssignment(x.parent) ? x.parent : x);
-            if (s && own.has(s)) yes = true;
-          }
-          if (!yes) ts.forEachChild(x, look);
-        };
-        if (n) look(n);
-        return yes;
-      };
-      const bind = (n: ts.BindingName): void => {
-        if (ts.isIdentifier(n)) {
-          const s = this.a.symbolOf(n);
-          if (s) own.add(s);
-        } else for (const e of n.elements) if (ts.isBindingElement(e)) bind(e.name);
-      };
-      const visit = (n: ts.Node): void => {
-        if (hit) return;
-        if (ts.isVariableDeclaration(n)) {
-          const list = n.parent.parent;
-          if (mentions(n.initializer) || (ts.isForOfStatement(list) && mentions(list.expression))) bind(n.name);
-        }
-        if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left) && mentions(n.right)) bind(n.left);
-        if (ts.isCallExpression(n)) {
-          const segs = this.a.ctxPath(n.expression);
-          if (segs?.length === 3 && segs[1] === "db" && DB_READS.has(segs[2]!)) {
-            // The whole chain: `ctx.db.query("t").withIndex("by_k", (q) => q.eq("k", row.k)).first()`.
-            let all: ts.Node = n;
-            while ((ts.isPropertyAccessExpression(all.parent) || ts.isCallExpression(all.parent)) && all.parent.expression === all) all = all.parent;
-            const table = mentions(all) ? undefined : shared(new Set([this.tableOf(segs[2]!, n.arguments)]), writes);
-            if (table !== undefined) hit = { read: all, table };
-          } else {
-            const g = this.a.functionOf(n.expression);
-            if (g) {
-              const passed = new Set<ts.Symbol>();
-              g.parameters.forEach((p, i) => {
-                const s = ts.isIdentifier(p.name) ? this.a.symbolOf(p.name) : undefined;
-                if (!(p.dotDotDotToken ? n.arguments.slice(i) : n.arguments.slice(i, i + 1)).some(mentions)) return;
-                if (s) passed.add(s);
-                else for (const e of (p.name as ts.BindingPattern).elements) if (ts.isBindingElement(e) && ts.isIdentifier(e.name)) passed.add(this.a.symbolOf(e.name)!);
-              });
-              run(g, new Set([...own, ...passed]));
-            }
-          }
-        }
-        ts.forEachChild(n, visit);
-      };
-      if (f.body) visit(f.body);
-    };
-    const first = new Set<ts.Symbol>();
-    const params = (n: ts.BindingName): void => {
-      if (ts.isIdentifier(n)) first.add(this.a.symbolOf(n)!);
-      else for (const e of n.elements) if (ts.isBindingElement(e)) params(e.name);
-    };
-    for (const p of each.parameters) params(p.name);
-    // (A helper mapped by name with a ctx bound elsewhere has its ctx as a parameter: it is not the element.)
-    for (const s of [...first]) if (this.a.isCtx(s)) first.delete(s);
-    run(each, first);
-    return hit;
   }
 
   private readonly laters = new Map<FnNode, Effects>();

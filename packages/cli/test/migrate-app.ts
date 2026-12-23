@@ -35,6 +35,9 @@ export const keep = (x) => x;\n`,
   "rules/index.js": `export const allows = (roles, what) => roles.includes(what);
 export const open = (ctx) => ({ put(by) { void ctx.db.insert("audit", { by }); } });\n`,
   "rules/index.d.ts": "export declare function allows(roles: string[], what: string): boolean;\nexport declare function open(ctx: unknown): { put(by: string): void };\n",
+  // An object that a package has, and changes.
+  "tally/index.js": "let n = 0;\nexport const tally = { get: () => n, set(x) { n = x; } };\n",
+  "tally/index.d.ts": "export declare const tally: { get(): number; set(x: number): void };\n",
   // A validator that is not one of Ember's (zod is not installed here).
   "zod/index.js": "export const z = { string: () => ({ _def: {}, parse: (x) => x }) };\n",
 };
@@ -55,7 +58,7 @@ export async function app(name: string, b: string, files: Record<string, string>
   for (const [path, text] of Object.entries(files)) write(`convex/${path}`, text);
   write("ember.json", JSON.stringify({ project: "builders", compatibilityDate: "2026-10-01", environments: { prod: {} } }));
   for (const [path, text] of Object.entries(PACKAGES)) write(`node_modules/${path}`, text);
-  for (const p of ["guards", "rules", "zod"]) write(`node_modules/${p}/package.json`, JSON.stringify({ name: p, version: "0.0.0", type: "module", main: "index.js", ...(p !== "zod" ? { types: "index.d.ts" } : {}) }));
+  for (const p of ["guards", "rules", "tally", "zod"]) write(`node_modules/${p}/package.json`, JSON.stringify({ name: p, version: "0.0.0", type: "module", main: "index.js", ...(p !== "zod" ? { types: "index.d.ts" } : {}) }));
   // (`../shared/...`: a package of the same repository, by a workspace link.)
   if (files["../shared/package.json"]) {
     mkdirSync(join(dir, "node_modules/@acme"), { recursive: true });

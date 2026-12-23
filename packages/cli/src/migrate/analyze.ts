@@ -2488,10 +2488,10 @@ export class Analysis {
     return [...out, ...this.started.of(fn)];
   }
 
-  /** Whether `fn` waits on what it returns: an async function. (What a handler returns, Ember refuses itself.) */
+  /** Whether `fn` waits on what it returns: an async function, a generator too. (What a handler returns, Ember refuses itself.) */
   waitsOnReturn(fn: FnNode): boolean {
     const role = this.candidates.get(fn)?.role;
-    return isAsync(fn) && !(fn as ts.FunctionDeclaration).asteriskToken && role !== "handler" && role !== "middleware" && role !== "trigger";
+    return isAsync(fn) && role !== "handler" && role !== "middleware" && role !== "trigger";
   }
   /** `svc.allowed(id)` of a package that is not resolved, or of an `any`: most likely it waits. */
   private callsUnknown(n: ts.Node | undefined): boolean {
@@ -2681,7 +2681,13 @@ export class Analysis {
           if (am && this.classify(n).k === "sync") {
             const id = skipOuter(n.expression) as ts.Identifier;
             const plan = this.held.runAllOf(n);
-            e.replace(id.getStart(sf), id.end, plan ? `${imp("@freecorps/ember-server", "runAll")}(Array.from` : "Array.from");
+            const plain = !!plan || this.awaits.plainList(n);
+            e.replace(id.getStart(sf), id.end, plan ? `${imp(EMBER_SERVER, "runAll")}(Array.from` : `${plain ? "" : `${imp(EMBER_SERVER, "syncValues")}(`}Array.from`);
+            if (!plain) {
+              checked.push(n);
+              e.insert(n.end, ")");
+              count("syncValues added");
+            }
             if (plan) {
               if (plan.review) this.find(n, "review", "run-all", `${c.name}: \`${norm(n, 60)}\` became \`runAll\`, for its failure is caught at ${this.where(plan.review)}: every element ends before the \`catch\` runs, and the error it gets is the first in the order of the list, not in time. Check that the code from there on is right with all of them done`);
               this.runAllEdits(plan, e);
@@ -2689,13 +2695,6 @@ export class Analysis {
             }
             this.replaced.add(id);
             count("asyncMap → Array.from");
-            this.sharedRow(n, this.callbackOf(am.fn), c);
-          } else {
-            const h = this.functionOf(callee);
-            for (const p of (h && this.candidates.get(h)?.callbacks) ?? []) {
-              const given = n.arguments[h!.parameters.indexOf(p)];
-              if (given) this.sharedRow(n, this.callbackOf(given), c);
-            }
           }
           if ((ps === "resolve" || ps === "reject") && this.unwrapSite(n, ps) && this.classify(n).k === "sync") this.unwrapEdits(n, ps, e, count);
           if (isSettle(n)) {
@@ -2781,10 +2780,6 @@ export class Analysis {
     const from = this.arrayFrom(e);
     if (from) return from.fn && this.callbackOf(from.fn);
     return ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && ["map", "flatMap"].includes(e.expression.name.text) && e.arguments[0] ? this.callbackOf(e.arguments[0]) : undefined;
-  }
-  /** Lists for review a callback run for each element that reads and writes one row they all share. */
-  private sharedRow(at: ts.Node, each: FnNode | undefined, c: Candidate): void {
-    if (each) this.started.reviewShared(c, at, each);
   }
 
   /** A const that held Promises and holds values: its declared type, and its tests for whether it was started (`Held.slot`). */

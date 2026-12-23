@@ -31,8 +31,9 @@ import ts from "typescript";
 import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, promiseStatic, skipOuter, writeOf } from "./analyze.ts";
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
+import { testOf } from "./held.ts";
 import { ownCtx } from "./own-ctx.ts";
-import { clash, Database } from "./touches.ts";
+import { clash, Database, type SharedRow } from "./touches.ts";
 
 /** Why a function stays async: `verb` and `klass.why` are the sentence ("uses `p` ..."). */
 export interface Started {
@@ -87,10 +88,14 @@ export class StartedCalls {
   private readonly a: Analysis;
   private readonly db: Database;
   private readonly found = new Map<FnNode, Started[]>();
-  /** The lists of which each item reads what the others write, with the function around each. */
   /** The sets that two calls of a list add to. */
   private readonly adds = new Map<ts.Node, { root: Candidate; n: ts.Node; x: ts.Node }>();
-  private readonly shared = new Map<ts.Node, { root: Candidate; read: ts.Node; table: string }>();
+  /** The lists of which each item reads or changes a row that another may write, with the function around each. */
+  private readonly shared = new Map<ts.Node, SharedRow & { root: Candidate }>();
+  /** The lists of which each item adds to one list, or changes what it is given. */
+  private readonly items = new Map<ts.Node, { root: Candidate; adds?: ts.Node; given?: boolean }>();
+  /** Where the calls of a list may fail, and a `catch` looks at the error. */
+  private readonly failing = new Map<ts.Node, { root: Candidate; fail: [ts.Node, ts.Node]; by: ts.Node }>();
   private count = 0;
   private awaits: Awaits;
   constructor(a: Analysis) {
@@ -127,6 +132,7 @@ export class StartedCalls {
         const then = isSettle(n) ? a.thenStays(n as ts.CallExpression) : undefined;
         if (then) this.add(root, n, "calls", then.why, n);
         if (ts.isCallExpression(n) && waits) this.call(n, root, gives);
+        if (ts.isExpression(n) && waits && this.holds(n)) this.taken(n, n, root, gives);
       });
       if (!c.parent) this.names(root);
       if (!c.mixed && (isAsync(c.node) || promiseReturn(c.node)) && !(c.node as ts.FunctionDeclaration).asteriskToken) gives.set(c.node, root);
@@ -276,6 +282,8 @@ export class StartedCalls {
     if (wait) return this.waited(root, n, n, wait, gives);
     const y = isList ? outerOf(n) : wholeOf(n);
     const p = y.parent;
+    if (this.a.held.keeps(p, y)) return this.stored(root, n);
+    if (ts.isVariableDeclaration(p) && !isLocalConst(p) && this.a.held.isFollowed(p)) return this.stored(root, n);
     if (ts.isPropertyAccessExpression(p) && isSettle(p.parent)) return; // (what comes after it is asked of the `.then()`)
     if (ts.isExpressionStatement(p) || ts.isVoidExpression(p)) return this.dropped(root, n, p);
     const inList = !isList && ts.isArrayLiteralExpression(p);
@@ -338,21 +346,88 @@ export class StartedCalls {
     // (An async function waits for what it returns; who calls another has the Promise.)
     if (wait.by && !isAsync(wait.by) && !gives.has(wait.by)) gives.set(wait.by, root);
     if (wait.by && !this.isSafe(n) && around(wait.at).tried) return this.missed(root, n);
-    if (!wait.list) return;
-    const list = skipOuter(wait.list);
+    const each = this.eachIn(n);
+    // (`asyncMap(ids, load)` of convex-helpers: a `Promise.all` in itself, and maybe in another.)
+    if (!wait.list && !(each && this.a.asyncMapOf(n))) return;
+    const list = skipOuter(wait.list ?? n);
     const others = ts.isArrayLiteralExpression(list) ? list.elements.filter((x) => !isIn(at, x)) : [];
-    const each = n.arguments[0] && this.isMap(n) ? this.a.callbackOf(n.arguments[0]) : undefined;
     // (What a function declares itself is gone when it throws.)
     const { fn, tried } = around(wait.at);
     const stays = (x: ts.Node): boolean => !this.db.isRead(x) && (!!tried || !this.db.isGoneWith(x, fn));
     const writes = each?.body && stays(each.body) ? n : others.find(stays);
     // (`Promise.all([...]).catch(f)`: caught there.)
-    if (writes && (isSettled(wait.at) || this.catcher(wait.at))) return this.before(root, n, writes);
-    if (each) {
-      const shared = this.db.sharedRead(each);
-      if (shared) this.shared.set(n, { root, ...shared });
+    if (writes && (isSettled(wait.at) || this.catcher(wait.at)) && !this.runsAll(wait, n)) return this.before(root, n, writes);
+    if (each && this.amongItems(root, n, each)) return;
+    // (`list.flatMap((x) => [first(x), second(x)])`: of all the items, beside those of its own.)
+    for (let x: ts.Node = n; !ts.isStatement(x); x = x.parent) {
+      const f = ts.isCallExpression(x) && x !== n && methodOf(x, x.arguments[0] ?? x) === "flatMap" && this.isMap(x) ? this.a.callbackOf(x.arguments[0]!) : undefined;
+      if (f && isIn(n, f) && this.amongItems(root, x as ts.CallExpression, f)) return;
     }
+    if (!this.runsAll(wait, n)) this.errors(root, wait.at, wait.list ?? n);
     this.turns(root, n, others);
+  }
+  /** The function that is called for each of a list: of `list.map(f)`, of `asyncMap(list, f)`. */
+  private eachIn(n: ts.CallExpression): FnNode | undefined {
+    const each = this.a.asyncMapOf(n)?.fn ?? (n.arguments[0] && this.isMap(n) ? n.arguments[0] : undefined);
+    return each && this.a.callbackOf(each);
+  }
+  /** Whether what waits becomes `runAll`, which runs every call also after one has failed (held.ts, which has its own item to review). */
+  private runsAll(wait: Wait, n: ts.CallExpression): boolean {
+    return [wait.at, n].some((x) => ts.isCallExpression(x) && !!this.a.held.runAllOf(x));
+  }
+  /** What the items of one list do to each other, which go on by turns too; whether the function has to stay as it is. */
+  private amongItems(root: Candidate, n: ts.CallExpression, each: FnNode): boolean {
+    if (!each.body) return false;
+    if (!this.db.isOneTurn(each)) {
+      const does = this.db.among(each, this.a.asyncMapOf(n)?.list ?? (skipOuter(n.expression) as ts.PropertyAccessExpression).expression);
+      if (does.clash) {
+        this.add(root, n, "calls", `\`${norm(n, 60)}\`, of which an item reads or changes what another one changes: in Convex they go on by turns, one step at each \`await\`, and once synchronous each ends before the next begins, which may read something else. Do them in turn, \`for (const x of ...) await ...\`, or keep what each needs in a variable of its own`, n);
+        return true;
+      }
+      if (does.adds || does.given) this.items.set(n, { root, ...does });
+    }
+    const shared = this.db.sharedRead(each);
+    if (shared) this.shared.set(n, { root, ...shared });
+    return false;
+  }
+  /**
+   * `try { await Promise.all([row(ctx), guard(ctx)]) } catch (e) { ... e ... }`: the error that it gets is that of the first
+   * to fail in Convex, and of the first of the list once they are synchronous. (Without a `catch` there, the caller gets it:
+   * docs/migrate-from-convex.md.)
+   */
+  private errors(root: Candidate, at: ts.Node, list: ts.Expression): void {
+    if (this.failing.has(at)) return;
+    const by = this.errorRead(at);
+    if (!by) return;
+    const fail: ts.Node[] = [];
+    const look = (e: ts.Expression, as?: ts.Node): void => {
+      const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
+      const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
+      if (init) return look(init, x);
+      if (ts.isArrayLiteralExpression(x)) return x.elements.forEach((y) => look(y));
+      const each = ts.isCallExpression(x) ? this.eachIn(x) : undefined;
+      if (each?.body ? this.db.mayFail(each.body) : this.db.mayFail(x)) fail.push(as ?? x, ...(each ? [as ?? x] : []));
+    };
+    look(list);
+    if (fail.length > 1) this.failing.set(at, { root, fail: [fail[0]!, fail[1]!], by });
+  }
+  /** What gets the error of the Promise at `at`, in the same function, and looks at it or hands it on. */
+  private errorRead(at: ts.Node): ts.Node | undefined {
+    const uses = (f: ts.Node, name: ts.BindingName | undefined): boolean => {
+      const isIt = (n: ts.Node): boolean => (ts.isIdentifier(n) && n !== name && n.text === (name as ts.Identifier).text && this.a.declOf(n) === name!.parent) || !!ts.forEachChild(n, (x) => isIt(x) || undefined);
+      return !!name && (!ts.isIdentifier(name) || isIt(f));
+    };
+    for (let n = at; n.parent && !isOwnRun(n); n = n.parent) {
+      const p = n.parent;
+      const call = ts.isPropertyAccessExpression(p) && p.expression === n && isSettle(p.parent) ? (p.parent as ts.CallExpression) : undefined;
+      const h = call && (p as ts.PropertyAccessExpression).name.text !== "finally" ? call.arguments[(p as ts.PropertyAccessExpression).name.text === "catch" ? 0 : 1] : undefined;
+      if (h) {
+        const f = this.a.callbackOf(h);
+        return !f?.body || uses(f.body, f.parameters[0]?.name) ? h : undefined;
+      }
+      if (ts.isTryStatement(p) && p.tryBlock === n && p.catchClause) return uses(p.catchClause.block, p.catchClause.variableDeclaration?.name) ? p.catchClause : undefined;
+    }
+    return undefined;
   }
   /** In Convex, the calls of a list go on by turns. */
   private turns(root: Candidate, n: ts.CallExpression, others: readonly ts.Expression[]): void {
@@ -382,9 +457,16 @@ export class StartedCalls {
     if (!uses.length) return this.dropped(root, n, d);
     const block = d.parent.parent.parent;
     let isDone = this.isSafe(n);
+    let isStored = false;
     for (const r of [...uses].sort((x, y) => x.pos - y.pos)) {
       const wait = this.waitOf(r, isList);
       const at = outerOf(r).parent;
+      if (!isList && this.a.held.keeps(at, outerOf(r))) {
+        isStored = true;
+        continue;
+      }
+      // (`if (p)`, where that is written to ask whether it was called.)
+      if (!isList && !wait && this.a.held.answers(r as ts.Expression) && !(ts.isBinaryExpression(at) && LOGICAL.has(at.operatorToken.kind) && at.operatorToken.kind !== K.AmpersandAmpersandToken && !testOf(r as ts.Expression))) continue;
       if (!wait) return this.uses(root, n, ts.isExpression(at) && !ts.isArrayLiteralExpression(at) ? at : r, this.isAsked(r));
       for (let x: ts.Node = r.parent; x !== block; x = x.parent) if (!isStep(x)) return this.uses(root, n, at, false);
       if (!isDone) {
@@ -395,9 +477,59 @@ export class StartedCalls {
       this.waited(root, n, r, wait, gives);
     }
     if (this.isSafe(n)) return;
+    if (isStored) return this.stored(root, n);
     if (around(n).tried) return this.before(root, n, d);
     const catcher = this.catcher(d);
     if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` and waits for it later: once synchronous its error comes sooner, and it may be caught (${this.a.where(catcher)}). Call it where it is awaited`, n);
+  }
+
+  /** Whether `e` reads what a cache or a variable keeps of such calls, which held.ts and caches.ts follow. */
+  private holds(e: ts.Expression): boolean {
+    const { held, caches } = this.a;
+    if (ts.isCallExpression(e) || ts.isPropertyAccessExpression(e)) return !!caches.readBy(e) && !caches.readBy(e)!.fail && writeOf(outerOf(e) as ts.Expression) === undefined;
+    if (!ts.isIdentifier(e) || (ts.isPropertyAccessExpression(e.parent) && e.parent.name === e)) return false;
+    const d = this.a.declOf(e);
+    return !!d && ts.isVariableDeclaration(d) && d.name !== e && writeOf(outerOf(e) as ts.Expression) === undefined && !(isLocalConst(d) && !this.isTaken(d)) && held.isFollowed(d);
+  }
+  /** `const p = cache.get(id)`: of a call that is kept there (the calls of a `const p = call` are asked in `kept`). */
+  private isTaken(d: ts.VariableDeclaration): boolean {
+    return !!this.a.held.leavesOf(d)?.some((x) => this.a.caches.readBy(x));
+  }
+  /** What is done with a Promise that was kept: waited for, kept again, or asked whether it is there in a way that is rewritten. */
+  private taken(e: ts.Expression, x: ts.Expression, root: Candidate, gives: Map<FnNode, Candidate>): void {
+    const { held } = this.a;
+    const isList = ts.isCallExpression(e) && ts.isPropertyAccessExpression(skipOuter(e.expression)) && (skipOuter(e.expression) as ts.PropertyAccessExpression).name.text === "values";
+    const wait = this.waitOf(x, isList);
+    if (wait) {
+      if (wait.by && !isAsync(wait.by) && !gives.has(wait.by)) gives.set(wait.by, root);
+      return;
+    }
+    const y = isList ? outerOf(x) : wholeOf(x);
+    const p = y.parent;
+    const goesOn = (): void => (ts.isBinaryExpression(p) && !ts.isExpressionStatement(outerOf(p).parent) ? this.taken(e, p as ts.Expression, root, gives) : undefined);
+    if (held.keeps(p, y)) return goesOn();
+    if (!isList && held.answers(y as ts.Expression)) return ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind) && p.operatorToken.kind !== K.AmpersandAmpersandToken && !testOf(y as ts.Expression) ? goesOn() : undefined;
+    if (ts.isExpressionStatement(p) || ts.isVoidExpression(p) || (ts.isPropertyAccessExpression(p) && isSettle(p.parent))) return;
+    if (ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && (held.isFollowed(p) || !this.a.references.of(p).length)) return;
+    this.uses(root, e, ts.isIfStatement(p) || ts.isTemplateSpan(p) || !ts.isExpression(p) ? y : p, asks(p, y));
+  }
+  /**
+   * A call whose Promise goes in a cache or a variable that is followed. held.ts asks what its error and its writes do to
+   * the rest; here, that nothing can tell it is done sooner: it is waited for next, or it only reads, nothing it reads is
+   * changed, and nothing catches its error.
+   */
+  private stored(root: Candidate, n: ts.CallExpression): void {
+    const { held } = this.a;
+    if (this.isSafe(n)) return;
+    const { fn } = around(n);
+    const ends = held.ends(n);
+    const body = isFnNode(fn) ? fn.body : undefined;
+    const isNext = (e: ts.Expression): boolean => !!body && around(e).fn === fn && around(e).tried === around(n).tried && e.pos >= n.end && !this.between(n, e, body);
+    if (ends.some((e) => isIn(n, e) || isNext(e))) return;
+    const does = this.db.of(n);
+    if (!this.db.isRead(n) || does.sees.size) return this.add(root, n, "calls", `\`${norm(n, 60)}\`, which is waited for later${ends[0] ? ` (${this.a.where(ends[0])})` : ""}, and it changes something, or reads what may be changed: in Convex it goes on beside what comes after it, and once synchronous it ends before that. Await it where it is called`, n);
+    const catcher = this.catcher(n) ?? ends.map((e) => this.catcher(e)).find((x) => x);
+    if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` and waits for it later: once synchronous its error comes sooner, and it may be caught (${this.a.where(catcher)}). Await it where it is called`, n);
   }
 
   /** `ctx.auth`: it does not fail, and has nothing to do with the database. (And what is given to `Promise.resolve` is asked itself.) */
@@ -419,6 +551,7 @@ export class StartedCalls {
   private isStill(x: ts.Node, n: ts.CallExpression): boolean {
     const to = (y: ts.Node): boolean => this.isStill(y, n);
     if (ts.isTypeNode(x) || (ts.isToken(x) && !ts.isExpression(x))) return true; // (no code)
+    if (ts.isExpressionStatement(x)) return this.isPut(x.expression);
     if (ts.isVariableStatement(x)) return to(x.declarationList);
     if (ts.isVariableDeclarationList(x)) return !!(x.flags & ts.NodeFlags.Const) && !(x.flags & ts.NodeFlags.Using) && x.declarations.every(to);
     if (ts.isVariableDeclaration(x)) return isPlainName(x.name) && !!x.initializer && to(x.initializer);
@@ -435,6 +568,14 @@ export class StartedCalls {
     if (!this.db.isRead(e) || !(this.db.isAtOnce(e) || this.isStarted(e) || isList)) return false;
     if (this.db.of(e).reads.size && !this.db.isAtOnce(n) && this.db.of(n).writes.size) return false;
     return this.db.isAtOnce(e) || (isList ? to((skipOuter(e.expression) as ts.PropertyAccessExpression).expression) : e.arguments.every(to));
+  }
+
+  /** `cache.set(id, p)`, `last = p`: of what is followed. */
+  private isPut(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    const y = ts.isCallExpression(x) ? x.arguments[1] : ts.isBinaryExpression(x) ? x.right : undefined;
+    const isName = (z: ts.Expression): boolean => ts.isIdentifier(skipOuter(z)) || ts.isStringLiteralLike(skipOuter(z)) || (ts.isPropertyAccessExpression(skipOuter(z)) && isName((skipOuter(z) as ts.PropertyAccessExpression).expression));
+    return !!y && this.a.held.keeps(x, y) && isName(y) && (!ts.isCallExpression(x) || isName(x.arguments[0]!));
   }
 
   private readonly caught = new Map<ts.Node, ts.Node | undefined>();
@@ -470,7 +611,7 @@ export class StartedCalls {
 
   // ------------------------------------------------------------------------------------------------- the items
 
-  private uses(root: Candidate, n: ts.CallExpression, at: ts.Node, isTested: boolean): void {
+  private uses(root: Candidate, n: ts.Expression, at: ts.Node, isTested: boolean): void {
     const [on, where] = this.placed(root, n, at);
     this.add(root, on, "uses", `\`${norm(at, 60)}\`${where} without waiting for \`${norm(n, 60)}\`: it is a Promise there, ${isTested ? "always truthy, and once synchronous it is the value. Await it first, and test what it gives" : "and what is done with it is not followed. Await it first, and use what it gives"}`, n);
   }
@@ -486,19 +627,22 @@ export class StartedCalls {
     const isHere = isIn(at, root.node);
     return [isHere ? at : n, at === n || (isHere && this.a.line(at) === this.a.line(n)) ? "" : ` (${isHere ? `line ${this.a.line(at)}` : this.a.where(at)})`];
   }
-  private reviewRead(list: ts.Node, { root, read, table }: { root: Candidate; read: ts.Node; table: string }): void {
-    if (this.a.sync.has(root.node)) this.a.find(read, "review", "parallel-writes", `${root.name}: \`${norm(read, 60)}\` reads ${table === "*" ? "a table that is not known here" : `\`${table}\``}, which \`${norm(list, 40)}\` also writes for each item: in Convex the items read before any of them wrote, and now each sees what the ones before it wrote. It differs only when two items are about the same row. Check that this is what is meant`);
-  }
-  /** The same for what runs `each` for every item and is no `Promise.all`: `asyncMap(ids, each)`. */
-  reviewShared(root: Candidate, list: ts.Node, each: FnNode): void {
-    const shared = this.db.sharedRead(each);
-    if (shared) this.reviewRead(list, { root, ...shared });
-  }
-  /** Once all is settled: the lists that converted, of which the items read what the others write. */
   report(): void {
     for (const [set, { root, n, x }] of this.adds)
       if (this.a.sync.has(root.node)) this.a.find(n, "review", "parallel-writes", `${root.name}: \`${norm(n, 60)}\` and \`${norm(x, 60)}\` add to one \`Set\` (${this.a.where(set)}): in Convex they go on by turns, and now all that the first adds comes before what the second adds. It holds the same; check that nothing depends on its order`);
-    for (const [list, x] of this.shared) this.reviewRead(list, x);
+    const say = (root: Candidate, at: ts.Node, code: string, what: string): void => void (this.a.sync.has(root.node) && this.a.find(at, "review", code, `${root.name}: ${what}`));
+    for (const [list, { root, read, table, isWrite }] of this.shared) {
+      const t = table === "*" ? "a table that is not known here" : `\`${table}\``;
+      say(root, read, "parallel-writes", isWrite
+        ? `\`${norm(read, 60)}\` changes a row of ${t} for each item of \`${norm(list, 40)}\`, by an id that two of them may have: in Convex they go on by turns, and now each ends before the next begins, so the last of the list has the last word. Check that this is what is meant`
+        : `\`${norm(read, 60)}\` reads ${t}, which \`${norm(list, 40)}\` also writes for each item: in Convex the items read before any of them wrote, and now each sees what the ones before it wrote. It differs only when two items are about the same row. Check that this is what is meant`);
+    }
+    for (const [list, { root, adds, given }] of this.items) {
+      if (adds) say(root, list, "parallel-writes", `each item of \`${norm(list, 60)}\` adds to one list or \`Set\` (${this.a.where(adds)}): in Convex they go on by turns, and now all that one adds comes before what the next adds. It holds the same; check that nothing depends on its order`);
+      if (given) say(root, list, "parallel-writes", `each item of \`${norm(list, 60)}\` changes what it is given: if one object is in the list twice, in Convex both change it by turns, and now one after the other. Check that no two are the same`);
+    }
+    for (const { root, fail: [x, y], by } of this.failing.values())
+      say(root, x, "parallel-errors", `${x === y ? `two items of \`${norm(x, 60)}\`` : `\`${norm(x, 60)}\` and \`${norm(y, 60)}\``} may both fail, and the error is looked at (${this.a.where(by)}): in Convex it is that of the first to fail, and now that of the first of the list. Check that the two may be taken for each other, or await them in the order that is meant`);
   }
 
   // -------------------------------------------------------------------------------- names that are awaited
@@ -533,7 +677,7 @@ export class StartedCalls {
     for (const r of reads) {
       const key = awaited.size && this.isAsked(r) ? this.keyOf(r) : undefined;
       const e = key && awaited.get(key);
-      if (!e || this.isValue(r)) continue;
+      if (!e || this.isValue(r) || a.held.answers(r)) continue;
       const up = outerOf(r).parent;
       this.add(root, r, "uses", `\`${norm(ts.isIfStatement(up) || ts.isTemplateSpan(up) ? r : up, 60)}\` (line ${a.line(r)}) without waiting for \`${norm(r, 60)}\`, which it awaits elsewhere (line ${a.line(e)}): a Promise there is always truthy, and its value is not. Await it once, before`, r);
     }
