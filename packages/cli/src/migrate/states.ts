@@ -43,8 +43,8 @@ export interface BuilderStates {
   states: State[];
   /** What the builder does not do any more: nothing in it is read, and it is taken out where the builder stays. */
   gone: ReadonlySet<ts.Node>;
-  /** The functions that flush, which parameter of each is `ctx`, and whether that `ctx` fires triggers in Convex. */
-  flushes: Array<{ fn: FnNode; at: number; fires: boolean }>;
+  /** The functions that flush, which parameter of each is `ctx`, and the `Triggers` whose triggers that `ctx` fires in Convex. */
+  flushes: Array<{ fn: FnNode; at: number; fires: ts.VariableDeclaration | false }>;
   /** Nothing else is left of the builder. */
   whole: boolean;
 }
@@ -699,13 +699,13 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   }
   // In Convex a value that a flush fills again, itself or through a trigger, stays there: in Ember its own is written out as
   // well, and with one flushed before the mutation fails (`TxnStateFlushed`), also where a check after it would let it through.
-  const regs = a.triggerRegistrations.filter((r) => registry && r.registry.declarations?.includes(registry));
+  // (In Ember a write runs the triggers of every `Triggers`.)
   for (const [i, f] of m.order.entries()) {
     const before = new Set(m.order.slice(0, i + 1).map((x) => x.key));
     const run = new Set<FnNode>();
     const fire = (from: FnNode, at: number): void => {
       const tables = writtenBy(a, from, at);
-      for (const r of regs) if (r.fn && !run.has(r.fn) && (tables.has(r.table) || tables.has(undefined))) {
+      for (const r of a.triggerRegistrations) if (r.fn && !run.has(r.fn) && (tables.has(r.table) || tables.has(undefined))) {
         run.add(r.fn);
         fire(r.fn, 0);
       }
@@ -726,7 +726,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   }
   const left = given.properties.filter((p) => !m.gone.has(p));
   const whole = isEmpty && left.every((p) => ts.isSpreadAssignment(p) && a.symbolOf(skipOuter(p.expression)) === (paramsOf(fn)[0] && a.checker.getSymbolAtLocation(paramsOf(fn)[0]!.name))) && isOnly(fn, m.gone, answer!);
-  return { states, gone: m.gone, flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires })), whole };
+  return { states, gone: m.gone, flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires && registry! })), whole };
 }
 /** Whether `input` does nothing but make them and answer. */
 function isOnly(fn: FnNode, gone: ReadonlySet<ts.Node>, answer: ts.Expression): boolean {

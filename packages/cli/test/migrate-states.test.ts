@@ -39,6 +39,10 @@ const TWICE = (check: string) =>
     `triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.touched.add(change.newDoc!.body); });\ntriggers.register("audit", async (ctx: any, change: any) => { if (change.operation === "insert" && !change.newDoc!.by.startsWith("rows")) ctx.totals.n++; });\n${INDEX}\nasync function sum(ctx: MutationCtx, totals: { n: number }) { const { n } = totals; totals.n = 0; if (n) await ctx.db.insert("audit", { by: "rows " + n }); }`,
   );
 
+/** What flushes has the `ctx` that `triggers` wraps, and there is one more `Triggers`. */
+const FLUSHED = input({ made: "const touched = new Set<string>(); const c = triggers.wrapDB({ ...ctx, touched });", ctx: "c", hook: "async () => { await reindex(c, touched); }" });
+const OTHERS = `const others = new Triggers<any, any>();\n`;
+
 const CONVERTS: Record<string, Case> = {
   inline: { source: lend(input()), has: [/create: \(\) => new Set<string>\(\),\n  flush: \(ctx, state\) => reindex\(ctx, state\),\n\}\);/, "export const lend = mutation;", "ctx.txn.get(touchedState).add(change.newDoc!.body)"] },
   signed: { source: lend(input({ before: SIGNED, ctx: "triggers.wrapDB({ ...ctx, reader: 1, touched })" }), undefined, `await ctx.db.insert("audit", { by: "reader " + ctx.reader });`), has: ["({ ...ctx, reader: 1 })"] },
@@ -170,6 +174,10 @@ const STOPS: Record<string, Case> = {
     stops: /`sum\(ctx, state\)`, or a trigger that its writes run, uses `touched` after it was flushed/,
   },
   refillsBefore: { source: LATER("", ""), stops: /`sum\(ctx, state\)`, or a trigger that its writes run, uses `touched` after it was flushed/ },
+  // In Ember a write runs the triggers of every `Triggers`, in Convex those of the one that wraps it.
+  refillsByOther: { source: lend(FLUSHED, `${TRIGGER}\n${INDEX}\n${OTHERS}others.register("audit", async (ctx: any, change: any) => { if (change.operation === "insert") ctx.touched?.add("again"); });`), stops: /`reindex\(ctx, state\)`, or a trigger that its writes run, uses `touched` while it is flushed/ },
+  refillsThroughOther: { source: lend(FLUSHED, `${TRIGGER}\n${INDEX}\n${OTHERS}others.register("audit", async (ctx: any, change: any) => { if (change.operation === "insert") await ctx.db.insert("docs", { body: "back" }); });`), stops: /`reindex\(ctx, state\)`, or a trigger that its writes run, uses `touched` while it is flushed/ },
+  firesOther: { source: lend(FLUSHED, `${TRIGGER}\n${INDEX}\n${OTHERS}others.register("audit", async (ctx: any, change: any) => { if (change.newDoc?.by === "denied") throw new Error("denied"); });`), stops: /`ctx\.db\.insert\("audit", \{ by \}\)` writes, or may write, to `audit`, which has a trigger of another `Triggers`/ },
   recordOrder: { source: RUNNING({ finish: `const finish = async (ctx: any) => { await Promise.all(Object.keys(RUNS).map((k) => (RUNS as any)[k].flush(ctx, ctx[k]))); };` }), stops: /is not a call that flushes/ },
   recordSome: { source: RUNNING({ finish: `const finish = async (ctx: any) => { for (const k of Object.keys(RUNS)) if (k !== "totals") await (RUNS as any)[k].flush(ctx, ctx[k]); };` }), stops: /is not a call that flushes/ },
   recordUsed: { source: `${RUNNING()}export const more = finish;\n`, stops: /uses `finish` for more/ },
