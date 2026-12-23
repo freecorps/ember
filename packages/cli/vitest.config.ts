@@ -4,11 +4,12 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 // Seconds per file, the median of seven CI runs of 2026-12-23, so that the seven shards of ci.yml
 // stay balanced. A file that takes long and is not here goes wherever there is room: add it with its time.
 const CLI_WEIGHTS: Record<string, number> = {
-  "test/migrate-started.test.ts": 372.2,
   "test/migrate-wrapped-ctx.test.ts": 307.4,
   "test/migrate-builders.test.ts": 259.1,
   "test/migrate-auth-property.test.ts": 167.1,
+  "test/migrate-started-again.test.ts": 153,
   "test/migrate-touches.test.ts": 145.6,
+  "test/migrate-started.test.ts": 139,
   "test/migrate-better-auth.test.ts": 127.5,
   "test/migrate-auth-path.test.ts": 124,
   "test/migrate-callers.test.ts": 116.7,
@@ -16,6 +17,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-auth-touches.test.ts": 98.5,
   "test/migrate-better-auth-writes.test.ts": 86.4,
   "test/auth-todo.test.ts": 82.6,
+  "test/migrate-started-table.test.ts": 81,
   "test/migrate-due.test.ts": 80.6,
   "test/migrate-awaits.test.ts": 79.7,
   "test/migrate-left-out.test.ts": 73.7,
