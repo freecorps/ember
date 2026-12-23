@@ -1,4 +1,4 @@
-// Run by test/eval-gc.test.ts in its own Node process (`--expose-gc --max-old-space-size=160`): `ROUNDS`×20 edits of
+// Run by test/eval-gc.test.ts in its own Node process (`--expose-gc --no-compilation-cache`): `ROUNDS`×20 edits of
 // a sample project, each followed by `loadProjectCode` (what an `ember dev` save does), and the heap growth after a
 // full GC, printed as JSON. `--tla`: the project uses top-level await, so it takes the ES-module fallback.
 import { appendFileSync, mkdirSync, rmSync } from "node:fs";
