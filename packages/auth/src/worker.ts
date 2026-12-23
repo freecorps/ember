@@ -1014,7 +1014,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // is cleared when the handler ends: only that value is stale. An alarm another step set meanwhile (the outbox's
       // drain, a hook) is kept when it is earlier (review A-2).
       const stale = this.#runningAlarm !== undefined && cur !== null && cur === this.#runningAlarm;
-      if (cur === null || stale || cur > at) await this.ctx.storage.setAlarm(Math.max(at, Date.now()));
+      // Never at the present millisecond, which may be the running alarm's: one set to it again comes up to 60 s late (#561).
+      if (cur === null || stale || cur > at) await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1));
     }
 
     /**

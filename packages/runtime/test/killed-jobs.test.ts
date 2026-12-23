@@ -4,6 +4,7 @@
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { action, defineApp, defineSchema, defineTable, dueArgs, internalMutation, mutation, unsafeRef, v } from "@freecorps/ember-server";
+import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { dueTest } from "../src/due.ts";
 import { createEmberWorker, Shard } from "../src/index.ts";
@@ -621,7 +622,7 @@ describe.concurrent("a shard whose boot finds no alarm looks for work at its fir
       });
       expect(before).toBeNull();
       expect(after! - Date.now()).toBeGreaterThan(what === "a due row" ? 500_000 : -5_000);
-      expect(after! - Date.now()).toBeLessThanOrEqual(what === "a due row" ? 600_000 : 0);
+      expect(after!).toBeLessThanOrEqual(what === "a due row" ? Date.now() + 600_000 : alarmTime(Date.now()));
     });
 });
 

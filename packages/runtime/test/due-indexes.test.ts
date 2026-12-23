@@ -27,6 +27,7 @@ import {
   v,
   type MutationCtx,
 } from "@freecorps/ember-server";
+import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig } from "../src/config.ts";
 import { DUE_BATCHES_PER_TURN, DUE_IMPORT_HOLD_MS, DUE_NEXT_LINE_MS, DUE_TEST_FLAG, dueFallbackMs, dueTest, type DueInspection, type DueListed, type DueParkedPage } from "../src/due.ts";
 import { createEmberWorker, Shard, type EmberConfig } from "../src/index.ts";
@@ -766,7 +767,7 @@ describe("a handler that kills the isolate", () => {
     await wakeToDie(shard);
     await until("the redelivery", () => count(id!) === 2);
     expect(armed[0]).not.toBeNull();
-    expect(armed[0]!).toBeLessThanOrEqual(armed[1]!);
+    expect(armed[0]!).toBeLessThanOrEqual(armed[1]! + 1); // due now: at the soonest 1 ms on (#561)
     const [first, second] = of("solo");
     expect(second!.now - first!.now).toBeLessThan(1500); // not the 2 s fallback
     expect(alarmsOf(shard).every((x) => !x.isRetry)).toBe(true);
@@ -1485,7 +1486,7 @@ describe("lifecycle", () => {
     await until("the first try", () => failed > 0);
     await wake(shard);
     const at = await alarmOf(shard);
-    expect(at === null || at <= Date.now()).toBe(true);
+    expect(at === null || at <= alarmTime(Date.now())).toBe(true);
     await until("the job", async () => (await sql(shard, "SELECT 1 FROM _jobs WHERE state = 'pending'")).length === 0);
   });
 
