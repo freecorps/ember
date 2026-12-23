@@ -314,12 +314,12 @@ const call = async <T>(shard: string, fn: string, args: unknown): Promise<T> => 
 };
 const look = (shard: string, flows: string[], items: string[]): Promise<Seen> =>
   inside(shard, async (i, s) => {
-    // An action that ran in a killed object is lost with it, and the consumer cannot report one to it (its stub is
-    // broken): the job comes back now, not after its 5 minutes.
+    // An action that ran in a killed object is lost with it: the job comes back now, not after its 5 minutes. One the
+    // consumer ran is not: its outcome reaches the new object (#566).
     if (killedAt.has(shard) && !dead.has(s) && !consuming.get(shard)) {
       const at = killedAt.get(shard)!;
       killedAt.delete(shard);
-      if (s.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE state IN ('running', 'claimed') AND updated_at <= ? RETURNING id", at).toArray().length) await s.storage.setAlarm(Date.now());
+      if (s.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE state = 'running' AND updated_at <= ? RETURNING id", at).toArray().length) await s.storage.setAlarm(Date.now());
     }
     const r = (await i.query(shard, "app:seen", { flows, items } as never, null, true)) as unknown as Out;
     if (!r.ok) throw new Error(JSON.stringify(r.error));

@@ -237,6 +237,11 @@ export class ActionRunner {
     this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
   }
 
+  /** Whether more than half of this invocation's RPC budget is left. */
+  get halfLeft(): boolean {
+    return this.budget.spent < this.budget.cap / 2;
+  }
+
   /** `api`'s calls counted against this invocation's RPC budget (the queue consumer's claim and settle). */
   count<T extends object>(api: T): T {
     return counted(api, this.budget);

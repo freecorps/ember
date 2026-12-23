@@ -859,9 +859,12 @@ export type QueryBatchItem = { fn: string; args: unknown; resume?: { version: nu
 export const MAX_LEASE_BATCH = 100;
 /**
  * One outcome of `Shard.settleActionJobs`: the claimed job ran (`error` null: done; else failed and retried by the
- * shard), or was `released` unstarted (the consumer ran out of lease time before reaching it).
+ * shard), or was `released` unstarted (the consumer ran out of lease time before reaching it). `leaseUntil`: the claim it
+ * is of, as that claim's answer gave it. Without it (a consumer of the runtime before #566), of whichever claim is current.
  */
-export type ActionJobOutcome = { jobId: string; error: { code: string; message: string } | null } | { jobId: string; released: true };
+export type ActionJobOutcome = ({ jobId: string; error: { code: string; message: string } | null } | { jobId: string; released: true }) & { leaseUntil?: number };
+/** What `Shard.claimActionJobs` answers per job. `checked`: this shard takes an outcome only under the claim it names. */
+export type ActionJobClaim = { run: boolean; leaseMs?: number; leaseUntil?: number; checked?: true };
 
 /** Changes of one delivery pass, per socket; `skip`: subscribers handled at the end of the pass. */
 type Delivery = { perSocket: Map<string, string[]>; skip: Set<string>; diffs?: Map<QueryEntry, { from: EntrySnapshot; json: string | null }> };
@@ -6469,9 +6472,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `claimActionJob` for every job of a Queue batch that belongs to this shard: one RPC (one DO request) for all of
    * them, each claimed or refused on its own, in order. `leaseMs`: the lease each claim got, `leaseUntil` when it ends
    * (this DO's clock, ms): the consumer leaves a job it could not start in time to the shard (see `settleActionJobs`)
-   * and reports the outcomes before the lease ends.
+   * and reports the outcomes before the lease ends. `leaseUntil` also names the claim (`settleActionJobs`).
    */
-  async claimActionJobs(shard: string, jobIds: string[]): Promise<Array<{ run: boolean; leaseMs?: number; leaseUntil?: number }>> {
+  async claimActionJobs(shard: string, jobIds: string[]): Promise<ActionJobClaim[]> {
     this.setShardName(shard);
     if (!Array.isArray(jobIds) || jobIds.length > MAX_LEASE_BATCH || !jobIds.every((j) => typeof j === "string")) {
       throw new EmberError("InvalidArgument", `claimActionJobs: at most ${MAX_LEASE_BATCH} job ids`);
@@ -6487,7 +6490,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const known = this.nextJobAt;
     let sooner = false;
     let earliestOld = Infinity;
-    const out = jobIds.map((jobId): { run: boolean; leaseMs?: number; leaseUntil?: number } => {
+    const out = jobIds.map((jobId): ActionJobClaim => {
       const row = this.driver.exec("SELECT fn, run_at FROM _jobs WHERE job_id = ? AND state = 'dispatched'", jobId).rows[0];
       if (!row) return { run: false };
       this.warmAll();
@@ -6499,7 +6502,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A lease shorter than the dispatched one (a deploy shortened `leaseMs` in between): the alarm must come sooner.
       if (lease < (row.run_at as number)) sooner = true;
       earliestOld = Math.min(earliestOld, row.run_at as number);
-      return { run: true, leaseMs, leaseUntil: lease };
+      return { run: true, leaseMs, leaseUntil: lease, checked: true };
     });
     if (sooner) this.armAlarm(undefined, true);
     // No arm: a claim moves its row's time later (its fresh lease). The alarm armed for the dispatched leases (or
@@ -6524,8 +6527,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * order (one alarm arm at most for all). `released`: the consumer claimed the job but did not start it before half
    * its lease was gone (a long batch); its lease ends now, and the alarm runs it in the shard (as when the lease runs
    * out, without waiting for it), with no attempt counted.
+   *
+   * An outcome that names its claim (`leaseUntil`) is taken only while that claim is the job's current one, so a report
+   * sent again after its answer was lost never settles a later claim (#566). The claim is the row's `run_at`: while a job
+   * is `claimed`, only the claim and `released` write it, and a later claim's lease ends later. `stale`: the jobs whose
+   * outcome named a claim that is over.
    */
-  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<void> {
+  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<{ stale: string[] }> {
     this.setShardName(shard);
     // The consumer logs it and acks: the jobs are still `claimed`, and run again when their lease runs out (at least once).
     this.assertNotAhead();
@@ -6534,9 +6542,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const cached = known !== undefined && known !== null && this.lastArmed !== undefined;
     let settled = false;
     let arm = false;
+    const stale: string[] = [];
     for (const o of outcomes) {
       if (!o || typeof o.jobId !== "string") continue;
       const job = this.driver.exec("SELECT * FROM _jobs WHERE job_id = ? AND state = 'claimed'", o.jobId).rows[0];
+      if (typeof o.leaseUntil === "number" && job?.run_at !== o.leaseUntil) {
+        stale.push(o.jobId);
+        continue;
+      }
       if (!job) continue;
       settled = true;
       if ("released" in o && o.released === true) {
@@ -6558,14 +6571,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         arm = true;
       }
     }
-    if (!settled) return;
+    if (!settled) return { stale };
     // A settled job released the rows it leased (due-indexes.md §8.2): their next time may come first.
     if (this.due.needsArm) arm = true;
     if (!arm) {
       this.nextJobAt = known;
-      return;
+      return { stale };
     }
     this.armAlarm(undefined, true);
+    return { stale };
   }
 
   /**
