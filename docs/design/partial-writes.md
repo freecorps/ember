@@ -563,7 +563,7 @@ that ran before it: 50 innocent jobs of 1 s each kill a 30 s turn, and so would 
 
 **Documented:** the [CPU limit](https://developers.cloudflare.com/durable-objects/platform/limits/#can-i-increase-durable-objects-cpu-limit)
 is 30 s "per Durable Objects invocation (HTTP request, WebSocket message, or Alarm)", configurable. **Assumed:** that an alarm turn starts with
-all of it. The same page says a request or a WebSocket message resets what is left, and does not name an alarm there. R26 measures it.
+all of it. The same page says a request or a WebSocket message resets what is left, and does not name an alarm there. R26 did not show it (11.7).
 For memory nothing is documented about when a turn's garbage is freed; a killed isolate starts empty.
 
 **The first kill charged to a job never fails it for good,** as for due rows. A deploy or an eviction just after the `sync()` looks the
@@ -602,6 +602,13 @@ now ends with one turn of the event loop, so its batches are committed first.
 Jobs can no longer cause it (11.2, point 1). A boot that finds no alarm looks for work at the first request (#522), and a job more than 5 s late
 is then marked at once. The boot still does not arm over a past alarm, which would restart the platform's retries. **Left open:** seven kills in a row by one of Ember's own tasks (maintenance, file GC, the outbox) drop the alarm, and that shard waits for a request.
 
+**An alarm set again to the moment that just fired comes up to 60 s late (R26, open).** A suspect that was charged is due again at T. The turn at T is a normal one
+(the turns alternate), leaves it due, and `armAlarm` passes its `run_at`, T, as it is. If the turn's clock still says T, the alarm is set to the time that is
+running. On Cloudflare the next turn then came 26 to 60 s later, in 19 of 19 cases, and in 0 of 8 when the turn began 1 ms or more after T. By reading: workerd moves a time
+in the past to now "to ensure uniqueness of alarm times (which is required for correctness)", and T is not in the past. Until that alarm comes, the
+shard's other scheduled work waits too, since the next arm finds the same T and writes nothing. Requests are served. No work was lost. The arm is older than this change; the
+alternating turns are what make it common, for a shard with a job that kills. A likely fix is an alarm turn that never arms at or before the time it was woken for.
+
 ### 11.5 What the app sees
 
 - **The job:** state `failed`, `JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)`. The platform does not say which.
@@ -619,7 +626,7 @@ fails a job schedules.
 | Turn | Rows written | Wait |
 |---|---|---|
 | Healthy | 0 more | 0; the first alarm turn of an instance reads 1 row more |
-| After a sign, per group of up to 50 | 2 | 1 `sync()`, about 15 ms (from a request; not measured in an alarm), and one more at the end |
+| After a sign, per group of up to 50 | 2 | 1 `sync()`, about 23 ms in an alarm (R26; 15 ms from a request), and one more at the end |
 | A suspect, per try | 2 | the same |
 | After a sign, an action that runs in the shard | 0 more | 1 `sync()` |
 
@@ -636,9 +643,22 @@ queue lease ran out; next to a late job, and after an action that ended. A suspe
 a task that dies. A shard asleep or awake, next to a due row far away, one due now, and a backfill: what is behind the killer waits for nothing, with at most 4 kills. One action or four that ended before the first kill: one start more. The sweep of §8 has seven more turns: a group under its marker, the record of a kill (several jobs, and one job's last), a
 suspect in its own turn, a suspect that is gone, a lost action job, an action after a sign.
 
-**R26, once, after the review and before the merge.** Not measured yet: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an
+**R26 ran once, on 2026-12-23, after the review and before the merge: 6 rules passed, none failed, 3 not shown.** Results in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md).
+
+- **CPU kills:** 78 heard, each ended as `exceededCpu`. All 13 killers failed with `JobKilled` after 5 counted attempts, and the action after 2, none started more often than allowed, and no neighbour was charged or run twice.
+- **Memory shards:** 28 killed turns, all ended as `exception`. The killers failed and their neighbours ran as in the CPU shards. But the rule asked for `exceededMemory`, and the driver kept no message, so the run does not show that
+  the memory limit is what ended them. R24 had already found that a guarded memory kill mostly ends as `exception`: a fault of the rule, not judged again.
+- **Retries:** the shard with 8 killers had 42 kills and never lost its alarm, so a retry that sets an alarm and ends well gets a new set of retries. At most 2 killed turns came in a row.
+- **One turn of the event loop commits what ran before it:** in the one case there is, the action that ended before the killer started once.
+- **What a boot reads from `getAlarm()`:** the overdue alarm in 127 of 127 boots of an alarm turn, never null. So the fault of a null at the boot (§2) was not seen on Cloudflare. It needs a null, as `ctx.abort()` gives in workerd.
+- **After an action that ended: 7 starts, not 8.** The next turn came 7 s after the killer was due, and a job that late is a sign by itself.
+- **`sync()` in an alarm:** p50 23 ms, p95 24, max 27 (100 turns). 10,262 rows written, by Cloudflare's count about a minute after the end (it lags).
+- **Found:** an alarm up to 60 s late (11.4).
+- **Not shown:** the 50 jobs over the limit together ran in one turn with no kill, so neither that case nor that an alarm turn has a CPU limit of its own.
+
+**The plan, as written before the run.** Not measured until then: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an
 alarm, that an alarm turn has a CPU limit of its own, that one turn of the event loop commits what ran before it (11.2, 11.3: 60 of 60 on workerd locally, against
-0 of 60 without it; on Cloudflare a reading of workerd's source), and the whole case. The plan and the rules are in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md). One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 45 minutes, under 20,000 rows written (the run stops there), no new kind of paid resource.
+0 of 60 without it; on Cloudflare a reading of workerd's source until R26's one case), and the whole case. The plan and the rules are in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md). One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 45 minutes, under 20,000 rows written (the run stops there), no new kind of paid resource.
 
 - 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind the group and 5 due rows, half of them next to a row due a day later; 1 shard with 8 killers in one group; 1 with an action that kills before its first I/O, 20 jobs behind it; 1 with an action that ends, then a killer;
   1 shard with 50 jobs that are each well under the limit and together over it; 100 turns under a marker without a kill, timed.

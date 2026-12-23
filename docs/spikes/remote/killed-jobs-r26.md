@@ -61,3 +61,45 @@ with its namespaces, and one D1 registry of the same prefix. No new kind of paid
 alarm, not null, so this pass cannot show the fault that the row a day later is there for: with the old boot, `local cpu-0` passed too. The kill there is a commit that
 SQLite refuses. It lets the turn go on until that commit, so the hook hears nothing more from an object that is already dead. An earlier local pass
 did not do so, counted the later killers of a group as started, and gave 56 starts for `eight` where a real kill gives at most 42.
+
+## Results (2026-12-23, run `238ba1`, commit `88656ba48`)
+
+**6 rules passed, none failed, 3 were not shown, no invalid condition.** It ran once. About 56 minutes from the first shard to the last, no cap reached. Everything created was
+deleted, checked by listing. Evidence: `evidence/killed-jobs-r26-238ba1.json`, `evidence/killed-jobs-r26-238ba1-log.txt`.
+
+| Rule | Verdict | Measured |
+|---|---|---|
+| 1, CPU | passed | 13 killers in 6 shards: `JobKilled`, 5 counted attempts. Starts: 7 each, `eight` 42, `acted` 7; `cpu-0` 5 heard |
+| 1, action | passed | 2 counted attempts, 3 starts |
+| 1, memory | **not shown** | the 4 killers failed with `JobKilled` after 5 attempts and 7 starts, but no turn ended as `exceededMemory` |
+| 2, CPU and action | passed | 358 good jobs: 1 attempt and 1 row each. 20 due rows delivered once |
+| 2, memory | **not shown** | 276 good jobs and 20 due rows, the same, for the same reason |
+| 3 | passed | 13 of 13 shards ended by themselves. The first request found nothing left, and woke nothing |
+| 4 | **not shown** | the 50 jobs ran in one turn with no kill |
+| 5, reported | | `sync()` of the marker in an alarm: p50 23 ms, p95 24, max 27 (100 turns). 10,262 rows written, read a minute after the end |
+| 6 | passed | the action that ended before the killer: 1 start, 1 attempt |
+
+| Shards | Killed turns heard | Ended as | Most in a row |
+|---|---|---|---|
+| `cpu-0..3` | 26 | `exceededCpu` | 2 |
+| `eight` | 42 | `exceededCpu` | 2 |
+| `acted` | 7 | `exceededCpu` | 1, with the turn that had set an alarm for the action taken as ended |
+| `act` | 3 | `exceededCpu` | |
+| `mem-0..3` | 28 | `exception` | 2 |
+
+- **`cpu-0` heard 5 starts, not 7.** Its first line came 16.5 s after its jobs were due, and by then the attempts were at the third turn's step. The tail most likely lost the first two turns; the database has all 5 counted attempts.
+- **Memory.** R24 had shown that a memory kill inside a guarded transaction mostly ends as `exception`, with the violated key in its message. The rule here asked for `exceededMemory` only, and the driver kept no message.
+  So the kills are real (the attempts were counted by the marker), and what ended them is not shown. That is a fault of the plan. The rule was not changed after the run.
+- **`together`.** The rounds of 100 ms were measured from outside, and 50 of them were not over the limit of 2 s in a turn. Why is not isolated.
+- **What a boot reads:** 127 boots of an alarm turn read an overdue alarm, none a null and none a time ahead. One other boot read a time ahead (`together`). So the row a day later could not show the old fault here either.
+- **`acted`: 7 starts where the local pass had 8.** Locally the turn after the first kill comes at once and sees no sign. Here it came 7.1 s after the killer was due, over the 5 s that count as a sign.
+
+**Found, not looked for: an alarm that comes up to 60 s late.** In 8 of the 10 shards with a mutation that kills the retries of a killer stopped for 26 to 60 s, once to three times. `tries` in the evidence (each turn's time) shows when:
+
+| The normal turn at a suspect's next due time (2, 4 or 8 s after the kill was recorded) | Cases | The next turn came |
+|---|---|---|
+| began in that same millisecond | 19 | 26 to 60 s later, in 19 |
+| began 1 ms or more after it | 8 | 32 to 56 ms later, in 8 |
+
+The late turns of one shard are 60.0 to 60.2 s apart. That turn leaves the suspect due, and arms the alarm at its `run_at`, which in the first line is the very time that is firing. The cause is read from the code of Ember and workerd, not
+isolated by an experiment: partial-writes.md §11.4. No work was lost and rule 3 holds, but the shard's scheduled work can wait that long.
