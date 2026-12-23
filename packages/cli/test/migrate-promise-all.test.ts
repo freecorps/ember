@@ -6,6 +6,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, type MigrateResult } from "../src/migrate/index.ts";
+import { unchecked } from "./convex-sim.ts";
 import { TMP } from "./helpers.ts";
 
 const HEAD = `import { query, mutation, type QueryCtx, type MutationCtx } from "./_generated/server";
@@ -46,7 +47,7 @@ function snippet(files: Record<string, string>) {
   } finally {
     rmSync(join(dir, ".."), { recursive: true, force: true });
   }
-  return { r, out: (f: string) => r.outputs[f] ?? files[f]!, of: (code: string) => r.findings.filter((x) => x.code === code), manual: r.findings.filter((x) => x.severity === "manual").map((x) => `${x.file}:${x.code}`) };
+  return { r, out: (f: string) => unchecked(r.outputs[f] ?? files[f]!), of: (code: string) => r.findings.filter((x) => x.code === code), manual: r.findings.filter((x) => x.severity === "manual").map((x) => `${x.file}:${x.code}`) };
 }
 const handler = (kind: string, body: string, name = "f") => `export const ${name} = ${kind}(async (ctx, { ids }: { ids: Id<"items">[] }) => {\n${body}\n});\n`;
 
@@ -134,9 +135,9 @@ describe("asyncMap of convex-helpers", () => {
 
 describe("other arrays a Promise.all takes", () => {
   it("Array.from(list, fn), a conditional, and a declared type", () => {
-    const s = snippet({ "a.ts": `${HEAD}${handler("query", '  const ps: Array<Promise<Item | null>> = ids.map((id) => item(ctx, id));\n  const qs: Promise<string | Item | null>[] = [];\n  const a = await Promise.all(Array.from(new Set(ids), (id) => item(ctx, id)));\n  const b = await Promise.all(ids.length ? ids.map((id) => item(ctx, id)) : []);\n  return [a, b, await Promise.all(ps), await Promise.all(qs)];')}` });
+    const s = snippet({ "a.ts": `${HEAD}${handler("query", '  const a = await Promise.all(Array.from(new Set(ids), (id) => item(ctx, id)));\n  const b = await Promise.all(ids.length ? ids.map((id) => item(ctx, id)) : []);\n  const ps: Array<Promise<Item | null>> = ids.map((id) => item(ctx, id));\n  const qs: Promise<string | Item | null>[] = [];\n  return [a, b, await Promise.all(ps), await Promise.all(qs)];')}` });
     expect(s.manual).toEqual([]);
-    expect(s.out("a.ts")).toContain('  const ps: Array<Item | null> = ids.map((id) => item(ctx, id));\n  const qs: (string | Item | null)[] = [];\n  const a = Array.from(new Set(ids), (id) => item(ctx, id));\n  const b = ids.length ? ids.map((id) => item(ctx, id)) : [];\n  return [a, b, ps, qs];');
+    expect(s.out("a.ts")).toContain('  const a = Array.from(new Set(ids), (id) => item(ctx, id));\n  const b = ids.length ? ids.map((id) => item(ctx, id)) : [];\n  const ps: Array<Item | null> = ids.map((id) => item(ctx, id));\n  const qs: (string | Item | null)[] = [];\n  return [a, b, ps, [...qs]];');
   });
 
   it.each([
@@ -163,18 +164,23 @@ describe("elements that all read and write one row", () => {
     const f = s.of("parallel-writes");
     expect(f).toHaveLength(1);
     expect(f[0]!.severity).toBe("review");
-    expect(f[0]!.message).toContain('f: `ctx.db.query("counters").first()` reads a row that does not depend on the element');
-    expect(f[0]!.message).toContain("which also writes `counters`");
+    expect(f[0]!.message).toContain('`ctx.db.query("counters")` reads `counters`, which `');
+    expect(f[0]!.message).toContain("also writes for each item");
   });
 
   it.each([
     ["the element's own row", "  await Promise.all(\n    ids.map(async (id) => {\n      const d = (await ctx.db.get(id))!;\n      await ctx.db.patch(id, { n: d.n + 1 });\n    }),\n  );"],
-    ["a row found through the element", '  await Promise.all(\n    ids.map(async (id) => {\n      const d = (await item(ctx, id))!;\n      const o = await ctx.db.query("owners").withIndex("by_item", (q) => q.eq("item", d._id)).first();\n      await ctx.db.patch(o!._id as Id<"owners">, { n: d.n });\n    }),\n  );'],
     ["a shared row that is only read", '  await Promise.all(\n    ids.map(async (id) => {\n      const c = await ctx.db.query("counters").first();\n      await ctx.db.patch(id, { n: c!.n });\n    }),\n  );'],
     ["in a query", "  await Promise.all(ids.map((id) => item(ctx, id)));"],
   ])("negative: %s: no item", (_, body) => {
     const s = snippet({ "a.ts": `${HEAD}${handler("mutation", body)}` });
     expect(s.manual).toEqual([]);
     expect(s.of("parallel-writes")).toEqual([]);
+  });
+
+  it("a row found through the element is listed too: two of them may have the same", () => {
+    const s = snippet({ "a.ts": `${HEAD}${handler("mutation", '  await Promise.all(\n    ids.map(async (id) => {\n      const d = (await item(ctx, id))!;\n      const o = await ctx.db.query("owners").withIndex("by_item", (q) => q.eq("item", d._id)).first();\n      await ctx.db.patch(o!._id as Id<"owners">, { n: d.n });\n    }),\n  );')}` });
+    expect(s.manual).toEqual([]);
+    expect(s.of("parallel-writes").map((f) => f.message)).toEqual([expect.stringContaining('`ctx.db.query("owners")` reads `owners`, which `')]);
   });
 });

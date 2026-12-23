@@ -4,6 +4,7 @@
 // nothing moves, then the first step of the queue runs (with the reads right behind it), and so on until the queue is
 // empty, after the handler has answered too. A rejection nobody handles ends the function.
 import { createRequire } from "node:module";
+import { runAll, syncValue, syncValues } from "@freecorps/ember-server";
 import type tsTypes from "typescript";
 
 const ts = createRequire(import.meta.url)("typescript") as typeof tsTypes;
@@ -55,9 +56,41 @@ export function load(source: string, name: string, modules: Record<string, unkno
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   const exports: Record<string, { handler: Handler }> = {};
   const builder = (def: unknown) => def;
-  const require = (id: string) => modules[id] ?? { query: builder, mutation: builder, internalMutation: builder, internalQuery: builder, action: builder };
+  const require = (id: string) => modules[id] ?? (id === "@freecorps/ember-server" ? { runAll, syncValue, syncValues } : undefined) ?? { query: builder, mutation: builder, internalMutation: builder, internalQuery: builder, action: builder };
   new Function("exports", "require", js)(exports, require);
   return exports[name]!.handler;
+}
+
+/**
+ * The converted code without its `syncValue(…)` and `syncValues(…)`: these tests say what a pattern becomes, and
+ * migrate-awaits.test.ts says which values are checked. What runs, here too, is the code with its checks.
+ */
+export function unchecked(code: string): string {
+  const sf = ts.createSourceFile("a.ts", code, ts.ScriptTarget.ES2022, true);
+  const cuts: Array<[number, number, string]> = [];
+  const visit = (n: tsTypes.Node): void => {
+    if (ts.isImportDeclaration(n) && (n.moduleSpecifier as tsTypes.StringLiteral).text === "@freecorps/ember-server") {
+      const names = (n.importClause!.namedBindings as tsTypes.NamedImports).elements.map((x) => x.getText(sf)).filter((x) => !/^syncValues?$/.test(x));
+      if (names.length) cuts.push([n.getStart(sf), n.end, `import { ${names.join(", ")} } from "@freecorps/ember-server";`]);
+      else cuts.push([n.getStart(sf), n.end + 1, ""]);
+      return;
+    }
+    if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && /^syncValues?$/.test(n.expression.text)) {
+      const x = n.arguments[0]!;
+      const p = n.parent;
+      const inside = (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p) || ts.isBinaryExpression(p) || ts.isNonNullExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isAsExpression(p)) && (ts.isBinaryExpression(x) || ts.isConditionalExpression(x) || ts.isAsExpression(x));
+      cuts.push([n.getStart(sf), x.getStart(sf), inside ? "(" : ""], [x.end, n.end, inside ? ")" : ""]);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  let out = "";
+  let at = 0;
+  for (const [from, to, text] of cuts.sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
+    out += code.slice(at, from) + text;
+    at = to;
+  }
+  return out + code.slice(at);
 }
 
 const query = (collect: (table: string) => unknown) => (table: string) => {

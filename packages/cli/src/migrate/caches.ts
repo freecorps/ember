@@ -105,6 +105,13 @@ export class Caches {
     return this.storedBy(by, n) ? this.all.find((c) => !c.fail && c.starts.some((s) => s.set === by && s.e === n)) : undefined;
   }
 
+  /** Whether `n` is put in a cache that stays one of Promises, which is an item of its own: whoever reads it stays async. */
+  refuses(by: ts.Node, n: ts.Node): boolean {
+    if (this.all.some((c) => c.fail && c.starts.some((s) => s.set === by && s.e === n))) return true;
+    const x = outer(by as ts.Expression);
+    return ts.isBinaryExpression(by) && by.right === n && by.operatorToken.kind === ts.SyntaxKind.EqualsToken && this.refuses(x.parent, x);
+  }
+
   /** Finds the caches of the app, before anything is classified. */
   find(sources: readonly ts.SourceFile[]): void {
     const seen = new Set<ts.Node>();

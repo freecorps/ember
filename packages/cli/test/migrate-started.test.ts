@@ -79,12 +79,12 @@ const CASES: Record<string, Record<string, Case>> = {
     "a `yield*` of what is given": { pre: "async function* only(ctx: QueryCtx, xs: any) { await ctx.db.query(\"docs\").first(); yield* xs; }", body: `for await (const ok of only(ctx, each(ctx))) if (!ok) ${DENIED}` },
   },
   "a Promise is always truthy": {
-    "a const that may have none": { body: `const p = id ? signedIn(ctx) : undefined; if (p && !(await p)) ${DENIED}` },
+    "a const that may have none": { converts: true, body: `const p = id ? signedIn(ctx) : undefined; if (p && !(await p)) ${DENIED}` },
     "one that is put in a list if there is one": { body: `const ps: Array<Promise<boolean>> = []; const p = id ? signedIn(ctx) : undefined; if (p) ps.push(p); if (!(await Promise.all(ps)).every(Boolean)) ${DENIED}` },
     "a parameter that may be left out": { pre: "async function gate<T>(ctx: QueryCtx, extra?: T) { await ctx.db.query(\"docs\").first(); if (extra && !(await extra)) return false; return true; }", body: `if (!(await gate(ctx, signedIn(ctx)))) ${DENIED}` },
     "a parameter that is returned": { pre: "async function or(ctx: QueryCtx, extra: any) { await ctx.db.query(\"docs\").first(); if (extra) return extra; return true; }", body: `if (!(await or(ctx, signedIn(ctx)))) ${DENIED}` },
     "a parameter that another awaits": { pre: "async function inner<T>(ctx: QueryCtx, x: T) { await ctx.db.query(\"docs\").first(); return await x; }\nasync function outer<T>(ctx: QueryCtx, x: T) { if (x && !(await inner(ctx, x))) return false; return true; }", body: `if (!(await outer(ctx, signedIn(ctx)))) ${DENIED}` },
-    "a write that is skipped": { kind: "mutation", pre: "async function old(ctx: MutationCtx) { return await ctx.db.query(\"audit\").first(); }", body: 'const is = old(ctx); if (is) { if (!(await is)) await ctx.db.insert("audit", { by: "x" }); }' },
+    "a write that is skipped": { converts: true, kind: "mutation", pre: "async function old(ctx: MutationCtx) { return await ctx.db.query(\"audit\").first(); }", body: 'const is = old(ctx); if (is) { if (!(await is)) await ctx.db.insert("audit", { by: "x" }); }' },
     "`instanceof Promise`": { body: `const r = signedIn(ctx); const ok = r instanceof Promise ? await r : true; if (!ok) ${DENIED}` },
     "the same, of a parameter": { pre: "async function settle(ctx: QueryCtx, r: any) { await ctx.db.query(\"docs\").first(); return r instanceof Promise ? await r : true; }", body: `if (!(await settle(ctx, signedIn(ctx)))) ${DENIED}` },
     "`typeof r?.then`": { pre: "async function then(ctx: QueryCtx, r: any) { await ctx.db.query(\"docs\").first(); return typeof r?.then === \"function\" ? await r : true; }", body: `if (!(await then(ctx, signedIn(ctx)))) ${DENIED}` },
@@ -100,8 +100,8 @@ const CASES: Record<string, Record<string, Case>> = {
     "one of a list": { body: `const ps = [signedIn(ctx)]; const p = ps[0]; if (p && !(await p)) ${DENIED}` },
     "each of a list": { body: `for (const p of [signedIn(ctx)]) if (p && !(await p)) ${DENIED}` },
     "a list, emptied one by one": { body: `const ps = [signedIn(ctx)]; let p; while ((p = ps.pop())) if (!(await p)) ${DENIED}` },
-    "in a function inside": { body: `const p = id ? signedIn(ctx) : undefined; const is = async () => (p ? await p : true); if (!(await is())) ${DENIED}` },
-    "in a function that is not async": { pre: "function either(ctx: QueryCtx) { const p = signedIn(ctx); if (p) return p; return Promise.resolve(true); }", body: `if (!(await either(ctx))) ${DENIED}` },
+    "in a function inside": { converts: true, body: `const p = id ? signedIn(ctx) : undefined; const is = async () => (p ? await p : true); if (!(await is())) ${DENIED}` },
+    "in a function that is not async": { converts: true, pre: "function either(ctx: QueryCtx) { const p = signedIn(ctx); if (p) return p; return Promise.resolve(true); }", body: `if (!(await either(ctx))) ${DENIED}` },
     "a const that is awaited": { converts: true, body: `const p = signedIn(ctx); const n = 1; if (!(await p) || n > 1) ${DENIED}` },
     "one that is returned": { converts: true, pre: "async function same(ctx: QueryCtx) { const p = signedIn(ctx); return p; }", body: `if (!(await same(ctx))) ${DENIED}` },
     "a list that is awaited": { body: `const ps: Array<Promise<boolean>> = [signedIn(ctx)]; ps.push(signedIn(ctx)); const all = [...ps, signedIn(ctx)]; if (all.length !== 3 || !(await Promise.all(all)).every(Boolean)) ${DENIED}` },
@@ -172,10 +172,10 @@ const CASES: Record<string, Record<string, Case>> = {
     "a write, before it is returned": { kind: "mutation", pre: 'async function two(ctx: MutationCtx) { const p = save(ctx, "a"); await ctx.db.insert("audit", { by: "b" }); return p; }', body: "await two(ctx);" },
     "a write, in the loop that fills a list": { kind: "mutation", body: 'const ps: any[] = []; for (const by of ["a", "b"]) { ps.push(save(ctx, by)); await ctx.db.insert("audit", { by: `${by}2` }); } await Promise.all(ps);' },
     "a read, and a way out, of a call that cannot fail": { body: `const p = signedIn(ctx); const row = await ctx.db.get(id); if (!row) return "none"; if (!(await p)) ${DENIED}` },
-    "the others of a list, in a `try`": { kind: "mutation", body: 'try { await Promise.all([guard(ctx), ctx.db.insert("audit", { by: "b" })]); } catch { return "caught"; }' },
+    "the others of a list, in a `try`": { converts: true, kind: "mutation", body: 'try { await Promise.all([guard(ctx), ctx.db.insert("audit", { by: "b" })]); } catch { return "caught"; }' },
     "the others of a list with a name, in a `try`": { kind: "mutation", body: 'try { const ps = [guard(ctx), ctx.db.insert("audit", { by: "b" })]; await Promise.all(ps); } catch { return "caught"; }' },
-    "the same call, for each of a list, in a `try`": { kind: "mutation", pre: 'async function one(ctx: MutationCtx, by: string) { if (by === "a") throw new Error("denied"); await ctx.db.insert("audit", { by }); }', body: 'try { await Promise.all(["a", "b"].map((by) => one(ctx, by))); } catch { return "caught"; }' },
-    "the same, in a function that is called in a `try`": { kind: "mutation", pre: 'async function one1(ctx: MutationCtx, by: string) { if (by === "a") throw new Error("denied"); await ctx.db.insert("audit", { by }); }\nasync function every1(ctx: MutationCtx) { await Promise.all(["a", "b"].map((by) => one1(ctx, by))); }\nasync function up(ctx: MutationCtx) { await every1(ctx); }', body: 'try { await up(ctx); } catch { return "caught"; }' },
+    "the same call, for each of a list, in a `try`": { converts: true, kind: "mutation", pre: 'async function one(ctx: MutationCtx, by: string) { if (by === "a") throw new Error("denied"); await ctx.db.insert("audit", { by }); }', body: 'try { await Promise.all(["a", "b"].map((by) => one(ctx, by))); } catch { return "caught"; }' },
+    "the same, in a function that is called in a `try`": { converts: true, kind: "mutation", pre: 'async function one1(ctx: MutationCtx, by: string) { if (by === "a") throw new Error("denied"); await ctx.db.insert("audit", { by }); }\nasync function every1(ctx: MutationCtx) { await Promise.all(["a", "b"].map((by) => one1(ctx, by))); }\nasync function up(ctx: MutationCtx) { await every1(ctx); }', body: 'try { await up(ctx); } catch { return "caught"; }' },
     "the same, where nothing catches it": { converts: true, kind: "mutation", pre: 'async function one2(ctx: MutationCtx, by: string) { if (!(await signedIn(ctx))) throw new Error("denied"); await ctx.db.insert("audit", { by }); }\nasync function every2(ctx: MutationCtx) { await Promise.all(["a", "b"].map((by) => one2(ctx, by))); }', body: "await every2(ctx);" },
     "a way out, after the loop that fills a list": { body: `const ps: any[] = []; for (const _ of [1, 2]) ps.push(signedIn(ctx)); if (ps.length !== 2) return "none"; if (!(await Promise.all(ps)).every(Boolean)) ${DENIED}` },
     "nothing, in a loop with a way out": { converts: true, body: `for (;;) { if (await signedIn(ctx)) break; ${DENIED} }` },
@@ -195,10 +195,10 @@ const CASES: Record<string, Record<string, Case>> = {
     "B1: `JSON.parse`, in a `try`": { pre: 'async function parse1(ctx: QueryCtx) { const who = await ctx.auth.getUserIdentity(); return JSON.parse(who ? "1" : "x"); }', body: `try { const me = parse1(ctx); if (!(await ctx.auth.getUserIdentity())) ${DENIED} await me; } catch { return "public"; }` },
     "B2: a row that is not there, by a helper": { kind: "mutation", pre: 'async function touch2(ctx: MutationCtx, id: Id<"docs">) { await ctx.auth.getUserIdentity(); await ctx.db.patch(id, { body: "x" }); }', body: 'let refused = false; await ctx.db.delete(id); try { const p = touch2(ctx, id); refused = true; await p; refused = false; } catch { void 0; } if (refused) return "refused";' },
     "B3: a row that is not there, patched there": { kind: "mutation", body: 'let refused = false; await ctx.db.delete(id); try { const p = ctx.db.patch(id, { body: "x" }); refused = true; await p; refused = false; } catch { void 0; } if (refused) return "refused";' },
-    "B4: the row of the other": { kind: "mutation", pre: 'async function me4(ctx: MutationCtx) { const who = await ctx.auth.getUserIdentity(); return who!.subject; }\nasync function log4(ctx: MutationCtx) { await ctx.db.insert("audit", { by: "seen" }); }', body: 'try { await Promise.all([me4(ctx), log4(ctx)]); } catch { return "caught"; }' },
+    "B4: the row of the other": { converts: true, kind: "mutation", pre: 'async function me4(ctx: MutationCtx) { const who = await ctx.auth.getUserIdentity(); return who!.subject; }\nasync function log4(ctx: MutationCtx) { await ctx.db.insert("audit", { by: "seen" }); }', body: 'try { await Promise.all([me4(ctx), log4(ctx)]); } catch { return "caught"; }' },
     "C1: dropped, under a `.catch()`": { pre: "async function banned1(ctx: QueryCtx) { guard(ctx); return true; }", body: `if (await banned1(ctx).catch(() => false)) ${DENIED}` },
-    "C2: `Promise.all(...).then(...).catch(...)`": { kind: "mutation", pre: 'async function log2(ctx: MutationCtx) { await ctx.db.insert("audit", { by: "seen" }); }', body: 'const n = await Promise.all([guard(ctx), log2(ctx)]).then((x) => x.length).catch(() => 0); if (!n) return "caught";' },
-    "C3: the same, in a function under a `.catch()`": { kind: "mutation", pre: 'async function log3(ctx: MutationCtx) { await ctx.db.insert("audit", { by: "seen" }); }\nasync function both3(ctx: MutationCtx) { await Promise.all([guard(ctx), log3(ctx)]); return true; }', body: 'if (!(await both3(ctx).catch(() => false))) return "caught";' },
+    "C2: `Promise.all(...).then(...).catch(...)`": { converts: true, kind: "mutation", pre: 'async function log2(ctx: MutationCtx) { await ctx.db.insert("audit", { by: "seen" }); }', body: 'const n = await Promise.all([guard(ctx), log2(ctx)]).then((x) => x.length).catch(() => 0); if (!n) return "caught";' },
+    "C3: the same, in a function under a `.catch()`": { converts: true, kind: "mutation", pre: 'async function log3(ctx: MutationCtx) { await ctx.db.insert("audit", { by: "seen" }); }\nasync function both3(ctx: MutationCtx) { await Promise.all([guard(ctx), log3(ctx)]); return true; }', body: 'if (!(await both3(ctx).catch(() => false))) return "caught";' },
     "C3: kept in a name, in a function under a `.catch()`": { pre: 'async function kept3(ctx: QueryCtx, st: { on: boolean }) { const p = guard(ctx); st.on = true; await p; }', body: 'const st = { on: false }; await kept3(ctx, st).catch(() => null); if (st.on) return "on";' },
     "D1: a member that is set, in a function called in a `try`": { pre: "async function set1(ctx: QueryCtx, st: any) { const p = guard(ctx); st.refused = true; await p; st.refused = false; }", body: 'const st: any = {}; try { await set1(ctx, st); } catch { void 0; } if (st.refused) return "refused";' },
     "D2: set by a helper": { body: 'let refused = false; const refuse = () => { refused = true; }; try { const p = guard(ctx); refuse(); await p; refused = false; } catch { void 0; } if (refused) return "refused";' },
@@ -355,8 +355,7 @@ describe("a Promise that is not awaited where it is made", () => {
       const again = migrateFiles({ "b.ts": first.outputs["b.ts"]!, ...STATE });
       if (Object.keys(again.outputs).length) left.push(n);
     }
-    // (Where nothing waits in the same function, what was async cannot be told from what never was: docs/migrate-from-convex.md.)
-    expect(left).toEqual("in a function that is not async" in cases ? ["in a function that is not async"] : []);
+    expect(left).toEqual([]);
   }, 240_000);
 
   it("a parameter that is tested and awaited has an item, whoever calls it", async () => {
@@ -377,7 +376,7 @@ export async function plain(ctx: QueryCtx, extra?: string) { await ctx.db.query(
 ${HELPERS.guard}
 export const tested = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => {
   const p = id ? signedIn(ctx) : undefined;
-  if (p && !(await p)) return "denied";
+  if (Boolean(p) && !(await p)) return "denied";
 } });
 export const tried = query({ args: {}, handler: async (ctx) => {
   try {
@@ -391,7 +390,7 @@ export const looped = query({ args: { ids: v.array(v.string()) }, handler: async
 } });
 `, {}, true);
     const why = (name: string) => r.findings.find((f) => f.message.includes(` ${name} stays async`))!.message;
-    expect(why("tested")).toContain("uses `p && !(await p)` (line 14) without waiting for `signedIn(ctx)`: it is a Promise there, always truthy, and once synchronous it is the value. Await it first, and test what it gives (line 14)");
+    expect(why("tested")).toContain("uses `Boolean(p)` (line 14) without waiting for `signedIn(ctx)`: it is a Promise there, always truthy, and once synchronous it is the value. Await it first, and test what it gives (line 14)");
     expect(why("tried")).toContain("calls `guard(ctx)` inside a `try` that does not wait for it: its error skips that `try`, and once synchronous would reach it. Await it there, or call it outside the `try` (line 18)");
     expect(why("looped")).toContain("loops over `ids.map(() => signedIn(ctx))` with `for await`, and what it gives is not known here");
     expect(r.roots.roots.map((x) => [x.kind, x.label])).toContainEqual(["started-promise", "guard(ctx)"]);
@@ -798,7 +797,9 @@ const WHERE: Record<string, (h: string, make: string, use: string) => string> = 
 };
 /** The rows that are known to be the same: a name whose every use waits for it, outside a `try`. The others stay async. */
 const PLAIN = ["a name, awaited in a list: an answer", "a name, awaited in a list: an error"];
-const CONVERTED: Record<string, string[]> = { "no `try`": PLAIN, "no `try`, and no type": PLAIN };
+/** Asked whether it was called (`if (p)`): it is written so (held.ts). */
+const TESTED = ["a name, tested: an answer", "a name, tested: an error"];
+const CONVERTED: Record<string, string[]> = { "no `try`": [TESTED[0]!, PLAIN[0]!, TESTED[1]!, PLAIN[1]!], "both in one `try`": TESTED, "no `try`, and no type": PLAIN };
 describe("every way to keep it, and everything done with it", () => {
   for (const [where, write] of Object.entries(WHERE))
     it(where, async () => {

@@ -8,7 +8,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
-import { load, runConvex, runEmber } from "./convex-sim.ts";
+import { load, runConvex, runEmber, unchecked } from "./convex-sim.ts";
 import { TMP } from "./helpers.ts";
 
 const HEAD = `import { action, query, mutation, type ActionCtx, type QueryCtx, type MutationCtx } from "./_generated/server";
@@ -35,11 +35,12 @@ async function size(ctx: QueryCtx, id: ItemId): Promise<number> {
 }
 `;
 let seq = 0;
-function run(source: string) {
-  const text = `${HEAD}// --\n${source}`;
+function run(source: string, head = HEAD) {
+  const text = `${head}// --\n${source}`;
   const dir = join(TMP, `migrate-caches-${process.pid}-${seq++}`, "convex");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "a.ts"), text);
+  writeFileSync(join(dir, "../package.json"), "{}");
   let r: MigrateResult;
   try {
     r = migrateConvex({ src: dir, dryRun: true });
@@ -48,11 +49,14 @@ function run(source: string) {
   }
   const out = r.outputs["a.ts"] ?? text;
   const manual = r.findings.filter((x) => x.severity === "manual");
-  return { r, manual, out: out.slice(out.indexOf("// --\n") + 6), why: manual.map((x) => x.message).join("\n") };
+  const code = out.slice(out.indexOf("// --\n") + 6);
+  return { r, manual, code, head: out.slice(0, out.indexOf("// --\n")), out: unchecked(code), why: manual.map((x) => x.message).join("\n") };
 }
 const q = (body: string, args = "{ ids, id }: { ids: ItemId[]; id: ItemId }") => `export const f = query({ handler: async (ctx, ${args}) => {\n${body}\n} });\n`;
 const m = (body: string) => `export const f = mutation({ handler: async (ctx: MutationCtx, { ids, id }: { ids: ItemId[]; id: ItemId }) => {\n${body}\n} });\n`;
 const sync = (s: string) => s.replace("handler: async ", "handler: ");
+/** What stays, but for a call that is synchronous now and has a `.then()` or a `.finally()` after it: that still waits for a Promise. */
+const stays = (s: string) => s.replace(/(item\(ctx, id\)|ctx\.db\.query\("items"\)\.collect\(\))(?=\.(then|finally)\()/g, "(async () => $1)()");
 const NULLABLE = "  const cache = new Map<ItemId, Promise<Item | null>>();\n";
 const LOAD = (load: string) => `  const load = (key: ItemId) => {
     let p = cache.get(key);
@@ -222,8 +226,9 @@ ${sync(q("  return current(ctx, id)?.name;"))}`);
 
   it("a second run changes nothing", () => {
     const once = run(q(`${NULLABLE}${LOAD("item")}  let one: Promise<Item | null> | null = null;\n  const get = () => (one ??= load(id));\n  return [await get(), await get()];`));
-    const twice = run(once.out);
-    expect(twice.out).toBe(once.out);
+    const again = `${once.code}import { v } from "@freecorps/ember-server";\nexport const key = v.string();\n`; // (as an app that was converted has it)
+    const twice = run(again, once.head);
+    expect(twice.code).toBe(again);
     expect(twice.manual).toEqual([]);
   });
 });
@@ -254,7 +259,7 @@ async function row(ctx: QueryCtx, key: ItemId, caches?: Caches) {
   const same = async (source: string, out: string) => {
     const rows = { items: ["a", "b", "c"].map((name, i) => ({ _id: `items:${name}`, _creationTime: i, name })), logs: [] };
     for (const ids of [["items:a", "items:a", "items:b"], ["items:x", "items:x", "items:c"], ["items:c"], []])
-      for (const id of ["items:x", "items:b"]) expect(runEmber(load(`${HEAD_SYNC}${out}`, "f"), { ids, id }, rows)).toEqual(await runConvex(load(HEAD + source, "f"), { ids, id }, rows));
+      for (const id of ["items:x", "items:b"]) expect(runEmber(load(`import { syncValue, syncValues } from "@freecorps/ember-server";\n${HEAD_SYNC}${out}`, "f"), { ids, id }, rows)).toEqual(await runConvex(load(HEAD + source, "f"), { ids, id }, rows));
   };
   const HEAD_SYNC = HEAD.replace(/async function/g, "function").replace(/\bawait /g, "").replace(/Promise<(Item \| null|Item|string \| undefined|number)>/g, "$1");
   const plain = (s: string) => sync(s).replace(/async function/g, "function").replace(/async \(/g, "(").replace(/\bawait /g, "").replace(/Promise<(Item \| null|Item|number)>/g, "$1");
@@ -267,7 +272,7 @@ async function row(ctx: QueryCtx, key: ItemId, caches?: Caches) {
     expect(r.out).toContain("  const hit = caches?.items.get(key);\n  if (hit !== undefined) return hit;\n  const p = item(ctx, key);\n  caches?.items.set(key, p);\n  return p;");
     expect(r.out).toContain("  let n = caches?.sizes.get(key);\n  if (n === undefined) {\n    n = size(ctx, key);");
     expect(r.out).not.toMatch(/await|async|Promise/);
-    await same(source, r.out);
+    await same(source, r.code);
   });
 
   it.each<[string, string, string?, ((s: string) => string)?]>([
@@ -285,7 +290,7 @@ async function row(ctx: QueryCtx, key: ItemId, caches?: Caches) {
     const r = run(source);
     expect(r.why).toBe("");
     expect(r.out).toBe(edit(plain(source)));
-    await same(source, r.out);
+    await same(source, r.code);
   });
 
   const MEMO = `function memo<V>(cache: Map<string, Promise<V>>, key: string, read: () => Promise<V>) {
@@ -336,13 +341,13 @@ async function build(ctx: QueryCtx, c: Context, ids: ItemId[]) {
     ["the same, taken from a `Promise.all`", q("  const [c, d] = await Promise.all([boundary(ctx, id), item(ctx, id)]);\n  return [await build(ctx, c, ids), d];"), CONTEXT, (s) => typed(s).replace("Promise<Context>", "Context").replace("Promise.all([boundary(ctx, id), item(ctx, id)])", "[boundary(ctx, id), item(ctx, id)]")],
     ["a result that can be undefined, asked by its value", q(`  const cache = new Map<ItemId, Promise<string | undefined>>();\n${LOAD("nick")}  return [(await load(id)) ?? null, (await load(id)) ?? null, cache.size];`), "", (s) => s.replace("if (!p) {", "if (!cache.has(key)) {").replace(/\((load\(id\))\)/g, "$1")],
     ["the same through `??`", q("  const cache = new Map<ItemId, Promise<string | undefined>>();\n  cache.set(id, nick(ctx, id));\n  return (await (cache.get(id) ?? nick(ctx, id))) ?? null;"), "", (s) => s.replace("((cache.get(id) ?? nick(ctx, id)))", "(cache.has(id) ? cache.get(id) : nick(ctx, id))")],
-    ["a result of an unknown type", q("  const cache = new Map<ItemId, Promise<any>>();\n  cache.set(id, item(ctx, id));\n  return [await (cache.get(id) ?? item(ctx, id))];"), "", (s) => s.replace("Promise<any>", "any").replace("(cache.get(id) ?? item(ctx, id))", "(cache.has(id) ? cache.get(id) : item(ctx, id))")],
+    ["a result of an unknown type", q("  const cache = new Map<ItemId, Promise<any>>();\n  cache.set(id, item(ctx, id));\n  return [await (cache.get(id) ?? item(ctx, id))];"), "", (s) => s.replace("Promise<any>", "any").replace("(cache.get(id) ?? item(ctx, id))", "cache.has(id) ? cache.get(id) : item(ctx, id)")],
   ])("%s", async (_, body, before, edit = (s) => s) => {
     const source = before + body;
     const r = run(source);
     expect(r.why).toBe("");
     expect(r.out).toBe(edit(plain(source).replace(/Promise<(V|string \| undefined)>/g, "$1")));
-    await same(source, r.out);
+    await same(source, r.code);
   });
 
   it.each<[string, string, RegExp]>([
@@ -354,7 +359,7 @@ async function build(ctx: QueryCtx, c: Context, ids: ItemId[]) {
     ["made by a factory that a record holds: the reason is that its calls are not seen", `type Run = { load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null> };\nfunction createRun(): Run {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  return {\n    load: async (ctx: QueryCtx, id: ItemId) => {\n      if (!cache.has(id)) cache.set(id, item(ctx, id));\n      return await cache.get(id)!;\n    },\n  };\n}\nconst RUNS: Record<string, () => Run> = { one: createRun };\n${q("  return await RUNS[ids[0]!]!().load(ctx, id);")}`, /`cache` \(a\.ts:26\), which stays one of Promises: it is made in `createRun` \(a\.ts:25\), which is handed over, so not every call of it can be followed\. Call it by its name/],
   ])("negative: %s", (_, source, why) => {
     const r = run(source);
-    expect(r.out).toBe(source);
+    expect(r.out).toBe(stays(source));
     expect(r.why).toMatch(why);
     expect(r.why).not.toContain("lives as long as the isolate");
   });
@@ -376,7 +381,7 @@ async function build(ctx: QueryCtx, c: Context, ids: ItemId[]) {
     ["a failed load, asked for again after a write", `type Caches = { pending?: Promise<Item> };\n${m('  const caches: Caches = {};\n  const get = () => (caches.pending ??= sure(ctx, id));\n  try {\n    await get();\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return (await get()).name;')}`, /in Convex `caches\.pending` keeps the failed load/],
   ])("negative: %s", (_, source, why) => {
     const r = run(source);
-    expect(r.out).toBe(source);
+    expect(r.out).toBe(stays(source));
     expect(r.why).toMatch(why);
   });
 
@@ -412,7 +417,7 @@ describe("a cache that stays as it was", () => {
     ["`Promise.race`", q("  return await Promise.race([item(ctx, id), item(ctx, ids[0]!)]);"), [/`Promise\.race` \(no synchronous form: nothing runs at the same time/, /do it in an action/]],
   ])("%s", (_, source, whys) => {
     const r = run(source);
-    expect(r.out).toBe(source);
+    expect(r.out).toBe(stays(source));
     for (const w of whys) expect(r.why).toMatch(w);
   });
 
@@ -479,7 +484,7 @@ describe("a load whose error or steps would come at another point", () => {
     ["the same in a slot", m('  let p: Promise<Item> | undefined;\n  const get = () => (p ??= sure(ctx, id));\n  try {\n    await get();\n  } catch {\n    await ctx.db.insert("items", { name: "x" });\n  }\n  return (await get()).name;'), [/in Convex `p` keeps the failed load/]],
   ])("%s", (_, source, whys) => {
     const r = run(source);
-    expect(r.out).toBe(source);
+    expect(r.out).toBe(stays(source));
     for (const w of whys) expect(r.why).toMatch(w);
   });
 
@@ -582,7 +587,7 @@ export const f = query({ handler: (ctx) => {
 `;
     const r = run(source);
     expect(r.why).toMatch(SHARDS);
-    expect(r.out).toBe(source.replace("handler: (ctx)", "handler: async (ctx)"));
+    expect(r.out).toBe(stays(source).replace("handler: (ctx)", "handler: async (ctx)"));
   });
 
   it.each<[string, string]>([

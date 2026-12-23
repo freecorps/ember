@@ -257,7 +257,7 @@ describe("the fixture app: a local install with organizations", () => {
   it("in an action too, before anything is asked of Better Auth", async () => {
     const file = join(project("undefined"), "authCompat.ts");
     const where = '[{ field: "organizationId", value: args.a }, { field: "userId", value: args.b }]';
-    const r = app(["findOne", "findMany"].map((op, i) => inAction(read(op, `{ model: "member", where: ${where}${op === "findMany" ? ", paginationOpts: { cursor: null, numItems: 5 }" : ""} }`)).replace("const f ", `const f${i} `)).join("") + inAction(`ctx.runMutation(components.betterAuth.adapter.deleteMany, { input: { model: "member", where: ${where} }, paginationOpts: { cursor: null, numItems: 5 } })`).replace("const f ", "const f2 "));
+    const r = app(["findOne", "findMany"].map((op, i) => inAction(read(op, `{ model: "member", where: ${where}${op === "findMany" ? ", paginationOpts: { cursor: null, numItems: 5 }" : ""} }`)).replace("const f ", `const f${i} `)).join("") + `export const f2 = action({ args: { a: v.string(), b: v.string() }, handler: async (ctx, args) => {\n  await ctx.runMutation(components.betterAuth.adapter.deleteMany, { input: { model: "member", where: ${where} }, paginationOpts: { cursor: null, numItems: 100 } });\n} });\n`);
     writeFileSync(file, r.outputs["authCompat.ts"]!);
     const m = (await import(pathToFileURL(file).href)) as Record<string, (...a: unknown[]) => Promise<unknown>>;
     // The checks that `ctx.authAdmin` makes before it asks the Auth DO; `asked`: what gets that far.

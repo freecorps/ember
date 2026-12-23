@@ -225,6 +225,9 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "N6: in a list, by a loop",
     "M6: a type every object fits",
     "M6: a type every value fits",
+    // (The rules on held Promises see these: the values of a `let`, the function behind a const object.)
+    "a returned variable",
+    "a method that returns void",
   ]);
   const files = (c: string | [string, Files]): Files => (typeof c === "string" ? { "a.ts": DATA + c } : { "a.ts": DATA + c[0], ...c[1] });
   for (const [name, c] of Object.entries(CASES))

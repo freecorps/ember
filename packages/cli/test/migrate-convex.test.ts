@@ -167,7 +167,7 @@ describe("ember migrate convex: the fixture app", () => {
       return id;
     });
     expect(await t.query(api.caches.authorNames, { ids: [authorId, gone, authorId, gone] })).toEqual({ names: ["Ana", null, "Ana", null], again: ["Ana", null, "Ana", null], reads: 2, sameTeam: true });
-    expect(await t.query(api.caches.lengths, { ids: [id2, id2] })).toEqual({ all: [6, 6], made: 1, kept: 1, head: "not asked" });
+    expect(await t.query(api.caches.lengths, { ids: [id2, id2] })).toEqual({ all: [6, 6], kept: 1, head: "not asked" });
     expect(await t.query(api.caches.lengths, { ids: [], first: id2 })).toMatchObject({ head: "second" });
     expect(await t.mutation(api.caches.renameTwice, { id: id2 })).toEqual({ before: "second", after: "second", stored: "second!", same: true });
     expect(await t.mutation(api.caches.renameTwice, { id: id2 })).toMatchObject({ before: "second!", stored: "second!!" });

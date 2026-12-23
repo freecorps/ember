@@ -98,7 +98,9 @@ export const heldFn = ((of: any) => role("a")(of.query))(inKind)(${def()});
 export const inAction = byName({ base: action })(${def()});\n`;
     const a = await app("wrapped-unproven", b);
     const items = a.r.findings.filter((f) => f.code === "custom-builder");
-    expect(items.map((f) => [f.severity, /^`[^`]*`/.exec(f.message)?.[0]])).toEqual([["manual", '`role("a")(query)`'], ["manual", "`stored(query)`"], ["manual", "`usual()`"], ["manual", "`byName({ base: query })`"], ["manual", "`byNameUsual()`"], ["manual", "`listed([query])`"]]);
+    // (`role("a")` is known to return one function: the builder it gives refuses every call.)
+    expect(items[0]!.message).toMatch(/^role gives back the function builder it is given.*b\.ts:list/);
+    expect(items.map((f) => [f.severity, /^`[^`]*`/.exec(f.message)?.[0]])).toEqual([["manual", undefined], ["manual", "`stored(query)`"], ["manual", "`usual()`"], ["manual", "`byName({ base: query })`"], ["manual", "`byNameUsual()`"], ["manual", "`listed([query])`"]]);
     const out = await compare(a, [{ fn: "list", kind: "query" }, { fn: "lend", kind: "mutation" }, { fn: "kept", kind: "query" }, ...["usualFn", "byNameFn", "byShortFn", "listedFn", "heldFn"].map((fn): Call => ({ fn, kind: "query" })), { fn: "byNameUsualFn", kind: "mutation" }]);
     for (const x of Object.values(out)) for (const c of x.converted) expect(c).not.toEqual({ value: "secret" });
   }, 60_000);

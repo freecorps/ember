@@ -102,11 +102,21 @@ export async function oracle(dir: string): Promise<Oracle> {
       if (!fn) throw new Error(`no function ${name}`);
       const auth = { getUserIdentity: async () => (await later(), subject ? { subject, issuer: "https://test", tokenIdentifier: `https://test|${subject}`, ...CLAIMS } : null) };
       const before = structuredClone(tables);
+      // (A write that was issued is done, also when nothing waits for it: `Promise.all([guard(ctx), save(ctx)])` in a `try`.)
+      const flying: Promise<unknown>[] = [];
+      const issued = <A extends unknown[]>(op: (...args: A) => Promise<unknown>) => (...args: A) => {
+        const p = op(...args);
+        flying.push(p);
+        return p;
+      };
       // An action's `ctx` has no `db`.
-      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db }, auth, storage: {}, scheduler: {} } : { auth, storage: {}, scheduler: {} };
+      const ctx = fn.isQuery || fn.isMutation ? { db: { ...db, insert: issued(db.insert), patch: issued(db.patch), delete: issued(db.delete) }, auth, storage: {}, scheduler: {} } : { auth, storage: {}, scheduler: {} };
       try {
-        return await fn._handler(ctx, args);
+        const value = await fn._handler(ctx, args);
+        await Promise.allSettled(flying);
+        return value;
       } catch (e) {
+        await Promise.allSettled(flying);
         tables = before;
         throw e;
       }

@@ -94,8 +94,8 @@ const files = (kind: keyof typeof FUNCTIONS, s: Shape): Files => ({
 
 /** Where every step from the function to the call is seen, and nothing can put another one there. */
 const CONVERTS: Record<string, readonly string[]> = {
-  own: ["its own name", "a record", "a record of a type", "a record with its shorthand", "a destructured record", "the same, renamed", "a re-export", "a re-export of all", "a namespace", "a namespace under another name", "a namespace in a record", "a record of another module", "a callback by its name", "a method that calls it", "a function that gives it", "a function that gives a record", "the same, held", "a function that is given ctx and gives a record"],
-  shared: ["its own name", "a re-export of all", "a namespace", "a namespace under another name", "a namespace in a record", "a callback by its name"],
+  own: ["its own name", "a record", "a record of a type", "a record with its shorthand", "a destructured record", "the same, renamed", "a re-export", "a re-export of all", "a namespace", "a namespace under another name", "a record of another module", "a callback by its name", "a method that calls it", "a function that gives it", "a function that gives a record", "the same, held", "a function that is given ctx and gives a record"],
+  shared: ["its own name", "a re-export of all", "a namespace", "a namespace under another name", "a callback by its name"],
   remote: [],
 };
 for (const kind of ["own", "shared", "remote"] as const)

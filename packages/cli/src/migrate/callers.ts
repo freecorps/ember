@@ -297,10 +297,13 @@ export class Callers {
     const names = (n: ts.Node): boolean => n.kind === ts.SyntaxKind.ThisKeyword || (ts.isFunctionExpression(fn) && !!fn.name && ts.isIdentifier(n) && n.text === fn.name.text) || !!ts.forEachChild(n, (x) => names(x) || undefined);
     return !this.guarded.has(fn) && !!this.registered.get(fn)?.has(o) && !names(fn.body!);
   }
-  /** Whether a reference to `fn` is a call of it, or ends only where queries and mutations call it. */
-  isRunBy(r: ts.Identifier, fn: FnNode): boolean {
+  /**
+   * Whether a reference to `fn` is a call of it, or ends only where queries and mutations call it (`copied`: or where a
+   * helper runs what it is given, whose synchronous copy the reference goes to).
+   */
+  isRunBy(r: ts.Identifier, fn: FnNode, copied: (at: ts.Node) => boolean): boolean {
     const own = outerOf(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
-    return this.records.endsFrom(r).every((e) => (e.call ? e.at === own || this.isKnown(e.at) : this.registers(e.at, fn)));
+    return this.records.endsFrom(r).every((e) => (e.call ? e.at === own || this.isKnown(e.at) || copied(e.at) : this.registers(e.at, fn)));
   }
   /** A method called, in known code. */
   private isCall(r: ts.Identifier): boolean {
