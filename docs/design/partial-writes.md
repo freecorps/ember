@@ -406,15 +406,13 @@ changing them. No limit bounds what a handler allocates itself, so limits do not
 
 ## 7. The guarantee, for the public docs
 
-**Until slice 3 has passed and #505 is fixed:** "A mutation is atomic: all of its writes are saved, or none, whether it returns,
-throws or exceeds the CPU limit. There is one exception on Cloudflare: if the shard runs out of memory (128 MB) while a mutation is
-running, the writes it had already made can be saved without the rest, with no error in the data. Keep mutations small, and do large
-work in actions or in pages."
+In `docs/migrate-from-convex.md`, since #505:
 
-**After it:** "A mutation is atomic: all of its writes are saved, or none, whether it returns, throws, or is stopped by the CPU or
+"A mutation is atomic: all of its writes are saved, or none, whether it returns, throws, or is stopped by the CPU or
 memory limit. When it is stopped, the shard restarts. An HTTP call returns an error. A WebSocket client reconnects and sends the
-mutation again, so a mutation that always exceeds a limit keeps failing. If Ember ever finds a transaction that was saved halfway,
-the shard refuses work with `PartialWrite` until an operator restores it or accepts the data."
+mutation again, so a mutation that always exceeds a limit keeps failing. A scheduled one is tried again up to `maxAttempts` times, then
+fails with `JobKilled`, and the shard's other jobs go on. If Ember ever finds a transaction that was saved halfway, the shard refuses work
+with `PartialWrite` until an operator restores it or accepts the data."
 
 ## 8. Tests
 
@@ -470,16 +468,15 @@ out; the counters of §1; no reopened guard on the commit path.
    import. The change-record form was never killed in an alarm or nested in R23, so both are here. Then the public text.
    **Run as R24 and R25.** R24 did not pass its own rules in four cases, by faults of its driver, and left three things open: an import with documents, a job that
    is always killed, and the admin routes' 500, fixed since. R25 measured all three, and passed. R25 also found the cached boot of §2,
-   fixed since. **Open:** the one CPU state of R24 that nobody could explain, and the public text, which waits for #505.
+   fixed since. **Open:** the one CPU state of R24 that nobody could explain, and the public text, which waited for #505 (§11).
 4. **Accept the data** (§5), with the trial start and the sweep of §8, and the CLI for both ways out: `ember restore`, which already
    reached a stopped shard, and `ember shards accept`.
 5. **The objects with their own `transactionSync`,** and the two pairs of §2 that were left; the lint's list holds the helpers alone.
 6. **The group limit** and the yield.
 
-**A separate problem: a job that is always killed (#505).** The kill leaves no attempt counted, so the job stays first in line, and
-the platform drops the alarm after 6 retries (R20). The boot does not arm it again for ordinary jobs, so the shard's jobs wait until
-something else does. This follows from today's code for CPU kills too, and the guard does not fix it. Slices 1 and 2 do not depend on
-#505. Slice 3 runs the case, and the public text of §7 waits for the fix.
+**A separate problem: a job that is always killed (#505).** The kill left no attempt counted, so the job stayed first in line, and
+the platform dropped the alarm after 6 retries (R20). The boot did not arm it again for ordinary jobs, so the shard's jobs waited until
+something else did. The guard did not fix it; §11 does.
 
 **The guard can add to it: a spent alarm that looks set.** On Miniflare, when each try of an alarm ended in a refused commit and its
 handler had returned without awaiting `sync()`, `getAlarm()` still gave the first, past time after the last retry (4 of 4), and
@@ -502,16 +499,16 @@ If Cloudflare changes the behaviour, the guard is removed in one file. The trans
 - How much memory a decoded document takes against its counted bytes.
 - Whether a kill can fall inside the commit itself. No repeat of R22 or R23 showed it, and neither aimed at it.
 
-## 11. A job that is always killed (#505): proposal, not decided
+## 11. A job that is always killed (#505): decided
 
 **In short.** Nothing is written while nothing went wrong. The first sign of a kill makes the shard write a marker before it runs jobs. A kill
 under a marker for several jobs charges nobody, and those jobs then run one at a time. A kill under a marker for one job counts one attempt.
-After `maxAttempts` the job fails with `JobKilled`.
+After `maxAttempts` the job fails with `JobKilled`. Code: `packages/runtime/src/killed-jobs.ts`, and `jobTurn` in `shard.ts`.
 
 ### 11.1 How a kill is noticed
 
 Two choices were compared. **(a) A marker before every group of jobs** costs a `sync()` per group for every healthy job: 15 ms measured from a
-request, 78 ms with an alarm in the same flush (R20). **(b) A marker only after a sign**, chosen. An alarm turn is *suspicious* when one of these holds:
+request, 78 ms with an alarm in the same flush (R20). **(b) A marker only after a sign**, chosen. The signs:
 
 | Sign | What it needs from the platform | Known from |
 |---|---|---|
@@ -521,89 +518,100 @@ request, 78 ms with an alarm in the same flush (R20). **(b) A marker only after 
 
 **The third sign is why no kill escapes for ever.** A kill leaves the job's row as it was: `pending`, with the same `run_at`. So the job only gets
 later, and past 5 s every turn that reaches it writes the marker first. The other signs only make it sooner. They are not enough alone: a commit
-between two tries, or an action job in the same turn, sets the alarm again, and the next try then arrives with `retryCount` 0.
+between two tries, or an action job in the same turn, sets the alarm again, and the next try then arrives with `retryCount` 0. "Late" counts
+from `run_at` or from the last write of the row, whichever is later: `runAt` may name a time long past.
 
-**The marker** is one row in `_ember_rt_meta` (`jobs_inflight`: the ids and how many there were), then `await sync()`, before each group of a
-suspicious turn. The transaction that commits the group deletes it. One more `sync()` follows the last group, so a kill in a later task cannot bring the marker back. After each
-`sync()` the jobs are read again, since a request may have cancelled one. No alarm is written: R20's `cpu-none` synced a row, set no
-alarm, was killed, and was retried 6 times.
+**The marker** is one row in `_ember_rt_meta` (`jobs_inflight`: the jobs a turn is about to run, and the suspects), then `await sync()`, before each
+group. The transaction that commits the group removes it. One more `sync()` follows the last group, so a kill in a later task cannot bring
+the marker back. After each `sync()` the jobs are read again, since a request may have cancelled one. No alarm is written: R20's `cpu-none`
+synced a row, set no alarm, was killed, and was retried 6 times.
 
 ### 11.2 Finding the guilty job
 
-1. **The turn that finds a marker runs no job.** It records the kill, does the rest of its work, sets the alarm and ends. So jobs never
-   cause more than two kills in a row (one without a marker, one with), far from the 7 that make the platform drop the alarm.
-2. **The marker named several jobs:** nobody is charged. Those still pending become suspects, in a small table created on first use
-   (`_ember_job_suspects`: id, kills).
-3. **Suspects run alone,** each with its own marker, after everything else in the turn, until one kills it. Halving is not used: it needs up
-   to 6 more kills, each of which restarts the shard, while 50 markers cost 50 short waits, once.
+1. **The turn that finds a marker runs no mutation job.** It records the kill and makes that durable, does the rest of its work, sets the alarm
+   and ends. So jobs never cause more than two kills in a row (one without a marker, one with), far from the 7 that make the platform
+   drop the alarm.
+2. **The marker named several jobs:** nobody is charged. Those still pending become suspects.
+3. **Suspects run alone,** each with its own marker. Halving is not used: it needs up to 6 more kills, each of which restarts the shard, while
+   50 markers cost 50 short waits, once.
 4. **The marker named one job:** `attempts + 1`, the usual backoff, or `failed` at the maximum. The job stays a suspect.
 5. A suspect leaves the list when it commits, throws, is cancelled or fails for good.
 
-**Kills for one bad job:** 1 unmarked, 1 for the group, then `maxAttempts`. That is 7 at the default of 5, or 6 if the job was alone. With the
+**Whose limit was it?** The CPU limit is counted over the whole alarm turn, and memory adds up over it. A suspect that runs last pays for all
+that ran before it: 50 innocent jobs of 1 s each kill a 30 s turn, and so would 30 of them run one after the other. So:
+
+- **A suspect that no kill was charged to** runs at the end of a normal turn, one after another, and none starts once the turn has taken 5 s.
+  A kill there is charged, and never fails the job for good.
+- **A suspect that was charged before** runs in a turn of its own. Only the check for new copies of replicated tables comes before it, as before
+  any job. Only a kill in such a turn may be a job's last.
+- **The turns alternate:** between two turns of one suspect there is always a normal one, with up to 500 other jobs and every other task.
+  With the turns that only record a kill, that is at least one normal turn in four, however many jobs kill. The turns of one suspect also
+  take the uncharged ones that found no room, in the order they were due.
+
+**Documented:** the [CPU limit](https://developers.cloudflare.com/durable-objects/platform/limits/#can-i-increase-durable-objects-cpu-limit)
+is 30 s "per Durable Objects invocation (HTTP request, WebSocket message, or Alarm)", configurable. **Assumed:** that an alarm turn starts with
+all of it. The same page says a request or a WebSocket message resets what is left, and does not name an alarm there. R26 measures it.
+For memory nothing is documented about when a turn's garbage is freed; a killed isolate starts empty.
+
+**The first kill charged to a job never fails it for good,** as for due rows. A deploy or an eviction just after the `sync()` looks the
+same, and with `maxAttempts: 1` it would fail a job that never ran. So a job can start once more than `maxAttempts` says, only after a kill.
+The job's own `last_error` tells whether its last attempt was a kill; an ordinary error in between starts over.
+
+**Kills for one bad job:** 1 without a marker, 1 for its group, then `maxAttempts`. That is 7 at the default of 5, or 6 if the job was alone. With the
 platform's 6 s before each retry it takes about 1 minute, plus the time each try runs. Each further bad job in the group adds `maxAttempts` kills.
 
 **An innocent job** of the group was rolled back with it, so it left nothing. It then runs alone, once, with its attempts unchanged.
 
-**The first kill charged to a job never fails it for good,** as for due rows. A deploy or an eviction just after the `sync()` looks the
-same, and with `maxAttempts: 1` it would fail a job that never ran. So a job can start once more than `maxAttempts` says, only after a kill.
-
-**Action jobs that run in the shard** have the same fault: a row still `running` after 5 minutes is given back uncounted, for ever. That
-row is already a durable marker, so giving it back will count an attempt, unless this same instance is still running it. No extra cost.
+**Action jobs that run in the shard** had the same fault: a row still `running` after 5 minutes was given back uncounted, for ever. That
+row is already a durable marker, so giving it back now counts an attempt, unless this same instance is still running it. The first loss is
+never the last here either. No extra cost.
 
 ### 11.3 The rest of the turn
 
-Suspects go last, so other jobs, due indexes, maintenance and file GC run first, and the suspect's `sync()` makes their work durable before it
-starts. If a turn that has suspects arrives as a retry and there is no marker, something else killed the last one, and the suspects run
-first that time: a task that always dies must not hold them back.
+Suspects go last in a normal turn, so other jobs, due indexes, maintenance and file GC run first, and the suspect's `sync()` makes their work
+durable before it starts. If a retry finds suspects and no marker, something else killed the last turn, and one suspect goes first that time: a
+task that always dies must not hold them back.
 
 ### 11.4 After the platform dropped the alarm
 
 Jobs can no longer cause it (11.2, point 1). A boot that finds no alarm looks for work at the first request (#522), and a job more than 5 s late
-is then marked at once. The boot still does not arm over a past alarm, which would restart the platform's retries. **Left open:** seven kills in a row by one of Ember's own tasks (maintenance, file GC, the
-outbox) still drop the alarm, and that shard waits for a request. Those tasks work in bounded batches.
+is then marked at once. The boot still does not arm over a past alarm, which would restart the platform's retries. **Left open:** seven kills in a row by one of Ember's own tasks (maintenance, file GC, the outbox) drop the alarm, and that shard waits for a request.
 
 ### 11.5 What the app sees
 
-- **The job:** state `failed`, `JobKilled: the shard stopped while this job was running (CPU or memory limit, or a restart)`. The platform does not say which.
+- **The job:** state `failed`, `JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)`. The platform does not say which.
 - **`ctx.scheduler`:** the same `maxAttempts` and backoff as an error. `ctx.scheduler.get` shows it, and leased due rows are released.
 - **A cron:** each run is a job of its own. The failed one does not stop the next.
-- **Workpool:** hears today, but only at its next tick (5 minutes by default), and that tick runs `onComplete` in its own transaction. If `onComplete` is
-  what kills, the tick dies too, and the pool with it.
-- **Workflows: never hear today.** If `lib:drive`, `lib:runAction` or `lib:wake` fails for good, by a kill or by an ordinary error, the workflow stays `running`.
+- **Workpool:** hears at its next tick (5 minutes by default), and that tick runs `onComplete` in its own transaction. If `onComplete` is
+  what kills, the tick dies too.
+- **Workflows never hear:** if `lib:drive`, `lib:runAction` or `lib:wake` fails for good, by a kill or by an ordinary error, the workflow stays `running`.
 
-**Proposed for both:** a component may name one internal mutation in `defineComponent` (`jobFailed`). When one of its jobs fails for good, the
-same transaction schedules that mutation with the job's id, function, arguments and error. Workflows settle the step or fail the workflow; the workpool settles the item.
-`onComplete` then runs as a job of its own. If it is the one that kills, only that job fails, and the item or workflow keeps its result.
-The alternative is a periodic check in workflows, which costs rows while healthy and hears later.
+The last two are older than this change and are #549: a component names one internal mutation (`jobFailed`), which the transaction that
+fails a job schedules.
 
 ### 11.6 Cost
 
 | Turn | Rows written | Wait |
 |---|---|---|
-| Healthy | 0 more | 0; the marker is read at boot, 1 row |
-| Suspicious, per group of up to 50 | 2 | 1 `sync()`, about 15 ms (from a request; not measured in an alarm) |
-| Suspicious, per suspect | 4, once; then 2 per try | the same |
+| Healthy | 0 more | 0; the first alarm turn of an instance reads 1 row more |
+| After a sign, per group of up to 50 | 2 | 1 `sync()`, about 15 ms (from a request; not measured in an alarm), and one more at the end |
+| A suspect, per try | 2 | the same |
 
-A backlog more than 5 s late pays the second line: at most 10 groups a turn, so about 20 rows and 0.2 s per 500 jobs. No change of `RUNTIME_SCHEMA`: an older runtime ignores the row and the table.
+A backlog more than 5 s late pays the second line: at most 10 groups a turn, so about 20 rows and 0.2 s per 500 jobs. No change of `RUNTIME_SCHEMA`: an older runtime ignores the row.
 
 **What it cannot tell apart:** a request that kills the shard during the marker's `sync()` looks like the job. The rule on the first kill covers one such case per job.
 
 ### 11.7 Tests, and one run on Cloudflare
 
-Each test fails on today's code: a job that always kills, alone, first and last in a group; two in one group; 60 in a row; the neighbours' run count
-and attempts; the tasks and jobs behind it; an alarm set again between tries (`retryCount` 0); a late backlog with no kill; `maxAttempts: 1`; an action job; a cron; `onComplete` in the workpool and
-workflows, also when it is the killer. The sweep of §8 gets the marker, the record of a kill, the charge and `jobFailed`.
+`packages/runtime/test/killed-jobs.test.ts` kills the isolate for real, on the platform's own alarms: a job that always kills, alone, first and last
+of 60, two in one group, 8 in a row; next to a due row that always kills; an alarm set again between tries; 50 jobs that only together pass the limit;
+`maxAttempts: 1`; a late backlog with no kill; a task that dies in the same turn; lost action jobs; a cron. The sweep of §8 has five more turns: a group under its marker, the record of a kill (several jobs, and one job's last), a suspect in
+its own turn, a lost action job.
 
-**R26, proposed, after the review and before the merge.** Not measured yet: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an
-alarm, and the whole case. One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 25 minutes, under 20,000 rows written, no new kind of paid resource.
+**R26, once, after the review and before the merge.** Not measured yet: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an
+alarm, that an alarm turn has a CPU limit of its own, and the whole case. One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 25 minutes, under 20,000 rows written, no new kind of paid resource.
 
-- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind it and 5 due rows; 1 shard with 8 killers in one group; 100 suspicious turns without a kill, timed.
+- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind it and 5 due rows; 1 shard with 8 killers in one group;
+  1 shard with 50 jobs that are each well under the limit and together over it; 100 turns under a marker without a kill, timed.
 - **Passes if** every killer ends `failed` with `JobKilled` after 5 counted attempts and at most 7 kills (the shard with 8: at most 42); every other job runs exactly
-  once with 0 attempts charged; the due rows are delivered; no shard is left with work and no alarm. The `sync()` time is reported, with no limit.
-
-### 11.8 To decide
-
-1. The marker only after a sign (11.1), with 5 s as the limit for "late".
-2. Action jobs that run in the shard: count the attempt in this PR.
-3. `jobFailed` for workflows and the workpool in this PR.
-4. R26, at the point given above.
+  once and none of the killers' neighbours is charged; the 50 all succeed and none fails; the due rows are delivered; no shard is left with work and no alarm. The `sync()` time is reported, with no limit.
