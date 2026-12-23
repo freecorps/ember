@@ -195,7 +195,8 @@ const partialWrite = (): EmberError =>
     "PartialWrite",
     "A transaction of this shard was saved halfway: the object was stopped while it ran, possibly by its memory limit. Its data may be " +
       "inconsistent, so the shard runs nothing and writes nothing. Restore it to a bookmark taken before (`ember restore --list` names " +
-      "them); what was written after the bookmark is lost, and the undo bookmark brings it back.",
+      "them); what was written after the bookmark is lost, and the undo bookmark brings it back. Or accept the data as it is " +
+      "(`ember shards accept`): nothing is lost, and whatever that transaction had not written yet stays missing.",
   );
 
 const guardOff = (): EmberError =>

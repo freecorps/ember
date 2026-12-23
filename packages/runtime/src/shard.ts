@@ -98,6 +98,7 @@ import {
   type AppSyncRead,
   type EmberConfig,
   type EmberEnv,
+  type ReplicationSourceRpc,
 } from "./config.ts";
 import type { AuthCtx, Engine, Identity, Job, MutationBatchItem, ReadSet, RowChange } from "./engine-types.ts";
 import {
@@ -138,7 +139,7 @@ import {
   syncBroadcastTargets,
 } from "./replicated.ts";
 import { REPLICA_APPLY_FN } from "./replication.ts";
-import { GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
+import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
@@ -152,6 +153,7 @@ import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemer
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
 import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
 import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
 // The module-level `env` of the app's `./_generated/server` reads this isolate's env (module-env.ts).
@@ -425,6 +427,7 @@ function upgradeRuntimeTables(sql: Pick<DoSqlDriver, "exec">, from: number, ring
     // commit instead of insert + trim delete + version meta).
     const jobs = String(sql.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '_jobs'").rows[0]?.sql ?? "");
     if (/dedup_key\s+TEXT\s+UNIQUE/i.test(jobs)) {
+      sql.exec("DROP TABLE IF EXISTS _jobs_v3"); // left by an upgrade saved halfway (#493)
       sql.exec(`CREATE TABLE _jobs_v3 (${JOBS_COLUMNS}) STRICT`);
       sql.exec(`INSERT INTO _jobs_v3 (${JOBS_COPY}) SELECT ${JOBS_COPY} FROM _jobs`);
       sql.exec("DROP TABLE _jobs");
@@ -635,6 +638,8 @@ export interface ShardStatus {
   lastMigrationError: MigrationErrorInfo | null;
   version: number;
   databaseSize: number;
+  /** Half-saved transactions whose data an operator accepted (accept.ts), oldest first; the last 20. */
+  accepted?: PartialWriteAccepted[];
   /**
    * #235 (docs/design/auth-commands.md §4.3, §6.1): this shard's Auth commands, once it wrote one. `stuckAuthCommands`:
    * each pair whose head has failed for 10 minutes or more; `failed`: failures without an `onComplete` (logged as
@@ -1110,6 +1115,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly instance = crypto.randomUUID();
   /** Nonce of the restore scheduled by this instance (it applies when the object restarts). */
   private restoring: string | null = null;
+  /** The data was accepted (accept.ts); this instance stays stopped until it restarts. */
+  private accepting: AcceptResult | null = null;
 
   private pending: Pending[] = [];
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1150,6 +1157,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private registering: Promise<void> | null = null;
   /** The replica target's announcement in flight (`announcePending`, catalog §8). */
   private announcing: Promise<void> | null = null;
+  private askingCopies: Promise<void> | null = null;
   /** The `buckets` layout's registration gate (catalog §5) and the persisted layout, read once. */
   private regGateMemo: RegistrationGate | undefined;
   /** The shard's reports to its bucket (catalog §7.1, slice 7a′1), over its meta. */
@@ -1343,7 +1351,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const create = this.cfg.createEngine ?? DEFAULT_CREATE_ENGINE;
     const schemaVersion = this.cfg.schema.manifest.version;
     const idKey = this.ctx.id.toString();
-    const cached = verifiedInIsolate.get(idKey) === schemaVersion;
+    const verify = stored?.has(VERIFY_SCHEMA) === true;
+    const cached = !verify && verifiedInIsolate.get(idKey) === schemaVersion;
     // Before any write (docs/design/partial-writes.md §5), on every boot: a stored open guard.
     const guard = guardAtBoot(this.ctx.storage.sql, idKey);
     this.driver.counters.select[0] += guard.statements - 1;
@@ -1352,6 +1361,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.driver.counters.other[0]++;
     this.driver.guard.known(guard.exists);
     if (guard.stop) return this.refuseReadOnly(guard.stop, create, schemaVersion);
+    // The first start with accepted data (accept.ts) did not finish.
+    const trial = stored?.get(ACCEPT_TRIAL);
+    if (trial !== undefined && trial !== TRIAL_DUE) return this.refuseReadOnly(acceptedUnusable(trial), create, schemaVersion);
     // Before anything here arms, and inside `blockConcurrencyWhile`: no call and no alarm runs during the read.
     this.storedAlarm = await this.ctx.storage.getAlarm();
     const rtValue = stored?.get("rt_schema") ?? null;
@@ -1363,11 +1375,42 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (runtimeSchemaAhead(storedRt)) return this.refuseReadOnly(runtimeSchemaTooNew(storedRt!), create, schemaVersion);
     this.metaCache = stored ?? new Map();
     try {
-      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt, guard.newest);
+      await this.bootCurrent(create, schemaVersion, idKey, cached, stored, storedRt, guard.newest, verify, trial !== undefined);
+      if (trial !== undefined) await this.trialEnded();
+    } catch (e) {
+      if (trial !== undefined) await this.trialFailed(e);
+      throw e;
     } finally {
       this.metaCache = null;
     }
     this.bornMarker(stored);
+  }
+
+  /**
+   * The first start with accepted data finished, once what every later one needs was read too: its tables are made as a
+   * group and looked for by one of them. One that ended early, its migration refused, has shown nothing: the next is the first.
+   */
+  private async trialEnded(): Promise<void> {
+    if (this.refused?.code === "MigrationFailed") throw new EmberError("MigrationFailed", this.refused.message);
+    this.statusNow(this.shardName ?? "");
+    if (this.refused) return this.setMeta(ACCEPT_TRIAL, TRIAL_DUE);
+    this.alarmCandidates(Date.now());
+    this.resetAlarmCache();
+    this.deleteMeta(ACCEPT_TRIAL);
+    // Not before: a restore to this bookmark would find the trial unfinished.
+    await this.recordBookmark("migrate");
+  }
+
+  /** It threw: the boot goes with it, and the next one stops the shard (`acceptedUnusable`), so that it can still be restored. */
+  private async trialFailed(e: unknown): Promise<void> {
+    const { code, message } = errInfo(e, "Error");
+    console.error(`ember: the first start with accepted data failed (${code})`, message);
+    try {
+      this.setMeta(ACCEPT_TRIAL, `${code}: ${message}`.slice(0, 1000));
+      await this.ctx.storage.sync();
+    } catch {
+      // `TRIAL_RUNNING` stops the next boot too.
+    }
   }
 
   /**
@@ -1388,7 +1431,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.armAlarm();
   }
 
-  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined): Promise<void> {
+  private async bootCurrent(create: NonNullable<EmberConfig["createEngine"]>, schemaVersion: string, idKey: string, cached: boolean, stored: Map<string, string> | null, storedRt: string | null, newest: number | undefined, verify: boolean, trial: boolean): Promise<void> {
     // PITR (restore.ts): the first boot under a new Worker version records the state the previous code left behind,
     // before the migration and before any request of the new code runs. The bookmark is taken here, before the
     // runtime tables are created or upgraded (its row is written with them, below): restoring
@@ -1412,6 +1455,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       } catch {
         deployMark = null; // no PITR here (as in recordBookmark)
       }
+    }
+    // Durable before the migration, and after the deploy's bookmark: restored to it, the shard has its first start again.
+    if (trial) {
+      this.setMeta(ACCEPT_TRIAL, TRIAL_RUNNING);
+      await this.ctx.storage.sync();
     }
     // Runtime tables already at RUNTIME_SCHEMA exist (with `_files`; its newer indexes come with the engine's
     // migrate, which checks FILES_DDL against sqlite_master): no DDL on such a wake.
@@ -1472,9 +1520,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const from = this.getMeta("schema_version");
     if (!cached) {
       // A runtime upgrade may have storage work for an unchanged schema (classic tables -> compact storage).
-      if (from !== schemaVersion || this.engine.storageBehind()) {
+      if (from !== schemaVersion || verify || this.engine.storageBehind()) {
         try {
           this.driver.transaction(() => {
+            if (verify) this.deleteMeta(VERIFY_SCHEMA);
             const report = this.engine.migrate();
             if (report.staged.length) this.setMeta("backfill", "1");
             this.setMeta("schema_version", schemaVersion);
@@ -1535,7 +1584,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.epoch = epoch;
 
-    if (migrated) await this.recordBookmark("migrate");
+    if (migrated && !trial) await this.recordBookmark("migrate");
     if (migrated) this.ctx.waitUntil(this.reportCatalog(true));
     this.rebuildRegistry();
     this.dirBootScan();
@@ -2276,6 +2325,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (this.registrationDue()) this.ctx.waitUntil(this.registerInCatalog(false).catch((e: unknown) => console.error(`ember: shard catalog: ${this.shardName} boot registration failed`, e)));
     else if (this.getMeta(BCAST_PENDING) !== null) this.ctx.waitUntil(this.announcePending(this.shardName));
+    if (this.getMeta(COPIES_OWED) !== null) this.ctx.waitUntil(this.askForCopies(this.shardName));
     this.kickDirReports();
   }
 
@@ -2427,7 +2477,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const run = (async () => {
       try {
         const stub = singletonStub(this.env, "global", this.cfg.schema.manifest) as unknown as Shard;
-        const ack = await stub.registerShard(name, resync ? { resync: true } : {});
+        const owed = this.getMeta(BCAST_PENDING) === "resync";
+        const ack = await stub.registerShard(name, resync || owed ? { resync: true } : {});
+        if (owed) this.deleteMeta(BCAST_PENDING);
         if (ack.dir) this.persistDirAck(ack.dir);
         else this.setMeta("catalog_registered", String(Date.now()));
       } catch (e) {
@@ -2477,15 +2529,44 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.setMeta("bcast_announced", "1");
       } catch (e) {
         console.error(`ember: shard catalog: ${name} could not ${pending === "resync" ? "ask" : "announce itself to"} ${REPLICATED_SOURCE}${pending === "resync" ? " for a fresh copy" : ""} (retried at boot and hourly)`, e);
-        // An idle shard's hourly tick stands down (no `next_maint`), and an idle shard may not boot again: the failure
-        // arms the tick itself, as a failed catalog report does, so the retry never waits on a write or a restart.
-        if (this.getMeta("next_maint") === null) {
-          this.setMeta("next_maint", String(Date.now() + HOUR));
-          this.maintArmed = true;
-          this.armAlarm();
-        }
+        this.armTick();
       } finally {
         this.announcing = null;
+      }
+    })());
+  }
+
+  /**
+   * An idle shard's hourly tick stands down (no `next_maint`), and an idle shard may not boot again: a failure the tick
+   * retries arms it itself, as a failed catalog report does, so the retry never waits on a write or a restart.
+   */
+  private armTick(): void {
+    if (this.getMeta("next_maint") !== null) return;
+    this.setMeta("next_maint", String(Date.now() + HOUR));
+    this.maintArmed = true;
+    this.armAlarm();
+  }
+
+  /** The sources of this shard's copies, but `global:main`, which `BCAST_PENDING` asks: only that knows the catalog's layouts. */
+  private otherSources(): Array<[string, (env: EmberEnv) => ReplicationSourceRpc]> {
+    return Object.entries(this.cfg.replicas?.sources ?? {}).filter(([source]) => source !== REPLICATED_SOURCE);
+  }
+
+  /** `COPIES_OWED`: each source sends its rows for this shard again, also one that had given up on it. Retried like `announcePending`. */
+  private askForCopies(name: string): Promise<void> {
+    return (this.askingCopies ??= (async () => {
+      try {
+        for (const [source, of] of this.otherSources()) {
+          // N Auth shards (D-95): the target's home. An answer that is not `ok` is a source with nothing for this shard.
+          const family = source === "auth" ? this.cfg.auth?.appSync?.replicas : undefined;
+          await (family ? family.at(this.env as EmberEnv, name) : of(this.env as EmberEnv)).replicaResync(name);
+        }
+        this.deleteMeta(COPIES_OWED);
+      } catch (e) {
+        console.error(`ember: ${name} could not ask its replica sources for a fresh copy (retried at boot and hourly)`, e);
+        this.armTick();
+      } finally {
+        this.askingCopies = null;
       }
     })());
   }
@@ -6203,9 +6284,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let commands: Promise<void> | undefined;
     try {
       if (this.refused) {
+        // An acceptance whose caller died before the restart: this one, retried on the new instance, starts the backfill.
         // A shard that only reads (`readOnlyStop`): the alarm that fired was theirs (jobs, leases, maintenance). It is armed
         // again, a little later, without reading anything: after a roll-forward that runtime's alarm turn runs and
         // arms itself from its tables; after a restore, `restoreFinish` arms it.
+        if (this.accepting) return void this.ctx.abort("ember accept");
         if (this.readOnlyStop) this.writeAlarm(Date.now() + REFUSED_ALARM_MS);
         // A refused migration: the runtime tables are this runtime's, so the alarm follows them (due jobs, leases,
         // maintenance), never sooner than REFUSED_ALARM_MS. Without it, a fixed deploy that does not migrate (back to the
@@ -6485,6 +6568,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     if (this.shardName && !this.isReplicatedSource && this.registrationDue()) await this.registerInCatalog(false);
     else if (this.shardName && !this.isReplicatedSource && this.getMeta(BCAST_PENDING) !== null) await this.announcePending(this.shardName);
+    if (this.shardName && this.getMeta(COPIES_OWED) !== null) await this.askForCopies(this.shardName);
   }
 
   /**
@@ -7528,6 +7612,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Migration / backfill state for `GET /api/_ember/status` (waking the shard runs its migration first). */
   async status(shard: string): Promise<ShardStatus> {
     this.setShardName(shard);
+    return this.statusNow(shard);
+  }
+
+  private statusNow(shard: string): ShardStatus {
     const expectedVersion = this.cfg.schema.manifest.version;
     const schemaVersion = this.getMeta("schema_version");
     // A shard that only reads (`readOnlyStop`): neither `_ember_indexes` nor `_ember_migrations` is read.
@@ -7553,6 +7641,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         : null;
     // A shard that only reads (`readOnlyStop`): nothing was recorded in `_ember_migrations` (nor is it read: its shape is theirs).
     const ahead = this.readOnlyStop;
+    const accepted = acceptedOf(this.getMeta("accepted"));
     const last = ahead ? undefined : this.driver.exec("SELECT * FROM _ember_migrations WHERE to_version = ? ORDER BY id DESC LIMIT 1", expectedVersion).rows[0];
     const lastError = ahead ? undefined : this.driver.exec("SELECT * FROM _ember_migrations WHERE ok = 0 ORDER BY id DESC LIMIT 1").rows[0];
     return {
@@ -7565,6 +7654,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       lastMigrationError: ahead ?? toInfo(lastError),
       version: this.version,
       databaseSize: this.ctx.storage.sql.databaseSize,
+      ...(accepted.length ? { accepted } : {}),
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
       ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
     };
@@ -7819,6 +7909,83 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   async restoreAbort(): Promise<void> {
     verifiedInIsolate.delete(this.ctx.id.toString());
     this.ctx.abort("ember restore");
+  }
+
+  /**
+   * The operator accepts the data a half-saved transaction left (accept.ts). Only on a shard stopped by `PartialWrite`.
+   * The caller then restarts the object (`restoreAbort`), as after `restorePrepare`: the next boot finds no open guard.
+   */
+  async acceptPartialWrite(shard: string, by: string): Promise<AcceptAnswer> {
+    this.setShardName(shard);
+    if (this.accepting) return { ok: true, value: this.accepting };
+    const stop = this.readOnlyStop;
+    if (stop?.code !== "PartialWrite") {
+      return { ok: false, code: stop?.code ?? "not_stopped", message: stop?.message ?? `${shard} is not stopped by a half-saved transaction (PartialWrite): there is nothing to accept` };
+    }
+    // A shard both half-saved and rolled back under a newer runtime: its tables are not this runtime's to write.
+    const rt = this.getMeta("rt_schema");
+    const storedRt = catalogMarker(rt, this.shardName) ?? rt;
+    if (runtimeSchemaAhead(storedRt)) {
+      const e = runtimeSchemaTooNew(storedRt!);
+      return { ok: false, code: e.code, message: e.message };
+    }
+    if (this.restoring) return { ok: false, code: "restore_in_progress", message: `a restore of ${shard} is already scheduled; it applies when the object restarts` };
+    this.restoring = RESTORE_RESERVED;
+    const locked = this.driver.readOnly;
+    try {
+      let undo: string | null = null;
+      try {
+        undo = await this.ctx.storage.getCurrentBookmark();
+      } catch {
+        // No PITR here (as in recordBookmark).
+      }
+      const accepted: PartialWriteAccepted = { at: Date.now(), by, undo };
+      this.driver.readOnly = null;
+      const rebuilt = this.driver.transaction(() =>
+        acceptHalfSaved(
+          {
+            driver: this.driver,
+            kinds: this.cfg.schema.indexKinds,
+            shard: this.shardName,
+            runtimeDdl: RUNTIME_DDL,
+            dedupDdl: (n) => dedupDdl(dedupTable(n)),
+            getMeta: (k) => this.getMeta(k),
+            setMeta: (k, v) => this.setMeta(k, v),
+            also: () => {
+              // Other shards were told of the changes the log kept, which may not be all of them. What this one copies from others
+              // is asked for again: its copy may be cut too, and a source that gave up on this shard while it was stopped
+              // (`dead`) sends it nothing until asked.
+              if (this.isReplicatedSource) {
+                if (this.replicated.size) {
+                  forgetLineage(this.driver);
+                  if (!this.pullLayout) resyncAllTargets(this.driver, this.cfg.schema.manifest);
+                }
+              } else {
+                if (kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(shard))) this.setMeta(BCAST_PENDING, "resync");
+                if (this.otherSources().length) this.setMeta(COPIES_OWED, "1");
+              }
+              this.writeAlarm(Date.now() + 1_000);
+            },
+          },
+          accepted,
+        ),
+      );
+      this.driver.readOnly = locked;
+      const value: AcceptResult = { accepted, ...rebuilt };
+      this.accepting = value;
+      verifiedInIsolate.delete(this.ctx.id.toString());
+      // The restart drops what is not durable yet.
+      await this.ctx.storage.sync();
+      for (const ws of this.ctx.getWebSockets()) this.closeNow(ws, 1012, "ember accept");
+      console.warn(`ember: ${shard}: the data of a half-saved transaction was accepted by ${by}; undo ${undo ?? "none"}`);
+      return { ok: true, value };
+    } catch (e) {
+      const { code, message } = errorInfo(e);
+      return { ok: false, code, message };
+    } finally {
+      this.driver.readOnly = locked;
+      this.restoring = null;
+    }
   }
 
   /** Outcome of restore `nonce` on this shard (meta `restore:<nonce>`; null: none recorded). */
@@ -8364,6 +8531,7 @@ export const SHARD_ENTRY_POINTS = [
   "restorePrepare",
   "restoreAbort",
   "restoreFinish",
+  "acceptPartialWrite",
   "importBegin",
   "importBatch",
   "importFiles",
@@ -8389,6 +8557,8 @@ export const SHARD_ENTRY_POINTS = [
 ] as const satisfies readonly (keyof Shard)[];
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
+/** Meta: the replica sources (`cfg.replicas`: the Auth DO) have not been asked for a fresh copy yet. */
+const COPIES_OWED = "replica_copies_owed";
 /** `global:main`'s meta: the directory root identity its last root call answered (catalog §4.5 rule 3, m2). */
 const ROOT_ID_META = "dir_root_do_id";
 

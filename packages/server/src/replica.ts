@@ -14,6 +14,7 @@
 // this shard) is above it reveals a gap (data lost here, e.g. a restore): the shard asks for a resync.
 
 import { toJSONValue, v, type FieldShape, type ObjectShape, type Shape } from "@freecorps/ember-values";
+import type { SqlDriver } from "./driver.ts";
 import { EmberError } from "./errors.ts";
 import { internalMutationGeneric } from "./functions.ts";
 import { decodeRow, keyColumn, tableLayout } from "./layout.ts";
@@ -302,6 +303,14 @@ export function readReplicaStatus(exec: (sql: string, ...params: Array<string | 
   const r = rows?.filter((x) => (source === REPLICATED_SOURCE ? x.source === source : sourceMatches(source, String(x.source)))).reduce<Record<string, unknown> | undefined>((a, b) => (a && Number(a.at) >= Number(b.at) ? a : b), undefined);
   if (!r) return { state: "pending", seq: 0, updatedAt: null };
   return { state: r.snapshot !== null && r.snapshot !== undefined ? "syncing" : "ready", seq: Number(r.seq), updatedAt: Number(r.at) };
+}
+
+/**
+ * @internal This shard no longer knows what its copies hold (it accepted a half-saved transaction, #493): every source's
+ * mark goes, so a copy reads as `pending` and the next delivery finds a gap and asks for a full one. The rows stay.
+ */
+export function forgetReplicas(driver: Pick<SqlDriver, "exec">): void {
+  for (const t of [REPLICA_STATE_TABLE, REPLICA_SEEN_TABLE]) missingTableIsEmpty(() => driver.exec(`DELETE FROM "${t}"`).rows);
 }
 
 /**

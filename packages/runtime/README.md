@@ -65,7 +65,8 @@ export default {
 - A mutation is atomic, with one exception on Cloudflare: if the shard runs out of memory (128 MB) while one is running,
   the writes it had already made can be saved without the rest (the limits of
   [`@freecorps/ember-server`](https://github.com/freecorps/ember/tree/main/packages/server#limits-worth-knowing)). A shard
-  that finds such a transaction in its storage refuses work with `PartialWrite` until it is restored to a bookmark.
+  that finds such a transaction in its storage refuses work with `PartialWrite` until it is restored to a bookmark
+  (`ember restore`) or its data is accepted as it is (`ember shards accept`).
 - Browser Rendering and Images are optional bindings: `ctx.browser` throws `BrowserNotConfigured` without
   `EMBER_BROWSER`, and `ctx.images` throws without `EMBER_IMAGES`.
 

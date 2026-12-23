@@ -264,7 +264,7 @@ async function catalogRollback(o: RestoreCommandOptions, shard: string, at: numb
 }
 
 export async function promptYesNo(question: string): Promise<boolean> {
-  if (!process.stdin.isTTY) throw new Error("refusing to restore without confirmation: not a terminal (pass --yes)");
+  if (!process.stdin.isTTY) throw new Error("refusing to go on without confirmation: not a terminal (pass --yes)");
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
     return /^y(es)?$/i.test((await rl.question(`${question} [y/N] `)).trim());

@@ -21,7 +21,7 @@
 //   §4.5 V1), in the bucket's own scope, and ctx.shards' `root.dirOccupancy` pages. A bucket's first contact for a
 //   (kind, bucket) pair (`root.dirOccupy`, once per pair for good) is taken in setup for every kind a measure meets
 //   (`occupy`) and measured on its own, exactly one per pair, by #218's acceptance criterion 1
-//   (test/directory-acceptance.test.ts). Every measure starts with every bucket awake and its boot's re-assertion
+//   (test/directory-acceptance-boots.test.ts). Every measure starts with every bucket awake and its boot's re-assertion
 //   awaited (`wakeBuckets`), so a wake is in a window only where a test makes one (explicitly evicted).
 import { createExecutionContext, env, evictDurableObject, runInDurableObject, SELF, waitOnExecutionContext } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
