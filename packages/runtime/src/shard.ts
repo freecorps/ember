@@ -16,6 +16,8 @@ import {
   shardKindOf,
   type ReplicaApplyResult,
   newQueryProfile,
+  ownIdentity,
+  type IdentityTrack,
   type QueryProfile,
   externalIndexes,
   FILES_DDL,
@@ -83,6 +85,7 @@ import {
 } from "./ai-indexes.ts";
 import { ActionRunner, ephemeralJobs, actionDispatch, type ShardApi } from "./actions.ts";
 import { withTimeout, type RpcBudget } from "./directory-merge.ts";
+import { callerId, sameIdentityClaims, tokenId } from "./identity.ts";
 import { invocationBudget } from "./directory-reader.ts";
 import {
   ANON,
@@ -289,15 +292,19 @@ const MAX_ATTACHMENT_BYTES = 16_000;
 /** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
 const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity does not fit in this WebSocket: its claims and the channels the socket is in share 16 KB. Make the claims smaller, leave channels, or call over HTTP" };
 /**
- * `a` with the two fields that must fit at any later time, whatever else is there: `hold` (`gateSettled`) and an `exp`
- * (`revokeSockets`). What an attachment is measured by, so writing either never makes one too large.
+ * `a` with the fields that must fit at any later time, whatever else is there: `hold` (`gateSettled`), `tok`
+ * (`markTokenSids`) and an `exp` (`revokeSockets`). What an attachment is measured by, so writing one never makes one too
+ * large.
  */
-const reserved = (a: Attachment): Attachment => ({ ...a, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
+const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
 /**
  * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
  * structured clone keeps it, JSON leaves it out).
  */
-const kept = (identity: Identity): Identity => ({ ...identity, claims: identity.claims }) as Identity;
+const kept = (identity: Identity): Identity => {
+  const own = ownIdentity(identity); // the app's `verify` may keep, and change, the one it gave
+  return { ...own, claims: own.claims } as Identity;
+};
 /**
  * An attachment whose identity lacks that key: written by a runtime that cut claims off to make room (#541), or that did
  * not say there were none. Nothing may run under it, expired or not: its client signs in again.
@@ -566,6 +573,11 @@ export interface Attachment {
    * hibernation here, and the next commit writes them into its ring row (then they are cleared).
    */
   acks?: string[];
+  /**
+   * One of its subscriptions has read a field of its token (`TOKEN_FIELDS`): kept because a renewal after a hibernation
+   * must run them again (the others stay dormant), and nothing in memory tells then.
+   */
+  tok?: true;
   /** The client negotiated `features: ["batch"]`: frames to it may be JSON arrays of messages. */
   batch?: true;
   /** The client negotiated `features: ["zframe"]`: frames to it above ZFRAME_MIN_CHARS go compressed (binary). */
@@ -791,15 +803,31 @@ export interface ShardInspection {
   due: DueInspection[];
 }
 
+/**
+ * Who reads a cached result, by what its last run read (#570): `*` everyone (it did not read the identity), `i:` the
+ * callers with that `callerId` (it did), `t:` those holding that very token (`tokenId`: it read a `TOKEN_FIELDS` field).
+ */
+type Who = "*" | `i:${string}` | `t:${string}`;
+/** What a run read of its caller, as the `Who` of its result. */
+const whoOf = (identity: Identity | null, r: { identityRead: boolean; tokenRead: boolean }): Who => (r.tokenRead ? `t:${tokenId(identity)}` : r.identityRead ? `i:${callerId(identity)}` : "*");
+const byToken = (who: Who): boolean => who.charCodeAt(0) === 116;
+/** Whether a caller reads the results of `who`. */
+const reads = (who: Who, identity: Identity | null): boolean => who === "*" || who === (byToken(who) ? `t:${tokenId(identity)}` : `i:${callerId(identity)}`);
+/**
+ * Identity tag of a value (`ik`, feature "ident"; `_ember_sub_ident` for the clients without it): whom the value may be
+ * confirmed to by `unchanged`. Not a secret: a client echoes the tag of what it holds, and one computed for another
+ * identity, or for other claims of the same user, gets a full snapshot.
+ */
+const identTag = (identity: Identity | null, who: Who): string => (byToken(who) ? tokenId(identity) : callerId(identity));
+
 interface QueryEntry {
-  /** `${fn}\0${argsJson}\0*` (shared) or `${fn}\0${argsJson}\0i:${identityKey}` (own). */
+  /** `${fn}\0${argsJson}\0${who}`. */
   key: string;
+  who: Who;
   fn: string;
   args: unknown;
-  /** Who its re-runs run as: the identity of an own entry; anonymous for a shared one (its runs never read it). */
+  /** Who its re-runs run as (`rerunCtx`): the identity of an own entry; anonymous for a shared one. */
   ctx: AuthCtx;
-  /** No run of it read the identity: every subscriber reads it, whoever they are. */
-  shared: boolean;
   json: string;
   /** JSON of each document when the value is an array of documents (encoded once: the value's JSON and its diffs). */
   docs: string[] | null;
@@ -818,9 +846,10 @@ interface QueryEntry {
   subs: Map<string, Sub>;
 }
 
-/** The per-identity check of a query declared with `authorize`: `\u0002${fn}\0${argsJson}\0${identityKey}`. */
+/** The per-identity check of a query declared with `authorize`: `\u0002${fn}\0${argsJson}\0${who}` (never shared). */
 interface GateEntry {
   key: string;
+  who: Who;
   fn: string;
   args: unknown;
   ctx: AuthCtx;
@@ -833,10 +862,23 @@ interface GateEntry {
 type EntrySnapshot = { value: unknown; json: string; docs: string[] | null; fields: Map<string, EncodedValue> | null; error: WireError | null };
 const snapshotOf = (e: QueryEntry): EntrySnapshot => ({ value: e.value, json: e.json, docs: e.docs, fields: e.fields, error: e.error });
 
+type CheckOutcome = { error: WireError | null; readSet: ReadSet; touched: Set<string>; identityRead: true; tokenRead: boolean };
+
+/**
+ * Reads all of a value that is not encoded here: one that carries the caller's identity reads the token's fields only
+ * then (`IdentityTrack.token`). Nothing to do for a run that did not ask who the caller is.
+ */
+function readWhole(value: unknown, track: IdentityTrack): void {
+  if (!track.read || track.token || typeof value !== "object" || value === null || ArrayBuffer.isView(value)) return;
+  if (Array.isArray(value)) for (const x of value) readWhole(x, track);
+  else for (const k of Object.keys(value)) readWhole((value as Record<string, unknown>)[k], track);
+}
+
 type RunOutcome = EntrySnapshot & {
   readSet: ReadSet | null;
   touched: Set<string>;
   identityRead: boolean;
+  tokenRead: boolean;
   /** `ember dev` only (EMBER_DEV_PERF): rows read, documents returned and what the run did. */
   perf?: { read: number; returned: number; profile: QueryProfile };
 };
@@ -846,7 +888,7 @@ type RunOutcome = EntrySnapshot & {
  * `sub` of the same caller: its handler-phase result, the shard version, epoch and nested-memo generation it was read
  * at. Keyed by function, args and the whole verified identity (`prefetchKey`), never shared between callers.
  */
-type Prefetched = { value: unknown; readSet: ReadSet; touched: Set<string>; identityRead: boolean; version: number; epoch: string; gen: number; at: number };
+type Prefetched = { value: unknown; readSet: ReadSet; touched: Set<string>; track: IdentityTrack; version: number; epoch: string; gen: number; at: number };
 /** Most prefetched runs a shard keeps (the oldest go first), and how long one waits for its `sub`. */
 export const PREFETCH_MAX = 64;
 export const PREFETCH_TTL_MS = 10_000;
@@ -859,9 +901,12 @@ export type QueryBatchItem = { fn: string; args: unknown; resume?: { version: nu
 export const MAX_LEASE_BATCH = 100;
 /**
  * One outcome of `Shard.settleActionJobs`: the claimed job ran (`error` null: done; else failed and retried by the
- * shard), or was `released` unstarted (the consumer ran out of lease time before reaching it).
+ * shard), or was `released` unstarted (the consumer ran out of lease time before reaching it). `leaseUntil`: the claim it
+ * is of, as that claim's answer gave it. Without it (a consumer of the runtime before #566), of whichever claim is current.
  */
-export type ActionJobOutcome = { jobId: string; error: { code: string; message: string } | null } | { jobId: string; released: true };
+export type ActionJobOutcome = ({ jobId: string; error: { code: string; message: string } | null } | { jobId: string; released: true }) & { leaseUntil?: number };
+/** What `Shard.claimActionJobs` answers per job. `checked`: this shard takes an outcome only under the claim it names. */
+export type ActionJobClaim = { run: boolean; leaseMs?: number; leaseUntil?: number; checked?: true };
 
 /** Changes of one delivery pass, per socket; `skip`: subscribers handled at the end of the pass. */
 type Delivery = { perSocket: Map<string, string[]>; skip: Set<string>; diffs?: Map<QueryEntry, { from: EntrySnapshot; json: string | null }> };
@@ -944,44 +989,7 @@ const entryUnits = (e: OutcomeEntry): number => stringify([e[0], e[1], e[2], e[3
  */
 const MAX_RING_ROW_UNITS = 512 * 1024;
 
-/**
- * Identity tag of a snapshot (feature "ident"): a 53-bit hash of the identity key. Not a secret: a client can only
- * make the shard skip sending it data under the socket's own identity; an honest client holding a value computed
- * under another identity (sign-out, account switch) echoes that identity's tag and gets a full snapshot.
- */
-export function identTag(identity: Identity | null): string {
-  const str = identityKey(identity);
-  let h1 = 0xdeadbeef;
-  let h2 = 0x41c6ce57;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
-}
-
 const isExpired = (identity: Identity | null): boolean => identity?.exp !== undefined && identity.exp * 1000 <= Date.now();
-
-/** Claims that only say when a token was issued or expires, or name the token itself: a renewal changes them. */
-const RENEWAL_CLAIMS = new Set(["exp", "iat", "nbf", "jti"]);
-
-/**
- * Whether two identities are the same caller with the same claims, apart from the token's own timing (`exp`, `iat`,
- * `nbf`, `jti`): what a refreshed JWT of the same session looks like. Two anonymous sockets are the same too.
- */
-export function sameIdentityClaims(a: Identity | null, b: Identity | null): boolean {
-  if (!a || !b) return a === b;
-  if (identityKey(a) !== identityKey(b)) return false;
-  const relevant = (c: Record<string, unknown> | undefined) => {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(c ?? {})) if (!RENEWAL_CLAIMS.has(k)) out[k] = v;
-    return stableStringify(out);
-  };
-  return relevant(a.claims) === relevant(b.claims);
-}
 
 /** Which identities a revocation reaches: one subject, or every identity whose claim `claim` equals `value`. */
 export type RevokeMatch = { subject: string } | { claim: string; value: string | number };
@@ -1119,13 +1127,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     saveEph: (ws, eph) => {
       const att = this.attachmentOf(ws);
       const next: Attachment = { ...att, eph };
-      // A channel never writes a row: a larger `eph` that would push the subscriptions out to `_ember_subs` (or drop the
-      // token) is refused instead.
-      if (JSON.stringify(eph).length > JSON.stringify(att.eph ?? null).length) {
-        if (!this.putAttachment(ws, next)) return false;
+      if (this.putAttachment(ws, next)) {
         this.attachments.set(next.sid, next);
         return true;
       }
+      // A channel never writes a row: a join or a state that would push the subscriptions out to `_ember_subs` (or drop
+      // the token) is refused. A leave always happens.
+      if (eph.ch.length >= (att.eph?.ch.length ?? 0)) return false;
       if (!this.saveAttachment(ws, next)) this.closeSignedOut(ws, next);
       return true;
     },
@@ -1832,7 +1840,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       let m = this.subs.get(s.att.sid);
       if (!m) this.subs.set(s.att.sid, (m = new Map()));
       m.set(qk, { sid: s.att.sid, qid, qk, qidJson: stringify(qid), key: "" });
-      this.dormant.set(`${s.att.sid}\n${qk}`, { sid: s.att.sid, qid, fn, args, identity: s.att.identity });
+      this.dormant.set(`${s.att.sid}\n${qk}`, { sid: s.att.sid, qid, fn, args });
       this.stats.rebuiltSubs++;
     };
     for (const s of live.values()) for (const [qk, fn, args] of s.att.subs ?? []) restore(s, qk, fn, args);
@@ -1865,9 +1873,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * run, any `_jobs` write, an index becoming ready: `warmAll`), so no update is lost and the first re-run diffs from
    * the value the client holds. A socket's `sub` and an `auth` that changes its identity run its dormant ones first.
    * Nothing else runs them: a wake that only reads (`q`, HTTP query, `ack`, a close, a token renewal, an alarm turn
-   * that writes nothing) leaves them dormant, and the object can hibernate again without having run them.
+   * that writes nothing) leaves them dormant, and the object can hibernate again without having run them. A renewal of a
+   * socket marked `tok` does run its own: one of them may hold a value of the token before.
    */
-  private readonly dormant = new Map<string, { sid: string; qid: Id; fn: string; args: string; identity: Identity | null }>();
+  private readonly dormant = new Map<string, { sid: string; qid: Id; fn: string; args: string }>();
 
   /** Runs dormant subscriptions (at most `limit`; only `sid`'s when given), each joining its entry as a new one would. */
   private warmDormant(limit = Infinity, sid?: string): void {
@@ -1877,9 +1886,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (sid !== undefined && d.sid !== sid) continue;
       this.dormant.delete(k);
       n++;
-      this.bind(d.sid, d.qid, d.fn, parse(d.args), d.identity);
+      this.bind(d.sid, d.qid, d.fn, parse(d.args), this.attachments.get(d.sid)?.identity ?? null);
       this.stats.warmed++;
     }
+    this.markTokenSids();
   }
 
   /**
@@ -4001,8 +4011,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   // ------------------------------------------------------------------ query cache
   //
-  // An entry is one (fn, args) result, keyed by a scope: `*` (shared) when its runs never read the identity, so the
-  // value is every caller's, or `i:<identity>` (own) when its last run read it. A shared entry whose re-run reads the
+  // An entry is one (fn, args) result, keyed by a scope (`Who`): `*` (shared) when its runs never read the identity, so
+  // the value is every caller's; own when its last run read it, `i:<caller>`, or `t:<token>` when that run also read one
+  // of the token's fields (its subscribers then hold that very token). A shared entry whose re-run reads the
   // identity (a data-dependent branch) is split back into own entries before anything is sent; an own entry whose
   // re-run no longer reads it becomes the shared one. Queries declared with `authorize` also have a gate per
   // (fn, args, identity): the check's outcome, with its own read set. A subscriber receives the entry's value only
@@ -4017,33 +4028,48 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return a;
   }
 
-  /** The claim a `fromAuth` query's shard key comes from (null: none), cached like `authorizeOf`. */
-  private readonly claimOf = new Map<string, string | null>();
-
-  /**
-   * Key of a caller's gate: its identity and, for a `fromAuth` query, the claim's value (a token whose claim changed,
-   * same subject, is checked again instead of passing on the old claim's gate).
-   */
-  private gateKey(fn: string, args: unknown, identity: Identity | null): string {
-    let claim = this.claimOf.get(fn);
-    if (claim === undefined) this.claimOf.set(fn, (claim = this.engine.functionInfo(fn)?.claim ?? null));
-    const tail = claim === null ? "" : `\u0001${claimKey(identity?.claims, claim) ?? ""}`;
-    return `\u0002${this.entryBase(fn, args)}${identityKey(identity)}${tail}`;
-  }
-
   private entryBase(fn: string, args: unknown): string {
     return `${fn}\u0000${stableStringify(args)}\u0000`;
+  }
+
+  /**
+   * Functions that had a result by token (`t:`) on this instance: only for them is a token's id computed to look one up.
+   * Never what decides who may share: that is each run's own `tokenRead`.
+   */
+  private readonly tokenReaders = new Set<string>();
+
+  /** This caller's own entry (or gate) under `base`: the one of its identity, else of its token. A failing one last. */
+  private ownOf<T extends { error: WireError | null }>(map: Map<string, T>, base: string, fn: string, identity: Identity | null): T | undefined {
+    if (!map.size) return undefined;
+    const own = map.get(`${base}i:${callerId(identity)}`);
+    if ((own && !own.error) || !this.tokenReaders.has(fn)) return own;
+    const token = map.get(`${base}t:${tokenId(identity)}`);
+    return token && !token.error ? token : (own ?? token);
+  }
+
+  /** Sockets with a subscription that read their token, until their attachments say so (`Attachment.tok`). */
+  private readonly tokenSids = new Set<string>();
+
+  private markTokenSids(): void {
+    for (const sid of this.tokenSids) {
+      const ws = this.sockets.get(sid);
+      const att = ws && this.attachmentOf(ws);
+      // No room for it (an older runtime's attachment): a later renewal could not tell which values are the old token's.
+      if (ws && att && !att.tok && !this.saveAttachment(ws, { ...att, tok: true })) this.closeSignedOut(ws, att);
+    }
+    this.tokenSids.clear();
   }
 
   /** The cached value for this caller, or undefined: own entry, else the shared one; either behind a passing check. */
   private cachedValue(fn: string, args: unknown, ctx: AuthCtx): { value: unknown; readSet: ReadSet | null; entry: QueryEntry } | undefined {
     const base = this.entryBase(fn, args);
-    const own = this.queries.get(`${base}i:${identityKey(ctx.identity)}`);
+    // A run the server started is not a signed-out caller, though neither has an identity: `fromAuth` checks no claim.
+    const own = ctx.system ? undefined : this.ownOf(this.queries, base, fn, ctx.identity);
     const shared = this.queries.get(`${base}*`);
     const hit = own && !own.error ? own : shared && !shared.error ? shared : undefined;
     if (!hit) return undefined;
     if (this.hasAuthorize(fn)) {
-      const gate = this.gates.get(this.gateKey(fn, args, ctx.identity));
+      const gate = ctx.system ? undefined : this.ownOf(this.gates, `\u0002${base}`, fn, ctx.identity);
       // No live gate for this caller: run the check now (throws when it refuses).
       if (!gate || gate.error) this.engine.runQuery(fn, args, ctx, { phase: "authorize" });
     }
@@ -4066,6 +4092,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const s = `${sid}\n${qk}`;
     entry.subs.set(s, sub);
     gate?.subs.set(s, sub);
+    if (byToken(entry.who) || (gate && byToken(gate.who))) this.tokenSids.add(sid);
     return { entry, gate };
   }
 
@@ -4082,25 +4109,18 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const base = this.entryBase(fn, args);
     const shared = this.queries.get(`${base}*`);
     if (shared && !shared.error) return shared;
-    const ownKey = `${base}i:${identityKey(ctx.identity)}`;
-    const own = this.queries.get(ownKey);
+    const own = this.ownOf(this.queries, base, fn, ctx.identity);
     if (own && !own.error) return own;
     const r = this.takePrefetched(fn, args, ctx) ?? this.run(fn, args, ctx);
     const out = this.delivery();
-    let entry: QueryEntry;
-    if (!r.identityRead) {
-      // The same for every caller: the shared entry (an errored one is updated; its subscribers get the value).
-      entry = shared ?? this.newEntry(`${base}*`, fn, args, ANON, true);
-      const before = snapshotOf(entry);
-      this.store(entry, r);
-      if (entry.subs.size && entry.json !== before.json) this.deliverChanged(out, entry, before);
-      if (own) this.moveSubs(own, entry, snapshotOf(own), out);
-    } else {
-      entry = own ?? this.newEntry(ownKey, fn, args, ctx, false);
-      const before = snapshotOf(entry);
-      this.store(entry, r);
-      if (entry.subs.size && entry.json !== before.json) this.deliverChanged(out, entry, before);
-    }
+    // Whom the result is for is known only now, from what this run read (an errored entry is updated, and its
+    // subscribers get the value).
+    const who = whoOf(ctx.identity, r);
+    const entry = this.queries.get(base + who) ?? this.newEntry(base, who, fn, args, who === "*" ? ANON : ctx);
+    const before = snapshotOf(entry);
+    this.store(entry, r);
+    if (entry.subs.size && entry.json !== before.json) this.deliverChanged(out, entry, before);
+    if (who === "*" && own) this.moveSubs(own, entry, snapshotOf(own), out);
     this.deliverFlush(out, this.version);
     return entry;
   }
@@ -4109,11 +4129,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly prefetched = new Map<string, Prefetched>();
 
   /**
-   * The whole verified identity (subject, issuer, claims, `exp`/`iat`), not just `identityKey`: a run is handed only to
-   * a `sub` under the very same token's identity, never to another session or claim set of the same subject.
+   * With the id of the whole verified identity (`exp`/`iat` included): a run is handed only to a `sub` under the very
+   * same token's identity, never to another session or claim set of the same subject.
    */
   private prefetchKey(fn: string, args: unknown, identity: Identity | null): string {
-    return `${this.entryBase(fn, args)}${stableStringify(identity ?? null)}`;
+    return this.entryBase(fn, args) + tokenId(identity);
   }
 
   /**
@@ -4121,11 +4141,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * as the subscription runs them, and the handler's result kept for that `sub` (`takePrefetched`). Throws like
    * `engine.runQuery` (the caller's error).
    */
-  private prefetchRun(fn: string, args: unknown, ctx: AuthCtx): { value: unknown; readSet: ReadSet; usage?: Usage } {
+  private prefetchRun(fn: string, args: unknown, ctx: AuthCtx, track: IdentityTrack): { value: unknown; readSet: ReadSet; usage?: Usage } {
     const gated = this.hasAuthorize(fn);
     if (gated) this.engine.runQuery(fn, args, ctx, { phase: "authorize" });
     const touched = new Set<string>();
-    const track = { read: false };
     const r = this.engine.runQuery(fn, args, ctx, { touched, identity: track, ...(gated ? { phase: "handler" as const } : {}), nested: this.nestedMemo() });
     // Only what a later commit can be checked against: a read set the change log alone confirms (`resumable`).
     if (this.resumable(r.readSet, this.version, undefined)) {
@@ -4136,7 +4155,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       const key = this.prefetchKey(fn, args, ctx.identity);
       this.prefetched.delete(key);
-      this.prefetched.set(key, { value: r.value, readSet: r.readSet, touched, identityRead: track.read, version: this.version, epoch: this.epoch, gen: this.memoGen, at: now });
+      this.prefetched.set(key, { value: r.value, readSet: r.readSet, touched, track, version: this.version, epoch: this.epoch, gen: this.memoGen, at: now });
     }
     return r;
   }
@@ -4159,11 +4178,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     this.stats.prefetchHits++;
     const { json, docs, fields } = encodeParts(p.value);
-    return { value: p.value, json, docs, fields, readSet: p.readSet, error: null, touched: p.touched, identityRead: p.identityRead };
+    return { value: p.value, json, docs, fields, readSet: p.readSet, error: null, touched: p.touched, identityRead: p.track.read, tokenRead: p.track.token === true };
   }
 
-  private newEntry(key: string, fn: string, args: unknown, ctx: AuthCtx, shared: boolean): QueryEntry {
-    const entry: QueryEntry = { key, fn, args, ctx, shared, value: undefined, json: "", docs: null, fields: null, readSet: null, error: null, subs: new Map() };
+  private newEntry(base: string, who: Who, fn: string, args: unknown, ctx: AuthCtx): QueryEntry {
+    const key = base + who;
+    if (byToken(who)) this.tokenReaders.add(fn);
+    const entry: QueryEntry = { key, who, fn, args, ctx, value: undefined, json: "", docs: null, fields: null, readSet: null, error: null, subs: new Map() };
     this.queries.set(key, entry);
     return entry;
   }
@@ -4183,7 +4204,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** One run of (fn, args) as `ctx` (the handler phase for a query with `authorize`), without touching any entry. */
   private run(fn: string, args: unknown, ctx: AuthCtx): RunOutcome {
     const touched = new Set<string>();
-    const track = { read: false };
+    const track: IdentityTrack = { read: false };
     const p = this.probe();
     const phase = this.hasAuthorize(fn) ? { phase: "handler" as const } : {};
     const profile = this.devPerf ? newQueryProfile() : undefined;
@@ -4198,11 +4219,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.emit(p, "subscription", fn, null, () => json.length, "none", r.usage);
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);
-      out = { value: r.value, json, docs, fields, readSet: r.readSet, error: null, touched, identityRead: track.read };
+      out = { value: r.value, json, docs, fields, readSet: r.readSet, error: null, touched, identityRead: track.read, tokenRead: track.token === true };
     } catch (e) {
       const error = errInfo(e, "Error");
       this.emit(p, "subscription", fn, error, undefined, "none");
-      out = { value: undefined, json: `\u0000error:${stringify(error)}`, docs: null, fields: null, readSet: null, error, touched, identityRead: track.read };
+      out = { value: undefined, json: `\u0000error:${stringify(error)}`, docs: null, fields: null, readSet: null, error, touched, identityRead: track.read, tokenRead: track.token === true };
     }
     if (track.read) this.stats.identityRuns++;
     this.stats.nestedReused += nested.hits - hits0;
@@ -4247,7 +4268,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!lines.length) return;
     const shown = lines.slice(0, 6).map(({ entry, perf, hit, changed }) => {
       const args = stableStringify(entry.args);
-      const scope = entry.shared ? `shared by ${entry.subs.size}` : `per user (${entry.subs.size})`;
+      const scope = entry.who === "*" ? `shared by ${entry.subs.size}` : `per user (${entry.subs.size})`;
       const cost = perf ? ` read ${perf.read}/returned ${perf.returned}` : "";
       return `  ${entry.fn}(${args.length > 60 ? `${args.slice(0, 57)}...` : args}) ${scope}${cost}${changed ? "" : " unchanged"}${hit ? ` <- ${hit}` : ""}`;
     });
@@ -4294,37 +4315,136 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** The gate of (fn, args) for `ctx`: run when missing or failing (a new subscriber re-checks). */
   private gateFor(fn: string, args: unknown, ctx: AuthCtx): GateEntry {
-    const key = this.gateKey(fn, args, ctx.identity);
-    let gate = this.gates.get(key);
-    if (gate && !gate.error) return gate;
-    if (!gate) this.gates.set(key, (gate = { key, fn, args, ctx, error: null, subs: new Map() }));
-    this.runGate(gate);
+    const base = `\u0002${this.entryBase(fn, args)}`;
+    const own = this.ownOf(this.gates, base, fn, ctx.identity);
+    if (own && !own.error) return own;
+    const r = this.check(fn, args, ctx);
+    const gate = this.gateOf(base, whoOf(ctx.identity, r), fn, args, ctx);
+    this.storeCheck(gate, r);
     return gate;
   }
 
-  /**
-   * Runs a gate's check and registers its read set. A refusal the app's code threw (an application error, or
-   * `Unauthenticated` from `ctx.auth.require()`) keeps the reads made before it: they decided it, and user code never
-   * throws in the middle of a scan. Any other failure falls back to the tables it read, as for a failing query.
-   */
-  private runGate(gate: GateEntry): void {
+  private gateOf(base: string, who: Who, fn: string, args: unknown, ctx: AuthCtx): GateEntry {
+    const key = base + who;
+    let gate = this.gates.get(key);
+    if (!gate) this.gates.set(key, (gate = { key, who, fn, args, ctx, error: null, subs: new Map() }));
+    if (byToken(who)) this.tokenReaders.add(fn);
+    return gate;
+  }
+
+  /** One run of the check of (fn, args) as `ctx`, without touching any gate. Its result is always the caller's own. */
+  private check(fn: string, args: unknown, ctx: AuthCtx): CheckOutcome {
     const touched = new Set<string>();
     const readSet: ReadSet = [];
+    const track: IdentityTrack = { read: false };
+    let error: WireError | null = null;
+    this.stats.gateRuns++;
+    try {
+      this.engine.runQuery(fn, args, ctx, { touched, identity: track, phase: "authorize", readSet, nested: this.nestedMemo() });
+    } catch (e) {
+      error = errInfo(e, "Error");
+      // Its data may carry the identity: it is read when it is encoded.
+      readWhole(error.data, track);
+    }
+    return { error, readSet, touched, identityRead: true, tokenRead: track.token === true };
+  }
+
+  /**
+   * A check's outcome on its gate, and its read set in the index. A refusal the app's code threw (an application error,
+   * or `Unauthenticated` from `ctx.auth.require()`) keeps the reads made before it: they decided it, and user code never
+   * throws in the middle of a scan. Any other failure falls back to the tables it read, as for a failing query.
+   */
+  private storeCheck(gate: GateEntry, { error, readSet, touched }: CheckOutcome): void {
     const knownKey = `\u0002${gate.fn}`;
     let known = this.knownTables.get(knownKey);
     if (!known) this.knownTables.set(knownKey, (known = new Set()));
-    this.stats.gateRuns++;
-    try {
-      this.engine.runQuery(gate.fn, gate.args, gate.ctx, { touched, phase: "authorize", readSet, nested: this.nestedMemo() });
-      gate.error = null;
-      for (const e of readSet) known.add(e.table);
-      this.index.set(gate.key, readSet);
-    } catch (e) {
-      gate.error = errInfo(e, "Error");
-      if (gate.error.kind === "app" || gate.error.code === "Unauthenticated") this.index.set(gate.key, readSet);
-      else this.index.set(gate.key, null, [...touched, ...known]);
-    }
+    gate.error = error;
+    if (!error) for (const e of readSet) known.add(e.table);
+    if (!error || error.kind === "app" || error.code === "Unauthenticated") this.index.set(gate.key, readSet);
+    else this.index.set(gate.key, null, [...touched, ...known]);
     for (const t of touched) known.add(t);
+  }
+
+  /**
+   * Who re-runs an entry or a gate: the identity that one of its subscribers has now, not that of the first one, which
+   * may be gone or have another token since. It is any of them: a re-run that reads the token's fields is not shared
+   * (`split`, `splitGate`), so nobody gets what it made of another's.
+   */
+  private rerunCtx(e: { who: Who; ctx: AuthCtx; subs: Map<string, Sub> }): AuthCtx {
+    if (e.who === "*" || byToken(e.who)) return e.ctx;
+    for (const held of e.subs.values()) {
+      const identity = this.attachments.get(held.sid)?.identity;
+      if (identity && !isExpired(identity) && reads(e.who, identity)) return (e.ctx = { identity });
+    }
+    return e.ctx;
+  }
+
+  private forgetGate(key: string): void {
+    this.gates.delete(key);
+    this.index.delete(key);
+  }
+
+  /** Re-runs a gate after a commit: its subscribers whose check now refuses get the error, the admitted ones are `reopened`. */
+  private rerunGate(gate: GateEntry, out: Delivery, reopened: Array<[string, Sub]>, done: Set<GateEntry>): void {
+    const ctx = this.rerunCtx(gate);
+    const was = gate.error;
+    const r = this.check(gate.fn, gate.args, ctx);
+    const tell = (g: GateEntry, subs: Iterable<[string, Sub]>, before: WireError | null) => {
+      if (!g.error) {
+        if (before) reopened.push(...subs);
+      } else if (!before || before.code !== g.error.code || before.message !== g.error.message) for (const [, held] of subs) this.deliverError(out, held, g.error);
+    };
+    const base = `\u0002${this.entryBase(gate.fn, gate.args)}`;
+    if (!r.tokenRead || byToken(gate.who)) {
+      if (!r.tokenRead && byToken(gate.who)) this.rekeyGate(gate, base + whoOf(ctx.identity, r), whoOf(ctx.identity, r));
+      this.storeCheck(gate, r);
+      return tell(gate, gate.subs, was);
+    }
+    // It reads a field of the token now: each token has its own check.
+    const groups = this.groupSubs(gate.subs, "t");
+    this.forgetGate(gate.key);
+    for (const [who, g] of groups) {
+      const own = this.gateOf(base, who, gate.fn, gate.args, { identity: g.identity });
+      const before = own.error;
+      const held = [...own.subs];
+      this.storeCheck(own, reads(who, ctx.identity) ? r : this.check(gate.fn, gate.args, own.ctx));
+      done.add(own);
+      for (const [s, sub] of g.subs) {
+        own.subs.set(s, sub);
+        sub.gate = own.key;
+        this.tokenSids.add(sub.sid);
+      }
+      tell(own, held, before);
+      tell(own, g.subs, was);
+    }
+  }
+
+  /** A check that no longer reads the token's fields serves its caller again, whatever the token (unless one does already). */
+  private rekeyGate(gate: GateEntry, key: string, who: Who): void {
+    if (this.gates.has(key)) return;
+    this.forgetGate(gate.key);
+    gate.key = key;
+    gate.who = who;
+    this.gates.set(key, gate);
+    for (const held of gate.subs.values()) {
+      const sub = this.liveSub(held);
+      if (sub) sub.gate = key;
+    }
+  }
+
+  /** Live subscribers by the identity their socket has now: by caller (`i`) or by token (`t`). */
+  private groupSubs(subs: Map<string, Sub>, by: "i" | "t"): Map<Who, { identity: Identity | null; subs: Array<[string, Sub]> }> {
+    const groups = new Map<Who, { identity: Identity | null; subs: Array<[string, Sub]> }>();
+    for (const [s, held] of subs) {
+      const sub = this.liveSub(held);
+      if (!sub) continue;
+      const identity = this.attachments.get(held.sid)?.identity ?? null;
+      const who = whoOf(identity, { identityRead: true, tokenRead: by === "t" });
+      let g = groups.get(who);
+      if (!g) groups.set(who, (g = { identity, subs: [] }));
+      g.subs.push([s, sub]);
+    }
+    return groups;
   }
 
   /** Moves every subscriber of `from` (holding `before`) to `to`, delivering `to`'s value; `from` is forgotten. */
@@ -4341,65 +4461,93 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * A shared entry whose re-run read the identity: its value is no longer everyone's. Each subscriber moves to the
-   * own entry of its identity, run now (an existing one too, so the moved subscribers and its own share one fresh
-   * value), and gets that value as a change from the shared one it held.
+   * An entry whose re-run read more of the caller than who shares it: a shared one that read the identity, or one of a
+   * caller that read a field of its token. Its value is no longer all its subscribers': each moves to the own entry of
+   * its identity (of its token, when the run made for that identity reads one), run now (an existing one too, so the moved
+   * subscribers and its own share one fresh value), and gets that value as a change from the one it held.
+   * Returns how many of the per-user runs changed the value their subscribers had (the reactivity report).
    */
-  /** Returns how many of the per-user runs changed the value their subscribers had (the reactivity report). */
-  private split(entry: QueryEntry, before: EntrySnapshot, out: Delivery, done: Set<QueryEntry>): number {
+  private split(entry: QueryEntry, before: EntrySnapshot, out: Delivery, done: Set<QueryEntry>, r: RunOutcome): number {
     this.stats.splits++;
     let changed = 0;
-    const groups = new Map<string, { identity: Identity | null; subs: Array<[string, Sub]> }>();
-    for (const [s, held] of entry.subs) {
-      const identity = this.attachments.get(held.sid)?.identity ?? null;
-      const k = identityKey(identity);
-      let g = groups.get(k);
-      if (!g) groups.set(k, (g = { identity, subs: [] }));
-      g.subs.push([s, held]);
-    }
-    entry.subs.clear();
-    this.forget(entry.key);
     const base = this.entryBase(entry.fn, entry.args);
-    for (const [k, g] of groups) {
-      const ownKey = `${base}i:${k}`;
-      let own = this.queries.get(ownKey);
-      const ownBefore = own ? snapshotOf(own) : null;
-      own ??= this.newEntry(ownKey, entry.fn, entry.args, { identity: g.identity }, false);
-      // Always its own entry now (even if this run does not read the identity: the next re-run promotes it).
-      this.store(own, this.run(entry.fn, entry.args, own.ctx));
-      const differs = own.json !== (ownBefore ?? before).json;
+    this.forget(entry.key);
+    type Held = { subs: Array<[string, Sub]>; before: EntrySnapshot };
+    /** The group's subscribers read `who`'s entry, whose fresh run is `run`. */
+    const place = (who: Who, identity: Identity | null, held: Held[], run: RunOutcome) => {
+      const own = this.queries.get(base + who) ?? this.newEntry(base, who, entry.fn, entry.args, { identity });
+      const ownBefore = own.subs.size ? snapshotOf(own) : null;
+      // Its own entry even if this run read less (the next re-run promotes it).
+      this.store(own, run);
+      const differs = own.json !== (ownBefore ?? held[0]!.before).json;
       this.rx.ran(own, differs);
       if (differs) changed++;
       done.add(own);
-      if (ownBefore && own.subs.size) this.deliverChanged(out, own, ownBefore);
-      for (const [s, held] of g.subs) {
-        const sub = this.liveSub(held);
-        if (!sub) continue;
-        sub.key = own.key;
-        own.subs.set(s, sub);
-        // One reopened by its gate in this pass gets the full value at the end of it, once.
-        if (!out.skip.has(s)) this.deliverOne(out, sub, own, before);
+      // Not to those of an entry that had this value already: it may have run, and told them, in this same pass.
+      if (ownBefore && differs) this.deliverChanged(out, own, ownBefore);
+      for (const h of held) {
+        for (const [s, sub] of h.subs) {
+          sub.key = own.key;
+          own.subs.set(s, sub);
+          if (byToken(who)) this.tokenSids.add(sub.sid);
+          // One reopened by its gate in this pass gets the full value at the end of it, once.
+          if (!out.skip.has(s)) this.deliverOne(out, sub, own, h.before);
+        }
       }
+    };
+    /** Subscribers of one caller, whose run as `as` read a field of the token: one run per token. */
+    const byTokens = (held: Held[], as: Identity | null, run: RunOutcome) => {
+      const tokens = new Map<Who, { identity: Identity | null; held: Held[] }>();
+      for (const h of held) {
+        for (const [who, g] of this.groupSubs(new Map(h.subs), "t")) {
+          const t = tokens.get(who);
+          if (t) t.held.push({ subs: g.subs, before: h.before });
+          else tokens.set(who, { identity: g.identity, held: [{ subs: g.subs, before: h.before }] });
+        }
+      }
+      for (const [who, t] of tokens) place(who, t.identity, t.held, reads(who, as) ? run : this.run(entry.fn, entry.args, { identity: t.identity }));
+    };
+    const subs = new Map(entry.subs);
+    entry.subs.clear();
+    if (entry.who !== "*") {
+      byTokens([{ subs: [...subs], before }], entry.ctx.identity, r);
+      return changed;
+    }
+    for (const [who, g] of this.groupSubs(subs, "i")) {
+      const run = this.run(entry.fn, entry.args, { identity: g.identity });
+      const held: Held[] = [{ subs: g.subs, before }];
+      if (!run.tokenRead) {
+        place(who, g.identity, held, run);
+        continue;
+      }
+      // The caller's entry, if there is one, would read it too: its subscribers are split with these.
+      const own = this.queries.get(base + who);
+      if (own) {
+        held.push({ subs: [...own.subs], before: snapshotOf(own) });
+        own.subs.clear();
+        this.forget(own.key);
+      }
+      byTokens(held, g.identity, run);
     }
     return changed;
   }
 
-  /** An own entry whose run did not read the identity becomes the shared entry (when there is none). */
-  private promote(entry: QueryEntry): void {
-    const sharedKey = `${this.entryBase(entry.fn, entry.args)}*`;
-    if (this.queries.has(sharedKey)) return;
+  /** An own entry whose run read less of the caller than who has it serves everyone who may read it now (when nothing does). */
+  private promote(entry: QueryEntry, who: Who): void {
+    const key = this.entryBase(entry.fn, entry.args) + who;
+    if (this.queries.has(key)) return;
     this.queries.delete(entry.key);
     this.index.delete(entry.key);
     this.debounced.delete(entry.key);
-    entry.key = sharedKey;
-    entry.shared = true;
-    entry.ctx = ANON;
-    this.queries.set(sharedKey, entry);
-    if (entry.readSet) this.index.set(sharedKey, entry.readSet);
-    else this.index.set(sharedKey, null, this.knownTables.get(entry.fn) ?? []);
+    entry.key = key;
+    entry.who = who;
+    if (who === "*") entry.ctx = ANON;
+    this.queries.set(key, entry);
+    if (entry.readSet) this.index.set(key, entry.readSet);
+    else this.index.set(key, null, this.knownTables.get(entry.fn) ?? []);
     for (const held of entry.subs.values()) {
       const sub = this.liveSub(held);
-      if (sub) sub.key = sharedKey;
+      if (sub) sub.key = key;
     }
   }
 
@@ -4420,10 +4568,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const gate = sub.gate ? this.gates.get(sub.gate) : undefined;
     if (gate) {
       gate.subs.delete(s);
-      if (!gate.subs.size) {
-        this.gates.delete(gate.key);
-        this.index.delete(gate.key);
-      }
+      if (!gate.subs.size) this.forgetGate(gate.key);
     }
     return true;
   }
@@ -4523,18 +4668,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Gates first: a subscriber whose check now refuses gets the error (and no value); one admitted again gets the
     // full value once its entry is fresh.
     const reopened: Array<[string, Sub]> = [];
+    const checked = new Set<GateEntry>();
     for (const gate of gates) {
-      if (!gate.subs.size) {
-        this.gates.delete(gate.key);
-        this.index.delete(gate.key);
-        continue;
-      }
-      const was = gate.error;
-      this.runGate(gate);
-      if (gate.error) {
-        if (was && was.code === gate.error.code && was.message === gate.error.message) continue;
-        for (const held of gate.subs.values()) this.deliverError(out, held, gate.error);
-      } else if (was) for (const entry of gate.subs) reopened.push(entry);
+      if (checked.has(gate) || this.gates.get(gate.key) !== gate) continue;
+      if (gate.subs.size) this.rerunGate(gate, out, reopened, checked);
+      else this.forgetGate(gate.key);
     }
     for (const [s] of reopened) out.skip.add(s);
     const done = new Set<QueryEntry>();
@@ -4549,15 +4687,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.debounced.delete(entry.key);
       const before = snapshotOf(entry);
       const hit = perf ? this.hitOf(entry, changes) : undefined;
-      const r = this.run(entry.fn, entry.args, entry.ctx);
+      const ctx = this.rerunCtx(entry);
+      const r = this.run(entry.fn, entry.args, ctx);
       if (debounced) this.stats.debouncedReruns++;
       else this.stats.reruns++;
-      if (entry.shared && r.identityRead) {
-        rx.changed += this.split(entry, before, out, done);
+      if (entry.who === "*" ? r.identityRead : r.tokenRead && !byToken(entry.who)) {
+        rx.changed += this.split(entry, before, out, done, r);
         continue;
       }
       this.store(entry, r);
-      if (!entry.shared && !r.identityRead) this.promote(entry);
+      if (entry.who !== "*" && !(byToken(entry.who) && r.tokenRead)) {
+        const who = whoOf(ctx.identity, r);
+        if (who !== entry.who) this.promote(entry, who);
+      }
       this.rx.ran(entry, entry.json !== before.json);
       if (entry.json !== before.json) rx.changed++;
       if (entry.json !== before.json) this.deliverChanged(out, entry, before);
@@ -4569,6 +4711,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (entry) this.deliverOne(out, sub, entry, null, true);
     }
     this.deliverFlush(out, version, mids);
+    this.markTokenSids();
     this.rx.commit({ version, at: Date.now(), reran: done.size, changed: rx.changed, ms: performance.now() - rx.t0 });
     if (perf) this.perfSummary(version, perf.lines, performance.now() - perf.t0, this.stats.nestedReused - perf.reused0);
   }
@@ -6469,9 +6612,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `claimActionJob` for every job of a Queue batch that belongs to this shard: one RPC (one DO request) for all of
    * them, each claimed or refused on its own, in order. `leaseMs`: the lease each claim got, `leaseUntil` when it ends
    * (this DO's clock, ms): the consumer leaves a job it could not start in time to the shard (see `settleActionJobs`)
-   * and reports the outcomes before the lease ends.
+   * and reports the outcomes before the lease ends. `leaseUntil` also names the claim (`settleActionJobs`).
    */
-  async claimActionJobs(shard: string, jobIds: string[]): Promise<Array<{ run: boolean; leaseMs?: number; leaseUntil?: number }>> {
+  async claimActionJobs(shard: string, jobIds: string[]): Promise<ActionJobClaim[]> {
     this.setShardName(shard);
     if (!Array.isArray(jobIds) || jobIds.length > MAX_LEASE_BATCH || !jobIds.every((j) => typeof j === "string")) {
       throw new EmberError("InvalidArgument", `claimActionJobs: at most ${MAX_LEASE_BATCH} job ids`);
@@ -6487,7 +6630,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const known = this.nextJobAt;
     let sooner = false;
     let earliestOld = Infinity;
-    const out = jobIds.map((jobId): { run: boolean; leaseMs?: number; leaseUntil?: number } => {
+    const out = jobIds.map((jobId): ActionJobClaim => {
       const row = this.driver.exec("SELECT fn, run_at FROM _jobs WHERE job_id = ? AND state = 'dispatched'", jobId).rows[0];
       if (!row) return { run: false };
       this.warmAll();
@@ -6499,7 +6642,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A lease shorter than the dispatched one (a deploy shortened `leaseMs` in between): the alarm must come sooner.
       if (lease < (row.run_at as number)) sooner = true;
       earliestOld = Math.min(earliestOld, row.run_at as number);
-      return { run: true, leaseMs, leaseUntil: lease };
+      return { run: true, leaseMs, leaseUntil: lease, checked: true };
     });
     if (sooner) this.armAlarm(undefined, true);
     // No arm: a claim moves its row's time later (its fresh lease). The alarm armed for the dispatched leases (or
@@ -6524,8 +6667,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * order (one alarm arm at most for all). `released`: the consumer claimed the job but did not start it before half
    * its lease was gone (a long batch); its lease ends now, and the alarm runs it in the shard (as when the lease runs
    * out, without waiting for it), with no attempt counted.
+   *
+   * An outcome that names its claim (`leaseUntil`) is taken only while that claim is the job's current one, so a report
+   * sent again after its answer was lost never settles a later claim (#566). The claim is the row's `run_at`: while a job
+   * is `claimed`, only the claim and `released` write it, and a later claim's lease ends later. `stale`: the jobs whose
+   * outcome named a claim that is over.
    */
-  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<void> {
+  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<{ stale: string[] }> {
     this.setShardName(shard);
     // The consumer logs it and acks: the jobs are still `claimed`, and run again when their lease runs out (at least once).
     this.assertNotAhead();
@@ -6534,9 +6682,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const cached = known !== undefined && known !== null && this.lastArmed !== undefined;
     let settled = false;
     let arm = false;
+    const stale: string[] = [];
     for (const o of outcomes) {
       if (!o || typeof o.jobId !== "string") continue;
       const job = this.driver.exec("SELECT * FROM _jobs WHERE job_id = ? AND state = 'claimed'", o.jobId).rows[0];
+      if (typeof o.leaseUntil === "number" && job?.run_at !== o.leaseUntil) {
+        stale.push(o.jobId);
+        continue;
+      }
       if (!job) continue;
       settled = true;
       if ("released" in o && o.released === true) {
@@ -6558,14 +6711,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         arm = true;
       }
     }
-    if (!settled) return;
+    if (!settled) return { stale };
     // A settled job released the rows it leased (due-indexes.md §8.2): their next time may come first.
     if (this.due.needsArm) arm = true;
     if (!arm) {
       this.nextJobAt = known;
-      return;
+      return { stale };
     }
     this.armAlarm(undefined, true);
+    return { stale };
   }
 
   /**
@@ -7330,7 +7484,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       case "sub":
         this.warmDormant(Infinity, att.sid);
-        this.subscribe(ws, att, msg);
+        if (this.cut.has(ws)) return;
+        // Waking them may have marked the attachment (`tok`).
+        this.subscribe(ws, this.attachmentOf(ws), msg);
         if (this.pullerMemo) this.armAlarm();
         return;
       case "unsub":
@@ -7353,6 +7509,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       case "mut": {
         const ctx: AuthCtx = { identity: att.identity };
         const mid = msg.mid;
+        // Per user, not per claims as the query results are (#570): a retry after the claims changed must find the outcome
+        // of the first try, else the mutation runs twice. Only its own client can name it (`clientId`, `mid`).
         const dedup = { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) };
         const answer = (o: MutationOutcome) => this.send(ws, o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error });
         const denied = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
@@ -7392,6 +7550,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (prevAtt.acks && identityKey(prevAtt.identity) !== identityKey(identity)) delete prevAtt.acks;
         // A renewal (same identity and claims, a later `exp`) while every patch reached the socket: its values are
         // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
+        // A subscription that did read a field of the token is the exception (`renewed`).
         const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(att.sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
         att = { ...prevAtt, identity, ...(msg.token !== null ? { token: msg.token } : {}) };
         if (!this.saveAttachment(ws, att)) {
@@ -7405,6 +7564,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (renewal) {
           // Dormant subscriptions stay dormant: their values are as current as the live ones'.
           this.stats.authRenewals++;
+          this.renewed(ws, prevAtt);
           return;
         }
         // Its channels are authorized again under the new identity (feature "ephemeral").
@@ -7421,6 +7581,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const { entry, gate } = this.bind(att.sid, sub.qid, old?.fn ?? "", old?.args ?? {}, identity);
           this.sendSnap(ws, att, sub.qid, entry, gate);
         }
+        this.markTokenSids();
         return;
       }
     }
@@ -7439,6 +7600,39 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.putAttachment(ws, { sid: att.sid, identity: null, clientId: att.clientId, hello: false });
     this.closeNow(ws, 4401, "ember: sign in again");
     this.dropSocket(att.sid);
+  }
+
+  /**
+   * After a renewal: only the subscriptions that read a field of the token before (or whose check did) belong to that
+   * token. They run again under the new one, and those that changed are sent. The dormant ones of a socket that has any
+   * (`tok`) run first: which they are is not known after a wake.
+   */
+  private renewed(ws: WebSocket, prev: Attachment): void {
+    const { sid, identity } = this.attachmentOf(ws);
+    const cold = new Set<string>();
+    // One token has a field that the other lacks: a function may have seen its name (`callerId`).
+    const other = callerId(prev.identity) !== callerId(identity);
+    if (prev.tok || other) {
+      for (const d of this.dormant.values()) if (d.sid === sid) cold.add(qidKey(d.qid));
+      this.warmDormant(Infinity, sid);
+    }
+    for (const sub of [...(this.subs.get(sid)?.values() ?? [])]) {
+      let entry = this.queries.get(sub.key);
+      if (!entry) continue; // dormant
+      let gate = sub.gate ? this.gates.get(sub.gate) : undefined;
+      if (cold.has(sub.qk)) {
+        // Run under the new token just now: what the client holds may be of the one before.
+        if (other || byToken(entry.who) || (gate && byToken(gate.who))) this.sendSnap(ws, this.attachmentOf(ws), sub.qid, entry, gate);
+        continue;
+      }
+      if (reads(entry.who, identity) && (!gate || reads(gate.who, identity))) continue;
+      const held = [entry.json, stringify(gate?.error ?? null)];
+      const { fn, args } = entry;
+      this.detach(sid, sub.qid);
+      ({ entry, gate } = this.bind(sid, sub.qid, fn, args, identity));
+      if (entry.json !== held[0] || stringify(gate?.error ?? null) !== held[1]) this.sendSnap(ws, this.attachmentOf(ws), sub.qid, entry, gate);
+    }
+    this.markTokenSids();
   }
 
   /**
@@ -7510,14 +7704,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     const valueField = entry.value === undefined ? "" : `,"value":${entry.json}`;
     if (att.ident) {
-      this.send(ws, `{"t":"snap","qid":${stringify(qid)},"version":${this.version}${valueField},"ik":${stringify(identTag(att.identity))}}`);
+      this.send(ws, `{"t":"snap","qid":${stringify(qid)},"version":${this.version}${valueField},"ik":${stringify(identTag(att.identity, entry.who))}}`);
       return;
     }
     if (att.clientId) {
       this.subIdent = true;
       this.driver.exec(
         "INSERT INTO _ember_sub_ident(client_id, qid, identity, at) VALUES (?, ?, ?, ?) ON CONFLICT(client_id, qid) DO UPDATE SET identity = excluded.identity, at = excluded.at",
-        att.clientId, qidKey(qid), identityKey(att.identity), Date.now(),
+        att.clientId, qidKey(qid), identTag(att.identity, entry.who), Date.now(),
       );
     }
     this.send(ws, `{"t":"snap","qid":${stringify(qid)},"version":${this.version}${valueField}}`);
@@ -7622,6 +7816,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     // A failing query stays subscribed (errored) and is re-run after matching commits or on re-sub.
     const { entry, gate } = this.bind(att.sid, msg.qid, msg.fn, msg.args, att.identity);
+    if (this.tokenSids.size) {
+      this.markTokenSids();
+      if (this.cut.has(ws)) return;
+      att = this.attachmentOf(ws);
+    }
     att = this.persistSub(ws, att, qidKey(msg.qid), msg.fn, stringify(msg.args));
     if (!gate?.error && !entry.error && msg.resume && entry.readSet && this.resumeUnchanged(msg.resume, att, msg.qid, entry)) {
       this.send(ws, { t: "snap", qid: msg.qid, version: this.version, unchanged: true });
@@ -7642,11 +7841,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!this.resumable(readSet, resume.version, entry)) return false;
     if (att.ident) {
       // The tag of the snapshot the client holds (echoed): same identity as this socket's, or a full snap.
-      if (resume.ik !== identTag(att.identity)) return false;
+      if (resume.ik !== identTag(att.identity, entry.who)) return false;
     } else {
       if (!att.clientId) return false;
       const owner = this.driver.exec("SELECT identity FROM _ember_sub_ident WHERE client_id = ? AND qid = ?", att.clientId, qidKey(qid)).rows[0];
-      if (!owner || owner.identity !== identityKey(att.identity)) return false;
+      if (!owner || owner.identity !== identTag(att.identity, entry.who)) return false;
     }
     if (resume.version === this.version) return true;
     // A reconnect storm (after a deploy) resumes the same few queries from the same few versions: the answer for
@@ -7818,11 +8017,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const ctx: AuthCtx = callerCtx(identity, internal && opts.system === true);
       const cached = this.cachedValue(fn, args, ctx);
       // A client query whose subscription follows (`httpFirst`): its run is kept for that `sub` (`takePrefetched`).
-      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx) : this.engine.runQuery(fn, args, ctx));
+      const track: IdentityTrack = { read: false };
+      const r = cached ?? (opts.warm === true && !internal ? this.prefetchRun(fn, args, ctx, track) : this.engine.runQuery(fn, args, ctx, { identity: track }));
+      if (!cached) readWhole(r.value, track);
       if ("usage" in r) usage = r.usage;
       this.limitAdvice(fn, usage);
       const value = r.value;
-      const at = { version: this.version, epoch: this.epoch, ik: identTag(identity) };
+      const at = { version: this.version, epoch: this.epoch, ik: identTag(identity, cached ? cached.entry.who : whoOf(identity, { identityRead: true, tokenRead: track.token === true })) };
       // The caller's value (same epoch and identity) is still current: nothing it read changed since its version.
       const rs = opts.resume;
       if (rs && r.readSet && rs.epoch === this.epoch && rs.ik === at.ik && rs.version <= this.version && this.resumable(r.readSet, rs.version, cached?.entry)) {
@@ -8167,7 +8368,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       stats: { ...this.stats, ...this.alarmStats, guardReopened: this.driver.guard.reopened, alarmDueReads, batchSizes: [...this.stats.batchSizes] },
       subs,
       queries: this.queries.size,
-      shared: [...this.queries.values()].filter((e) => e.shared).length,
+      shared: [...this.queries.values()].filter((e) => e.who === "*").length,
       gates: this.gates.size,
       dormant: this.dormant.size,
       // Jobs still to run, and failed ones (finished ones stay for `ctx.scheduler.get`: counted in `finishedJobs`).
