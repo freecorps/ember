@@ -37,6 +37,11 @@ export interface ReplicaTableSpec {
   name: string;
   /** Who writes it (`"auth"`): the key of the shard's high-water mark. */
   source: string;
+  /**
+   * The kind of the shards the source fills (`"org"`). Every shard has the table, so `ctx.auth.user()` tells by it a
+   * copy that never comes from one not here yet. Not in the manifest: it changes no schema version.
+   */
+  shardKind?: string | undefined;
   /** Type of the source id (`id` field). */
   idType: "string" | "number";
   /** Replicated fields (never the source's hidden ones), without `id`. */
@@ -119,7 +124,8 @@ export function withReplicas<S extends SchemaDefinition<GenericTables, GenericSh
   const hash = manifestHash(body);
   const manifest: SchemaManifest = Object.freeze({ version: hash, hash, ...body });
   const out = Object.create(Object.getPrototypeOf(schema) as object) as S;
-  Object.assign(out, schema, { manifest });
+  const replicaKinds = Object.fromEntries(specs.flatMap((s) => (s.shardKind === undefined ? [] : [[s.name, s.shardKind]])));
+  Object.assign(out, schema, { manifest, replicaKinds });
   return out;
 }
 

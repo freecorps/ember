@@ -20,6 +20,7 @@ import {
   getFunctionName,
   type AnyFunctionReference,
   type AnyRegisteredFunction,
+  type DatabaseReader,
   type FunctionType,
   type InsertOptions,
   type PrivateSqlCtx,
@@ -48,10 +49,10 @@ import {
   type PlanOptions,
 } from "./migrate.ts";
 import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
-import type { PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
+import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
-import type { AuthCtx, Doc, FilterExpr, Job, ReadSet, RowChange } from "./types.ts";
+import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from "./types.ts";
 import { checkAccess, resolveReference, scopesOf, type ComponentScopes, type Scope } from "./components.ts";
 import { deterministicSection } from "./env.ts";
 import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
@@ -66,11 +67,14 @@ import {
   type ScheduledReader,
   type SchedulerReader,
 } from "./scheduled.ts";
-import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_INSERT, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
+import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
 import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMAND_PENDING_SQL, AUTH_COMMANDS_DDL, authCommandContent, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
+
+/** The copied table `ctx.auth.user()` reads. */
+const AUTH_USER_TABLE = "auth:user";
 
 export interface CreateEngineOptions {
   schema: SchemaDefinition<any, any>;
@@ -668,6 +672,7 @@ const MAYBE_LOSSY = /[\u0000\ufffd]/;
 
 class EngineImpl implements Engine {
   readonly manifest: SchemaManifest;
+  private readonly replicaKinds: Readonly<Record<string, string>>;
   private readonly privateSql: PrivateSql | undefined;
   private readonly kinds: ReadonlyMap<string, IndexKind>;
   private readonly driver: SqlDriver;
@@ -736,6 +741,7 @@ class EngineImpl implements Engine {
 
   constructor(o: CreateEngineOptions) {
     this.manifest = o.schema.manifest;
+    this.replicaKinds = o.schema.replicaKinds ?? {};
     this.privateSql = o.schema.privateSql;
     this.kinds = o.schema.indexKinds;
     this.driver = o.driver;
@@ -1216,7 +1222,7 @@ class EngineImpl implements Engine {
       },
       /**
        * How far this shard's copy of a `.replicated()` (or replica) table is. Reactive through the table's rows: a
-       * query re-runs when a delivery changes them (a delivery that changes no row does not move it).
+       * query re-runs when a delivery changes them, or completes the copy (the runtime's `replicasReady`).
        */
       replicaStatus: (logical: string): ReplicaStatus => {
         alive(tx);
@@ -1855,8 +1861,27 @@ class EngineImpl implements Engine {
     };
   }
 
-  private authOf(ctx: AuthCtx | undefined, track?: { read: boolean }) {
-    return authApi(ctx?.identity ?? null, track);
+  private authOf(ctx: AuthCtx | undefined, scope: Scope, db: Record<string, unknown>, track?: { read: boolean }) {
+    return authApi(ctx?.identity ?? null, track, (identity) => this.signedInUser(identity, scope, db as unknown as DatabaseReader<AnyDataModel>));
+  }
+
+  /** `ctx.auth.user()`: the caller's row in this shard's copy of `auth:user` (read through `db`, so it is reactive). */
+  private signedInUser(identity: Identity, scope: Scope, db: DatabaseReader<AnyDataModel>): Doc | null {
+    if (scope.path.length) throw new EmberError("InvalidFunction", "ctx.auth.user() is for the app's own functions: a component takes the user as an argument");
+    const table = scope.tables.has(AUTH_USER_TABLE) ? this.table(AUTH_USER_TABLE).manifest : undefined;
+    if (!table?.replica) {
+      throw new EmberError("InvalidFunction", "ctx.auth.user() reads this shard's copy of Better Auth's users, and this app copies none: set ember.replicate.organization in ember/auth.config.ts, or use the claims of ctx.auth.getUserIdentity()");
+    }
+    const id = table.document.fields.id?.shape.kind === "number" ? Number(identity.subject) : identity.subject;
+    const user = db.query(AUTH_USER_TABLE).withIndex(REPLICA_ID_INDEX, (q) => q.eq("id", id)).first() as Doc | null;
+    if (user || db.replicaStatus(AUTH_USER_TABLE).state === "ready") return user;
+    // No row, and no complete copy: "not a member" and "not here yet" would look the same.
+    const me = this.shardName();
+    const kind = this.replicaKinds[AUTH_USER_TABLE];
+    if (me === undefined || me === null || me === REPLICATED_SOURCE || (kind !== undefined && shardKindOf(me) !== kind)) {
+      throw new EmberError("WrongShard", `ctx.auth.user() reads the copy of Better Auth's users that an organization's shard has, and ${me ?? "this shard"} has none: run the function there (shard: { ${kind ?? "org"}: fromAuth("org") }), or use ctx.auth.getUserIdentity()`);
+    }
+    throw new EmberError("Unavailable", `ctx.auth.user(): the copy of Better Auth's users has not reached ${me} yet (only an organization's shard gets one): try again`);
   }
 
   // ------------------------------------------------------------------------------------------ functions
@@ -1922,7 +1947,7 @@ class EngineImpl implements Engine {
       return this.nestedQuery(target.name, target.fn, a ?? {}, st, memo);
     };
     const scheduler = this.schedulerReader(st.tx, st.touched);
-    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
+    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
@@ -2222,9 +2247,10 @@ class EngineImpl implements Engine {
       st.files.touched = true;
       return st.tx.exec(sql, ...params);
     };
+    const db = this.mutationDb(scope, st, applier, filesExec, inTrigger);
     const c: Record<string, unknown> = {
-      db: this.mutationDb(scope, st, applier, filesExec, inTrigger),
-      auth: this.authOf(st.auth),
+      db,
+      auth: this.authOf(st.auth, scope, db),
       now: st.now,
       random: st.random,
       scheduler: this.mutationScheduler(scope, st),
