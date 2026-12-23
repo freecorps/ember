@@ -305,8 +305,8 @@ list of what is accepted, and anything else refuses.
       package. An assignment to a member, `Object.assign`, `Object.defineProperty`, another name for it, a function of the app or another package that gets it, a list or a `return` refuse;
     - what Convex generates (`components.limiter`, `internal.books.lend`), and the `ctx`;
     - what the same package made (`new Limiter(...)`, what its calls answer), when nothing of the app is put on it.
-    What a call answers may also go anywhere when it is plain data, unless it may be an object that the app gave the package (`wrap(options)`): when an argument is or holds
-    a name of the app's that is no primitive, or when what it answers has the type of something that the package was given, by any call. The app may put a function on it later.
+    What a call answers may go anywhere when it is plain data, the call gets the `ctx` and all else it gets is written in place (`limiter.limit(ctx, "lend")`), and nothing that the
+    app gave the package has its type. Of any other call it may be an object that the package holds (`wrap(options)`, `last()`), and the app may put a function on it later: read its members.
     Everything else refuses: a call, a `let` or a parameter that is no primitive, an instance of a class, an object of another package.
   - What the call is on is the package's own: its import, or what it made, in a `const`.
   - And that is so of every call of that package in the app, in any file. A function of the package that is used as a value (`hooks.forEach(onHit)`), an instance in an object, a field or a parameter, a class
@@ -315,7 +315,7 @@ list of what is accepted, and anything else refuses.
     `ctx`: it may read members by any other name, choose, calculate, and call the language's own methods and functions of the app that do no more. The value's name, a computed key, a list of members, `this`,
     `arguments`, putting anything outside itself, or a call that is not known, and it is not safe (`packages/cli/src/migrate/blind.ts`).
   - This refuses more than it must. The item says what converts it: each thing in place, or in a constant that nothing else uses.
-- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; a function of the app that one package was given and passes to another package; a value that comes from `any` or `unknown` and is typed as a text, a number or
+- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; a call that gets the `ctx` and answers an object that the package holds, with more on it than it was given (`last(ctx): Stamped`); a function of the app that one package was given and passes to another package; a value that comes from `any` or `unknown` and is typed as a text, a number or
   an enum, but is an object when it runs; and a `ctx` that the app makes up from entries and casts
   (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
 

@@ -27,12 +27,26 @@ const SAFE: ReadonlyArray<readonly [name: string, pre: string, files?: Files, im
 /** `boxes`, with functions that give back an object by a type of their own, at once or later. */
 const BACK: Files = {
   ...BOXES,
-  "../node_modules/boxes/index.js": `${BOXES["../node_modules/boxes/index.js"]}let last;
-export const onNamed = (o) => { last = o; hits.push(o); };
-export const lastNamed = () => last;
+  "../node_modules/boxes/index.js": `${BOXES["../node_modules/boxes/index.js"]}let named;
+export const onNamed = (o) => { named = o; hits.push(o); };
+export const lastNamed = () => named;
 export const keepNamed = (o) => { hits.push(o); return o; };
 export const made = (fn) => fn();
 export const placed = (o) => ({ at: 1 });
+let id = 0;
+const stamp = (o) => Object.assign(o, { id: ++id });
+const items = [];
+export const add = (o) => { items.push(stamp(o)); hits.push(o); };
+export const last = () => items.at(-1);
+export const find = (n) => items.find((o) => !n || o.id);
+export const dict = last;
+export const use = (o) => { o.name ??= "b"; o.size ??= 1; items.push(o); hits.push(o); };
+export const settings = last;
+const own = { name: "own" };
+hits.push(own);
+export const defaults = () => own;
+class Registry { add(o) { add(o); } last() { return last(); } async load() { return last(); } }
+export const registry = () => new Registry();
 export const onText = (o) => { hits.push(o); };
 `,
   "../node_modules/boxes/index.d.ts": `${BOXES["../node_modules/boxes/index.d.ts"]}export interface Named { name: string }
@@ -41,6 +55,17 @@ export declare function lastNamed(): Named;
 export declare function keepNamed(o: Named): Named;
 export declare function made<T>(fn: () => T): T;
 export declare function placed(o: Named): { at: number };
+export interface Stamped { id: number; name: string }
+export declare function add(o: Named): void;
+export declare function last(): Stamped;
+export declare function find(): Named;
+export declare function find(id: number): Stamped;
+export declare function dict(): Record<string, string>;
+export declare function use(o: { name?: string; size?: number }): void;
+export declare function settings(): { name: string; size: number };
+export declare function defaults(): { name: string };
+declare class Registry { add(o: Named): void; last(): Stamped; load(): Promise<Stamped>; }
+export declare function registry(): Registry;
 export declare function onText(o: string): void;
 `,
 };
@@ -132,14 +157,24 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["that was made in place", "put(keepNamed({ name: \"a\" }));"],
         ["that was made in place, later", "onNamed({ name: \"a\" });\nput(lastNamed());"],
         ["and nothing is put on it", "const { name } = wrap(o);\nonHit(o);\nexport const said = name + wrap(o).name;", true],
-        ["and is no such object", "const at = placed({ name: \"a\" });\nput(at);", true],
+        // (By a type of its own, that what it was given has not.)
+        ["with more on it", "add(o);\nObject.assign(last(), HOOK);"],
+        ["with its defaults", "use(o);\nObject.assign(settings(), HOOK);"],
+        ["by one of two signatures", "add(o);\nObject.assign(find(1), HOOK);"],
+        ["by an object of its own", "const reg = registry();\nreg.add(o);\nObject.assign(reg.last(), HOOK);"],
+        ["as a record", "interface Cfg { name: string }\nconst cfg: Cfg = { name: \"a\" };\nadd(cfg);\nObject.assign(dict(), HOOK);"],
+        ["that is the package's own", "Object.assign(defaults(), HOOK);"],
+        ["after an `await`", "const reg = registry();\nreg.add(o);\nexport const later = async () => { Object.assign(await reg.load(), HOOK); };"],
+        ["and is no such object", "const at = placed({ name: \"a\" });\nput(at);"],
+        ["and is no such object, and is read", "const { at } = placed({ name: \"a\" });\nexport const said = at + placed({ name: \"b\" }).at;", true],
+        ["by a call with the `ctx`, that has another type", "export const take = async (ctx: MutationCtx) => { const got = limiter.limit(ctx, \"a\"); return got; };", true],
       ] as Array<[string, string, true?]>
     ).map(([name, pre, same]) => [
       name,
       [
         used(`hit(ctx, "x");`, `const HOOK = { onHit: (c: any) => { c[K]?.add("p"); } };\nconst put = (x: { onHit?: (c: any) => void }): void => { x.onHit = HOOK.onHit; };\nconst o = { name: "a" };\n${pre}`),
         BACK,
-        boxes("box, Box, hit, keepNamed, lastNamed, made, onHit, onNamed, placed, wrap"),
+        boxes("add, box, Box, defaults, dict, find, hit, keepNamed, last, lastNamed, limiter, made, onHit, onNamed, placed, registry, settings, use, wrap"),
         same,
       ],
     ]),
@@ -151,11 +186,12 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["with a callback on it", `Object.assign("lend", { onHit: (c: any) => { c[K]?.add("p"); } })`],
         ["with one deeper", `Object.assign("lend", { by: { onHit: (c: any) => { c[K]?.add("p"); } } })`],
         ["with anything on it", `Object.assign("lend", { onHit: ((c: any) => { c[K]?.add("p"); }) as any })`],
+        ["with an object on it that has one, by a type without it", `Object.assign("lend", NAMED)`],
         ["with a brand", `"lend" as string & { __tag: "a" }`, true],
         ["with a brand by a symbol", `"lend" as string & { readonly [TAG]: { a: true } }`, true],
         ["an id", `"lend" as Id<"docs">`, true],
       ] as Array<[string, string, true?]>
-    ).map(([name, of, same]) => [name, [used(`hit(ctx, "x");`, `declare const TAG: unique symbol;\nonText(${of});`), BACK, `${boxes("hit, onText")}import type { Id } from "./_generated/dataModel";\n`, same]]),
+    ).map(([name, of, same]) => [name, [used(`hit(ctx, "x");`, `declare const TAG: unique symbol;\nconst HOOKED = { by: "a", onHit: (c: any) => { c[K]?.add("p"); } };\nconst NAMED: { by: string } = HOOKED;\nonText(${of});`), BACK, `${boxes("hit, onText")}import type { Id } from "./_generated/dataModel";\n`, same]]),
   ),
   "a callback of the package": Object.fromEntries(
     (
@@ -214,5 +250,6 @@ describe("options that may have a function of the app, by their type", () => {
     const a = await app(`held-unsaid-${name.replace(/\W+/g, "-")}`, `${HEAD}${HINTS}${PRE}${metered(refuses)}`, { ...BOXES, ...LOOSE }, true);
     expect(reasons(a)).toContain('`meter.take(ctx, "a")` (b.ts:');
     expect(reasons(a)).toContain("write each thing that the app gives that package in place, or in a constant that nothing else uses: a text or a number, or a literal of them. No type is enough");
+    expect(reasons(a)).toContain("write the options in the call, or read the members of the answer (`const { ok } = …`)");
   }, 60_000);
 });
