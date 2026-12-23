@@ -526,9 +526,10 @@ export class GidxSource {
         }
         end = Number(r.__rowid);
         const key = gidxKey(i.fields, decodeRow(i.layout, r));
+        // A row of another bucket counts, too: its key was read and hashed.
+        bytes += key?.length ?? 0;
         const b = key && gidxBucketOf(i.id, key, this.o.buckets);
         if (b === null || (job.b !== null && job.b !== b)) continue;
-        bytes += key!.length;
         const k = laneKey(i.id, b);
         const pairs = lanes.get(k);
         if (pairs) pairs.push({ key: key!, id: r._id as string });

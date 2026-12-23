@@ -154,6 +154,21 @@ describe("from a commit to the bucket", () => {
     }
   });
 
+  test("a resend of one bucket ends its page at 1 MiB of keys read, those of other buckets included", () => {
+    const w = open(2, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    const keys = Array.from({ length: 200 }, (_, i) => `${i}`.padEnd(200_000, "x"));
+    const other = keys.filter((k) => gidxBucketOf(BY_K, gidxKeyOf([k]), 2) === 1).slice(0, 15);
+    const mine = ["a", "b", "c", "d", "e", "f"].find((k) => gidxBucketOf(BY_K, gidxKeyOf([k]), 2) === 0)!;
+    s.insert(...other.map((k) => ({ k, n: null })), { k: mine, n: null });
+    w.drain();
+    s.driver.exec("UPDATE _ember_gidx_lanes SET owed = 1 WHERE index_id = ? AND b = 0", BY_K);
+    // 15 keys of the other bucket are 3 MB: two pages without a pair, and the third has the only one.
+    expect(World.until(() => s.source.resend())).toBe(3);
+    w.drain();
+    for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
+  });
+
   test("`work` ends at its limit, those to be opened first, and leaves out what is in flight", () => {
     const w = open(16, 1);
     const [s] = w.shards as [World["shards"][0]];
