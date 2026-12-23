@@ -43,7 +43,7 @@ const schema = defineSchema({
       stepCount: v.number(),
       result: v.optional(v.any()),
       error: v.optional(v.string()),
-      /** Job of the pending action/sleep/timeout (cancelled by `cancel`). */
+      /** Job of the pending action/sleep/timeout (cancelled by `cancel`), or the `lib:runAction` that drives on inline (`driving`). */
       pendingJob: v.optional(v.string()),
       onComplete: v.optional(v.string()),
       context: v.optional(v.any()),
@@ -55,8 +55,6 @@ const schema = defineSchema({
        * when a step schedules a job again. Absent in rows from older versions (= no inline run).
        */
       driving: v.optional(v.number()),
-      /** The action step whose `lib:runAction` job is that inline run (absent: a `lib:drive` job is). */
-      drivingStep: v.optional(v.number()),
       /**
        * First index of the current batch of parallel steps (`Promise.all`), when it has more than one step: the batch
        * is `[batchStart, stepCount)`. Absent: the current step is the one at `stepCount - 1`.
@@ -197,13 +195,10 @@ const backoff = (r: RetryPolicy | undefined, attempts: number) => (r?.initialBac
 
 const drive = (ctx: Ctx, id: WId, index: number) => ctx.scheduler.runAfter(0, "lib:drive", { id, index });
 
-/** No run continues inline any more. */
-const NOT_DRIVING = { driving: undefined, drivingStep: undefined };
-
 /** Finishes a workflow: status, result, and onComplete in this transaction or, with `later`, in a job of its own. */
 function finish(ctx: Ctx, w: any, end: { status: "completed" | "failed" | "canceled"; result?: unknown; error?: string }, later = false) {
   const patch: Record<string, unknown> = { status: end.status, finishedAt: ctx.now, pendingJob: undefined };
-  if (w.driving !== undefined) Object.assign(patch, NOT_DRIVING);
+  if (w.driving !== undefined) patch.driving = undefined;
   if (w.batchStart !== undefined) Object.assign(patch, { batchStart: undefined, batchPending: undefined });
   if (end.result !== undefined) patch.result = end.result;
   if (end.error !== undefined) patch.error = end.error;
@@ -260,9 +255,10 @@ const entryOf = (s: StepRow): JournalEntry => ({ index: s.index, kind: s.kind, n
  * Records the steps of a batch (one step, or the parallel steps of a `steps` outcome) from index `index` and executes
  * them: one insert per step (already settled when it ran here) and one patch for the workflow. Returns the journal
  * entries when every step finished in this transaction and `inline` (the index of the drive job running inline) is
- * given: the caller replays on with them, and no `lib:drive` job is scheduled. `step`: the action step whose job runs it.
+ * given: the caller replays on with them, and no `lib:drive` job is scheduled. `runAction`: the job of the action step
+ * whose run it is (none: a drive job's).
  */
-function execute(ctx: Ctx, w: WRow, index: number, reqs: StepRequest[], inline: number | undefined, step: number | undefined): JournalEntry[] | null {
+function execute(ctx: Ctx, w: WRow, index: number, reqs: StepRequest[], inline: number | undefined, runAction: string | undefined): JournalEntry[] | null {
   const parallel = reqs.length > 1;
   const end = index + reqs.length;
   const entries: JournalEntry[] = [];
@@ -324,13 +320,13 @@ function execute(ctx: Ctx, w: WRow, index: number, reqs: StepRequest[], inline: 
   });
   const continues = running === 0 && inline !== undefined;
   const patch: Record<string, unknown> = { stepCount: end };
+  // The job that already drives inline keeps its name there; else it is the previous step's job, already run.
   if (single !== undefined) patch.pendingJob = single;
-  else if (w.pendingJob !== undefined) patch.pendingJob = undefined; // the previous step's job, already run
+  else if (!continues || w.driving !== inline) patch.pendingJob = continues ? runAction : undefined;
   if (parallel) Object.assign(patch, { batchStart: index, batchPending: running });
   else if (w.batchStart !== undefined) Object.assign(patch, { batchStart: undefined, batchPending: undefined });
-  if (continues) {
-    if (w.driving !== inline) Object.assign(patch, { driving: inline, drivingStep: step });
-  } else if (w.driving !== undefined) Object.assign(patch, NOT_DRIVING);
+  if (continues) patch.driving = inline;
+  else if (w.driving !== undefined) patch.driving = undefined;
   ctx.db.patch(w._id, patch);
   if (running > 0) return null;
   if (continues) return entries;
@@ -358,9 +354,9 @@ function deleteJournal(ctx: Ctx, wf: WId) {
 
 /**
  * Applies the driver's outcome for step `index` (= `w.stepCount`, fenced by the caller): finish, or record and
- * execute the requested step (see `execute` for `inline`, `step` and the returned entry).
+ * execute the requested step (see `execute` for `inline`, `runAction` and the returned entry).
  */
-function advanceTo(ctx: Ctx, w: WRow, index: number, o: Outcome, inline: number | undefined, step?: number): JournalEntry[] | null {
+function advanceTo(ctx: Ctx, w: WRow, index: number, o: Outcome, inline: number | undefined, runAction?: string): JournalEntry[] | null {
   if (o.type === "done") return (finish(ctx, w, { status: "completed", result: o.result ?? null }), null);
   if (o.type === "failed") return (finish(ctx, w, { status: "failed", error: o.error }), null);
   // A replay() driver always asks for step `index` (= the journal length, fenced by the caller). Anything else
@@ -372,7 +368,7 @@ function advanceTo(ctx: Ctx, w: WRow, index: number, o: Outcome, inline: number 
     return null;
   }
   if (index + reqs.length > w.maxSteps) return (finish(ctx, w, { status: "failed", error: `workflow exceeded ${w.maxSteps} steps` }), null);
-  return execute(ctx, w, index, reqs, inline, step);
+  return execute(ctx, w, index, reqs, inline, runAction);
 }
 
 type Loaded = { status: string; driver: string; args: unknown; stepCount: number; journal: JournalEntry[]; driving?: number };
@@ -436,15 +432,15 @@ async function driveLoaded(ctx: ActCtx, id: WId, w: Loaded, index: number): Prom
  * What a runAction job needs, in one read: the action step to run (`step`; `final` when this attempt is the last one)
  * and the run (driver, args, journal) to replay once its result is final. `resume`: the step is settled and an inline
  * run continuing after it (`driving` = the end of its batch) did not finish (a retry of the job after a crash).
- * `attempts`: those recorded so far. `again`: an earlier run of this very job failed or was lost.
+ * `attempts`: those recorded so far (a shard that a deploy has not reached yet does not say). `again`: an earlier run of this very job failed or was lost.
  */
-type ActionStep = { step: { fn: string; args: unknown; name: string; final: boolean; attempts: number; again: boolean }; run: Loaded } | { resume: number; run: Loaded };
+type ActionStep = { step: { fn: string; args: unknown; name: string; final: boolean; attempts?: number; again: boolean }; run: Loaded } | { resume: number; run: Loaded };
 
 /** The job that pending step `s` waits for. */
 const jobOf = (w: WRow, s: { job?: string }) => (w.batchStart === undefined ? w.pendingJob : s.job);
 
 /** Records an action step's result and nothing after it. A call that fails is looked into (`recordAgain`). */
-async function recordAlone(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number): Promise<void> {
+async function recordAlone(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number | undefined): Promise<void> {
   try {
     await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), { id, index, result });
   } catch {
@@ -452,12 +448,14 @@ async function recordAlone(ctx: ActCtx, id: WId, index: number, result: StepResu
   }
 }
 
-/** `actionDone` failed for attempt `attempts` + 1 of a step: what it left. The result is recorded alone if it did not commit. */
-async function recordAgain(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number): Promise<void> {
+/** `actionDone` failed for an attempt of a step that had `attempts` before it: what it left. The result is recorded alone if it did not commit. */
+async function recordAgain(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number | undefined): Promise<void> {
   const now = (await ctx.runQuery(unsafeRef<"query">("lib:actionStep"), { id, index })) as ActionStep | null;
   if (!now) return; // it committed, only its answer was lost, and nothing is left for this job
   if ("resume" in now) return driveLoaded(ctx, id, now.run, now.resume);
-  if (now.step.attempts !== attempts) return; // the failure was counted: the next attempt has a job of its own
+  // The failure was counted: the next attempt has a job of its own. Counted twice, when the shard cannot tell, is better
+  // than a step that nothing settles.
+  if (attempts !== undefined && now.step.attempts !== undefined && now.step.attempts !== attempts) return;
   await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), { id, index, result });
 }
 
@@ -758,7 +756,7 @@ export const functions = {
         // The outcome was replayed with this very result (`final` only grows with attempts, so the action side's
         // final attempt is final here too). The step row and the next ones are written in this transaction.
         ctx.db.patch(s._id, settled(ctx, r, { attempts }));
-        return advanceTo(ctx, w, w.stepCount, outcome as Outcome, inline, index);
+        return advanceTo(ctx, w, w.stepCount, outcome as Outcome, inline, jobOf(w, s));
       },
     }),
 
@@ -781,8 +779,10 @@ export const functions = {
           return;
         }
         // The drive that was to continue the workflow, or the action's job doing so after its step: nothing else will. A
-        // sibling of the batch, or a drive, may be the one that does: then this job's end changes nothing.
-        if (fn === "lib:drive" ? w.driving === index || w.stepCount === index : fn === "lib:runAction" && w.drivingStep === index) finish(ctx, w, { status: "failed", error }, true);
+        // sibling of the batch, or a drive, may be the one that does: then this job's end changes nothing. A drive names
+        // the step count or `driving` until the workflow waits for a step's job or event (which clears `driving`), and
+        // from then on that one drives: a drive that names neither left nothing behind.
+        if (fn === "lib:drive" ? w.driving === index || w.stepCount === index : fn === "lib:runAction" && w.driving !== undefined && w.pendingJob === jobId) finish(ctx, w, { status: "failed", error }, true);
       },
     }),
 

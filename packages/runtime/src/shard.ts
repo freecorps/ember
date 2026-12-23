@@ -143,7 +143,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
-import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
+import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -5553,9 +5553,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     try {
       r = write(values(text));
     } catch (e) {
-      // Arguments so close to a row's size that their error does not fit: the failure commits without it.
+      // Arguments so close to a row's size that their error does not fit: the failure commits without it. Of a kill, a
+      // mark stays: the next one asks for it.
       console.error(`ember: ${this.shardName ?? "?"}: the error of job ${String(job.job_id)} (${String(job.fn)}) is not kept (${(e as Error).message}): ${text.slice(0, 500)}`);
-      r = write(values(null));
+      r = write(values(error === JOB_KILLED ? KILLED_NO_ROOM : null));
     }
     if (dispatchedAt === undefined || r.rows.length) {
       this.jobChanged(job.job_id as string | null);
@@ -5568,8 +5569,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * The component a failed job belongs to is told, in the transaction that failed it (`defineComponent({ jobFailed })`,
-   * #549). A notice that cannot be written (arguments that do not parse, a row over SQLite's limit) goes without them:
-   * the job's failure commits all the same, or the job would come back for ever.
+   * #549). A notice that cannot be written, whatever the cause (arguments that do not parse, a row over SQLite's limit),
+   * goes without them: the job's failure commits all the same, or the job would come back for ever.
    */
   private tellJobFailed(row: number, error: string): void {
     if (!this.cfg.jobFailed?.size) return;

@@ -85,7 +85,8 @@ export const progress = query({ args: { id: v.string() }, handler: (ctx, { id })
   that no longer matches the code fails with `NonDeterminism`.
 - When the scheduler gives up on a job of the workflow (its attempts used up by errors, or by kills when the code always
   exceeds a CPU or memory limit): an action step has failed one attempt, a sleep or an event step fails, and a job that
-  was replaying the handler ends the workflow as `failed`. An `onComplete` that always exceeds a limit ends its workflow
+  was replaying the handler ends the workflow as `failed`. (One that had already started the next step changes nothing:
+  that step carries the workflow on.) An `onComplete` that always exceeds a limit ends its workflow
   this way too, and only `onComplete`'s own job fails after that. An action step that succeeded stays done, whatever the
   code after it does.
 - The workflow lives in the caller's shard; throughput is that shard's.

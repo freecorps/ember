@@ -543,6 +543,47 @@ describe("workpool: crashes", () => {
     expect(keyed()).not.toBe(id);
   });
 
+  // Its `lib:onComplete` job is canceled, its notice comes without arguments, or its row is gone: no one deletes the item then.
+  const lost: Record<string, (h: ReturnType<typeof setup>["h"], id: string) => void> = {
+    "was canceled": (h, id) => h.setJob(id, { kind: "canceled" }),
+    "failed, told without its arguments": (h, id) => {
+      h.setJob(id, { kind: "failed", error: "x" });
+      h.mutate("@aiPool/lib:jobFailed", { jobId: id, fn: "lib:onComplete", args: null, error: "x" });
+    },
+    "is gone": (h, id) => h.setJob(id, null),
+  };
+  for (const [how, lose] of Object.entries(lost)) {
+    test(`with retentionMs 0, an item whose deferred onComplete's job ${how}: its key is free again, and the tick deletes it`, async () => {
+      const { h, enqueue, status, stats } = setup();
+      const ticks = () => jobsOf(h, "lib:tick").filter((j) => j.state.kind === "pending");
+      const keyed = () => enqueue({ labels: ["a"], poolOptions: { retentionMs: 0 }, item: { key: "k" } })[0]!;
+      const failed = () => {
+        const id = keyed();
+        giveUp(h, jobsOf(h, "lib:run").at(-1)!.job.id);
+        const callback = jobsOf(h, "lib:onComplete").at(-1)!.job.id;
+        // Started, so that the harness does not run it.
+        h.setJob(callback, { kind: "inProgress" });
+        return { id, callback };
+      };
+      const a = failed();
+      lose(h, a.callback);
+      const b = failed();
+      expect(b.id).not.toBe(a.id);
+      expect(status(a.id)).toBeNull();
+      // While its job runs the item stays, and so does a tick.
+      h.advance(1000);
+      await h.runDue();
+      expect(status(b.id)).toMatchObject({ state: "finished" });
+      expect(ticks()).toHaveLength(1);
+      lose(h, b.callback);
+      h.advance(1000);
+      await h.runDue();
+      expect(status(b.id)).toBeNull();
+      expect(ticks()).toEqual([]);
+      expect(stats()).toMatchObject({ running: 0, pending: 0, finished: { failed: 0 } });
+    });
+  }
+
   test("jobFailed: a tick that failed is scheduled again", async () => {
     const { h, enqueue } = setup();
     enqueue({ labels: ["a"] });

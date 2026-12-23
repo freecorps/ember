@@ -77,7 +77,7 @@ const schema = defineSchema({
       onComplete: v.optional(v.string()),
       context: v.optional(v.any()),
       key: v.optional(v.string()),
-      /** The job of the current attempt. */
+      /** The job of the current attempt; of a finished item, that of its onComplete when it has one of its own. */
       job: v.optional(v.string()),
       /** When the current attempt's job is due (a retry waits for its backoff). */
       attemptAt: v.optional(v.number()),
@@ -334,8 +334,12 @@ function gcAt(t: number, retentionMs: number): number {
 
 /** When the oldest retained result expires (on a GC boundary), or Infinity. */
 function nextGc(ctx: ReadCtx, set: Settings): number {
-  if (set.retentionMs <= 0) return Infinity;
   let next = Infinity;
+  if (set.retentionMs <= 0) {
+    // Nothing is retained: a finished item left waits for its onComplete's job, or lost it (`left`).
+    for (const s of FINISHED) if (ctx.db.query("work").withIndex("by_finished", (q) => q.eq("status", s)).first()) next = ctx.now + set.reclaimIntervalMs;
+    return next;
+  }
   for (const s of FINISHED) {
     const oldest = ctx.db.query("work").withIndex("by_finished", (q) => q.eq("status", s)).first();
     if (oldest?.finishedAt !== undefined) next = Math.min(next, gcAt(oldest.finishedAt + set.retentionMs + 1, set.retentionMs));
@@ -429,10 +433,9 @@ function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Partial<Work> = {}
     ctx.db.delete(w._id);
     return;
   }
-  ctx.db.patch(w._id, { ...extra, status: result.kind, result, finishedAt: ctx.now, job: undefined, attemptAt: undefined, cancelRequested: undefined });
-  if (w.onComplete && how === "later") {
-    ctx.scheduler.runAfter(0, "lib:onComplete", { fn: w.onComplete, id: w._id, context: w.context ?? null, result });
-  } else if (w.onComplete) {
+  const job = w.onComplete && how === "later" ? ctx.scheduler.runAfter(0, "lib:onComplete", { fn: w.onComplete, id: w._id, context: w.context ?? null, result }) : undefined;
+  ctx.db.patch(w._id, { ...extra, status: result.kind, result, finishedAt: ctx.now, job, attemptAt: undefined, cancelRequested: undefined });
+  if (w.onComplete && job === undefined) {
     const onComplete = w.onComplete;
     // In a savepoint: a failing callback is undone and recorded; the item stays finished and its slot is freed.
     unbuffered(ctx, () => {
@@ -445,8 +448,11 @@ function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Partial<Work> = {}
     });
   }
   const set = settingsOf(ctx, pool(ctx));
-  // An onComplete still to run finds its item: `callbackOver` deletes it.
-  if (set.retentionMs === 0 && !(w.onComplete && how === "later")) ctx.db.delete(w._id);
+  // An onComplete still to run finds its item: `callbackOver` deletes it, or the tick if that job never gets there.
+  if (set.retentionMs === 0) {
+    if (job === undefined) ctx.db.delete(w._id);
+    else ensureTick(ctx, ctx.now + set.reclaimIntervalMs);
+  }
   // The tick armed while items ran stays, even when the pool goes idle: moving it to the GC of the oldest result here
   // cancelled one job and scheduled another on every burst's end (and the next start moved it back). The reclaim tick
   // finds nothing running and moves itself to the GC (`lib:tick`), once. It is brought sooner when this result's GC
@@ -608,7 +614,8 @@ export const functions = {
               continue;
             }
             const same = byKey(ctx, it.key);
-            if (same) {
+            if (same && set.retentionMs === 0 && left(ctx, same)) ctx.db.delete(same._id);
+            else if (same) {
               ids.push(same._id);
               continue;
             }
@@ -890,6 +897,13 @@ function callbackOver(ctx: Ctx, id: WId, error?: string) {
   else if (error !== undefined) ctx.db.patch(id, { onCompleteError: error });
 }
 
+/** A finished item whose onComplete's job is over (or was never needed): with no retention, nothing else deletes it. */
+function left(ctx: ReadCtx, w: Work): boolean {
+  if (w.status === "pending" || w.status === "running") return false;
+  const state = w.job ? ctx.scheduler.get(w.job)?.state.kind : undefined;
+  return state !== "pending" && state !== "inProgress";
+}
+
 /** `lib:tick`: reclaims lost slots, deletes expired results, pumps, and schedules the next tick while there is work. */
 function tickBuffered(ctx: Ctx) {
   let set = settingsOf(ctx, pool(ctx));
@@ -909,16 +923,13 @@ function tickBuffered(ctx: Ctx) {
     if (fresh && fresh.status === "running") settle(ctx, fresh, { ok: false, error: `lost: ${lost}` }, "later");
   }
   set = settingsOf(ctx, pool(ctx));
-  let more = false;
-  if (set.retentionMs > 0) {
-    let left = GC_BATCH;
-    for (const s of FINISHED) {
-      const old = ctx.db.query("work").withIndex("by_finished", (q) => q.eq("status", s).lt("finishedAt", ctx.now - set.retentionMs)).take(left);
-      for (const w of old) ctx.db.delete(w._id);
-      left -= old.length;
-    }
-    more = left <= 0;
+  let budget = GC_BATCH;
+  for (const s of FINISHED) {
+    const old = ctx.db.query("work").withIndex("by_finished", (q) => (set.retentionMs > 0 ? q.eq("status", s).lt("finishedAt", ctx.now - set.retentionMs) : q.eq("status", s))).take(budget);
+    for (const w of old) if (set.retentionMs > 0 || left(ctx, w)) ctx.db.delete(w._id);
+    budget -= old.length;
   }
+  const more = budget <= 0;
   pump(ctx);
   set = settingsOf(ctx, pool(ctx));
   // Next: soon while items run (reclaim) or a GC batch was full; else when the oldest retained result expires.

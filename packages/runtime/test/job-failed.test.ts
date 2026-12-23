@@ -7,6 +7,7 @@ import { WorkflowManager, workflows, type WorkflowStep } from "@freecorps/ember-
 import { vOnCompleteArgs, Workpool, workpool } from "@freecorps/ember-workpool";
 import { setEmberConfig } from "../src/config.ts";
 import { createEmberWorker, Shard } from "../src/index.ts";
+import { JOB_KILLED } from "../src/killed-jobs.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -98,7 +99,7 @@ const complete = (ctx: unknown, c: Context, result: unknown) => {
 /** Over the 1 MiB a stored value may have: the mutation that records it always throws. */
 const TOO_BIG = 3_000_000;
 /** The workflows that take their shard's name. */
-const WITH_S = new Set(["fan", "again", "event", "dies", "charge"]);
+const WITH_S = new Set(["batch", "fan", "again", "event", "dies", "charge"]);
 const functions = {
   flows: {
     tooBig: flow.define({ handler: async () => "x".repeat(TOO_BIG) }),
@@ -119,6 +120,19 @@ const functions = {
         await Promise.all([step.runAction("app:rest", { ms: 0 }), step.runAction("app:rest", { ms: 300 })]);
         await step.runMutation("app:mark", { s });
         await hold(s);
+        return "ok";
+      },
+    }),
+    /** Beside an action, the batch waits for an event. What follows it may kill, before or after a step of its own. */
+    batch: flow.define({
+      args: { s: v.string() },
+      handler: async (step: WorkflowStep, { s }) => {
+        await Promise.all([step.runAction("app:rest", { ms: 0 }), step.waitForEvent("go")]);
+        if (s.endsWith("step")) {
+          await step.runMutation("app:mark", { s });
+          await sleep(100); // the step is on disk when the kill comes
+        }
+        if (!s.endsWith("fine")) kill(s);
         return "ok";
       },
     }),
@@ -408,6 +422,29 @@ describe.concurrent("a component's own job", { timeout: 60_000 }, () => {
     expect(jobsOf(x, "@told/lib:work")[0]!.last_error?.length ?? null).toBe(kept);
   });
 
+  it("arguments that leave no room for the error of a kill: the second kill still counts as one, and the job fails", async () => {
+    const s = "heard:full";
+    await inside(s, async (i, st) => {
+      const limit = rowLimit(st);
+      const at = Date.now() + 3_600_000;
+      let spare = false; // room for the lease, not for the error
+      for (let room = 0; ; room += 20) {
+        if (spare) st.storage.sql.exec("DELETE FROM _jobs");
+        const { ok } = await i.enqueueJob(s, { fn: "@told/lib:work", args: { s, how: "kills", pad: "x".repeat(limit - room) }, runAt: at } as never).then(() => ({ ok: true }), () => ({ ok: false }));
+        if (spare) break;
+        spare = ok;
+        if (room > 1_000) throw new Error("no row that large");
+      }
+      expect(st.storage.sql.exec("SELECT COUNT(*) AS n FROM _jobs").one().n).toBe(1);
+      expect(() => st.storage.sql.exec("UPDATE _jobs SET last_error = ?", `${JOB_KILLED.code}: ${JOB_KILLED.message}`)).toThrow(/too big/i);
+      st.storage.sql.exec("UPDATE _jobs SET run_at = 1");
+      await st.storage.setAlarm(Date.now() + 1);
+    });
+    const x = await until(s, (y) => over(y) && y.heard.length === 1);
+    expect(jobsOf(x, "@told/lib:work")).toMatchObject([{ state: "failed", attempts: 2, last_error: "" }]);
+    expect(x.heard).toMatchObject([{ fn: "lib:work", args: null, error: KILLED }]);
+  });
+
   it("a nested install's failed job: told to that install, never to the one around it", async () => {
     const s = "heard:nested";
     for (const fn of ["@outer/@silent/lib:put", "@outer/@hears/lib:put"]) await call(s, "app:putTold", { fn: `&${fn}`, a: { s, how: "throws" } });
@@ -455,9 +492,9 @@ describe.concurrent("workflows", { timeout: 60_000 }, () => {
   });
 
   /** The object that ran action job `n` is lost after the job's last commit, before it says so: its last attempt lapsed. */
-  const lapse = (s: string, n: number) =>
+  const lapse = (s: string, n: number, fn = "runAction") =>
     inside(s, async (_i, st) => {
-      const id = st.storage.sql.exec("SELECT id FROM _jobs WHERE fn = '@workflows/lib:runAction' ORDER BY id").toArray()[n]!.id as number;
+      const id = st.storage.sql.exec("SELECT id FROM _jobs WHERE fn = ? ORDER BY id", `@workflows/lib:${fn}`).toArray()[n]!.id as number;
       st.storage.sql.exec("UPDATE _jobs SET state = 'running', attempts = 1, run_at = 1, last_error = 'JobKilled: before' WHERE id = ?", id);
       await st.storage.setAlarm(Date.now() + 1);
     });
@@ -480,6 +517,30 @@ describe.concurrent("workflows", { timeout: 60_000 }, () => {
     expect((await until(s, over, { flows })).flows).toMatchObject([{ status: "completed", result: "ok" }]);
     queue.stop();
   });
+
+  it("whose lib:drive is given up after it started a batch: the event of the batch, whenever it comes, drives on", async () => {
+    const s = "flow:batch:fine";
+    const flows = await start(s, "batch");
+    await until(s, (y) => over(y) && jobsOf(y, "@workflows/lib:runAction").length === 1, { flows });
+    await lapse(s, 0, "drive");
+    const waiting = await until(s, (y) => over(y) && told(y), { flows });
+    expect(jobsOf(waiting, "@workflows/lib:drive")).toMatchObject([{ state: "failed", last_error: KILLED }]);
+    expect(waiting.flows).toMatchObject([{ status: "running", current: { kind: "event" } }]);
+    await call(s, "app:go", { id: flows[0] });
+    expect((await until(s, (y) => over(y) && y.flows[0]!.status !== "running", { flows })).flows).toMatchObject([{ status: "completed", result: "ok" }]);
+  });
+
+  for (const [what, stepCount] of [["the handler", 2], ["a step", 3]] as const) {
+    it(`whose lib:drive always kills after a batch, past ${what}: the workflow fails`, async () => {
+      const s = `flow:batch:${what === "a step" ? "step" : "at-once"}`;
+      const flows = await start(s, "batch");
+      await until(s, (y) => over(y) && jobsOf(y, "@workflows/lib:runAction").length === 1, { flows });
+      await call(s, "app:go", { id: flows[0] });
+      const x = await until(s, (y) => over(y) && y.done.length === 1, { flows });
+      expect(jobsOf(x, "@workflows/lib:drive")).toMatchObject([{ state: "success" }, { state: "failed", attempts: 2, last_error: KILLED }]);
+      expect(x.flows).toMatchObject([{ status: "failed", stepCount, error: KILLED }]);
+    });
+  }
 
   it("whose lib:runAction is given up after it scheduled its step's next attempt: that one still counts", async () => {
     const s = "flow:next";
