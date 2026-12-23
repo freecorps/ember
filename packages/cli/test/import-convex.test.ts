@@ -189,6 +189,75 @@ describe("convex values and the zip reader", () => {
     expect(seen).toEqual([7n]);
   });
 
+  it("a union table's rows are converted with their own variant: \"7\" stays text where the variant has text", () => {
+    const m = defineSchema({
+      tables: {
+        users: defineTable({ name: v.string() }),
+        teams: defineTable({ name: v.string() }),
+        t: defineTable(
+          v.union(
+            v.object({ kind: v.literal("count"), x: v.int64(), owner: v.id("users") }),
+            v.object({ kind: v.literal("text"), x: v.string(), owner: v.id("teams") }),
+            v.object({ kind: v.literal("raw"), x: v.bytes() }),
+          ),
+        ),
+      },
+    }).manifest;
+    const id = (t: string, n: number) => makeId(m.tables[t]!.idPrefix, 1000, seededRandom(n));
+    const [user, team] = [id("users", 1), id("teams", 2)];
+    // `via` a field with ids of two tables: each is a parent, read first, and gives the shard of its own children.
+    const pipe = makePipeline(m, defineImport<string>({ route: (t) => (t === "users" ? "org:u" : "org:t"), via: { t: "owner" } }), ["t", "teams", "users"]);
+    expect(pipe.order.at(-1)).toBe("t");
+    pipe.route("users", { _id: user, _creationTime: 1, name: "u" });
+    pipe.route("teams", { _id: team, _creationTime: 1, name: "t" });
+    const row = (fields: object) => pipe.route("t", { _id: id("t", 3), _creationTime: 1, ...fields });
+    expect(row({ kind: "count", x: "7", owner: user })).toMatchObject({ doc: { x: 7n }, shard: "org:u" });
+    expect(row({ kind: "text", x: "7", owner: team })).toMatchObject({ doc: { x: "7" }, shard: "org:t" });
+    expect(row({ kind: "raw", x: "AQID" })).toMatchObject({ doc: { x: Uint8Array.of(1, 2, 3) }, shard: null, why: "orphan" });
+    // The row's own key order and system fields are kept.
+    expect(Object.keys(row({ kind: "text", x: "7", owner: team }).doc)).toEqual(["_id", "_creationTime", "kind", "x", "owner"]);
+  });
+
+  it("a row that several variants read as different types is told, with the field and the count and never the value", async () => {
+    const dir = join(root, "unsure");
+    mkdirSync(join(dir, "ember"), { recursive: true });
+    writeFileSync(join(dir, "ember.json"), JSON.stringify({ project: "unsure", compatibilityDate: "2026-10-01", environments: { prod: {} } }));
+    writeFileSync(
+      join(dir, "ember", "schema.ts"),
+      `import { defineSchema, defineTable, v } from "@freecorps/ember-server";
+const [count, text] = [v.object({ x: v.int64(), n: v.optional(v.number()) }), v.object({ x: v.string(), n: v.optional(v.number()) })];
+export default defineSchema({ tables: { t: defineTable(v.union(count, text)), same: defineTable(v.union(v.object({ x: v.string() }), v.object({ x: v.string(), y: v.optional(v.number()) }))) } });
+`,
+    );
+    writeFileSync(join(dir, "ember", "import.config.ts"), `import { defineImport } from "@freecorps/ember-server";\nexport default defineImport({ route: () => "org:a" });\n`);
+    const p = join(root, "unsure.zip");
+    const w = new ZipWriter(p);
+    const jsonl = (rows: unknown[]) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+    const row = (table: number, fields: object) => ({ _id: makeConvexId(table, rnd), _creationTime: 1690000000000, ...fields });
+    await w.add("_tables/documents.jsonl", jsonl([{ name: "t", id: 10001 }, { name: "same", id: 10002 }]));
+    // "7421" is an int64 or text; "hello" and 1.5 are only one thing each.
+    await w.add("t/documents.jsonl", jsonl([row(10001, { x: "7421", n: 1.5 }), row(10001, { x: "7422" }), row(10001, { x: "hello" })]));
+    await w.add("same/documents.jsonl", jsonl([row(10002, { x: "7421" })]));
+    await w.close();
+    const sent: string[] = [];
+    const fake = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body);
+      if (String(input).endsWith("/import/batch")) sent.push(body);
+      return Response.json({ ok: true, value: { written: String(input).endsWith("/import/batch") ? JSON.parse(body).docs.length : 0, invalid: [] } });
+    }) as typeof fetch;
+    for (const how of [{ dryRun: true }, { target: { url: "http://localhost/", adminToken: "x", fetch: fake } }]) {
+      const told: string[] = [];
+      const r = await importConvex({ project: loadProject(dir), zip: p, log: (l) => told.push(l), ...how });
+      const unsure = r.warnings.filter((x) => /several variants/.test(x));
+      expect(unsure).toEqual([expect.stringMatching(/^t\.x: 2 document\(s\) match several variants that read it as different types; the first of them was used/)]);
+      expect(unsure[0]).not.toMatch(/742/);
+      expect(told).toContain(`warning: ${unsure[0]}`);
+      expect(r.tables.t).toMatchObject({ read: 3, imported: 3, invalid: 0 });
+    }
+    // The first variant's reading, as warned.
+    expect(sent.join()).toContain('"x":{"$int64":"7421"}');
+  }, 60_000);
+
   it("reads a ZIP written by another tool (stored and deflated entries)", async () => {
     const p = join(root, "py.zip");
     const { execFileSync } = await import("node:child_process");
