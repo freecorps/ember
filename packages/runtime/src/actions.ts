@@ -33,6 +33,7 @@ import {
   type WireError,
   type FanOutResult,
   type ShardsApi,
+  ownIdentity,
 } from "@freecorps/ember-server";
 import { validate, withDefaults } from "@freecorps/ember-values";
 import { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
@@ -237,6 +238,11 @@ export class ActionRunner {
     this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
   }
 
+  /** Whether more than half of this invocation's RPC budget is left. */
+  get halfLeft(): boolean {
+    return this.budget.spent < this.budget.cap / 2;
+  }
+
   /** `api`'s calls counted against this invocation's RPC budget (the queue consumer's claim and settle). */
   count<T extends object>(api: T): T {
     return counted(api, this.budget);
@@ -407,6 +413,9 @@ export class ActionRunner {
     system &&= identity === null;
     const handle = this.handle(shard, identity, scope, system);
     const storage = actionStorage(this.env, shard, () => this.shardApi(shard));
+    let seen: Identity | undefined;
+    /** What the action gets: its own copy (its calls go on with `identity`), the same object for the whole run. */
+    const me = () => identity && (seen ??= ownIdentity(identity));
     const images = actionImages(this.config.files?.images ?? (this.env.EMBER_IMAGES as ImagesBindingLike | undefined), storage);
     return {
       ...handle,
@@ -414,10 +423,11 @@ export class ActionRunner {
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {
-        getUserIdentity: async () => identity,
+        getUserIdentity: async () => me(),
         require: async () => {
-          if (!identity) throw new ActionCallError("Unauthenticated", "Not signed in");
-          return identity;
+          const who = me();
+          if (!who) throw new ActionCallError("Unauthenticated", "Not signed in");
+          return who;
         },
       },
       runAction: async (ref: unknown, args?: unknown, o?: { /** `runActionAs`, from a component. */ runKey?: string }) => {
