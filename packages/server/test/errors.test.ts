@@ -292,8 +292,18 @@ describe("defineApp({ env })", () => {
     expect(ok.STRIPE_KEY).toBe("sk");
     expect(ok.MODE).toBeUndefined();
     expect(ok.OTHER).toBe(1);
+    // A name every object inherits is not a declared var.
+    expect(ok.constructor).toBe(Object);
     expect(() => checkedEnv({}, app.env).STRIPE_KEY).toThrow(expect.objectContaining({ code: "EnvMissing", message: expect.stringMatching(/ember env set STRIPE_KEY/) }));
     expect(() => checkedEnv({ STRIPE_KEY: "x", MODE: "prod" }, app.env).MODE).toThrow(/env MODE is invalid/);
+    // One view per env and declaration, which sees what is set later.
+    const env: Record<string, unknown> = {};
+    const view = checkedEnv(env, app.env);
+    expect(checkedEnv(env, app.env)).toBe(view);
+    env.STRIPE_KEY = "later";
+    expect(view.STRIPE_KEY).toBe("later");
+    expect(checkedEnv({ ...env }, app.env)).not.toBe(view);
+    expect(checkedEnv(env, defineApp({ env: { OTHER: v.string() } }).env)).not.toBe(view);
     expect(() => defineApp({ env: { lower: v.string() } })).toThrow(/UPPER_SNAKE_CASE/);
     expect(() => defineApp({ env: { N: v.number() } })).toThrow(/env vars are strings/);
     expect(() => defineApp({ env: { EMBER_X: v.string() } })).toThrow(/managed by ember/);
