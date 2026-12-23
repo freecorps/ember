@@ -282,6 +282,8 @@ const JOB_GC_MAX = 20_000;
  */
 const RUNNING_RECOVERY_MS = 5 * 60_000;
 const MAX_ATTACHMENT_BYTES = 16_000;
+/** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
+const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity's claims are too large for a WebSocket (16 KB with all that the socket keeps): make them smaller, or call over HTTP" };
 export const DEFAULT_SEARCH_DEBOUNCE_MS = 2_000;
 /** External-index outbox: re-send unacknowledged rows after this long (queue / in-process delivery). */
 const OUTBOX_RESEND_QUEUE_MS = 10 * 60_000;
@@ -519,6 +521,11 @@ const GROUP_BYTES = 8 * 1024 * 1024;
 export interface Attachment {
   sid: string;
   identity: Identity | null;
+  /**
+   * The app's hook gave this identity no claims. Missing on an identity without claims: a runtime before this field cut
+   * them off to make room (#541), so the socket is closed when the shard wakes (`rebuildRegistry`).
+   */
+  noClaims?: true;
   clientId: string | null;
   hello: boolean;
   /**
@@ -1099,7 +1106,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const att = this.attachmentOf(ws);
       const next: Attachment = { ...att, eph };
       // A channel never writes a row: a larger `eph` that would push the subscriptions out to `_ember_subs` (or drop the
-      // identity's claims or token) is refused instead. Smaller (a leave) always fits.
+      // token) is refused instead. Smaller (a leave) always fits.
       if (JSON.stringify(eph).length > JSON.stringify(att.eph ?? null).length && JSON.stringify(next).length > MAX_ATTACHMENT_BYTES) return false;
       this.saveAttachment(ws, next);
       return true;
@@ -1781,7 +1788,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const live = new Map<string, { ws: WebSocket; att: Attachment }>();
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as Attachment | null;
-      if (att?.sid) live.set(att.sid, { ws, att });
+      if (!att?.sid) continue;
+      // Kept by an older runtime, its claims cut off to make room (or never there: that runtime did not say). Nothing
+      // may run under it; the client's next socket signs in again.
+      if (att.identity && !att.identity.claims && !att.noClaims && !isExpired(att.identity)) this.closeSignedOut(ws, att);
+      else live.set(att.sid, { ws, att });
     }
     for (const [sid, { ws, att }] of live) {
       this.sockets.set(sid, ws);
@@ -7046,8 +7057,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const pair = new WebSocketPair();
     const server = pair[1];
     const sid = crypto.randomUUID();
+    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}) }, true)) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
     this.ctx.acceptWebSocket(server, [`sid:${sid}`]);
-    this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}) });
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
     return new Response(null, { status: 101, webSocket: pair[0] });
@@ -7074,38 +7085,61 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** `JSON.stringify(subs).length` per subs array (they are replaced, never mutated: see `persistSub`). */
   private readonly subsSize = new WeakMap<object, number>();
 
-  private saveAttachment(ws: WebSocket, att: Attachment): void {
-    const { subs, ...base } = att;
-    let a: Attachment = base;
-    // The size of the attachment without `subs`: encoded once, again only when a field is dropped.
+  /**
+   * Stores a socket's attachment. What does not fit is left out, the least needed first: its subscriptions (they go to
+   * `_ember_subs`), its acknowledged mids (a hibernation then forgets them, which only keeps those outcomes longer), its
+   * token (`sensitive` mutations are refused: `checkSensitive`). Never a part of its identity: a check that denies on a
+   * claim would pass without it (#541). `signsIn`: the identity is a new one. When it does not fit, nothing is stored and
+   * the answer is false: the caller refuses it.
+   */
+  private saveAttachment(ws: WebSocket, att: Attachment, signsIn = false): boolean {
+    const { subs, noClaims: _old, ...rest } = att;
+    const base: Attachment = att.identity && !att.identity.claims ? { ...rest, noClaims: true } : rest;
+    // JSON is the measure; the platform's is another (text outside Latin-1 takes twice its length), and it has the last
+    // word. A socket that signs in keeps room for `hold`, the one field that must fit at any later time (`gateSettled`).
+    const store = (a: Attachment, size: number): boolean => {
+      if (size > MAX_ATTACHMENT_BYTES) return false;
+      try {
+        if (signsIn && size > MAX_ATTACHMENT_BYTES / 4) ws.serializeAttachment({ ...a, hold: Number.MAX_SAFE_INTEGER });
+        this.serialize(ws, a);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let a = base;
     let size = JSON.stringify(a).length;
-    if (size > MAX_ATTACHMENT_BYTES && a.identity) {
-      const { claims: _drop, ...rest } = a.identity;
-      a = { ...a, identity: rest };
-      size = JSON.stringify(a).length;
+    let whole = false;
+    if (subs?.length) {
+      let subsSize = this.subsSize.get(subs);
+      if (subsSize === undefined) this.subsSize.set(subs, (subsSize = JSON.stringify(subs).length));
+      // `{…a,"subs":[…]}`: `a` always has `sid`, and `subs` is its last key.
+      const withSubs: Attachment = { ...a, subs };
+      whole = store(withSubs, size + ',"subs":'.length + subsSize);
+      if (whole) a = withSubs;
     }
-    if (size > MAX_ATTACHMENT_BYTES && a.token) {
-      // Sensitive mutations on this socket will be refused (`reauth_required`) instead.
-      const { token: _drop, ...rest } = a;
-      a = rest;
-      size = JSON.stringify(a).length;
+    if (!whole) {
+      let stored = store(a, size);
+      for (const k of ["acks", "token"] as const) {
+        if (stored || !a[k]) continue;
+        const { [k]: _drop, ...rest } = a;
+        a = rest;
+        size = JSON.stringify(a).length;
+        stored = store(a, size);
+      }
+      if (!stored) {
+        if (signsIn && a.identity) return false;
+        this.serialize(ws, a); // a `hold` took it past our own limit, not the platform's; else it throws
+      }
     }
     if (a.acks?.length) this.ackedSockets.add(a.sid);
     const pending = this.unflushed.get(ws);
     this.unflushed.delete(ws);
-    if (subs?.length) {
-      const withSubs: Attachment = { ...a, subs };
-      let subsSize = this.subsSize.get(subs);
-      if (subsSize === undefined) this.subsSize.set(subs, (subsSize = JSON.stringify(subs).length));
-      // `{…a,"subs":[…]}`: `a` always has `sid`, and `subs` is its last key.
-      if (size + ',"subs":'.length + subsSize <= MAX_ATTACHMENT_BYTES) {
-        a = withSubs;
-        // Subscriptions recorded in this frame that sat in the table: now in the attachment only.
-        for (const qk of pending ?? []) this.deleteTableSub(a.sid, qk);
-      } else for (const [qk, fn, args] of subs) this.writeTableSub(a.sid, qk, fn, args);
-    }
-    this.serialize(ws, a);
+    // Subscriptions recorded in this frame that sat in the table: now in the attachment only.
+    if (whole) for (const qk of pending ?? []) this.deleteTableSub(a.sid, qk);
+    else for (const [qk, fn, args] of subs ?? []) this.writeTableSub(a.sid, qk, fn, args);
     this.attachments.set(a.sid, a);
+    return true;
   }
 
   override async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): Promise<void> {
@@ -7199,7 +7233,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const rum = msg.features?.includes("rum") === true;
         const ephemeral = msg.features?.includes("ephemeral") === true;
         att = { ...prevAtt, ...(rum ? { rum: true as const } : {}), identity, clientId: msg.clientId, hello: true, ...(identity && token ? { token } : {}), ...(rowdiff ? { rowdiff: true as const } : {}), ...(vdiff ? { vdiff: true as const } : {}), ...(ident ? { ident: true as const } : {}), ...(batch ? { batch: true as const } : {}), ...(acks ? { ack: true as const } : {}), ...(zframe ? { zframe: true as const } : {}), ...(ephemeral ? { eph: prevAtt.eph ?? { m: memberId(), ch: [] } } : {}) };
-        this.saveAttachment(ws, att);
+        if (!this.saveAttachment(ws, att, true)) {
+          // Refused as an invalid token is (the client knows that it runs signed out), never cut to what fits (#541).
+          this.identityRefused(ws, att);
+          const { token: _drop, ...rest } = att;
+          att = { ...rest, identity: null };
+          this.saveAttachment(ws, att);
+        }
         const features = [...(rowdiff ? ["rowdiff" as const] : []), ...(vdiff ? ["vdiff" as const] : []), ...(ident ? ["ident" as const] : []), ...(msg.features?.includes("query") ? ["query" as const] : []), ...(acks ? ["ack" as const] : []), ...(batch ? ["batch" as const] : []), ...(msg.features?.includes("qbatch") ? ["qbatch" as const] : []), ...(zframe ? ["zframe" as const] : []), ...(ephemeral ? ["ephemeral" as const] : []), ...(rum ? ["rum" as const] : [])];
         const colo = rum ? this.coloFor() : null;
         this.send(ws, { t: "ready", shard: this.shardName ?? "", version: this.version, epoch: this.epoch, ...(features.length ? { features } : {}), ...(colo ? { colo } : {}) });
@@ -7299,7 +7339,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
         const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(att.sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
         att = { ...prevAtt, identity, ...(msg.token !== null ? { token: msg.token } : {}) };
-        this.saveAttachment(ws, att);
+        if (!this.saveAttachment(ws, att, true)) {
+          // The client already takes this socket for the new identity's: neither the one before nor an anonymous one may
+          // run its frames. Its next socket sends the token in `hello`, whose refusal tells it that it runs signed out.
+          this.identityRefused(ws, att);
+          this.closeSignedOut(ws, prevAtt);
+          return;
+        }
         this.expiredNotified.delete(att.sid);
         if (renewal) {
           // Dormant subscriptions stay dormant: their values are as current as the live ones'.
@@ -7325,6 +7371,20 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /** Tells the client, and the operator's log, that an identity does not fit in its socket. */
+  private identityRefused(ws: WebSocket, att: Attachment): void {
+    console.error(`ember: ${this.shardName ?? "?"}: a socket's identity is refused: ${JSON.stringify(att.identity).length} characters do not fit in its attachment`);
+    this.send(ws, { t: "err", ...IDENTITY_TOO_LARGE });
+  }
+
+  /** Closes a socket whose identity may not be used any more. What it still sent runs nothing under it. */
+  private closeSignedOut(ws: WebSocket, att: Attachment): void {
+    this.cut.add(ws);
+    this.serialize(ws, { sid: att.sid, identity: null, clientId: att.clientId, hello: att.hello });
+    this.closeNow(ws, 4401, "ember: sign in again");
+    this.dropSocket(att.sid);
+  }
+
   /**
    * `sensitive` mutations over a socket: the identity must still have a live session in the Auth DO (sign-out and
    * revocation are immediate, not after the JWT's 5 minutes). Anonymous sockets run them anonymously. A check that
@@ -7334,7 +7394,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | null> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return null;
     const hook = this.cfg.auth;
-    if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive: send {t:"auth"} with a fresh token` };
+    if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive, and the claims of the identity leave this socket no room for its token (16 KB): call it over HTTP, or make the claims smaller` };
     let fresh: Identity | null = null;
     try {
       const verified = (async () => hook.verify(att.token!, { sensitive: true, waitUntil: this.waitUntil }))();
@@ -7758,7 +7818,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `forMs` (default 10 minutes, at most 24 hours) a token for that identity issued before now is refused here, on
    * sockets and on HTTP calls, so a client cannot come back with the same unexpired JWT; a token whose `iat` is later
    * (a new sign-in) is not affected. `{ claim: "sid", value }` reaches one session; `{ subject }` every session of a
-   * user. A claim the socket's attachment had to drop (over 16 KB) is not matched. Returns the sockets reached.
+   * user. An identity is whole or its socket has none (`saveAttachment`), so every claim is matched. Returns the sockets reached.
    *
    * No mutation this shard already holds under that identity commits once this returned, whatever `forMs` and the token's
    * `iat` (`refuseWaiting`): those queued for a group commit, and calls whose identity is known and that wait to be queued.
