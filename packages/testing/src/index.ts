@@ -44,6 +44,7 @@ import {
   replicatedGroupOf,
   replicatedSnapshot,
   seededRandom,
+  outsideAction,
   setActionScope,
   setEnvSource,
   type EnvSource,
@@ -95,8 +96,7 @@ import { HarnessDue, type DueRow } from "./due.ts";
 export type { DueRow } from "./due.ts";
 
 /** Which action runs, for `syncValue`: the runtime's scope (singletons.ts there). A query or a mutation it calls is in none. */
-const actionScope = new AsyncLocalStorage<object | undefined>();
-setActionScope(actionScope);
+setActionScope(new AsyncLocalStorage<object | undefined>());
 
 type Ref<T extends "query" | "mutation" | "action"> = FunctionReference<T, Visibility, object, unknown, ErrorSpec, ShardSpec | null>;
 type Options = { shard?: string };
@@ -711,7 +711,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
 
     const runQuery = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
       try {
-        const r = actionScope.run(undefined, () => engineOf(shard).runQuery(name as never, args ?? {}, auth));
+        const r = outsideAction(() => engineOf(shard).runQuery(name as never, args ?? {}, auth));
         record(r.usage);
         return r.value;
       } catch (e) {
@@ -721,7 +721,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
     const runMutation = (name: AnyFunctionReference | string, args: unknown, shard: string) => {
       let r;
       try {
-        r = actionScope.run(undefined, () => engineOf(shard).runMutation(name as never, args ?? {}, auth));
+        r = outsideAction(() => engineOf(shard).runMutation(name as never, args ?? {}, auth));
       } catch (e) {
         return asClientError(e);
       }

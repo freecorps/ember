@@ -396,6 +396,7 @@ export const http = httpRouter()
   }),
 });
 
+const built = new WeakMap<object, number>();
 /** Module "hooks": reads what the hooks component received. */
 export const hooksFunctions = {
   list: queryGeneric({ args: { kind: v.string() }, handler: (ctx: any, { kind }: { kind: string }) => ctx.runQuery(components.hooks.lib.list, { kind }) }),
@@ -420,6 +421,19 @@ export const hooksFunctions = {
       const row = { channel: "sync", body: "written" };
       const calls = [() => ctx.runMutation("messages:send", row), () => ctx.onShard("sync:other").runMutation("messages:send", row), () => ctx.scheduler.runAfter(0, "messages:send", row)];
       return await Promise.allSettled(calls.map(async (go) => await go())).then((all) => all.map((x) => x.status));
+    },
+  }),
+  /** How many actions have been given this `ctx.env`: an app keeps what it built from it. */
+  env: actionGeneric({ handler: async (ctx: any) => (built.set(ctx.env, (built.get(ctx.env) ?? 0) + 1), built.get(ctx.env)) }),
+  /** A handler that is async by mistake, and what it does after it was refused. */
+  wronglyAsync: mutationGeneric({ handler: (async () => (await remote(true), remoteGate("try"))) as never }),
+  /** Runs in the shard's own alarm: the mutation is a direct call there. */
+  local: internalActionGeneric({
+    dispatch: "shard",
+    handler: async (ctx: any) => {
+      await ctx.runMutation("hooks:wronglyAsync", {}).catch(() => {});
+      await new Promise((r) => setTimeout(r, 20));
+      await ctx.runMutation("messages:send", { channel: "local", body: "after" });
     },
   }),
   /** Ignores that what it calls was refused. */

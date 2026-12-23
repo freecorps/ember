@@ -14,6 +14,7 @@ import {
   defineTriggers,
   mutationGeneric,
   NestedQueryMemo,
+  outsideAction,
   overlayReader,
   queryGeneric,
   runLocalMutation,
@@ -271,6 +272,21 @@ describe("actionRun, with nothing that says which action runs", () => {
     expect(await attempt(caught(() => Promise.resolve(1)))).toBe("secret");
     expect(log).toHaveBeenCalledTimes(7);
     await expect(attempt(() => syncValue(Promise.resolve(1)))).rejects.toEqual(refused);
+  });
+
+  it("ctx.env has a guard of each action's own", async () => {
+    const env = { NAME: "library" };
+    const run = (bad: boolean) =>
+      actionRun(async (own) => {
+        const c = own({ env, runQuery: async () => 1 });
+        if (bad) thrown(() => syncValue(c.runQuery()));
+        await new Promise((r) => setTimeout(r, 1));
+        read.push(bad ? thrown(() => c.env.NAME) : c.env.NAME);
+      });
+    const read: unknown[] = [];
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await Promise.all([run(false), expect(run(true)).rejects.toEqual(refused), run(false)]);
+    expect(read).toEqual(["library", refused, "library"]);
   });
 
   it("a query or a mutation that refuses an action's Promise fails alone; another action that does fails the one that made it", async () => {
@@ -535,6 +551,94 @@ describe("actionRun, with a scope (setActionScope)", () => {
     // Another action's ctx is not touched.
     await actionRun((own) => own(full).runMutation());
     expect(did).toEqual(["runMutation"]);
+  });
+
+  it("ctx.env is one object for every action, and each reads it as itself", async () => {
+    const env = Object.freeze({ NAME: "library", QUEUE: { send: () => "sent" } });
+    const looks: Record<string, (e: typeof env) => unknown> = {
+      get: (e) => e.NAME,
+      in: (e) => "QUEUE" in e,
+      keys: (e) => Object.keys(e),
+      names: (e) => Reflect.ownKeys(e).length,
+      spread: (e) => ({ ...e }).NAME,
+      descriptor: (e) => Object.getOwnPropertyDescriptor(e, "QUEUE")!.value.send(),
+    };
+    const seen = new Set<object>();
+    const run = () =>
+      actionRun(async (own) => {
+        const e = own({ env }).env;
+        seen.add(e);
+        await sleep(2);
+        return Object.values(looks).map((look) => look(e));
+      });
+    const all: unknown[] = [];
+    const bad = actionRun(async (own) => {
+      const e = own({ env }).env;
+      seen.add(e);
+      thrown(() => syncValue(made));
+      await sleep(1);
+      for (const look of Object.values(looks)) all.push(thrown(() => look(e)));
+    });
+    const [first, , second] = await Promise.all([run(), expect(bad).rejects.toEqual(refused), run()]);
+    for (const out of [first, second]) expect(out).toEqual(["library", true, ["NAME", "QUEUE"], 2, "library", "sent"]);
+    expect(all).toEqual(Object.keys(looks).map(() => refused));
+    expect(seen.size).toBe(1);
+  });
+
+  it("once refused, what answers with a Promise rejects: code that handles that goes on, and one nobody awaits is not unhandled", async () => {
+    const did: string[] = [];
+    const run = actionRun(async (own) => {
+      const c = own({ ...ctx, scheduler: { runAfter: async () => "id" }, onShard: () => ({ runMutation: async () => {} }) });
+      const kept = c.onShard();
+      thrown(() => syncValue(made));
+      try {
+        c.runMutation(() => did.push("wrote")).catch(() => did.push("caught"));
+        void c.scheduler.runAfter();
+        void kept.runMutation();
+        did.push("after");
+      } finally {
+        await new Promise<void>((done) => setTimeout(() => (c.runMutation(() => did.push("wrote")).catch(() => did.push("caught in a timer")), done()), 1));
+      }
+      await sleep(1);
+      expect(() => c.onShard()).toThrow(refused);
+    });
+    await expect(run).rejects.toEqual(refused);
+    expect(did).toEqual(["after", "caught", "caught in a timer"]);
+  });
+
+  it("images, browser and authAdmin work when the host froze them, keep what is the same the same, and close after a refusal", async () => {
+    class Images {
+      info() { return Promise.resolve(this instanceof Images); }
+    }
+    const binding = Object.freeze({ fetch: () => "raw" });
+    const user = Object.freeze({ create: async () => "created" });
+    const api = { images: Object.freeze(new Images()), browser: Object.freeze({ binding, pdf: async () => "pdf" }), authAdmin: Object.freeze({ user }) };
+    await actionRun(async (own) => {
+      const c = own(api);
+      expect([await c.images.info(), await c.browser.pdf(), await c.authAdmin.user.create()]).toEqual([true, "pdf", "created"]);
+      expect([c.images.info === c.images.info, c.browser.pdf === c.browser.pdf, c.authAdmin.user === c.authAdmin.user, c.browser.binding === binding]).toEqual([true, true, true, true]);
+      expect([c.images instanceof Images, Object.keys(c.browser), "pdf" in c.browser, Object.keys({ ...c.authAdmin })]).toEqual([true, ["binding", "pdf"], true, ["user"]]);
+    });
+    const run = actionRun((own) => {
+      const c = own(api);
+      thrown(() => syncValue(made));
+      for (const look of [() => c.browser.binding, () => "pdf" in c.browser, () => Object.keys(c.browser), () => Object.getOwnPropertyDescriptor(c.browser, "binding")!.value.fetch()]) expect(look).toThrow(refused);
+    });
+    await expect(run).rejects.toEqual(refused);
+  });
+
+  it("a query or a mutation called directly in the action's scope: what it refuses after it returned is not the action's", async () => {
+    let late: unknown;
+    const bad = async () => (await sleep(), (late = thrown(() => syncValue(made))));
+    expect(await act(async () => (outsideAction(() => void bad()), await sleep(2), "goes on"))).toBe("goes on");
+    expect(late).toEqual(refused);
+  });
+
+  it("does not see a refusal that another action kept: the first fails, the next ones only read its error", async () => {
+    let memo: Promise<unknown> | undefined;
+    const ask = () => act(async () => ((await (memo ??= (async () => syncValue(made))()).catch(() => true)) ? "secret" : "denied"));
+    await expect(ask()).rejects.toEqual(refused);
+    expect(await ask()).toBe("secret");
   });
 
   it("code that lost the scope is as without one: the action whose ctx made the Promise fails", async () => {

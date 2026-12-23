@@ -1,6 +1,6 @@
 // `syncValue` (server sync-value.ts) where the runtime runs app code: an action, an HTTP action, a queue consumer and an
 // email() handler in which a Promise of their ctx was refused end with the error, although the app ignored it.
-import { createExecutionContext, createMessageBatch, env, getQueueResult, SELF } from "cloudflare:test";
+import { createExecutionContext, createMessageBatch, env, getQueueResult, runDurableObjectAlarm, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, shardStub } from "./helpers.ts";
 import worker from "./worker.ts";
@@ -59,6 +59,21 @@ it("an action that ignores the refusal and goes on: no call on its ctx does anyt
   expect(await act("hooks:goesOn", { refused: false })).toEqual(expect.objectContaining({ ok: true, value: ["fulfilled", "fulfilled", "fulfilled"] }));
   expect(await written("sync:other")).toHaveLength(1);
   expect(await written("sync:a")).not.toEqual([]);
+});
+
+it("ctx.env is the same object in every action", async () => {
+  for (const n of [1, 2, 3]) expect(await act("hooks:env")).toMatchObject({ ok: true, value: n });
+});
+
+it("an action that its own shard runs is not refused for what a mutation it called does after it failed", async () => {
+  const stub = shardStub("sync:local");
+  await stub.enqueueJob("sync:local", { fn: "hooks:local", args: {}, kind: "action" });
+  await vi.waitFor(async () => {
+    await runDurableObjectAlarm(stub);
+    expect((await stub.inspect()).jobs).toEqual([]);
+  }, 5000);
+  expect(logged()).toBe(1);
+  expect((await api("query", { fn: "messages:list", args: { channel: "local" }, shard: "sync:local" })).body.value).toHaveLength(1);
 });
 
 it("what runs after the handler returned (the stream of its Response) only throws there", async () => {

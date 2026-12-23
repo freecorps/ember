@@ -5,7 +5,7 @@
 //
 // The code around it may catch the error. So the refusal also marks the run, and a marked run ends with that error,
 // whatever was done with it: nothing it wrote is kept, and nothing it answered goes out. An action has no such undo: from the
-// refusal on, its `ctx` throws that error, so nothing more is written with it.
+// refusal on, every use of its `ctx` fails with that error, so nothing more is written with it.
 //
 // - A query or a mutation runs synchronously, with its nested calls and its triggers: one slot says which is running.
 // - An action does not, and other code runs between its steps. The host says which one a step belongs to
@@ -46,6 +46,14 @@ const isThenable = (x: unknown): x is PromiseLike<unknown> => (typeof x === "obj
  */
 export function setActionScope(scope: ActionScope | undefined): void {
   state.scope = scope;
+}
+
+/**
+ * Runs what is not the action's own code, though it is called in its scope: a query or a mutation run in the same isolate,
+ * whose handler may go on by mistake after it returned. What is refused there is not the action's. Host code only.
+ */
+export function outsideAction<R>(run: () => R): R {
+  return state.scope ? state.scope.run(undefined, run) : run();
 }
 
 const ignore = (): void => {};
@@ -132,13 +140,40 @@ export function syncRun<R>(kind: string, fn: string, run: () => R): R {
 
 /** The members of an action's `ctx` whose functions it calls, besides its own functions. */
 const PARTS = ["auth", "storage", "scheduler", "shards"] as const;
-/** Those read when they are used: the app's bindings, Better Auth's models, what the host may only have as a Proxy. */
-const OPEN = ["env", "authAdmin", "browser", "images"] as const;
+/** Those read when they are used: Better Auth's models, what the host may only have as a Proxy. */
+const OPEN = ["authAdmin", "browser", "images"] as const;
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;
+
+/** `env`, whose reads run `check` first. (A binding is given as it is: it knows itself by its own object.) */
+const guardEnv = (env: object, check: () => void): object =>
+  new Proxy(env, {
+    get: (t, k) => (check(), Reflect.get(t, k)),
+    has: (t, k) => (check(), Reflect.has(t, k)),
+    ownKeys: (t) => (check(), Reflect.ownKeys(t)),
+    getOwnPropertyDescriptor: (t, k) => (check(), Reflect.getOwnPropertyDescriptor(t, k)),
+  });
+/**
+ * One guard for each env object, for every action: apps know what they build from an env (an SDK's client) by that object. It
+ * asks the scope which action reads.
+ */
+const envs = new WeakMap<object, object>();
+function sharedEnv(env: object): object {
+  let out = envs.get(env);
+  if (!out)
+    envs.set(
+      env,
+      (out = guardEnv(env, () => {
+        const mark = state.scope?.getStore() as Mark | undefined;
+        if (mark?.refused) throw mark.refused;
+      })),
+    );
+  return out;
+}
 
 /**
  * Runs an action's handler. When `syncValue` refused a Promise while it ran, this rejects with that error, whatever the
- * handler did with it, and from then on every call on its `ctx` throws it. `run` gets a function that takes the action's
+ * handler did with it, and from then on nothing of its `ctx` works: a function that answers with a Promise rejects with that
+ * error, `onShard` and reads throw it. `run` gets a function that takes the action's
  * `ctx` and gives it back as that one, with its Promises marked as this action's too, for where no scope says so
  * (`setActionScope`). Host code only.
  */
@@ -151,7 +186,13 @@ export async function actionRun<R>(run: (own: <C extends object>(ctx: C) => C) =
   const call =
     (api: object, f: (...a: unknown[]) => unknown, is = false) =>
     (...args: unknown[]) => {
-      check();
+      if (mark.refused) {
+        if (is) throw mark.refused;
+        // As a call that failed. One that nobody awaits is no unhandled rejection: without the refusal there was none.
+        const failed = Promise.reject(mark.refused);
+        silence(failed);
+        return failed;
+      }
       const r = f.apply(api, args);
       if (isThenable(r)) state.actions.set(r, mark);
       return is && isObject(r) ? own(r) : r;
@@ -161,20 +202,37 @@ export async function actionRun<R>(run: (own: <C extends object>(ctx: C) => C) =
     for (const [k, f] of Object.entries(out)) if (typeof f === "function") out[k] = call(api, f as (...a: unknown[]) => unknown, k === "onShard");
     return out;
   };
-  const open = (api: object, k: (typeof OPEN)[number]): object =>
-    new Proxy(api, {
-      get(target, name) {
-        check();
-        const x: unknown = Reflect.get(target, name);
-        // (A binding is given as it is: it knows itself by its own object.)
-        if (k === "env" || name === "binding") return x;
-        return typeof x === "function" ? call(target, x as (...a: unknown[]) => unknown) : isObject(x) ? open(x, k) : x;
+  // (Over an object of its own: a Proxy over a frozen `api` may only give its members as they are.)
+  const open = (api: object): object => {
+    /** What each member was given as: the same one twice is the same twice. */
+    const given = new WeakMap<object, unknown>();
+    const read = (name: PropertyKey): unknown => {
+      check();
+      const x: unknown = Reflect.get(api, name);
+      if (name === "binding" || !(isObject(x) || typeof x === "function")) return x;
+      if (!given.has(x)) given.set(x, typeof x === "function" ? call(api, x as (...a: unknown[]) => unknown) : open(x));
+      return given.get(x);
+    };
+    return new Proxy(
+      {},
+      {
+        get: (_t, name) => read(name),
+        set: (_t, name, value) => Reflect.set(api, name, value),
+        has: (_t, name) => (check(), Reflect.has(api, name)),
+        ownKeys: () => (check(), Reflect.ownKeys(api)),
+        getPrototypeOf: () => Reflect.getPrototypeOf(api),
+        getOwnPropertyDescriptor: (_t, name) => {
+          const d = Reflect.getOwnPropertyDescriptor(api, name);
+          return d && { value: read(name), writable: true, enumerable: d.enumerable === true, configurable: true };
+        },
       },
-    });
+    );
+  };
   const own = <C extends object>(ctx: C): C => {
     const out = owned(ctx);
     for (const k of PARTS) if (isObject(out[k])) out[k] = owned(out[k]);
-    for (const k of OPEN) if (isObject(out[k])) out[k] = open(out[k], k);
+    for (const k of OPEN) if (isObject(out[k])) out[k] = open(out[k]);
+    if (isObject(out.env)) out.env = state.scope ? sharedEnv(out.env) : guardEnv(out.env, check);
     return out as C;
   };
   let value: R;
