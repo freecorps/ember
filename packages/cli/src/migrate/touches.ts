@@ -1731,11 +1731,14 @@ export class Database {
   /**
    * What `each`, that runs for every element of a list, does with a row that another element may write: a query of a table
    * that it also writes, or a `get` or a write by an id that is not the element, nor its own `_id` (`line.product`: two
-   * lines may have one). The elements read before any of them wrote, and now each sees the ones before it.
+   * lines may have one). The elements read before any of them wrote, and now each sees the ones before it. One of each
+   * function that `each` is given to call (`(x) => fn(x)`). `isItem`: its first parameter is the element.
    */
-  sharedRead(each: FnNode): SharedRow | undefined {
+  sharedRead(each: FnNode, isItem = true, asked = new Set<FnNode>()): SharedRow[] {
     const { writes } = this.of(each.body!);
-    if (!writes.size || this.isOneTurn(each)) return undefined;
+    if (!writes.size || asked.has(each) || this.isOneTurn(each)) return [];
+    asked.add(each);
+    const hits: SharedRow[] = [];
     let hit: SharedRow | undefined;
     const seen = new Set<FnNode>();
     const run = (f: FnNode, items: ReadonlySet<ts.Node>): void => {
@@ -1766,7 +1769,7 @@ export class Database {
             const to = new Set<ts.Node>();
             paramsOf(g).forEach((p, i) => !p.dotDotDotToken && isMine(n.arguments[i]) && rowIn(p, to));
             run(g, to);
-          }
+          } else if (!segs) for (const h of this.a.handedTo(n.expression) ?? []) if (h.body) hits.push(...this.sharedRead(h, isMine(n.arguments[0]), asked));
         }
         ts.forEachChild(n, visit);
       };
@@ -1774,9 +1777,9 @@ export class Database {
     };
     const items = new Set<ts.Node>();
     const row = paramsOf(each)[0];
-    if (row) rowIn(row, items);
+    if (row && isItem) rowIn(row, items);
     run(each, items);
-    return hit;
+    return hit ? [...hits, hit] : hits;
   }
 }
 /** `row`, or `_id` of `{ _id, ...rest }`. */

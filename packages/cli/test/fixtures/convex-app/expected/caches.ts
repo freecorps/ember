@@ -60,9 +60,7 @@ export const lengths = query({
     const rows = new Map<Id<"notes">, Doc<"notes"> | null>();
     for (const id of ids) if (!rows.has(id)) rows.set(id, ctx.db.get(id));
     const kept = (syncValues([...rows.values()])).length;
-    // Started only when asked for, and asked whether it was.
-    const head = first ? ctx.db.get(first) : undefined;
-    return { all, kept, head: head !== undefined ? (head?.body ?? "missing") : "not asked" };
+    return { all, kept, head: first ? (ctx.db.get(first)?.body ?? "missing") : "not asked" };
   },
 });
 

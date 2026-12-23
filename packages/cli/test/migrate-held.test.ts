@@ -56,33 +56,7 @@ const L1 = HEAD_LINES + 3;
 const converted = (body: string) => `  handler: (ctx, { ids, id }: { ids: Id<"items">[]; id: Id<"items"> }) => {\n${body}\n  },`;
 const kept = (body: string) => `  handler: async (ctx, { ids, id }: { ids: Id<"items">[]; id: Id<"items"> }) => {\n${body}\n  },`;
 
-describe("a. a held promise tested for whether it was started", () => {
-  it.each([
-    ["a conditional", '    const p = id ? item(ctx, id) : null;\n    return p ? await p : "none";', '    const p = id ? item(ctx, id) : undefined;\n    return p !== undefined ? p : "none";'],
-    ["if (!p), with a declared type", '    const p: Promise<Item | null> | null = id ? item(ctx, id) : null;\n    if (!p) return "none";\n    return await p;', '    const p: Item | null | undefined = id ? item(ctx, id) : undefined;\n    if (p === undefined) return "none";\n    return (p ?? null);'],
-    ["compared with null", '    const p = id ? item(ctx, id) : null;\n    if (p === null || !!p) return 1;\n    return { p: await p };', "    const p = id ? item(ctx, id) : undefined;\n    if (p === undefined || !(p === undefined)) return 1;\n    return { p: (p ?? null) };"],
-    ["undefined already, compared with ===", "    const p = id ? item(ctx, id) : undefined;\n    if (p === undefined) return 1;\n    return await p;", "    const p = id ? item(ctx, id) : undefined;\n    if (p === undefined) return 1;\n    return p;"],
-    ["undefined already, tested for truth", "    const p = id ? item(ctx, id) : undefined;\n    return p && ids.length ? [await p] : [];", undefined],
-    ["a read of the database, where Convex's types do not resolve", "    const p = id ? ctx.db.get(id) : null;\n    return p ? await p : 0;", "    const p = id ? ctx.db.get(id) : undefined;\n    return p !== undefined ? p : 0;"],
-    ["a result that is always an object needs nothing", "    const p = id ? sure(ctx, id) : null;\n    return p ? await p : 0;", "    const p = id ? sure(ctx, id) : null;\n    return p ? p : 0;"],
-  ])("%s: a document that is null still counts as started", (_, body, want) => {
-    const { manual, handler } = run("query", body);
-    expect(manual).toEqual([]);
-    expect(handler).toContain(converted(want ?? "    const p = id ? item(ctx, id) : undefined;\n    return p !== undefined && ids.length ? [p] : [];"));
-  });
-
-  it.each([
-    ["another variable, which may hold nothing", "    const q = id ? maybe(ctx, id) : undefined;\n    const p = ids.length ? q : undefined;\n    if (q) await q;\n    return p ? await p : 0;", "its type includes `undefined`"],
-    ["a value that may be empty or not", '    const p = id ? maybe(ctx, id) : ids[0];\n    return p ? await p : 0;', "its type includes `undefined`"],
-    ["tested under another name", "    const p = id ? item(ctx, id) : null;\n    const q = p;\n    return q ? await q : 0;", "it has another name"],
-  ])("negative: %s: manual, naming the replacement", (_, body, why) => {
-    const { why: message, handler } = run("query", body, "async function maybe(ctx: QueryCtx, id: Id<\"items\">): Promise<Item | undefined> {\n  return (await ctx.db.get(id)) ?? undefined;\n}\nasync function loose(ctx: QueryCtx, id: Id<\"items\">): Promise<any> {\n  return await ctx.db.get(id);\n}\n");
-    expect(handler).toContain(kept(body));
-    expect(message).toContain(why);
-    expect(message).toContain("Test what decides whether to load it instead, or start it as `undefined` and compare with `=== undefined`");
-  });
-
-  const LOADS = `async function maybe(ctx: QueryCtx, id: Id<"items">): Promise<Item | undefined> {
+const LOADS = `async function maybe(ctx: QueryCtx, id: Id<"items">): Promise<Item | undefined> {
   return (await ctx.db.get(id)) ?? undefined;
 }
 async function given(ctx: QueryCtx, id: Id<"items">): Promise<any> {
@@ -95,30 +69,42 @@ async function loose(ctx: QueryCtx, id: Id<"items">): Promise<any> {
   return d && d.name;
 }
 `;
-  it.each<[string, string, string]>([
-    ["no type, but its function returns an object or null", "    const p = ids.length ? given(ctx, id) : null;\n    return p ? await p : 0;", "    const p = ids.length ? given(ctx, id) : undefined;\n    return p !== undefined ? p : 0;"],
-    ["the result can be undefined", "    const p = ids.length ? maybe(ctx, id) : null;\n    return p ? await p : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : null;\n    return p ? p.value : 0;"],
-    ["the result has no known type", "    const p = ids.length ? loose(ctx, id) : null;\n    return p ? await p : 0;", "    const p = ids.length ? { value: loose(ctx, id) } : null;\n    return p ? p.value : 0;"],
-    ["read where it may not have been started", "    const p = ids.length ? loose(ctx, id) : null;\n    const n = p ? 1 : 2;\n    return [n, await p];", "    const p = ids.length ? { value: loose(ctx, id) } : null;\n    const n = p ? 1 : 2;\n    return [n, (p ? p.value : null)];"],
-    ["it starts as null and as undefined", "    const p = ids.length ? maybe(ctx, id) : id ? null : undefined;\n    return p ? await p : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : id ? null : undefined;\n    return p ? p.value : 0;"],
-    ["a test for the empty value it never holds", "    const p = ids.length ? item(ctx, id) : null;\n    return p === undefined ? 0 : await p;", "    const p = ids.length ? { value: item(ctx, id) } : null;\n    return p === undefined ? 0 : (p ? p.value : null);"],
-    ["a declared type, `??` and `&&`", "    const p: Promise<Item | undefined> | undefined = ids.length ? maybe(ctx, id) : undefined;\n    const n = p && (await p);\n    return [n, await (p ?? item(ctx, id))];", "    const p: { value: Item | undefined } | undefined = ids.length ? { value: maybe(ctx, id) } : undefined;\n    const n = p && p.value;\n    return [n, (p ? p.value : item(ctx, id))];"],
-    ["a `let`, filled when it is asked for", "    let p: Promise<Item | undefined> | undefined;\n    const get = () => (p ??= maybe(ctx, id));\n    if (ids.length) await get();\n    return [p ? 1 : 0, await get()];", "    let p: { value: Item | undefined } | undefined;\n    const get = () => (p ??= { value: maybe(ctx, id) }).value;\n    if (ids.length) get();\n    return [p ? 1 : 0, get()];"],
-    ["the left side of &&, whichever empty value it is", '    const n = ids.length && maybe(ctx, id);\n    return [n ? await n : "none", await n];', '    const n = ids.length && { value: maybe(ctx, id) };\n    return [n ? n.value : "none", (n ? n.value : n)];'],
-    ["another start that is no load", '    const p = ids.length ? maybe(ctx, id) : "";\n    return p ? await p : 0;', '    const p = ids.length ? { value: maybe(ctx, id) } : "";\n    return p ? p.value : 0;'],
-    ["a list, or a Promise of nothing, where nothing is loaded", "    const p = ids.length ? maybe(ctx, id) : Promise.resolve(undefined);\n    return p ? [await p] : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : { value: undefined };\n    return p ? [p.value] : 0;"],
-    ["a `.then` where it was started", "    const p = ids.length ? maybe(ctx, id) : null;\n    return p ? await p.then((d) => [d?.name]) : 0;", "    const p = ids.length ? { value: maybe(ctx, id) } : null;\n    return p ? ((d) => [d?.name])(p.value) : 0;"],
-    ["casts", "    const p = (ids.length ? (maybe(ctx, id) as Promise<any>) : undefined) as Promise<any> | undefined;\n    return p ? [await p] : 0;", "    const p = (ids.length ? { value: (maybe(ctx, id) as any) } : undefined) as { value: any } | undefined;\n    return p ? [p.value] : 0;"],
-    ["`ReturnType<typeof load>`", "    let p: ReturnType<typeof maybe> | undefined;\n    if (ids.length) p = maybe(ctx, id);\n    return p ? [await p] : 0;", "    let p: { value: ReturnType<typeof maybe> } | undefined;\n    if (ids.length) p = { value: maybe(ctx, id) };\n    return p ? [p.value] : 0;"],
-  ])("a result that can be empty in more ways (%s): the readable form where it says the same, else a box", async (_, body, want) => {
-    const { manual, handler, r } = run("query", body, LOADS);
-    expect(manual).toEqual([]);
-    expect(handler).toContain(converted(want));
-    const before = load(`${HEAD}${LOADS}export const f = query({\n${kept(body)}\n});`, "f");
-    const after = load(r.outputs["a.ts"]!, "f");
-    const rows = { items: [{ _id: "items:1", _creationTime: 1, name: "a" }, { _id: "items:2", _creationTime: 2, name: "none" }] };
-    for (const id of ["items:1", "items:2", "items:9"])
-      for (const ids of [[], [id]]) expect(runEmber(after, { ids, id }, rows)).toEqual(await runConvex(before, { ids, id }, rows));
+/** Whatever is asked of it, or done before it is awaited: nothing shows that it is the same, so it stays, with an item. */
+function stays(kind: "query" | "mutation", body: string, before = "") {
+  const { why, handler } = run(kind, body, before);
+  // (A `.catch()` waits for a Promise still.)
+  expect(handler).toContain(kept(body.includes("p.catch(") ? body.replace("item(ctx, id)", "(async () => item(ctx, id))()") : body));
+  return why;
+}
+
+describe("a. a held promise tested for whether it was started", () => {
+  it.each<[string, string]>([
+    ["a conditional", '    const p = id ? item(ctx, id) : null;\n    return p ? await p : "none";'],
+    ["if (!p), with a declared type", '    const p: Promise<Item | null> | null = id ? item(ctx, id) : null;\n    if (!p) return "none";\n    return await p;'],
+    ["compared with null", "    const p = id ? item(ctx, id) : null;\n    if (p === null || !!p) return 1;\n    return { p: await p };"],
+    ["undefined already, compared with ===", "    const p = id ? item(ctx, id) : undefined;\n    if (p === undefined) return 1;\n    return await p;"],
+    ["undefined already, tested for truth", "    const p = id ? item(ctx, id) : undefined;\n    return p && ids.length ? [await p] : [];"],
+    ["a read of the database, where Convex's types do not resolve", "    const p = id ? ctx.db.get(id) : null;\n    return p ? await p : 0;"],
+    ["a result that is always an object needs nothing", "    const p = id ? sure(ctx, id) : null;\n    return p ? await p : 0;"],
+    ["another variable, which may hold nothing", "    const q = id ? maybe(ctx, id) : undefined;\n    const p = ids.length ? q : undefined;\n    if (q) await q;\n    return p ? await p : 0;"],
+    ["a value that may be empty or not", "    const p = id ? maybe(ctx, id) : ids[0];\n    return p ? await p : 0;"],
+    ["tested under another name", "    const p = id ? item(ctx, id) : null;\n    const q = p;\n    return q ? await q : 0;"],
+    ["no type, but its function returns an object or null", "    const p = ids.length ? given(ctx, id) : null;\n    return p ? await p : 0;"],
+    ["the result can be undefined", "    const p = ids.length ? maybe(ctx, id) : null;\n    return p ? await p : 0;"],
+    ["the result has no known type", "    const p = ids.length ? loose(ctx, id) : null;\n    return p ? await p : 0;"],
+    ["read where it may not have been started", "    const p = ids.length ? loose(ctx, id) : null;\n    const n = p ? 1 : 2;\n    return [n, await p];"],
+    ["it starts as null and as undefined", "    const p = ids.length ? maybe(ctx, id) : id ? null : undefined;\n    return p ? await p : 0;"],
+    ["a test for the empty value it never holds", "    const p = ids.length ? item(ctx, id) : null;\n    return p === undefined ? 0 : await p;"],
+    ["a declared type, `??` and `&&`", "    const p: Promise<Item | undefined> | undefined = ids.length ? maybe(ctx, id) : undefined;\n    const n = p && (await p);\n    return [n, await (p ?? item(ctx, id))];"],
+    ["a `let`, filled when it is asked for", "    let p: Promise<Item | undefined> | undefined;\n    const get = () => (p ??= maybe(ctx, id));\n    if (ids.length) await get();\n    return [p ? 1 : 0, await get()];"],
+    ["the left side of &&, whichever empty value it is", '    const n = ids.length && maybe(ctx, id);\n    return [n ? await n : "none", await n];'],
+    ["another start that is no load", '    const p = ids.length ? maybe(ctx, id) : "";\n    return p ? await p : 0;'],
+    ["a list, or a Promise of nothing, where nothing is loaded", "    const p = ids.length ? maybe(ctx, id) : Promise.resolve(undefined);\n    return p ? [await p] : 0;"],
+    ["a `.then` where it was started", "    const p = ids.length ? maybe(ctx, id) : null;\n    return p ? await p.then((d) => [d?.name]) : 0;"],
+    ["casts", "    const p = (ids.length ? (maybe(ctx, id) as Promise<any>) : undefined) as Promise<any> | undefined;\n    return p ? [await p] : 0;"],
+    ["`ReturnType<typeof load>`", "    let p: ReturnType<typeof maybe> | undefined;\n    if (ids.length) p = maybe(ctx, id);\n    return p ? [await p] : 0;"],
+  ])("%s: stays", (_, body) => {
+    expect(stays("query", body, LOADS)).toMatch(/without waiting for|awaits `p`/);
   });
 
   it("does not take `normalizeId`, or a query not run yet, for a Promise", () => {
@@ -141,21 +127,17 @@ describe("b. a try around the await and not the call, or the other way around", 
     expect(handler).not.toMatch(/async|await/);
   });
 
-  it.each([
-    ["the await alone in a try", "    const p = item(ctx, id);\n    try {\n      return await p;\n    } catch {\n      return null;\n    }", `\`p\`, which the call at line ${L1} starts, with the \`try\` of line ${L1 + 1} around the await and not the call`],
-    ["a finally counts", '    const p = item(ctx, id);\n    try {\n      return await p;\n    } finally {\n      console.log("done");\n    }', "around the await and not the call"],
-    [".catch on it later", "    const p = item(ctx, id);\n    return await p.catch(() => null);", `whose \`.catch\` handler is at line ${L1 + 1}`],
-    ["an array of them", "    const ps = ids.map((x) => item(ctx, x));\n    try {\n      return await Promise.all(ps);\n    } catch {\n      return [];\n    }", "around the await and not the call"],
-    ["one pushed in", "    const ps: Promise<Item | null>[] = [];\n    ps.push(item(ctx, id));\n    try {\n      return await Promise.all(ps);\n    } catch {\n      return [];\n    }", `which the call at line ${L1 + 1} starts`],
-    ["awaited under another name", "    const p = item(ctx, id);\n    const q = p;\n    try {\n      return await q;\n    } catch {\n      return null;\n    }", "around the await and not the call"],
-    ["an array awaited under another name", "    const ps = [item(ctx, id)];\n    const all = ps;\n    try {\n      return await Promise.all(all);\n    } catch {\n      return [];\n    }", "around the await and not the call"],
-    ["awaited in a function called in a try", "    const p = item(ctx, id);\n    const get = async () => await p;\n    try {\n      return await get();\n    } catch {\n      return null;\n    }", "a function inside awaits"],
-  ])("negative: %s: manual", (_, body, why) => {
-    const { why: message, handler } = run("query", body);
-    // (A `.catch()` waits for a Promise still.)
-    expect(handler).toContain(kept(body.includes("p.catch(") ? body.replace("item(ctx, id)", "(async () => item(ctx, id))()") : body));
-    expect(message).toContain(why);
-    expect(message).toContain("put the call where its result is awaited");
+  it.each<[string, string]>([
+    ["the await alone in a try", "    const p = item(ctx, id);\n    try {\n      return await p;\n    } catch {\n      return null;\n    }"],
+    ["a finally counts", '    const p = item(ctx, id);\n    try {\n      return await p;\n    } finally {\n      console.log("done");\n    }'],
+    [".catch on it later", "    const p = item(ctx, id);\n    return await p.catch(() => null);"],
+    ["an array of them", "    const ps = ids.map((x) => item(ctx, x));\n    try {\n      return await Promise.all(ps);\n    } catch {\n      return [];\n    }"],
+    ["one pushed in", "    const ps: Promise<Item | null>[] = [];\n    ps.push(item(ctx, id));\n    try {\n      return await Promise.all(ps);\n    } catch {\n      return [];\n    }"],
+    ["awaited under another name", "    const p = item(ctx, id);\n    const q = p;\n    try {\n      return await q;\n    } catch {\n      return null;\n    }"],
+    ["an array awaited under another name", "    const ps = [item(ctx, id)];\n    const all = ps;\n    try {\n      return await Promise.all(all);\n    } catch {\n      return [];\n    }"],
+    ["awaited in a function called in a try", "    const p = item(ctx, id);\n    const get = async () => await p;\n    try {\n      return await get();\n    } catch {\n      return null;\n    }"],
+  ])("negative: %s: stays", (_, body) => {
+    expect(stays("query", body)).not.toBe("");
   });
 });
 
@@ -168,28 +150,23 @@ describe("c. a write between the call and the await", () => {
     expect(handler).not.toMatch(/async|await/);
   });
 
-  it.each([
-    ["a table a later step reads", '    const p = owner(ctx, id);\n    await ctx.db.insert("owners", { name: "x" });\n    return await p;', `\`p\`, started at line ${L1} and still running at line ${L1 + 1}, where \`ctx.db.insert("owners", { name: "x" })\` writes \`owners\`, which a later step of it reads`],
-    ["by the type of the id", '    const p = owner(ctx, id);\n    await ctx.db.patch(ids[0]!.length ? ("o" as Id<"owners">) : ("o" as Id<"owners">), {});\n    return await p;', "writes `owners`"],
-    ["by an id of no known table", '    const p = owner(ctx, id);\n    await ctx.db.delete(JSON.parse("1"));\n    return await p;', "writes `owners`"],
-    ["in a helper", "    const p = owner(ctx, id);\n    await touch(ctx);\n    return await p;", "where `touch(ctx)` writes `owners`"],
-    ["in a function the analysis cannot follow", "    const p = owner(ctx, id);\n    await ctx.runMutation(ids as never);\n    return await p;", "where `ctx.runMutation(ids as never)` writes `owners`"],
-    ["later in a loop around the push", '    const ps: Promise<string>[] = [];\n    for (const x of ids) {\n      ps.push(owner(ctx, x));\n      await ctx.db.insert("owners", {});\n    }\n    return await Promise.all(ps);', "`ps`, started at line"],
-    ["earlier in a loop around the push (the next turn)", '    const ps: Promise<string>[] = [];\n    for (const x of ids) {\n      await ctx.db.insert("owners", {});\n      ps.push(owner(ctx, x));\n    }\n    return await Promise.all(ps);', "writes `owners`"],
-    ["the load writes what is read in between", '    const p = tidy(ctx, id);\n    const all = await ctx.db.query("owners").collect();\n    await p;\n    return all;', "uses `owners`, which a later step of it writes"],
-  ])("negative: %s: manual", (_, body, why) => {
+  it.each<[string, string]>([
+    ["a table a later step reads", '    const p = owner(ctx, id);\n    await ctx.db.insert("owners", { name: "x" });\n    return await p;'],
+    ["by the type of the id", '    const p = owner(ctx, id);\n    await ctx.db.patch(ids[0]!.length ? ("o" as Id<"owners">) : ("o" as Id<"owners">), {});\n    return await p;'],
+    ["by an id of no known table", '    const p = owner(ctx, id);\n    await ctx.db.delete(JSON.parse("1"));\n    return await p;'],
+    ["in a helper", "    const p = owner(ctx, id);\n    await touch(ctx);\n    return await p;"],
+    ["in a function the analysis cannot follow", "    const p = owner(ctx, id);\n    await ctx.runMutation(ids as never);\n    return await p;"],
+    ["later in a loop around the push", '    const ps: Promise<string>[] = [];\n    for (const x of ids) {\n      ps.push(owner(ctx, x));\n      await ctx.db.insert("owners", {});\n    }\n    return await Promise.all(ps);'],
+    ["earlier in a loop around the push (the next turn)", '    const ps: Promise<string>[] = [];\n    for (const x of ids) {\n      await ctx.db.insert("owners", {});\n      ps.push(owner(ctx, x));\n    }\n    return await Promise.all(ps);'],
+    ["the load writes what is read in between", '    const p = tidy(ctx, id);\n    const all = await ctx.db.query("owners").collect();\n    await p;\n    return all;'],
+  ])("negative: %s: stays", (_, body) => {
     const before = 'async function touch(ctx: MutationCtx) {\n  await ctx.db.insert("owners", {});\n}\nasync function tidy(ctx: MutationCtx, id: Id<"items">) {\n  await ctx.db.get(id);\n  await ctx.db.insert("owners", {});\n}\n';
-    const { why: message, handler } = run("mutation", body, before);
-    const lines = before.split("\n").length - 1;
-    expect(handler).toContain(kept(body));
-    expect(message.replace(/line (\d+)/g, (_m, n: string) => `line ${Number(n) - lines}`)).toContain(why);
-    expect(message).toContain("put the call before or after that line, whichever you mean");
+    expect(stays("mutation", body, before)).not.toBe("");
   });
 
   it("a trigger writes other tables: any write counts", () => {
     const trig = 'import { Triggers } from "convex-helpers/server/triggers";\nconst triggers = new Triggers();\ntriggers.register("logs", async (ctx, change) => {\n  await ctx.db.insert("owners", {});\n});\n';
-    const { why } = run("mutation", '    const p = owner(ctx, id);\n    await ctx.db.insert("logs", {});\n    return await p;', trig);
-    expect(why).toContain("writes `owners`");
+    expect(stays("mutation", '    const p = owner(ctx, id);\n    await ctx.db.insert("logs", {});\n    return await p;', trig)).not.toBe("");
   });
 });
 
@@ -247,7 +224,7 @@ describe("d. a Promise.all of writes whose failure is caught", () => {
     ["elements that count what they did", "    let n = 0;\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        n++;\n      }));\n    } catch {}\n    return n;", /an element changes `n\+\+` \(line \d+\)/],
     ["elements that list what they did", '    const done: string[] = [];\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        done.push(x);\n      }));\n    } catch {}\n    return done;', /an element changes `done\.push`/],
     ["elements that count what they did in a function", "    let n = 0;\n    const bump = () => {\n      n++;\n    };\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        bump();\n      }));\n    } catch {}\n    return n;", /an element changes `n\+\+`/],
-    ["an element that throws before it is a Promise", '    try {\n      await Promise.all(ids.map((x) => {\n        if (x === id) throw new Error("mine");\n        return ctx.db.delete(x);\n      }));\n    } catch {}', /an element may throw before it is a Promise \(a\.ts:\d+\)/],
+    ["an element that throws before it is a Promise", '    try {\n      await Promise.all(ids.map((x) => {\n        if (x === id) throw new Error("mine");\n        return ctx.db.delete(x);\n      }));\n    } catch {}', /an element may throw before it is a Promise \(`if \(x === id\) throw new Error\("mine"\);`, a\.ts:\d+\)/],
     ["a callback that takes the list", "    const drop = (x: Id<\"items\">, i: number, all: Id<\"items\">[]) => ctx.db.delete(all[all.length - 1 - i]!);\n    try {\n      await Promise.all(ids.map(drop));\n    } catch {}", /its callback `drop` takes the list/],
     ["an array filled before, under another name", "    const ps: Promise<void>[] = [];\n    for (const x of ids) ps.push(ctx.db.delete(x));\n    const all = ps;\n    try {\n      await Promise.all(all);\n    } catch {}", /`all` is not made there\. Make the list inside the `Promise\.all`/],
     ["one that started before", '    try {\n      const p = ctx.db.delete(id);\n      await Promise.all([p, ctx.db.insert("logs", {})]);\n    } catch {}', /`p` started before it/],

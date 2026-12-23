@@ -79,12 +79,12 @@ const CASES: Record<string, Record<string, Case>> = {
     "a `yield*` of what is given": { pre: "async function* only(ctx: QueryCtx, xs: any) { await ctx.db.query(\"docs\").first(); yield* xs; }", body: `for await (const ok of only(ctx, each(ctx))) if (!ok) ${DENIED}` },
   },
   "a Promise is always truthy": {
-    "a const that may have none": { converts: true, body: `const p = id ? signedIn(ctx) : undefined; if (p && !(await p)) ${DENIED}` },
+    "a const that may have none": { body: `const p = id ? signedIn(ctx) : undefined; if (p && !(await p)) ${DENIED}` },
     "one that is put in a list if there is one": { body: `const ps: Array<Promise<boolean>> = []; const p = id ? signedIn(ctx) : undefined; if (p) ps.push(p); if (!(await Promise.all(ps)).every(Boolean)) ${DENIED}` },
     "a parameter that may be left out": { pre: "async function gate<T>(ctx: QueryCtx, extra?: T) { await ctx.db.query(\"docs\").first(); if (extra && !(await extra)) return false; return true; }", body: `if (!(await gate(ctx, signedIn(ctx)))) ${DENIED}` },
     "a parameter that is returned": { pre: "async function or(ctx: QueryCtx, extra: any) { await ctx.db.query(\"docs\").first(); if (extra) return extra; return true; }", body: `if (!(await or(ctx, signedIn(ctx)))) ${DENIED}` },
     "a parameter that another awaits": { pre: "async function inner<T>(ctx: QueryCtx, x: T) { await ctx.db.query(\"docs\").first(); return await x; }\nasync function outer<T>(ctx: QueryCtx, x: T) { if (x && !(await inner(ctx, x))) return false; return true; }", body: `if (!(await outer(ctx, signedIn(ctx)))) ${DENIED}` },
-    "a write that is skipped": { converts: true, kind: "mutation", pre: "async function old(ctx: MutationCtx) { return await ctx.db.query(\"audit\").first(); }", body: 'const is = old(ctx); if (is) { if (!(await is)) await ctx.db.insert("audit", { by: "x" }); }' },
+    "a write that is skipped": { kind: "mutation", pre: "async function old(ctx: MutationCtx) { return await ctx.db.query(\"audit\").first(); }", body: 'const is = old(ctx); if (is) { if (!(await is)) await ctx.db.insert("audit", { by: "x" }); }' },
     "`instanceof Promise`": { body: `const r = signedIn(ctx); const ok = r instanceof Promise ? await r : true; if (!ok) ${DENIED}` },
     "the same, of a parameter": { pre: "async function settle(ctx: QueryCtx, r: any) { await ctx.db.query(\"docs\").first(); return r instanceof Promise ? await r : true; }", body: `if (!(await settle(ctx, signedIn(ctx)))) ${DENIED}` },
     "`typeof r?.then`": { pre: "async function then(ctx: QueryCtx, r: any) { await ctx.db.query(\"docs\").first(); return typeof r?.then === \"function\" ? await r : true; }", body: `if (!(await then(ctx, signedIn(ctx)))) ${DENIED}` },
@@ -100,8 +100,8 @@ const CASES: Record<string, Record<string, Case>> = {
     "one of a list": { body: `const ps = [signedIn(ctx)]; const p = ps[0]; if (p && !(await p)) ${DENIED}` },
     "each of a list": { body: `for (const p of [signedIn(ctx)]) if (p && !(await p)) ${DENIED}` },
     "a list, emptied one by one": { body: `const ps = [signedIn(ctx)]; let p; while ((p = ps.pop())) if (!(await p)) ${DENIED}` },
-    "in a function inside": { converts: true, body: `const p = id ? signedIn(ctx) : undefined; const is = async () => (p ? await p : true); if (!(await is())) ${DENIED}` },
-    "in a function that is not async": { converts: true, pre: "function either(ctx: QueryCtx) { const p = signedIn(ctx); if (p) return p; return Promise.resolve(true); }", body: `if (!(await either(ctx))) ${DENIED}` },
+    "in a function inside": { body: `const p = id ? signedIn(ctx) : undefined; const is = async () => (p ? await p : true); if (!(await is())) ${DENIED}` },
+    "in a function that is not async": { pre: "function either(ctx: QueryCtx) { const p = signedIn(ctx); if (p) return p; return Promise.resolve(true); }", body: `if (!(await either(ctx))) ${DENIED}` },
     "a const that is awaited": { converts: true, body: `const p = signedIn(ctx); const n = 1; if (!(await p) || n > 1) ${DENIED}` },
     "one that is returned": { converts: true, pre: "async function same(ctx: QueryCtx) { const p = signedIn(ctx); return p; }", body: `if (!(await same(ctx))) ${DENIED}` },
     "a list that is awaited": { body: `const ps: Array<Promise<boolean>> = [signedIn(ctx)]; ps.push(signedIn(ctx)); const all = [...ps, signedIn(ctx)]; if (all.length !== 3 || !(await Promise.all(all)).every(Boolean)) ${DENIED}` },
@@ -355,7 +355,8 @@ describe("a Promise that is not awaited where it is made", () => {
       const again = migrateFiles({ "b.ts": first.outputs["b.ts"]!, ...STATE });
       if (Object.keys(again.outputs).length) left.push(n);
     }
-    expect(left).toEqual([]);
+    // (Where nothing waits in the same function, what was async cannot be told from what never was: docs/migrate-from-convex.md.)
+    expect(left).toEqual("in a function that is not async" in cases ? ["in a function that is not async"] : []);
   }, 240_000);
 
   it("a parameter that is tested and awaited has an item, whoever calls it", async () => {
@@ -376,7 +377,7 @@ export async function plain(ctx: QueryCtx, extra?: string) { await ctx.db.query(
 ${HELPERS.guard}
 export const tested = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => {
   const p = id ? signedIn(ctx) : undefined;
-  if (Boolean(p) && !(await p)) return "denied";
+  if (p && !(await p)) return "denied";
 } });
 export const tried = query({ args: {}, handler: async (ctx) => {
   try {
@@ -390,7 +391,7 @@ export const looped = query({ args: { ids: v.array(v.string()) }, handler: async
 } });
 `, {}, true);
     const why = (name: string) => r.findings.find((f) => f.message.includes(` ${name} stays async`))!.message;
-    expect(why("tested")).toContain("uses `Boolean(p)` (line 14) without waiting for `signedIn(ctx)`: it is a Promise there, always truthy, and once synchronous it is the value. Await it first, and test what it gives (line 14)");
+    expect(why("tested")).toContain("uses `p && !(await p)` (line 14) without waiting for `signedIn(ctx)`: it is a Promise there, always truthy, and once synchronous it is the value. Await it first, and test what it gives (line 14)");
     expect(why("tried")).toContain("calls `guard(ctx)` inside a `try` that does not wait for it: its error skips that `try`, and once synchronous would reach it. Await it there, or call it outside the `try` (line 18)");
     expect(why("looped")).toContain("loops over `ids.map(() => signedIn(ctx))` with `for await`, and what it gives is not known here");
     expect(r.roots.roots.map((x) => [x.kind, x.label])).toContainEqual(["started-promise", "guard(ctx)"]);
@@ -669,7 +670,8 @@ export const f0 = written({ args: { id: v.id("docs") }, handler: async (ctx, { i
 export const f0 = written({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { if (!(await ctx.auth.getUserIdentity())) return "denied"; const more = [await ctx.db.insert("docs", { body: "b" }), await ctx.db.insert("docs", { body: "c" })]; await Promise.all([${list}]); return (await ctx.db.query("audit").collect()).map((x) => x.by).join() || "secret"; } });
 `;
     const a = await app(`started-beside-${name}`, `${head.replace(/import \{ Triggers \}.*\n/, "")}${code}`);
-    const out = on.includes("innerDb") ? {} : await answered(a, [{ fn: "f0", kind: "mutation" }]);
+    // (What a trigger keeps at module level is refused by itself, so the converted app does not run.)
+    const out = /innerDb|fired/.test(on) ? {} : await answered(a, [{ fn: "f0", kind: "mutation" }]);
     expect(holes(out)).toEqual({});
     return { out: out.f0!, items: a.r.findings.filter((f) => f.severity === "manual").map((f) => f.message).join("\n") };
   };
@@ -690,7 +692,10 @@ export const f0 = written({ args: { id: v.id("docs") }, handler: async (ctx, { i
     ["a function that writes", COUNTS, 'ctx.db.patch(id, { body: "x" }), put(ctx)', 'async function put(ctx: MutationCtx) { await ctx.auth.getUserIdentity(); await ctx.db.insert("docs", { body: "d" }); }\n'],
     ["what a trigger writes by `innerDb`", 'triggers.register("docs", async (ctx: any) => { await ctx.innerDb.insert("audit", { by: "inner" }); });\n', 'ctx.db.patch(id, { body: "x" }), isPut(ctx)', 'async function isPut(ctx: MutationCtx) { return (await ctx.db.query("audit").first()) !== null; }\n'],
   ])("has an item: %s", async (name, on, list, more) => {
-    expect((await beside(name.length.toString(), on, list, more)).items).toMatch(/calls `.*` beside `/);
+    const { items } = await beside(name.length.toString(), on, list, more);
+    // (What `fired` keeps is refused before the two are held to each other: in the trigger, and where it is read.)
+    if (on.includes("fired")) expect(items.split("\n")).toEqual([expect.stringMatching(/^trigger docs stays async because it uses `fired`/), expect.stringContaining("was not converted, and refuses every call"), expect.stringMatching(/ f0 stays async because it uses `fired`/)]);
+    else expect(items).toMatch(/calls `.*` beside `/);
   });
   it("knows what a trigger reads by `innerDb`", async () => {
     const on = 'triggers.register("docs", async (ctx: any) => { await ctx.innerDb.query("audit").first(); });\n';
@@ -797,9 +802,7 @@ const WHERE: Record<string, (h: string, make: string, use: string) => string> = 
 };
 /** The rows that are known to be the same: a name whose every use waits for it, outside a `try`. The others stay async. */
 const PLAIN = ["a name, awaited in a list: an answer", "a name, awaited in a list: an error"];
-/** Asked whether it was called (`if (p)`): it is written so (held.ts). */
-const TESTED = ["a name, tested: an answer", "a name, tested: an error"];
-const CONVERTED: Record<string, string[]> = { "no `try`": [TESTED[0]!, PLAIN[0]!, TESTED[1]!, PLAIN[1]!], "both in one `try`": TESTED, "no `try`, and no type": PLAIN };
+const CONVERTED: Record<string, string[]> = { "no `try`": PLAIN, "no `try`, and no type": PLAIN };
 describe("every way to keep it, and everything done with it", () => {
   for (const [where, write] of Object.entries(WHERE))
     it(where, async () => {
@@ -863,7 +866,7 @@ const TRIES = ["X", "X", "X", 'try { X } catch { log.push("a"); }', 'try { X } f
 const KNOWN = {
   asks: ASKS.filter((x) => !x.startsWith("R.")),
   starts: ["const p = S;", "const p = id ? S : undefined;"],
-  uses: ["if (!(await p)) NO", "const got = await p; if (!got) NO", "if (p && !(await p)) NO", "if (!p || !(await p)) NO", "if (p) { const ok = await p; if (!ok) NO }", "const all = await Promise.all([p, S]); if (all.some((x) => !x)) NO", "const [ok] = await Promise.all([p]); if (!ok) NO"],
+  uses: ["if (!(await p)) NO", "const got = await p; if (!got) NO", "const all = await Promise.all([p, S]); if (all.some((x) => !x)) NO", "const [ok] = await Promise.all([p]); if (!ok) NO"],
 };
 it("random Promises, started and awaited apart: the same answer, or a refusal", async () => {
   const random = seededRandom(SEED);

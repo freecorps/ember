@@ -109,11 +109,12 @@ export class Caches {
     return this.storedBy(by, n) ? this.all.find((c) => !c.fail && c.starts.some((s) => s.set === by && s.e === n)) : undefined;
   }
 
-  /** Whether `n` is put in a cache that stays one of Promises, which is an item of its own: whoever reads it stays async. */
-  refuses(by: ts.Node, n: ts.Node): boolean {
-    if (this.all.some((c) => c.fail && c.starts.some((s) => s.set === by && s.e === n))) return true;
-    const x = outer(by as ts.Expression);
-    return ts.isBinaryExpression(by) && by.right === n && by.operatorToken.kind === ts.SyntaxKind.EqualsToken && this.refuses(x.parent, x);
+  /** The functions that put a load in a cache that stays one of Promises: it goes on when they have ended. */
+  *leave(): Generator<{ f: FnNode; klass: Klass }> {
+    for (const c of this.all) if (c.fail) for (const s of c.starts) {
+      const f = fnOf(s.set);
+      if (f && this.a.classify(s.e).k !== "value") yield { f, klass: c.fail };
+    }
   }
 
   /** Finds the caches of the app, before anything is classified. */
@@ -666,7 +667,7 @@ export class Caches {
     if (loose && v && !v.nullable && !v.maybeUndefined) return "";
     if (t) return { node: t.node, to: t.to === "empty" ? "missing" : "has" };
     if (!or) return { why: `\`${norm(p, 50)}\` (${this.a.where(p)}) uses a missing entry as a value. ${ask}` };
-    if (ts.isCallExpression(y) ? !repeatable(y.arguments[0]!) || !repeatable((skipOuter(y.expression) as ts.PropertyAccessExpression).expression) : !repeatable(y)) return { why: `\`${norm(or, 50)}\` (${this.a.where(or)}) asks for ${c.slot ? "a field of an object" : "a key"} that is computed there. Put ${c.slot ? "the object" : "the key"} in a \`const\`${c.slot ? "" : ` and ask \`${c.name}.has(key)\``}` };
+    if (ts.isCallExpression(y) ? !repeatable(this.a, y.arguments[0]!) || !repeatable(this.a, (skipOuter(y.expression) as ts.PropertyAccessExpression).expression) : !repeatable(this.a, y)) return { why: `\`${norm(or, 50)}\` (${this.a.where(or)}) asks for ${c.slot ? "a field of an object" : "a key"} that is computed there. Put ${c.slot ? "the object" : "the key"} in a \`const\`${c.slot ? "" : ` and ask \`${c.name}.has(key)\``}` };
     return { node: or, to: "or" };
   }
   /** What the results of a cache are called where `take` reads it (`Item | null`), when its type is written in that file. */
@@ -1030,21 +1031,17 @@ export class Caches {
   }
 }
 
-/** An expression that gives the same value written twice. */
-export function repeatable(e: ts.Expression): boolean {
+/** An expression that gives the same value written twice, and does nothing: no member is a getter of the app. */
+export function repeatable(a: Analysis, e: ts.Expression): boolean {
   const x = skipOuter(e);
+  const to = (y: ts.Expression): boolean => repeatable(a, y);
   if (ts.isIdentifier(x) || ts.isLiteralExpression(x) || x.kind === ts.SyntaxKind.ThisKeyword) return true;
-  if (ts.isPropertyAccessExpression(x)) return repeatable(x.expression);
-  if (ts.isTemplateExpression(x)) return x.templateSpans.every((s) => repeatable(s.expression));
-  if (ts.isBinaryExpression(x)) return x.operatorToken.kind === ts.SyntaxKind.PlusToken && repeatable(x.left) && repeatable(x.right);
-  if (ts.isElementAccessExpression(x)) return repeatable(x.expression) && repeatable(x.argumentExpression);
+  if (ts.isPropertyAccessExpression(x)) return !((a.checker.getSymbolAtLocation(x.name)?.flags ?? 0) & ts.SymbolFlags.Accessor) && to(x.expression);
+  if (ts.isTemplateExpression(x)) return x.templateSpans.every((s) => to(s.expression));
+  if (ts.isBinaryExpression(x)) return x.operatorToken.kind === ts.SyntaxKind.PlusToken && to(x.left) && to(x.right);
+  if (ts.isElementAccessExpression(x)) return to(x.expression) && to(x.argumentExpression);
   return false;
 }
-/** Whether an error of either is answered by a `try` of its own function (they are in different ones). */
-export const inTry = (n: ts.Node): ts.TryStatement | undefined => {
-  const f = fnOf(n);
-  return f && triesAround(n, f)[0];
-};
 /** Whether the name `x` of a class (declared as `own`) hands the class itself to something, which may make an instance of it. */
 function isGiven(x: ts.Identifier, own: ts.Identifier): boolean {
   const e = outer(x);

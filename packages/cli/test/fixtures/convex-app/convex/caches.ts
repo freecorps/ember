@@ -60,9 +60,7 @@ export const lengths = query({
     const rows = new Map<Id<"notes">, Promise<Doc<"notes"> | null>>();
     for (const id of ids) if (!rows.has(id)) rows.set(id, ctx.db.get(id));
     const kept = (await Promise.all([...rows.values()])).length;
-    // Started only when asked for, and asked whether it was.
-    const head = first ? ctx.db.get(first) : null;
-    return { all, kept, head: head ? ((await head)?.body ?? "missing") : "not asked" };
+    return { all, kept, head: first ? ((await ctx.db.get(first))?.body ?? "missing") : "not asked" };
   },
 });
 

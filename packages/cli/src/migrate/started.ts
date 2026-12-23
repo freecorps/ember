@@ -49,6 +49,8 @@ interface Wait {
 }
 
 const K = ts.SyntaxKind;
+/** `p = x`, `p ??= x`, `p ||= x`. */
+const KEEPS = new Set([K.EqualsToken, K.QuestionQuestionEqualsToken, K.BarBarEqualsToken]);
 const SETTLES = new Set(["then", "catch", "finally"]);
 /** A function of any kind, a field's initial value, a static block: its code runs when something else says so. */
 const isOwnRun = (n: ts.Node): boolean => ts.isFunctionLike(n) || ts.isPropertyDeclaration(n) || ts.isClassStaticBlockDeclaration(n);
@@ -91,11 +93,13 @@ export class StartedCalls {
   /** The sets that two calls of a list add to. */
   private readonly adds = new Map<ts.Node, { root: Candidate; n: ts.Node; x: ts.Node }>();
   /** The lists of which each item reads or changes a row that another may write, with the function around each. */
-  private readonly shared = new Map<ts.Node, SharedRow & { root: Candidate }>();
+  private readonly shared = new Map<ts.Node, { root: Candidate; shared: readonly SharedRow[] }>();
   /** The lists of which each item adds to one list, or changes what it is given. */
   private readonly items = new Map<ts.Node, { root: Candidate; adds?: ts.Node; given?: boolean }>();
   /** Where the calls of a list may fail, and a `catch` looks at the error. */
   private readonly failing = new Map<ts.Node, { root: Candidate; fail: [ts.Node, ts.Node]; by: ts.Node }>();
+  /** The calls that are put in what stays a cache of Promises: they go on when the function that made them ends. */
+  private readonly alone = new Set<ts.CallExpression>();
   private count = 0;
   private awaits: Awaits;
   constructor(a: Analysis) {
@@ -139,8 +143,12 @@ export class StartedCalls {
     }
     // Every place where one of them is called, by any name: also in code that is no function of a query's.
     for (const [f, root] of gives) for (const e of a.callers.records.ends(f)) this.end(e, f, root, gives);
+    for (const n of this.alone) this.leftAlone(n);
     // Who calls one that stays as it is, and does not wait for it, stays too: nothing there would refuse.
-    for (const f of this.found.keys()) {
+    const stays = new Map<FnNode, { verb: string; klass: Klass }>();
+    for (const { f, klass } of a.caches.leave()) stays.set(f, { verb: "uses", klass });
+    for (const [f, [x]] of this.found) stays.set(f, x!);
+    for (const [f, { verb, klass }] of stays) {
       const seen = new Set<ts.Node>();
       const up = (at: ts.Node): void => {
         if (seen.has(at)) return;
@@ -150,7 +158,7 @@ export class StartedCalls {
         const run = runOf(at);
         const by = isFnNode(run) ? a.candidates.get(run) : undefined;
         if (by && a.sync.has(by.node) && rootOf(by).node !== f)
-          return this.add(rootOf(by), at, "uses", `\`${a.nameOf(f)}\` (${a.where(f)}) without waiting for it, and that one has to stay as it is: it ${this.found.get(f)![0]!.verb} ${this.found.get(f)![0]!.klass.why}`, this.found.get(f)![0]!.klass.root!.at);
+          return this.add(rootOf(by), at, "uses", `\`${a.nameOf(f)}\` (${a.where(f)}) without waiting for it, and that one has to stay as it is: it ${verb} ${klass.why}`, klass.root!.at);
         if (by) return;
         // Code that is no candidate (a constructor, a function that makes a callback) has it for whoever runs it.
         const cls = ts.isFunctionLike(run) || ts.isPropertyDeclaration(run) ? run.parent : undefined;
@@ -162,6 +170,26 @@ export class StartedCalls {
       for (const { at } of a.callers.records.ends(f)) up(at);
     }
     return this.count > before;
+  }
+
+  /**
+   * `this.loads.set(id, bump(ctx, id))` in what stays an object of Promises, in a function that does not wait for it: who
+   * calls that function goes on beside `bump`, and a synchronous one would be over before it. (One that reads the Promise
+   * has the reason that it is one.)
+   */
+  private leftAlone(n: ts.CallExpression): void {
+    const a = this.a;
+    const seen = new Set<ts.Node>();
+    const up = (at: ts.Node): void => {
+      const run = runOf(at);
+      if (seen.has(run)) return;
+      seen.add(run);
+      const by = isFnNode(run) ? a.candidates.get(run) : undefined;
+      if (by && a.sync.has(by.node)) this.add(rootOf(by), at, "calls", `${at === n ? "" : `\`${norm(outerOf(at).parent, 60)}\`, which keeps `}\`${norm(n, 60)}\`${at === n ? "" : ` (${a.where(n)})`} for later and does not wait for it: in Convex it goes on beside what comes after it. Await it where it is started`, n);
+      if (by) return;
+      if (isFnNode(run)) for (const e of a.callers.records.ends(run)) up(e.at);
+    };
+    up(n);
   }
 
   private again: boolean | undefined;
@@ -203,18 +231,19 @@ export class StartedCalls {
     }
     if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync") return true;
     if (promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
-    const f = a.functionOf(skipOuter(x.expression));
-    if (!f || !a.sync.has(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;
-    return isAsync(f) || promiseReturn(f) || (depth < 8 && a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1)));
+    const own = a.functionOf(skipOuter(x.expression));
+    // (`fn(x)`, of a function that is given it by all that call it.)
+    return (own ? [own] : (a.handedTo(x.expression) ?? [])).some((f) => a.sync.has(f) && !(f as ts.FunctionDeclaration).asteriskToken && (isAsync(f) || promiseReturn(f) || (depth < 8 && a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1)))));
   }
   /** The same of what a function returns: a call, a branch of a conditional, a const. */
   private gives(e: ts.Expression, depth: number): boolean {
     const x = skipOuter(e);
     if (ts.isCallExpression(x)) return this.isStarted(x, depth);
     if (ts.isConditionalExpression(x)) return this.gives(x.whenTrue, depth) || this.gives(x.whenFalse, depth);
-    if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return this.gives(x.left, depth) || this.gives(x.right, depth);
-    const init = ts.isIdentifier(x) && depth < 8 ? this.a.constInit(x) : undefined;
-    return !!init && this.gives(init, depth + 1);
+    if (ts.isBinaryExpression(x) && (LOGICAL.has(x.operatorToken.kind) || KEEPS.has(x.operatorToken.kind))) return this.gives(x.left, depth) || this.gives(x.right, depth);
+    if (this.a.caches.readBy(x)) return true;
+    const d = ts.isIdentifier(x) && depth < 8 ? this.a.declOf(x) : undefined;
+    return !!d && ts.isVariableDeclaration(d) && !!this.a.held.leavesOf(d)?.some((y) => this.gives(y, depth + 1));
   }
   /** `ids.map((id) => check(ctx, id))`: a list of them. */
   private isStartedList(x: ts.CallExpression): boolean {
@@ -263,7 +292,7 @@ export class StartedCalls {
   // --------------------------------------------------------------------------- the ways it may be written
 
   /** What waits for `x` there: `await x`, `return x`, or `await Promise.all([x])`. `isList`: `x` is a list of them. */
-  private waitOf(x: ts.Node, isList: boolean): Wait | undefined {
+  waitOf(x: ts.Node, isList: boolean): Wait | undefined {
     const y = isList ? outerOf(x) : wholeOf(x);
     const p = y.parent;
     if (isList) {
@@ -295,11 +324,12 @@ export class StartedCalls {
     if (wait) return this.waited(root, n, n, wait, gives);
     const y = isList ? outerOf(n) : wholeOf(n);
     const p = y.parent;
-    if (this.a.held.keeps(p, y)) return this.stored(root, n);
-    if (ts.isVariableDeclaration(p) && !isLocalConst(p) && this.a.held.isFollowed(p)) return this.stored(root, n);
+    if (this.a.held.keeps(p, y)) return;
+    if (ts.isVariableDeclaration(p) && !isLocalConst(p) && this.a.held.isFollowed(p)) return;
     if (ts.isPropertyAccessExpression(p) && isSettle(p.parent)) return; // (what comes after it is asked of the `.then()`)
     if (ts.isExpressionStatement(p) || ts.isVoidExpression(p)) return this.dropped(root, n, p);
-    if (this.a.caches.refuses(p, y) || this.a.keptInClass(y as ts.Expression) || (!isList && this.pushed(root, n, gives))) return;
+    if (this.a.keptInClass(y as ts.Expression)) return void this.alone.add(n);
+    if (!isList && this.pushed(root, n, gives)) return;
     const inList = !isList && ts.isArrayLiteralExpression(p);
     const d = inList ? outerOf(p).parent : p;
     if (ts.isVariableDeclaration(d) && isLocalConst(d) && !this.a.references.exposed(d)) return this.kept(root, n, d, isList || inList, gives);
@@ -438,7 +468,7 @@ export class StartedCalls {
       if (does.adds || does.given) this.items.set(n, { root, ...does });
     }
     const shared = this.db.sharedRead(each);
-    if (shared) this.shared.set(n, { root, ...shared });
+    if (shared.length) this.shared.set(n, { root, shared });
     return false;
   }
   /**
@@ -497,6 +527,7 @@ export class StartedCalls {
   }
   private dropped(root: Candidate, n: ts.CallExpression, at: ts.Node): void {
     if (this.isSafe(n)) return;
+    if (this.a.held.startsLoad(n)) return this.add(root, n, "calls", `\`${norm(n, 60)}\` without waiting for it, and it starts what a cache keeps for whoever asks next: they wait for the same load in Convex, and get its error where they do, and once synchronous it ends, or fails, here. Await it`, n);
     if (around(n).tried) return this.missed(root, n);
     const catcher = this.catcher(at);
     if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` without waiting for it: its error goes nowhere, and once synchronous it may be caught (${this.a.where(catcher)}). Await it, in a \`try\` if it may fail`, n);
@@ -511,7 +542,7 @@ export class StartedCalls {
     // (A variable that is asked whether it was called, or put in a cache: held.ts writes that, and answers for what is between.)
     if (!isList && uses.some((r) => this.a.held.keeps(outerOf(r).parent, outerOf(r)) || (!this.waitOf(r, false) && this.a.held.answers(r)))) {
       for (const r of uses) this.taken(r, r, root, gives);
-      return this.stored(root, n);
+      return;
     }
     for (const r of [...uses].sort((x, y) => x.pos - y.pos)) {
       const wait = this.waitOf(r, isList);
@@ -567,24 +598,51 @@ export class StartedCalls {
     if (ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && (held.isFollowed(p) || !this.a.references.of(p).length)) return;
     this.uses(root, e, ts.isIfStatement(p) || ts.isTemplateSpan(p) || !ts.isExpression(p) ? y : p, asks(p, y));
   }
-  /**
-   * A call whose Promise goes in a cache or a variable that is followed. held.ts asks what its error and its writes do to
-   * the rest; here, that nothing can tell it is done sooner: it is waited for next, or it only reads, nothing it reads is
-   * changed, and nothing catches its error.
-   */
-  private stored(root: Candidate, n: ts.CallExpression): void {
-    const { held } = this.a;
-    if (this.isSafe(n)) return;
-    const { fn } = around(n);
+  /** Whether one of `ends`, or a later read of the entry it is put in, waits for `n` next: with nothing between that could tell. */
+  isNext(e: ts.Expression, ends: readonly ts.Expression[]): boolean {
+    const n = skipOuter(e) as ts.CallExpression;
+    const { fn, tried } = around(n);
     const body = isFnNode(fn) ? fn.body : undefined;
-    const ends = [...held.ends(n), ...this.readsAfter(n, body)];
-    const isNext = (e: ts.Expression): boolean => !!body && around(e).fn === fn && around(e).tried === around(n).tried && e.pos >= n.end && !this.between(n, e, body);
-    if (ends.some((e) => isIn(n, e) || isNext(e))) return;
+    return [...ends, ...this.readsAfter(n, body)].some((x) => isIn(n, x) || (!!body && around(x).fn === fn && around(x).tried === tried && x.pos >= n.end && !this.between(n, x, body)));
+  }
+  /** What `n` changes that it did not make itself. */
+  changesOf(n: ts.Node): Iterable<ts.Node | string> {
+    return this.db.of(n).changes.keys();
+  }
+  /** Whether Convex does `n` whole where it is called too: a call on the ctx. Only its error comes later. */
+  isAtOnce(n: ts.Expression): boolean {
+    return this.db.isAtOnce(n);
+  }
+  /** Why it matters when `n` runs; undefined: it only reads, and nothing changes what it reads. */
+  whyNot(n: ts.Expression): string | undefined {
     const does = this.db.of(n);
-    // (A call on the ctx is done where it is made, in Convex too: only its error comes later.)
-    if (!this.db.isAtOnce(n) && (!this.db.isRead(n) || does.sees.size)) return this.add(root, n, "calls", `\`${norm(n, 60)}\`, which is waited for later${ends[0] ? ` (${this.a.where(ends[0])})` : ""}, and it changes something, or reads what may be changed: in Convex it goes on beside what comes after it, and once synchronous it ends before that. Await it where it is called`, n);
-    const catcher = this.catcher(this.outOfEach(n)) ?? ends.map((e) => this.catcher(e)).find((x) => x);
-    if (catcher) this.add(root, n, "calls", `\`${norm(n, 60)}\` and waits for it later: once synchronous its error comes sooner, and it may be caught (${this.a.where(catcher)}). Await it where it is called`, n);
+    if (!this.db.isRead(n)) return "it changes something";
+    if (does.sees.size) return "it reads what may be changed";
+    if (!does.reads.size) return undefined;
+    for (const by of this.writers(n)) {
+      if (!by) return "what else runs with it is not known";
+      if (clash(does, { reads: new Set(), writes: this.db.of(by.body ?? by).writes, changes: new Map(), sees: new Set() })) return `it reads a table that ${this.a.nameOf(by)} (${this.a.where(by)}) writes`;
+    }
+    return undefined;
+  }
+  /** The mutations that may run `n`, and an `undefined` for the callers that are not seen. */
+  private writers(n: ts.Node): Array<FnNode | undefined> {
+    const out: Array<FnNode | undefined> = [];
+    const seen = new Set<ts.Node>();
+    const climb = (f: ts.Node): void => {
+      if (seen.has(f)) return;
+      seen.add(f);
+      const c = isFnNode(f) ? this.a.candidates.get(f) : undefined;
+      // (A query cannot write, whatever it calls.)
+      if (c?.role === "handler") return c.kind === "query" ? undefined : void out.push(c.node);
+      const up = runOf(f);
+      if (isFnNode(up)) return climb(up);
+      const uses = isFnNode(f) ? this.a.usesOf(f) : null;
+      if (!uses) out.push(undefined);
+      else for (const u of uses) climb(runOf(u));
+    };
+    climb(runOf(n));
+    return out;
   }
 
   /** `if (!cache.has(id)) cache.set(id, load(ctx, id)); return cache.get(id)!;`: where what it put there is read again, and waited for. */
@@ -610,7 +668,7 @@ export class StartedCalls {
   }
 
   /** `ctx.auth`: it does not fail, and has nothing to do with the database. (And what is given to `Promise.resolve` is asked itself.) */
-  private isSafe(n: ts.CallExpression): boolean {
+  isSafe(n: ts.CallExpression): boolean {
     return !isSettle(n) && (this.a.chain(n)?.[1] === "auth" || ["resolve", "reject"].includes(promiseStatic(n) ?? ""));
   }
   /** The first thing that runs after `n` and before `end` that is not known to leave no trace. */
@@ -710,7 +768,7 @@ export class StartedCalls {
     for (const [set, { root, n, x }] of this.adds)
       if (this.a.sync.has(root.node)) this.a.find(n, "review", "parallel-writes", `${root.name}: \`${norm(n, 60)}\` and \`${norm(x, 60)}\` add to one \`Set\` (${this.a.where(set)}): in Convex they go on by turns, and now all that the first adds comes before what the second adds. It holds the same; check that nothing depends on its order`);
     const say = (root: Candidate, at: ts.Node, code: string, what: string): void => void (this.a.sync.has(root.node) && this.a.find(at, "review", code, `${root.name}: ${what}`));
-    for (const [list, { root, read, table, isWrite }] of this.shared) {
+    for (const [list, { root, shared }] of this.shared) for (const { read, table, isWrite } of shared) {
       const t = table === "*" ? "a table that is not known here" : `\`${table}\``;
       say(root, read, "parallel-writes", isWrite
         ? `\`${norm(read, 60)}\` changes a row of ${t} for each item of \`${norm(list, 40)}\`, by an id that two of them may have: in Convex they go on by turns, and now each ends before the next begins, so the last of the list has the last word. Check that this is what is meant`
