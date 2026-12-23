@@ -4,40 +4,67 @@
 // that is not known, through a `db` that is not wrapped.
 
 import ts from "typescript";
-import { isFnNode, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { runsWith } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
 
-/** What a name holds: a `ctx` or a `db`, wrapped or not, an object with such in it, or a function. */
-type Held = { is: "ctx" | "db"; fires: boolean } | { is: "object"; has: Map<string, Held> } | { is: "fn"; fn: FnNode };
+/** What a name holds: a `ctx` (`has`: what a copy of it declares) or a `db`, wrapped or not, an object or a list with such in it, or a function. */
+type Held = { is: "ctx"; fires: boolean; has?: Map<string, Held> } | { is: "db"; fires: boolean } | { is: "object"; has: Map<string, Held>; list?: "exact" | "loose" } | { is: "fn"; fn: FnNode };
 type Names = Map<ts.Symbol, Held>;
 /** The arguments before the document of each write, when the table is named. */
 const WRITES: Record<string, number> = { insert: 2, patch: 3, replace: 3, delete: 2 };
+/** The calls followed for one mutation, and how deep: past them, it may write. */
+const WALKS = 5000;
+const DEEP = 60;
+const EITHER = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
+const ASSIGNS = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
 
-const keyText = (h: Held | undefined): string => (!h ? "" : h.is === "fn" ? `f${h.fn.getSourceFile().fileName}:${h.fn.pos}` : h.is === "object" ? `{${[...h.has].map(([k, x]) => `${k}:${keyText(x)}`).join()}}` : `${h.is}${h.fires}`);
+const keyText = (h: Held | undefined): string => {
+  if (!h) return "";
+  if (h.is === "fn") return `f${h.fn.getSourceFile().fileName}:${h.fn.pos}`;
+  const has = "has" in h && h.has ? `{${[...h.has].map(([k, x]) => `${k}:${keyText(x)}`).join()}}` : "";
+  return h.is === "object" ? `${h.list ?? ""}${has}` : `${h.is}${h.fires}${has}`;
+};
+/** Whether a write through it, or through what it holds, fires no trigger. */
+const isOpen = (h: Held | undefined): boolean => !!h && h.is !== "fn" && (("fires" in h && !h.fires) || ("has" in h && !!h.has && [...h.has.values()].some(isOpen)));
+/** Of what a value may be: the one that fires none. */
+const worst = (hs: ReadonlyArray<Held | undefined>): Held | undefined => hs.find(isOpen) ?? hs.find((h) => h);
+/** The function that runs `n`. */
+const runnerOf = (n: ts.Node): ts.Node | undefined => ts.findAncestor(n.parent, (p) => ts.isFunctionLike(p));
 
 /** The functions that may write to one of `tables` with no trigger fired in Convex: `lend (loans.ts:12)`. */
 export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): string[] {
   const out = new Set<string>();
   /** The one whose handler is followed. */
   let name = "";
-  let seen = new Set<string>();
+  /** What each function followed returns, by what it is given. */
+  let seen = new Map<string, Held | undefined>();
+  let depth = 0;
 
   const symbolOf = (n: ts.Node) => a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? n.parent : n);
   const bind = (at: ts.BindingName, h: Held | undefined, names: Names): void => {
-    if (!h) return;
     if (ts.isIdentifier(at)) {
-      const s = a.symbolOf(at);
+      const s = h && a.symbolOf(at);
       if (s) names.set(s, h);
-    } else if (ts.isObjectBindingPattern(at)) {
-      for (const x of at.elements) {
-        const key = x.propertyName ?? x.name;
-        if (x.dotDotDotToken) bind(x.name, h, names);
-        else if (ts.isIdentifier(key) || ts.isStringLiteral(key)) bind(x.name, member(h, key.text), names);
-      }
+      return;
     }
+    at.elements.forEach((x, i) => {
+      if (ts.isOmittedExpression(x)) return;
+      const key = ts.isArrayBindingPattern(at) ? String(i) : keyOf(x.propertyName ?? x.name);
+      const own = x.dotDotDotToken ? (h?.is === "object" && h.list ? { ...h, list: "loose" as const } : h) : key === undefined ? (isOpen(h) ? h : undefined) : member(h, key);
+      bind(x.name, own ?? (x.initializer && held(x.initializer, names)), names);
+    });
   };
-  const member = (h: Held | undefined, key: string): Held | undefined => (h?.is === "ctx" ? (key === "db" ? { is: "db", fires: h.fires } : key === "innerDb" ? { is: "db", fires: false } : undefined) : h?.is === "object" ? h.has.get(key) : undefined);
+  const member = (h: Held | undefined, key: string): Held | undefined => {
+    if (h?.is === "object") return h.list === "loose" && /^\d+$/.test(key) ? worst([...h.has.values()]) : h.has.get(key);
+    if (h?.is !== "ctx") return undefined;
+    return h.has?.get(key) ?? (key === "db" ? { is: "db", fires: h.fires } : key === "innerDb" ? { is: "db", fires: false } : undefined);
+  };
+  /** The key of `x["key"]`, `x[0]`. */
+  const indexOf = (x: ts.ElementAccessExpression): string | undefined => {
+    const i = skipOuter(x.argumentExpression);
+    return ts.isStringLiteralLike(i) || ts.isNumericLiteral(i) ? i.text : undefined;
+  };
   const held = (e: ts.Expression, names: Names): Held | undefined => {
     const x = skipOuter(e);
     if (isFnNode(x)) return { is: "fn", fn: x };
@@ -49,66 +76,213 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
     }
     if (ts.isAwaitExpression(x)) return held(x.expression, names);
     if (ts.isPropertyAccessExpression(x)) return member(held(x.expression, names), x.name.text);
-    if (ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression)) return member(held(x.expression, names), x.argumentExpression.text);
-    if (ts.isCallExpression(x)) return a.isWrapDB(x) ? { is: "ctx", fires: true } : undefined;
-    if (ts.isConditionalExpression(x) || (ts.isBinaryExpression(x) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(x.operatorToken.kind))) {
-      const both = ts.isConditionalExpression(x) ? [held(x.whenTrue, names), held(x.whenFalse, names)] : [held(x.left, names), held(x.right, names)];
-      return both.find((h) => h && "fires" in h && !h.fires) ?? both.find((h) => h);
+    if (ts.isElementAccessExpression(x)) {
+      const key = indexOf(x);
+      return key === undefined ? undefined : member(held(x.expression, names), key);
     }
-    if (!ts.isObjectLiteralExpression(x)) return undefined;
-    // `{ ...ctx, reader }` is a `ctx` too, with the `db` that comes last.
-    let ctx: Extract<Held, { is: "ctx" | "db" }> | undefined;
+    if (ts.isCallExpression(x)) return call(x, names);
+    if (ts.isConditionalExpression(x)) return worst([held(x.whenTrue, names), held(x.whenFalse, names)]);
+    if (ts.isBinaryExpression(x)) {
+      if (EITHER.has(x.operatorToken.kind)) return worst([held(x.left, names), held(x.right, names)]);
+      return ASSIGNS.has(x.operatorToken.kind) || x.operatorToken.kind === ts.SyntaxKind.CommaToken ? held(x.right, names) : undefined;
+    }
+    if (ts.isArrayLiteralExpression(x)) return listOf(x.elements, names);
+    return ts.isObjectLiteralExpression(x) ? merged(x.properties.map((p) => [ts.isSpreadAssignment(p) ? undefined : (keyOf(p.name) ?? "?"), ts.isSpreadAssignment(p) ? held(p.expression, names) : ts.isPropertyAssignment(p) ? held(p.initializer, names) : ts.isShorthandPropertyAssignment(p) ? held(p.name, names) : undefined])) : undefined;
+  };
+  /** An object by its parts, in order (no key: a spread). `{ ...ctx, reader }` is a `ctx` too, with the `db` that comes last. */
+  const merged = (parts: ReadonlyArray<readonly [string | undefined, Held | undefined]>): Held | undefined => {
+    let ctx: Extract<Held, { is: "ctx" }> | undefined;
     const has = new Map<string, Held>();
-    for (const p of x.properties) {
-      const h = ts.isSpreadAssignment(p) ? held(p.expression, names) : ts.isPropertyAssignment(p) ? held(p.initializer, names) : ts.isShorthandPropertyAssignment(p) ? held(p.name, names) : undefined;
-      if (ts.isSpreadAssignment(p)) {
-        if (h?.is === "ctx") ctx = h;
-        if (h?.is === "object") for (const [k, y] of h.has) has.set(k, y);
-      } else if (h && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) {
-        has.set(p.name.text, h);
-        if (ctx && p.name.text === "db" && h.is === "db") ctx = { is: "ctx", fires: h.fires };
+    for (const [key, h] of parts) {
+      if (key !== undefined) {
+        if (h) has.set(key, h);
+        else if (key !== "db") has.delete(key);
+        if (ctx && key === "db" && h?.is === "db") ctx = { is: "ctx", fires: h.fires };
+        continue;
+      }
+      if (h?.is === "ctx") (ctx = { is: "ctx", fires: h.fires }), has.delete("db");
+      if (h && "has" in h && h.has) for (const [k, y] of h.has) has.set(k, y);
+    }
+    return ctx ? { ...ctx, ...(has.size ? { has } : {}) } : has.size ? { is: "object", has } : undefined;
+  };
+  const listOf = (xs: readonly ts.Expression[], names: Names): Held | undefined => {
+    const { given, exact } = givenBy(xs, names);
+    const has = new Map(given.flatMap((h, i): Array<[string, Held]> => (h ? [[String(i), h]] : [])));
+    return has.size ? { is: "object", has, list: exact ? "exact" : "loose" } : undefined;
+  };
+  /** What each argument, or element, is; not `exact`: after a spread that is not seen whole, one may be at any place. */
+  const givenBy = (xs: readonly ts.Expression[], names: Names): { given: Array<Held | undefined>; exact: boolean } => {
+    const given: Array<Held | undefined> = [];
+    let exact = true;
+    for (const x of xs) {
+      const h = held(ts.isSpreadElement(x) ? x.expression : x, names);
+      if (!ts.isSpreadElement(x)) given.push(h);
+      else {
+        exact = false;
+        if (h?.is === "object") given.push(...h.has.values());
       }
     }
-    return ctx ?? (has.size ? { is: "object", has } : undefined);
+    return { given, exact };
   };
-  const isOpen = (h: Held | undefined): boolean => !!h && (h.is === "object" ? [...h.has.values()].some(isOpen) : h.is !== "fn" && !h.fires);
 
-  const call = (n: ts.CallExpression, names: Names): void => {
-    const callee = skipOuter(n.expression);
-    const on = ts.isPropertyAccessExpression(callee) ? held(callee.expression, names) : undefined;
-    if (on?.is === "db" && ts.isPropertyAccessExpression(callee)) {
-      if (!on.fires && Object.hasOwn(WRITES, callee.name.text) && mayBeOf(a, n, callee.name.text, tables)) out.add(name);
-      return;
+  /** Follows a call: what it returns, as far as that is seen. */
+  const call = (n: ts.CallExpression, names: Names): Held | undefined => {
+    if (a.isWrapDB(n)) {
+      const h = n.arguments[0] && held(n.arguments[0], names);
+      return { is: "ctx", fires: true, ...(h?.is === "ctx" && h.has ? { has: new Map([...h.has].filter(([k]) => k !== "db")) } : {}) };
     }
-    const given = n.arguments.map((x) => (ts.isSpreadElement(x) ? undefined : held(x, names)));
-    if (!given.some((h) => h && h.is !== "fn") || a.isWrapDB(n)) return;
-    const f = held(callee, names);
-    const own = f?.is === "fn" ? f.fn : a.functionOf(callee);
-    const to = own ? [own] : a.callers.records.calledAt(callee);
-    if (to) return to.forEach((fn) => walk(fn, given, names));
-    // (One of the app that is not told: it may write. A library knows none of the app's tables.)
+    const callee = skipOuter(n.expression);
+    const on = ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee) ? held(callee.expression, names) : undefined;
+    const method = ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isElementAccessExpression(callee) ? indexOf(callee) : undefined;
+    if (on?.is === "db") {
+      // (By a name that is computed, it may be any.)
+      if (!on.fires && (method === undefined || (Object.hasOwn(WRITES, method) && mayBeOf(a, n, method, tables)))) out.add(name);
+      return undefined;
+    }
+    let { given, exact } = givenBy(n.arguments, names);
     const d = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee) : undefined;
-    if (d && a.inProject(d) && given.some(isOpen)) out.add(name);
+    if (!given.some((h) => h && h.is !== "fn")) return undefined;
+    // `Object.assign({}, ctx, { reader })` is the object that the spread makes.
+    const of = method !== undefined && ts.isPropertyAccessExpression(callee) && ["Object", "Reflect", "Promise"].includes(callee.expression.getText()) && !(d && a.inProject(d)) ? `${callee.expression.getText()}.${method}` : undefined;
+    if (of === "Object.assign" && exact && !isKept(n.arguments[0])) return merged(given.map((h) => [undefined, h]));
+    if (of === "Object.freeze" || of === "Promise.resolve") return given[0];
+    let target = on === undefined || method === undefined ? undefined : member(on, method);
+    if (!target && !on) target = held(callee, names);
+    let own = target?.is === "fn" ? target.fn : a.functionOf(callee);
+    // `lend.call(null, ctx)`
+    if (!own && method === "call" && ts.isPropertyAccessExpression(callee)) {
+      const f = held(callee.expression, names);
+      own = f?.is === "fn" ? f.fn : a.functionOf(callee.expression);
+      if (own) given = given.slice(1);
+    }
+    const to = own ? [own] : a.callers.records.calledAt(callee);
+    const open = given.some(isOpen);
+    if (to?.every((fn) => runs(fn))) return worst(to.map((fn) => walk(runs(fn)!, given, exact, names)));
+    // One of the app that is not told may write, and so may a function given to one that is not the app's. (A library knows
+    // none of the app's tables.)
+    if (open && (of !== undefined || (d ? a.inProject(d) : !isOutside(callee)) || ["call", "apply", "bind"].includes(method ?? "") || given.some((h) => h?.is === "fn"))) out.add(name);
+    return undefined;
   };
-  const walk = (fn: FnNode, given: ReadonlyArray<Held | undefined>, around: Names): void => {
-    const key = `${fn.getSourceFile().fileName}:${fn.pos}|${given.map(keyText).join()}`;
-    if (seen.has(key) || !fn.body) return;
-    seen.add(key);
+  /** The one with the body, of a function with overloads; undefined: a class that extends its own may have another. */
+  const runs = (fn: FnNode): FnNode | undefined => {
+    const all = fn.body ? [fn] : ((fn.name && a.symbolOf(fn.name)?.declarations) ?? []).filter((d): d is FnNode => isFnNode(d) && !!d.body);
+    return all.length === 1 && !(ts.isMethodDeclaration(all[0]!) && ts.isClassLike(all[0]!.parent) && isExtended(all[0]!.parent)) ? all[0] : undefined;
+  };
+  /** `Object.assign(box, …)` writes to what has a name. */
+  const isKept = (e: ts.Expression | undefined): boolean => !!e && !ts.isObjectLiteralExpression(skipOuter(e));
+  /** Named by an import of a package: also when it is not installed here. */
+  const isOutside = (e: ts.Expression): boolean => {
+    let x = skipOuter(e);
+    while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isCallExpression(x)) x = skipOuter(x.expression);
+    const s = ts.isIdentifier(x) ? a.symbolOf(x)?.declarations?.[0] : undefined;
+    const from = s && ts.findAncestor(s, ts.isImportDeclaration);
+    return !!from && ts.isStringLiteral(from.moduleSpecifier) && !from.moduleSpecifier.text.startsWith(".");
+  };
+  let extended: Set<ts.Declaration> | undefined;
+  const isExtended = (c: ts.ClassLikeDeclaration): boolean => {
+    if (!extended) {
+      extended = new Set();
+      const visit = (n: ts.Node): void => {
+        const base = ts.isClassLike(n) && n.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+        const d = base && a.declOf(ts.isPropertyAccessExpression(base) ? base.name : base);
+        if (d) extended!.add(d);
+        ts.forEachChild(n, visit);
+      };
+      for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+    }
+    return extended.has(c);
+  };
+
+  /** Whether an expression that is `open` is put where this does not follow it: a field, a class, a list's method. */
+  const isLost = (n: ts.Expression, h: Held, fn: FnNode): boolean => {
+    const x = outerOf(n);
+    const p = x.parent;
+    if (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) {
+      if (p.expression !== x) return false;
+      const key = ts.isPropertyAccessExpression(p) ? p.name.text : indexOf(p);
+      if (h.is === "db") {
+        // (A write that is called was judged there.)
+        const q = outerOf(p).parent;
+        return (key === undefined || Object.hasOwn(WRITES, key)) && !(ts.isCallExpression(q) && skipOuter(q.expression) === p);
+      }
+      return key === undefined || (h.is === "object" && !!h.list && !/^(\d+|length)$/.test(key));
+    }
+    if (ts.isCallExpression(p) || ts.isExpressionStatement(p) || ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p) || ts.isArrayLiteralExpression(p) || ts.isShorthandPropertyAssignment(p)) return false;
+    if (ts.isSpreadElement(p) || ts.isAwaitExpression(p) || ts.isVoidExpression(p) || ts.isTypeOfExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isTemplateSpan(p)) return false;
+    if (ts.isPropertyAssignment(p)) return keyOf(p.name) === undefined;
+    if (ts.isSpreadAssignment(p)) return h.is === "db";
+    if (ts.isConditionalExpression(p) || ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p)) return false;
+    if (ts.isBinaryExpression(p)) {
+      if (!ASSIGNS.has(p.operatorToken.kind) || p.left === x) return false;
+      // (A name of the module is read by other functions, that this may not follow.)
+      const d = ts.isIdentifier(p.left) ? a.symbolOf(p.left)?.valueDeclaration : undefined;
+      return !d || !runnerOf(d);
+    }
+    if (ts.isReturnStatement(p) || ts.isArrowFunction(p)) return (ts.isArrowFunction(p) ? p : runnerOf(p)) !== fn;
+    if (ts.isNewExpression(p)) {
+      const d = a.declOf(ts.isPropertyAccessExpression(p.expression) ? p.expression.name : p.expression);
+      return d ? a.inProject(d) : !isOutside(p.expression);
+    }
+    return true;
+  };
+
+  const walk = (fn: FnNode, args: ReadonlyArray<Held | undefined>, exact: boolean, around: Names): Held | undefined => {
+    // (One written in another function also reads the names of that one.)
+    const key = `${fn.getSourceFile().fileName}:${fn.pos}|${exact}|${args.map(keyText).join()}|${runnerOf(fn) ? [...around.values()].map(keyText).join() : ""}`;
+    if (seen.has(key) || !fn.body) return seen.get(key);
+    if (seen.size > WALKS || depth > DEEP) {
+      if (args.some(isOpen)) out.add(name);
+      return undefined;
+    }
+    seen.set(key, undefined);
+    depth++;
     const names: Names = new Map(around);
-    paramsOf(fn).forEach((p, i) => bind(p.name, p.dotDotDotToken ? undefined : given[i], names));
+    const any = exact ? undefined : worst(args);
+    paramsOf(fn).forEach((p, i) => {
+      const rest = p.dotDotDotToken ? args.slice(exact ? i : 0) : undefined;
+      const h = rest ? (rest.some((y) => y) ? ({ is: "object", list: exact ? "exact" : "loose", has: new Map(rest.flatMap((y, j): Array<[string, Held]> => (y ? [[String(j), y]] : []))) } as const) : undefined) : exact ? args[i] : any;
+      bind(p.name, h ?? (p.initializer && held(p.initializer, names)), names);
+    });
+    // What each name may be, first: a function written above an assignment reads it too.
+    const learn = (n: ts.Node): void => {
+      if (ts.isTypeNode(n)) return;
+      if (ts.isVariableDeclaration(n) && n.initializer) bind(n.name, held(n.initializer, names), names);
+      if (n !== fn && ts.isFunctionLike(n)) for (const p of n.parameters) if (p.initializer) bind(p.name, held(p.initializer, names), names);
+      if (ts.isBinaryExpression(n) && ASSIGNS.has(n.operatorToken.kind) && ts.isIdentifier(n.left)) {
+        const s = a.symbolOf(n.left);
+        const h = worst([s && names.get(s), held(n.right, names)]);
+        if (s && h) names.set(s, h);
+      }
+      ts.forEachChild(n, learn);
+    };
+    learn(fn.body);
+    learn(fn.body);
+    const results: Array<Held | undefined> = ts.isBlock(fn.body) ? [] : [held(fn.body, names)];
     const visit = (n: ts.Node): void => {
       if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
-      if (ts.isVariableDeclaration(n) && n.initializer) bind(n.name, held(n.initializer, names), names);
-      if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(n.left)) bind(n.left, held(n.right, names), names);
+      if (ts.isReturnStatement(n) && n.expression && runnerOf(n) === fn) results.push(held(n.expression, names));
       if (ts.isCallExpression(n)) call(n, names);
+      if (isRead(n)) {
+        const h = held(n, names);
+        if (h && isOpen(h) && isLost(n, h, fn)) out.add(name);
+      } else if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) || ts.isObjectLiteralExpression(n) || ts.isArrayLiteralExpression(n) || ts.isCallExpression(n) || ts.isConditionalExpression(n) || ts.isAwaitExpression(n) || (ts.isBinaryExpression(n) && EITHER.has(n.operatorToken.kind))) {
+        const h = held(n, names);
+        if (h && isOpen(h) && isLost(n, h, fn)) out.add(name);
+      }
       ts.forEachChild(n, visit);
     };
+    if (usesArguments(fn) && args.some(isOpen)) out.add(name);
+    for (const p of paramsOf(fn)) if (p.initializer) visit(p.initializer);
     visit(fn.body);
+    depth--;
+    const result = worst(results);
+    seen.set(key, result);
+    return result;
   };
   const start = (fn: FnNode, at: ts.Node, fires: boolean) => {
     name = `\`${a.nameOf(at)}\` (${a.where(at)})`;
-    seen = new Set();
-    walk(fn, [{ is: "ctx", fires }], new Map());
+    seen = new Map();
+    walk(fn, [{ is: "ctx", fires }], true, new Map());
   };
 
   // (What this follows is not what decides who calls a function.)
@@ -150,6 +324,15 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
   for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
   a.followed = before;
   return [...out];
+}
+
+/** A name that is read as a value (not one that is declared, a key, or a member's). */
+function isRead(n: ts.Node): n is ts.Identifier {
+  if (!ts.isIdentifier(n)) return false;
+  const p = n.parent;
+  if (ts.isPropertyAccessExpression(p)) return p.expression === n;
+  if (ts.isBindingElement(p) || ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isParameter(p)) return p.initializer === n;
+  return !ts.isFunctionLike(p) || (ts.isArrowFunction(p) && p.body === n);
 }
 
 /** Whether a write may be to one of `tables`: by the name written there, or by the type of the id. */

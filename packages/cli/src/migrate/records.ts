@@ -11,7 +11,7 @@
 // runs (`syncValue`, analyze.ts).
 
 import ts from "typescript";
-import { isFnNode, outerOf, paramsOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { isInNamespace, type References } from "./references.ts";
 
 /** Where a function ends: called at `at` (or given there to what calls it in place), or out of sight. */
@@ -598,13 +598,3 @@ function thisIn(f: FnNode | ts.AccessorDeclaration): ts.Node[] {
   return out;
 }
 const isAsyncFn = (f: FnNode): boolean => !!ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
-export const usesArguments = (f: FnNode): boolean => {
-  let hit = false;
-  const visit = (n: ts.Node): void => {
-    if (hit || ts.isTypeNode(n)) return;
-    if (ts.isIdentifier(n) && n.text === "arguments") hit = true;
-    ts.forEachChild(n, visit);
-  };
-  if (!ts.isArrowFunction(f) && f.body) visit(f.body);
-  return hit;
-};

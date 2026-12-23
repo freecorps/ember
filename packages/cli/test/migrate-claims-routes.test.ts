@@ -52,6 +52,7 @@ const FOLLOWED: Record<string, Route> = {
   givenAmong: (r, _, n) => said(`return read${n}({ who: ${ID}, desk: 1 });`, `const read${n} = ({ who }: { who: any; desk: number }) => ${r("who")};`),
   givenRest: (r, _, n) => said(`return read${n}(1, 2, ${ID});`, `const read${n} = (_: number, ...xs: any[]) => ${r("xs[1]")};`),
   givenEither: (r, _, n) => said(`return (id ? read${n} : other${n})(${ID});`, `const read${n} = (who: any) => ${r("who")};\nconst other${n} = (_: any) => 7;`),
+  givenBesideArguments: (r, _, n) => said(`return read${n}(${ID}, { arguments: 1 });`, `const read${n} = (who: any, log: any) => { const n = function (..._: any[]) { return arguments.length; }; return log.arguments && n(1) ? ${r("who")} : 7; };`),
   inside: (r) => said(`const who: any = ${ID}; const read = () => ${r("who")}; return read();`),
   logged: (r) => said(`const who: any = ${ID}; if (!id) console.log("read by", JSON.stringify(who)); return ${r("who")};`),
   written: (r) => said(`const all: any = { ...${ID} }; all.desk = 1; return ${r("all")};`),
@@ -97,6 +98,7 @@ const LOST: Record<string, Route> = {
   madeAnother: (r, _, n) => said(`return new Desk${n}().read${n}(${ID});`, `class Desk${n} { constructor() { return { read${n}: (who: any) => ${r("who")} } as any; } read${n}(_: any): any { return 7; } }`),
   byField: (r, _, n) => said(`return new Desk${n}().read${n}(${ID});`, `class Desk${n} { read${n}: (who: any) => any = (who: any) => ${r("who")}; }`),
   decorated: (r, _, n) => said(`return new Desk${n}().read${n}(${ID});`, `const by${n} = (_: any, _c: any): any => (who: any) => ${r("who")};\nclass Desk${n} { @by${n} read${n}(_: any): any { return 7; } }`),
+  argsDefault: (r, _, n) => said(`return read${n}(${ID});`, `function read${n}(_?: any, all: any = arguments) { return ${r("all[0]")}; }`),
   args: (r, _, n) => said(`return read${n}(${ID});`, `function read${n}(_?: any) { return ${r("arguments[0]")}; }`),
   spreadArgs: (r, _, n) => said(`return read${n}(...([${ID}] as const));`, `const read${n} = (who: any) => ${r("who")};`),
   json: (r) => said(`const who: any = JSON.parse(JSON.stringify(${ID})); return ${r("who")};`),
@@ -267,6 +269,23 @@ describe("ember migrate convex: an app that writes to the auth of a ctx", () => 
     const out: Record<string, unknown> = {};
     for (const [name, body] of Object.entries(KEEPS)) out[name] = await claims(name, body);
     expect(out).toEqual(Object.fromEntries(Object.keys(KEEPS).map((n) => [n, { moved: [true, true], said: [] }])));
+  }, 60_000);
+  it("also one that a file beside the functions directory makes, and not a harmless one there", async () => {
+    const put = `const PUT: any = { getUserIdentity: async () => (${OWN}) };\n`;
+    const beside: Record<string, [string, boolean]> = {
+      byName: [`${put}export const change = (c: any) => { c.auth = PUT; };`, false],
+      assigned: [`${put}export const change = (c: any) => { Object.assign(c, { auth: PUT }); };`, false],
+      computed: [`${put}const at = (o: Record<string, string>, k: string) => { o[k] = PUT; };\nexport const change = (c: any) => { at(c, "auth"); };`, false],
+      others: [`const seen: Record<string, number> = {};\nexport const change = (c: any) => { c.desk = 1; seen[String(1)] = 2; Object.assign(c, { seat: 1 }); return { ...c }; };`, true],
+    };
+    const source = `import { change } from "../shared/become";\n${HEAD}${NEED}export const f = query({ args: { id: v.id("docs") }, handler: async (ctx): Promise<any> => { change(ctx); return await need(ctx); } });\n`;
+    for (const [name, [text, moves]] of Object.entries(beside)) {
+      const files = { "../shared/become.ts": `${text}\n` };
+      const { r } = await app(`auth-beside-${name}`, source, files, true);
+      expect([name, r.outputs["b.ts"]!.includes("who?.claims?.email"), r.findings.filter((f) => f.code === "identity-field").length]).toEqual([name, moves, moves ? 0 : 1]);
+      const out = await compare(await app(`auth-beside-${name}-run`, source, files), [{ fn: "f", kind: "query" }], ["ana"]);
+      expect([name, out.f!.original[0]]).toEqual([name, { value: moves ? "ana@library.test" : "own@library.test" }]);
+    }
   }, 60_000);
   // (That each gives another answer in Convex: what is kept is kept for a reason.)
   it("each of these writes changes who asks, in Convex", async () => {

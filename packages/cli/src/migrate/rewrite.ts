@@ -570,8 +570,10 @@ export class FileRewriter {
         this.e.replace(input.getStart(sf), input.initializer.getStart(sf), `${start}(`);
         this.e.insert(input.initializer.end, `)${end}`);
       } else if (ts.isMethodDeclaration(input)) {
-        this.e.insert(input.getStart(sf), `${start}({ `);
-        this.e.insert(input.end, ` }).input${end}`);
+        // (A function there: what a method gets has no type from the call.)
+        this.e.insert(input.getStart(sf), `${start}(`);
+        this.e.replace(input.name.getStart(sf), input.name.end, "function ");
+        this.e.insert(input.end, `)${end}`);
       } else this.e.replace(input.getStart(sf), input.end, `${start}${input.name.text}${end}`);
     }
     this.count(`${which}({ args, input }) → .use({ args, handler })`);

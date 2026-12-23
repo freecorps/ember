@@ -13,7 +13,7 @@ import { BETTER_AUTH_PKG } from "./auth-config.ts";
 import { packageName, quiet } from "./auth-path.ts";
 import { BetterAuth, promotedFiles } from "./better-auth.ts";
 import { updateOneThrew } from "./component-version.ts";
-import { claimsItem, replacedClaims } from "./identity.ts";
+import { claimsItem, replacedClaims, unconvertedItems } from "./identity.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
@@ -353,6 +353,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   a.reportBlocked();
   triggersItem(a);
   claimsItem(a);
+  unconvertedItems(a);
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
     outputs.set(f, text);
     files.push({ file: f, status: "generated", changes });

@@ -7,7 +7,7 @@ import ts from "typescript";
 import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS } from "./apis.ts";
 import { classesOf } from "./classes.ts";
-import { isTest } from "./references.ts";
+import { isOwn, isTest } from "./references.ts";
 
 type Test = (e: ts.Expression) => boolean;
 type Seen = Set<ts.Node>;
@@ -64,8 +64,8 @@ const WRITERS = new Set(["assign", "defineProperty", "defineProperties", "setPro
  * Whether nothing in the app may change the `auth` of a real one. Asked of the write, not of what it writes to: a `ctx` has too
  * many ways to a name (`[ctx].forEach(become)`, `const box = { ctx }`, `this.c`), so a write of a member `auth` or
  * `getUserIdentity` to any object counts, one by a computed name to what may be a `ctx` by its type too, and `Object.assign` and
- * the like, unless what they write to is an object made there, or is seen to be other members. (Not a package that writes to
- * the `ctx` it is given.)
+ * the like, unless what they write to is an object made there, or is seen to be other members. In every file of the app that
+ * the functions import, also beside their directory. (Not a package that writes to the `ctx` it is given.)
  */
 function isAuthKept(a: Analysis): boolean {
   let out = kept.get(a);
@@ -75,7 +75,7 @@ function isAuthKept(a: Analysis): boolean {
       changed ||= changesAuth(a, n);
       if (!changed) ts.forEachChild(n, visit);
     };
-    for (const sf of a.program.getSourceFiles()) if (!changed && a.files.has(sf.fileName) && !isTest(a.program, sf)) visit(sf);
+    for (const sf of a.program.getSourceFiles()) if (!changed && isOwn(sf) && !isTest(a.program, sf)) visit(sf);
     kept.set(a, (out = !changed));
   }
   return out;
@@ -180,7 +180,7 @@ function mayBeCtx(a: Analysis, e: ts.Expression, seen: Seen): boolean {
 function declared(a: Analysis, x: ts.Expression): ts.VariableDeclaration | ts.ParameterDeclaration | (ts.BindingElement & { parent: ts.ObjectBindingPattern }) | undefined {
   const ds = ts.isIdentifier(x) ? a.symbolOf(ts.isShorthandPropertyAssignment(x.parent) && x.parent.name === x ? x.parent : x)?.declarations : undefined;
   const d = ds?.length === 1 ? ds[0]! : undefined;
-  if (!d || !a.inProject(d)) return undefined;
+  if (!d || !isOwn(d.getSourceFile())) return undefined;
   return ts.isVariableDeclaration(d) || ts.isParameter(d) || (ts.isBindingElement(d) && ts.isObjectBindingPattern(d.parent)) ? (d as ReturnType<typeof declared>) : undefined;
 }
 const isConst = (d: ts.VariableDeclaration): boolean => !!d.initializer && ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const);

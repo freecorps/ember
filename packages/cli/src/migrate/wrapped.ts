@@ -17,9 +17,9 @@
 // that did not convert (rewrite.ts). One made from an action's builder is left as it is: its handlers stay asynchronous.
 
 import ts from "typescript";
-import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import type { BuilderKind } from "./apis.ts";
-import { enclosing, Records, usesArguments } from "./records.ts";
+import { enclosing, Records } from "./records.ts";
 import type { References } from "./references.ts";
 
 export class Wrapped {

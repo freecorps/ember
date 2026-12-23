@@ -106,6 +106,15 @@ export const isFnNode = (n: ts.Node): n is FnNode =>
 /** The parameters that a call gives its arguments to, in order: not a `this` that only has a type. */
 export const paramsOf = (fn: FnNode | undefined): readonly ts.ParameterDeclaration[] => fn?.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === "this")) ?? [];
 
+/** Whether a function reads its `arguments`, in it, its defaults or its arrows: not a member of that name, nor those of a function in it. */
+export function usesArguments(fn: FnNode): boolean {
+  const visit = (n: ts.Node): boolean => {
+    if (ts.isIdentifier(n) && n.text === "arguments") return !((ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent) || ts.isMethodSignature(n.parent) || ts.isPropertySignature(n.parent)) && n.parent.name === n) && !(ts.isBindingElement(n.parent) && n.parent.propertyName === n);
+    return !(ts.isFunctionLike(n) && !ts.isArrowFunction(n)) && !!ts.forEachChild(n, visit);
+  };
+  return !ts.isArrowFunction(fn) && [...fn.parameters, ...(fn.body ? [fn.body] : [])].some(visit);
+}
+
 export function skipOuter(e: ts.Expression): ts.Expression {
   for (;;) {
     if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) e = e.expression;

@@ -22,7 +22,7 @@
 // - It is not made from itself.
 
 import ts from "typescript";
-import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
 
@@ -113,6 +113,7 @@ const HOW = {
   triggersTwice: "what it is built on wraps `ctx.db` with triggers already (in Convex a write through both never ends): wrap it once",
   triggersSome: "in Convex only some of what it returns has the `ctx.db` that fires triggers (another `return`, or a `...ctx` after it), and in Ember every write does: return `triggers.wrapDB(ctx)` each time, last",
   cycle: "it is made from itself",
+  overCycle: "it is made from a builder that is made from itself",
   triggerReads: (names: string) => `a trigger reads ${names} of the \`ctx\` a builder made: in Ember triggers run for every write, with a \`ctx\` of their own (docs/design/txn-state.md)`,
   writes: (what: string) => `\`${what}\` writes through a \`ctx.db\` that fires no triggers in Convex, and in Ember every write does: the app has triggers, and the table it writes to is one of theirs, or is not written there as a string`,
   fn: (what: string) => `\`${what}\` is not one function the codemod can read: a \`const\` or a \`function\` of the app, declared once and never reassigned`,
@@ -146,12 +147,21 @@ export function planBuilder(a: Analysis, n: ts.CallExpression, which: string): B
   if (!known) plans.set(a, (known = new Map()));
   // Those it is made from first, one after the other: a plan inside a plan, however many, would run out of stack.
   const todo: ts.CallExpression[] = [];
-  let at: ts.CallExpression | "cycle" | undefined = n;
-  while (at && at !== "cycle" && !known.has(at)) {
-    if (todo.includes(at)) at = "cycle";
-    else at = builderUnder(a, todo[todo.push(at) - 1]!);
+  let at: ts.CallExpression | undefined = n;
+  // Of those, the first that is on the cycle: the ones over it are only made from it.
+  let on = -1;
+  while (at && !known.has(at)) {
+    todo.push(at);
+    const under = builderUnder(a, at);
+    if (under === "cycle" || (under && todo.includes(under))) {
+      on = under === "cycle" ? todo.length - 1 : todo.indexOf(under);
+      break;
+    }
+    at = under;
   }
-  for (const x of todo.reverse()) known.set(x, at === "cycle" ? { form: "refuse", reasons: [HOW.cycle], base: false } : makePlan(a, x, a.importOf(x.expression)?.name ?? which));
+  const below = on < 0 && at ? known.get(at) : undefined;
+  const isOver = on >= 0 || (below?.form === "refuse" && below.reasons.some((r) => r === HOW.cycle || r === HOW.overCycle));
+  for (const [i, x] of [...todo.entries()].reverse()) known.set(x, isOver ? { form: "refuse", reasons: [on >= 0 && i >= on ? HOW.cycle : HOW.overCycle], base: false } : makePlan(a, x, a.importOf(x.expression)?.name ?? which));
   return known.get(n)!;
 }
 /** What a base is, through constants: the call that makes it, or an expression of another kind. */
@@ -960,17 +970,6 @@ const isWithin = (n: ts.Node, of: ts.Node): boolean => n === of || (!!n.parent &
 function isTopLevel(d: ts.Node): boolean {
   for (let p: ts.Node = d.parent; p; p = p.parent) if (isFnNode(p)) return false;
   return true;
-}
-
-function usesArguments(fn: FnNode): boolean {
-  let hit = false;
-  const visit = (n: ts.Node): void => {
-    if (ts.isIdentifier(n) && n.text === "arguments") hit = true;
-    // An arrow function has its parent's `arguments`.
-    if (!hit && !(isFnNode(n) && !ts.isArrowFunction(n))) ts.forEachChild(n, visit);
-  };
-  if (fn.body) visit(fn.body);
-  return hit;
 }
 
 // ------------------------------------------------------------------------------------------------ the arguments
