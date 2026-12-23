@@ -1,4 +1,4 @@
-import { claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { actionRun, claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
 import { ActionRunner, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
@@ -1075,7 +1075,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       if (own) {
         try {
           const ctx = runner.scopedCtx(own.scope, hookShard(own.def.shard, own.config));
-          await own.def.handler(ctx as never, batch as never);
+          await actionRun((mine) => own.def.handler(mine(ctx) as never, batch as never));
         } catch (e) {
           console.error(`ember: queue ${batch.queue} (component ${own.scope.join("/")}) failed: ${(e as Error).message}`);
           batch.retryAll();
@@ -1254,7 +1254,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
       const ctx = actions(env).scopedCtx(hook.scope, hookShard(hook.def.shard, hook.config));
       try {
-        await hook.def.handler(ctx as never, message);
+        await actionRun((own) => hook.def.handler(own(ctx) as never, message));
       } catch (e) {
         // Thrown out of email(): Email Routing does not accept the message (the sender's server sees a failure).
         console.error(`ember: email() for ${to} (component ${hook.scope.join("/")}) failed: ${(e as Error).message}`);
