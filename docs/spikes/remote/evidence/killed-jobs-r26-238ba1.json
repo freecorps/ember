@@ -1,0 +1,1600 @@
+{
+ "mode": "remote",
+ "run": "238ba1",
+ "startedAt": "2026-12-23T12:45:53.455Z",
+ "checks": [
+  {
+   "q": "1, CPU",
+   "rule": "every killer fails with JobKilled after 5 counted attempts, started at most 7 times (eight: 42, acted: 8)",
+   "ok": true,
+   "got": [
+    {
+     "shard": "cpu-0",
+     "starts": 5,
+     "outcomes": {
+      "ok": 12,
+      "exceededCpu": 5
+     }
+    },
+    {
+     "shard": "cpu-1",
+     "starts": 7,
+     "outcomes": {
+      "exceededCpu": 7,
+      "ok": 10
+     }
+    },
+    {
+     "shard": "cpu-2",
+     "starts": 7,
+     "outcomes": {
+      "exceededCpu": 7,
+      "ok": 11
+     }
+    },
+    {
+     "shard": "cpu-3",
+     "starts": 7,
+     "outcomes": {
+      "exceededCpu": 7,
+      "ok": 13
+     }
+    },
+    {
+     "shard": "eight",
+     "starts": 42,
+     "outcomes": {
+      "exceededCpu": 42,
+      "ok": 74
+     }
+    },
+    {
+     "shard": "acted",
+     "starts": 7,
+     "outcomes": {
+      "exceededCpu": 7,
+      "ok": 13
+     }
+    }
+   ]
+  },
+  {
+   "q": "1, memory",
+   "rule": "the same, and the memory limit ended at least one of these turns",
+   "ok": null,
+   "got": [
+    {
+     "shard": "mem-0",
+     "starts": 7,
+     "outcomes": {
+      "exception": 7,
+      "ok": 12
+     }
+    },
+    {
+     "shard": "mem-1",
+     "starts": 7,
+     "outcomes": {
+      "exception": 7,
+      "ok": 13
+     }
+    },
+    {
+     "shard": "mem-2",
+     "starts": 7,
+     "outcomes": {
+      "exception": 7,
+      "ok": 12
+     }
+    },
+    {
+     "shard": "mem-3",
+     "starts": 7,
+     "outcomes": {
+      "exception": 7,
+      "ok": 13
+     }
+    }
+   ]
+  },
+  {
+   "q": "1, action",
+   "rule": "an action that kills before its first I/O fails with JobKilled after its 2 counted attempts, started at most 3 times",
+   "ok": true,
+   "got": [
+    {
+     "shard": "act",
+     "starts": 3,
+     "outcomes": {
+      "exceededCpu": 3,
+      "ok": 3
+     }
+    }
+   ]
+  },
+  {
+   "q": "2, CPU",
+   "rule": "every other job ran once with no attempt charged, and every due row was delivered once",
+   "ok": true,
+   "got": [
+    {
+     "shard": "cpu-0",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 1,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "cpu-1",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 1,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "cpu-2",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 0,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "cpu-3",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 0,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "eight",
+     "wrong": [],
+     "due": {
+      "rows": 0,
+      "far": 0,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "acted",
+     "wrong": [],
+     "due": {
+      "rows": 0,
+      "far": 0,
+      "wrong": 0
+     }
+    }
+   ]
+  },
+  {
+   "q": "2, memory",
+   "rule": "the same",
+   "ok": null,
+   "got": [
+    {
+     "shard": "mem-0",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 1,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "mem-1",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 1,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "mem-2",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 0,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "mem-3",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 0,
+      "wrong": 0
+     }
+    }
+   ]
+  },
+  {
+   "q": "2, action",
+   "rule": "the same",
+   "ok": true,
+   "got": [
+    {
+     "shard": "act",
+     "wrong": [],
+     "due": {
+      "rows": 0,
+      "far": 0,
+      "wrong": 0
+     }
+    }
+   ]
+  },
+  {
+   "q": "3",
+   "rule": "each shard ended by itself, with no request",
+   "ok": true,
+   "got": [
+    {
+     "shard": "cpu-0",
+     "overMs": 141848,
+     "open": 0,
+     "woken": 0,
+     "kills": 5,
+     "worst": 1
+    },
+    {
+     "shard": "cpu-1",
+     "overMs": 64831,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "cpu-2",
+     "overMs": 117829,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "cpu-3",
+     "overMs": 219374,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "eight",
+     "overMs": 299202,
+     "open": 0,
+     "woken": 0,
+     "kills": 42,
+     "worst": 2
+    },
+    {
+     "shard": "acted",
+     "overMs": 203935,
+     "open": 0,
+     "woken": 0,
+     "kills": 6,
+     "worst": 1
+    },
+    {
+     "shard": "mem-0",
+     "overMs": 148456,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "mem-1",
+     "overMs": 208914,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "mem-2",
+     "overMs": 162268,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "mem-3",
+     "overMs": 207749,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "act",
+     "overMs": 608553,
+     "open": 0,
+     "woken": 0,
+     "kills": 0,
+     "worst": 0
+    },
+    {
+     "shard": "together",
+     "overMs": 0,
+     "open": 0,
+     "woken": 0,
+     "kills": 0,
+     "worst": 0
+    },
+    {
+     "shard": "timed",
+     "overMs": 24796,
+     "open": 0,
+     "woken": 0,
+     "kills": 0,
+     "worst": 0
+    }
+   ]
+  },
+  {
+   "q": "6",
+   "rule": "an action that ended before a killer in the same turn started once",
+   "ok": true,
+   "got": [
+    {
+     "shard": "acted",
+     "quick": {
+      "state": "success",
+      "attempts": 1,
+      "starts": 1
+     }
+    }
+   ]
+  },
+  {
+   "q": "4",
+   "rule": "50 jobs that are over the limit only together: all succeed",
+   "ok": null,
+   "got": {
+    "notSucceeded": 0,
+    "kills": 0,
+    "charged": []
+   }
+  }
+ ],
+ "invalid": [],
+ "shards": {
+  "cpu-0": {
+   "shard": "cpu-0",
+   "quietMs": 60700,
+   "overMs": 141848,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    }
+   ],
+   "starts": 5,
+   "outcomes": {
+    "ok": 12,
+    "exceededCpu": 5
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 8,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 1,
+    "wrong": 0
+   },
+   "worst": 1,
+   "kills": 5,
+   "tries": [
+    16473,
+    16646,
+    23101,
+    23201,
+    24125,
+    31090,
+    33090,
+    59312,
+    59357,
+    66186,
+    70186,
+    119370,
+    119416,
+    126776,
+    134777,
+    134822,
+    141800
+   ]
+  },
+  "cpu-1": {
+   "shard": "cpu-1",
+   "quietMs": 60149,
+   "overMs": 64831,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exceededCpu": 7,
+    "ok": 10
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 7,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 1,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    0,
+    6792,
+    15961,
+    16115,
+    22358,
+    22443,
+    23358,
+    30175,
+    32176,
+    32218,
+    39046,
+    43047,
+    43080,
+    49970,
+    57971,
+    58003,
+    64786
+   ]
+  },
+  "cpu-2": {
+   "shard": "cpu-2",
+   "quietMs": 60398,
+   "overMs": 117829,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exceededCpu": 7,
+    "ok": 11
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 8,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    0,
+    7010,
+    15820,
+    16028,
+    22641,
+    22742,
+    23670,
+    30410,
+    32410,
+    84996,
+    85047,
+    91808,
+    95809,
+    95860,
+    102766,
+    110767,
+    110817,
+    117780
+   ]
+  },
+  "cpu-3": {
+   "shard": "cpu-3",
+   "quietMs": 60561,
+   "overMs": 219374,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exceededCpu": 7,
+    "ok": 13
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 10,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    2,
+    6824,
+    15319,
+    15524,
+    21771,
+    21875,
+    22771,
+    29999,
+    31999,
+    92076,
+    92129,
+    99171,
+    103171,
+    152138,
+    152190,
+    158955,
+    166955,
+    212199,
+    212252,
+    219324
+   ]
+  },
+  "mem-0": {
+   "shard": "mem-0",
+   "quietMs": 60632,
+   "overMs": 148456,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exception": 7,
+    "ok": 12
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 9,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 1,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    1,
+    5068,
+    12063,
+    12251,
+    17234,
+    17325,
+    18723,
+    23778,
+    25778,
+    83077,
+    83131,
+    88000,
+    92001,
+    92057,
+    97215,
+    105215,
+    143096,
+    143154,
+    148421
+   ]
+  },
+  "mem-1": {
+   "shard": "mem-1",
+   "quietMs": 60830,
+   "overMs": 208914,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exception": 7,
+    "ok": 13
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 10,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 1,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    0,
+    5624,
+    13454,
+    13586,
+    18683,
+    18744,
+    19786,
+    25579,
+    27579,
+    83797,
+    83840,
+    88460,
+    92460,
+    143953,
+    143996,
+    148738,
+    156738,
+    204071,
+    204119,
+    208892
+   ]
+  },
+  "mem-2": {
+   "shard": "mem-2",
+   "quietMs": 60341,
+   "overMs": 162268,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exception": 7,
+    "ok": 12
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 9,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    0,
+    6051,
+    13432,
+    13599,
+    19072,
+    19144,
+    20072,
+    25927,
+    27927,
+    81966,
+    82021,
+    88408,
+    92408,
+    142014,
+    142070,
+    148088,
+    156089,
+    156140,
+    162250
+   ]
+  },
+  "mem-3": {
+   "shard": "mem-3",
+   "quietMs": 60265,
+   "overMs": 207749,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exception": 7,
+    "ok": 13
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 10,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    0,
+    5257,
+    12606,
+    12759,
+    17623,
+    17690,
+    18798,
+    23995,
+    25995,
+    82353,
+    82393,
+    87483,
+    91483,
+    142536,
+    142584,
+    147196,
+    155196,
+    202760,
+    202809,
+    207726
+   ]
+  },
+  "acted": {
+   "shard": "acted",
+   "quietMs": 60477,
+   "overMs": 203935,
+   "killers": [
+    {
+     "n": 1,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {
+    "exceededCpu": 7,
+    "ok": 13
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 10,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "quick": {
+    "state": "success",
+    "attempts": 1,
+    "starts": 1
+   },
+   "good": 20,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 1,
+   "kills": 6,
+   "tries": [
+    0,
+    7108,
+    15471,
+    15567,
+    21892,
+    21982,
+    22892,
+    29875,
+    31875,
+    76505,
+    76550,
+    83731,
+    87731,
+    136628,
+    136675,
+    143654,
+    151654,
+    196815,
+    196865,
+    203880
+   ]
+  },
+  "act": {
+   "shard": "act",
+   "quietMs": 71951,
+   "overMs": 608553,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 2,
+     "starts": 3
+    }
+   ],
+   "starts": 3,
+   "outcomes": {
+    "exceededCpu": 3,
+    "ok": 3
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 4,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 20,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 0,
+   "kills": 0,
+   "tries": [
+    0,
+    7242,
+    11814,
+    307401,
+    308401,
+    608553
+   ]
+  },
+  "eight": {
+   "shard": "eight",
+   "quietMs": 60552,
+   "overMs": 299202,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    },
+    {
+     "n": 1,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 2,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 3,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 4,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 5,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 6,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 7,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    }
+   ],
+   "starts": 42,
+   "outcomes": {
+    "exceededCpu": 42,
+    "ok": 74
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 42,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 42,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 42,
+   "tries": [
+    0,
+    6921,
+    15434,
+    15523,
+    21854,
+    21945,
+    28560,
+    28639,
+    35379,
+    35458,
+    41730,
+    41819,
+    48468,
+    48560,
+    54854,
+    54954,
+    61638,
+    61719,
+    68035,
+    68134,
+    68207,
+    69160,
+    76129,
+    76230,
+    76304,
+    83313,
+    83402,
+    83478,
+    90598,
+    90686,
+    90772,
+    97854,
+    97957,
+    98034,
+    104861,
+    104958,
+    105036,
+    112004,
+    112104,
+    112179,
+    118909,
+    118991,
+    119067,
+    126192,
+    126285,
+    126362,
+    133591,
+    133681,
+    133756,
+    140893,
+    140974,
+    141054,
+    147937,
+    148023,
+    148099,
+    155171,
+    155260,
+    155337,
+    162310,
+    162395,
+    162473,
+    169387,
+    169478,
+    169555,
+    176561,
+    176652,
+    176730,
+    183512,
+    183613,
+    183689,
+    190824,
+    190913,
+    190989,
+    198140,
+    198221,
+    198296,
+    205433,
+    205512,
+    205589,
+    212796,
+    212886,
+    212963,
+    220076,
+    220171,
+    220246,
+    227109,
+    227199,
+    227273,
+    234551,
+    234642,
+    234717,
+    241869,
+    241950,
+    242025,
+    249017,
+    249096,
+    249172,
+    255928,
+    256021,
+    256095,
+    263344,
+    263440,
+    263515,
+    270618,
+    270733,
+    270929,
+    277746,
+    277838,
+    277914,
+    284898,
+    284980,
+    285054,
+    291857,
+    291950,
+    292026,
+    299160
+   ]
+  },
+  "together": {
+   "shard": "together",
+   "quietMs": 60019,
+   "overMs": 0,
+   "killers": [],
+   "starts": 0,
+   "outcomes": {
+    "ok": 1
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 1
+    }
+   },
+   "good": 50,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 0,
+   "kills": 0,
+   "tries": [
+    0
+   ]
+  },
+  "timed": {
+   "shard": "timed",
+   "quietMs": 60838,
+   "overMs": 24796,
+   "killers": [],
+   "starts": 0,
+   "outcomes": {
+    "ok": 26
+   },
+   "boots": {
+    "alarm": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    },
+    "other": {
+     "null": 0,
+     "overdue": 0,
+     "ahead": 0
+    }
+   },
+   "good": 100,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 0,
+   "kills": 0,
+   "tries": [
+    0,
+    250,
+    500,
+    750,
+    1000,
+    1250,
+    1500,
+    1750,
+    2000,
+    2250,
+    2500,
+    2750,
+    3000,
+    3250,
+    3500,
+    3750,
+    4000,
+    4250,
+    4500,
+    4750,
+    5000,
+    5250,
+    5500,
+    5750,
+    6000,
+    6250,
+    6500,
+    6750,
+    7000,
+    7250,
+    7500,
+    7750,
+    8000,
+    8250,
+    8500,
+    8750,
+    9000,
+    9250,
+    9500,
+    9750,
+    10000,
+    10250,
+    10500,
+    10750,
+    11000,
+    11250,
+    11500,
+    11750,
+    12000,
+    12250,
+    12500,
+    12750,
+    13000,
+    13250,
+    13500,
+    13750,
+    14000,
+    14250,
+    14500,
+    14750,
+    15000,
+    15250,
+    15500,
+    15750,
+    16000,
+    16250,
+    16500,
+    16750,
+    17000,
+    17250,
+    17500,
+    17750,
+    18000,
+    18250,
+    18500,
+    18750,
+    19000,
+    19250,
+    19500,
+    19750,
+    20000,
+    20250,
+    20500,
+    20750,
+    21000,
+    21250,
+    21500,
+    21750,
+    22000,
+    22250,
+    22500,
+    22750,
+    23000,
+    23250,
+    23500,
+    23750,
+    24000,
+    24250,
+    24500,
+    24750
+   ]
+  }
+ },
+ "inventory": {
+  "workers": [
+   "ember-bench-505-238ba1-jobs-run"
+  ],
+  "queues": [],
+  "buckets": [],
+  "d1": [
+   "ember-bench-505-238ba1-registry"
+  ],
+  "namespaces": [
+   "ember-bench-505-238ba1-jobs-run/System",
+   "ember-bench-505-238ba1-jobs-run/Shard"
+  ]
+ },
+ "rounds": 57495021,
+ "billed": {
+  "exceededCpuErrors": 73,
+  "exceededMemoryErrors": 0,
+  "rowsRead": 118957,
+  "rowsWritten": 10262
+ },
+ "boots": {
+  "cpu-0": {
+   "alarm": {
+    "null": 0,
+    "overdue": 8,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "cpu-1": {
+   "alarm": {
+    "null": 0,
+    "overdue": 7,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "cpu-2": {
+   "alarm": {
+    "null": 0,
+    "overdue": 8,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "cpu-3": {
+   "alarm": {
+    "null": 0,
+    "overdue": 10,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "mem-0": {
+   "alarm": {
+    "null": 0,
+    "overdue": 9,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "mem-1": {
+   "alarm": {
+    "null": 0,
+    "overdue": 10,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "mem-2": {
+   "alarm": {
+    "null": 0,
+    "overdue": 9,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "mem-3": {
+   "alarm": {
+    "null": 0,
+    "overdue": 10,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "acted": {
+   "alarm": {
+    "null": 0,
+    "overdue": 10,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "act": {
+   "alarm": {
+    "null": 0,
+    "overdue": 4,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "eight": {
+   "alarm": {
+    "null": 0,
+    "overdue": 42,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  },
+  "together": {
+   "alarm": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 1
+   }
+  },
+  "timed": {
+   "alarm": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   },
+   "other": {
+    "null": 0,
+    "overdue": 0,
+    "ahead": 0
+   }
+  }
+ },
+ "sync": {
+  "samples": 100,
+  "p50": 23,
+  "p95": 24,
+  "max": 27
+ },
+ "endedAt": "2026-12-23T14:03:58.980Z",
+ "teardown": {
+  "at": "2026-12-23T14:04:41.288Z",
+  "before": {
+   "workers": [
+    "ember-bench-505-238ba1-jobs-run"
+   ],
+   "queues": [],
+   "buckets": [],
+   "d1": [
+    "ember-bench-505-238ba1-registry"
+   ],
+   "namespaces": [
+    "ember-bench-505-238ba1-jobs-run/System",
+    "ember-bench-505-238ba1-jobs-run/Shard"
+   ]
+  },
+  "after": {
+   "workers": [],
+   "queues": [],
+   "buckets": [],
+   "d1": [],
+   "namespaces": []
+  },
+  "gone": true
+ }
+}

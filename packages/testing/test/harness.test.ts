@@ -518,6 +518,19 @@ describe("convexTest forwards app / triggers / replicas / limits", () => {
   });
 });
 
+it("ctx.env is the same object in every action of a harness, as in an isolate", async () => {
+  const seen: unknown[] = [];
+  const look = action({ args: {}, handler: (ctx) => void seen.push(ctx.env) });
+  const modules = { desk: { look, outer: action({ args: {}, handler: (ctx) => ctx.runAction(unsafeRef<"action">("desk:look"), {}) }) } };
+  const t = emberTest({ schema: defineSchema({ tables: {} }), modules, env: { SHELF_KEY: "k1" } });
+  await t.action(unsafeRef<"action">("desk:look"), {});
+  await t.action(unsafeRef<"action">("desk:outer"), {});
+  expect(seen).toHaveLength(2);
+  expect(seen[1]).toBe(seen[0]);
+  expect(seen[0]).toEqual({ SHELF_KEY: "k1" });
+  t.close();
+});
+
 describe("emberTest({ env }) and the module-level env", () => {
   // The active source after each step (Gitar, Prunae, #471): the most recently opened harness still open, else the
   // source from before the first one (here process.env, where the var is unset).

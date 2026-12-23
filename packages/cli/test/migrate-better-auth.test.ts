@@ -853,3 +853,26 @@ describe("the name Better Auth's component is installed as", () => {
     expect(r.outputs["a.ts"]).toMatch(/"handler": \(ctx\) => authCopyFindOne\(ctx, "user"/);
   });
 });
+
+// The module of an import is changed, and names of it went with Better Auth's setup: one edit, not two over each other.
+describe("an import whose module changes, in the file of the setup", () => {
+  const withUse = (imports: string, use: string, more = "") =>
+    snippet({ "convex.config.ts": CONFIG, "auth.ts": `${imports}\n${setup({ more }).replace("  betterAuth({", `{\n  ${use}\n  return betterAuth({`).replace("  });\n", "  });\n};\n")}` });
+  const CASES: Record<string, [imports: string, use: string, more: string, out: string | null]> = {
+    "`convex-test`, that nothing uses now": ['import { convexTest } from "convex-test";', "void convexTest;", "", null],
+    "`convex-test`, one of two names": ['import { convexTest, type TestConvex } from "convex-test";', "void convexTest;", "export type T = TestConvex<any>;", 'import type { TestConvex } from "@freecorps/ember-testing/convex-test";'],
+    "`convex-test`, all of it still used": ["import {\n  convexTest, // (as it was written)\n} from 'convex-test';", "void convexTest;", "export const t = convexTest;", 'import {\n  convexTest, // (as it was written)\n} from "@freecorps/ember-testing/convex-test";'],
+    "`convex-test` whole": ['import * as testing from "convex-test";', "void testing;", "", null],
+    "`convex/values` whole": ['import * as values from "convex/values";', "void values;", "", null],
+    "`convex/server` whole, still used": ['import * as server from "convex/server";', "void server;", "export const paginate = server.paginationOptsValidator;", 'import * as server from "@freecorps/ember-server";'],
+  };
+  for (const [name, [imports, use, more, out]] of Object.entries(CASES))
+    it(name, () => {
+      const r = withUse(imports, use, more);
+      const text = r.outputs["auth.ts"] ?? "";
+      expect(text).not.toMatch(/["']convex(-test|\/values|\/server)["']/);
+      if (out) expect(text).toContain(out);
+      else expect(text).not.toMatch(/convexTest|testing|values/);
+      expect(r.outputs["auth.config.ts"]).toContain("defineAuth");
+    });
+});
