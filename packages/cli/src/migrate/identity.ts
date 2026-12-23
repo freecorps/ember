@@ -3,7 +3,8 @@
 // `undefined`, and a check that denies on a claim (`if (identity.banned) throw`) lets everyone in, in silence.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { classesOf } from "./classes.ts";
 import { argumentAt, isAssigned, isRealAuth, isWritten } from "./real-ctx.ts";
 
 export interface IdentityUse {
@@ -103,7 +104,7 @@ function whatIs(a: Analysis, e: ts.Expression, seen: Set<ts.Node>): What | undef
   const of = (y: ts.Expression) => whatIs(a, y, seen);
   if (ts.isAwaitExpression(x)) return of(x.expression);
   // (Not of a `ctx` the app made: `need({ ...ctx, auth: { getUserIdentity: … } })`.)
-  if (isIdentityCall(x)) return isRealAuth(a, x.expression.expression) ? "identity" : undefined;
+  if (isIdentityCall(x)) return isRealAuth(a, (skipOuter(x.expression) as WhoAsks).expression) ? "identity" : undefined;
   if (x.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(x) && x.text === "undefined")) return "nothing";
   if (ts.isObjectLiteralExpression(x)) return x.properties.length ? undefined : "empty";
   if (seen.has(x) || seen.size > 40) return undefined;
@@ -131,10 +132,10 @@ function whatIsNamed(a: Analysis, d: ts.Node, seen = new Set<ts.Node>()): What |
     return given && named(whatIs(a, given, seen));
   }
   if (!ts.isParameter(d) || d.dotDotDotToken || d.initializer || !isFnNode(d.parent)) return undefined;
-  const i = d.parent.parameters.indexOf(d);
+  const i = paramsOf(d.parent).indexOf(d);
   const ends = a.callers.records.ends(d.parent);
   // (A parameter is a variable: `who = other`.)
-  if (!ends.length || (ts.isIdentifier(d.name) && isAssigned(a, d.parent, d.name))) return undefined;
+  if (!ends.length || !classesOf(a).isSeen(d.parent) || (ts.isIdentifier(d.name) && isAssigned(a, d.parent, d.name))) return undefined;
   return named(
     oneOf(
       ends.map(({ at, call }) => {
@@ -160,30 +161,12 @@ const promiseStatic = (a: Analysis, c: ts.CallExpression): string | undefined =>
   const f = skipOuter(c.expression);
   return ts.isPropertyAccessExpression(f) && ts.isIdentifier(f.expression) && f.expression.text === "Promise" && !a.inProjectDecl(f.expression) ? f.name.text : undefined;
 };
-/**
- * Every function a call may run, each of the app: none of a name that is written to, nor a method while the app has another
- * member of its name, that a class which extends it, or an object given for it, may put there.
- */
+/** Every function a call may run, each of the app: none of a name that is written to, nor a method that may be another's (classes.ts). */
 function calledBy(a: Analysis, callee: ts.Expression): readonly FnNode[] | undefined {
   const fns = a.callers.records.calledAt(callee);
   if (fns) return fns;
-  const f = a.functionOf(callee);
-  return f && ts.isMethodDeclaration(f) && ts.isClassLike(f.parent) && ts.isIdentifier(f.name) && membersOf(a).get(f.name.text) === 1 ? [f] : undefined;
-}
-const membersBy = new WeakMap<Analysis, Map<string, number>>();
-/** How many times the app declares, or writes, a member of each name. */
-function membersOf(a: Analysis): ReadonlyMap<string, number> {
-  const hit = membersBy.get(a);
-  if (hit) return hit;
-  const out = new Map<string, number>();
-  const visit = (n: ts.Node): void => {
-    const name = ts.isObjectLiteralElement(n) || ts.isClassElement(n) ? n.name : ts.isPropertyAccessExpression(n) && isWritten(outerOf(n)) ? n.name : undefined;
-    if (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name))) out.set(name.text, (out.get(name.text) ?? 0) + 1);
-    ts.forEachChild(n, visit);
-  };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
-  membersBy.set(a, out);
-  return out;
+  const m = classesOf(a).methodAt(callee);
+  return m && [m];
 }
 /**
  * Whether the codemod writes a read of a claim as Ember's: `who.email` → `who.claims?.email`, `const { email } = who` →
@@ -207,9 +190,10 @@ export function claimsItem(a: Analysis): void {
 }
 
 /** `….getUserIdentity`, `…["getUserIdentity"]` */
-const isWhoAsks = (n: ts.Node): n is ts.PropertyAccessExpression | ts.ElementAccessExpression => (ts.isPropertyAccessExpression(n) ? n.name.text : ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) ? n.argumentExpression.text : undefined) === "getUserIdentity";
+type WhoAsks = ts.PropertyAccessExpression | ts.ElementAccessExpression;
+const isWhoAsks = (n: ts.Node): n is WhoAsks => (ts.isPropertyAccessExpression(n) ? n.name.text : ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) ? n.argumentExpression.text : undefined) === "getUserIdentity";
 /** Whether `n` calls `….auth.getUserIdentity()`, or `auth.getUserIdentity()`. */
-export const isIdentityCall = (n: ts.Node): n is ts.CallExpression & { expression: ts.PropertyAccessExpression | ts.ElementAccessExpression } => ts.isCallExpression(n) && isWhoAsks(n.expression);
+export const isIdentityCall = (n: ts.Node): n is ts.CallExpression => ts.isCallExpression(n) && isWhoAsks(skipOuter(n.expression));
 /** `getUserIdentity` itself, taken and not called: `const { getUserIdentity } = ctx.auth`. */
 function isTaken(n: ts.Node): boolean {
   if (ts.isBindingElement(n)) return (n.propertyName ?? n.name).getText() === "getUserIdentity" && ts.isObjectBindingPattern(n.parent);
@@ -356,8 +340,8 @@ function followIdentity(a: Analysis, call: ts.Node, within: (n: ts.Node) => bool
     if (!fns) return add(at);
     for (const f of fns) {
       if (usesArguments(f)) add(at);
-      const last = f.parameters.length - 1;
-      const param = f.parameters[Math.min(i, last)];
+      const last = paramsOf(f).length - 1;
+      const param = paramsOf(f)[Math.min(i, last)];
       if (param?.dotDotDotToken) name(param.name, [String(i - last), ...path], own);
       else if (param && i <= last) name(param.name, path, own);
     }
@@ -447,7 +431,7 @@ function tellsNull(a: Analysis, value: ts.Node): boolean {
       // (One of the app that may be another: nothing is known of it.)
       if (!fns) return !!a.functionOf(p.expression);
       return fns.some((f) => {
-        const param = f.parameters[i];
+        const param = paramsOf(f)[i];
         return !!param && (!!param.initializer || named(param.name));
       });
     }
@@ -467,33 +451,93 @@ const isCondition = (p: ts.Node, x: ts.Node): boolean =>
 const isComparison = (op: ts.SyntaxKind): boolean =>
   [ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken, ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken, ts.SyntaxKind.InKeyword, ts.SyntaxKind.InstanceOfKeyword].includes(op);
 
-/** Whether a value decides something, there or through a constant, a call it is part of, or the function that returns it. */
+/**
+ * Whether a value decides something, there or through constants, objects, a callback's answer, and the functions of the app it is
+ * given to or that return it. Not where it goes out of sight, nor by what a row is looked up with: the item it has then says
+ * what to read instead, and asks for a look.
+ */
 export function isTested(a: Analysis, value: ts.Node): boolean {
-  const seen = new Set<ts.Node>();
-  const visit = (n: ts.Node): boolean => {
-    if (seen.has(n)) return false;
-    seen.add(n);
-    if (ts.isBindingElement(n)) return ts.isIdentifier(n.name) && usesIn(a, n.name).some(visit);
+  const seen = new Map<ts.Node, Set<string>>();
+  const named = (n: ts.BindingName, path: Path): boolean => {
+    if (ts.isIdentifier(n)) return usesIn(a, n).some((u) => visit(u, path));
+    const [key, ...rest] = path;
+    // (Of a list, or by a computed name: any of them may have it.)
+    return n.elements.some((x) => {
+      if (!ts.isBindingElement(x)) return false;
+      if (x.dotDotDotToken) return named(x.name, path);
+      const of = x.propertyName ?? x.name;
+      const text = ts.isObjectBindingPattern(n) && (ts.isIdentifier(of) || ts.isStringLiteralLike(of)) ? of.text : undefined;
+      return key === undefined || text === undefined || text === key ? named(x.name, rest) : false;
+    });
+  };
+  /** From `n`, that has the value at `path`; none: that is it, or made of it. */
+  const visit = (n: ts.Node, path: Path = []): boolean => {
+    const id = path.join("\n");
+    if (seen.get(n)?.has(id)) return false;
+    seen.set(n, (seen.get(n) ?? new Set()).add(id));
+    if (ts.isBindingElement(n)) return named(n.name, path);
     const x = outerOf(n);
     const p = x.parent;
-    if (isCondition(p, x)) return true;
+    const on = (m: ts.Node, to: Path = path) => visit(m, to);
+    if (isCondition(p, x)) return !path.length;
+    if (ts.isExpressionStatement(p) || ts.isVoidExpression(p) || ts.isThrowStatement(p)) return false;
     if (ts.isBinaryExpression(p)) {
       const op = p.operatorToken.kind;
-      if (p.left === x && op === ts.SyntaxKind.AmpersandAmpersandToken) return true;
+      if (op === ts.SyntaxKind.CommaToken && p.left === x) return false;
+      if (p.left === x && op === ts.SyntaxKind.AmpersandAmpersandToken) return !path.length;
       // `who.name || ""` only falls back; `who.allowed || deny()` decides.
       if (p.left === x && (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.QuestionQuestionToken) && acts(p.right)) return true;
-      return visit(p);
+      if (GIVES.has(op) && p.right === x) return (ts.isIdentifier(p.left) && named(p.left, path)) || on(p);
+      return isComparison(op) && path.length ? false : on(p);
     }
-    if (ts.isVariableDeclaration(p) && p.initializer === x) return ts.isIdentifier(p.name) ? usesIn(a, p.name).some(visit) : p.name.elements.some((y) => ts.isBindingElement(y) && visit(y));
+    if (ts.isVariableDeclaration(p) && p.initializer === x) return named(p.name, path);
+    if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) return (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) && on(p.parent, [p.name.text, ...path]);
+    if (ts.isSpreadAssignment(p)) return on(p.parent);
+    if (ts.isArrayLiteralExpression(p) || ts.isSpreadElement(p) || ts.isPrefixUnaryExpression(p) || ts.isAwaitExpression(p) || ts.isConditionalExpression(p)) return on(p, ts.isArrayLiteralExpression(p) ? [] : path);
+    if (ts.isTemplateSpan(p)) return on(p.parent);
+    if (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) {
+      const [key, ...rest] = path;
+      const text = ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : undefined;
+      return key === undefined || text === undefined ? on(p) : text === key && on(p, rest);
+    }
     if (ts.isReturnStatement(p) || (isFnNode(p) && p.body === x)) {
       const fn = enclosing(x);
-      return !!fn && callsOf(a, fn).some.some(visit);
+      const to = fn && outerOf(fn).parent;
+      // `….then((who) => who.email)`, `roles.some((role) => role === who.role)`
+      const by = !!to && ts.isCallExpression(to) && to.expression !== outerOf(fn!) && !isLookup(to) && on(to, calledThen(to) ? path : []);
+      return by || (!!fn && callsOf(a, fn).some.some((c) => on(c)));
     }
-    // `who.roles.includes("admin")`, `Boolean(who.banned)`, `await …`, `!…`, `a ? who.x : y`
-    return (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p) || ts.isCallExpression(p) || ts.isPrefixUnaryExpression(p) || ts.isAwaitExpression(p) || ts.isConditionalExpression(p)) && visit(p);
+    if (ts.isCallExpression(p) || ts.isNewExpression(p)) {
+      // `who.roles.includes("admin")`
+      if (p.expression === x) return on(p, []);
+      const i = p.arguments!.indexOf(x as ts.Expression);
+      if (ts.isCallExpression(p)) {
+        if (isConsole(a, p.expression)) return false;
+        const fns = calledBy(a, p.expression);
+        if (fns)
+          return fns.some((f) => {
+            const last = paramsOf(f).length - 1;
+            const param = paramsOf(f)[Math.min(i, last)];
+            return usesArguments(f) || (!!param && (param.dotDotDotToken ? named(param.name, [String(i - last), ...path]) : i <= last && named(param.name, path)));
+          });
+      }
+      // `Boolean(who.banned)`, `await fetch(who.url)`
+      return on(p, []);
+    }
+    return false;
   };
   return visit(value);
 }
+/** `.withIndex("by_token", (q) => …)`, `.filter((q) => …)` of a query. */
+const isLookup = (call: ts.CallExpression): boolean => {
+  const c = skipOuter(call.expression);
+  return ts.isPropertyAccessExpression(c) && (["withIndex", "withSearchIndex"].includes(c.name.text) || (c.name.text === "filter" && /\.query\b/.test(c.expression.getText())));
+};
+/** `….then(…)`: it answers what its function does. */
+const calledThen = (call: ts.CallExpression): boolean => {
+  const c = skipOuter(call.expression);
+  return ts.isPropertyAccessExpression(c) && c.name.text === "then";
+};
 
 /** Whether an expression does something besides giving a value. */
 function acts(e: ts.Node): boolean {
@@ -511,7 +555,7 @@ function callsOf(a: Analysis, fn: FnNode): { some: ts.CallExpression[]; all: boo
   const ends = a.callers.records.ends(fn);
   const some = ends.flatMap(({ at, call }) => (call && ts.isCallExpression(at.parent) && at.parent.expression === at ? [at.parent] : []));
   // (`x.whoIs()`, of an `x` whose type is not the class: found by no index.)
-  const isSeen = !(ts.isMethodDeclaration(fn) && ts.isClassLike(fn.parent)) || (ts.isIdentifier(fn.name) && a.references.named(fn.name.text).every((n) => some.some((c) => c.pos <= n.pos && n.end <= c.end)));
+  const isSeen = classesOf(a).isSeen(fn) && (!(ts.isMethodDeclaration(fn) && ts.isClassLike(fn.parent)) || (ts.isIdentifier(fn.name) && a.references.named(fn.name.text).every((n) => some.some((c) => c.pos <= n.pos && n.end <= c.end))));
   // (One without a name that nothing calls is what the app registers.)
   return { some, all: some.length === ends.length && isSeen && (ends.length > 0 || !!a.declName(fn)) };
 }

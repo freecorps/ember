@@ -80,6 +80,10 @@ const READS: Record<string, [string, string?, RegExp?]> = {
   hasDefault: [`const { name = "nobody" } = (await ctx.auth.getUserIdentity())!; return name;`, "", /name = "nobody"/],
   hasDefaultGiven: [`const who = await ctx.auth.getUserIdentity(); return who ? shown(who.name) : "denied";`, `const shown = (name = "nobody") => name;`, /who\.name/],
   isNeither: [`const who = await ctx.auth.getUserIdentity(); return who ? [who.name == null, who.name ?? "nobody", who.name || "none"] : "denied";`],
+  // (`this` is no parameter: what is given first is the next one.)
+  ctxAfterThis: [`return await mailOfThis(ctx);`, `async function mailOfThis(this: void, ctx: QueryCtx) { return (await ctx.auth.getUserIdentity())?.email ?? null; }`],
+  parameterAfterThis: [`return labelOfThis(await ctx.auth.getUserIdentity());`, `function labelOfThis(this: void, who: UserIdentity | null) { return who ? who.email : null; }`],
+  isNullAfterThis: [`const who = await ctx.auth.getUserIdentity(); return who ? isNone(who.name) : "denied";`, `function isNone(this: void, x: any) { return x === null; }`, /who\.name/],
   handedOn: [`return mail2(await ctx.auth.getUserIdentity()) ?? [{ email: "desk@library.test" }].map(mail2);`, `const mail2 = (x: any) => x?.email;`, /x\?\.email/],
 };
 /** Its answer in Ember is not Convex's until someone acts on the item: a value to review, never one that decides. */
@@ -205,6 +209,49 @@ export const two = others({ args: { id: v.id("docs") }, handler: async () => "se
     expect(a.r.refused.length).toBeGreaterThan(15);
     expect(calls.filter((_, i) => source.includes(`const b${i} =`)).length - a.r.refused.length).toBeGreaterThan(10);
   }, 120_000);
+
+  // A claim that is `undefined` until someone acts: by hand where it decides, a look where it is only an answer or a document's.
+  it("a claim that decides after a detour is one to act on by hand", async () => {
+    const DECIDES: Record<string, string> = {
+      then: `const banned = await ctx.auth.getUserIdentity().then((w: any) => w?.banned); if (banned) throw new Error("denied"); return 1;`,
+      thenBlock: `const banned = await ctx.auth.getUserIdentity().then((w: any) => { return w?.banned; }); return banned ? "denied" : 1;`,
+      member: `const who: any = await ctx.auth.getUserIdentity(); const card = { ...who, banned: who?.banned }; if (card.banned) throw new Error("denied"); return 1;`,
+      memberCompared: `const who: any = await ctx.auth.getUserIdentity(); const card = { desk: { role: who?.role } }; return card.desk.role === "guest" ? "denied" : 1;`,
+      taken: `const who: any = await ctx.auth.getUserIdentity(); const { of: { role } } = { of: { role: who?.role } }; return role === "guest" ? "denied" : 1;`,
+      listed: `const who: any = await ctx.auth.getUserIdentity(); const [role] = [who?.role]; return role === "guest" ? "denied" : 1;`,
+      later: `const who: any = await ctx.auth.getUserIdentity(); let role; role = who?.role; if (role === "guest") throw new Error("denied"); return 1;`,
+      callback: `const who: any = await ctx.auth.getUserIdentity(); if (["guest"].some((x) => x === who?.role)) throw new Error("denied"); return 1;`,
+      text: "const who: any = await ctx.auth.getUserIdentity(); if (`${who?.role}` === \"guest\") throw new Error(\"denied\"); return 1;",
+      given: `const who: any = await ctx.auth.getUserIdentity(); refuse({ role: who?.role }); return 1;`,
+      givenAfterThis: `const who: any = await ctx.auth.getUserIdentity(); refuseThis(who?.role); return 1;`,
+    };
+    const LEAVES: Record<string, string> = {
+      answer: `const who: any = await ctx.auth.getUserIdentity(); return { role: who?.role };`,
+      otherMember: `const who: any = await ctx.auth.getUserIdentity(); const card = { role: who?.role, open: id.length > 3 }; if (!card.open) throw new Error("denied"); return card;`,
+      looked: `const who: any = await ctx.auth.getUserIdentity(); const d = await ctx.db.query("docs").filter((q) => q.eq(q.field("body"), who?.role)).first(); if (!d) throw new Error("denied"); return 1;`,
+      thenOther: `const card = await ctx.auth.getUserIdentity().then((w: any) => ({ role: w?.role, open: id.length > 3 })); if (!card.open) throw new Error("denied"); return card;`,
+      logged: `const who: any = await ctx.auth.getUserIdentity(); console.debug("read by", who?.role); return 1;`,
+    };
+    const fns = { ...DECIDES, ...LEAVES };
+    const source = `${HEAD}const refuse = ({ role }: { role: string }) => { if (role === "guest") throw new Error("denied"); };
+function refuseThis(this: void, role: string) { if (role === "guest") throw new Error("denied"); }
+${Object.entries(fns).map(([n, body]) => `export const ${n} = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }): Promise<any> => { ${body} } });`).join("\n")}
+`;
+    const { r } = await app("claims-that-decide", source, {}, true);
+    const lines = source.split("\n");
+    const said = r.findings.filter((f) => f.code === "identity-field").map((f) => [/^export const (\w+)/.exec(lines[f.line - 1]!)![1]!, f.severity]);
+    expect(Object.fromEntries(said)).toEqual(Object.fromEntries(Object.keys(fns).map((n) => [n, n in DECIDES ? "manual" : "review"])));
+    expect(said).toHaveLength(Object.keys(fns).length);
+  });
+
+  it("a test is not the app's, but one that the app imports is", async () => {
+    const b = (from: string) => `${HEAD}${from}export const who = query({ args: { id: v.id("docs") }, handler: async (ctx) => (await ctx.auth.getUserIdentity())?.email });\n`;
+    const seat = { "seat.test.ts": `export const sit = (c: any) => { c.auth = { getUserIdentity: () => ({ email: "desk@library.test" }) }; };\n` };
+    const said = async (name: string, from: string, files: Record<string, string>) => (await app(name, b(from), files, true)).r.findings.some((f) => f.code === "identity-field" && f.file === "b.ts");
+    expect(await said("test-aside", "", seat)).toBe(false);
+    expect(await said("test-imported", `import { sit } from "./seat.test";\nexport const take = sit;\n`, seat)).toBe(true);
+    expect(await said("test-through", `export { again } from "./more";\n`, { ...seat, "more.ts": `export const again = () => import("./seat.test");\n` })).toBe(true);
+  });
 
   it("not one that the app's own `ember.claims` returns: a session has the user's, and a JWT the app's", () => {
     expect(replacedClaims(`export default defineAuth({ ember: { claims: ({ user }) => ({ role: user.role, email: user.workEmail }) } });`)).toEqual(["email"]);

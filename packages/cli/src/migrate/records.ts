@@ -11,7 +11,7 @@
 // runs (`syncValue`, analyze.ts).
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { isInNamespace, type References } from "./references.ts";
 
 /** Where a function ends: called at `at` (or given there to what calls it in place), or out of sight. */
@@ -556,8 +556,6 @@ class Walk {
 
 const isIn = (n: ts.Node, outer: ts.Node): boolean => n.getSourceFile() === outer.getSourceFile() && n.pos >= outer.pos && n.end <= outer.end;
 const isIndex = (k: Key | undefined): boolean => typeof k === "string" && /^\d+$/.test(k);
-/** The parameters a call gives something to. */
-const paramsOf = (f: FnNode): ts.ParameterDeclaration[] => f.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === "this"));
 const isLogicalWrite = (n: ts.Node): boolean => ts.isBinaryExpression(n) && [ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken].includes(n.operatorToken.kind);
 const COMPARES = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.InKeyword, ts.SyntaxKind.InstanceOfKeyword]);
 /** A name, as text to compare. */

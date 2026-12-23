@@ -103,6 +103,8 @@ export type Klass = {
 
 export const isFnNode = (n: ts.Node): n is FnNode =>
   ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isMethodDeclaration(n);
+/** The parameters that a call gives its arguments to, in order: not a `this` that only has a type. */
+export const paramsOf = (fn: FnNode | undefined): readonly ts.ParameterDeclaration[] => fn?.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === "this")) ?? [];
 
 export function skipOuter(e: ts.Expression): ts.Expression {
   for (;;) {
@@ -131,7 +133,7 @@ const promiseStatic = (e: ts.Expression): string | undefined => {
   e = skipOuter(e);
   if (!ts.isCallExpression(e)) return undefined;
   const c = skipOuter(e.expression);
-  return ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression) && c.expression.text === "Promise" ? c.name.text : undefined;
+  return ts.isPropertyAccessExpression(c) && skipOuter(c.expression).getText() === "Promise" ? c.name.text : undefined;
 };
 /** Whether `n` is written in `of`. */
 const isInside = (n: ts.Node, of: ts.Node): boolean => n === of || (!!n.parent && isInside(n.parent, of));
@@ -541,11 +543,11 @@ export class Analysis {
       const q = obj.typeArguments?.[0];
       if (ref.text !== "Parameters" || !q || !ts.isTypeQueryNode(q)) return undefined;
       const fn = this.fnOfDecl(this.declOf(ts.isQualifiedName(q.exprName) ? q.exprName.right : q.exprName));
-      const p = fn?.parameters[Number(idx.literal.text)];
+      const p = paramsOf(fn)[Number(idx.literal.text)];
       if (!fn || !p) return undefined;
       if (p.type) return this.ctxType(p.type, depth + 1);
       const c = this.candidates.get(fn);
-      return c && (c.role === "handler" || c.role === "middleware") && p === fn.parameters[0] ? { kinds: new Set([c.kind]), path: ["ctx"] } : undefined;
+      return c && (c.role === "handler" || c.role === "middleware") && p === paramsOf(fn)[0] ? { kinds: new Set([c.kind]), path: ["ctx"] } : undefined;
     }
     if (!ts.isStringLiteral(idx.literal)) return undefined;
     const r = this.ctxType(obj, depth + 1);
@@ -621,8 +623,8 @@ export class Analysis {
         const p = outerOf(r).parent;
         if (!ts.isPropertyAccessExpression(p) || p.questionDotToken || writeOf(p) !== undefined) return false;
         if (p.name.text === "wrapDB") return true;
-        const call = p.parent;
-        if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== p || !ts.isExpressionStatement(call.parent) || !ts.isSourceFile(call.parent.parent)) return false;
+        const call = outerOf(p).parent;
+        if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== outerOf(p) || !ts.isExpressionStatement(call.parent) || !ts.isSourceFile(call.parent.parent)) return false;
         const [table, fn] = call.arguments;
         return call.arguments.length === 2 && ts.isStringLiteralLike(table!) && isFnNode(skipOuter(fn!));
       });
@@ -791,7 +793,7 @@ export class Analysis {
       const caller = this.callers.unseen(fn);
       if (caller) {
         // Queries and mutations get a copy of it, or the builder is one that refuses.
-        const p = fn.parameters[0];
+        const p = paramsOf(fn)[0];
         const copy = p && !this.actionMiddlewares.has(fn) && !this.candidates.has(fn) && !this.insideAction(fn) && this.hooksOf(fn).every((h) => isInside(h, fn)) ? this.twinShape(fn, p, this.takesAction(fn)) : "";
         if (typeof copy !== "string") {
           this.add(fn, kind, "helper", this.nameOf(fn)).mixed = { ...copy, caller };
@@ -800,12 +802,12 @@ export class Analysis {
         continue;
       }
       this.add(fn, kind, "middleware", name);
-      const p = fn.parameters[0];
+      const p = paramsOf(fn)[0];
       if (p) this.bind(p.name, ["ctx"]);
       // `onSuccess: ({ ctx, args, result }) => …`: `ctx` is the one `input` got. (One written there is nested in it.)
       for (const hook of this.hooksOf(fn)) {
         if (this.callers.unseen(hook)) continue;
-        const got = hook.parameters[0]?.name;
+        const got = paramsOf(hook)[0]?.name;
         if (got && ts.isObjectBindingPattern(got)) for (const x of got.elements) if (!x.dotDotDotToken && (x.propertyName ?? x.name).getText() === "ctx") this.bind(x.name, ["ctx"]);
         if (!isInside(hook, fn)) this.add(hook, kind, "middleware", `${name}'s onSuccess`);
       }
@@ -969,7 +971,7 @@ export class Analysis {
         return;
       }
       this.add(h, kind, "handler", this.nameOf(n));
-      const p = h.parameters[0];
+      const p = paramsOf(h)[0];
       if (p) this.bind(p.name, ["ctx"]);
       return;
     }
@@ -983,16 +985,19 @@ export class Analysis {
       return;
     }
     // convex-helpers triggers: <triggers>.register("table", fn)
-    if (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "register" && ts.isIdentifier(n.expression.expression)) {
-      const init = this.constInit(n.expression.expression);
-      const reg = this.symbolOf(n.expression.expression);
+    const on = skipOuter(n.expression);
+    const registry = ts.isPropertyAccessExpression(on) && on.name.text === "register" ? skipOuter(on.expression) : undefined;
+    if (registry && ts.isIdentifier(registry)) {
+      const made = this.constInit(registry);
+      const init = made && skipOuter(made);
+      const reg = this.symbolOf(registry);
       if (!init || !reg || !ts.isNewExpression(init) || this.importOf(init.expression)?.name !== "Triggers") return;
       const [t, f] = n.arguments;
       const fn = f ? this.functionOf(f) : undefined;
       if (t && ts.isStringLiteralLike(t)) this.triggerRegistrations.push({ call: n, table: t.text, fn: fn && isFnNode(skipOuter(f!)) ? fn : null, registry: reg });
       if (fn) {
         this.add(fn, "mutation", "trigger", `trigger ${t && ts.isStringLiteralLike(t) ? t.text : "?"}`);
-        const p = fn.parameters[0];
+        const p = paramsOf(fn)[0];
         if (p) this.bind(p.name, ["ctx"]);
       }
     }
@@ -1054,7 +1059,7 @@ export class Analysis {
       if (hasAction && t.kinds.size > 1) {
         // (That of a builder, a handler or a trigger is one already: it has a copy, becomes synchronous, or says why not.)
         const own = this.candidates.get(fn);
-        if (own && p === (own.mixed?.param ?? fn.parameters[0])) continue;
+        if (own && p === (own.mixed?.param ?? paramsOf(fn)[0])) continue;
         const twin = this.twinShape(fn, p);
         if (typeof twin === "string") {
           this.find(p, "manual", "mixed-ctx", `${this.nameOf(fn)} takes both a query/mutation ctx and an ActionCtx: in Ember the first is synchronous and the second is not, and no synchronous copy can be made (${twin}); split it (one sync helper for queries/mutations, the action calls it through ctx.runQuery/runMutation)`);
@@ -1924,7 +1929,8 @@ export class Analysis {
     const R: [number, number] = [callee.expression.getStart(sf), callee.expression.end];
     const h = n.arguments[0]!;
     const H: [number, number] = [h.getStart(sf), h.end];
-    const takes = (this.callbackOf(h)?.parameters.length ?? 1) > 0;
+    const cb = this.callbackOf(h);
+    const takes = !cb || paramsOf(cb).length > 0;
     const call = (arg: Array<string | [number, number]>): Array<string | [number, number]> => (ts.isIdentifier(skipOuter(h)) ? [H, "(", ...arg, ")"] : ["(", H, ")(", ...arg, ")"]);
     if (name === "then") {
       e.rearrange(n.getStart(sf), n.end, takes ? call([R]) : ["(", R, ", ", ...call([]), ")"]);

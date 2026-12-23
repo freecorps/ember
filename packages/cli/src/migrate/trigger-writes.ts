@@ -4,7 +4,7 @@
 // that is not known, through a `db` that is not wrapped.
 
 import ts from "typescript";
-import { isFnNode, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { runsWith } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
 
@@ -95,7 +95,7 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
     if (seen.has(key) || !fn.body) return;
     seen.add(key);
     const names: Names = new Map(around);
-    fn.parameters.forEach((p, i) => bind(p.name, p.dotDotDotToken ? undefined : given[i], names));
+    paramsOf(fn).forEach((p, i) => bind(p.name, p.dotDotDotToken ? undefined : given[i], names));
     const visit = (n: ts.Node): void => {
       if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
       if (ts.isVariableDeclaration(n) && n.initializer) bind(n.name, held(n.initializer, names), names);

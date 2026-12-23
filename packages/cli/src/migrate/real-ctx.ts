@@ -4,8 +4,9 @@
 // of sight and an object the app writes are not.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS } from "./apis.ts";
+import { classesOf } from "./classes.ts";
 import { isTest } from "./references.ts";
 
 type Test = (e: ts.Expression) => boolean;
@@ -74,7 +75,7 @@ function isAuthKept(a: Analysis): boolean {
       changed ||= changesAuth(a, n);
       if (!changed) ts.forEachChild(n, visit);
     };
-    for (const sf of a.program.getSourceFiles()) if (!changed && a.files.has(sf.fileName) && !isTest(sf)) visit(sf);
+    for (const sf of a.program.getSourceFiles()) if (!changed && a.files.has(sf.fileName) && !isTest(a.program, sf)) visit(sf);
     kept.set(a, (out = !changed));
   }
   return out;
@@ -85,7 +86,7 @@ function changesAuth(a: Analysis, n: ts.Node): boolean {
     if (/^(assign|defineProperty|defineProperties)$/.test(n.name.text) && !isGlobal(a, n.expression) && !a.functionOf(n)) return isWriter(a, n, n.name.text);
     return /^__define[GS]etter__$/.test(n.name.text) || (WHO.has(n.name.text) && isWritten(outerOf(n)));
   }
-  if (ts.isElementAccessExpression(n)) return isWritten(outerOf(n)) && mayName(a, n.argumentExpression) && mayBeCtx(a, n.expression);
+  if (ts.isElementAccessExpression(n)) return isWritten(outerOf(n)) && mayName(a, n.argumentExpression) && mayBeCtx(a, n.expression, new Set());
   return ts.isIdentifier(n) && isGlobal(a, n) && writesByName(a, n);
 }
 /** The global `Object` or `Reflect`. */
@@ -130,21 +131,49 @@ function mayName(a: Analysis, e: ts.Expression): boolean {
   const t = a.checker.getTypeAtLocation(x);
   return (t.isUnion() ? t.types : [t]).some((u) => (u.isStringLiteral() ? WHO.has(u.value) : !(u.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.ESSymbolLike))));
 }
-/** Whether what is written to may be a `ctx` or an `auth`: of no type, of any object, or of a type that has one of the two. */
-function mayBeCtx(a: Analysis, e: ts.Expression): boolean {
+/**
+ * Whether what is written to may be a `ctx` or an `auth`: of no type, of any object, or of a type that has one of the two, there
+ * or where a constant, a parameter or a function's answer got it. A type with an index has what it is given (`o: Record<string, () => unknown>`, called
+ * with `ctx.auth as any`), but one of plain values only.
+ */
+function mayBeCtx(a: Analysis, e: ts.Expression, seen: Seen): boolean {
   if (isMade(a, e)) return false;
+  const PLAIN = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Never;
+  const isPlain = (t: ts.Type): boolean => (t.isUnion() ? t.types.every(isPlain) : !!(t.flags & PLAIN));
   const isOpen = (t: ts.Type): boolean => {
     if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.NonPrimitive)) return true;
     if (t.isUnionOrIntersection()) return t.types.some(isOpen);
     if ([...WHO].some((m) => t.getProperty(m))) return true;
     const of = t.getStringIndexType();
-    return !!of && isOpen(of);
+    return !!of && !isPlain(of);
   };
   // (What it was before a cast: `(c as Record<string, number>)[k] = …`.)
-  for (let x = e; ; x = (x as ts.AsExpression).expression) {
+  let x = e;
+  for (; ; x = (x as ts.AsExpression).expression) {
     if (isOpen(a.checker.getTypeAtLocation(x))) return true;
-    if (x === skipOuter(x)) return false;
+    if (x === skipOuter(x)) break;
   }
+  if (seen.has(x)) return false;
+  seen.add(x);
+  // (`const held = (): Record<string, string> => ctx.auth as any`)
+  const fn = ts.isCallExpression(x) ? a.functionOf(x.expression) : undefined;
+  if (fn) return a.returnsOf(fn).some((y) => !y || mayBeCtx(a, y, seen));
+  if (ts.isPropertyAccessExpression(x) && ts.isIdentifier(x.expression)) {
+    const of = a.constInit(x.expression);
+    const value = of && memberOf(of, x.name.text);
+    return !!value && mayBeCtx(a, value, seen);
+  }
+  const d = declared(a, x);
+  if (!d) return false;
+  if (ts.isVariableDeclaration(d)) return !!d.initializer && mayBeCtx(a, d.initializer, seen);
+  const [p, key] = ts.isParameter(d) ? [d, undefined] : [d.parent.parent, keyOf(d)];
+  if (!ts.isParameter(p) || !isFnNode(p.parent)) return false;
+  const i = paramsOf(p.parent).indexOf(p);
+  return a.callers.records.ends(p.parent).some(({ at, call }) => {
+    const given = call ? argumentAt(at, i) : undefined;
+    const value = given && (key === undefined ? given : memberOf(given, key));
+    return !!value && mayBeCtx(a, value, seen);
+  });
 }
 
 /** The one declaration of a local name. */
@@ -179,14 +208,14 @@ function isGiven(a: Analysis, p: ts.ParameterDeclaration, name: ts.BindingName, 
   // (Of one that calls itself, the other calls say.)
   if (seen.has(name)) return true;
   seen.add(name);
-  const i = fn.parameters.indexOf(p);
+  const i = paramsOf(fn).indexOf(p);
   const by = as === "ctx" && i === 0 ? registrations(a).get(fn) : undefined;
   const ends = a.callers.records.ends(fn);
   const isSo = ({ at, call }: (typeof ends)[number]): boolean => {
     const given = call ? argumentAt(at, i) : undefined;
     return call ? !!given && test(given) : !!by && isIn(at, by);
   };
-  return (!!by || !!ends.length) && ends.every(isSo);
+  return (!!by || !!ends.length) && classesOf(a).isSeen(fn) && ends.every(isSo);
 }
 /** What a call of `at` gives its parameter `i`. */
 export function argumentAt(at: ts.Node, i: number): ts.Expression | undefined {
@@ -211,9 +240,10 @@ function registrations(a: Analysis): Map<FnNode, Set<ts.Node>> {
       if (isBuilderOf(a, n.expression)) add(a.handlerOf(n), n);
       else if (isCustomBuilder(a, n.expression)) {
         if (n.arguments[0] && n.arguments[1] && isBuilderOf(a, n.arguments[0])) add(a.middlewareOf(n.arguments[1]), n);
-      } else if (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "register" && n.arguments[1]) {
-        const d = a.triggersOf(n.expression.expression);
-        if (d && isWrappedWithReal(a, d)) add(a.functionOf(n.arguments[1]), n);
+      } else {
+        const callee = skipOuter(n.expression);
+        const d = ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && n.arguments[1] ? a.triggersOf(callee.expression) : undefined;
+        if (d && isWrappedWithReal(a, d)) add(a.functionOf(n.arguments[1]!), n);
       }
     }
     ts.forEachChild(n, visit);
@@ -254,11 +284,14 @@ function isWrappedWithReal(a: Analysis, d: ts.VariableDeclaration): boolean {
     if (!ts.isObjectLiteralExpression(o)) return isRealCtx(a, o);
     return o.properties.every((p) => (ts.isSpreadAssignment(p) ? isWhole(p.expression) : !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && !["auth", "__proto__"].includes(p.name.text)));
   };
-  return a.references.of(d).every((r) => {
-    const x = outerOf(outerOf(r).parent);
-    if (!ts.isPropertyAccessExpression(x) || x.name.text !== "wrapDB") return true;
+  // (Any other use may wrap: `const { wrapDB } = triggers`, `triggers["wrapDB"]`.)
+  return !a.references.exposed(d) && a.references.of(d).every((r) => {
+    const m = outerOf(r).parent;
+    const x = outerOf(m);
     const c = x.parent;
-    if (!ts.isCallExpression(c)) return false;
+    if (!ts.isPropertyAccessExpression(m) || !ts.isCallExpression(c)) return false;
+    if (m.name.text === "register") return c.expression === x;
+    if (m.name.text !== "wrapDB") return false;
     return c.expression === x ? !!c.arguments[0] && isWhole(c.arguments[0]) : a.exportOf(c.expression)?.name === "customCtx";
   });
 }

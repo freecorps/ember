@@ -385,6 +385,31 @@ export const copiedQueryFn = copiedQuery({ args: { id: v.id("docs") }, handler: 
     expect(r.findings.filter((f) => f.severity === "manual" || f.code === "sync-twin").map((f) => [f.code, /inspects its ctx/.test(f.message)])).toEqual([["mixed-ctx", true], ["custom-builder", false]]);
   }, 60_000);
 
+  // TypeScript's `this` is written as a parameter, and is none: the ctx is the one after it.
+  it("a leading `this` is no parameter: of a customization, a helper with a copy, a handler and a trigger", async () => {
+    const NEEDS = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied");`;
+    const a = await app(
+      "this-first",
+      `${HEAD}async function need(this: void, ctx: QueryCtx | ActionCtx) { ${NEEDS} return {}; }
+export const byName = customQuery(query, customCtx(need));
+export const inPlace = customQuery(query, customCtx(async function (this: void, ctx) { ${NEEDS} return { reader: who.subject }; }));
+export const input = customQuery(query, { args: {}, input: async function (this: any, ctx) { ${NEEDS} return { ctx: { reader: who.subject }, args: {} }; } });
+export const f1 = byName({ args: { id: v.id("docs") }, handler: ${READ} } as any);
+export const f2 = inPlace({ args: { id: v.id("docs") }, handler: async (ctx: any) => ctx.reader } as any);
+export const f3 = input({ args: { id: v.id("docs") }, handler: async (ctx: any) => ctx.reader } as any);
+export const act = action({ args: { id: v.id("docs") }, handler: async (ctx) => { await need(ctx); return "secret"; } });
+export const own = query({ args: { id: v.id("docs") }, handler: async function (this: void, ctx, { id }) { return (await ctx.db.get(id))?.body; } });
+const triggers = new Triggers<any>();
+triggers.register("docs", async function (this: void, ctx, change) { if (change.operation === "insert") await ctx.db.insert("audit", { by: "desk" }); });
+const writing = customMutation(mutation, customCtx(triggers.wrapDB));
+export const add = writing({ args: { id: v.id("docs") }, handler: async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return (await ctx.db.query("audit").collect()).length; } } as any);
+`,
+    );
+    const out = await compare(a, [{ fn: "f1", kind: "query" }, { fn: "f2", kind: "query" }, { fn: "f3", kind: "query" }, { fn: "act", kind: "action" }, { fn: "own", kind: "query" }, { fn: "add", kind: "mutation" }]);
+    for (const [fn, x] of Object.entries(out)) expect([fn, x.converted]).toEqual([fn, x.original]);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  }, 60_000);
+
   // The same, where nothing says that the function is an action's (B5): whoever calls the helper there is not known.
   it("actions keep it however they are made, and however it is named", async () => {
     const CHECK = `const who = await ctx.auth.getUserIdentity(); if (!who) throw new Error("denied"); return { who: who.subject };`;

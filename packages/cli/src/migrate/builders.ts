@@ -22,7 +22,7 @@
 // - It is not made from itself.
 
 import ts from "typescript";
-import { isAsync, isFnNode, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
 
@@ -288,7 +288,7 @@ function makePlan(a: Analysis, n: ts.CallExpression, which: string): BuilderPlan
     if (!fn) return refuse(HOW.fn(norm(read.ctx, 40)));
     const extra = reader.builder(fn, 1, (r) => r.ctxResult());
     if (extra) checkExtra(a, n, reasons);
-    return reasons.size ? refuse() : { form: "ctx", fn: read.ctx, ...(read.name ? { name: read.name } : {}), takes: { input: fn.parameters.length, onSuccess: [], ...(extra ? { extra } : {}) }, does: { args: [], ...reader.does } };
+    return reasons.size ? refuse() : { form: "ctx", fn: read.ctx, ...(read.name ? { name: read.name } : {}), takes: { input: paramsOf(fn).length, onSuccess: [], ...(extra ? { extra } : {}) }, does: { args: [], ...reader.does } };
   }
 
   const { custom } = read;
@@ -309,7 +309,7 @@ function makePlan(a: Analysis, n: ts.CallExpression, which: string): BuilderPlan
   if (reasons.size) return refuse();
   // (A constant with a type of its own says itself what `input` takes.)
   const typed = custom.name && ts.isIdentifier(custom.name) && (onlyDecl(a, custom.name) as ts.VariableDeclaration | undefined)?.type;
-  const takes = { input: typed ? Math.max(2, fn.parameters.length) : fn.parameters.length, onSuccess: reader.told(), hookArgs: reader.hookArgs.size > 0, ...(extra ? { extra } : {}) };
+  const takes = { input: typed ? Math.max(2, paramsOf(fn).length) : paramsOf(fn).length, onSuccess: reader.told(), hookArgs: reader.hookArgs.size > 0, ...(extra ? { extra } : {}) };
   return { form: "object", custom, ...(only ? { only } : {}), takes, does: { args: declared.names, ...reader.does } };
 }
 
@@ -452,7 +452,7 @@ const triggerFns = (a: Analysis, d: ts.VariableDeclaration): FnNode[] => a.trigg
 export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<string>()): string[] {
   const key = `${fn.getSourceFile().fileName}:${fn.pos}:${at}`;
   const own = seen.size === 0;
-  const p = fn.parameters[at];
+  const p = paramsOf(fn)[at];
   // (What the trigger itself does with `innerDb` is `innerReads`'s.)
   const given = (name: string) => TRIGGER_CTX.has(name) || (own && name === "innerDb");
   if (!p || seen.has(key)) return usesArguments(fn) ? ["ctx"] : [];
@@ -492,7 +492,7 @@ const DB_READS = new Set(["get", "query", "normalizeId", "system"]);
  * do more than read (a write, a function it is given to): which triggers that write would fire is a choice of the triggers.
  */
 export function innerReads(a: Analysis, fn: FnNode): (ts.Identifier | ts.StringLiteral)[] | undefined {
-  const p = fn.parameters[0];
+  const p = paramsOf(fn)[0];
   const param = p && ts.isIdentifier(p.name) ? a.checker.getSymbolAtLocation(p.name) : undefined;
   const out: (ts.Identifier | ts.StringLiteral)[] = [];
   let ok = true;
@@ -587,10 +587,10 @@ class Reader {
 
   /** `most`: the parameters it has besides the one for what a definition passes, which is the answer. */
   builder(fn: FnNode, most: number, result: (r: this) => void): ts.ParameterDeclaration | undefined {
-    const extra = fn.parameters[most];
-    if (fn.parameters.length > most + 1 || fn.parameters.some((p) => p.dotDotDotToken || (p.initializer && p !== extra)) || usesArguments(fn)) this.reasons.add(HOW.extra);
+    const extra = paramsOf(fn)[most];
+    if (paramsOf(fn).length > most + 1 || paramsOf(fn).some((p) => p.dotDotDotToken || (p.initializer && p !== extra)) || usesArguments(fn)) this.reasons.add(HOW.extra);
     this.returned = this.a.returnsOf(fn).filter((r) => r !== null);
-    const ctx = fn.parameters[0]?.name;
+    const ctx = paramsOf(fn)[0]?.name;
     this.ctx = ctx && this.a.checker.getSymbolAtLocation(ctx);
     if (extra && readsArgs(this.a, fn, () => false, extra.name)) this.reasons.add(HOW.extraWhole);
     result(this);
@@ -674,8 +674,8 @@ class Reader {
   }
   /** `onSuccess: async ({ ctx, args, result }) => { … }` */
   private hook(fn: FnNode | undefined): void {
-    const got = fn?.parameters[0];
-    if (!fn || fn.asteriskToken || fn.parameters.length > 1 || got?.dotDotDotToken || got?.initializer || usesArguments(fn)) return void this.reasons.add(HOW.onSuccess);
+    const got = paramsOf(fn)[0];
+    if (!fn || fn.asteriskToken || paramsOf(fn).length > 1 || got?.dotDotDotToken || got?.initializer || usesArguments(fn)) return void this.reasons.add(HOW.onSuccess);
     this.does.onSuccess = true;
     this.hooks.add(fn);
     if (!got) return;
@@ -691,7 +691,7 @@ class Reader {
   told(): string[] {
     const all = ["ctx", "args", "result"];
     const of = [...this.hooks].map((fn) => {
-      const p = fn.parameters[0];
+      const p = paramsOf(fn)[0];
       const own = p?.type && this.a.checker.getTypeAtLocation(p);
       return !p ? [] : !own || own.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ? all : own.getProperties().map((x) => x.name);
     });
@@ -755,7 +755,7 @@ class Reader {
     if (!this.isAction && isAsync(fn) && !copied && !this.a.becomesSync(fn)) this.reasons.add(HOW.async);
     if (isAsync(fn)) this.promises.add(fn);
     const ctx = new Map<ts.Symbol, readonly string[]>();
-    const param = fn.parameters[at];
+    const param = paramsOf(fn)[at];
     if (param) {
       if (param.dotDotDotToken || param.initializer || usesArguments(fn)) this.reasons.add(HOW.ctx(norm(param, 40)));
       const bind = (n: ts.Node, p: readonly string[]) => {
@@ -774,7 +774,7 @@ class Reader {
     };
     // What `ctx` is called besides: in an `onSuccess` written here, and in a constant that holds `triggers.wrapDB(ctx)`.
     const names = (n: ts.Node): void => {
-      const got = isFnNode(n) && this.hooks.has(n) ? n.parameters[0]?.name : undefined;
+      const got = isFnNode(n) && this.hooks.has(n) ? paramsOf(n)[0]?.name : undefined;
       if (got && ts.isObjectBindingPattern(got)) {
         for (const x of got.elements) {
           const s = (x.propertyName ?? x.name).getText() === "ctx" ? this.a.checker.getSymbolAtLocation(x.name) : undefined;
@@ -810,7 +810,7 @@ class Reader {
       if (n !== fn && isFnNode(n) && (this.isAction ? this.a.becomesSync(n) : isAsync(n) && !(isHook && (copied ? this.a.sync.has(n) : this.a.becomesSync(n))))) this.reasons.add(this.isAction ? HOW.sync(this.a.nameOf(n)) : isHook ? HOW.async : HOW.promise(norm(n, 60)));
       ts.forEachChild(n, visit);
     };
-    for (const p of fn.parameters) {
+    for (const p of paramsOf(fn)) {
       visit(p.name); // (the defaults in a pattern)
       if (p.initializer) visit(p.initializer);
     }
@@ -837,7 +837,7 @@ class Reader {
     if (ts.isCallExpression(p) && p.expression !== at) {
       const i = p.arguments.indexOf(at as ts.Expression);
       const f = readFn(this.a, p.expression);
-      if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !f.parameters[i] || path.length > 2) return bad();
+      if (i < 0 || p.arguments.slice(0, i).some(ts.isSpreadElement) || !f || !paramsOf(f)[i] || path.length > 2) return bad();
       return this.read(f, i, path);
     }
     let members = path.slice(1);
@@ -1002,13 +1002,13 @@ const isRead = (u: ts.Identifier): boolean => {
 };
 
 /** Whether a function may read, of its second parameter (or `of` one called `name`), a name for which `beyond` holds, or the whole of it. */
-function readsArgs(a: Analysis, fn: FnNode, beyond: (name: string) => boolean, name: ts.BindingName | undefined = fn.parameters[1]?.name): boolean {
+function readsArgs(a: Analysis, fn: FnNode, beyond: (name: string) => boolean, name: ts.BindingName | undefined = paramsOf(fn)[1]?.name): boolean {
   const byName = (p: ts.ObjectBindingPattern) =>
     p.elements.every((x) => {
       const name = x.propertyName ?? x.name;
       return !x.dotDotDotToken && (ts.isIdentifier(name) || ts.isStringLiteral(name)) && !beyond(name.text);
     });
-  if (usesArguments(fn) || fn.parameters.some((x) => x.dotDotDotToken)) return true;
+  if (usesArguments(fn) || paramsOf(fn).some((x) => x.dotDotDotToken)) return true;
   if (!name) return false;
   if (ts.isObjectBindingPattern(name)) return !byName(name);
   if (!ts.isIdentifier(name)) return true;

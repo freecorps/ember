@@ -12,7 +12,7 @@
 // has. References: references.ts.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, COMPONENT_CALLBACKS, CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { Records, type End } from "./records.ts";
 import { isInNamespace, isTest, textOf, type References } from "./references.ts";
@@ -46,7 +46,7 @@ export class Callers {
     this.a = a;
     this.guarded = guarded;
     this.references = a.references;
-    const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(sf));
+    const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(a.program, sf));
     for (const sf of app) this.register(sf, guarded);
     // (What an `input` returns as `onSuccess` runs where it does.)
     const isHook = (fn: FnNode, at: ts.Node, path: readonly unknown[]) => path.length === 1 && path[0] === "onSuccess" && this.inputs.has(fn) && this.registers(at, fn);
@@ -69,7 +69,7 @@ export class Callers {
 
   /** What may call `fn` besides queries and mutations: the reference (or `fn`, when its callers cannot be seen). */
   unseen(fn: FnNode): ts.Node | undefined {
-    if (isTest(fn.getSourceFile())) return undefined;
+    if (isTest(this.a.program, fn.getSourceFile())) return undefined;
     const u = this.unitOf(fn) ?? fn;
     return this.units.has(u) ? this.unknown.get(u)?.at : fn;
   }
@@ -320,7 +320,7 @@ export class Callers {
         e = d.initializer;
         continue;
       }
-      return !!d && ts.isParameter(d) && isFnNode(d.parent) && d.parent.parameters[0] === d && !d.initializer && this.isInPlace(d.parent);
+      return !!d && ts.isParameter(d) && isFnNode(d.parent) && paramsOf(d.parent)[0] === d && !d.initializer && this.isInPlace(d.parent);
     }
     return false;
   }
@@ -373,7 +373,9 @@ export function componentRuns(a: Analysis, call: ts.CallExpression, i: number, p
 /** `hooks.check = async (ctx) => …`, `hooks.push(…)`: kept for a caller that is not seen. */
 const isStored = (fn: FnNode): boolean => {
   const p = outerOf(fn).parent;
-  return isWritten(fn, "right") || (ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && ["push", "unshift", "splice", "set", "add"].includes(p.expression.name.text));
+  const callee = ts.isCallExpression(p) ? skipOuter(p.expression) : undefined;
+  const name = callee && (ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression) ? callee.argumentExpression.text : "");
+  return isWritten(fn, "right") || (!!name && ["push", "unshift", "splice", "set", "add"].includes(name));
 };
 const isConst = (d: ts.VariableDeclaration): boolean => ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const);
 /** Where a class hands itself out while it is defined: a decorator, or `this` and its name in what is static. */

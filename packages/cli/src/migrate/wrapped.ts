@@ -17,7 +17,7 @@
 // that did not convert (rewrite.ts). One made from an action's builder is left as it is: its handlers stay asynchronous.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import type { BuilderKind } from "./apis.ts";
 import { enclosing, Records, usesArguments } from "./records.ts";
 import type { References } from "./references.ts";
@@ -48,7 +48,7 @@ export class Wrapped {
     if (!callee || !this.givesFunctions(callee)) return undefined;
     const given = call.arguments.filter((x) => kindOf(x));
     const [fn, ...others] = given.length === 1 ? (this.records.calledAt(call.expression) ?? []) : [];
-    const param = fn?.parameters[call.arguments.indexOf(given[0]!)];
+    const param = paramsOf(fn)[call.arguments.indexOf(given[0]!)];
     if (!fn || others.length || !param || !this.prove(fn, param)) return undefined;
     const out = { fn, param, base: given[0]! };
     this.bases.set(call, out);
@@ -71,7 +71,7 @@ export class Wrapped {
 
   private givesFunctions(fn: FnNode): boolean {
     let gives = this.giving.get(fn);
-    if (gives === undefined) this.giving.set(fn, (gives = fn.parameters.length > 0 && this.a.returnsOf(fn).some((r) => r && (isFnNode(skipOuter(r)) || ts.isIdentifier(skipOuter(r))))));
+    if (gives === undefined) this.giving.set(fn, (gives = paramsOf(fn).length > 0 && this.a.returnsOf(fn).some((r) => r && (isFnNode(skipOuter(r)) || ts.isIdentifier(skipOuter(r))))));
     return gives;
   }
   private prove(fn: FnNode, param: ts.ParameterDeclaration): ReadonlySet<ts.CallExpression> | undefined {
@@ -83,8 +83,8 @@ export class Wrapped {
     const records = new Records(this.a, this.references, (call, i, path) => calls.has(call) && i === 0 && (!path.length || (path.length === 1 && path[0] === "handler")));
     for (const r of this.a.returnsOf(fn)) {
       const [given, ...others] = (r && records.calledAt(r)) ?? [];
-      const definition = given?.parameters[0];
-      if (!given || others.length || !isPlainFn(given) || given.parameters.length !== 1 || definition!.dotDotDotToken || definition!.initializer) return undefined;
+      const definition = paramsOf(given)[0];
+      if (!given || others.length || !isPlainFn(given) || paramsOf(given).length !== 1 || definition!.dotDotDotToken || definition!.initializer) return undefined;
       const answers = this.a.returnsOf(given);
       if (!answers.length || !answers.every((x) => x && isMade(x, calls))) return undefined;
       const seen = new Set<FnNode>();

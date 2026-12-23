@@ -4,7 +4,7 @@
 
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, norm, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, extraOf, freshName, functionsBehind, helperArgs, innerReads, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
@@ -582,19 +582,19 @@ export class FileRewriter {
     const x = skipOuter(arg);
     const input = ts.isObjectLiteralExpression(x) ? x.properties.find((p) => p.name?.getText(this.sf) === "input") : x;
     const fn = input && (ts.isPropertyAssignment(input) ? skipOuter(input.initializer) : input);
-    if (fn && isFnNode(fn)) fn.parameters.forEach((p, i) => void (p.type || p.initializer || this.typed(p, i ? "any" : "Record<string, any>")));
+    if (fn && isFnNode(fn)) paramsOf(fn).forEach((p, i) => void (p.type || p.initializer || this.typed(p, i ? "any" : "Record<string, any>")));
   }
   /** `x => …`, `(x) => …` → `(x: type) => …`. */
   private typed(p: ts.ParameterDeclaration, type: string): void {
     const fn = p.parent;
-    const bare = ts.isArrowFunction(fn) && fn.parameters.length === 1 && this.sf.text[p.end] !== ")" && !/^\s*,?\s*\)/.test(this.sf.text.slice(p.end));
+    const bare = ts.isArrowFunction(fn) && paramsOf(fn).length === 1 && this.sf.text[p.end] !== ")" && !/^\s*,?\s*\)/.test(this.sf.text.slice(p.end));
     if (bare) this.e.insert(p.getStart(this.sf), "(");
     this.e.insert(p.end, `: ${type}${bare ? ")" : ""}`);
   }
   /** `({ ctx, result }) => …`, an `onSuccess` convex-helpers' types described: they are written out. */
   private hookType(fn: FnNode): void {
     const kind = this.a.hookKinds.get(fn);
-    const p = fn.parameters[0];
+    const p = paramsOf(fn)[0];
     if (!kind || !p || p.type || !ts.isObjectBindingPattern(p.name)) return;
     const ctx = `${kind[0]!.toUpperCase()}${kind.slice(1)}Ctx`;
     if (!this.importsName(ctx)) this.addImport(`${this.prefix}_generated/server`, ctx, true);
@@ -661,7 +661,7 @@ export class FileRewriter {
       }
       return undefined;
     };
-    for (const p of this.a.functionOf(n.expression)?.parameters ?? []) {
+    for (const p of paramsOf(this.a.functionOf(n.expression))) {
       const hit = (p.initializer && this.builderIn(p.initializer)) ?? inName(p.name);
       if (hit) return hit;
     }
@@ -784,7 +784,7 @@ export class FileRewriter {
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${r.table} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
       const types = ["TriggerCtx", `Change<${JSON.stringify(r.table)}>`];
-      fn.parameters.slice(0, 2).forEach((p, i) => {
+      paramsOf(fn).slice(0, 2).forEach((p, i) => {
         const t = types[i]!;
         if (p.type) this.e.replace(p.type.getStart(sf), p.type.end, t);
         else if (sf.text[p.getStart(sf) - 1] === "(" || sf.text.slice(fn.getStart(sf), p.getStart(sf)).includes("(")) this.e.insert(p.name.end, `: ${t}`);
@@ -794,7 +794,7 @@ export class FileRewriter {
         }
       });
       this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
-      if (fn.parameters.length > 1) this.addImport(`${this.prefix}_generated/server`, "Change", true);
+      if (paramsOf(fn).length > 1) this.addImport(`${this.prefix}_generated/server`, "Change", true);
       this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
       this.count("triggers.register → export (ember/triggers.ts)");
     }

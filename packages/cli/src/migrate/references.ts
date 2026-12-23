@@ -8,8 +8,27 @@
 import ts from "typescript";
 import { outerOf, skipOuter, type Analysis } from "./analyze.ts";
 
-/** A test is not deployed: what it calls is no caller. */
-export const isTest = (sf: ts.SourceFile): boolean => /\.(test|spec)\.[cm]?[jt]sx?$/.test(sf.fileName);
+const deployed = new WeakMap<ts.Program, Set<ts.SourceFile>>();
+/** A test is not deployed: what it calls is no caller. One that the app imports is no test, whatever its name. */
+export function isTest(program: ts.Program, sf: ts.SourceFile): boolean {
+  const isNamedSo = (f: ts.SourceFile) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(f.fileName);
+  if (!isNamedSo(sf)) return false;
+  let app = deployed.get(program);
+  if (!app) {
+    deployed.set(program, (app = new Set(program.getSourceFiles().filter((f) => !f.isDeclarationFile && !/\/node_modules\//.test(f.fileName) && !isNamedSo(f)))));
+    const checker = program.getTypeChecker();
+    for (const f of app) {
+      const visit = (n: ts.Node): void => {
+        const spec = ts.isImportDeclaration(n) || ts.isExportDeclaration(n) ? n.moduleSpecifier : ts.isExternalModuleReference(n) ? n.expression : ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || n.expression.getText() === "require") ? n.arguments[0] : undefined;
+        const to = spec && checker.getSymbolAtLocation(spec)?.declarations?.find(ts.isSourceFile);
+        if (to) app!.add(to);
+        ts.forEachChild(n, visit);
+      };
+      visit(f);
+    }
+  }
+  return !app.has(sf);
+}
 
 /** The text a declaration is looked up by. A computed name (`["user"]`) has none: `of` would miss its uses. */
 export const textOf = (name: ts.Node | undefined): string | undefined => (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isPrivateIdentifier(name)) ? name.text : undefined);
@@ -41,7 +60,7 @@ export class References {
   constructor(a: Analysis) {
     this.a = a;
     this.checker = a.checker;
-    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName) && !isTest(sf)) this.walk(sf);
+    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName) && !isTest(a.program, sf)) this.walk(sf);
     this.guess();
   }
 
