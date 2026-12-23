@@ -26,6 +26,7 @@ import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, typ
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
 import { keepsData, statesOf, type BuilderStates, type State } from "./states.ts";
+import { isOwn, isTest } from "./references.ts";
 
 export type BuilderPlan =
   /** `customCtx(triggers.wrapDB)`: Ember fires triggers on every write, so the base builder is the same. `NoOp` does nothing. */
@@ -257,6 +258,90 @@ export function isMadeWith(a: Analysis, builder: ts.Expression, fn: FnNode): boo
     e = base;
   }
   return false;
+}
+/** The functions of the customizations that a builder is made with. */
+export function chainFns(a: Analysis, builder: ts.Expression): FnNode[] {
+  const out: FnNode[] = [];
+  for (let x = madeBy(a, builder); x !== "cycle" && ts.isCallExpression(x) && x.arguments[1] && CUSTOM_BUILDERS.has(a.importOf(x.expression)?.name ?? ""); x = madeBy(a, x.arguments[0]!)) {
+    const own = a.middlewareOf(x.arguments[1]);
+    if (own) out.push(own);
+  }
+  return out;
+}
+/** Those that put something on a `ctx` that has what `fn` keeps: itself, those of the builders under it, and over it. */
+export function addersOf(a: Analysis, fn: FnNode): ReadonlySet<FnNode> {
+  const out = new Set([fn]);
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "") && n.arguments[1]) {
+      const all = chainFns(a, n);
+      if (all.includes(fn)) for (const x of all) out.add(x);
+    }
+    ts.forEachChild(n, visit);
+  };
+  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  return out;
+}
+
+/** A use of a builder that is no definition, nor makes another builder that is only used for those. `builder`: with what was put on it. */
+export interface OtherUse {
+  at: ts.Node;
+  kind: BuilderKind;
+  builder?: ts.CallExpression;
+}
+const others = new WeakMap<Analysis, readonly OtherUse[]>();
+/**
+ * Every use of `mutation` and the others of Convex that does not lead to a call that defines a function, in a converted file, as
+ * the codemod reads it: `{ m: mutation }`, `[mutation]`, `test ? internalQuery : mutation`, `wrap(mutation)` of a package.
+ */
+export function otherUses(a: Analysis): readonly OtherUse[] {
+  const hit = others.get(a);
+  if (hit) return hit;
+  const out: OtherUse[] = [];
+  const seen = new Set<ts.Node>();
+  const isServer = (module: string) => module === "convex/server" || /(^|\/)_generated\/server(\.js)?$/.test(module);
+  const follow = (value: ts.Node, kind: BuilderKind, builder?: ts.CallExpression): void => {
+    if (seen.has(value)) return;
+    seen.add(value);
+    let x = outer(value);
+    if (ts.isPropertyAccessExpression(x.parent) && x.parent.name === x) x = outer(x.parent);
+    const p = x.parent;
+    const lost = () => void out.push({ at: x, kind, ...(builder ? { builder } : {}) });
+    if (ts.isCallExpression(p) && p.expression === x) {
+      // (What it defines is read there: `follow` in trigger-writes.ts.)
+      return a.files.has(p.getSourceFile().fileName) && a.builderKind(p.expression) === kind ? undefined : lost();
+    }
+    if (ts.isCallExpression(p) && a.builderKind(p) === kind) return follow(p, kind, p);
+    const held = ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const ? p.name : undefined;
+    if (held) {
+      const uses = usesOf(a, held);
+      return uses ? uses.forEach((u) => follow(u, kind, builder)) : lost();
+    }
+    // `const withRole = (role) => customMutation(mutation, …)`, called for a builder.
+    const fn = ts.isArrowFunction(p) ? p : ts.isReturnStatement(p) ? ts.findAncestor(p, isFnNode) : undefined;
+    const name = fn && (ts.isFunctionDeclaration(fn) ? fn.name : ts.isVariableDeclaration(outer(fn).parent) ? (outer(fn).parent as ts.VariableDeclaration).name : undefined);
+    const calls = name && ts.isIdentifier(name) ? usesOf(a, name)?.map((u) => outer(ts.isPropertyAccessExpression(u.parent) && u.parent.name === u ? u.parent : u)).map((u) => (ts.isCallExpression(u.parent) && u.parent.expression === u && a.builderKind(u.parent) === kind ? u.parent : undefined)) : undefined;
+    if (calls?.every((c) => c)) return calls.forEach((c) => follow(c!, kind, c));
+    lost();
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+    if (ts.isIdentifier(n) && !isDeclaredName(n) && !isMemberName(n)) {
+      const from = a.exportOf(n);
+      const kind = from && isServer(from.module) ? BUILDERS[from.name] : undefined;
+      if (kind) follow(n, kind);
+      const ns = a.symbolOf(n)?.declarations?.[0];
+      if (ns && ts.isNamespaceImport(ns) && ts.isStringLiteral(ns.parent.parent.moduleSpecifier) && isServer(ns.parent.parent.moduleSpecifier.text)) {
+        const p = n.parent;
+        const of = ts.isPropertyAccessExpression(p) && p.expression === n ? BUILDERS[p.name.text] : undefined;
+        if (of) follow(p, of);
+        else if (!ts.isPropertyAccessExpression(p) && !ts.isQualifiedName(p)) out.push({ at: n, kind: "mutation" });
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  for (const sf of a.program.getSourceFiles()) if (isOwn(sf) && !isTest(a.program, sf)) visit(sf);
+  others.set(a, out);
+  return out;
 }
 /** The calls that define functions with each builder made with it; undefined when one is used for more than that, or than to make another. */
 export function madeWith(a: Analysis, fn: FnNode): ReadonlySet<ts.Node> | undefined {

@@ -290,11 +290,17 @@ list of what is accepted, and anything else refuses.
   not found or may be another, a definition in a file that is not converted and a builder that is handed on refuse: there the value may be asked for without a read that is rewritten.
 - **A file that is not converted has no reads.** A module outside the functions folder that the codemod does not copy (it imports nothing of Convex) keeps its `ctx.touched`, so
   a builder whose `ctx` comes to one refuses: type its parameter with Convex's `MutationCtx`, or move it into the folder.
-- **A package may be given it when it only takes it**: `await limiter.limit(ctx, "lend")`. All of this must be seen in the package's own types and in the call. Its declared return type is plain
-  data, promises of that or `void` (no `any`, `unknown`, `object`, type parameter, function or class at any depth). The parameter that gets the `ctx` names one of its members (`{ runMutation: ... }`), so
-  a function that takes any object does not count. And no function of the app reaches the package by the call: in its arguments, in the constant it is a method of, in what made that or in the other calls on it, or in a
-  statement that hands one to the package (`onEvent((ctx) => ...)`). `box(ctx)`, `new Box(ctx)`, `run({ ctx, fn })`, `wrap({ note }).note(ctx)` and a package without types refuse. Not seen: a package that breaks its own types, and one that
-  keeps the `ctx` of one call and hands it out in another.
+- **A package may be given it when it only takes it**: `await limiter.limit(ctx, "lend")`. All of this must be seen in the package's own types and in the app:
+  - Its declared return type is plain data, promises of that or `void`: no `any`, `unknown`, `object`, type parameter, function or class at any depth.
+  - The parameter that gets the `ctx` names one of Convex's members (`{ runMutation: ... }`), and neither the value's own name (`{ db, touched? }`) nor any name (an index signature).
+  - Nothing beside the `ctx` may have it afterwards: an argument that is an object of the app is plain data by its type (`fill(ctx, out)` with an `out: any` refuses).
+  - No function of the app is in reach of the package: in the call, on the `ctx` itself (`{ ...ctx, touched, put }`), in what the method is of or what made that, or handed to the same package anywhere in the
+    app, in any position (`const stop = onEvent((ctx) => ...)`). The modules of `convex-helpers` count one by one. An object that the package exports, or that another object holds, refuses as what a method is of.
+  - A function that cannot tell a `ctx` from data does not count: `new Aggregate(components.books, { sortKey: (book) => book._creationTime })`. Whatever its parameters are declared as, it is read as if each were, or held, the
+    `ctx`: it may read members by any other name, choose, calculate, and call the language's own methods and functions of the app that do no more. The value's name, a computed key, a list of members, `this`,
+    `arguments`, putting anything outside itself, or a call that is not known, and it counts (`packages/cli/src/migrate/blind.ts`).
+- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; and a `ctx` that the app makes up from entries and casts
+  (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
 
 Three things change, and the items say them. Every mutation has the slot, also one built without this builder. A value that nothing used is not flushed, where
 `onSuccess` ran each time. And when the trigger that fills it throws and the handler catches that, Convex goes on, and Ember undoes the write and fails with
@@ -304,8 +310,10 @@ The first matters where code asks for the value: a helper with an optional field
 `ctx.touched ?? new Set()`) or an optional argument. In Convex a mutation built without the builder had none, in Ember it has one, and it is
 flushed. The codemod follows each mutation's `ctx` into the app's functions. One that comes to such a read and is built without the builder is
 named in a `manual` item, and so is a read whose callers it does not see. When the read is in a function that others call, the item also names those that may come
-to it: a mutation, a query or an action whose `ctx` goes where it is not followed, or whose handler is not written in place (`handler: logged(...)`,
-`mutation(def)`). A query or an action has no `ctx.txn`, so it fails there; one that is seen to come to the read makes the builder a stub.
+to it: a mutation, a query or an action whose `ctx` goes where it is not followed, or whose handler is not written in place or may be another (`handler: logged(...)`,
+`mutation(def)`, `{ handler, ...base }`); what is defined through a builder that is used for more than a definition or another builder (`{ m: mutation }`, `[mutation]`,
+`test ? internalQuery : mutation`, `wrap(mutation)`); and a function given to a package, which may run it in a mutation of its own (`new Pool(..., { onComplete })`). The item about
+triggers that now also run for functions built without `wrapDB` names the same ones. A query or an action has no `ctx.txn`, so it fails there; one that is seen to come to the read makes the builder a stub.
 
 The accumulators may also be one literal record, with a loop over it:
 

@@ -521,7 +521,7 @@ export class Analysis {
   }
 
   /** What a function is made from: the object written in the call that registers it, or in a `const` that nothing else uses. */
-  private definitionOf(call: ts.CallExpression): ts.ObjectLiteralExpression | undefined {
+  definitionOf(call: ts.CallExpression): ts.ObjectLiteralExpression | undefined {
     const arg = call.arguments[0] && skipOuter(call.arguments[0]);
     if (!arg || !ts.isIdentifier(arg)) return arg && ts.isObjectLiteralExpression(arg) ? arg : undefined;
     const init = this.constInit(arg);
