@@ -195,7 +195,7 @@ export class StartedCalls {
       const segs = a.chain(x)!;
       return !segs.includes("normalizeId") && (!segs.includes("query") || QUERY_TERMINALS.has(segs[segs.length - 1]!));
     }
-    if (a.isQueryTerminal(x)) return true;
+    if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync") return true;
     if (promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
     const f = a.functionOf(skipOuter(x.expression));
     if (!f || !a.sync.has(f) || (f as ts.FunctionDeclaration).asteriskToken) return false;

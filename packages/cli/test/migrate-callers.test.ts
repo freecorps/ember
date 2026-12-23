@@ -318,7 +318,7 @@ describe("ember migrate convex: who may call a function", () => {
     // A handler written where it is registered has a ctx that nothing else gives.
     const own = a.text.slice(a.text.indexOf("export const own"));
     expect(own).not.toContain("syncValue");
-    expect(own).toContain("(ctx.auth.getUserIdentity()) ?? (auth.getUserIdentity())");
+    expect(own).toContain("ctx.auth.getUserIdentity() ?? auth.getUserIdentity()");
   }, 60_000);
 
   // A check goes through a random chain of values, and comes out of it in a query, and in an action half the time.

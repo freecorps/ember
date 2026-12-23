@@ -219,7 +219,11 @@ const maintOf = async (shard: string) => Number((await sql<{ v: string }>(shard,
 const inspectDue = async (shard: string, table: string): Promise<DueInspection> => (await shardStub(shard).inspect()).due.find((d) => d.table === table)! as DueInspection;
 const restart = (shard: string) => evictDurableObject(shardStub(shard));
 
-/** Polls `f` until it holds: the alarms are the platform's, so a test waits for their outcome, never for a time. */
+/**
+ * Polls `f` until it holds: the alarms are the platform's, so a test waits for their outcome, never for a time. Only for a
+ * state that stays: a slow runner misses one that the next turn ends (a retry's wait, a short lease or pause). What a test
+ * needs of such a state is noted from inside the turn, and a handler decides by its own call number.
+ */
 async function until(what: string, f: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
   const end = Date.now() + ms;
   while (!(await f())) {
@@ -232,6 +236,12 @@ const count = (id: string) => calls.filter((c) => c.ids.includes(id)).length;
 
 /** The shard's `DueIndexes`, for the tests that stub one method of an instance (gone with the next restart). */
 const dueOf = (inst: Shard) => (inst as unknown as { due: { onChanges(c: unknown): void; candidates(now: number): number[]; resetStore(): void } }).due;
+/** The time of the shard's scheduled jobs comes now: a lease lasts until the test ends it, not a time a slow runner misses. */
+const runJobsNow = (shard: string) =>
+  inside(shard, (_i, s) => {
+    s.storage.sql.exec("UPDATE _jobs SET run_at = ? WHERE state = 'pending'", Date.now());
+    return s.storage.setAlarm(Date.now());
+  });
 /** Stops the shard from arming for its due rows until its next restart: a test writes a backlog, then `restart`s. */
 const hold = (shard: string) => inside(shard, (inst) => void (dueOf(inst).candidates = () => []));
 /** No hourly tick, and no alarm stored for it (a boot leaves an alarm it knows nothing about). */
@@ -249,6 +259,8 @@ const wake = async (shard: string) => {
 /** Every alarm invocation of the shards (name, `retryCount`, `isRetry`, what it threw), in order. */
 const alarms: Array<{ id: string; at: number; isRetry: boolean; retryCount: number; threw?: string }> = [];
 const fallbacks: number[] = [];
+/** The time each of those alarms was set for. */
+const wakes: number[] = [];
 const alarmsOf = (shard: string) => alarms.filter((a) => a.id === env.SHARD.idFromName(shard).toString());
 const realAlarm = Shard.prototype.alarm;
 
@@ -271,12 +283,12 @@ afterAll(() => {
 });
 beforeEach(() => {
   deploy(dueConfig);
-  calls.length = alarms.length = fallbacks.length = 0;
+  calls.length = alarms.length = fallbacks.length = wakes.length = 0;
   for (const k of Object.keys(on)) delete on[k];
   delete dueTest.skipSync;
   delete dueTest.duringSync;
   delete dueTest.kill;
-  dueTest.onFallback = (t, at) => void fallbacks.push(at - t);
+  dueTest.onFallback = (t, at) => void (fallbacks.push(at - t), wakes.push(at));
 });
 /** Kills the isolate in the first `n` batches of `table`. */
 const killFirst = (table: string, n: number): void => {
@@ -643,8 +655,9 @@ describe("a handler that kills the isolate", () => {
     // Two rows: bisected. One row: charged once, then its next delivery is clean.
     expect(of("solo").map((c) => c.ids)).toEqual([[a, b], [a], [b], [a]]);
     expect(fallbacks).toEqual([2000, 4000, 8000, 2000]);
-    expect(of("solo")[1]!.now - of("solo")[0]!.now).toBeGreaterThanOrEqual(1990);
-    expect(of("solo")[2]!.now - of("solo")[1]!.now).toBeGreaterThanOrEqual(3990);
+    // Each crash waited for its alarm. (Not for 2 s and 4 s after the handler's `now`: the alarm counts from the start of
+    // the turn, and the handler runs only once the disk has confirmed the marker, some ms later on a slow one.)
+    for (const i of [0, 1]) expect(of("solo")[i + 1]!.now).toBeGreaterThanOrEqual(wakes[i]! - 10);
     expect(Date.now() - t0).toBeLessThan(12_000);
     expect(alarmsOf(shard).every((x) => !x.isRetry && x.retryCount === 0)).toBe(true);
     await until("the marker's end", async () => Object.keys(await dueMeta(shard)).length === 0);
@@ -799,11 +812,13 @@ describe("leases", () => {
 
   it("a leased row is not delivered while its job runs, nor after a progress patch; the job's success drops the entry", async () => {
     const shard = "due:lease";
-    on.sessions = leaseTo(400, { fields: { expiresAt: null } });
+    on.sessions = leaseTo(3_600_000, { fields: { expiresAt: null } });
     const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
     await until("leased", async () => (await entries(shard))[0]?.state === "leased");
     await patch(shard, id!, { note: "50%" });
     expect(await inspectDue(shard, "sessions")).toMatchObject({ leased: 1, next: null });
+    expect(count(id!)).toBe(1);
+    await runJobsNow(shard);
     await until("the job", async () => (await rows(shard, "sessions"))[0]!.expiresAt === null);
     expect(await entries(shard)).toEqual([]);
     expect(count(id!)).toBe(1);
@@ -882,13 +897,14 @@ describe("leases", () => {
     on.sessions = (ctx, ids, now) => {
       if (leased) return take.sessions!(ctx, ids, now);
       leased = true;
-      return leaseTo(300, {})(ctx, ids, now);
+      return leaseTo(3_600_000, {})(ctx, ids, now);
     };
     const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1000 }]);
     await until("leased", async () => (await entries(shard))[0]?.state === "leased");
     await patch(shard, id!, { expiresAt: Date.now() - 1 });
     expect((await entries(shard))[0]!.state).toBe("leased"); // still the job's
     expect(count(id!)).toBe(1);
+    await runJobsNow(shard);
     await until("the new episode", () => count(id!) === 2);
     expect(await entries(shard)).toEqual([]);
   });
@@ -991,6 +1007,24 @@ describe("held back", () => {
     });
   const dueRunning = (inst: Shard) => (inst as unknown as { due: { running: unknown } }).due.running !== null;
 
+  /** Notes the shard's `due_*` meta and entries where a pause is recorded: it ends 500 ms later. */
+  const notePauses = async (shard: string): Promise<Array<{ meta: string[]; entries: unknown[] }>> => {
+    const noted: Array<{ meta: string[]; entries: unknown[] }> = [];
+    await inside(shard, (inst, s) => {
+      const due = dueOf(inst) as unknown as { pause(item: unknown, until: number): void };
+      const real = (Object.getPrototypeOf(due) as typeof due).pause;
+      due.pause = function (this: unknown, item, until) {
+        real.call(this as typeof due, item, until);
+        const all = (q: string) => s.storage.sql.exec(q).toArray();
+        noted.push({
+          meta: all("SELECT k FROM _ember_rt_meta WHERE k LIKE 'due\\_deferred\\_%' ESCAPE '\\'").map((r) => String(r.k)),
+          entries: all("SELECT 1 FROM sqlite_master WHERE name = '_ember_due'").length ? all("SELECT * FROM _ember_due") : [],
+        });
+      };
+    });
+    return noted;
+  };
+
   it("the replicated cap: the first half runs again at once, the rest waits uncharged; one row alone is charged", async () => {
     const shard = "due:cap";
     await rows(shard, "plain");
@@ -1024,14 +1058,14 @@ describe("held back", () => {
     await hold(shard);
     const ids = await put(shard, "tasks", Array.from({ length: 8 }, (_, i) => ({ state: "leased", at: Date.now() - 100 + i })));
     await restart(shard);
-    let paused = true;
-    await refuseCommits(shard, () => (paused ? new EmberError("Unavailable", "paused", { reason: "maintenance", retryAfterMs: 500 }) : null));
+    let refusals = 0;
+    await refuseCommits(shard, () => (refusals++ === 0 ? new EmberError("Unavailable", "paused", { reason: "maintenance", retryAfterMs: 500 }) : null));
+    const noted = await notePauses(shard);
     await rows(shard, "plain");
-    await until("the refusal", async () => Object.keys(await dueMeta(shard)).some((k) => k.startsWith("due_deferred_until:")));
-    expect(of("tasks").map((c) => c.ids)).toEqual([ids]);
-    paused = false;
-    await until("the delivery", () => of("tasks").length === 2);
-    expect(of("tasks")[1]!.ids).toEqual(ids);
+    await until("the delivery", async () => (await rows(shard, "tasks")).every((r) => r.state === "queued"));
+    expect(noted).toEqual([{ meta: [expect.stringMatching(/^due_deferred_until:tasks\.by_state_at#/)], entries: [] }]);
+    // Once for the refusal, once for the delivery: whole both times.
+    expect(of("tasks").map((c) => c.ids)).toEqual([ids, ids]);
     expect(await entries(shard)).toEqual([]);
   });
 
@@ -1040,13 +1074,10 @@ describe("held back", () => {
     await rows(shard, "plain");
     let refusals = 0;
     await refuseCommits(shard, () => (refusals++ === 0 ? new EmberError("Unavailable", "paused", { reason: "maintenance", retryAfterMs: 500 }) : null));
+    const noted = await notePauses(shard);
     const [id] = await put(shard, "tasks", [{ state: "leased", at: Date.now() - 1 }]);
-    await until("the refusal", () => refusals === 1);
-    const meta = await dueMeta(shard);
-    const [key] = Object.keys(meta);
-    expect(key).toMatch(/^due_deferred_until:tasks\.by_state_at#/);
-    expect(await entries(shard)).toEqual([]);
     await until("the delivery", async () => (await rows(shard, "tasks"))[0]!.state === "queued");
+    expect(noted).toEqual([{ meta: [expect.stringMatching(/^due_deferred_until:tasks\.by_state_at#/)], entries: [] }]);
     const [first, second] = of("tasks");
     expect(count(id!)).toBe(2);
     expect(second!.now - first!.now).toBeGreaterThanOrEqual(500);
@@ -1208,14 +1239,14 @@ describe("lifecycle", () => {
 
   it("a refused migration keeps an alarm for the due rows, so the deploy that fixes the schema finds them", async () => {
     const shard = "due:refused";
-    const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() + 700 }]);
     await put(shard, "plain", [{ n: 1 }]);
+    const due = Date.now() + 700;
+    const [id] = await put(shard, "sessions", [{ expiresAt: due }]);
     // A required field that the stored rows lack.
     deploy(withTables({ ...tables, plain: defineTable({ n: v.number(), must: v.string() }) }));
     await restart(shard);
     await until("refused", async () => (await shardStub(shard).status(shard)).migrationError !== null);
-    alarms.length = 0;
-    await until("the due alarm", () => alarmsOf(shard).length > 0);
+    await until("the due alarm", () => alarmsOf(shard).some((a) => a.at >= due)); // it may have fired already
     await until("armed again", async () => (await alarmOf(shard)) !== null);
     const at = (await alarmOf(shard))!;
     expect(at - Date.now()).toBeGreaterThan(4 * 60_000);
@@ -1261,21 +1292,32 @@ describe("lifecycle", () => {
     it("a batch that rolls back leaves no command, not even their table; its retry's are sent once", async () => {
       const shard = "due:commands-rollback";
       deploy(withAuth(dueConfig));
-      let fails: "throws" | "lease" | null = "throws";
+      await rows(shard, "plain");
+      const look = await inside(shard, (_i, s) => {
+        const all = (q: string) => s.storage.sql.exec(q).toArray();
+        const has = (table: string) => all(`SELECT 1 FROM sqlite_master WHERE name = '${table}'`).length > 0;
+        return () => ({
+          attempts: has("_ember_due") ? ((all("SELECT attempts FROM _ember_due")[0]?.attempts as number | undefined) ?? null) : null,
+          waiting: has("_ember_auth_commands") ? all("SELECT 1 FROM _ember_auth_commands").length : null,
+          sent: sent.length,
+        });
+      });
+      // What each call finds, before it writes: what the rollback of the one before left.
+      const found: Array<{ attempts: number | null; waiting: number | null; sent: number }> = [];
       on.sessions = (ctx, ids, now) => {
+        found.push(look());
         ids.forEach((id) => rename(ctx, id));
-        if (fails === "throws") throw new Error("after its commands");
-        if (fails === "lease") return { leaseJob: "no such job" }; // refused once the handler ended
+        if (found.length === 1) throw new Error("after its commands");
+        if (found.length === 2) return { leaseJob: "no such job" }; // refused once the handler ended
         return take.sessions!(ctx, ids, now);
       };
       const [id] = await put(shard, "sessions", [{ expiresAt: Date.now() - 1 }]);
-      for (const [attempts, next] of [[1, "lease"], [2, null]] as const) {
-        await until(`charge ${attempts}`, async () => (await entries(shard))[0]?.attempts === attempts);
-        expect(await waiting(shard)).toBeNull();
-        expect(sent).toEqual([]);
-        fails = next;
-      }
       await until("the retry's command", async () => sent.length > 0 && (await waiting(shard)) === 0);
+      expect(found).toEqual([
+        { attempts: null, waiting: null, sent: 0 },
+        { attempts: 1, waiting: null, sent: 0 },
+        { attempts: 2, waiting: null, sent: 0 },
+      ]);
       expect(sent).toEqual([id]);
       expect(await entries(shard)).toEqual([]);
       // No turn died reading a table the rollback took away (the fallback alarm would have hidden it, 2 s later).
@@ -1425,6 +1467,47 @@ describe("lifecycle", () => {
     expect(calls).toEqual([]);
     await wake(shard);
     await until("the delivery", () => count(id!) === 1);
+  });
+
+  it("an overdue job keeps its alarm when a request wakes the shard before the platform's retry, with a due row an hour away", async () => {
+    const shard = "due:wake-job";
+    const [id] = await put(shard, "plain", [{ n: 1 }]);
+    await put(shard, "sessions", [{ expiresAt: Date.now() + 3_600_000 }]);
+    // The alarm's first try fails: the platform holds its retry (about 2 s), and the stored time is in the past.
+    let failed = 0;
+    await inside(shard, (inst) => {
+      (inst as unknown as { alarm(): Promise<void> }).alarm = () => {
+        failed++;
+        return Promise.reject(new Error("the first try fails"));
+      };
+    });
+    await call("mutation", shard, "t:later", { ms: 0, id });
+    await until("the first try", () => failed > 0);
+    await wake(shard);
+    const at = await alarmOf(shard);
+    expect(at === null || at <= Date.now()).toBe(true);
+    await until("the job", async () => (await sql(shard, "SELECT 1 FROM _jobs WHERE state = 'pending'")).length === 0);
+  });
+
+  it("a job scheduled by a commit the shard does not survive keeps its alarm", async () => {
+    const shard = "due:killed-publish";
+    const [id] = await put(shard, "plain", [{ n: 1 }]);
+    await noTick(shard);
+    await wake(shard); // nothing in memory remembers the alarm that `noTick` deleted
+    await inside(shard, (inst, s) => {
+      const i = inst as unknown as { publish(): void; armAlarm(): void };
+      // `publish` re-runs subscriptions: a likely place for a kill. What was committed is on disk, the rest of the turn never runs.
+      i.publish = () => {
+        i.armAlarm = () => undefined;
+        void s.storage.sync().then(() => s.abort("killed in publish"));
+      };
+    });
+    // Sooner than the hourly tick, which the same commit may arm: only the job explains this alarm.
+    await call("mutation", shard, "t:later", { ms: 60_000, id }).catch(() => undefined);
+    await sleep(50);
+    const jobs = await sql<{ run_at: number }>(shard, "SELECT run_at FROM _jobs WHERE state = 'pending'");
+    expect(jobs).toEqual([{ run_at: expect.any(Number) as number }]);
+    expect(await alarmOf(shard)).toBe(jobs[0]!.run_at);
   });
 
   it("the fallback's delays: 2 s doubling, at most 60 s", () => {

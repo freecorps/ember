@@ -54,6 +54,7 @@ export {
   authCommandResult,
   authCommandRoute,
   authIdBucket,
+  placedBy,
   AUTH_COMMANDS_DDL,
   AUTH_COMMANDS_TABLE,
   AUTH_COMMAND_DATA_MAX_BYTES,
@@ -91,7 +92,22 @@ export {
 } from "./auth-admin.ts";
 export { errorCodesOf, isLazyFunction, lazyActions, loadFunction, type LazyActionMeta } from "./lazy.ts";
 export * from "./crons.ts";
-export * from "./triggers.ts";
+export {
+  defineTriggers,
+  isTriggersDefinition,
+  resolveTriggers,
+  trigger,
+  TRIGGER_BIND,
+  triggersOf,
+  type Change,
+  type DefineTriggers,
+  type Trigger,
+  type TriggerCtx,
+  type TriggerOptions,
+  type TriggersDefinition,
+  type TriggersInput,
+} from "./triggers.ts";
+export { defineTxnState, type DefineTxnState, type TxnState, type TxnStateOptions, type TxnStateSlot } from "./txn.ts";
 export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
 export { actionRun, syncRun, syncValue, syncValues, type SyncValue } from "./sync-value.ts";
@@ -141,6 +157,7 @@ export {
 export { makeId, makeIdMicros, idMicros, MAX_ID_AGE_MS, MAX_ID_SKEW_MS, parseId, ulid, seededRandom, suppliedIdOutOfWindow } from "./ids.ts";
 export { convexTableNumber, isConvexId, isForeignId, makeConvexId, foreignTableOf, parseForeignIds, mergeForeignIds, FOREIGN_IDS_META, type ForeignIds } from "./foreignIds.ts";
 export { Importer, checkImportDoc, DocSetHash, docDigest, storageDigestDoc, type ImportBatchResult, type ImportInvalid, type ImportFileRow, type ImportFinishResult, type ImportHashPage, type ImportExportPage, type ImportMeta } from "./importer.ts";
+export { rebuildDerived, RECOUNT_MAX_ROWS, type RebuildOptions, type RebuildReport } from "./rebuild.ts";
 export { defineImport, isImportConfig, type ImportConfig, type ImportDoc } from "./importConfig.ts";
 export { classicTables, CLASSIC_TABLES_META } from "./migrate.ts";
 export { preflightMigration, manifestProblem, unknownIndexKinds, type PreflightResult, type PreflightStep } from "./preflight.ts";

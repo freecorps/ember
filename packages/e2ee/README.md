@@ -535,6 +535,38 @@ await e2ee.ktUnblock(ctx, { logId: "users", reason: "assertion" });
   relay has fresh cosignatures again, or pass a live `witness` as the fallback. A policy is kept per witness id, URL and pinned key:
   pinning another key starts over.
 
+### A witness saved halfway
+
+A Durable Object stopped in the middle of a commit (by its memory limit, for one) must not keep half of it, and
+`sqlWitnessStorage` has a guard so that it does not. If it ever finds half a commit, it throws `KtWitnessStorageRefused
+{ half-saved }`, at every start: half a commit could make the witness vouch for what it should refuse. The witness then
+answers nothing. The app keeps running; what stops is what needs that witness's word:
+
+- Clients with a `quorumWitness` go on while `threshold` other witnesses answer. With no other witness, or with a
+  `threshold` that counts them all, `strict` fails closed (`KtWitnessRequired { unavailable }`).
+- The install keeps publishing and retries that witness with backoff. But the first link of a new org waits until EVERY
+  configured witness confirms its creator's key: take this one out of `kt.witnesses` if it will be away for long.
+
+There is no command for this, because the witness runs in your own Worker. There are two ways out:
+
+1. **Restore its storage to before the stop** (a Durable Object's SQLite keeps 30 days). This is the better one: the witness
+   keeps the log keys it pinned and everything it saw until then, and the relay sends it the rest again. Run it once, in
+   the witness's Durable Object, *before* `sqlWitnessStorage`, which throws. Choose a time safely before the first
+   `KtWitnessStorageRefused` in the logs: the time is approximate.
+   ```ts
+   await ctx.storage.onNextSessionRestoreBookmark(await ctx.storage.getBookmarkForTime(time));
+   ctx.abort(); // it starts again on the restored storage
+   ```
+2. **Start another witness**: a Durable Object with another name, so with empty storage. The relay sends it the log from its
+   first epoch.
+   - Serve it under a new `url` or `id` in `kt.witnesses` and in the clients. The relay remembers a witness's policy by id,
+     URL and key, and a new storage counts its policy's `revision` from 1 again.
+   - List the `users` log's key in `logKeys`. An empty witness pins whatever key it sees first.
+   - If the install ever used `legacyUntil` and it has passed, extend it on the install and the witness until the new
+     witness has caught up (`kt.status`), then set it back. Without it, the witness refuses the users of that time.
+   - It cannot tell whether the server shows it another history than the one the old witness saw. Clients still can, by
+     their own pins, and so can the other witnesses. Keep the old storage as evidence.
+
 ### The install and its witness: one configuration, both sides
 
 The witness refuses for good any epoch it disagrees with (every later submission starts there), so the two sides must
@@ -1040,7 +1072,8 @@ All errors are `defineErrors` application errors (`E2eeInvalidInput`, `E2eeInval
 `E2eeDecryptFailed`, `E2eeUnsupported`, `E2eeKeyMissing`, `E2eeSignatureInvalid`, `E2eeSigchainInvalid`,
 `E2eeSigchainReset`, `E2eeGrantInvalid`, `E2eeCryptoUnavailable`, `E2eeCryptoFailed`, the client plugin's `E2eeLocked`
 and `E2eePolicyRefused`, and for Key Transparency
-`KtSplitViewDetected`, `KtSupersededKeyError`, `KtUnauthenticatedHeadError`, `KtWitnessRequired`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
+`KtSplitViewDetected`, `KtSupersededKeyError`, `KtUnauthenticatedHeadError`, `KtWitnessRequired`,
+`KtWitnessStorageRefused`) with fixed messages and label-only data: they never carry plaintext, keys, passphrases or link
 tokens, and lower-level errors (WebCrypto, noble, a key resolver's) are replaced, never attached as `cause`. The
 error builders are internal (only `e2eeErrors`, `E2EE_ERROR_CODES` and `isE2eeError` are exported). The server
 component has its own (`e2eeComponentErrors`: `E2eeConflict`, `E2eeForbidden`, `E2eeBadRequest`,

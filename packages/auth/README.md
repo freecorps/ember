@@ -73,6 +73,7 @@ On the client, any Better Auth client works against `/api/auth/*`; `@freecorps/e
 | `@freecorps/ember-auth/lazy` | `emberAuthLazy`: what the generated Worker uses, so Better Auth and `auth.config.ts` load only in the `Auth` object and on `/api/auth/*` |
 | `@freecorps/ember-auth/remote` | `remoteAuth` alone, with no Better Auth in its import graph: what the generated Worker uses for SSO (`auth.from`) |
 | `@freecorps/ember-auth/plugins` | re-export of `better-auth/plugins` |
+| `@freecorps/ember-auth/reserved-tables` | `RESERVED_AUTH_TABLES`, `isReservedAuthTable`: the table names an app may not use with auth, with no Better Auth in its import graph: what `ember codegen` and `ember migrate convex` share |
 | `@freecorps/ember-auth/session-lookup` | `signSessionLookup` / `verifySessionLookupRequest`: the origin side of the signed session check a backend you are moving away from answers |
 
 ## Better Auth plugins

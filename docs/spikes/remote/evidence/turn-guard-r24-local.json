@@ -1,0 +1,875 @@
+{
+ "mode": "local",
+ "run": "fe7d26",
+ "startedAt": "2026-12-22T09:48:22.305Z",
+ "checks": [
+  {
+   "q": "1",
+   "rule": "commit: a killed transaction is wholly absent or wholly there",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "3/3 half-written"
+   }
+  },
+  {
+   "q": "1",
+   "rule": "nested: a killed transaction is wholly absent or wholly there",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "3/3 half-written"
+   }
+  },
+  {
+   "q": "1",
+   "rule": "grouped: a killed transaction is wholly absent or wholly there",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "3/3 half-written"
+   }
+  },
+  {
+   "q": "1",
+   "rule": "nochange: a killed transaction is wholly absent or wholly there",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "2/2 half-written"
+   }
+  },
+  {
+   "q": "1",
+   "rule": "due: a killed transaction is wholly absent or wholly there",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "3/3 half-written"
+   }
+  },
+  {
+   "q": "1",
+   "rule": "job: a killed transaction is wholly absent or wholly there",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "3/3 half-written"
+   }
+  },
+  {
+   "q": "1",
+   "rule": "import: a killed transaction is wholly absent or wholly there",
+   "ok": true,
+   "got": {
+    "counted": "8/8",
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "fails": [],
+    "withoutTheGuard": "3/3 half-written"
+   }
+  },
+  {
+   "q": "1",
+   "rule": "migration: a killed transaction is wholly absent or wholly there",
+   "ok": null,
+   "got": {
+    "counted": "3/3",
+    "found": {
+     "absent": 3
+    },
+    "fails": [],
+    "withoutTheGuard": "0/3 half-written"
+   }
+  },
+  {
+   "q": "2a",
+   "rule": "Ember: a killed commit leaves the alarm from before it",
+   "ok": true,
+   "got": {
+    "repeats": 4,
+    "minutesAhead": [
+     60
+    ]
+   }
+  },
+  {
+   "q": "3a",
+   "rule": "a caller whose mutation was killed gets 503, Retry-After, `unavailable` and the text",
+   "ok": true,
+   "got": {
+    "right": "12/12",
+    "others": []
+   }
+  }
+ ],
+ "invalid": [],
+ "costs": {
+  "off": {
+   "insert": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 2,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "schedule": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 3,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "rollback": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 3,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "nothing": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 0,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "jobs": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 7,
+    "reopened": 0,
+    "msPerOp": 3
+   }
+  },
+  "on": {
+   "insert": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 3,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "schedule": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 5,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "jobs": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 10,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "nothing": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 0,
+    "reopened": 0,
+    "msPerOp": 3
+   },
+   "rollback": {
+    "ops": 30,
+    "failed": 0,
+    "engineRows": 5,
+    "reopened": 0,
+    "msPerOp": 3
+   }
+  }
+ },
+ "writes": {
+  "commit": [
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?",
+   "INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ],
+  "nested": [
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?",
+   "INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ],
+  "grouped": [
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ],
+  "nochange": [
+   "INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,",
+   "INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,"
+  ],
+  "due": [
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "DELETE FROM _ember_rt_meta WHERE k = ?",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ],
+  "job": [
+   "INSERT INTO \"ran\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"_json\") VALUES (?, ?, ?, ?, ?",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?",
+   "UPDATE _jobs SET state = 'success', dedup_key = NULL, run_at = ?, updated_at = ?, attempts",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ],
+  "import": [
+   "DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"",
+   "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+   "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+  ],
+  "action": [
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by",
+   "UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?",
+   "INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"
+  ]
+ },
+ "migrationWrites_on": [
+  "CREATE TABLE IF NOT EXISTS \"_ember_meta\" (\"key\" TEXT PRIMARY KEY, \"value\" TEXT NOT NULL) S",
+  "CREATE TABLE IF NOT EXISTS \"_ember_indexes\" (\"tbl\" TEXT NOT NULL, \"name\" TEXT NOT NULL, \"k",
+  "CREATE TABLE IF NOT EXISTS \"_ember_ext_outbox\" (\"tbl\" TEXT NOT NULL, \"idx\" TEXT NOT NULL, ",
+  "CREATE INDEX IF NOT EXISTS \"_ember_ext_outbox_due\" ON \"_ember_ext_outbox\" (((\"sent\" > 0) -",
+  "CREATE INDEX IF NOT EXISTS \"_ember_ext_outbox_sent\" ON \"_ember_ext_outbox\" (\"sent\", \"sent_",
+  "DELETE FROM \"_ember_indexes\" WHERE \"tbl\" = ? AND \"name\" = ?",
+  "ALTER TABLE \"notes\" ADD COLUMN \"_k_by_n\" BLOB",
+  "CREATE INDEX \"notes__by_n\" ON \"notes\" (\"_k_by_n\")",
+  "INSERT INTO \"_ember_indexes\" (\"tbl\", \"name\", \"kind\", \"cursor\", \"until\") VALUES (?, ?, ?, ?",
+  "CREATE TABLE \"later\" (\"_rowid\" INTEGER PRIMARY KEY, \"_id\" TEXT NOT NULL, \"_creationTime\" R",
+  "CREATE INDEX \"later__by_x\" ON \"later\" (\"_k_by_x\")",
+  "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+  "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+  "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_migrations(at, from_version, to_version, ok) VALUES (?, ?, ?, 1)",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+ ],
+ "migrationWrites_off": [
+  "CREATE TABLE IF NOT EXISTS \"_ember_meta\" (\"key\" TEXT PRIMARY KEY, \"value\" TEXT NOT NULL) S",
+  "CREATE TABLE IF NOT EXISTS \"_ember_indexes\" (\"tbl\" TEXT NOT NULL, \"name\" TEXT NOT NULL, \"k",
+  "CREATE TABLE IF NOT EXISTS \"_ember_ext_outbox\" (\"tbl\" TEXT NOT NULL, \"idx\" TEXT NOT NULL, ",
+  "CREATE INDEX IF NOT EXISTS \"_ember_ext_outbox_due\" ON \"_ember_ext_outbox\" (((\"sent\" > 0) -",
+  "CREATE INDEX IF NOT EXISTS \"_ember_ext_outbox_sent\" ON \"_ember_ext_outbox\" (\"sent\", \"sent_",
+  "DELETE FROM \"_ember_indexes\" WHERE \"tbl\" = ? AND \"name\" = ?",
+  "ALTER TABLE \"notes\" ADD COLUMN \"_k_by_n\" BLOB",
+  "CREATE INDEX \"notes__by_n\" ON \"notes\" (\"_k_by_n\")",
+  "INSERT INTO \"_ember_indexes\" (\"tbl\", \"name\", \"kind\", \"cursor\", \"until\") VALUES (?, ?, ?, ?",
+  "CREATE TABLE \"later\" (\"_rowid\" INTEGER PRIMARY KEY, \"_id\" TEXT NOT NULL, \"_creationTime\" R",
+  "CREATE INDEX \"later__by_x\" ON \"later\" (\"_k_by_x\")",
+  "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+  "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+  "INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_migrations(at, from_version, to_version, ok) VALUES (?, ?, ?, 1)",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+  "INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"
+ ],
+ "table": [
+  {
+   "case": "commit",
+   "memory": {
+    "repeats": 8,
+    "counted": 8,
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "outcomes": {
+     "stand-in": 8
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 3,
+    "found": {
+     "half": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    }
+   },
+   "offCpu": {
+    "repeats": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    }
+   }
+  },
+  {
+   "case": "nested",
+   "memory": {
+    "repeats": 8,
+    "counted": 8,
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "outcomes": {
+     "stand-in": 8
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 3,
+    "found": {
+     "half": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    }
+   },
+   "offCpu": {
+    "repeats": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    }
+   }
+  },
+  {
+   "case": "grouped",
+   "memory": {
+    "repeats": 8,
+    "counted": 8,
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "outcomes": {
+     "stand-in": 8
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 3,
+    "found": {
+     "half": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    }
+   },
+   "offCpu": {
+    "repeats": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    }
+   }
+  },
+  {
+   "case": "nochange",
+   "memory": {
+    "repeats": 8,
+    "counted": 8,
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "outcomes": {
+     "stand-in": 8
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 2,
+    "found": {
+     "half": 2
+    },
+    "outcomes": {
+     "stand-in": 2
+    }
+   },
+   "offCpu": {
+    "repeats": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    }
+   }
+  },
+  {
+   "case": "due",
+   "memory": {
+    "repeats": 8,
+    "counted": 8,
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "outcomes": {
+     "stand-in": 8
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 3,
+    "found": {
+     "half": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    }
+   },
+   "offCpu": {
+    "repeats": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    }
+   }
+  },
+  {
+   "case": "job",
+   "memory": {
+    "repeats": 8,
+    "counted": 8,
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "outcomes": {
+     "stand-in": 8
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 3,
+    "found": {
+     "half": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    }
+   },
+   "offCpu": {
+    "repeats": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    }
+   }
+  },
+  {
+   "case": "import",
+   "memory": {
+    "repeats": 8,
+    "counted": 8,
+    "found": {
+     "absent": 6,
+     "whole": 2
+    },
+    "outcomes": {
+     "stand-in": 8
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 3,
+    "found": {
+     "half": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    }
+   },
+   "offCpu": {
+    "repeats": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    }
+   }
+  },
+  {
+   "case": "migration",
+   "memory": {
+    "repeats": 3,
+    "counted": 3,
+    "found": {
+     "absent": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    },
+    "fails": 0
+   },
+   "cpu": {
+    "repeats": 1,
+    "counted": 1,
+    "found": {
+     "absent": 1
+    },
+    "outcomes": {
+     "stand-in": 1
+    },
+    "fails": 0
+   },
+   "off": {
+    "repeats": 3,
+    "found": {
+     "absent": 3
+    },
+    "outcomes": {
+     "stand-in": 3
+    }
+   },
+   "offCpu": {
+    "repeats": 0,
+    "found": {},
+    "outcomes": {}
+   }
+  }
+ ],
+ "answers": {
+  "off commit inside memory": {
+   "{\"status\":400,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"r24: the isolate is gone\"}}": 2,
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "on commit inside memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 6
+  },
+  "off commit inside cpu": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "on commit after memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 2
+  },
+  "off nested inside memory": {
+   "{\"status\":400,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"r24: the isolate is gone\"}}": 2,
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "on commit inside cpu": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "on nested inside memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 6
+  },
+  "off nested inside cpu": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "on nested after memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 2
+  },
+  "off grouped inside memory": {
+   "{\"status\":200,\"retryAfter\":null,\"error\":{\"ok\":true,\"value\":-645128448,\"version\":1}}": 3,
+   "{\"status\":400,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"r24: the isolate is gone\"}}": 12
+  },
+  "on nested inside cpu": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "on grouped inside memory": {
+   "{\"status\":200,\"retryAfter\":null,\"error\":{\"ok\":true,\"value\":-645128448,\"version\":1}}": 6,
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 24
+  },
+  "off grouped inside cpu": {
+   "{\"status\":200,\"retryAfter\":null,\"error\":{\"ok\":true,\"value\":-645128448,\"version\":1}}": 1,
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 4
+  },
+  "off nochange inside memory": {
+   "{\"status\":400,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"r24: the isolate is gone\"}}": 2
+  },
+  "on grouped after memory": {
+   "{\"status\":200,\"retryAfter\":null,\"error\":{\"ok\":true,\"value\":-645128448,\"version\":1}}": 2,
+   "{\"status\":400,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"r24: the local stand-in for a kill\"}}": 8
+  },
+  "off nochange inside cpu": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "on grouped inside cpu": {
+   "{\"status\":200,\"retryAfter\":null,\"error\":{\"ok\":true,\"value\":-645128448,\"version\":1}}": 1,
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 4
+  },
+  "on nochange inside memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 6
+  },
+  "on nochange after memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 2
+  },
+  "on nochange inside cpu": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry\"}}": 1
+  },
+  "off import inside memory": {
+   "{\"status\":500,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"internal error\"}}": 3
+  },
+  "off import inside cpu": {
+   "{\"status\":500,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"internal error\"}}": 1
+  },
+  "on import inside memory": {
+   "{\"status\":500,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"internal error\"}}": 6
+  },
+  "on import after memory": {
+   "{\"status\":500,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"internal error\"}}": 2
+  },
+  "on import inside cpu": {
+   "{\"status\":500,\"retryAfter\":null,\"error\":{\"code\":\"internal\",\"message\":\"internal error\"}}": 1
+  },
+  "on action inside memory": {
+   "{\"status\":400,\"retryAfter\":null,\"error\":{\"code\":\"Error\",\"message\":\"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; the call may have run if it had finished before\"}}": 1
+  },
+  "on migration inside memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> could not be reached: retry\"}}": 3
+  },
+  "on migration inside cpu": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> could not be reached: retry\"}}": 1
+  },
+  "off migration inside memory": {
+   "{\"status\":503,\"retryAfter\":\"1\",\"error\":{\"code\":\"unavailable\",\"message\":\"<shard> could not be reached: retry\"}}": 3
+  }
+ },
+ "clients": [
+  {
+   "settled": "resolved",
+   "committed": 1
+  }
+ ],
+ "endedAt": "2026-12-22T09:49:17.122Z",
+ "repeats": [
+  {"id":"off/commit/first/heap/0/0","build":"off","case":"commit","cut":"first","how":"heap","n":0,"shard":"org:off-commit-first-heap-0-0","at":1797932910999,"fails":[],"alarmBefore":null,"answers":[{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"1i37bto0936","backMs":3,"bootDigest":"qoygk7cdl4","alarmFound":1797936511006,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"half","counted":true,"judged":[],"bootDump":"#schema [[\"index\",\"_ember_ext_outbox_due\",\"CREATE INDEX \\\"_ember_ext_outbox_due\\\" ON \\\"_ember_ext_outbox\\\" (((\\\"sent\\\" > 0) - (\\\"sent\\\" < 0)), \\\"sent_at\\\")\"],[\"index\",\"_ember_ext_outbox_sent\",\"CREATE INDEX \\\"_ember_ext_outbox_sent\\\" ON \\\"_ember_ext_outbox\\\" (\\\"sent\\\", \\\"sent_at\\\")\"],[\"index\",\"_files_deleting\",\"CREATE INDEX \\\"_files_deleting\\\" ON \\\"_files\\\" (\\\"updated_at\\\") WHERE \\\"state\\\" = 'deleting'\"],[\"index\",\"_files_gc_due\",\"CREATE INDEX \\\"_files_gc_due\\\" ON \\\"_files\\\" (\\\"state\\\", \\\"zero_since\\\") WHERE \\\"refcount\\\" = 0 AND \\\"zero_since\\\" IS NOT NULL\"],[\"index\",\"_files_key\",\"CREATE INDEX \\\"_files_key\\\" ON \\\"_files\\\" (\\\"key\\\")\"],[\"index\",\"_files_sha\",\"CREATE INDEX \\\"_files_sha\\\" ON \\\"_files\\\" (\\\"sha256\\\")\"],[\"index\",\"_jobs_dedup\",\"CREATE UNIQUE INDEX _jobs_dedup ON _jobs(dedup_key) WHERE dedup_key IS NOT NULL\"],[\"index\",\"_jobs_due\",\"CREATE INDEX _jobs_due ON _jobs(state, run_at)\"],[\"index\",\"_jobs_job_id\",\"CREATE UNIQUE INDEX _jobs_job_id ON _jobs(job_id)\"],[\"index\",\"notes__by_tag\",\"CREATE INDEX \\\"notes__by_tag\\\" ON \\\"notes\\\" (\\\"_k_by_tag\\\")\"],[\"index\",\"sqlite_autoindex__ember_indexes_1\",null],[\"index\",\"sqlite_autoindex__ember_meta_1\",null],[\"index\",\"sqlite_autoindex__ember_rt_meta_1\",null],[\"index\",\"sqlite_autoindex__files_1\",null],[\"index\",\"wakes__by_at\",\"CREATE INDEX \\\"wakes__by_at\\\" ON \\\"wakes\\\" (\\\"_k_by_at\\\")\"],[\"table\",\"_ember_bookmarks\",\"CREATE TABLE _ember_bookmarks (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, bookmark TEXT NOT NULL, reason TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_changes\",\"CREATE TABLE _ember_changes (\\n  slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT\\n, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED) STRICT\"],[\"table\",\"_ember_dedup_1\",\"CREATE TABLE _ember_dedup_1 (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_ext_outbox\",\"CREATE TABLE \\\"_ember_ext_outbox\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"idx\\\" TEXT NOT NULL, \\\"doc_id\\\" TEXT NOT NULL, \\\"seq\\\" INTEGER NOT NULL, \\\"sent\\\" INTEGER NOT NULL DEFAULT 0, \\\"sent_at\\\" INTEGER NOT NULL DEFAULT 0, \\\"attempts\\\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\\\"tbl\\\", \\\"idx\\\", \\\"doc_id\\\")) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_guard\",\"CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)\"],[\"table\",\"_ember_indexes\",\"CREATE TABLE \\\"_ember_indexes\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"name\\\" TEXT NOT NULL, \\\"kind\\\" TEXT NOT NULL, \\\"cursor\\\" INTEGER NOT NULL, \\\"until\\\" INTEGER NOT NULL, PRIMARY KEY (\\\"tbl\\\", \\\"name\\\")) STRICT\"],[\"table\",\"_ember_meta\",\"CREATE TABLE \\\"_ember_meta\\\" (\\\"key\\\" TEXT PRIMARY KEY, \\\"value\\\" TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_migrations\",\"CREATE TABLE _ember_migrations (\\n  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, from_version TEXT, to_version TEXT NOT NULL,\\n  ok INTEGER NOT NULL, code TEXT, message TEXT\\n) STRICT\"],[\"table\",\"_ember_never\",\"CREATE TABLE _ember_never (id INTEGER PRIMARY KEY)\"],[\"table\",\"_ember_revoked\",\"CREATE TABLE _ember_revoked (k TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_rt_meta\",\"CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_sub_ident\",\"CREATE TABLE _ember_sub_ident (\\n  client_id TEXT NOT NULL, qid TEXT NOT NULL, identity TEXT NOT NULL, at INTEGER NOT NULL,\\n  PRIMARY KEY (client_id, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_subs\",\"CREATE TABLE _ember_subs (\\n  sock TEXT NOT NULL, qid TEXT NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  PRIMARY KEY (sock, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_files\",\"CREATE TABLE \\\"_files\\\" (\\\"id\\\" TEXT PRIMARY KEY, \\\"sha256\\\" TEXT, \\\"size\\\" INTEGER, \\\"content_type\\\" TEXT, \\\"refcount\\\" INTEGER NOT NULL DEFAULT 0, \\\"state\\\" TEXT NOT NULL, \\\"key\\\" TEXT NOT NULL, \\\"etag\\\" TEXT, \\\"token\\\" TEXT NOT NULL, \\\"multipart\\\" INTEGER NOT NULL DEFAULT 0, \\\"created_at\\\" INTEGER NOT NULL, \\\"updated_at\\\" INTEGER NOT NULL, \\\"zero_since\\\" INTEGER) STRICT\"],[\"table\",\"_jobs\",\"CREATE TABLE _jobs (\\n  id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,\\n  max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT,\\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT, scheduled_at INTEGER) STRICT\"],[\"table\",\"notes\",\"CREATE TABLE \\\"notes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"n\\\" REAL, \\\"body\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_tag\\\" BLOB) STRICT\"],[\"table\",\"ran\",\"CREATE TABLE \\\"ran\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}') STRICT\"],[\"table\",\"wakes\",\"CREATE TABLE \\\"wakes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"at\\\" REAL, \\\"deliveries\\\" REAL, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_at\\\" BLOB) STRICT\"]]\n_ember_bookmarks [[1,1797932911003,\"00000000-00000000-00000000-<id>\",\"migrate\"]]\n_ember_changes [[1,1,1797932911006,\"[{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE2CY00V32DFSX7N12EEH\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE2CY00V32DFSX7N12EEH\\\",\\\"_creationTime\\\":1797932911006,\\\"tag\\\":\\\"base\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}},{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE2CY014CQWTK91EKBSR5\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE2CY014CQWTK91EKBSR5\\\",\\\"_creationTime\\\":1797932911006.001,\\\"tag\\\":\\\"gone\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}}]\",null,null,null]]\n_ember_dedup_1 []\n_ember_ext_outbox []\n_ember_guard []\n_ember_indexes []\n_ember_meta [[\"manifest\",\"{\\\"version\\\":\\\"<id>\\\",\\\"hash\\\":\\\"<id>\\\",\\\"formatVersion\\\":1,\\\"schemaValidation\\\":true,\\\"tables\\\":{\\\"notes\\\":{\\\"idPrefix\\\":\\\"notes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false},\\\"n\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false},\\\"body\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_tag\\\",\\\"fields\\\":[\\\"tag\\\"]}]},\\\"wakes\\\":{\\\"idPrefix\\\":\\\"wakes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"at\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"union\\\",\\\"members\\\":[{\\\"kind\\\":\\\"number\\\"},{\\\"kind\\\":\\\"null\\\"}]},\\\"optional\\\":false},\\\"deliveries\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_at\\\",\\\"fields\\\":[\\\"at\\\"]}],\\\"due\\\":[{\\\"index\\\":\\\"by_at\\\",\\\"field\\\":\\\"at\\\",\\\"batch\\\":10,\\\"fn\\\":\\\"bench:wake\\\",\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\"}]},\\\"ran\\\":{\\\"idPrefix\\\":\\\"ran\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[]}},\\\"shards\\\":{\\\"org\\\":{\\\"key\\\":{\\\"kind\\\":\\\"string\\\"},\\\"locationHint\\\":\\\"enam\\\"}}}\"],[\"version\",\"<id>\"],[\"storage\",\"3\"]]\n_ember_migrations [[1,1797932911002,null,\"<id>\",1,null,null]]\n_ember_never []\n_ember_revoked []\n_ember_rt_meta [[\"rt_schema\",\"5\"],[\"schema_version\",\"<id>\"],[\"due_schema\",\"<id>\"],[\"dedup_gen\",\"1\"],[\"dedup_gen_at\",\"1797932911002\"],[\"epoch\",\"<uuid>\"],[\"shard\",\"org:off-commit-first-heap-0-0\"],[\"dir_report_seq\",\"1\"],[\"dir_registered\",\"1797932911005\"],[\"dir_layout\",\"{\\\"layout\\\":\\\"buckets\\\",\\\"n\\\":32,\\\"incarnation\\\":\\\"dev\\\"}\"],[\"dir_gen\",\"0\"],[\"dir_reg_at\",\"1797932911006\"],[\"dir_report_size\",\"151552\"],[\"next_maint\",\"1797936511006\"]]\n_ember_sub_ident []\n_ember_subs []\n_files []\n_jobs []\nnotes [[1797932911006000,\"notes_01MAEJE2CY00V32DFSX7N12EEH\",1797932911006,\"base\",0,\"synthetic\",\"{}\",[7,98,97,115,101,0,4,194,122,41,210,112,153,224,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,67,89,48,48,86,51,50,68,70,83,88,55,78,49,50,69,69,72,0]],[1797932911006001,\"notes_01MAEJE2CY014CQWTK91EKBSR5\",1797932911006.001,\"gone\",0,\"synthetic\",\"{}\",[7,103,111,110,101,0,4,194,122,41,210,112,153,224,4,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,67,89,48,49,52,67,81,87,84,75,57,49,69,75,66,83,82,53,0]],[1797932911068000,\"notes_01MAEJE2EW009F14AXV7B9H70D\",1797932911068,\"commit\",1,\"synthetic\",\"{}\",[7,99,111,109,109,105,116,0,4,194,122,41,210,112,157,192,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,69,87,48,48,57,70,49,52,65,88,86,55,66,57,72,55,48,68,0]]]\nran []\nwakes []"},
+  {"id":"on/commit/first/heap/0/0","build":"on","case":"commit","cut":"first","how":"heap","n":0,"shard":"org:on-commit-first-heap-0-0","at":1797932910999,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-first-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"22czhi5ue1v","backMs":4,"bootDigest":"22czhi5ue1v","alarmFound":1797936511006,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/commit/mid/heap/0/0","build":"off","case":"commit","cut":"mid","how":"heap","n":0,"shard":"org:off-commit-mid-heap-0-0","at":1797932911074,"fails":[],"alarmBefore":null,"answers":[{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"1lyduo45tig","backMs":2,"bootDigest":"25yhtvt8gqf","alarmFound":1797936511081,"guardOpen":false,"outcome":"stand-in","error":"","write":3,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/commit/mid/heap/0/0","build":"on","case":"commit","cut":"mid","how":"heap","n":0,"shard":"org:on-commit-mid-heap-0-0","at":1797932911074,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-mid-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"jratduuibn","backMs":3,"bootDigest":"jratduuibn","alarmFound":1797936511079,"guardOpen":false,"outcome":"stand-in","error":"","write":3,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/commit/last/heap/0/0","build":"on","case":"commit","cut":"last","how":"heap","n":0,"shard":"org:on-commit-last-heap-0-0","at":1797932911145,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1emwsugql8k","backMs":2,"bootDigest":"1emwsugql8k","alarmFound":1797936511150,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/commit/last/heap/0/0","build":"off","case":"commit","cut":"last","how":"heap","n":0,"shard":"org:off-commit-last-heap-0-0","at":1797932911145,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-commit-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1ojm6a1bake","backMs":2,"bootDigest":"1k2kej4hguh","alarmFound":1797933511209,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"off/commit/last/cpu/0/0","build":"off","case":"commit","cut":"last","how":"cpu","n":0,"shard":"org:off-commit-last-cpu-0-0","at":1797932911217,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-commit-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"tcbkegwnc5","backMs":2,"bootDigest":"tcbkegwnc5","alarmFound":1797936511223,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/commit/after/heap/0/0","build":"on","case":"commit","cut":"after","how":"heap","n":0,"shard":"org:on-commit-after-heap-0-0","at":1797932911216,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-after-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1vz9nr34s4s","backMs":2,"bootDigest":"ptv00mbu9r","alarmFound":1797933511280,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"off/nested/first/heap/0/0","build":"off","case":"nested","cut":"first","how":"heap","n":0,"shard":"org:off-nested-first-heap-0-0","at":1797932911285,"fails":[],"alarmBefore":null,"answers":[{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"avdbhxyfdm","backMs":3,"bootDigest":"1edp6qlts4q","alarmFound":1797936511290,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"half","counted":true,"judged":[],"bootDump":"#schema [[\"index\",\"_ember_ext_outbox_due\",\"CREATE INDEX \\\"_ember_ext_outbox_due\\\" ON \\\"_ember_ext_outbox\\\" (((\\\"sent\\\" > 0) - (\\\"sent\\\" < 0)), \\\"sent_at\\\")\"],[\"index\",\"_ember_ext_outbox_sent\",\"CREATE INDEX \\\"_ember_ext_outbox_sent\\\" ON \\\"_ember_ext_outbox\\\" (\\\"sent\\\", \\\"sent_at\\\")\"],[\"index\",\"_files_deleting\",\"CREATE INDEX \\\"_files_deleting\\\" ON \\\"_files\\\" (\\\"updated_at\\\") WHERE \\\"state\\\" = 'deleting'\"],[\"index\",\"_files_gc_due\",\"CREATE INDEX \\\"_files_gc_due\\\" ON \\\"_files\\\" (\\\"state\\\", \\\"zero_since\\\") WHERE \\\"refcount\\\" = 0 AND \\\"zero_since\\\" IS NOT NULL\"],[\"index\",\"_files_key\",\"CREATE INDEX \\\"_files_key\\\" ON \\\"_files\\\" (\\\"key\\\")\"],[\"index\",\"_files_sha\",\"CREATE INDEX \\\"_files_sha\\\" ON \\\"_files\\\" (\\\"sha256\\\")\"],[\"index\",\"_jobs_dedup\",\"CREATE UNIQUE INDEX _jobs_dedup ON _jobs(dedup_key) WHERE dedup_key IS NOT NULL\"],[\"index\",\"_jobs_due\",\"CREATE INDEX _jobs_due ON _jobs(state, run_at)\"],[\"index\",\"_jobs_job_id\",\"CREATE UNIQUE INDEX _jobs_job_id ON _jobs(job_id)\"],[\"index\",\"notes__by_tag\",\"CREATE INDEX \\\"notes__by_tag\\\" ON \\\"notes\\\" (\\\"_k_by_tag\\\")\"],[\"index\",\"sqlite_autoindex__ember_indexes_1\",null],[\"index\",\"sqlite_autoindex__ember_meta_1\",null],[\"index\",\"sqlite_autoindex__ember_rt_meta_1\",null],[\"index\",\"sqlite_autoindex__files_1\",null],[\"index\",\"wakes__by_at\",\"CREATE INDEX \\\"wakes__by_at\\\" ON \\\"wakes\\\" (\\\"_k_by_at\\\")\"],[\"table\",\"_ember_bookmarks\",\"CREATE TABLE _ember_bookmarks (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, bookmark TEXT NOT NULL, reason TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_changes\",\"CREATE TABLE _ember_changes (\\n  slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT\\n, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED) STRICT\"],[\"table\",\"_ember_dedup_1\",\"CREATE TABLE _ember_dedup_1 (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_ext_outbox\",\"CREATE TABLE \\\"_ember_ext_outbox\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"idx\\\" TEXT NOT NULL, \\\"doc_id\\\" TEXT NOT NULL, \\\"seq\\\" INTEGER NOT NULL, \\\"sent\\\" INTEGER NOT NULL DEFAULT 0, \\\"sent_at\\\" INTEGER NOT NULL DEFAULT 0, \\\"attempts\\\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\\\"tbl\\\", \\\"idx\\\", \\\"doc_id\\\")) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_guard\",\"CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)\"],[\"table\",\"_ember_indexes\",\"CREATE TABLE \\\"_ember_indexes\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"name\\\" TEXT NOT NULL, \\\"kind\\\" TEXT NOT NULL, \\\"cursor\\\" INTEGER NOT NULL, \\\"until\\\" INTEGER NOT NULL, PRIMARY KEY (\\\"tbl\\\", \\\"name\\\")) STRICT\"],[\"table\",\"_ember_meta\",\"CREATE TABLE \\\"_ember_meta\\\" (\\\"key\\\" TEXT PRIMARY KEY, \\\"value\\\" TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_migrations\",\"CREATE TABLE _ember_migrations (\\n  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, from_version TEXT, to_version TEXT NOT NULL,\\n  ok INTEGER NOT NULL, code TEXT, message TEXT\\n) STRICT\"],[\"table\",\"_ember_never\",\"CREATE TABLE _ember_never (id INTEGER PRIMARY KEY)\"],[\"table\",\"_ember_revoked\",\"CREATE TABLE _ember_revoked (k TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_rt_meta\",\"CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_sub_ident\",\"CREATE TABLE _ember_sub_ident (\\n  client_id TEXT NOT NULL, qid TEXT NOT NULL, identity TEXT NOT NULL, at INTEGER NOT NULL,\\n  PRIMARY KEY (client_id, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_subs\",\"CREATE TABLE _ember_subs (\\n  sock TEXT NOT NULL, qid TEXT NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  PRIMARY KEY (sock, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_files\",\"CREATE TABLE \\\"_files\\\" (\\\"id\\\" TEXT PRIMARY KEY, \\\"sha256\\\" TEXT, \\\"size\\\" INTEGER, \\\"content_type\\\" TEXT, \\\"refcount\\\" INTEGER NOT NULL DEFAULT 0, \\\"state\\\" TEXT NOT NULL, \\\"key\\\" TEXT NOT NULL, \\\"etag\\\" TEXT, \\\"token\\\" TEXT NOT NULL, \\\"multipart\\\" INTEGER NOT NULL DEFAULT 0, \\\"created_at\\\" INTEGER NOT NULL, \\\"updated_at\\\" INTEGER NOT NULL, \\\"zero_since\\\" INTEGER) STRICT\"],[\"table\",\"_jobs\",\"CREATE TABLE _jobs (\\n  id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,\\n  max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT,\\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT, scheduled_at INTEGER) STRICT\"],[\"table\",\"notes\",\"CREATE TABLE \\\"notes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"n\\\" REAL, \\\"body\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_tag\\\" BLOB) STRICT\"],[\"table\",\"ran\",\"CREATE TABLE \\\"ran\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}') STRICT\"],[\"table\",\"wakes\",\"CREATE TABLE \\\"wakes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"at\\\" REAL, \\\"deliveries\\\" REAL, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_at\\\" BLOB) STRICT\"]]\n_ember_bookmarks [[1,1797932911289,\"00000000-00000000-00000000-<id>\",\"migrate\"]]\n_ember_changes [[1,1,1797932911290,\"[{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE2NT003BPPFDFK5TKX7X\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE2NT003BPPFDFK5TKX7X\\\",\\\"_creationTime\\\":1797932911290,\\\"tag\\\":\\\"base\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}},{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE2NT01FE8XHZJ6R94GB8\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE2NT01FE8XHZJ6R94GB8\\\",\\\"_creationTime\\\":1797932911290.001,\\\"tag\\\":\\\"gone\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}}]\",null,null,null]]\n_ember_dedup_1 []\n_ember_ext_outbox []\n_ember_guard []\n_ember_indexes []\n_ember_meta [[\"manifest\",\"{\\\"version\\\":\\\"<id>\\\",\\\"hash\\\":\\\"<id>\\\",\\\"formatVersion\\\":1,\\\"schemaValidation\\\":true,\\\"tables\\\":{\\\"notes\\\":{\\\"idPrefix\\\":\\\"notes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false},\\\"n\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false},\\\"body\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_tag\\\",\\\"fields\\\":[\\\"tag\\\"]}]},\\\"wakes\\\":{\\\"idPrefix\\\":\\\"wakes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"at\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"union\\\",\\\"members\\\":[{\\\"kind\\\":\\\"number\\\"},{\\\"kind\\\":\\\"null\\\"}]},\\\"optional\\\":false},\\\"deliveries\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_at\\\",\\\"fields\\\":[\\\"at\\\"]}],\\\"due\\\":[{\\\"index\\\":\\\"by_at\\\",\\\"field\\\":\\\"at\\\",\\\"batch\\\":10,\\\"fn\\\":\\\"bench:wake\\\",\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\"}]},\\\"ran\\\":{\\\"idPrefix\\\":\\\"ran\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[]}},\\\"shards\\\":{\\\"org\\\":{\\\"key\\\":{\\\"kind\\\":\\\"string\\\"},\\\"locationHint\\\":\\\"enam\\\"}}}\"],[\"version\",\"<id>\"],[\"storage\",\"3\"]]\n_ember_migrations [[1,1797932911288,null,\"<id>\",1,null,null]]\n_ember_never []\n_ember_revoked []\n_ember_rt_meta [[\"rt_schema\",\"5\"],[\"schema_version\",\"<id>\"],[\"due_schema\",\"<id>\"],[\"dedup_gen\",\"1\"],[\"dedup_gen_at\",\"1797932911288\"],[\"epoch\",\"<uuid>\"],[\"shard\",\"org:off-nested-first-heap-0-0\"],[\"dir_report_seq\",\"1\"],[\"dir_registered\",\"1797932911290\"],[\"dir_layout\",\"{\\\"layout\\\":\\\"buckets\\\",\\\"n\\\":32,\\\"incarnation\\\":\\\"dev\\\"}\"],[\"dir_gen\",\"0\"],[\"dir_reg_at\",\"1797932911290\"],[\"dir_report_size\",\"151552\"],[\"next_maint\",\"1797936511290\"]]\n_ember_sub_ident []\n_ember_subs []\n_files []\n_jobs []\nnotes [[1797932911290000,\"notes_01MAEJE2NT003BPPFDFK5TKX7X\",1797932911290,\"base\",0,\"synthetic\",\"{}\",[7,98,97,115,101,0,4,194,122,41,210,112,171,160,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,78,84,48,48,51,66,80,80,70,68,70,75,53,84,75,88,55,88,0]],[1797932911290001,\"notes_01MAEJE2NT01FE8XHZJ6R94GB8\",1797932911290.001,\"gone\",0,\"synthetic\",\"{}\",[7,103,111,110,101,0,4,194,122,41,210,112,171,160,4,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,78,84,48,49,70,69,56,88,72,90,74,54,82,57,52,71,66,56,0]],[1797932911352000,\"notes_01MAEJE2QR00HCKDF7JV82HQ9H\",1797932911352,\"nested\",1,\"synthetic\",\"{}\",[7,110,101,115,116,101,100,0,4,194,122,41,210,112,175,128,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,81,82,48,48,72,67,75,68,70,55,74,86,56,50,72,81,57,72,0]]]\nran []\nwakes []"},
+  {"id":"on/commit/last/cpu/0/0","build":"on","case":"commit","cut":"last","how":"cpu","n":0,"shard":"org:on-commit-last-cpu-0-0","at":1797932911285,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"mqheol2q6q","backMs":2,"bootDigest":"mqheol2q6q","alarmFound":1797936511290,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nested/first/heap/0/0","build":"on","case":"nested","cut":"first","how":"heap","n":0,"shard":"org:on-nested-first-heap-0-0","at":1797932911357,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-first-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"fwexevd5om","backMs":3,"bootDigest":"fwexevd5om","alarmFound":1797936511365,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/nested/mid/heap/0/0","build":"off","case":"nested","cut":"mid","how":"heap","n":0,"shard":"org:off-nested-mid-heap-0-0","at":1797932911357,"fails":[],"alarmBefore":null,"answers":[{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"2c2g02r3gvt","backMs":4,"bootDigest":"2fmewe38g49","alarmFound":1797936511365,"guardOpen":false,"outcome":"stand-in","error":"","write":3,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/nested/mid/heap/0/0","build":"on","case":"nested","cut":"mid","how":"heap","n":0,"shard":"org:on-nested-mid-heap-0-0","at":1797932911432,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-mid-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"2cugybwghte","backMs":4,"bootDigest":"2cugybwghte","alarmFound":1797936511439,"guardOpen":false,"outcome":"stand-in","error":"","write":3,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/nested/last/heap/0/0","build":"off","case":"nested","cut":"last","how":"heap","n":0,"shard":"org:off-nested-last-heap-0-0","at":1797932911433,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-nested-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"b36za03guz","backMs":3,"bootDigest":"2kqvkulw9","alarmFound":1797933511501,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/nested/last/heap/0/0","build":"on","case":"nested","cut":"last","how":"heap","n":0,"shard":"org:on-nested-last-heap-0-0","at":1797932911508,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1itmzrisv1a","backMs":3,"bootDigest":"1itmzrisv1a","alarmFound":1797936511516,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/nested/last/cpu/0/0","build":"off","case":"nested","cut":"last","how":"cpu","n":0,"shard":"org:off-nested-last-cpu-0-0","at":1797932911508,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-nested-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"12fi32jf1b4","backMs":3,"bootDigest":"12fi32jf1b4","alarmFound":1797936511514,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nested/after/heap/0/0","build":"on","case":"nested","cut":"after","how":"heap","n":0,"shard":"org:on-nested-after-heap-0-0","at":1797932911583,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-after-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"xxgoi9dxuo","backMs":3,"bootDigest":"1c4scvsljyl","alarmFound":1797933511651,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"off/grouped/first/heap/0/0","build":"off","case":"grouped","cut":"first","how":"heap","n":0,"shard":"org:off-grouped-first-heap-0-0","at":1797932911583,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"17249fsr92x","backMs":3,"bootDigest":"16n39wp390v","alarmFound":1797936511588,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":2,"found":"half","counted":true,"judged":[],"bootDump":"#schema [[\"index\",\"_ember_ext_outbox_due\",\"CREATE INDEX \\\"_ember_ext_outbox_due\\\" ON \\\"_ember_ext_outbox\\\" (((\\\"sent\\\" > 0) - (\\\"sent\\\" < 0)), \\\"sent_at\\\")\"],[\"index\",\"_ember_ext_outbox_sent\",\"CREATE INDEX \\\"_ember_ext_outbox_sent\\\" ON \\\"_ember_ext_outbox\\\" (\\\"sent\\\", \\\"sent_at\\\")\"],[\"index\",\"_files_deleting\",\"CREATE INDEX \\\"_files_deleting\\\" ON \\\"_files\\\" (\\\"updated_at\\\") WHERE \\\"state\\\" = 'deleting'\"],[\"index\",\"_files_gc_due\",\"CREATE INDEX \\\"_files_gc_due\\\" ON \\\"_files\\\" (\\\"state\\\", \\\"zero_since\\\") WHERE \\\"refcount\\\" = 0 AND \\\"zero_since\\\" IS NOT NULL\"],[\"index\",\"_files_key\",\"CREATE INDEX \\\"_files_key\\\" ON \\\"_files\\\" (\\\"key\\\")\"],[\"index\",\"_files_sha\",\"CREATE INDEX \\\"_files_sha\\\" ON \\\"_files\\\" (\\\"sha256\\\")\"],[\"index\",\"_jobs_dedup\",\"CREATE UNIQUE INDEX _jobs_dedup ON _jobs(dedup_key) WHERE dedup_key IS NOT NULL\"],[\"index\",\"_jobs_due\",\"CREATE INDEX _jobs_due ON _jobs(state, run_at)\"],[\"index\",\"_jobs_job_id\",\"CREATE UNIQUE INDEX _jobs_job_id ON _jobs(job_id)\"],[\"index\",\"notes__by_tag\",\"CREATE INDEX \\\"notes__by_tag\\\" ON \\\"notes\\\" (\\\"_k_by_tag\\\")\"],[\"index\",\"sqlite_autoindex__ember_indexes_1\",null],[\"index\",\"sqlite_autoindex__ember_meta_1\",null],[\"index\",\"sqlite_autoindex__ember_rt_meta_1\",null],[\"index\",\"sqlite_autoindex__files_1\",null],[\"index\",\"wakes__by_at\",\"CREATE INDEX \\\"wakes__by_at\\\" ON \\\"wakes\\\" (\\\"_k_by_at\\\")\"],[\"table\",\"_ember_bookmarks\",\"CREATE TABLE _ember_bookmarks (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, bookmark TEXT NOT NULL, reason TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_changes\",\"CREATE TABLE _ember_changes (\\n  slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT\\n, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED) STRICT\"],[\"table\",\"_ember_dedup_1\",\"CREATE TABLE _ember_dedup_1 (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_ext_outbox\",\"CREATE TABLE \\\"_ember_ext_outbox\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"idx\\\" TEXT NOT NULL, \\\"doc_id\\\" TEXT NOT NULL, \\\"seq\\\" INTEGER NOT NULL, \\\"sent\\\" INTEGER NOT NULL DEFAULT 0, \\\"sent_at\\\" INTEGER NOT NULL DEFAULT 0, \\\"attempts\\\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\\\"tbl\\\", \\\"idx\\\", \\\"doc_id\\\")) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_guard\",\"CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)\"],[\"table\",\"_ember_indexes\",\"CREATE TABLE \\\"_ember_indexes\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"name\\\" TEXT NOT NULL, \\\"kind\\\" TEXT NOT NULL, \\\"cursor\\\" INTEGER NOT NULL, \\\"until\\\" INTEGER NOT NULL, PRIMARY KEY (\\\"tbl\\\", \\\"name\\\")) STRICT\"],[\"table\",\"_ember_meta\",\"CREATE TABLE \\\"_ember_meta\\\" (\\\"key\\\" TEXT PRIMARY KEY, \\\"value\\\" TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_migrations\",\"CREATE TABLE _ember_migrations (\\n  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, from_version TEXT, to_version TEXT NOT NULL,\\n  ok INTEGER NOT NULL, code TEXT, message TEXT\\n) STRICT\"],[\"table\",\"_ember_never\",\"CREATE TABLE _ember_never (id INTEGER PRIMARY KEY)\"],[\"table\",\"_ember_revoked\",\"CREATE TABLE _ember_revoked (k TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_rt_meta\",\"CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_sub_ident\",\"CREATE TABLE _ember_sub_ident (\\n  client_id TEXT NOT NULL, qid TEXT NOT NULL, identity TEXT NOT NULL, at INTEGER NOT NULL,\\n  PRIMARY KEY (client_id, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_subs\",\"CREATE TABLE _ember_subs (\\n  sock TEXT NOT NULL, qid TEXT NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  PRIMARY KEY (sock, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_files\",\"CREATE TABLE \\\"_files\\\" (\\\"id\\\" TEXT PRIMARY KEY, \\\"sha256\\\" TEXT, \\\"size\\\" INTEGER, \\\"content_type\\\" TEXT, \\\"refcount\\\" INTEGER NOT NULL DEFAULT 0, \\\"state\\\" TEXT NOT NULL, \\\"key\\\" TEXT NOT NULL, \\\"etag\\\" TEXT, \\\"token\\\" TEXT NOT NULL, \\\"multipart\\\" INTEGER NOT NULL DEFAULT 0, \\\"created_at\\\" INTEGER NOT NULL, \\\"updated_at\\\" INTEGER NOT NULL, \\\"zero_since\\\" INTEGER) STRICT\"],[\"table\",\"_jobs\",\"CREATE TABLE _jobs (\\n  id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,\\n  max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT,\\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT, scheduled_at INTEGER) STRICT\"],[\"table\",\"notes\",\"CREATE TABLE \\\"notes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"n\\\" REAL, \\\"body\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_tag\\\" BLOB) STRICT\"],[\"table\",\"ran\",\"CREATE TABLE \\\"ran\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}') STRICT\"],[\"table\",\"wakes\",\"CREATE TABLE \\\"wakes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"at\\\" REAL, \\\"deliveries\\\" REAL, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_at\\\" BLOB) STRICT\"]]\n_ember_bookmarks [[1,1797932911587,\"00000000-00000000-00000000-<id>\",\"migrate\"]]\n_ember_changes [[1,1,1797932911588,\"[{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE2Z400XV9CNVZ2A3MN5N\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE2Z400XV9CNVZ2A3MN5N\\\",\\\"_creationTime\\\":1797932911588,\\\"tag\\\":\\\"base\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}},{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE2Z401JV10ER9QPM08K8\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE2Z401JV10ER9QPM08K8\\\",\\\"_creationTime\\\":1797932911588.001,\\\"tag\\\":\\\"gone\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}}]\",null,null,null]]\n_ember_dedup_1 []\n_ember_ext_outbox []\n_ember_guard []\n_ember_indexes []\n_ember_meta [[\"manifest\",\"{\\\"version\\\":\\\"<id>\\\",\\\"hash\\\":\\\"<id>\\\",\\\"formatVersion\\\":1,\\\"schemaValidation\\\":true,\\\"tables\\\":{\\\"notes\\\":{\\\"idPrefix\\\":\\\"notes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false},\\\"n\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false},\\\"body\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_tag\\\",\\\"fields\\\":[\\\"tag\\\"]}]},\\\"wakes\\\":{\\\"idPrefix\\\":\\\"wakes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"at\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"union\\\",\\\"members\\\":[{\\\"kind\\\":\\\"number\\\"},{\\\"kind\\\":\\\"null\\\"}]},\\\"optional\\\":false},\\\"deliveries\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_at\\\",\\\"fields\\\":[\\\"at\\\"]}],\\\"due\\\":[{\\\"index\\\":\\\"by_at\\\",\\\"field\\\":\\\"at\\\",\\\"batch\\\":10,\\\"fn\\\":\\\"bench:wake\\\",\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\"}]},\\\"ran\\\":{\\\"idPrefix\\\":\\\"ran\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[]}},\\\"shards\\\":{\\\"org\\\":{\\\"key\\\":{\\\"kind\\\":\\\"string\\\"},\\\"locationHint\\\":\\\"enam\\\"}}}\"],[\"version\",\"<id>\"],[\"storage\",\"3\"]]\n_ember_migrations [[1,1797932911586,null,\"<id>\",1,null,null]]\n_ember_never []\n_ember_revoked []\n_ember_rt_meta [[\"rt_schema\",\"5\"],[\"schema_version\",\"<id>\"],[\"due_schema\",\"<id>\"],[\"dedup_gen\",\"1\"],[\"dedup_gen_at\",\"1797932911586\"],[\"epoch\",\"<uuid>\"],[\"shard\",\"org:off-grouped-first-heap-0-0\"],[\"dir_report_seq\",\"1\"],[\"dir_registered\",\"1797932911588\"],[\"dir_layout\",\"{\\\"layout\\\":\\\"buckets\\\",\\\"n\\\":32,\\\"incarnation\\\":\\\"dev\\\"}\"],[\"dir_gen\",\"0\"],[\"dir_reg_at\",\"1797932911588\"],[\"dir_report_size\",\"151552\"],[\"next_maint\",\"1797936511588\"]]\n_ember_sub_ident []\n_ember_subs []\n_files []\n_jobs []\nnotes [[1797932911588000,\"notes_01MAEJE2Z400XV9CNVZ2A3MN5N\",1797932911588,\"base\",0,\"synthetic\",\"{}\",[7,98,97,115,101,0,4,194,122,41,210,112,190,64,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,90,52,48,48,88,86,57,67,78,86,90,50,65,51,77,78,53,78,0]],[1797932911588001,\"notes_01MAEJE2Z401JV10ER9QPM08K8\",1797932911588.001,\"gone\",0,\"synthetic\",\"{}\",[7,103,111,110,101,0,4,194,122,41,210,112,190,64,4,7,110,111,116,101,115,95,48,49,77,65,69,74,69,50,90,52,48,49,74,86,49,48,69,82,57,81,80,77,48,56,75,56,0]],[1797932911720000,\"notes_01MAEJE338001CKBF687YMVMN8\",1797932911720,\"m1\",1,\"synthetic\",\"{}\",[7,109,49,0,4,194,122,41,210,112,198,128,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,51,56,48,48,49,67,75,66,70,54,56,55,89,77,86,77,78,56,0]],[1797932911720001,\"notes_01MAEJE33801NKD3RJWQ720HFQ\",1797932911720.001,\"m1\",2,\"synthetic\",\"{}\",[7,109,49,0,4,194,122,41,210,112,198,128,4,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,51,56,48,49,78,75,68,51,82,74,87,81,55,50,48,72,70,81,0]],[1797932911720002,\"notes_01MAEJE33802XWY42SJ3EB7QGW\",1797932911720.002,\"m1\",3,\"synthetic\",\"{}\",[7,109,49,0,4,194,122,41,210,112,198,128,8,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,51,56,48,50,88,87,89,52,50,83,74,51,69,66,55,81,71,87,0]],[1797932911720003,\"notes_01MAEJE33803G3SP7GQTXWTD1E\",1797932911720.003,\"m2\",1,\"synthetic\",\"{}\",[7,109,50,0,4,194,122,41,210,112,198,128,12,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,51,56,48,51,71,51,83,80,55,71,81,84,88,87,84,68,49,69,0]]]\nran []\nwakes []"},
+  {"id":"on/nested/last/cpu/0/0","build":"on","case":"nested","cut":"last","how":"cpu","n":0,"shard":"org:on-nested-last-cpu-0-0","at":1797932911656,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1vcxumouoaj","backMs":3,"bootDigest":"1vcxumouoaj","alarmFound":1797936511662,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/grouped/first/heap/0/0","build":"on","case":"grouped","cut":"first","how":"heap","n":0,"shard":"org:on-grouped-first-heap-0-0","at":1797932911728,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"ml80gavl1c","backMs":3,"bootDigest":"ml80gavl1c","alarmFound":1797936511734,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":2,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/grouped/mid/heap/0/0","build":"off","case":"grouped","cut":"mid","how":"heap","n":0,"shard":"org:off-grouped-mid-heap-0-0","at":1797932911725,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"lw9jjfii8q","backMs":3,"bootDigest":"mmorcvvuzb","alarmFound":1797936511730,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":3,"found":"half","counted":true,"judged":[]},
+  {"id":"on/grouped/mid/heap/0/0","build":"on","case":"grouped","cut":"mid","how":"heap","n":0,"shard":"org:on-grouped-mid-heap-0-0","at":1797932911866,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"2144270f12k","backMs":3,"bootDigest":"2144270f12k","alarmFound":1797936511871,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":3,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/grouped/last/heap/0/0","build":"off","case":"grouped","cut":"last","how":"heap","n":0,"shard":"org:off-grouped-last-heap-0-0","at":1797932911866,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"1zgzms5uk21","backMs":3,"bootDigest":"jo9cr9qlov","alarmFound":1797936511873,"guardOpen":false,"outcome":"stand-in","error":"","write":9,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":4,"found":"half","counted":true,"judged":[]},
+  {"id":"off/grouped/last/cpu/0/0","build":"off","case":"grouped","cut":"last","how":"cpu","n":0,"shard":"org:off-grouped-last-cpu-0-0","at":1797932912020,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"23rxzj5yfc1","backMs":3,"bootDigest":"23rxzj5yfc1","alarmFound":1797936512025,"guardOpen":false,"outcome":"stand-in","error":"","write":9,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":4,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/grouped/last/heap/0/0","build":"on","case":"grouped","cut":"last","how":"heap","n":0,"shard":"org:on-grouped-last-heap-0-0","at":1797932912019,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1oe7opkl80f","backMs":3,"bootDigest":"1oe7opkl80f","alarmFound":1797936512031,"guardOpen":false,"outcome":"stand-in","error":"","write":9,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":4,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/nochange/first/heap/0/0","build":"off","case":"nochange","cut":"first","how":"heap","n":0,"shard":"org:off-nochange-first-heap-0-0","at":1797932912163,"fails":[],"alarmBefore":null,"answers":[{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"uaetqj88hn","backMs":3,"bootDigest":"9ucmqykby6","alarmFound":1797936512168,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"half","counted":true,"judged":[],"bootDump":"#schema [[\"index\",\"_ember_ext_outbox_due\",\"CREATE INDEX \\\"_ember_ext_outbox_due\\\" ON \\\"_ember_ext_outbox\\\" (((\\\"sent\\\" > 0) - (\\\"sent\\\" < 0)), \\\"sent_at\\\")\"],[\"index\",\"_ember_ext_outbox_sent\",\"CREATE INDEX \\\"_ember_ext_outbox_sent\\\" ON \\\"_ember_ext_outbox\\\" (\\\"sent\\\", \\\"sent_at\\\")\"],[\"index\",\"_files_deleting\",\"CREATE INDEX \\\"_files_deleting\\\" ON \\\"_files\\\" (\\\"updated_at\\\") WHERE \\\"state\\\" = 'deleting'\"],[\"index\",\"_files_gc_due\",\"CREATE INDEX \\\"_files_gc_due\\\" ON \\\"_files\\\" (\\\"state\\\", \\\"zero_since\\\") WHERE \\\"refcount\\\" = 0 AND \\\"zero_since\\\" IS NOT NULL\"],[\"index\",\"_files_key\",\"CREATE INDEX \\\"_files_key\\\" ON \\\"_files\\\" (\\\"key\\\")\"],[\"index\",\"_files_sha\",\"CREATE INDEX \\\"_files_sha\\\" ON \\\"_files\\\" (\\\"sha256\\\")\"],[\"index\",\"_jobs_dedup\",\"CREATE UNIQUE INDEX _jobs_dedup ON _jobs(dedup_key) WHERE dedup_key IS NOT NULL\"],[\"index\",\"_jobs_due\",\"CREATE INDEX _jobs_due ON _jobs(state, run_at)\"],[\"index\",\"_jobs_job_id\",\"CREATE UNIQUE INDEX _jobs_job_id ON _jobs(job_id)\"],[\"index\",\"notes__by_tag\",\"CREATE INDEX \\\"notes__by_tag\\\" ON \\\"notes\\\" (\\\"_k_by_tag\\\")\"],[\"index\",\"sqlite_autoindex__ember_indexes_1\",null],[\"index\",\"sqlite_autoindex__ember_meta_1\",null],[\"index\",\"sqlite_autoindex__ember_rt_meta_1\",null],[\"index\",\"sqlite_autoindex__files_1\",null],[\"index\",\"wakes__by_at\",\"CREATE INDEX \\\"wakes__by_at\\\" ON \\\"wakes\\\" (\\\"_k_by_at\\\")\"],[\"table\",\"_ember_bookmarks\",\"CREATE TABLE _ember_bookmarks (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, bookmark TEXT NOT NULL, reason TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_changes\",\"CREATE TABLE _ember_changes (\\n  slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT\\n, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED) STRICT\"],[\"table\",\"_ember_dedup_1\",\"CREATE TABLE _ember_dedup_1 (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_ext_outbox\",\"CREATE TABLE \\\"_ember_ext_outbox\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"idx\\\" TEXT NOT NULL, \\\"doc_id\\\" TEXT NOT NULL, \\\"seq\\\" INTEGER NOT NULL, \\\"sent\\\" INTEGER NOT NULL DEFAULT 0, \\\"sent_at\\\" INTEGER NOT NULL DEFAULT 0, \\\"attempts\\\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\\\"tbl\\\", \\\"idx\\\", \\\"doc_id\\\")) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_guard\",\"CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)\"],[\"table\",\"_ember_indexes\",\"CREATE TABLE \\\"_ember_indexes\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"name\\\" TEXT NOT NULL, \\\"kind\\\" TEXT NOT NULL, \\\"cursor\\\" INTEGER NOT NULL, \\\"until\\\" INTEGER NOT NULL, PRIMARY KEY (\\\"tbl\\\", \\\"name\\\")) STRICT\"],[\"table\",\"_ember_meta\",\"CREATE TABLE \\\"_ember_meta\\\" (\\\"key\\\" TEXT PRIMARY KEY, \\\"value\\\" TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_migrations\",\"CREATE TABLE _ember_migrations (\\n  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, from_version TEXT, to_version TEXT NOT NULL,\\n  ok INTEGER NOT NULL, code TEXT, message TEXT\\n) STRICT\"],[\"table\",\"_ember_never\",\"CREATE TABLE _ember_never (id INTEGER PRIMARY KEY)\"],[\"table\",\"_ember_revoked\",\"CREATE TABLE _ember_revoked (k TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_rt_meta\",\"CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_sub_ident\",\"CREATE TABLE _ember_sub_ident (\\n  client_id TEXT NOT NULL, qid TEXT NOT NULL, identity TEXT NOT NULL, at INTEGER NOT NULL,\\n  PRIMARY KEY (client_id, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_subs\",\"CREATE TABLE _ember_subs (\\n  sock TEXT NOT NULL, qid TEXT NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  PRIMARY KEY (sock, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_files\",\"CREATE TABLE \\\"_files\\\" (\\\"id\\\" TEXT PRIMARY KEY, \\\"sha256\\\" TEXT, \\\"size\\\" INTEGER, \\\"content_type\\\" TEXT, \\\"refcount\\\" INTEGER NOT NULL DEFAULT 0, \\\"state\\\" TEXT NOT NULL, \\\"key\\\" TEXT NOT NULL, \\\"etag\\\" TEXT, \\\"token\\\" TEXT NOT NULL, \\\"multipart\\\" INTEGER NOT NULL DEFAULT 0, \\\"created_at\\\" INTEGER NOT NULL, \\\"updated_at\\\" INTEGER NOT NULL, \\\"zero_since\\\" INTEGER) STRICT\"],[\"table\",\"_jobs\",\"CREATE TABLE _jobs (\\n  id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,\\n  max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT,\\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT, scheduled_at INTEGER) STRICT\"],[\"table\",\"notes\",\"CREATE TABLE \\\"notes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"n\\\" REAL, \\\"body\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_tag\\\" BLOB) STRICT\"],[\"table\",\"ran\",\"CREATE TABLE \\\"ran\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}') STRICT\"],[\"table\",\"wakes\",\"CREATE TABLE \\\"wakes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"at\\\" REAL, \\\"deliveries\\\" REAL, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_at\\\" BLOB) STRICT\"]]\n_ember_bookmarks [[1,1797932912166,\"00000000-00000000-00000000-<id>\",\"migrate\"]]\n_ember_changes [[1,1,1797932912168,\"[{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE3H70027N015Q42GR5R4\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE3H70027N015Q42GR5R4\\\",\\\"_creationTime\\\":1797932912167,\\\"tag\\\":\\\"base\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}},{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE3H701V59DC1TVWCPXJ5\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE3H701V59DC1TVWCPXJ5\\\",\\\"_creationTime\\\":1797932912167.001,\\\"tag\\\":\\\"gone\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}}]\",null,null,null]]\n_ember_dedup_1 []\n_ember_ext_outbox []\n_ember_guard []\n_ember_indexes []\n_ember_meta [[\"manifest\",\"{\\\"version\\\":\\\"<id>\\\",\\\"hash\\\":\\\"<id>\\\",\\\"formatVersion\\\":1,\\\"schemaValidation\\\":true,\\\"tables\\\":{\\\"notes\\\":{\\\"idPrefix\\\":\\\"notes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false},\\\"n\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false},\\\"body\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_tag\\\",\\\"fields\\\":[\\\"tag\\\"]}]},\\\"wakes\\\":{\\\"idPrefix\\\":\\\"wakes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"at\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"union\\\",\\\"members\\\":[{\\\"kind\\\":\\\"number\\\"},{\\\"kind\\\":\\\"null\\\"}]},\\\"optional\\\":false},\\\"deliveries\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_at\\\",\\\"fields\\\":[\\\"at\\\"]}],\\\"due\\\":[{\\\"index\\\":\\\"by_at\\\",\\\"field\\\":\\\"at\\\",\\\"batch\\\":10,\\\"fn\\\":\\\"bench:wake\\\",\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\"}]},\\\"ran\\\":{\\\"idPrefix\\\":\\\"ran\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[]}},\\\"shards\\\":{\\\"org\\\":{\\\"key\\\":{\\\"kind\\\":\\\"string\\\"},\\\"locationHint\\\":\\\"enam\\\"}}}\"],[\"version\",\"<id>\"],[\"storage\",\"3\"]]\n_ember_migrations [[1,1797932912166,null,\"<id>\",1,null,null]]\n_ember_never []\n_ember_revoked []\n_ember_rt_meta [[\"rt_schema\",\"5\"],[\"schema_version\",\"<id>\"],[\"due_schema\",\"<id>\"],[\"dedup_gen\",\"1\"],[\"dedup_gen_at\",\"1797932912166\"],[\"epoch\",\"<uuid>\"],[\"shard\",\"org:off-nochange-first-heap-0-0\"],[\"dir_report_seq\",\"1\"],[\"dir_registered\",\"1797932912167\"],[\"dir_layout\",\"{\\\"layout\\\":\\\"buckets\\\",\\\"n\\\":32,\\\"incarnation\\\":\\\"dev\\\"}\"],[\"dir_gen\",\"0\"],[\"dir_reg_at\",\"1797932912167\"],[\"dir_report_size\",\"151552\"],[\"next_maint\",\"1797936512168\"]]\n_ember_sub_ident []\n_ember_subs []\n_files []\n_jobs [[1,1797933512227,\"bench:work\",\"{\\\"tag\\\":\\\"nochange\\\"}\",\"mutation\",\"pending\",0,5,null,null,1797932912227,1797932912227,\"job_01MAEJE3K33JJJHVYH21842WRN\",1797933512227]]\nnotes [[1797932912167000,\"notes_01MAEJE3H70027N015Q42GR5R4\",1797932912167,\"base\",0,\"synthetic\",\"{}\",[7,98,97,115,101,0,4,194,122,41,210,112,226,112,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,72,55,48,48,50,55,78,48,49,53,81,52,50,71,82,53,82,52,0]],[1797932912167001,\"notes_01MAEJE3H701V59DC1TVWCPXJ5\",1797932912167.001,\"gone\",0,\"synthetic\",\"{}\",[7,103,111,110,101,0,4,194,122,41,210,112,226,112,4,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,72,55,48,49,86,53,57,68,67,49,84,86,87,67,80,88,74,53,0]]]\nran []\nwakes []"},
+  {"id":"off/nochange/last/heap/0/0","build":"off","case":"nochange","cut":"last","how":"heap","n":0,"shard":"org:off-nochange-last-heap-0-0","at":1797932912231,"fails":[],"alarmBefore":null,"answers":[{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the isolate is gone"}}}],"s0":"29a53pilgga","backMs":2,"bootDigest":"n3rp84vla","alarmFound":1797936512238,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/grouped/after/heap/0/0","build":"on","case":"grouped","cut":"after","how":"heap","n":0,"shard":"org:on-grouped-after-heap-0-0","at":1797932912165,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}}],"s0":"93lyj4qzs3","backMs":4,"bootDigest":"mpwz864uy6","alarmFound":1797936512172,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":4,"found":"whole","counted":true,"judged":[]},
+  {"id":"off/nochange/last/cpu/0/0","build":"off","case":"nochange","cut":"last","how":"cpu","n":0,"shard":"org:off-nochange-last-cpu-0-0","at":1797932912300,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:off-nochange-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"15f9a8tc310","backMs":2,"bootDigest":"15f9a8tc310","alarmFound":1797936512307,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/grouped/last/cpu/0/0","build":"on","case":"grouped","cut":"last","how":"cpu","n":0,"shard":"org:on-grouped-last-cpu-0-0","at":1797932912302,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"x1d65bu4cl","backMs":2,"bootDigest":"x1d65bu4cl","alarmFound":1797936512307,"guardOpen":false,"outcome":"stand-in","error":"","write":9,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":4,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nochange/first/heap/0/0","build":"on","case":"nochange","cut":"first","how":"heap","n":0,"shard":"org:on-nochange-first-heap-0-0","at":1797932912442,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-first-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"w22pach73v","backMs":2,"bootDigest":"w22pach73v","alarmFound":1797936512446,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nochange/last/heap/0/0","build":"on","case":"nochange","cut":"last","how":"heap","n":0,"shard":"org:on-nochange-last-heap-0-0","at":1797932912509,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-last-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"17h9a9zuxfn","backMs":4,"bootDigest":"17h9a9zuxfn","alarmFound":1797936512515,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nochange/end/heap/0/0","build":"on","case":"nochange","cut":"end","how":"heap","n":0,"shard":"org:on-nochange-end-heap-0-0","at":1797932912581,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-end-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"pozfjhxmxy","backMs":2,"bootDigest":"pozfjhxmxy","alarmFound":1797936512586,"guardOpen":false,"outcome":"stand-in","error":"","write":"end","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nochange/after/heap/0/0","build":"on","case":"nochange","cut":"after","how":"heap","n":0,"shard":"org:on-nochange-after-heap-0-0","at":1797932912651,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-after-heap-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"14ceaihg0uz","backMs":3,"bootDigest":"9elcv23ada","alarmFound":1797933512713,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/nochange/last/cpu/0/0","build":"on","case":"nochange","cut":"last","how":"cpu","n":0,"shard":"org:on-nochange-last-cpu-0-0","at":1797932912721,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-last-cpu-0-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"ope369971h","backMs":2,"bootDigest":"ope369971h","alarmFound":1797936512726,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/due/first/heap/0/0","build":"off","case":"due","cut":"first","how":"heap","n":0,"shard":"org:off-due-first-heap-0-0","at":1797932912372,"fails":[],"alarmBefore":null,"answers":[],"s0":"t5ctixykzb","backMs":5,"bootDigest":"f785fa8pd0","alarmFound":1797932914839,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":1,"next":"UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","items":1,"found":"half","counted":true,"judged":[],"bootDump":"#schema [[\"index\",\"_ember_ext_outbox_due\",\"CREATE INDEX \\\"_ember_ext_outbox_due\\\" ON \\\"_ember_ext_outbox\\\" (((\\\"sent\\\" > 0) - (\\\"sent\\\" < 0)), \\\"sent_at\\\")\"],[\"index\",\"_ember_ext_outbox_sent\",\"CREATE INDEX \\\"_ember_ext_outbox_sent\\\" ON \\\"_ember_ext_outbox\\\" (\\\"sent\\\", \\\"sent_at\\\")\"],[\"index\",\"_files_deleting\",\"CREATE INDEX \\\"_files_deleting\\\" ON \\\"_files\\\" (\\\"updated_at\\\") WHERE \\\"state\\\" = 'deleting'\"],[\"index\",\"_files_gc_due\",\"CREATE INDEX \\\"_files_gc_due\\\" ON \\\"_files\\\" (\\\"state\\\", \\\"zero_since\\\") WHERE \\\"refcount\\\" = 0 AND \\\"zero_since\\\" IS NOT NULL\"],[\"index\",\"_files_key\",\"CREATE INDEX \\\"_files_key\\\" ON \\\"_files\\\" (\\\"key\\\")\"],[\"index\",\"_files_sha\",\"CREATE INDEX \\\"_files_sha\\\" ON \\\"_files\\\" (\\\"sha256\\\")\"],[\"index\",\"_jobs_dedup\",\"CREATE UNIQUE INDEX _jobs_dedup ON _jobs(dedup_key) WHERE dedup_key IS NOT NULL\"],[\"index\",\"_jobs_due\",\"CREATE INDEX _jobs_due ON _jobs(state, run_at)\"],[\"index\",\"_jobs_job_id\",\"CREATE UNIQUE INDEX _jobs_job_id ON _jobs(job_id)\"],[\"index\",\"notes__by_tag\",\"CREATE INDEX \\\"notes__by_tag\\\" ON \\\"notes\\\" (\\\"_k_by_tag\\\")\"],[\"index\",\"sqlite_autoindex__ember_indexes_1\",null],[\"index\",\"sqlite_autoindex__ember_meta_1\",null],[\"index\",\"sqlite_autoindex__ember_rt_meta_1\",null],[\"index\",\"sqlite_autoindex__files_1\",null],[\"index\",\"wakes__by_at\",\"CREATE INDEX \\\"wakes__by_at\\\" ON \\\"wakes\\\" (\\\"_k_by_at\\\")\"],[\"table\",\"_ember_bookmarks\",\"CREATE TABLE _ember_bookmarks (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, bookmark TEXT NOT NULL, reason TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_changes\",\"CREATE TABLE _ember_changes (\\n  slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT\\n, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED) STRICT\"],[\"table\",\"_ember_dedup_1\",\"CREATE TABLE _ember_dedup_1 (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_ext_outbox\",\"CREATE TABLE \\\"_ember_ext_outbox\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"idx\\\" TEXT NOT NULL, \\\"doc_id\\\" TEXT NOT NULL, \\\"seq\\\" INTEGER NOT NULL, \\\"sent\\\" INTEGER NOT NULL DEFAULT 0, \\\"sent_at\\\" INTEGER NOT NULL DEFAULT 0, \\\"attempts\\\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\\\"tbl\\\", \\\"idx\\\", \\\"doc_id\\\")) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_guard\",\"CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)\"],[\"table\",\"_ember_indexes\",\"CREATE TABLE \\\"_ember_indexes\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"name\\\" TEXT NOT NULL, \\\"kind\\\" TEXT NOT NULL, \\\"cursor\\\" INTEGER NOT NULL, \\\"until\\\" INTEGER NOT NULL, PRIMARY KEY (\\\"tbl\\\", \\\"name\\\")) STRICT\"],[\"table\",\"_ember_meta\",\"CREATE TABLE \\\"_ember_meta\\\" (\\\"key\\\" TEXT PRIMARY KEY, \\\"value\\\" TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_migrations\",\"CREATE TABLE _ember_migrations (\\n  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, from_version TEXT, to_version TEXT NOT NULL,\\n  ok INTEGER NOT NULL, code TEXT, message TEXT\\n) STRICT\"],[\"table\",\"_ember_never\",\"CREATE TABLE _ember_never (id INTEGER PRIMARY KEY)\"],[\"table\",\"_ember_revoked\",\"CREATE TABLE _ember_revoked (k TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_rt_meta\",\"CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_sub_ident\",\"CREATE TABLE _ember_sub_ident (\\n  client_id TEXT NOT NULL, qid TEXT NOT NULL, identity TEXT NOT NULL, at INTEGER NOT NULL,\\n  PRIMARY KEY (client_id, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_subs\",\"CREATE TABLE _ember_subs (\\n  sock TEXT NOT NULL, qid TEXT NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  PRIMARY KEY (sock, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_files\",\"CREATE TABLE \\\"_files\\\" (\\\"id\\\" TEXT PRIMARY KEY, \\\"sha256\\\" TEXT, \\\"size\\\" INTEGER, \\\"content_type\\\" TEXT, \\\"refcount\\\" INTEGER NOT NULL DEFAULT 0, \\\"state\\\" TEXT NOT NULL, \\\"key\\\" TEXT NOT NULL, \\\"etag\\\" TEXT, \\\"token\\\" TEXT NOT NULL, \\\"multipart\\\" INTEGER NOT NULL DEFAULT 0, \\\"created_at\\\" INTEGER NOT NULL, \\\"updated_at\\\" INTEGER NOT NULL, \\\"zero_since\\\" INTEGER) STRICT\"],[\"table\",\"_jobs\",\"CREATE TABLE _jobs (\\n  id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,\\n  max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT,\\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT, scheduled_at INTEGER) STRICT\"],[\"table\",\"notes\",\"CREATE TABLE \\\"notes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"n\\\" REAL, \\\"body\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_tag\\\" BLOB) STRICT\"],[\"table\",\"ran\",\"CREATE TABLE \\\"ran\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}') STRICT\"],[\"table\",\"wakes\",\"CREATE TABLE \\\"wakes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"at\\\" REAL, \\\"deliveries\\\" REAL, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_at\\\" BLOB) STRICT\"]]\n_ember_bookmarks [[1,1797932912376,\"00000000-00000000-00000000-<id>\",\"migrate\"]]\n_ember_changes [[1,1,1797932912378,\"[{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE3QT00D3NK01EKCYDB9Z\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE3QT00D3NK01EKCYDB9Z\\\",\\\"_creationTime\\\":1797932912378,\\\"tag\\\":\\\"base\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}},{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE3QT01985F47JEHBRW5C\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE3QT01985F47JEHBRW5C\\\",\\\"_creationTime\\\":1797932912378.001,\\\"tag\\\":\\\"gone\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}}]\",null,null,null],[2,2,1797932912437,\"[{\\\"table\\\":\\\"wakes\\\",\\\"id\\\":\\\"wakes_01MAEJE3SN00DD06VBDFZ63VMQ\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"wakes_01MAEJE3SN00DD06VBDFZ63VMQ\\\",\\\"_creationTime\\\":1797932912437,\\\"at\\\":1797932912835,\\\"deliveries\\\":0}},{\\\"table\\\":\\\"wakes\\\",\\\"id\\\":\\\"wakes_01MAEJE3SN01H96MSDZ339W623\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"wakes_01MAEJE3SN01H96MSDZ339W623\\\",\\\"_creationTime\\\":1797932912437.001,\\\"at\\\":1797932912835,\\\"deliveries\\\":0}},{\\\"table\\\":\\\"wakes\\\",\\\"id\\\":\\\"wakes_01MAEJE3SN02RV97B3G8WBW3SC\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"wakes_01MAEJE3SN02RV97B3G8WBW3SC\\\",\\\"_creationTime\\\":1797932912437.002,\\\"at\\\":1797932912835,\\\"deliveries\\\":0}}]\",null,null,null]]\n_ember_dedup_1 []\n_ember_ext_outbox []\n_ember_guard []\n_ember_indexes []\n_ember_meta [[\"manifest\",\"{\\\"version\\\":\\\"<id>\\\",\\\"hash\\\":\\\"<id>\\\",\\\"formatVersion\\\":1,\\\"schemaValidation\\\":true,\\\"tables\\\":{\\\"notes\\\":{\\\"idPrefix\\\":\\\"notes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false},\\\"n\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false},\\\"body\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_tag\\\",\\\"fields\\\":[\\\"tag\\\"]}]},\\\"wakes\\\":{\\\"idPrefix\\\":\\\"wakes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"at\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"union\\\",\\\"members\\\":[{\\\"kind\\\":\\\"number\\\"},{\\\"kind\\\":\\\"null\\\"}]},\\\"optional\\\":false},\\\"deliveries\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_at\\\",\\\"fields\\\":[\\\"at\\\"]}],\\\"due\\\":[{\\\"index\\\":\\\"by_at\\\",\\\"field\\\":\\\"at\\\",\\\"batch\\\":10,\\\"fn\\\":\\\"bench:wake\\\",\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\"}]},\\\"ran\\\":{\\\"idPrefix\\\":\\\"ran\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[]}},\\\"shards\\\":{\\\"org\\\":{\\\"key\\\":{\\\"kind\\\":\\\"string\\\"},\\\"locationHint\\\":\\\"enam\\\"}}}\"],[\"version\",\"<id>\"],[\"storage\",\"3\"]]\n_ember_migrations [[1,1797932912375,null,\"<id>\",1,null,null]]\n_ember_never []\n_ember_revoked []\n_ember_rt_meta [[\"rt_schema\",\"5\"],[\"schema_version\",\"<id>\"],[\"due_schema\",\"<id>\"],[\"dedup_gen\",\"1\"],[\"dedup_gen_at\",\"1797932912375\"],[\"epoch\",\"<uuid>\"],[\"shard\",\"org:off-due-first-heap-0-0\"],[\"dir_report_seq\",\"1\"],[\"dir_registered\",\"1797932912377\"],[\"dir_layout\",\"{\\\"layout\\\":\\\"buckets\\\",\\\"n\\\":32,\\\"incarnation\\\":\\\"dev\\\"}\"],[\"dir_gen\",\"0\"],[\"dir_reg_at\",\"1797932912378\"],[\"dir_report_size\",\"151552\"],[\"next_maint\",\"1797936512378\"],[\"due_inflight\",\"{\\\"batches\\\":1,\\\"crashes\\\":0,\\\"items\\\":[{\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\",\\\"ids\\\":[\\\"wakes_01MAEJE3SN00DD06VBDFZ63VMQ\\\",\\\"wakes_01MAEJE3SN01H96MSDZ339W623\\\",\\\"wakes_01MAEJE3SN02RV97B3G8WBW3SC\\\"],\\\"size\\\":3}]}\"]]\n_ember_sub_ident []\n_ember_subs []\n_files []\n_jobs []\nnotes [[1797932912378000,\"notes_01MAEJE3QT00D3NK01EKCYDB9Z\",1797932912378,\"base\",0,\"synthetic\",\"{}\",[7,98,97,115,101,0,4,194,122,41,210,112,239,160,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,81,84,48,48,68,51,78,75,48,49,69,75,67,89,68,66,57,90,0]],[1797932912378001,\"notes_01MAEJE3QT01985F47JEHBRW5C\",1797932912378.001,\"gone\",0,\"synthetic\",\"{}\",[7,103,111,110,101,0,4,194,122,41,210,112,239,160,4,7,110,111,116,101,115,95,48,49,77,65,69,74,69,51,81,84,48,49,57,56,53,70,52,55,74,69,72,66,82,87,53,67,0]]]\nran []\nwakes [[1797932912437000,\"wakes_01MAEJE3SN00DD06VBDFZ63VMQ\",1797932912437,null,1,\"{}\",[2,4,194,122,41,210,112,243,80,0,7,119,97,107,101,115,95,48,49,77,65,69,74,69,51,83,78,48,48,68,68,48,54,86,66,68,70,90,54,51,86,77,81,0]],[1797932912437001,\"wakes_01MAEJE3SN01H96MSDZ339W623\",1797932912437.001,1797932912835,0,\"{}\",[4,194,122,41,210,113,12,48,0,4,194,122,41,210,112,243,80,4,7,119,97,107,101,115,95,48,49,77,65,69,74,69,51,83,78,48,49,72,57,54,77,83,68,90,51,51,57,87,54,50,51,0]],[1797932912437002,\"wakes_01MAEJE3SN02RV97B3G8WBW3SC\",1797932912437.002,1797932912835,0,\"{}\",[4,194,122,41,210,113,12,48,0,4,194,122,41,210,112,243,80,8,7,119,97,107,101,115,95,48,49,77,65,69,74,69,51,83,78,48,50,82,86,57,55,66,51,71,56,87,66,87,51,83,67,0]]]"},
+  {"id":"on/due/first/heap/0/0","build":"on","case":"due","cut":"first","how":"heap","n":0,"shard":"org:on-due-first-heap-0-0","at":1797932912788,"fails":[],"alarmBefore":null,"answers":[],"s0":"1r68gwsatu3","backMs":4,"bootDigest":"11ksq1snbhp","alarmFound":1797932915254,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":1,"next":"UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/due/mid/heap/0/0","build":"off","case":"due","cut":"mid","how":"heap","n":0,"shard":"org:off-due-mid-heap-0-0","at":1797932913142,"fails":[],"alarmBefore":null,"answers":[],"s0":"lgseipqoso","backMs":5,"bootDigest":"mxbuepg1rg","alarmFound":1797932915610,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":3,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/due/mid/heap/0/0","build":"on","case":"due","cut":"mid","how":"heap","n":0,"shard":"org:on-due-mid-heap-0-0","at":1797932913557,"fails":[],"alarmBefore":null,"answers":[],"s0":"l1f3uvkkjl","backMs":10,"bootDigest":"b2k7cxpg9q","alarmFound":1797932916028,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":3,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/due/last/heap/0/0","build":"off","case":"due","cut":"last","how":"heap","n":0,"shard":"org:off-due-last-heap-0-0","at":1797932913913,"fails":[],"alarmBefore":null,"answers":[],"s0":"2fpah8g6nns","backMs":11,"bootDigest":"ys5fflfabk","alarmFound":1797932916385,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/due/last/heap/0/0","build":"on","case":"due","cut":"last","how":"heap","n":0,"shard":"org:on-due-last-heap-0-0","at":1797932914337,"fails":[],"alarmBefore":null,"answers":[],"s0":"w6qtunukvu","backMs":12,"bootDigest":"ov62payvhc","alarmFound":1797932916817,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/due/last/cpu/0/0","build":"off","case":"due","cut":"last","how":"cpu","n":0,"shard":"org:off-due-last-cpu-0-0","at":1797932914694,"fails":[],"alarmBefore":null,"answers":[],"s0":"hpiknejcdi","backMs":14,"bootDigest":"ao5sj9ardf","alarmFound":1797932917171,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/due/after/heap/0/0","build":"on","case":"due","cut":"after","how":"heap","n":0,"shard":"org:on-due-after-heap-0-0","at":1797932915126,"fails":[],"alarmBefore":null,"answers":[],"s0":"28nx819xf2u","backMs":14,"bootDigest":"16nu3reiq6n","alarmFound":1797932917607,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"off/job/first/heap/0/0","build":"off","case":"job","cut":"first","how":"heap","n":0,"shard":"org:off-job-first-heap-0-0","at":1797932915484,"fails":[],"alarmBefore":null,"answers":[],"s0":"1zurh66y92r","backMs":14,"bootDigest":"1umwhlnrt8y","alarmFound":1797932915953,"guardOpen":false,"final":"{\"wakes\":[],\"ran\":[\"job\",\"job\"],\"notes\":3}","outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"half","counted":true,"judged":[],"bootDump":"#schema [[\"index\",\"_ember_ext_outbox_due\",\"CREATE INDEX \\\"_ember_ext_outbox_due\\\" ON \\\"_ember_ext_outbox\\\" (((\\\"sent\\\" > 0) - (\\\"sent\\\" < 0)), \\\"sent_at\\\")\"],[\"index\",\"_ember_ext_outbox_sent\",\"CREATE INDEX \\\"_ember_ext_outbox_sent\\\" ON \\\"_ember_ext_outbox\\\" (\\\"sent\\\", \\\"sent_at\\\")\"],[\"index\",\"_files_deleting\",\"CREATE INDEX \\\"_files_deleting\\\" ON \\\"_files\\\" (\\\"updated_at\\\") WHERE \\\"state\\\" = 'deleting'\"],[\"index\",\"_files_gc_due\",\"CREATE INDEX \\\"_files_gc_due\\\" ON \\\"_files\\\" (\\\"state\\\", \\\"zero_since\\\") WHERE \\\"refcount\\\" = 0 AND \\\"zero_since\\\" IS NOT NULL\"],[\"index\",\"_files_key\",\"CREATE INDEX \\\"_files_key\\\" ON \\\"_files\\\" (\\\"key\\\")\"],[\"index\",\"_files_sha\",\"CREATE INDEX \\\"_files_sha\\\" ON \\\"_files\\\" (\\\"sha256\\\")\"],[\"index\",\"_jobs_dedup\",\"CREATE UNIQUE INDEX _jobs_dedup ON _jobs(dedup_key) WHERE dedup_key IS NOT NULL\"],[\"index\",\"_jobs_due\",\"CREATE INDEX _jobs_due ON _jobs(state, run_at)\"],[\"index\",\"_jobs_job_id\",\"CREATE UNIQUE INDEX _jobs_job_id ON _jobs(job_id)\"],[\"index\",\"notes__by_tag\",\"CREATE INDEX \\\"notes__by_tag\\\" ON \\\"notes\\\" (\\\"_k_by_tag\\\")\"],[\"index\",\"sqlite_autoindex__ember_indexes_1\",null],[\"index\",\"sqlite_autoindex__ember_meta_1\",null],[\"index\",\"sqlite_autoindex__ember_rt_meta_1\",null],[\"index\",\"sqlite_autoindex__files_1\",null],[\"index\",\"wakes__by_at\",\"CREATE INDEX \\\"wakes__by_at\\\" ON \\\"wakes\\\" (\\\"_k_by_at\\\")\"],[\"table\",\"_ember_bookmarks\",\"CREATE TABLE _ember_bookmarks (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, bookmark TEXT NOT NULL, reason TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_changes\",\"CREATE TABLE _ember_changes (\\n  slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT\\n, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED) STRICT\"],[\"table\",\"_ember_dedup_1\",\"CREATE TABLE _ember_dedup_1 (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_ext_outbox\",\"CREATE TABLE \\\"_ember_ext_outbox\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"idx\\\" TEXT NOT NULL, \\\"doc_id\\\" TEXT NOT NULL, \\\"seq\\\" INTEGER NOT NULL, \\\"sent\\\" INTEGER NOT NULL DEFAULT 0, \\\"sent_at\\\" INTEGER NOT NULL DEFAULT 0, \\\"attempts\\\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\\\"tbl\\\", \\\"idx\\\", \\\"doc_id\\\")) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_guard\",\"CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)\"],[\"table\",\"_ember_indexes\",\"CREATE TABLE \\\"_ember_indexes\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"name\\\" TEXT NOT NULL, \\\"kind\\\" TEXT NOT NULL, \\\"cursor\\\" INTEGER NOT NULL, \\\"until\\\" INTEGER NOT NULL, PRIMARY KEY (\\\"tbl\\\", \\\"name\\\")) STRICT\"],[\"table\",\"_ember_meta\",\"CREATE TABLE \\\"_ember_meta\\\" (\\\"key\\\" TEXT PRIMARY KEY, \\\"value\\\" TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_migrations\",\"CREATE TABLE _ember_migrations (\\n  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, from_version TEXT, to_version TEXT NOT NULL,\\n  ok INTEGER NOT NULL, code TEXT, message TEXT\\n) STRICT\"],[\"table\",\"_ember_never\",\"CREATE TABLE _ember_never (id INTEGER PRIMARY KEY)\"],[\"table\",\"_ember_revoked\",\"CREATE TABLE _ember_revoked (k TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_rt_meta\",\"CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_sub_ident\",\"CREATE TABLE _ember_sub_ident (\\n  client_id TEXT NOT NULL, qid TEXT NOT NULL, identity TEXT NOT NULL, at INTEGER NOT NULL,\\n  PRIMARY KEY (client_id, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_subs\",\"CREATE TABLE _ember_subs (\\n  sock TEXT NOT NULL, qid TEXT NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  PRIMARY KEY (sock, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_files\",\"CREATE TABLE \\\"_files\\\" (\\\"id\\\" TEXT PRIMARY KEY, \\\"sha256\\\" TEXT, \\\"size\\\" INTEGER, \\\"content_type\\\" TEXT, \\\"refcount\\\" INTEGER NOT NULL DEFAULT 0, \\\"state\\\" TEXT NOT NULL, \\\"key\\\" TEXT NOT NULL, \\\"etag\\\" TEXT, \\\"token\\\" TEXT NOT NULL, \\\"multipart\\\" INTEGER NOT NULL DEFAULT 0, \\\"created_at\\\" INTEGER NOT NULL, \\\"updated_at\\\" INTEGER NOT NULL, \\\"zero_since\\\" INTEGER) STRICT\"],[\"table\",\"_jobs\",\"CREATE TABLE _jobs (\\n  id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,\\n  max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT,\\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT, scheduled_at INTEGER) STRICT\"],[\"table\",\"notes\",\"CREATE TABLE \\\"notes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"n\\\" REAL, \\\"body\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_tag\\\" BLOB) STRICT\"],[\"table\",\"ran\",\"CREATE TABLE \\\"ran\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}') STRICT\"],[\"table\",\"wakes\",\"CREATE TABLE \\\"wakes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"at\\\" REAL, \\\"deliveries\\\" REAL, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_at\\\" BLOB) STRICT\"]]\n_ember_bookmarks [[1,1797932915492,\"00000000-00000000-00000000-<id>\",\"migrate\"]]\n_ember_changes [[1,1,1797932915494,\"[{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE6S6001HKBFKRGR11TH4\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE6S6001HKBFKRGR11TH4\\\",\\\"_creationTime\\\":1797932915494,\\\"tag\\\":\\\"base\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}},{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE6S6010VFK9YPCK1M5Q3\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE6S6010VFK9YPCK1M5Q3\\\",\\\"_creationTime\\\":1797932915494.001,\\\"tag\\\":\\\"gone\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}}]\",null,null,null]]\n_ember_dedup_1 []\n_ember_ext_outbox []\n_ember_guard []\n_ember_indexes []\n_ember_meta [[\"manifest\",\"{\\\"version\\\":\\\"<id>\\\",\\\"hash\\\":\\\"<id>\\\",\\\"formatVersion\\\":1,\\\"schemaValidation\\\":true,\\\"tables\\\":{\\\"notes\\\":{\\\"idPrefix\\\":\\\"notes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false},\\\"n\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false},\\\"body\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_tag\\\",\\\"fields\\\":[\\\"tag\\\"]}]},\\\"wakes\\\":{\\\"idPrefix\\\":\\\"wakes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"at\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"union\\\",\\\"members\\\":[{\\\"kind\\\":\\\"number\\\"},{\\\"kind\\\":\\\"null\\\"}]},\\\"optional\\\":false},\\\"deliveries\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_at\\\",\\\"fields\\\":[\\\"at\\\"]}],\\\"due\\\":[{\\\"index\\\":\\\"by_at\\\",\\\"field\\\":\\\"at\\\",\\\"batch\\\":10,\\\"fn\\\":\\\"bench:wake\\\",\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\"}]},\\\"ran\\\":{\\\"idPrefix\\\":\\\"ran\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[]}},\\\"shards\\\":{\\\"org\\\":{\\\"key\\\":{\\\"kind\\\":\\\"string\\\"},\\\"locationHint\\\":\\\"enam\\\"}}}\"],[\"version\",\"<id>\"],[\"storage\",\"3\"]]\n_ember_migrations [[1,1797932915492,null,\"<id>\",1,null,null]]\n_ember_never []\n_ember_revoked []\n_ember_rt_meta [[\"rt_schema\",\"5\"],[\"schema_version\",\"<id>\"],[\"due_schema\",\"<id>\"],[\"dedup_gen\",\"1\"],[\"dedup_gen_at\",\"1797932915492\"],[\"epoch\",\"<uuid>\"],[\"shard\",\"org:off-job-first-heap-0-0\"],[\"dir_report_seq\",\"1\"],[\"dir_registered\",\"1797932915493\"],[\"dir_layout\",\"{\\\"layout\\\":\\\"buckets\\\",\\\"n\\\":32,\\\"incarnation\\\":\\\"dev\\\"}\"],[\"dir_gen\",\"0\"],[\"dir_reg_at\",\"1797932915494\"],[\"dir_report_size\",\"151552\"],[\"next_maint\",\"1797936515494\"]]\n_ember_sub_ident []\n_ember_subs []\n_files []\n_jobs [[1,1797932915953,\"bench:work\",\"{\\\"tag\\\":\\\"job\\\"}\",\"mutation\",\"pending\",0,5,null,null,1797932915555,1797932915555,\"job_01MAEJE6V2FWZ7HDJ3D7W40TMN\",1797932915953]]\nnotes [[1797932915494000,\"notes_01MAEJE6S6001HKBFKRGR11TH4\",1797932915494,\"base\",0,\"synthetic\",\"{}\",[7,98,97,115,101,0,4,194,122,41,210,113,178,96,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,54,83,54,48,48,49,72,75,66,70,75,82,71,82,49,49,84,72,52,0]],[1797932915494001,\"notes_01MAEJE6S6010VFK9YPCK1M5Q3\",1797932915494.001,\"gone\",0,\"synthetic\",\"{}\",[7,103,111,110,101,0,4,194,122,41,210,113,178,96,4,7,110,111,116,101,115,95,48,49,77,65,69,74,69,54,83,54,48,49,48,86,70,75,57,89,80,67,75,49,77,53,81,51,0]]]\nran [[1797932915957000,\"ran_01MAEJE77N00S9SCY875VHJDD7\",1797932915957,\"job\",\"{}\"]]\nwakes []"},
+  {"id":"on/due/last/cpu/0/0","build":"on","case":"due","cut":"last","how":"cpu","n":0,"shard":"org:on-due-last-cpu-0-0","at":1797932915918,"fails":[],"alarmBefore":null,"answers":[],"s0":"7n2im0evaj","backMs":11,"bootDigest":"16yl2f3y6w2","alarmFound":1797932918403,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/job/mid/heap/0/0","build":"off","case":"job","cut":"mid","how":"heap","n":0,"shard":"org:off-job-mid-heap-0-0","at":1797932916269,"fails":[],"alarmBefore":null,"answers":[],"s0":"1duqh4ufzui","backMs":13,"bootDigest":"assigo0r1t","alarmFound":1797932916734,"guardOpen":false,"final":"{\"wakes\":[],\"ran\":[\"job\",\"job\"],\"notes\":4}","outcome":"stand-in","error":"","write":2,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/job/first/heap/0/0","build":"on","case":"job","cut":"first","how":"heap","n":0,"shard":"org:on-job-first-heap-0-0","at":1797932916710,"fails":[],"alarmBefore":null,"answers":[],"s0":"b2jmad5qdz","backMs":8,"bootDigest":"b2jmad5qdz","alarmFound":1797932917193,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/job/last/heap/0/0","build":"off","case":"job","cut":"last","how":"heap","n":0,"shard":"org:off-job-last-heap-0-0","at":1797932917050,"fails":[],"alarmBefore":null,"answers":[],"s0":"iv83af8orv","backMs":13,"bootDigest":"rr694o2put","alarmFound":1797932917530,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":4,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"half","counted":true,"judged":[]},
+  {"id":"on/job/mid/heap/0/0","build":"on","case":"job","cut":"mid","how":"heap","n":0,"shard":"org:on-job-mid-heap-0-0","at":1797932917503,"fails":[],"alarmBefore":null,"answers":[],"s0":"1ruvyp4f8am","backMs":11,"bootDigest":"1ruvyp4f8am","alarmFound":1797932917971,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":2,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/job/last/cpu/0/0","build":"off","case":"job","cut":"last","how":"cpu","n":0,"shard":"org:off-job-last-cpu-0-0","at":1797932917845,"fails":[],"alarmBefore":null,"answers":[],"s0":"1vc33931wlf","backMs":13,"bootDigest":"1vc33931wlf","alarmFound":1797932918317,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":4,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"off/import/first/heap/0/0","build":"off","case":"import","cut":"first","how":"heap","n":0,"shard":"org:off-import-first-heap-0-0","at":1797932918632,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"2cz76uk4xzl","backMs":3,"bootDigest":"g49432d9db","alarmFound":1797936518648,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","items":0,"found":"half","counted":true,"judged":[],"bootDump":"#schema [[\"index\",\"_ember_ext_outbox_due\",\"CREATE INDEX \\\"_ember_ext_outbox_due\\\" ON \\\"_ember_ext_outbox\\\" (((\\\"sent\\\" > 0) - (\\\"sent\\\" < 0)), \\\"sent_at\\\")\"],[\"index\",\"_ember_ext_outbox_sent\",\"CREATE INDEX \\\"_ember_ext_outbox_sent\\\" ON \\\"_ember_ext_outbox\\\" (\\\"sent\\\", \\\"sent_at\\\")\"],[\"index\",\"_files_deleting\",\"CREATE INDEX \\\"_files_deleting\\\" ON \\\"_files\\\" (\\\"updated_at\\\") WHERE \\\"state\\\" = 'deleting'\"],[\"index\",\"_files_gc_due\",\"CREATE INDEX \\\"_files_gc_due\\\" ON \\\"_files\\\" (\\\"state\\\", \\\"zero_since\\\") WHERE \\\"refcount\\\" = 0 AND \\\"zero_since\\\" IS NOT NULL\"],[\"index\",\"_files_key\",\"CREATE INDEX \\\"_files_key\\\" ON \\\"_files\\\" (\\\"key\\\")\"],[\"index\",\"_files_sha\",\"CREATE INDEX \\\"_files_sha\\\" ON \\\"_files\\\" (\\\"sha256\\\")\"],[\"index\",\"_jobs_dedup\",\"CREATE UNIQUE INDEX _jobs_dedup ON _jobs(dedup_key) WHERE dedup_key IS NOT NULL\"],[\"index\",\"_jobs_due\",\"CREATE INDEX _jobs_due ON _jobs(state, run_at)\"],[\"index\",\"_jobs_job_id\",\"CREATE UNIQUE INDEX _jobs_job_id ON _jobs(job_id)\"],[\"index\",\"notes__by_creation_time\",\"CREATE INDEX \\\"notes__by_creation_time\\\" ON \\\"notes\\\" (\\\"_k_by_creation_time\\\")\"],[\"index\",\"notes__by_tag\",\"CREATE INDEX \\\"notes__by_tag\\\" ON \\\"notes\\\" (\\\"_k_by_tag\\\")\"],[\"index\",\"sqlite_autoindex__ember_indexes_1\",null],[\"index\",\"sqlite_autoindex__ember_meta_1\",null],[\"index\",\"sqlite_autoindex__ember_rt_meta_1\",null],[\"index\",\"sqlite_autoindex__files_1\",null],[\"index\",\"sqlite_autoindex_notes_1\",null],[\"index\",\"wakes__by_at\",\"CREATE INDEX \\\"wakes__by_at\\\" ON \\\"wakes\\\" (\\\"_k_by_at\\\")\"],[\"table\",\"_ember_bookmarks\",\"CREATE TABLE _ember_bookmarks (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, bookmark TEXT NOT NULL, reason TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_changes\",\"CREATE TABLE _ember_changes (\\n  slot INTEGER PRIMARY KEY, version INTEGER NOT NULL, at INTEGER NOT NULL, changes TEXT NOT NULL, dedup TEXT, acks TEXT\\n, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED) STRICT\"],[\"table\",\"_ember_dedup_1\",\"CREATE TABLE _ember_dedup_1 (identity TEXT NOT NULL, client_id TEXT NOT NULL, mid TEXT NOT NULL, at INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY (identity, client_id, mid)) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_ext_outbox\",\"CREATE TABLE \\\"_ember_ext_outbox\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"idx\\\" TEXT NOT NULL, \\\"doc_id\\\" TEXT NOT NULL, \\\"seq\\\" INTEGER NOT NULL, \\\"sent\\\" INTEGER NOT NULL DEFAULT 0, \\\"sent_at\\\" INTEGER NOT NULL DEFAULT 0, \\\"attempts\\\" INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (\\\"tbl\\\", \\\"idx\\\", \\\"doc_id\\\")) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_guard\",\"CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER REFERENCES _ember_never(id) DEFERRABLE INITIALLY DEFERRED)\"],[\"table\",\"_ember_indexes\",\"CREATE TABLE \\\"_ember_indexes\\\" (\\\"tbl\\\" TEXT NOT NULL, \\\"name\\\" TEXT NOT NULL, \\\"kind\\\" TEXT NOT NULL, \\\"cursor\\\" INTEGER NOT NULL, \\\"until\\\" INTEGER NOT NULL, PRIMARY KEY (\\\"tbl\\\", \\\"name\\\")) STRICT\"],[\"table\",\"_ember_meta\",\"CREATE TABLE \\\"_ember_meta\\\" (\\\"key\\\" TEXT PRIMARY KEY, \\\"value\\\" TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_migrations\",\"CREATE TABLE _ember_migrations (\\n  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, from_version TEXT, to_version TEXT NOT NULL,\\n  ok INTEGER NOT NULL, code TEXT, message TEXT\\n) STRICT\"],[\"table\",\"_ember_never\",\"CREATE TABLE _ember_never (id INTEGER PRIMARY KEY)\"],[\"table\",\"_ember_revoked\",\"CREATE TABLE _ember_revoked (k TEXT PRIMARY KEY, at INTEGER NOT NULL, until INTEGER NOT NULL) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_rt_meta\",\"CREATE TABLE _ember_rt_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT\"],[\"table\",\"_ember_sub_ident\",\"CREATE TABLE _ember_sub_ident (\\n  client_id TEXT NOT NULL, qid TEXT NOT NULL, identity TEXT NOT NULL, at INTEGER NOT NULL,\\n  PRIMARY KEY (client_id, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_ember_subs\",\"CREATE TABLE _ember_subs (\\n  sock TEXT NOT NULL, qid TEXT NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  PRIMARY KEY (sock, qid)\\n) STRICT, WITHOUT ROWID\"],[\"table\",\"_files\",\"CREATE TABLE \\\"_files\\\" (\\\"id\\\" TEXT PRIMARY KEY, \\\"sha256\\\" TEXT, \\\"size\\\" INTEGER, \\\"content_type\\\" TEXT, \\\"refcount\\\" INTEGER NOT NULL DEFAULT 0, \\\"state\\\" TEXT NOT NULL, \\\"key\\\" TEXT NOT NULL, \\\"etag\\\" TEXT, \\\"token\\\" TEXT NOT NULL, \\\"multipart\\\" INTEGER NOT NULL DEFAULT 0, \\\"created_at\\\" INTEGER NOT NULL, \\\"updated_at\\\" INTEGER NOT NULL, \\\"zero_since\\\" INTEGER) STRICT\"],[\"table\",\"_jobs\",\"CREATE TABLE _jobs (\\n  id INTEGER PRIMARY KEY, run_at INTEGER NOT NULL, fn TEXT NOT NULL, args TEXT NOT NULL,\\n  kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,\\n  max_attempts INTEGER NOT NULL, last_error TEXT, dedup_key TEXT,\\n  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, job_id TEXT, scheduled_at INTEGER) STRICT\"],[\"table\",\"notes\",\"CREATE TABLE \\\"notes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL UNIQUE, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"n\\\" REAL, \\\"body\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_creation_time\\\" BLOB, \\\"_k_by_tag\\\" BLOB) STRICT\"],[\"table\",\"ran\",\"CREATE TABLE \\\"ran\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"tag\\\" TEXT, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}') STRICT\"],[\"table\",\"wakes\",\"CREATE TABLE \\\"wakes\\\" (\\\"_rowid\\\" INTEGER PRIMARY KEY, \\\"_id\\\" TEXT NOT NULL, \\\"_creationTime\\\" REAL NOT NULL, \\\"at\\\" REAL, \\\"deliveries\\\" REAL, \\\"_json\\\" TEXT NOT NULL DEFAULT '{}', \\\"_k_by_at\\\" BLOB) STRICT\"]]\n_ember_bookmarks [[1,1797932918644,\"00000000-00000000-00000000-<id>\",\"migrate\"]]\n_ember_changes [[1,1,1797932918648,\"[{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE9VQ00RCE4E9TGDKB0W1\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE9VQ00RCE4E9TGDKB0W1\\\",\\\"_creationTime\\\":1797932918647,\\\"tag\\\":\\\"base\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}},{\\\"table\\\":\\\"notes\\\",\\\"id\\\":\\\"notes_01MAEJE9VQ01EB253CDCZ68EAR\\\",\\\"before\\\":null,\\\"after\\\":{\\\"_id\\\":\\\"notes_01MAEJE9VQ01EB253CDCZ68EAR\\\",\\\"_creationTime\\\":1797932918647.001,\\\"tag\\\":\\\"gone\\\",\\\"n\\\":0,\\\"body\\\":\\\"synthetic\\\"}}]\",null,null,null]]\n_ember_dedup_1 []\n_ember_ext_outbox []\n_ember_guard []\n_ember_indexes []\n_ember_meta [[\"manifest\",\"{\\\"version\\\":\\\"<id>\\\",\\\"hash\\\":\\\"<id>\\\",\\\"formatVersion\\\":1,\\\"schemaValidation\\\":true,\\\"tables\\\":{\\\"notes\\\":{\\\"idPrefix\\\":\\\"notes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false},\\\"n\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false},\\\"body\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_tag\\\",\\\"fields\\\":[\\\"tag\\\"]}]},\\\"wakes\\\":{\\\"idPrefix\\\":\\\"wakes\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"at\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"union\\\",\\\"members\\\":[{\\\"kind\\\":\\\"number\\\"},{\\\"kind\\\":\\\"null\\\"}]},\\\"optional\\\":false},\\\"deliveries\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"number\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[{\\\"kind\\\":\\\"db\\\",\\\"name\\\":\\\"by_at\\\",\\\"fields\\\":[\\\"at\\\"]}],\\\"due\\\":[{\\\"index\\\":\\\"by_at\\\",\\\"field\\\":\\\"at\\\",\\\"batch\\\":10,\\\"fn\\\":\\\"bench:wake\\\",\\\"binding\\\":\\\"wakes.by_at#e22748a8\\\"}]},\\\"ran\\\":{\\\"idPrefix\\\":\\\"ran\\\",\\\"document\\\":{\\\"kind\\\":\\\"object\\\",\\\"fields\\\":{\\\"tag\\\":{\\\"shape\\\":{\\\"kind\\\":\\\"string\\\"},\\\"optional\\\":false}}},\\\"indexes\\\":[]}},\\\"shards\\\":{\\\"org\\\":{\\\"key\\\":{\\\"kind\\\":\\\"string\\\"},\\\"locationHint\\\":\\\"enam\\\"}}}\"],[\"version\",\"<id>\"],[\"storage\",\"3\"],[\"classic_tables\",\"[\\\"notes\\\"]\"]]\n_ember_migrations [[1,1797932918642,null,\"<id>\",1,null,null]]\n_ember_never []\n_ember_revoked []\n_ember_rt_meta [[\"rt_schema\",\"5\"],[\"schema_version\",\"<id>\"],[\"due_schema\",\"<id>\"],[\"dedup_gen\",\"1\"],[\"dedup_gen_at\",\"1797932918643\"],[\"epoch\",\"<uuid>\"],[\"shard\",\"org:off-import-first-heap-0-0\"],[\"dir_report_seq\",\"1\"],[\"dir_registered\",\"1797932918646\"],[\"dir_layout\",\"{\\\"layout\\\":\\\"buckets\\\",\\\"n\\\":32,\\\"incarnation\\\":\\\"dev\\\"}\"],[\"dir_gen\",\"0\"],[\"dir_reg_at\",\"1797932918647\"],[\"dir_report_size\",\"151552\"],[\"next_maint\",\"1797936518648\"],[\"due_import_until\",\"1797933818717\"]]\n_ember_sub_ident []\n_ember_subs []\n_files []\n_jobs []\nnotes [[1797932918647000,\"notes_01MAEJE9VQ00RCE4E9TGDKB0W1\",1797932918647,\"base\",0,\"synthetic\",\"{}\",[4,194,122,41,210,114,119,112,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,57,86,81,48,48,82,67,69,52,69,57,84,71,68,75,66,48,87,49,0],[7,98,97,115,101,0,4,194,122,41,210,114,119,112,0,7,110,111,116,101,115,95,48,49,77,65,69,74,69,57,86,81,48,48,82,67,69,52,69,57,84,71,68,75,66,48,87,49,0]]]\nran []\nwakes []"},
+  {"id":"off/import/mid/heap/0/0","build":"off","case":"import","cut":"mid","how":"heap","n":0,"shard":"org:off-import-mid-heap-0-0","at":1797932918726,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"hspeengpsb","backMs":3,"bootDigest":"2ecp0ajbj2l","alarmFound":1797936518732,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"half","counted":true,"judged":[]},
+  {"id":"off/import/last/heap/0/0","build":"off","case":"import","cut":"last","how":"heap","n":0,"shard":"org:off-import-last-heap-0-0","at":1797932918804,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"209237o0yz9","backMs":3,"bootDigest":"1woppzeusuj","alarmFound":1797936518811,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"half","counted":true,"judged":[]},
+  {"id":"off/import/last/cpu/0/0","build":"off","case":"import","cut":"last","how":"cpu","n":0,"shard":"org:off-import-last-cpu-0-0","at":1797932918878,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"jalpc11zju","backMs":3,"bootDigest":"jalpc11zju","alarmFound":1797936518886,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/job/last/heap/0/0","build":"on","case":"job","cut":"last","how":"heap","n":0,"shard":"org:on-job-last-heap-0-0","at":1797932918284,"fails":[],"alarmBefore":null,"answers":[],"s0":"ovl9rjecju","backMs":7,"bootDigest":"ovl9rjecju","alarmFound":1797932918749,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":4,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/job/after/heap/0/0","build":"on","case":"job","cut":"after","how":"heap","n":0,"shard":"org:on-job-after-heap-0-0","at":1797932919058,"fails":[],"alarmBefore":null,"answers":[],"s0":"1fzv42fz0i4","backMs":9,"bootDigest":"rrmgnk78ql","alarmFound":1797932919531,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/job/last/cpu/0/0","build":"on","case":"job","cut":"last","how":"cpu","n":0,"shard":"org:on-job-last-cpu-0-0","at":1797932919842,"fails":[],"alarmBefore":null,"answers":[],"s0":"2a7jugoknc2","backMs":10,"bootDigest":"2a7jugoknc2","alarmFound":1797932920311,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":4,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/import/first/heap/0/0","build":"on","case":"import","cut":"first","how":"heap","n":0,"shard":"org:on-import-first-heap-0-0","at":1797932920624,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"1mye7ecc7l1","backMs":3,"bootDigest":"1mye7ecc7l1","alarmFound":1797936520640,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/import/mid/heap/0/0","build":"on","case":"import","cut":"mid","how":"heap","n":0,"shard":"org:on-import-mid-heap-0-0","at":1797932920717,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"1m7kbfz2yv7","backMs":3,"bootDigest":"1m7kbfz2yv7","alarmFound":1797936520724,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/import/last/heap/0/0","build":"on","case":"import","cut":"last","how":"heap","n":0,"shard":"org:on-import-last-heap-0-0","at":1797932920793,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"286ngccca9t","backMs":3,"bootDigest":"286ngccca9t","alarmFound":1797936520799,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/import/after/heap/0/0","build":"on","case":"import","cut":"after","how":"heap","n":0,"shard":"org:on-import-after-heap-0-0","at":1797932920868,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"tvncii14ll","backMs":4,"bootDigest":"1seqm054cmn","alarmFound":1797936520875,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":0,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/import/last/cpu/0/0","build":"on","case":"import","cut":"last","how":"cpu","n":0,"shard":"org:on-import-last-cpu-0-0","at":1797932920941,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"1w6naa0zrey","backMs":2,"bootDigest":"1w6naa0zrey","alarmFound":1797936520946,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/action/last/heap/0/0","build":"on","case":"action","cut":"last","how":"heap","n":0,"shard":"org:on-action-last-heap-0-0","at":1797932921010,"fails":[],"alarmBefore":null,"answers":[{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"Error","message":"the shard was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; the call may have run if it had finished before"}}}],"s0":"1ri67g4fgff","backMs":2,"bootDigest":"1ri67g4fgff","alarmFound":1797936521014,"guardOpen":false,"outcome":"stand-in","error":"","write":4,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/client/last/heap/0/0","build":"on","case":"client","cut":"last","how":"heap","n":0,"shard":"org:on-client-last-heap-0-0","at":1797932921078,"fails":[],"alarmBefore":null,"answers":[],"s0":"aao56mj9bh","backMs":310,"bootDigest":"aao56mj9bh","alarmFound":1797936521084,"guardOpen":false,"client":{"settled":"resolved","committed":1},"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/commit/first/buffer/1/0","build":"on","case":"commit","cut":"first","how":"buffer","n":1,"shard":"org:on-commit-first-buffer-1-0","at":1797932922779,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-first-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"oj66cod6a0","backMs":4,"bootDigest":"oj66cod6a0","alarmFound":1797936522793,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/commit/mid/buffer/1/0","build":"on","case":"commit","cut":"mid","how":"buffer","n":1,"shard":"org:on-commit-mid-buffer-1-0","at":1797932922866,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-mid-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1o88am1650w","backMs":3,"bootDigest":"1o88am1650w","alarmFound":1797936522876,"guardOpen":false,"outcome":"stand-in","error":"","write":3,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/commit/last/buffer/1/0","build":"on","case":"commit","cut":"last","how":"buffer","n":1,"shard":"org:on-commit-last-buffer-1-0","at":1797932922945,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-last-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1ln3be6a29y","backMs":4,"bootDigest":"1ln3be6a29y","alarmFound":1797936522954,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/commit/after/buffer/1/0","build":"on","case":"commit","cut":"after","how":"buffer","n":1,"shard":"org:on-commit-after-buffer-1-0","at":1797932923024,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-commit-after-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"3g15el7dw0","backMs":3,"bootDigest":"2ehcxmott6y","alarmFound":1797933523097,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/nested/first/buffer/1/0","build":"on","case":"nested","cut":"first","how":"buffer","n":1,"shard":"org:on-nested-first-buffer-1-0","at":1797932923105,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-first-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"uns2mhe3q4","backMs":4,"bootDigest":"uns2mhe3q4","alarmFound":1797936523111,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nested/mid/buffer/1/0","build":"on","case":"nested","cut":"mid","how":"buffer","n":1,"shard":"org:on-nested-mid-buffer-1-0","at":1797932923177,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-mid-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1ge2yhfkemb","backMs":3,"bootDigest":"1ge2yhfkemb","alarmFound":1797936523183,"guardOpen":false,"outcome":"stand-in","error":"","write":3,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nested/last/buffer/1/0","build":"on","case":"nested","cut":"last","how":"buffer","n":1,"shard":"org:on-nested-last-buffer-1-0","at":1797932923249,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-last-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"zt5rmysvjf","backMs":4,"bootDigest":"zt5rmysvjf","alarmFound":1797936523256,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nested/after/buffer/1/0","build":"on","case":"nested","cut":"after","how":"buffer","n":1,"shard":"org:on-nested-after-buffer-1-0","at":1797932923325,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nested-after-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1srftxeostc","backMs":4,"bootDigest":"tj39tvj01w","alarmFound":1797933523394,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/grouped/first/buffer/1/0","build":"on","case":"grouped","cut":"first","how":"buffer","n":1,"shard":"org:on-grouped-first-buffer-1-0","at":1797932923402,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-first-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"z3npvkbnux","backMs":4,"bootDigest":"z3npvkbnux","alarmFound":1797936523410,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":2,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/grouped/mid/buffer/1/0","build":"on","case":"grouped","cut":"mid","how":"buffer","n":1,"shard":"org:on-grouped-mid-buffer-1-0","at":1797932923573,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-mid-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"24bcr4wi39x","backMs":6,"bootDigest":"24bcr4wi39x","alarmFound":1797936523581,"guardOpen":false,"outcome":"stand-in","error":"","write":5,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":3,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/grouped/last/buffer/1/0","build":"on","case":"grouped","cut":"last","how":"buffer","n":1,"shard":"org:on-grouped-last-buffer-1-0","at":1797932923744,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}},{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-grouped-last-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"s5akyiucwi","backMs":3,"bootDigest":"s5akyiucwi","alarmFound":1797936523750,"guardOpen":false,"outcome":"stand-in","error":"","write":9,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":4,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/grouped/after/buffer/1/0","build":"on","case":"grouped","cut":"after","how":"buffer","n":1,"shard":"org:on-grouped-after-buffer-1-0","at":1797932923894,"fails":[],"alarmBefore":null,"answers":[{"status":200,"retryAfter":null,"body":{"ok":true,"value":-645128448,"version":1}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}},{"status":400,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"r24: the local stand-in for a kill"}}}],"s0":"1zlp0smpgw3","backMs":3,"bootDigest":"17qooeztabn","alarmFound":1797936523900,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":4,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/nochange/first/buffer/1/0","build":"on","case":"nochange","cut":"first","how":"buffer","n":1,"shard":"org:on-nochange-first-buffer-1-0","at":1797932924043,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-first-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1pmt6bteufn","backMs":3,"bootDigest":"1pmt6bteufn","alarmFound":1797936524049,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nochange/last/buffer/1/0","build":"on","case":"nochange","cut":"last","how":"buffer","n":1,"shard":"org:on-nochange-last-buffer-1-0","at":1797932924115,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-last-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"q1emtem4lx","backMs":3,"bootDigest":"q1emtem4lx","alarmFound":1797936524120,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO _jobs(run_at, fn, args, kind, max_attempts, dedup_key, created_at, updated_at,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nochange/end/buffer/1/0","build":"on","case":"nochange","cut":"end","how":"buffer","n":1,"shard":"org:on-nochange-end-buffer-1-0","at":1797932924184,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-end-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"m94n0bq0h9","backMs":3,"bootDigest":"m94n0bq0h9","alarmFound":1797936524189,"guardOpen":false,"outcome":"stand-in","error":"","write":"end","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/nochange/after/buffer/1/0","build":"on","case":"nochange","cut":"after","how":"buffer","n":1,"shard":"org:on-nochange-after-buffer-1-0","at":1797932924253,"fails":[],"alarmBefore":null,"answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:on-nochange-after-buffer-1-0 was reset before a transaction finished, possibly by its memory limit: nothing of that transaction was saved; this mutation may have run if it had finished before: retry"}}}],"s0":"1lh5xlkjjh","backMs":2,"bootDigest":"1cijmhjtwcz","alarmFound":1797933524317,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/due/first/buffer/1/0","build":"on","case":"due","cut":"first","how":"buffer","n":1,"shard":"org:on-due-first-buffer-1-0","at":1797932924321,"fails":[],"alarmBefore":null,"answers":[],"s0":"2frwuujcdht","backMs":4,"bootDigest":"2dhzu9e8inz","alarmFound":1797932926787,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":1,"next":"UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/due/mid/buffer/1/0","build":"on","case":"due","cut":"mid","how":"buffer","n":1,"shard":"org:on-due-mid-buffer-1-0","at":1797932925090,"fails":[],"alarmBefore":null,"answers":[],"s0":"1o3ie80pr71","backMs":3,"bootDigest":"1ykdd92qu43","alarmFound":1797932927561,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":3,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/due/last/buffer/1/0","build":"on","case":"due","cut":"last","how":"buffer","n":1,"shard":"org:on-due-last-buffer-1-0","at":1797932925862,"fails":[],"alarmBefore":null,"answers":[],"s0":"1pmialjylgd","backMs":8,"bootDigest":"u9vwhuzq5f","alarmFound":1797932928332,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":5,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/due/after/buffer/1/0","build":"on","case":"due","cut":"after","how":"buffer","n":1,"shard":"org:on-due-after-buffer-1-0","at":1797932926635,"fails":[],"alarmBefore":null,"answers":[],"s0":"5m4a432870","backMs":13,"bootDigest":"1ia7wq8ee8t","alarmFound":1797932929112,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/job/first/buffer/1/0","build":"on","case":"job","cut":"first","how":"buffer","n":1,"shard":"org:on-job-first-buffer-1-0","at":1797932927421,"fails":[],"alarmBefore":null,"answers":[],"s0":"ak8rp5ozvl","backMs":6,"bootDigest":"ak8rp5ozvl","alarmFound":1797932927888,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/job/mid/buffer/1/0","build":"on","case":"job","cut":"mid","how":"buffer","n":1,"shard":"org:on-job-mid-buffer-1-0","at":1797932928196,"fails":[],"alarmBefore":null,"answers":[],"s0":"1oj5u68q82e","backMs":6,"bootDigest":"1oj5u68q82e","alarmFound":1797932928664,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":2,"next":"UPDATE \"notes\" SET \"n\" = ? WHERE \"_rowid\" = ?","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/job/last/buffer/1/0","build":"on","case":"job","cut":"last","how":"buffer","n":1,"shard":"org:on-job-last-buffer-1-0","at":1797932928972,"fails":[],"alarmBefore":null,"answers":[],"s0":"efqesdadbb","backMs":10,"bootDigest":"efqesdadbb","alarmFound":1797932929445,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":4,"next":"INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,","items":1,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/job/after/buffer/1/0","build":"on","case":"job","cut":"after","how":"buffer","n":1,"shard":"org:on-job-after-buffer-1-0","at":1797932929757,"fails":[],"alarmBefore":null,"answers":[],"s0":"1c23n56ducu","backMs":11,"bootDigest":"1pvn1s5n5ic","alarmFound":1797932930224,"guardOpen":false,"final":"once","outcome":"stand-in","error":"","write":"after","items":1,"found":"whole","counted":true,"judged":[]},
+  {"id":"on/import/first/buffer/1/0","build":"on","case":"import","cut":"first","how":"buffer","n":1,"shard":"org:on-import-first-buffer-1-0","at":1797932930537,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"1b87ad9w9kq","backMs":4,"bootDigest":"1b87ad9w9kq","alarmFound":1797936530548,"guardOpen":false,"outcome":"stand-in","error":"","write":1,"next":"INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/import/mid/buffer/1/0","build":"on","case":"import","cut":"mid","how":"buffer","n":1,"shard":"org:on-import-mid-buffer-1-0","at":1797932930624,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"2yfzli33wi","backMs":3,"bootDigest":"2yfzli33wi","alarmFound":1797936530631,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/import/last/buffer/1/0","build":"on","case":"import","cut":"last","how":"buffer","n":1,"shard":"org:on-import-last-buffer-1-0","at":1797932930701,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"14gtjm5ig9i","backMs":4,"bootDigest":"14gtjm5ig9i","alarmFound":1797936530709,"guardOpen":false,"outcome":"stand-in","error":"","write":2,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"on/import/after/buffer/1/0","build":"on","case":"import","cut":"after","how":"buffer","n":1,"shard":"org:on-import-after-buffer-1-0","at":1797932930778,"fails":[],"alarmBefore":null,"answers":[{"status":500,"retryAfter":null,"body":{"ok":false,"error":{"code":"internal","message":"internal error"}}}],"s0":"23xuaypym2w","backMs":7,"bootDigest":"rk840bof5y","alarmFound":1797936530784,"guardOpen":false,"outcome":"stand-in","error":"","write":"after","items":0,"found":"whole","counted":true,"judged":[]},
+  {"id":"org:mig-heap-1-1797932955021-0first-on","build":"on","case":"migration","cut":"first","how":"heap","n":0,"shard":"org:mig-heap-1-1797932955021-0first-on","at":1797932942496,"fails":[],"s0":"tskyfkno4p","answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:mig-heap-1-1797932955021-0first-on could not be reached: retry"}}}],"bootDigest":"tskyfkno4p","guardOpen":false,"alarmFound":1797936539164,"final":"migrated","outcome":"stand-in","error":"","write":1,"next":"CREATE TABLE IF NOT EXISTS \"_ember_indexes\" (\"tbl\" TEXT NOT NULL, \"name\" TEXT NOT NULL, \"k","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"org:mig-heap-10-1797932955021-0mid-on","build":"on","case":"migration","cut":"mid","how":"heap","n":0,"shard":"org:mig-heap-10-1797932955021-0mid-on","at":1797932942624,"fails":[],"s0":"1096wlxnm4g","answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:mig-heap-10-1797932955021-0mid-on could not be reached: retry"}}}],"bootDigest":"1096wlxnm4g","guardOpen":false,"alarmFound":1797936539234,"final":"migrated","outcome":"stand-in","error":"","write":10,"next":"CREATE INDEX \"later__by_x\" ON \"later\" (\"_k_by_x\")","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"org:mig-heap-20-1797932955021-0last-on","build":"on","case":"migration","cut":"last","how":"heap","n":0,"shard":"org:mig-heap-20-1797932955021-0last-on","at":1797932942738,"fails":[],"s0":"20xf0yzcys9","answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:mig-heap-20-1797932955021-0last-on could not be reached: retry"}}}],"bootDigest":"20xf0yzcys9","guardOpen":false,"alarmFound":1797936539305,"final":"migrated","outcome":"stand-in","error":"","write":20,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"org:mig-cpu-20-1797932955021-0last-on","build":"on","case":"migration","cut":"last","how":"cpu","n":0,"shard":"org:mig-cpu-20-1797932955021-0last-on","at":1797932942859,"fails":[],"s0":"1ii6ktofr7p","answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:mig-cpu-20-1797932955021-0last-on could not be reached: retry"}}}],"bootDigest":"1ii6ktofr7p","guardOpen":false,"alarmFound":1797936539376,"final":"migrated","outcome":"stand-in","error":"","write":20,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"org:mig-heap-1-1797932955021-0first-off","build":"off","case":"migration","cut":"first","how":"heap","n":0,"shard":"org:mig-heap-1-1797932955021-0first-off","at":1797932942497,"fails":[],"s0":"1kdnbmrxpji","answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:mig-heap-1-1797932955021-0first-off could not be reached: retry"}}}],"bootDigest":"1kdnbmrxpji","guardOpen":false,"alarmFound":1797936539448,"final":"migrated","outcome":"stand-in","error":"","write":1,"next":"CREATE TABLE IF NOT EXISTS \"_ember_indexes\" (\"tbl\" TEXT NOT NULL, \"name\" TEXT NOT NULL, \"k","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"org:mig-heap-10-1797932955021-0mid-off","build":"off","case":"migration","cut":"mid","how":"heap","n":0,"shard":"org:mig-heap-10-1797932955021-0mid-off","at":1797932942624,"fails":[],"s0":"1sgr5fducqb","answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:mig-heap-10-1797932955021-0mid-off could not be reached: retry"}}}],"bootDigest":"1sgr5fducqb","guardOpen":false,"alarmFound":1797936539519,"final":"migrated","outcome":"stand-in","error":"","write":10,"next":"CREATE INDEX \"later__by_x\" ON \"later\" (\"_k_by_x\")","items":0,"found":"absent","counted":true,"judged":[]},
+  {"id":"org:mig-heap-20-1797932955021-0last-off","build":"off","case":"migration","cut":"last","how":"heap","n":0,"shard":"org:mig-heap-20-1797932955021-0last-off","at":1797932942739,"fails":[],"s0":"ozbgaoe1hq","answers":[{"status":503,"retryAfter":"1","body":{"ok":false,"error":{"code":"unavailable","message":"org:mig-heap-20-1797932955021-0last-off could not be reached: retry"}}}],"bootDigest":"ozbgaoe1hq","guardOpen":false,"alarmFound":1797936539588,"final":"migrated","outcome":"stand-in","error":"","write":20,"next":"INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v","items":0,"found":"absent","counted":true,"judged":[]}
+ ]
+}

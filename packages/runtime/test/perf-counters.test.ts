@@ -75,12 +75,13 @@ describe("performance counters (regression guard)", () => {
       row("mutation: rows written", (["select", "insert", "update", "delete", "other"] as const).reduce((a, k) => a + per(k, 2), 0));
       row("mutation: transactions", (after.transactions - before.transactions) / N);
       expect(statements).toBeGreaterThan(0);
-      // Measured: 2.15 statements (the commit's row + its ring slot; a dedup lookup now and then), 3.6 rows read,
-      // 2 rows written, 1 transaction (the items and the commit's ring row; PR 3b: no savepoint while no item fails,
-      // there were 3 before).
-      expect(statements).toBeLessThanOrEqual(2.5);
-      expect((["select", "insert", "update", "delete", "other"] as const).reduce((a, k) => a + per(k, 1), 0)).toBeLessThanOrEqual(4);
-      expect(per("insert", 2) + per("update", 2) + per("delete", 2) + per("other", 2) + per("select", 2)).toBeLessThanOrEqual(2);
+      // Measured: 3.175 statements (the commit's row + its ring slot; a dedup lookup now and then; the transaction guard's
+      // opening, which the ring slot closes, turn-guard.ts, #493: 2.175 without it), 3 rows written (1 the guard's), 1
+      // transaction (the items and the commit's ring row; PR 3b: no savepoint while no item fails, there were 3 before).
+      expect(statements).toBeCloseTo(3.175, 5);
+      // Rows read: 6.95 until the arm's queries stopped reading rows where no job and no collectable file is (#493).
+      expect((["select", "insert", "update", "delete", "other"] as const).reduce((a, k) => a + per(k, 1), 0)).toBeCloseTo(5.2, 5); // 3.35 are the guard's
+      expect(per("insert", 2) + per("update", 2) + per("delete", 2) + per("other", 2) + per("select", 2)).toBe(3);
       expect((after.transactions - before.transactions) / N).toBeLessThanOrEqual(1);
       w.c.close();
     }
@@ -184,7 +185,8 @@ describe("performance counters (regression guard)", () => {
       // snapshots the counters before its own reads): one _ember_rt_meta read, one sqlite_master + one _ember_meta
       // read for the schema, the change log head, dedup, subscriptions, the query. Before: 47 counted the same way
       // as the first version of this test (with inspect's own ~7 reads, without the raw per-key meta probes).
-      expect(statements).toBeLessThanOrEqual(10);
+      // Measured since: 11, two of them the transaction guard's check at every boot (turn-guard.ts, #493).
+      expect(statements).toBe(11);
     }
 
     const text = table.map(([k, v]) => `| ${k} | ${v} |`).join("\n");

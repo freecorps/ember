@@ -62,7 +62,7 @@ const GRANTS = [
 const COMPONENT = ["DIRECTORY_SHARD_KIND", "E2EE_COMPONENT_LIMITS", "E2EE_MIN_RESET_DELAY_MS", "E2ee", "MIGRATION_MAX_HEAD_GAP", "MIGRATION_MAX_PASSES", "MIGRATION_MAX_PENDING", "directoryShard", "e2eeComponent", "e2eeComponentErrors", "e2eeDashboardSpec", "e2eeMigrationsDashboard", "e2eeMigrationsTab", "functions", "vDirectoryMode"];
 const AUTH = ["DEFAULT_ADMIN_ROLES", "E2eeKeyring", "betterAuthOrgId", "betterAuthRole", "clearKeysOnIdentityChange", "e2eeAuthTriggers", "hasRole", "rolesOf"];
 const KT = [
-  "KT_GOSSIP_CHANNEL", "KT_SPLIT_VIEW_REASONS", "KT_SUPERSEDED_REASONS", "KT_UNAUTHENTICATED_REASONS", "KT_WITNESS_REASONS", "MAX_LOG_ID_BYTES", "SMT_DEPTH", "SMT_EMPTY",
+  "KT_GOSSIP_CHANNEL", "KT_SPLIT_VIEW_REASONS", "KT_SUPERSEDED_REASONS", "KT_UNAUTHENTICATED_REASONS", "KT_WITNESS_REASONS", "KT_WITNESS_STORAGE_REASONS", "MAX_LOG_ID_BYTES", "SMT_DEPTH", "SMT_EMPTY",
   "assertWitnessForMode", "compareGossip", "decodeGossip", "decodeSmtProof", "directoryLogId", "encodeGossip", "encodeMapEntry", "encodeSmtProof", "httpWitness", "isLogId",
   "isMapEntry", "isSignedSth", "issueIdpAssertion", "ktCovers", "ktLeafData", "ktLeafHash", "ktPinFromJSON", "ktPinToJSON", "logNamespace", "mapEntryHash", "mapKey",
   "merkleEmptyRoot", "merkleLeafHash", "merkleNodeHash", "orgLogId", "sameSth", "smtRootAfter", "verifyIdpAssertion", "verifyMerkleConsistency", "verifyMerkleInclusion",

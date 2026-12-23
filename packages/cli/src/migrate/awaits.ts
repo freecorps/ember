@@ -61,7 +61,14 @@ export class Awaits {
     const ps = promiseStatic(x);
     if (ps) return ps === "all" || ps === "reject" || (ps === "resolve" && (!x.arguments[0] || this.plain(x.arguments[0], seen))); // (the elements of an `all` are asked there)
     if (a.refusesInActions(x)) return true; // (checked by itself)
+    if (a.auth?.converted.has(x)) return true; // (authCompat.ts gives a value, or fails)
     if (a.isSyncCtxCall(x)) return this.isOwn(x);
+    if (a.auth?.classify(x)?.k === "sync") {
+      // `authComponent.getAuthUser(ctx)`: the generated one gives a Promise where the ctx is an action's.
+      const ctx = x.arguments[0] && skipOuter(x.arguments[0]);
+      const of = ctx && ts.isIdentifier(ctx) ? a.symbolOf(ctx) : undefined;
+      return !!of && this.own.has(of);
+    }
     if (a.subtleMethod(x)) return true;
     const callee = skipOuter(x.expression);
     if (isSettle(x)) {

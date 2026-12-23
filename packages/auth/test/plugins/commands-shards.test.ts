@@ -26,9 +26,19 @@ const on = (k: number, q: string, ...args: SqlStorageValue[]) => sqlOn(authShard
 const others = (k: number) => Array.from({ length: N }, (_, i) => i).filter((i) => i !== k);
 const by = (field: string, value: unknown) => [{ field, value }];
 
-/** The shards take the app shard's commands for this file. */
-beforeAll(() => sendCommandsTo(SHARD, shardsCommands));
-afterAll(() => sendCommandsTo(SHARD));
+/**
+ * The shards take the app shard's commands for this file, under the timeout that ships: these tests check which calls are
+ * made, and a slow machine's answer past `worker.ts`'s 400 ms is a call made again (`commands.test.ts` tests that one).
+ */
+const { timeoutMs } = COMMANDS;
+beforeAll(() => {
+  COMMANDS.timeoutMs = 10_000;
+  return sendCommandsTo(SHARD, shardsCommands);
+});
+afterAll(() => {
+  COMMANDS.timeoutMs = timeoutMs;
+  return sendCommandsTo(SHARD);
+});
 afterEach(() => {
   commandGate.on = undefined;
   cmdHooks.on = undefined;

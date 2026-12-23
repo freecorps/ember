@@ -88,8 +88,9 @@ async function head(): Promise<Head> {
   return JSON.parse(await o!.text()) as Head;
 }
 const counters = () => runInDurableObject(gm(), (i: Shard) => {
-  const d = (i as unknown as { driver: { rowsRead: number; rowsWritten: number } }).driver;
-  return { read: d.rowsRead, written: d.rowsWritten };
+  // What is billed: the transaction guard's rows (turn-guard.ts) too.
+  const { guardRows: g, ...d } = (i as unknown as { driver: { rowsRead: number; rowsWritten: number; guardRows: { rowsRead: number; rowsWritten: number } } }).driver;
+  return { read: d.rowsRead + g.rowsRead, written: d.rowsWritten + g.rowsWritten };
 });
 /**
  * Waits until the publisher has published everything (the log is collected only up to a published head) and is idle
@@ -203,7 +204,9 @@ describe("global:main publishes under the test flag", () => {
     expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets")).toEqual([{ n: 0 }]);
     const at50 = await perWrite("fifty");
     expect(at50).toBe(at5);
-    expect(at5).toBe(12); // E1, exact (replicated-snapshots.md Appendix E): a change here changes the per-write cost
+    // E1, exact (replicated-snapshots.md Appendix E): a change here changes the per-write cost. 12 of the write and its
+    // publication, and the transaction guard's (turn-guard.ts, #493): 1 in the write's commit, 2 in each of the 3 other transactions.
+    expect(at5).toBe(12 + 1 + 3 * 2);
     // E1's numbers (the PR body): rows written per write in global:main, and push RPCs, at 5 and 50 targets.
     console.log(`C1/E1: global:main rows written per write: ${at5} at 5 targets, ${at50} at 50; push RPCs: ${replicasTest.pushRpcs}`);
     // The push drain never ran: no target was delivered anything, and there is no target row to deliver to.
@@ -379,7 +382,32 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(40); // level 40: `due`, `due/parked`, `due/retry` (#247)
+    expect(caps.level).toBe(41); // level 41: `partial-write/accept` (#493)
     expect(caps.features).toContain("replicas/publish");
   });
+});
+
+it("a half-saved transaction of global:main accepted by an operator starts a new lineage, so every target reloads (#493)", async () => {
+  expect((await write("t:putRate", { base: "EUR" })).ok).toBe(true);
+  await settled();
+  const before = await head();
+  await runInDurableObject(gm(), async (_i: Shard, s) => {
+    // A row the log never told anyone about, and the mark of the transaction it came from.
+    s.storage.sql.exec("DELETE FROM rates");
+    // One of the publisher's tables, which are made together.
+    s.storage.sql.exec("DROP TABLE _ember_rep_objects");
+    s.storage.sql.exec("INSERT INTO _ember_guard(one, open) VALUES (1, 1) ON CONFLICT(one) DO UPDATE SET open = 1");
+    s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
+    await s.storage.sync();
+  });
+  await evictDurableObject(gm());
+  expect((await gm().status("global:main")).migrationError).toMatchObject({ code: "PartialWrite" });
+  expect(await gm().acceptPartialWrite("global:main", "ada")).toMatchObject({ ok: true });
+  await gm().restoreAbort().catch(() => undefined);
+  source = env.SHARD.get(gm().id); // the abort breaks the stub that saw it
+  await expect.poll(() => gm().status("global:main").then((s) => s.migrationError, () => "restarting")).toBeNull();
+  await settled();
+  const after = await head();
+  expect(after.tl[0]).toBeGreaterThan(before.tl[0]);
+  expect(Object.values(after.groups).map((g) => g.snap.rows)).toEqual([0]);
 });

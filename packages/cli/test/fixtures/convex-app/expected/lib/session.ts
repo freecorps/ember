@@ -42,6 +42,7 @@ export function tokenHash(token: string): string {
 export function signBody(secret: string, body: string): string {
   const enc = new TextEncoder();
   const key = enc.encode(secret);
+  if (!key.length) throw new DOMException("Zero-length key is not supported", "DataError");
   const mac = hmacSha256(key, enc.encode(body));
   return syncValue(btoa(String.fromCharCode(...new Uint8Array(mac))));
 }

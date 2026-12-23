@@ -247,6 +247,11 @@ export function dirSample(sql: SqlLike, limit: number): Array<{ kind: string; ke
   return sql.exec(`SELECT "kind", "key", "home", "req", "owner" FROM "${DIR}" WHERE "state" = 2 ORDER BY random() LIMIT ?`, limit).toArray() as Array<{ kind: string; key: string; home: number; req: string; owner: string | null }>;
 }
 
+/** Whether `pruneDirectory` would delete anything: asked first, so an alarm with nothing to prune writes nothing. */
+export function directoryPruneDue(sql: SqlLike, now: number): boolean {
+  return sql.exec(`SELECT 1 FROM "${SEEN}" WHERE "at" <= ?1 UNION ALL SELECT 1 FROM "${GRANTS}" WHERE "at" <= ?1 LIMIT 1`, now - TOMBSTONE_MS).toArray().length > 0;
+}
+
 /** Drops tombstones and grants past their retention (bounded). Grants: no request outlives 10 minutes. */
 export function pruneDirectory(sql: SqlLike, now: number): void {
   sql.exec(`DELETE FROM "${SEEN}" WHERE ("kind", "key", "req") IN (SELECT "kind", "key", "req" FROM "${SEEN}" WHERE "at" <= ? LIMIT 500)`, now - TOMBSTONE_MS);

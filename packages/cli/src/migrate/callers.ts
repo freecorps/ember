@@ -46,6 +46,7 @@ export class Callers {
     this.references = a.references;
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(sf));
     for (const sf of app) this.register(sf, guarded);
+    for (const [fn, call] of a.auth?.triggerCalls ?? []) this.registered.set(fn, new Set([call]));
     this.records = new Records(a, this.references, (call, i, path) => this.runs(call, i, path));
     const visit = (n: ts.Node): void => {
       if (isFnNode(n)) this.units.add(this.unitOf(n) ?? n);

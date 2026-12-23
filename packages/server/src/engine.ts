@@ -7,7 +7,7 @@ import { AggregateMaintainer, aggregateDoc, aggregateReader, aggregatesOf, aggre
 import { q, type SqlDriver, type SqlRow, type SqlValue } from "./driver.ts";
 import { writeShapeOf } from "./variants.ts";
 import { CLASSIC_STORAGE, dbIndexesOf, docKey, indexFields, indexKey, legacyIdIndex, readSetFields, readSetSparse, selectById, storageOfSql, type CompactFormat, type TableStorage } from "./ddl.ts";
-import { STORAGE_FORMAT_CONVERTED, STORAGE_FORMAT_SUPPORTED, storageConverted } from "./storage.ts";
+import { STORAGE_FORMAT_CONVERTED, storageConverted, storageAhead, storageTooNew } from "./storage.ts";
 import { EmberError, errorInfo, type WireError } from "./errors.ts";
 import { collectFiles, FILES_DDL, FileStore, shapeHasFiles, type FileStoreOptions, type StorageReader, type StorageWriter } from "./files.ts";
 import { passes } from "./filter.ts";
@@ -20,6 +20,7 @@ import {
   getFunctionName,
   type AnyFunctionReference,
   type AnyRegisteredFunction,
+  type DatabaseReader,
   type FunctionType,
   type InsertOptions,
   type PrivateSqlCtx,
@@ -48,13 +49,14 @@ import {
   type PlanOptions,
 } from "./migrate.ts";
 import { QueryImpl, rowBytes, sqlPluginQuery, sqlScan, sqlValueBytes, type QueryEnv, type QueryProfile, type TableRuntime } from "./query.ts";
-import type { PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
+import type { AnyDataModel, PrivateSql, SchemaDefinition, SchemaManifest } from "./schema.ts";
 import { makeSqlReader, SqlCache } from "./sqlQuery.ts";
 import { pushFilter, type PushedFilter } from "./pushdown.ts";
-import type { AuthCtx, Doc, FilterExpr, Job, ReadSet, RowChange } from "./types.ts";
+import type { AuthCtx, Doc, FilterExpr, Identity, Job, ReadSet, RowChange } from "./types.ts";
 import { checkAccess, resolveReference, scopesOf, type ComponentScopes, type Scope } from "./components.ts";
 import { deterministicSection } from "./env.ts";
-import { resolveTriggers, type Change, type TriggersDefinition } from "./triggers.ts";
+import { resolveTriggers, skipsNested, type Change, type TriggersDefinition } from "./triggers.ts";
+import { NO_TXN, TxnFrame, type TxnState, type TxnStateSlot } from "./txn.ts";
 import {
   JOBS_TABLE,
   LIST_SCHEDULED_DEFAULT,
@@ -65,11 +67,14 @@ import {
   type ScheduledReader,
   type SchedulerReader,
 } from "./scheduled.ts";
-import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_INSERT, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
+import { isReplicaApplier, readReplicaStatus, receivesReplicated, REPLICA_ID_INDEX, REPLICA_INSERT, REPLICA_SQL, REPLICATED_SOURCE, shardKindOf, type ReplicaStatus } from "./replica.ts";
 import { idMicros } from "./ids.ts";
 
 import { checkLimits, DEFAULT_LIMITS, newUsage, readBytes, transactionMetrics, wroteDocument, type Limits, type QueryMeta, type Usage } from "./limits.ts";
 import { AUTH_COMMAND_INSERT_SQL, AUTH_COMMAND_PENDING_SQL, AUTH_COMMANDS_DDL, authCommandContent, authCommandsCtx, unavailableAuthCommands, type AuthCommands, type PreparedAuthCommand } from "./auth-commands.ts";
+
+/** The copied table `ctx.auth.user()` reads. */
+const AUTH_USER_TABLE = "auth:user";
 
 export interface CreateEngineOptions {
   schema: SchemaDefinition<any, any>;
@@ -141,7 +146,13 @@ export type QueryResult = { value: unknown; readSet: ReadSet; usage?: Usage };
  * `files`: the mutation read or wrote `_files` (uploads, refcounts): the runtime re-arms the file GC alarm only then.
  * Absent (an engine that does not say) means "maybe".
  */
-export type MutationBatchOptions = { savepointEach?: boolean; afterEach?: (result: MutationBatchResult, index: number) => void };
+/**
+ * `maxBytes`: no further item starts once the items that ran have used this many bytes together (`Usage.bytesRead` +
+ * `bytesWritten` + `scheduledFunctionArgsBytes`, failed ones included). At least one runs; the results are then those of the first
+ * items only, and the rest did not run: the caller's to run again.
+ */
+export type MutationBatchLimit = { maxBytes?: number };
+export type MutationBatchOptions = MutationBatchLimit & { savepointEach?: boolean; afterEach?: (result: MutationBatchResult, index: number) => void };
 /**
  * `authCommands`: how many `ctx.authCommands` calls the mutation made (#235; absent when none). Their rows are already
  * in `_ember_auth_commands`, written in its transaction: the runtime arms its alarm to send them.
@@ -316,6 +327,15 @@ const gated = (fn: AnyRegisteredFunction): boolean => fn.type === "query" && (!!
 type Tx = { exec(sql: string, ...params: SqlValue[]): SqlRow[] };
 type TxState = ReturnType<EngineImpl["tx"]>;
 
+/**
+ * Refuses a call through the ctx of a function that ended (`TxState.ended`): code after an `await`, or in a timer. Its
+ * transaction is over, so a write would be stored by itself, with no version and no change record. Every SQL statement
+ * of a ctx passes here (`tx`), and so does each member that may do its work without one.
+ */
+const alive = (tx: { ended: string | null }): void => {
+  if (tx.ended !== null) throw new EmberError("AsyncHandler", `ctx was used after its function, ${tx.ended}, ended (after an await, in a timer or in a promise): nothing was read or written. Queries and mutations must be synchronous`);
+};
+
 type FnArg = string | AnyFunctionReference | AnyRegisteredFunction;
 
 /** Nested calls (`ctx.runQuery`/`ctx.runMutation`) deeper than this are refused (runaway recursion). */
@@ -330,9 +350,6 @@ type TriggerFn = (ctx: unknown, change: Change) => unknown;
 type TriggerState = {
   queue: Array<{ fn: TriggerFn; change: Change }>;
   draining: boolean;
-  runs: number;
-  /** The ctx every trigger of this mutation gets (built on first use). */
-  ctx: Record<string, unknown> | null;
 };
 
 /** How a writer reports row writes to the trigger queue (app-scope writers of an engine with triggers). */
@@ -362,6 +379,10 @@ type MutationState = {
    * transaction already ran the tables' `CREATE … IF NOT EXISTS` (`ready`). Shared by nested calls like `files`.
    */
   cmds: { n: number; ready: boolean };
+  /** `ctx.txn`: this call's own (a nested `ctx.runMutation` has another), shared by the triggers that run in it. */
+  txn: TxnFrame;
+  /** Trigger runs and flushes of this mutation (`limits.triggerRuns`), shared by nested calls. */
+  runs: { n: number };
 };
 
 export interface Engine {
@@ -380,13 +401,17 @@ export interface Engine {
   /** Whether a db index of `table` is ready: not staged (being backfilled after a schema change, `IndexNotReady`). */
   indexReady(table: string, index: string): boolean;
   runQuery(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: RunQueryOptions): QueryResult;
-  runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx): MutationResult;
+  /**
+   * `lateCtx`: asked when the mutation ends without an error. True: its ctx goes on working, each write on its own, with no version and no
+   * change record. For `emberTest`'s `t.run(async (ctx) => ...)` only: never on a real shard (#518).
+   */
+  runMutation(name: FnArg, args?: unknown, ctx?: AuthCtx, opts?: { lateCtx?: () => boolean }): MutationResult;
   /**
    * Group commit: one transaction, one savepoint per item; a failing item is rolled back alone. Never throws per item.
    * `savepointEach`: one savepoint per item from the start (items likely to fail, such as retried jobs), instead of one
    * for the whole batch and a second pass when an item fails. `afterEach` (implies it): called in the transaction
    * after each item, before the next runs, so what it writes (a job's outcome, its scheduled jobs) is what the next
-   * one reads.
+   * one reads. `maxBytes`: may stop early (`MutationBatchLimit`).
    */
   runMutationBatch(items: MutationBatchItem[], opts?: MutationBatchOptions): MutationBatchResult[];
   /**
@@ -394,8 +419,9 @@ export interface Engine {
    * commits with them; a throw undoes everything). While no item fails it is one transaction and no savepoint. When one
    * fails, that transaction is rolled back and a second one commits: the failure alone for a single item (not run
    * again), else every item again under its own savepoint, so a failing item is undone alone (as `runMutationBatch`).
+   * `maxBytes`: may stop early (`MutationBatchLimit`), and `commit` gets the results of the items that ran.
    */
-  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T): T;
+  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T, opts?: MutationBatchLimit): T;
   /** Whether any of `changes` may affect a result that recorded `readSet` (no false negatives). */
   matches(readSet: ReadSet, changes: RowChange[]): boolean;
   /** The table an id belongs to (an Ember id, or a foreign id of an imported table: foreignIds.ts), or undefined. */
@@ -513,26 +539,6 @@ function storageFromSnapshot(snap: BootSnapshot, table: string): TableStorage {
   return storageOfSql(t.sql, snap.objects.get(legacyIdIndex(table))?.type === "index");
 }
 
-/**
- * The storage marker was written by a newer runtime (a format greater than STORAGE_FORMAT_SUPPORTED, or one this
- * runtime cannot read as a number): this runtime may misread the data, and converting would overwrite the marker.
- * Compared as numbers.
- */
-function storageAhead(stored: string | undefined): boolean {
-  if (stored === undefined) return false;
-  const n = /^\d+$/.test(stored) ? Number(stored) : NaN;
-  return !(n <= Number(STORAGE_FORMAT_SUPPORTED));
-}
-
-function storageTooNew(stored: string): EmberError {
-  return new EmberError(
-    "StorageFormatTooNew",
-    `This shard was written by a newer Ember runtime (storage format ${stored}; this runtime understands up to ${STORAGE_FORMAT_SUPPORTED}). ` +
-      `Nothing was changed: deploy the newer runtime again, or restore the shard to before that deploy (ember restore --to deploy:<version>).`,
-    { stored, supported: STORAGE_FORMAT_SUPPORTED },
-  );
-}
-
 /** An item of a group-committed batch failed: its first pass is rolled back (runMutationBatch, commitMutationBatch). */
 class BatchItemFailed extends Error {
   constructor(readonly failure: unknown) {
@@ -543,6 +549,14 @@ class BatchItemFailed extends Error {
 export function createEngine(options: CreateEngineOptions): Engine {
   return new EngineImpl(options);
 }
+
+/** `ctx.txn` of an app mutation, a trigger or a flush: refused once the mutation has ended, as `ctx.db` is. */
+const txnOf = (st: MutationState): TxnState => ({
+  get: (slot) => {
+    alive(st.tx);
+    return st.txn.get(slot);
+  },
+});
 
 const isThenable = (x: unknown): x is PromiseLike<unknown> =>
   (typeof x === "object" || typeof x === "function") && x !== null && typeof (x as any).then === "function";
@@ -645,6 +659,7 @@ const MAYBE_LOSSY = /[\u0000\ufffd]/;
 
 class EngineImpl implements Engine {
   readonly manifest: SchemaManifest;
+  private readonly replicaKinds: Readonly<Record<string, string>>;
   private readonly privateSql: PrivateSql | undefined;
   private readonly kinds: ReadonlyMap<string, IndexKind>;
   private readonly driver: SqlDriver;
@@ -701,6 +716,8 @@ class EngineImpl implements Engine {
   private readonly authShards: number;
   /** Physical table -> its triggers (app tables only). */
   private readonly triggers: ReadonlyMap<string, readonly TriggerFn[]>;
+  /** `ctx.txn` states used so far, by name: a second one of the same name is refused. */
+  private readonly txnNames = new Map<string, TxnStateSlot>();
   private readonly jobs: ScheduledReader | undefined;
   /** Table numbers of imported foreign ids (`_ember_meta.foreign_ids`), read at migrate and after an import call. */
   private foreign: ForeignIds | undefined;
@@ -711,6 +728,7 @@ class EngineImpl implements Engine {
 
   constructor(o: CreateEngineOptions) {
     this.manifest = o.schema.manifest;
+    this.replicaKinds = o.schema.replicaKinds ?? {};
     this.privateSql = o.schema.privateSql;
     this.kinds = o.schema.indexKinds;
     this.driver = o.driver;
@@ -1043,6 +1061,7 @@ class EngineImpl implements Engine {
     const { driver } = this;
     const usage = newUsage(limits);
     const exec = (sql: string, ...params: SqlValue[]): SqlRow[] => {
+      alive(tx);
       const r = driver.exec(sql, ...params);
       usage.rowsRead += r.rowsRead;
       usage.rowsWritten += r.rowsWritten;
@@ -1053,6 +1072,7 @@ class EngineImpl implements Engine {
     // The driver's array rows (`SqlDriver.execRaw`), counted exactly as `exec`: a query's scans and `db.get` use it.
     const execRaw = driver.execRaw
       ? (sql: string, ...params: SqlValue[]): SqlValue[][] => {
+          alive(tx);
           const r = driver.execRaw!(sql, ...params);
           usage.rowsRead += r.rowsRead;
           usage.rowsWritten += r.rowsWritten;
@@ -1073,7 +1093,10 @@ class EngineImpl implements Engine {
     const rows: Map<string, SqlRow> | undefined = readSet ? undefined : new Map();
     // `ctx.meta`: one per transaction, shared by the nested calls and triggers that spend its budget.
     const meta: QueryMeta = { getTransactionMetrics: () => transactionMetrics(usage) };
-    return { exec, execRaw, docs, readSet, rows, usage, limits, meta };
+    // `ended`: the top-level function's name, once it is over. Shared by every ctx of the transaction (nested calls, triggers):
+    // they are synchronous too, so none of them runs late while it is still open.
+    const tx = { exec, execRaw, docs, readSet, rows, usage, limits, meta, ended: null as string | null };
+    return tx;
   }
 
   private reader(tx: TxState, touched?: Set<string>, scope: Scope = this.scopes.root, profile?: QueryProfile) {
@@ -1100,6 +1123,7 @@ class EngineImpl implements Engine {
       return { t, row, doc: t.decode(row) };
     };
     const getById = (id: string): Doc | null => {
+      alive(tx); // a mutation's row cache answers without SQL, also for a `by_id` query built before the end
       if (typeof id !== "string") throw new EmberError("ValidationError", "db.get() needs an id string");
       const table = this.tableOfId(id);
       if (!table) return null;
@@ -1164,6 +1188,7 @@ class EngineImpl implements Engine {
         return getById(id);
       },
       query: (logical: string) => {
+        alive(tx);
         usage.databaseQueries++;
         const table = this.phys(scope, logical);
         touched?.add(table);
@@ -1171,6 +1196,7 @@ class EngineImpl implements Engine {
       },
       normalizeId: (table: string, id: string) => (typeof table === "string" && scope.tables.has(table) && this.tableOfId(id) === scope.tables.get(table) ? id : null),
       aggregate: (logical: string, name: string) => {
+        alive(tx);
         const table = this.phys(scope, logical);
         const t = this.table(table);
         const spec = t.aggregates.find((a) => a.name === name);
@@ -1183,9 +1209,10 @@ class EngineImpl implements Engine {
       },
       /**
        * How far this shard's copy of a `.replicated()` (or replica) table is. Reactive through the table's rows: a
-       * query re-runs when a delivery changes them (a delivery that changes no row does not move it).
+       * query re-runs when a delivery changes them, or completes the copy (the runtime's `replicasReady`).
        */
       replicaStatus: (logical: string): ReplicaStatus => {
+        alive(tx);
         const table = this.phys(scope, logical);
         const t = this.table(table);
         if (!t.manifest.replicated && !t.manifest.replica) throw new EmberError("QueryError", `${table} is not a replicated table`);
@@ -1202,6 +1229,7 @@ class EngineImpl implements Engine {
       // Read-only SQL; reactivity is table-level: the full key range of every table it references.
       sql: makeSqlReader(
         (c) => {
+          alive(tx);
           if (profile) profile.sql++;
           const { lo, hi } = rangeFor([]);
           for (const logical of c.tables) {
@@ -1334,7 +1362,10 @@ class EngineImpl implements Engine {
       }
     };
     /** A write of `table` (undefined: an id of no table, which the write itself refuses) and the triggers it fires. */
-    const fire = <T>(table: string | undefined, op: () => T): T => (hooks && table !== undefined && hooks.has(table) ? hooks.write(op) : op());
+    const fire = <T>(table: string | undefined, op: () => T): T => {
+      alive(tx);
+      return hooks && table !== undefined && hooks.has(table) ? hooks.write(op) : op();
+    };
     /** `e2ee`: the table's `.e2ee()` plan, whose system fields (`_e2ee`, `_bi_*`) a write may set. */
     const checkFields = (value: unknown, current?: Doc, e2ee?: E2eeWritePlan): Record<string, unknown> => {
       if (typeof value !== "object" || value === null || Array.isArray(value)) throw new EmberError("ValidationError", "Expected a document object");
@@ -1766,12 +1797,14 @@ class EngineImpl implements Engine {
    * `ctx.scheduler.get/list`: the shard's jobs (`CreateEngineOptions.scheduledFunctions`), recorded in the read set
    * (`_jobs` by id, or the whole table for `list`). In a mutation, `own` overlays what it scheduled or cancelled so far.
    */
-  private schedulerReader(readSet: ReadSet | null, touched: Set<string> | undefined, own?: { scheduled: Job[]; cancelled: string[]; now: number }): SchedulerReader {
+  private schedulerReader(tx: TxState, touched: Set<string> | undefined, own?: { scheduled: Job[]; cancelled: string[]; now: number }): SchedulerReader {
+    const { readSet } = tx;
     const pendingOf = (j: Job): ScheduledFunction => ({ id: j.id, _creationTime: own!.now, name: j.fn, args: j.args, scheduledTime: j.runAt, state: { kind: "pending" }, attempts: 0 });
     const cancel = (j: ScheduledFunction): ScheduledFunction =>
       own?.cancelled.includes(j.id) && j.state.kind === "pending" ? { ...j, state: { kind: "canceled" }, completedTime: own.now } : j;
     return {
       get: (id) => {
+        alive(tx);
         if (typeof id !== "string" || !id) throw new EmberError("ValidationError", "scheduler.get() needs a job id");
         touched?.add(JOBS_TABLE);
         if (readSet) {
@@ -1784,6 +1817,7 @@ class EngineImpl implements Engine {
         return j && cancel(j);
       },
       list: (o: ListScheduledOptions = {}) => {
+        alive(tx);
         if (o.state !== undefined && !SCHEDULED_STATE_KINDS.includes(o.state)) {
           throw new EmberError("ValidationError", `scheduler.list(): state must be one of ${SCHEDULED_STATE_KINDS.join(", ")}`);
         }
@@ -1814,8 +1848,27 @@ class EngineImpl implements Engine {
     };
   }
 
-  private authOf(ctx: AuthCtx | undefined, track?: { read: boolean }) {
-    return authApi(ctx?.identity ?? null, track);
+  private authOf(ctx: AuthCtx | undefined, scope: Scope, db: Record<string, unknown>, track?: { read: boolean }) {
+    return authApi(ctx?.identity ?? null, track, (identity) => this.signedInUser(identity, scope, db as unknown as DatabaseReader<AnyDataModel>));
+  }
+
+  /** `ctx.auth.user()`: the caller's row in this shard's copy of `auth:user` (read through `db`, so it is reactive). */
+  private signedInUser(identity: Identity, scope: Scope, db: DatabaseReader<AnyDataModel>): Doc | null {
+    if (scope.path.length) throw new EmberError("InvalidFunction", "ctx.auth.user() is for the app's own functions: a component takes the user as an argument");
+    const table = scope.tables.has(AUTH_USER_TABLE) ? this.table(AUTH_USER_TABLE).manifest : undefined;
+    if (!table?.replica) {
+      throw new EmberError("InvalidFunction", "ctx.auth.user() reads this shard's copy of Better Auth's users, and this app copies none: set ember.replicate.organization in ember/auth.config.ts, or use the claims of ctx.auth.getUserIdentity()");
+    }
+    const id = table.document.fields.id?.shape.kind === "number" ? Number(identity.subject) : identity.subject;
+    const user = db.query(AUTH_USER_TABLE).withIndex(REPLICA_ID_INDEX, (q) => q.eq("id", id)).first() as Doc | null;
+    if (user || db.replicaStatus(AUTH_USER_TABLE).state === "ready") return user;
+    // No row, and no complete copy: "not a member" and "not here yet" would look the same.
+    const me = this.shardName();
+    const kind = this.replicaKinds[AUTH_USER_TABLE];
+    if (me === undefined || me === null || me === REPLICATED_SOURCE || (kind !== undefined && shardKindOf(me) !== kind)) {
+      throw new EmberError("WrongShard", `ctx.auth.user() reads the copy of Better Auth's users that an organization's shard has, and ${me ?? "this shard"} has none: run the function there (shard: { ${kind ?? "org"}: fromAuth("org") }), or use ctx.auth.getUserIdentity()`);
+    }
+    throw new EmberError("Unavailable", `ctx.auth.user(): the copy of Better Auth's users has not reached ${me} yet (only an organization's shard gets one): try again`);
   }
 
   // ------------------------------------------------------------------------------------------ functions
@@ -1828,7 +1881,12 @@ class EngineImpl implements Engine {
     const phase = opts?.phase;
     if (phase && !gated(fn)) throw new EmberError("InvalidFunction", `${fnName} has no authorize`);
     const memo = opts?.nested;
-    const value = this.query(fnName, fn, args, { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo }, phase);
+    let value: unknown;
+    try {
+      value = this.query(fnName, fn, args, { tx, now: this.now(), auth: ctx, touched: opts?.touched, depth: 0, track: opts?.identity, profile: opts?.profile, memo }, phase);
+    } finally {
+      tx.ended = fnName;
+    }
     // A run that did not read the identity serves the nested calls of the runs after it (the same list for everyone).
     // Only for functions some query calls with ctx.runQuery (a copy of every result would be wasted otherwise).
     if (memo && this.nestedNames.has(fnName) && opts?.identity && !opts.identity.read && phase !== "authorize" && (phase === "handler" || !gated(fn))) {
@@ -1862,8 +1920,12 @@ class EngineImpl implements Engine {
     const scope = this.scopeOf(fnName);
     const { db } = this.reader(st.tx, st.touched, scope, st.profile);
     let fileStore: FileStore | undefined;
-    const storage = this.storageReader(() => (fileStore ??= new FileStore(st.tx.exec, this.storageOpts)), st.now);
+    const storage = this.storageReader(() => {
+      alive(st.tx);
+      return (fileStore ??= new FileStore(st.tx.exec, this.storageOpts));
+    }, st.now);
     const runQuery = (ref: unknown, a?: unknown) => {
+      alive(st.tx);
       if (st.depth >= MAX_CALL_DEPTH) throw new EmberError("InvalidFunction", `Too many nested calls (limit ${MAX_CALL_DEPTH})`);
       const target = this.resolveCall(scope, ref, "query");
       this.nestedNames.add(target.name);
@@ -1871,8 +1933,8 @@ class EngineImpl implements Engine {
       if (!memo) return this.query(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1 });
       return this.nestedQuery(target.name, target.fn, a ?? {}, st, memo);
     };
-    const scheduler = this.schedulerReader(st.tx.readSet, st.touched);
-    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
+    const scheduler = this.schedulerReader(st.tx, st.touched);
+    const c: Record<string, unknown> = { db, auth: this.authOf(st.auth, scope, db, st.track), now: st.now, storage, scheduler, runQuery, meta: st.tx.meta, fail: failApi(fn) };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
     // `authorize` first (nested calls run it too): the caller's access, then the handler (PLAN §4, shared results).
@@ -1928,10 +1990,10 @@ class EngineImpl implements Engine {
     return value;
   }
 
-  runMutation(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON): MutationResult {
+  runMutation(name: FnArg, args: unknown = {}, ctx: AuthCtx = ANON, opts?: { lateCtx?: () => boolean }): MutationResult {
     this.ensureMigrated();
     const { name: fnName, fn } = this.resolve(name, "mutation");
-    return this.driver.transaction(() => this.mutate(fnName, fn, args, ctx));
+    return this.driver.transaction(() => this.mutate(fnName, fn, args, ctx, opts?.lateCtx));
   }
 
   runMutationBatch(items: MutationBatchItem[], opts: MutationBatchOptions = {}): MutationBatchResult[] {
@@ -1941,18 +2003,18 @@ class EngineImpl implements Engine {
       // that savepoint undoes the whole batch and it runs again with a savepoint per item, so a failing item is
       // undone alone exactly as before (the first pass leaves nothing behind: its writes and results are dropped).
       if (items.length > 1 && !opts.savepointEach && !opts.afterEach) {
-        const whole = this.batchWhole(items);
+        const whole = this.batchWhole(items, opts.maxBytes);
         if (whole) return whole;
       }
-      return this.batchEach(items, opts.afterEach);
+      return this.batchEach(items, opts.maxBytes, opts.afterEach);
     });
   }
 
-  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T): T {
+  commitMutationBatch<T>(items: MutationBatchItem[], commit: (results: MutationBatchResult[]) => T, opts: MutationBatchLimit = {}): T {
     this.ensureMigrated();
     try {
       // The common case: every item and the commit in the one transaction, no savepoint (no journal either).
-      return this.driver.transaction(() => commit(this.batchPass(items)));
+      return this.driver.transaction(() => commit(this.batchPass(items, opts.maxBytes)));
     } catch (e) {
       if (!(e instanceof BatchItemFailed)) throw e;
       // Rolled back whole. One item: its failure is the result (it ran once, as under its own savepoint before).
@@ -1960,13 +2022,24 @@ class EngineImpl implements Engine {
         const failed: MutationBatchResult = { ok: false, error: errorInfo(e.failure) };
         return this.driver.transaction(() => commit([failed]));
       }
-      return this.driver.transaction(() => commit(this.batchEach(items)));
+      return this.driver.transaction(() => commit(this.batchEach(items, opts.maxBytes)));
     }
   }
 
+  /** Bytes read, written and given to scheduled functions by the mutations of the batch that is running (`upTo`). */
+  private batchBytes = 0;
+
+  /** `run` for each item, in order, until they have used `maxBytes` (`MutationBatchLimit`). */
+  private upTo(maxBytes: number | undefined, items: MutationBatchItem[], run: (item: MutationBatchItem, i: number) => MutationBatchResult): MutationBatchResult[] {
+    const out: MutationBatchResult[] = [];
+    this.batchBytes = 0;
+    for (let i = 0; i < items.length && (i === 0 || maxBytes === undefined || this.batchBytes < maxBytes); i++) out.push(run(items[i]!, i));
+    return out;
+  }
+
   /** Each item under its own savepoint: a failing one is undone alone. */
-  private batchEach(items: MutationBatchItem[], afterEach?: MutationBatchOptions["afterEach"]): MutationBatchResult[] {
-    return items.map((item, i): MutationBatchResult => {
+  private batchEach(items: MutationBatchItem[], maxBytes?: number, afterEach?: MutationBatchOptions["afterEach"]): MutationBatchResult[] {
+    return this.upTo(maxBytes, items, (item, i): MutationBatchResult => {
       let r: MutationBatchResult;
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
@@ -1980,8 +2053,8 @@ class EngineImpl implements Engine {
   }
 
   /** Every item in the enclosing transaction or savepoint; throws BatchItemFailed (for the caller to undo it all) when one throws. */
-  private batchPass(items: MutationBatchItem[]): MutationBatchResult[] {
-    return items.map((item): MutationBatchResult => {
+  private batchPass(items: MutationBatchItem[], maxBytes?: number): MutationBatchResult[] {
+    return this.upTo(maxBytes, items, (item): MutationBatchResult => {
       try {
         const { name, fn } = this.resolve(item.name, "mutation");
         return { ok: true, ...this.mutate(name, fn, item.args, item.ctx) };
@@ -1992,16 +2065,16 @@ class EngineImpl implements Engine {
   }
 
   /** Every item of the batch in one savepoint; null (and nothing written) when any item throws. */
-  private batchWhole(items: MutationBatchItem[]): MutationBatchResult[] | null {
+  private batchWhole(items: MutationBatchItem[], maxBytes?: number): MutationBatchResult[] | null {
     try {
-      return this.driver.transaction(() => this.batchPass(items));
+      return this.driver.transaction(() => this.batchPass(items, maxBytes));
     } catch (e) {
       if (e instanceof BatchItemFailed) return null;
       throw e;
     }
   }
 
-  private mutate(fnName: string, fn: AnyRegisteredFunction, args: unknown, ctx: AuthCtx | undefined): MutationResult {
+  private mutate(fnName: string, fn: AnyRegisteredFunction, args: unknown, ctx: AuthCtx | undefined, lateCtx?: () => boolean): MutationResult {
     const st: MutationState = {
       tx: this.tx(null, this.limitsOf(fn)),
       now: this.now(),
@@ -2012,11 +2085,23 @@ class EngineImpl implements Engine {
       auth: ctx,
       depth: 0,
       files: { touched: false },
-      trig: this.triggers.size ? { queue: [], draining: false, runs: 0, ctx: null } : undefined,
+      trig: this.triggers.size ? { queue: [], draining: false } : undefined,
       cmds: { n: 0, ready: false },
+      txn: new TxnFrame(this.txnNames),
+      runs: { n: 0 },
     };
     // The module-level env (env.ts): only `publicEnv` vars, for the handler, its nested calls and triggers.
-    const value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
+    let value: unknown;
+    let late = false;
+    try {
+      value = deterministicSection("mutation", fnName, () => this.mutateIn(fnName, fn, args, st));
+      late = lateCtx?.() === true;
+    } finally {
+      const u = st.tx.usage;
+      this.batchBytes += u.bytesRead + u.bytesWritten + u.scheduledFunctionArgsBytes;
+      // (One that threw, in a flush for example, rolls back: its ctx never goes on.)
+      if (!late) st.tx.ended = fnName;
+    }
     // A row inserted and deleted by the same mutation is no change at all (nor is an aggregate that came back).
     const out = [...st.changes.values()].filter(
       (c) => (c.before || c.after) && (this.tables.has(c.table) || !c.before || !c.after || stringifyValue(c.before) !== stringifyValue(c.after)),
@@ -2036,13 +2121,35 @@ class EngineImpl implements Engine {
     const scope = applier ? this.scopes.applier : this.scopeOf(fnName);
     const c = this.mutationCtx(scope, st, applier);
     c.fail = failApi(fn);
-    const value = fn.handler(c, args ?? {});
-    if (isThenable(value)) {
-      Promise.resolve(value).catch(() => {});
-      throw new EmberError("AsyncHandler", `Mutation ${fnName} returned a Promise: mutation handlers must be synchronous`);
+    try {
+      const value = fn.handler(c, args ?? {});
+      if (isThenable(value)) {
+        Promise.resolve(value).catch(() => {});
+        throw new EmberError("AsyncHandler", `Mutation ${fnName} returned a Promise: mutation handlers must be synchronous`);
+      }
+      this.checkReturns(fnName, fn.returns, value);
+      this.flushTxn(st);
+      return value;
+    } finally {
+      st.txn.close();
     }
-    this.checkReturns(fnName, fn.returns, value);
-    return value;
+  }
+
+  /** Flushes the call's transaction states (txn.ts), each with the ctx a trigger gets, counted as a trigger run. */
+  private flushTxn(st: MutationState): void {
+    st.txn.flush(
+      () => this.triggerCtx(st, "flushCtx"),
+      (slot) => {
+        if (++st.runs.n > st.tx.limits.triggerRuns) {
+          throw new EmberError("TriggerLoop", `Too many trigger runs and flushes in one mutation (limit ${st.tx.limits.triggerRuns}): the flush of ${slot} keeps filling a state that flushes again`);
+        }
+      },
+    );
+  }
+
+  /** App scope, the mutation's transaction, identity, clock and random; one level deeper for nested calls. */
+  private triggerCtx(st: MutationState, of: "flushCtx" | "trigger"): Record<string, unknown> {
+    return (st.txn[of] ??= this.mutationCtx(this.scopes.root, { ...st, depth: st.depth + 1 }, false, of === "trigger"));
   }
 
   /**
@@ -2057,6 +2164,7 @@ class EngineImpl implements Engine {
     const cancelled = st.cancelled.length ? [...st.cancelled] : [];
     const queued = st.trig?.queue.length ?? 0;
     const cmds = st.cmds.n;
+    const { gets } = st.txn.clock;
     try {
       return this.driver.transaction(fn);
     } catch (e) {
@@ -2069,30 +2177,39 @@ class EngineImpl implements Engine {
       st.scheduled.splice(0, st.scheduled.length, ...scheduled);
       st.cancelled.splice(0, st.cancelled.length, ...cancelled);
       if (st.trig && st.trig.queue.length > queued) st.trig.queue.length = queued;
+      st.txn.rollback(gets);
       throw e;
     } finally {
       changes.end();
     }
   }
 
-  /** The trigger side of an app-scope writer: enqueue each row write, drain before the outermost write returns. */
-  private triggerHooks(st: MutationState): TriggerHooks | undefined {
+  /**
+   * The trigger side of an app-scope writer: enqueue each row write, drain before the outermost write returns.
+   * `inTrigger`: the writer of a trigger's own ctx, whose writes do not run the `nested: false` ones.
+   */
+  private triggerHooks(st: MutationState, inTrigger: boolean): TriggerHooks | undefined {
     const trig = st.trig;
     if (!trig) return undefined;
     return {
       has: (table) => this.triggers.has(table),
       enqueue: (table, change) => {
-        for (const fn of this.triggers.get(table)!) trig.queue.push({ fn, change });
+        for (const fn of this.triggers.get(table)!) if (!inTrigger || !skipsNested(fn)) trig.queue.push({ fn, change });
       },
       // Every write with triggers gets its savepoint, also inside a trigger (a trigger catching its own write's error
       // gets that write and what it enqueued undone). Inside a trigger the loop already running drains what this
       // write enqueues (FIFO, no interleaving); the outermost write drains before it returns.
       write: (op) =>
-        this.savepoint(st, () => {
-          const r = op();
-          if (!trig.draining) this.drainTriggers(st, trig);
-          return r;
-        }),
+        this.savepoint(st, () =>
+          st.txn.alone(
+            () => {
+              const r = op();
+              if (!trig.draining) this.drainTriggers(st, trig);
+              return r;
+            },
+            () => this.flushTxn(st),
+          ),
+        ),
     };
   }
 
@@ -2102,13 +2219,11 @@ class EngineImpl implements Engine {
     try {
       // The queue grows while it drains: writes made by a trigger fire theirs after the ones already queued.
       for (let i = 0; i < trig.queue.length; i++) {
-        if (++trig.runs > st.tx.limits.triggerRuns) {
+        if (++st.runs.n > st.tx.limits.triggerRuns) {
           throw new EmberError("TriggerLoop", `Too many trigger runs in one mutation (limit ${st.tx.limits.triggerRuns}): a trigger's writes keep firing triggers`);
         }
         const { fn, change } = trig.queue[i]!;
-        // App scope, the mutation's transaction, identity, clock and random; one level deeper for nested calls.
-        trig.ctx ??= this.mutationCtx(this.scopes.root, { ...st, depth: st.depth + 1 });
-        const r = fn(trig.ctx, change);
+        const r = fn(this.triggerCtx(st, "trigger"), change);
         if (isThenable(r)) {
           Promise.resolve(r).catch(() => {});
           throw new EmberError("AsyncHandler", `A trigger of ${this.tableOfId(String(change.id)) ?? "a table"} returned a Promise: triggers must be synchronous`);
@@ -2126,15 +2241,16 @@ class EngineImpl implements Engine {
    * members cost), each built without intermediate objects; what is behind them (`FileStore`, the `ctx.sql` refusal
    * cache) is created on first use.
    */
-  private mutationCtx(scope: Scope, st: MutationState, applier = false): Record<string, unknown> {
+  private mutationCtx(scope: Scope, st: MutationState, applier = false, inTrigger = false): Record<string, unknown> {
     // One exec for `_files` statements, shared by `ctx.db` (refcounts) and `ctx.storage`.
     const filesExec: Tx["exec"] = (sql, ...params) => {
       st.files.touched = true;
       return st.tx.exec(sql, ...params);
     };
+    const db = this.mutationDb(scope, st, applier, filesExec, inTrigger);
     const c: Record<string, unknown> = {
-      db: this.mutationDb(scope, st, applier, filesExec),
-      auth: this.authOf(st.auth),
+      db,
+      auth: this.authOf(st.auth, scope, db),
       now: st.now,
       random: st.random,
       scheduler: this.mutationScheduler(scope, st),
@@ -2148,11 +2264,13 @@ class EngineImpl implements Engine {
       runMutation: (ref: unknown, a?: unknown) => {
         this.checkDepth(st);
         const target = this.resolveCall(scope, ref, "mutation");
-        return this.savepoint(st, () => this.mutateIn(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1 }));
+        return this.savepoint(st, () => this.mutateIn(target.name, target.fn, a ?? {}, { ...st, depth: st.depth + 1, txn: st.txn.nested() }));
       },
       sql: this.privateSqlCtx(st),
       meta: st.tx.meta,
+      shard: this.shardName() ?? undefined,
       authCommands: this.authCommandsOf(scope, st),
+      txn: scope === this.scopes.root ? txnOf(st) : NO_TXN,
     };
     const component = this.componentInfo(scope);
     if (component) c.component = component;
@@ -2161,13 +2279,17 @@ class EngineImpl implements Engine {
   }
 
   private checkDepth(st: MutationState): void {
+    alive(st.tx);
     if (st.depth >= MAX_CALL_DEPTH) throw new EmberError("InvalidFunction", `Too many nested calls (limit ${MAX_CALL_DEPTH})`);
   }
 
-  /** `ctx.db` of a mutation. Components never reach the app's tables, and only app tables have triggers. */
-  private mutationDb(scope: Scope, st: MutationState, applier: boolean, filesExec: Tx["exec"]) {
+  /**
+   * `ctx.db` of a mutation. Components never reach the app's tables, and only app tables have triggers. `inTrigger`:
+   * the ctx of a trigger (not of a flush, nor of a mutation it runs).
+   */
+  private mutationDb(scope: Scope, st: MutationState, applier: boolean, filesExec: Tx["exec"], inTrigger: boolean) {
     // (Replica tables too: their changes fire the app's triggers when the applier writes them.)
-    return this.writer(st.tx, st.now, st.random, st.changes, scope, filesExec, scope === this.scopes.root || scope === this.scopes.applier ? this.triggerHooks(st) : undefined, applier, (op) => this.savepoint(st, op));
+    return this.writer(st.tx, st.now, st.random, st.changes, scope, filesExec, scope === this.scopes.root || scope === this.scopes.applier ? this.triggerHooks(st, inTrigger) : undefined, applier, (op) => this.savepoint(st, op));
   }
 
   /**
@@ -2204,6 +2326,7 @@ class EngineImpl implements Engine {
   }
 
   private insertAuthCommand(st: MutationState, c: PreparedAuthCommand, onComplete: string | null): void {
+    alive(st.tx);
     if (!st.cmds.ready) {
       for (const ddl of AUTH_COMMANDS_DDL) this.driver.exec(ddl);
       st.cmds.ready = true;
@@ -2238,7 +2361,10 @@ class EngineImpl implements Engine {
   private mutationStorage(st: MutationState, filesExec: Tx["exec"]): StorageWriter {
     const { now } = st;
     let fileStore: FileStore | undefined;
-    const files = () => (fileStore ??= new FileStore(filesExec, this.storageOpts));
+    const files = () => {
+      alive(st.tx);
+      return (fileStore ??= new FileStore(filesExec, this.storageOpts));
+    };
     // `storageReader`'s two methods, written out: no object to spread.
     return {
       getUrl: (id, o) => files().getUrl(id, o ?? {}, now),
@@ -2252,6 +2378,7 @@ class EngineImpl implements Engine {
   private mutationScheduler(scope: Scope, st: MutationState) {
     const { now, random, scheduled, cancelled } = st;
     const schedule = (runAt: number, ref: unknown, jobArgs: unknown): string => {
+      alive(st.tx);
       // Names resolve relative to the scheduling scope; the job stores the absolute name (and so runs in its scope).
       const r = resolveReference(scope.path, ref as AnyFunctionReference);
       const target = r.name;
@@ -2271,11 +2398,12 @@ class EngineImpl implements Engine {
       scheduled.push({ id, fn: target, args: jobArgs ?? {}, runAt, kind: f.type });
       return id;
     };
-    const reader = this.schedulerReader(null, undefined, { scheduled, cancelled, now });
+    const reader = this.schedulerReader(st.tx, undefined, { scheduled, cancelled, now });
     return {
       runAfter: (delayMs: number, ref: unknown, jobArgs?: unknown) => schedule(now + Math.max(0, delayMs), ref, jobArgs),
       runAt: (ts: number | Date, ref: unknown, jobArgs?: unknown) => schedule(ts instanceof Date ? ts.getTime() : ts, ref, jobArgs),
       cancel: (id: string) => {
+        alive(st.tx);
         if (typeof id !== "string" || !id) throw new EmberError("ValidationError", "scheduler.cancel() needs a job id");
         const i = scheduled.findIndex((j) => j.id === id);
         if (i >= 0) scheduled.splice(i, 1);
@@ -2311,6 +2439,7 @@ class EngineImpl implements Engine {
       },
       transaction: (fn) => {
         if (!this.privateSql) throw new EmberError("PrivateSql", "ctx.sql needs defineSchema({ privateSql })");
+        alive(st.tx);
         return this.savepoint(st, fn);
       },
     };

@@ -1,8 +1,9 @@
 # Half-written turns after a memory kill (#493)
 
-Status: **accepted, not implemented.** Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
-([`partial-writes-r23.md`](../spikes/remote/partial-writes-r23.md)), both on Cloudflare without Ember, and trials in Ember with
-patches that are not in the repository.
+Status: **accepted; slices 1, 2, 4, 5 and 6 implemented** (`packages/runtime/src/turn-guard.ts`, `accept.ts`, `packages/server/src/turn-guard.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
+([`partial-writes-r23.md`](../spikes/remote/partial-writes-r23.md)), both on Cloudflare without Ember, trials in Ember with
+patches that are not in the repository, R24 ([`turn-guard-r24.md`](../spikes/remote/turn-guard-r24.md)), and R25
+([`turn-guard-r25.md`](../spikes/remote/turn-guard-r25.md)), slice 3's runs of Ember on Cloudflare. What slice 3 leaves open is in §9.
 
 ## 1. The problem, and the decision
 
@@ -18,9 +19,16 @@ after a CPU kill. If a half turn is found at boot all the same, the shard **stop
 `exception`, not `exceededMemory`, so the evidence file calls them "too few". That nothing was left is what their state shows; that
 the guard is why is read from the constraint error they ended with.
 
-**The cost**, in rows written. "Now" and both guard forms were measured in Ember on Miniflare, the guard forms with trial patches:
+**In Ember (R24):** 176 memory kills inside a guarded transaction left no half-written state, and 52 of 60 did with the guard off. The
+driver flagged 9 repeats, so four of the eight cases do not pass by the plan's rule. Eight of the nine are whole states when their stored
+database is read, and one CPU kill is unexplained. The control says nothing about a cut after `setAlarm`: there nothing stays, guard or not.
 
-| Operation | Now | Slice 1 (guard row) | Slice 2 (target) |
+**R25** measured what R24 did not, and passed its 5 rules: an import with documents (nothing left by 24 of 24 memory kills; 9 of 9 half-written without
+the guard) and a due batch under CPU kills (nothing left by 60 of 60). The state that R24 could not explain did not show again.
+
+**The cost,** measured in Ember on Miniflare. Rows written:
+
+| Operation | Before | Slice 1 (guard row) | Slice 2 |
 |---|---|---|---|
 | Insert, no index, client acks | 2 | 4 | **3** |
 | The same, client without acks | 3 | 5 | **4** |
@@ -28,9 +36,30 @@ the guard is why is read from the constraint error they ended with.
 | The same, client without acks | 1 | 3 | **1** |
 | Mutation that only schedules a job | 4 | 6 | 6 |
 | Schedule a job and run it (inserts a row) | 8.13 | 12.13 | **11.13** |
-| Write to a replicated table, in `global:main` | 12 | 20 | to measure |
+| Write to a replicated table, in `global:main` | 12 | 20 | **19** |
 
-Statements per small mutation: 2.17 now, 4.17 in slice 1, about 3.2 in slice 2. One row is $1 per million.
+Rows written / rows read / statements of one turn, in the steady state, for a table without indexes:
+
+| Turn | Before | Slice 1 | Slice 2 |
+|---|---|---|---|
+| Mutation that inserts a row | 2 / 2 / 2 | 4 / 6 / 4 | 3 / 5 / 3 |
+| The same, with an outcome kept in the dedup table | 3 / 2 / 4 | 5 / 6 / 6 | 4 / 5 / 5 |
+| Mutation that writes nothing | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| The same, with an outcome kept | 1 / 0 / 2 | 3 / 4 / 4 | 1 / 0 / 2 |
+| Inserts a row, then a nested mutation inserts one and rolls back | 3 / 3 / 3 | 5 / 7 / 5 | 4 / 6 / 4 |
+| A nested mutation inserts a row and rolls back, then it inserts one | 3 / 3 / 3 | 6 / 9 / 6 | 5 / 8 / 5 |
+| Only the nested mutation that rolls back | 1 / 1 / 1 | 2 / 3 / 2 | 2 / 3 / 2 |
+| Alarm turn that runs one job (inserts a row) | 4 / 41 / 14 | 6 / 45 / 16 | 5 / 44 / 15 |
+| Alarm turn with nothing due | 0 / 25 / 9 | 0 / 25 / 9 | 0 / 25 / 9 |
+| Boot, cached | 0 / 36 / 5 | 0 / 39 / 7 | 0 / 39 / 7 |
+| Boot, not cached | 0 / 38 / 7 | 0 / 41 / 9 | 0 / 41 / 9 |
+
+**On Cloudflare (R24)** the analytics give 3 rows for an insert, 5 for a nested rollback and an insert, and 0 for a mutation that writes
+nothing, as above. They give 5 for a scheduled job and 10 for one that also runs, not 6 and 11.13: the first table counts each
+`setAlarm` as a row, and the analytics show none.
+
+A row written is $1 per million. A savepoint that rolls back with the guard's opening in it (§4) adds a row, a statement and 2 rows
+read, since the next write opens it again.
 
 No change to the wire protocol, nor to what an acknowledged mutation means.
 
@@ -50,11 +79,15 @@ later write of the same turn,** which today is atomic only because the turn is. 
 | Pair | A cut between them |
 |---|---|
 | The runtime-table upgrade (a raw `transactionSync`: `DROP TABLE _jobs`, then the rename) | loses every job |
+| That upgrade, then the `deploy:` bookmark taken before it, with its marks and `deploy_version` | the next boot records the bookmark of upgraded tables: `ember restore --to deploy:<v>` lands on tables the older runtime refuses |
+| **A commit's jobs, files, index outbox and Auth commands, and the alarm that runs them** | the rows wait with no alarm. Publishing ran in between, which re-runs subscriptions: a likely place for a memory kill |
+| A migration, and the report the shard owes its catalog bucket | the bucket never hears of the new schema |
+| A registration's ack, and the announcement of the replica target it created | nobody announces it before the next re-registration |
 | The boot's migration, then `due.migrated` | the due state is never reset: the next boot sees no migration |
 | An import's documents, its deletes, and the new epoch | clients resume from a version that no longer describes the data |
 | `importFinish`: indexes staged for backfill, then the `backfill` flag and the epoch | the indexes are never filled |
 | A job's end or cancellation (`succeedJob`, `cancelRow`) and the due lease it releases, when called outside a transaction | the lease outlives its job, until it runs out or the next arm walk |
-| A bookmark and its Auth inbox marks; the boot's `deploy:` bookmark and `deploy_version` | a restore without its audit marks; a second, later `deploy:` bookmark |
+| A bookmark and its Auth inbox marks | a restore without its audit marks |
 
 Joining an import's documents and deletes means that the replicated tables' cap now refuses both or neither.
 
@@ -62,13 +95,93 @@ One value in memory has the same problem. The boot notes in `verifiedInIsolate` 
 the migration is durable. If the commit is refused and the isolate lives on, the next boot trusts the note and skips the migration.
 Slice 1 sets it only after a `sync()`, and only when the boot migrated.
 
+### The alarm
+
+**A commit arms inside its transaction,** as its last step before the guard closes. `setAlarm` is part of the storage's transaction:
+on workerd it was rolled back when the transaction threw, when a savepoint around it threw, and with a refused commit. It costs
+nothing more. On Cloudflare too (R24): after a memory kill with the guard, the alarm was the one from before in 24 of 24, whether it had been
+set or deleted. Without the guard a deleted alarm stays deleted (4 of 4). The file RPCs do the same. `enqueueJob` is one
+statement of its own, so it arms first.
+
+**The arm can write,** so it is not a read at the end of a transaction. Everything `alarmCandidates` reaches in
+`packages/runtime` and `packages/server` was read, and the writes made while arming were logged over the whole runtime suite. These
+are all of them:
+
+| Write | When | Where it happens |
+|---|---|---|
+| `pull_fns` in `_ember_rt_meta` (`pullLive`) | a live query began to read a replicated table and is not noted yet | inside the transaction, under its guard |
+| The broadcast log's tables (`readyBroadcast`; also `layoutCommitted`, on the first use of `publisher`) | the first arm of an instance of `global:main` | before the transaction (`beforeArmInside`), so a rollback cannot take the tables from an instance that counts on them |
+
+If the transaction rolls back, `insideEnded` forgets what the arm noted: the stored alarm, the noted functions, the Auth command
+tables and every cached time.
+
+**A past alarm is left alone at boot.** The platform is firing it or holds its retry, and that turn arms from every table. The boot
+used to move it to the next due row's time, up to 30 days away, while a job was overdue. It does not write `now` either. On
+workerd, `setAlarm` restarts the platform's count of 6 retries and its backoff, and since the alarm's own boot sees the past time
+too, an alarm that always kills the object fired again every 4 ms or so, without end. Only an alarm older than 5 minutes, which no
+retry can explain, is set to `now` (§9).
+
+**A boot that finds no alarm** looks for work once, at its first request or socket message. It covers rows left by a runtime from before
+this design, and an alarm the platform dropped after its last retry. Not at the boot itself: an alarm's own boot may see no alarm, and
+setting one there restarts its retries. On Cloudflare it worked in 6 of 6 (R25): a job killed on all 7 tries ran once, within 0.3 s of the
+next request.
+
+It looks in an isolate that has verified this shard before, too. That was left out at first to save its reads, and a kill was taken to end the isolate. On Cloudflare
+the object came back in the same isolate after 8 of 60 CPU kills (R25). If that happens at the platform's last try, a due job waits for the shard's next
+commit (seen on Miniflare only). A note in the isolate ("an alarm turn began and did not finish") would cost no read, but an
+object can move to another isolate, lose its alarm there, and come back to one that has no such note.
+
+Most wakes of an idle shard have no alarm, so the look must be cheap. As the arm's queries were, it read 79 rows, about as many as the whole
+boot; now 2 (up to 1 more where the shard has a catalog time stored, and 2 more with Auth shards), none written: the existence of a table comes from
+`pragma_table_info`, not from `sqlite_master`, and a query for the next time reads no row where there is none. Every arm uses the same queries.
+
+**What stays open:** a stored alarm in the future, later than the tables need. Nothing in this design leaves one, an older runtime
+could. The next commit of an instance arms from every table, and on a shard with writes the hourly tick does.
+
+### Every other place where a transaction ends
+
+`packages/runtime`, file by file: where a transaction ends and something that must agree with it follows.
+
+| Where | Verdict |
+|---|---|
+| Commit and its alarm; file RPC and its GC alarm; upgrade, bookmark, marks and `deploy_version`; migration, `due.migrated`, `backfill` flag and bucket report; import's documents, deletes and epoch; `importFinish` and the flag; job end and due lease; bookmark and inbox marks; registration ack and owed announcement; dedup rotation; gate, report and re-fence states; `restoreFinish`'s applied state with the inbox audit and fence debt; the layout commit and its unpause; the publisher's `reconcile` and log GC; inbox apply; `sizeTick` and its flag | **One transaction** |
+| `enqueueJob`: the alarm, then the job | Safe by order: an alarm with nothing to do arms again |
+| Import: the hold, then the documents | Safe by order: the hold expires after 15 min |
+| Restore: `restore_pending`, then the platform's bookmark; publisher: the ledger row and `pub_intent`, then the R2 PUT | Safe by order: the intent is durable first |
+| Commits of an alarm turn (jobs, due batches, inbox, Auth commands, GC, maintenance, backfill), then the next alarm | Repaired by the platform's retry of the alarm, which arms from every table |
+| A due batch and its marker | Repaired by the marker, read at boot |
+| Action jobs: claim or dispatch row, then the Queue; settle | Repaired by the lease: the job runs again when it ends |
+| File GC: claim, R2 delete, finish | Repaired by the GC: `deleting` rows are taken again |
+| Index outbox: claim, Queue, ack | Repaired by the resend time, which the commit's own alarm covers |
+| Auth commands: send, then record; Auth inbox: record, then arm | Repaired by the sender, which sends the same rows again; the receiver drops duplicates |
+| `authInboxSkip`, then arm | Repaired by the user's own backoff alarm |
+| `cancelJob`, `dueRetry`, `importBegin`, `importBatch`, then arm | Repaired by the boot, which arms the due bindings |
+| `global:main`: register a target, resync, verify, pause, resume, then arm or send | Repaired by its boot, which arms for pending targets and the publisher |
+| Re-registration and report retries; the registration gate | Repaired by the boot, which reads their times and the gate's state |
+| The announcement sent, then `bcast_announced` | Repaired by sending again: the source ignores a target it has |
+| `restorePrepare`'s failure path, `restoreFinish`'s stage | Repaired by the journal in `System`, which calls again until `done` |
+| Legacy catalog markers, then arm | Repaired by the boot, which reads them |
+| Replica applier and drain, then the ack | Repaired by redelivery: applying is idempotent by sequence number |
+| `System`: `restoreBegin`, a cron tick, then arm | Repaired by the caller's error (nothing was scheduled) or the next tick |
+| Catalog bucket: its watch and `agg_due`, then the D1 write | Repaired by the bucket's boot; the retry time is set before the write |
+| `revokeSockets`: the row, then closing the sockets | Repaired by the reset, which closes them; the boot reads `_ember_revoked` |
+| Actions: the R2 PUT, then `fileRegister` | Repaired by the orphan sweep |
+| Module and instance state: `verifiedInIsolate` | Safe by order: set after a `sync()` |
+| Instance state: version, ring, caches; publishing to subscribers | Repaired by the reset: the instance and its sockets are gone, and clients resume by version |
+| Bookmarks `hourly`, `migrate`, `pre-restore`, after what they mark | Accepted: best effort, the next one is an hour away at most |
+| Catalog row in D1 after a migration | Accepted: stale until the next hourly tick with writes |
+| Metric points; the local index of `ember dev` | Accepted: lost points, development only |
+| Auth outbox `onUserChange`: the row, then its alarm; `appSyncAudit`: its rows, then their alarm; a new lineage: its announcement, then its alarm | **One transaction** each (slice 5): the boot arms only for journal rows |
+| Catalog root: what it owes (`id_owed`, `sentinels_owed`, `rebuild_owed`), then its alarm | **One transaction** (slice 5), in `adopt`, a bucket's first contact, a recorded loss, `ack` and every decision that leaves a debt: the root's boot arms nothing |
+| Auth shard: a reservation or a queued message, then its alarm | Repaired by the boot, which arms at once |
+
 ## 3. Coverage
 
 | Turn | Guarded by |
 |---|---|
 | Mutations (group commit), admin edits, scheduled mutations, due batches, Auth inbox and commands, file GC, maintenance, index outbox, action dispatch, replica appliers, replicated log and publisher, imports, migrations, backfill | the driver, `DoSqlDriver.transaction` (slice 1) |
 | The runtime-table upgrade | the same helper, called directly (slice 1) |
-| Shard catalog (`directory.ts`), Auth outbox, `replication.ts`, System, Auth DO, KT witness: their own `storage.transactionSync` | the helper (slice 5) |
+| Shard catalog (`directory.ts`), Auth outbox, `replication.ts`, System, Auth DO, KT witness: their own `storage.transactionSync` | `guarded(storage)` of `@freecorps/ember-server/turn-guard` (slice 5) |
 | Better Auth's adapter: `storage.transaction(async)` | not needed: it left nothing in 90 of 90 (R23) |
 
 Detection alone was considered. A marker row costs the same and only detects. Reordering existing writes is not possible: the
@@ -89,36 +202,88 @@ CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY,
 
 **Slice 1, in the driver.** Open before the first write of an outermost transaction; close as its last statement. A nested
 savepoint that rolls back takes the guard's opening with it, so the driver's flag goes back too. So does its "tables created" flag.
+A savepoint that ends well hands both to its parent: one that kept them as its own let a later sibling's rollback mark an open guard
+as closed, and the commit was refused. That is also the true bound of the cost: one row and one statement more per savepoint that
+rolled back with the opening in it. A mutation that writes first and then calls 3 failing ones pays none; one that calls them before
+its first write pays 3.
 The tables are created on first use, without a new `rt_schema`, which would lock older runtimes out. Committed data never has an
 open guard, so rollbacks of the deploy and restores need nothing.
 
-**Slice 2, 1 + 1 on the commit path.** The same column on `_ember_changes`: mark the next version's slot, and let the change
-record's upsert clear it.
+**On the commit path (slice 2), 1 row.** The same column on `_ember_changes`: the commit marks the slot its version will take, and
+its change record, which is written there anyway, clears the mark.
 
 - The mark is an upsert, since an `UPDATE` of a slot that does not exist opens nothing. A new slot gets `version = 0`, or a
   transaction without changes would raise `MAX(version)`.
-- The change record's upsert clears the column in its conflict branch as well.
-- Without changes there is no change record, so a transaction with only jobs or a dedup row closes the guard itself.
+- The column is added by the first commit, inside its transaction, with no new `rt_schema`. Older runtimes name the columns they
+  write, so they leave it NULL.
+- Without changes there is no change record, so the driver clears the mark itself, at 2 rows: a transaction with only jobs, for one.
 - Every write goes before the change record: dedup spills, job inserts and cancellations, `succeedJob`, `inboxApplied`,
-  `next_maint`, the due operator's updates. **The driver enforces the order:** a write after the close opens the guard again, which
-  is safe but costs 2 rows, and is counted. The suite fails if a commit ever does it.
-- **Skipping the guard** is sound for a transaction that writes nothing, and for one that is a single statement, since a kill does
-  not split a statement. The caller declares it, and the driver throws at a second write, before running it. Nothing else is
-  skipped. This is what keeps a failed mutation at 1 row.
+  `next_maint`, the due operator's updates, and the commit's alarm. A write after the record opens the guard again, which is safe but
+  costs 2 rows; `inspect().stats.guardReopened` counts it, and in the runtime's own suite it throws.
+- **No guard** for a transaction that is a single write, since a kill does not split a statement. The commit declares it
+  (`loneWrite`) when all it has is one outcome to keep, after its arm, which may write. This keeps a failed mutation at 1 row. A
+  second write after the declaration opens the guard late, at 2 rows, and is counted and thrown like the one above. That is safe: a
+  cut before it leaves the first write whole, which is what the declaration accepts, and a cut after it is refused. A missed case
+  costs 2 rows in production, never a failed mutation.
+- The boot reads the change log's newest version and an open mark in one query, so it reads no more than in slice 1.
+- Marking rewrites the slot's old row. With 256 KB in it the turn took the same time as with the guard's own row (0.08 ms), with
+  1 MB 0.33 ms against 0.27.
 
 Trials: the full runtime suite passed with the guard row but for 6 tests that assert row or statement counts. Creating, copying,
 dropping and renaming tables, FTS5, cascades and nested rollbacks work under an open guard.
 
+**The other objects (slice 5)** have no `DoSqlDriver`. `guarded(ctx.storage, who)` gives them `sql` and `transaction` over the same two
+tables, by the same rules: opened before the first write, closed as the last statement, a savepoint's opening gone with its rollback.
+2 rows per transaction that issues a write statement, also one that changes nothing (`INSERT OR IGNORE`, a `DELETE` that finds no
+row). None for one that only reads, or for a write outside a transaction. What runs on a schedule:
+
+| Turn | How often | Rows more |
+|---|---|---|
+| System's cron tick | each minute with a cron due | 2; none in a minute with nothing due, which is one write |
+| Auth shard's alarm: the retention | when something is past its time | 2; none when there is nothing to prune, which is asked first |
+| Auth shard's alarm: the daily audit's mark | once a day | none, one write |
+| Catalog bucket: its watch | each minute while one runs | none: each generation's row stands alone, so it has no transaction |
+| Catalog bucket: the aggregates' snapshot | after a change, once per delay | 2 |
+| Auth object with Worker refresh: the feed's prune | each minute with calls, when a page is past its time | 2; none otherwise |
+| Outbox and replication: what was delivered, parked or recovered | each batch with rows | 2 |
+
+A registration that repeats one, and a bucket's pairs told to the root again, read first and write nothing. It creates its tables when the opening finds them missing and does not remember it, because Better
+Auth's own transaction can roll them back; the Auth object also creates them when it starts, so a hook runs no DDL.
+
+**The Auth object, the catalog and System do not stop when they find a stored guard.** §5 stops a shard because its operator has two
+ways out. Here there is none: `ember restore` reaches app shards only, and a stopped Auth object, catalog or System locks out everybody.
+What they hold is mostly rebuilt or asked for again by their own repair paths (above).
+
+**What they found stays recorded.** The next guarded transaction would close the stored guard, so the start turns it into a row of
+`_ember_guard` whose `one` is the time it was found (one statement: a kill cannot split it). No transaction touches that row. Every start
+logs it again, and no command removes it: it goes when the object's storage does. A start that cannot record it logs that and goes on.
+It is reported as `savedHalfway: { first, last, times }` where a status was already asked:
+
+| Object | Where |
+|---|---|
+| Auth object, each Auth shard (also one that serves nothing) | `GET auth/status`; `ember keys status`, `ember auth shards status` |
+| Catalog root | `GET shards/migration`; `ember shards directory status` |
+| Catalog bucket | `GET shards/buckets` (no command prints it) |
+| System | the log only: its one read is the list of crons, with no place for a field about the object |
+
+**The Key Transparency witness fails closed.** It exists to vouch for what it saw, and half a commit (the log's size without its
+entities) could make it cosign what it should refuse. It locks nobody out of the app; it only withholds a signature. So
+`sqlWitnessStorage` throws `KtWitnessStorageRefused { half-saved }` at every start, and records nothing, so the evidence stays. The way
+out needs no command: the operator restores that storage or starts another witness (`packages/e2ee/README.md`, "A witness saved halfway").
+
 **What can switch it off.** `PRAGMA foreign_keys = OFF`, and `PRAGMA defer_foreign_keys = OFF`, which clears an open violation: a
 cut transaction then commits (checked on Miniflare). No package uses either today. The boot refuses to serve if `foreign_keys`
-reads 0, and a lint like `lint:singletons` rejects both pragmas and any raw `transactionSync` outside the helper, with today's
-callers listed until slice 5.
+reads 0, and a lint like `lint:singletons` rejects both pragmas, any raw `transactionSync` outside the helpers, and a write on
+a storage's own `sql`. Its list holds only the helpers' own calls and the witness's, whose caller brings its own SQLite. It reads names
+and written types, file by file: `storage`, anything typed `DurableObjectStorage`, their aliases, and `sql` taken out of them. It does
+not follow a storage returned by a function, typed by an alias or an interface of another name, or `any`.
 
 **What the developer sees.** Nothing of the mutation is saved and the shard restarts. HTTP and RPC callers get an error. A WebSocket
 client gets none: it reconnects and sends the mutation again, so one that always exceeds the limit fails again each time. The
 platform's text blames "constraints" and the logs show `exception`. The runtime's own text must not promise a cause, since a
 deferred key in an app's private SQL tables ends the same way: "the shard was reset before a transaction finished, possibly by its
-memory limit; nothing of it was saved".
+memory limit; nothing of it was saved". A mutation's text adds that it may have run if it had finished before: the reset fails every
+pending call, also one whose commit was durable and whose reply the platform still held.
 
 ## 5. The fallback: stop the shard
 
@@ -135,8 +300,57 @@ shards cannot register.
 
 - **Restore** to a bookmark, through the route that already restores a shard without writing to it (`restorePrepareAhead`).
   Bookmarks are hourly, so later acknowledged writes are lost.
-- **Accept the data.** One transaction sets a new epoch, stages aggregates and search indexes for a rebuild, records who accepted, and
-  closes the guard last. Documents stay as they are.
+- **Accept the data** (`ember shards accept`, `packages/runtime/src/accept.ts`). One transaction, a restart, then a trial start.
+  Documents, jobs and files stay as they are. The transaction:
+  - finishes what the cut left between two names: a table (or `_jobs`) that was being replaced takes its copy when only the copy is
+    there, and a copy whose table still exists is dropped;
+  - makes every group of runtime tables whole. Such a group is created together when first used, and the code looks for one of them
+    and takes the rest for granted (Auth inbox, Auth commands, due rows, broadcast log, published snapshots, outcomes);
+  - stages every aggregate, search and external index of the schema the shard stores (not the deployed one, which it may not have
+    migrated to), and has the next boot check each table's indexes against the schema: a migration may be what was cut;
+  - stages a plain (`db`) index too when documents may be missing from it. A migration adds the index's key column empty and
+    records the backfill later, so a cut between the two leaves an index that looks right and finds nothing. A key is NULL only until
+    it is filled, so one NULL is enough to stage it, and the index itself finds the first one with a single seek. In a sparse index
+    NULL also means "not in the index", and only a scan of the table would find it: a sparse index is always staged;
+  - counts the file references again. They are statements of their own, and one too low has the GC delete a file a document names;
+  - forgets how far the shard's copies of other shards' tables had got, and asks each source for a fresh one. A source that had given
+    up on the stopped shard sends nothing until it is asked. In `global:main` it has every shard load the replicated tables again;
+  - sets a new epoch, so that no client resumes;
+  - records who accepted and when, with the bookmark of the stopped shard, and closes the guard last.
+
+  The stored mark already violates the key, so the guard cannot protect this transaction as it does others: a kill inside it may keep
+  a part. That part is only ever derived data, the mark is still there, and accepting again ends the same (swept at every write).
+
+**The first start after an acceptance is a trial.** The checks above cover what is known. The review of the first version found
+half-made tables they missed: the marks were closed, every boot threw, and the restore was lost with them. So the acceptance leaves
+`accept_trial` in the shard, and the boot changes it to `running`, durably, before it migrates. It is removed only when the boot has
+finished and has read what every alarm and status call reads. A boot that throws, whose migration fails (`MigrationFailed`), or that
+is killed leaves the key, and the next one stops the shard as before, with the reason: `status`, `bookmarks`, a restore and another
+acceptance all answer. `MigrationRefused` is no failure of the data: it leaves the shard as it does any other, for a deploy to fix.
+That start has proved nothing, so the key goes back to `due`, and the start of the deploy that fixes it is the trial. The mark of a
+failed trial survives a rollback to a runtime that does not know it, and stops the shard again at the next roll-forward; accepting
+again fixes that and loses nothing.
+
+**What an acceptance promises:**
+
+- the shard starts and takes work, or it is stopped again with both ways out;
+- every document in it is found by its id, in lists, indexes and searches, and is counted once in each aggregate;
+- no file that a document names is deleted, also when the document is in a table the schema no longer has. Those tables have no
+  field types to go by, so any string in them equal to a file's id counts: a file may be kept that nothing uses;
+- a copy of another shard's table is not reported complete until its source has filled it again;
+- pending jobs are kept.
+
+**What it does not:**
+
+- the writes the cut lost are lost, and nobody can say which mutation they were of. A rule of the app that spans several documents
+  (a total and its lines) may be broken;
+- a client that was never told its mutation had run sends it again, over what was half saved. A job whose end was not saved runs
+  again;
+- it is refused, with nothing changed, when a table was dropped and no copy has its rows (a table of copies is made again instead).
+  A migration drops one so only when it is empty (an incompatible type change), but nothing left in the shard proves that, so the
+  refusal stands and says that the table may have been empty. It is also refused when file references have to be counted over more
+  than 1,000,000 documents and files, more than one transaction can take. Very large documents can still reach the CPU limit below
+  that. The shard then stays stopped and unchanged, and only a restore is left.
 
 Automatic repair was rejected. Restoring to a bookmark taken before each turn works (45 of 45 exact, 0.7 s), but needs an `await`
 before every write turn and 2 rows to keep the bookmark. An undo record repeats what the transaction already is. Bumping the version
@@ -145,12 +359,47 @@ and serving on hides wrong data.
 ## 6. Prevention
 
 Per mutation today: 16 MiB of documents read and 16 written (ceiling 64 each), 16,384 documents and 65,536 rows read, 8,192 rows
-written, 2 MiB per document. A group has no limit of its own: up to 500 mutations, or 50 scheduled ones, share a transaction. Two
+written, 2 MiB per document. A group had no limit of its own: up to 500 mutations, or 50 scheduled ones, shared a transaction. Two
 changes:
 
-- **Close a group once its mutations have read and written 32 MiB together,** in group commits and job groups. The rest run in the
-  next one; no mutation fails because of it. 32 MiB is a starting point, not a measurement.
-- **Yield between groups.** `drain()` runs all of them in one turn, so a kill in the last one now rolls back the others too.
+- **A group closes once its mutations have used 8 MiB together,** in group commits and job groups: the documents they read and wrote,
+  and the arguments of the jobs they scheduled. The rest run in the next one, in order; no mutation fails because of it. The mutation
+  that passes the limit still runs, so a group is at most 8 MiB and one mutation. A group of due jobs also stops at 8 MiB of its own
+  arguments, and the arguments of the others are not loaded. **Not counted:** the values the mutations return, whose size nobody
+  knows until the commit encodes them.
+- **Each group runs in a turn of its own.** They all ran in one, so a kill in the last one took the others back too. This holds for
+  `drain()` and for the due mutations of an alarm. A due batch keeps its turn: its marker counts on it (due-indexes.md §4). One exception: when the replicated tables' cap refuses
+  a group, its mutations commit one by one in one turn, as before.
+
+**What waits between two groups can lose its identity.** The identity is checked when a mutation is queued, so `revokeSockets` also
+takes that identity's mutations out of the queue and refuses them: none of them commits once it has returned. One that had run
+before, and was sent again because its answer was lost, gets its own outcome, or the client would undo it and save it twice. Sign-out over the socket
+(`auth` with another token or none) and a token that expires do not: a mutation runs as whoever sent it, if they were good when it
+arrived, and a `sensitive` one if its session was. That was so before too, for a wait of one turn or `windowMs`; now it holds for as
+long as the backlog takes.
+
+**Why 8 and not 32 MiB,** as first proposed. A group holds its documents, decoded, and its change record until it commits. Measured per counted byte
+on Node's V8 (`scripts/bench-group-memory.ts`; not on Cloudflare):
+
+| Documents | Inserted | Patched | Read and returned | Read only |
+|---|---|---|---|---|
+| Text, 4 KB to 1 MiB | 2.0 to 2.2 | 1.5 to 1.6 | 0.7 to 1.1 | 0.1 or less |
+| Lists of numbers or small objects | 2.5 to 3.8 | 1.9 to 2.2 | 1.5 to 1.8 | 0 |
+| 150 B each | 6.7 | 3.6 | 2.1 | 0.1 |
+
+At 32 MiB a group of writes would hold 64 to 120 MB, the whole isolate, before the mutation that passes the limit. At 8 MiB it holds 16 to 30 MB,
+or 54 with the smallest documents. What a smaller group costs is one more commit per 8 MiB.
+
+**A backlog,** before and after, on Miniflare on a laptop (medians of 9, two runs each). Each group now has a commit of its own, about 2 to 3 ms here, and its
+callers no longer wait for the groups after it:
+
+| Queued at once | All answered | First answered | Groups | Rows written |
+|---|---|---|---|---|
+| 60 mutations that write 1 MiB each | 995 to 1,075 → 565 to 706 ms | 652 to 734 → 47 to 66 ms | 1 → 8 | 62 → 79 |
+| 3,000 small ones, 100 in a group | 45 to 62 → 97 to 146 ms | 42 to 61 → 5 to 9 ms | 30 → 30 | the same |
+| 1 small one | 8 to 9 → 8 to 9 ms | the same | 1 → 1 | the same |
+
+The shipped group holds 500, so 3,000 small ones make 6 groups.
 
 The 64 + 64 MiB ceilings are the whole 128 MB isolate, and a decoded document takes more than its counted bytes. Measure that before
 changing them. No limit bounds what a handler allocates itself, so limits do not replace the guard.
@@ -180,6 +429,33 @@ yielded to the platform before the cut, or the turn's end. That point is any `aw
 platform commits there (checked: a write before `scheduler.wait(1)` stays, one before `await Promise.resolve()` does not). **The same
 test must fail with the guard off,** and with each pair of §2 split again.
 
+**What an acceptance promises (§5) is swept the same way,** with the mark stored: the hook switches the foreign key's check off at the
+cut, so the shard really boots stopped. Two sweeps, and a turn, a kind of migration or a group of tables added later belongs in them:
+
+- **On a real shard** (`packages/runtime/test/accept-sweep.ts`), every turn above, cut at every *k*, is accepted. Then the documents are
+  the ones the cut left, §5's list holds, the shard takes new work, and the stopped turn runs again. The turns include a backfill step,
+  the first and a later delivery of copies, a pull of the replicated tables and its switch to another snapshot, a restore's end and a
+  registration in `global:main`. The boots are a new shard's first, a new version's bookmark, an upgrade of the runtime's tables, and
+  six deploys. Those six are swept twice more: rolled back before the acceptance and then deployed again, and with the start after the
+  acceptance stopped as well, at each of its writes, from every state an acceptance leaves.
+- **On the storage alone** (`packages/server/test/rebuild.test.ts`), twelve migrations: indexes, a column and a table added; a search
+  index and an aggregate changed; indexes that keep their name and get other fields, one of them sparse; unused fields removed with
+  their indexes; an empty table made again for another type; a shard's first migration; both storage conversions, alone and with a new
+  schema; the first format 3 table; a table leaving the schema; copies made again; an import that takes a table back to classic storage.
+  Each is cut at every *k*, and the migration that repairs is cut at every *k* again, going forward or back; each state that leaves
+  must work under both versions. The two that leave a classic table's creation order to fill are also swept with a deploy that takes
+  the table away before it is full, and one that brings it back.
+
+Not swept: a change of a union table's variants and the `.e2ee()` toggle, which add no kind of statement; the publisher's side of the
+pull layout in `global:main`, whose half-made tables have a test of their own (`replicated-publish-shard.test.ts`); and the fetch from
+R2 before a pull, which writes nothing.
+
+**The other objects are swept on their real storage** (`packages/runtime/test/cut-objects.ts`), which the hook takes over from outside:
+the catalog's bucket and root, System's tick, the profile outbox and the replication (`turn-guard-objects.test.ts`), and the Auth object's
+boots, keys, directory and commands (`packages/auth/test/cut`). They are cut before each alarm they set too, not only before SQL. After
+every cut, whatever the catalog root or the outbox owes has its alarm. Each turn also lists what it saves one after the other, by the
+tables each step changes: a cut between two steps may leave the state between them, so a transaction split in two would otherwise pass.
+
 Also: a stored open guard stops the shard at boot, cached or not, and is still there after requests, an alarm and a socket; both ways
 out; the counters of §1; no reopened guard on the commit path.
 
@@ -188,12 +464,16 @@ out; the counters of §1; no reopened guard on the commit path.
 1. **The guard, safe to ship alone.** The helper and the driver at 2 + 2, every pair of §2, the boot check with the read-only stop
    and the restore route, `verifiedInIsolate`, the past alarm below, the error text, the hook with its tests, the lint. It closes
    the hole for app data in shards.
-2. **The cost.** 1 + 1 on the commit path, the order enforced, the single-statement rule, the table of §1 as tests. Released
-   together with slice 1 if possible.
+2. **The cost.** 1 row on the commit path, the order enforced, the single-statement rule, the tables of §1. Released together with
+   slice 1.
 3. **Cloudflare.** Real memory kills in an Ember mutation, a nested one, a scheduled job, a due batch (R21's failed case) and an
    import. The change-record form was never killed in an alarm or nested in R23, so both are here. Then the public text.
-4. **Accept the data,** with the CLI for both ways out.
-5. **The objects with their own `transactionSync`;** the lint's list becomes empty.
+   **Run as R24 and R25.** R24 did not pass its own rules in four cases, by faults of its driver, and left three things open: an import with documents, a job that
+   is always killed, and the admin routes' 500, fixed since. R25 measured all three, and passed. R25 also found the cached boot of §2,
+   fixed since. **Open:** the one CPU state of R24 that nobody could explain, and the public text, which waits for #505.
+4. **Accept the data** (§5), with the trial start and the sweep of §8, and the CLI for both ways out: `ember restore`, which already
+   reached a stopped shard, and `ember shards accept`.
+5. **The objects with their own `transactionSync`,** and the two pairs of §2 that were left; the lint's list holds the helpers alone.
 6. **The group limit** and the yield.
 
 **A separate problem: a job that is always killed (#505).** The kill leaves no attempt counted, so the job stays first in line, and
@@ -204,8 +484,13 @@ something else does. This follows from today's code for CPU kills too, and the g
 **The guard can add to it: a spent alarm that looks set.** On Miniflare, when each try of an alarm ended in a refused commit and its
 handler had returned without awaiting `sync()`, `getAlarm()` still gave the first, past time after the last retry (4 of 4), and
 nothing fired. With an awaited `sync()` it gave null (3 of 3), as R20 found for a CPU kill on Cloudflare. `armEarlier`, and the hold
-in `armAlarm`, would trust that time and not arm. Slice 1 makes them treat a past time as no alarm. In the 3 runs that
-set a new alarm then, it had not fired after 1.5 s either, so slice 3 checks both on Cloudflare.
+in `armAlarm`, would trust that time and not arm. Slice 1 makes them treat a time more than 5 minutes past as no alarm: the 6
+retries end within 3 minutes of the first try. In the 3 runs that set a new alarm then, it had not fired after 1.5 s either, so
+slice 3 checks both on Cloudflare, and that `setAlarm` is rolled back with a killed turn (§2).
+
+**On Cloudflare the spent alarm did not show (R24, without Ember):** after the 7th and last try, 151 to 157 s after the first, `getAlarm()` gave
+`null` in 3 of 3, and an alarm set then fired after 0.33 s. So the case there is a boot that finds no alarm (§2). The 5-minute rule stays as a
+precaution. Ember's shard then arms and runs the job (R25, 6 of 6: the last try after 156 to 168 s, `null` each time).
 
 If Cloudflare changes the behaviour, the guard is removed in one file. The transactions of §2 stay.
 
@@ -213,6 +498,6 @@ If Cloudflare changes the behaviour, the guard is removed in one file. The trans
 
 - The cause, and whether it differs by region, date or compatibility date. Slice 3's run is worth repeating when workerd issue
   9102 moves.
-- A real memory kill inside Ember, with or without the guard.
+- What a CPU kill of one due batch left in R24: its state was not saved. 60 more in R25 did not show it again.
 - How much memory a decoded document takes against its counted bytes.
 - Whether a kill can fall inside the commit itself. No repeat of R22 or R23 showed it, and neither aimed at it.

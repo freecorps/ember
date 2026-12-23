@@ -21,11 +21,12 @@ import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, REVOKE_IN
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
+import { isRefusedCommit, READ_ONLY_CODES } from "./turn-guard.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
 /** Bumped whenever an admin endpoint is added or changes shape. */
-export const ADMIN_API_LEVEL = 40;
+export const ADMIN_API_LEVEL = 41;
 
 /** Issuer of the identities the dashboard runs functions as ("act as user"): functions can tell them apart. */
 export const DASHBOARD_ISSUER = "ember-dashboard";
@@ -220,6 +221,9 @@ export const ADMIN_FEATURES = [
   "due",
   "due/parked",
   "due/retry",
+  // level 41 (#493 slice 4): `POST partial-write/accept { shard, by }` brings back a shard stopped by `PartialWrite` with
+  // its data as it is (restore.ts `handleAccept`); `status` answers `accepted`, who did it and when (partial-writes.md §5)
+  "partial-write/accept",
 ] as const;
 
 /** Id of the running Worker version (`version_metadata` binding EMBER_VERSION, set by `ember deploy`), or null. */
@@ -449,8 +453,8 @@ function actAs(raw: unknown): Identity | null | { error: string } {
   return { subject: r.subject, issuer: DASHBOARD_ISSUER, iat: now, exp: now + 60, ...(r.claims ? { claims: r.claims as Record<string, unknown> } : {}) };
 }
 
-/** The codes a refused shard answers with (`MigrationRefused`, a failing migration DDL, `StorageFormatTooNew`, `RuntimeSchemaTooNew`). */
-export const REFUSED_CODES: readonly string[] = ["MigrationRefused", "MigrationFailed", "StorageFormatTooNew", "RuntimeSchemaTooNew"];
+/** The codes a refused shard answers with (`MigrationRefused`, a failing migration DDL, `StorageFormatTooNew`, or a read-only stop at boot). */
+export const REFUSED_CODES: readonly string[] = ["MigrationRefused", "MigrationFailed", "StorageFormatTooNew", ...READ_ONLY_CODES];
 
 /** `import/files` checks its rows' objects this many at a time. */
 const IMPORT_HEAD_CONCURRENCY = 16;
@@ -1003,6 +1007,7 @@ async function handleShardsMigration(request: Request, deps: AdminDeps): Promise
     moved: gm.moved,
     losses: root?.root === "decided" ? (root.losses ?? null) : null,
     ...(root?.root === "decided" ? { restoresLost: root.restoresLost === true } : {}),
+    ...(root?.savedHalfway ? { savedHalfway: root.savedHalfway } : {}),
     ...(mismatch ? { mismatch } : {}),
     ...(root ? {} : { note: "the directory root could not be read: the layout is unknown (advisory in the global layout); retry" }),
     ...(root && dirLayoutOf(deps.env)?.born && !gm.moved && gm.maxRowid > 0 ? { note: "the layout secret says born bucketed, but global:main holds a legacy catalog: run `ember shards directory migrate`" } : {}),
@@ -1599,6 +1604,7 @@ async function handleOps(request: Request, url: URL, deps: AdminDeps, reply: (r:
       const id = await storage.store(bytes, type ? { contentType: type } : {});
       return deps.json({ ok: true, value: { id, size: bytes.byteLength } });
     } catch (e) {
+      if (isRefusedCommit(e)) throw e; // the Worker's `failed` answers it: 503, retry
       const code = (e as { code?: string }).code ?? "StorageError";
       return deps.json({ ok: false, error: { code, message: (e as Error).message } }, code === "FileInUse" || statusOf(code) === 409 ? 409 : code === "FileNotFound" ? 404 : 500);
     }
@@ -1740,9 +1746,10 @@ async function handleSettings(request: Request, url: URL, deps: AdminDeps): Prom
     try {
       // Called on the hook (never detached): an implementation may read `this`.
       const s = await auth.status(deps.env);
-      // Worker refresh's fields (#217 b5), what `ember deploy` checks a claimsVersion bump against; nothing else.
+      // Worker refresh's fields (#217 b5), what `ember deploy` checks a claimsVersion bump against, and a transaction saved halfway (#493); nothing else.
       const refresh = {
         ...(typeof s.claimsVersion === "object" && s.claimsVersion !== null ? { claimsVersion: s.claimsVersion } : {}),
+        ...(typeof s.savedHalfway === "object" && s.savedHalfway !== null ? { savedHalfway: s.savedHalfway } : {}),
         ...(typeof s.sessions === "number" ? { sessions: s.sessions } : {}),
         ...(typeof s.reconfirmRate === "number" ? { reconfirmRate: s.reconfirmRate } : {}),
         ...(typeof s.beyondSupportedScale === "boolean" ? { beyondSupportedScale: s.beyondSupportedScale } : {}),
@@ -1892,6 +1899,7 @@ async function replicasMigrationEndpoint(request: Request, url: URL, deps: Admin
     const r = await gm.replicaMigration(op);
     return r.ok ? deps.json(r) : deps.error(409, r.code, r.message);
   } catch (e) {
+    if (isRefusedCommit(e)) throw e; // the Worker's `failed` answers it: 503, retry
     return deps.json({ ok: false, error: { code: "ReplicationError", message: (e as Error).message } }, 500);
   }
 }
@@ -1944,6 +1952,7 @@ async function replicasEndpoint(request: Request, url: URL, deps: AdminDeps): Pr
     }
     return deps.json({ ok: true, value: results });
   } catch (e) {
+    if (isRefusedCommit(e)) throw e; // the Worker's `failed` answers it: 503, retry
     return deps.json({ ok: false, error: { code: "ReplicationError", message: (e as Error).message } }, 500);
   }
 }

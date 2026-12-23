@@ -233,7 +233,10 @@ describe("files GC: index use", () => {
     expect(next.value).toBe(10_000 + GRACE);
     const details = plan(driver, next.stmts[0]!.sql);
     expectIndexed(details, "_files");
-    expect(details.filter((d) => d.includes("_files_gc_due"))).toHaveLength(4);
+    const gcDue = details.filter((d) => d.includes("_files_gc_due"));
+    expect(gcDue.filter((d) => /^SEARCH .*\(state=\?/.test(d))).toHaveLength(4);
+    // The rest is the WHERE's EXISTS, which stops at the index's first row (nothing there: the four are not run).
+    expect(gcDue).toHaveLength(5);
     const begin = trace(driver, () => driver.transaction(() => fs.gcBegin(10_000 + GRACE + 5, 3)));
     expect(begin.value.map((x) => x.id)).toEqual(["r0", "r1", "r2"]);
     const claim = begin.stmts.find((s) => s.sql.includes(`SET "state" = 'deleting'`))!;

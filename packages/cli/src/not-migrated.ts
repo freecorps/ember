@@ -12,6 +12,16 @@ function* modulesOf(modules: Modules, components: readonly Component[] = []): It
   for (const { component } of components) yield* modulesOf((component.functions ?? {}) as Modules, component.children);
 }
 
+/** What `notMigrated()` left on an export. None when it cannot be read: the codemod's `notConverted("name")` throws on any read. */
+function refusalOf(x: unknown): { name: string; handler: unknown } | undefined {
+  try {
+    const { notMigrated: name, handler } = (x ?? {}) as { notMigrated?: unknown; handler?: unknown };
+    return typeof name === "string" ? { name, handler } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The warning over the evaluated code: how many builders refuse, and the functions behind each. Undefined: none. A
  * builder no function is built with counts when a module exports it.
@@ -22,8 +32,9 @@ export function notMigratedWarning(modules: Modules, app?: unknown): string | un
   const by = new Map<unknown, { name: string; count: number }>();
   for (const mod of modulesOf(modules, (app as { components?: readonly Component[] } | undefined)?.components)) {
     for (const x of Object.values((mod ?? {}) as Modules)) {
-      const { notMigrated: name, handler } = (x ?? {}) as { notMigrated?: unknown; handler?: unknown };
-      if (typeof name !== "string") continue;
+      const refusal = refusalOf(x);
+      if (!refusal) continue;
+      const { name, handler } = refusal;
       const builder = by.get(handler) ?? { name, count: 0 };
       by.set(handler, builder);
       // A function exported twice is one; the builder itself is none.

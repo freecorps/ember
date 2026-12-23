@@ -1117,7 +1117,7 @@ function cronEntries(a: Analysis): CronEntry[] {
       const x = constant.literal(v)?.value;
       return typeof x === "number" ? x : typeof x === "string" && k === "dayOfWeek" ? DAYS.indexOf(x.toLowerCase()) : NaN;
     };
-    const e: CronEntry = { name: ts.isStringLiteralLike(name) ? name.text : norm(name), line: a.line(n), file: a.rel(sf.fileName), ref, args };
+    const e: CronEntry = { name: ts.isStringLiteralLike(name) ? name.text : norm(name), line: a.line(n), file: a.name(sf.fileName), ref, args };
     if (m.name === "interval") {
       const every = part("seconds", 0) * 1000 + part("minutes", 0) * 60_000 + part("hours", 0) * 3_600_000;
       if (every > 0) e.every = every;

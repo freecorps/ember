@@ -46,6 +46,7 @@ import { filesOrphans, parseDuration } from "./files.ts";
 import { destroy } from "./destroy.ts";
 import { catalogShards, formatShardReport, inspectShard } from "./shards.ts";
 import { readDirectoryEnv } from "./directory-registry.ts";
+import { acceptCommand } from "./shards-accept.ts";
 import { formatShardListing, LOSSY_NOTE, shardListing, snapshotLabel, type ShardListing } from "./shards-ls.ts";
 import { directoryStatus, formatDirectoryStatus } from "./directory.ts";
 import { checkEnvArgs, DEV_VARS_FILE, envGet, envList, envRm, envSet, loadDevVars, readSecretValue, type EnvTarget } from "./env.ts";
@@ -160,6 +161,9 @@ Commands:
                                           One shard, live (admin endpoints): size, schema and commit version,
                                           tables with row counts, open jobs, subscriptions, files, outbox. Without
                                           --env/--url: the running \`ember dev\`
+  shards accept <kind:key> --by <name> [--env name | --url URL] [--yes] [--json] [--admin-token T]
+                                          Bring back a shard stopped by PartialWrite with its data as it is (the
+                                          other way out is \`restore\`); the shard records who accepted
   shards directory status [--env name | --url URL] [--json] [--quarantine]
                                           The bucketed shard catalog's layout (the directory root's record, the
                                           legacy catalog's extent; read-only); --quarantine: the names the migration
@@ -952,7 +956,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       // `--kind` belongs to `shards ls` only: no directory command scopes by kind, so it refuses `--kind` rather than
       // ignore it (the subcommand is read first, leniently, so the flags may come before it).
       const sharedOptions = { env: { type: "string" }, url: { type: "string" }, "admin-token": { type: "string" }, json: { type: "boolean" }, registry: { type: "string" } } as const;
-      const shardsOptions = { ...sharedOptions, kind: { type: "string" } } as const;
+      const shardsOptions = { ...sharedOptions, kind: { type: "string" }, by: { type: "string" }, yes: { type: "boolean" } } as const;
       const flag = { type: "boolean" } as const;
       const directoryOptions = { ...sharedOptions, yes: flag, "dry-run": flag, abort: flag, unlock: flag, "accept-quarantined": flag, "keep-legacy": flag, "drop-legacy": flag, quarantine: flag, "previous-instance": flag, "secrets-only": flag, bucket: { type: "string", multiple: true }, force: flag } as const;
       const isDirectory = parseArgs({ args: rest, allowPositionals: true, strict: false, options: shardsOptions }).positionals[0] === "directory";
@@ -969,6 +973,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         // `--quarantine` reads the registry of an --env: a --url names no environment, so it is refused, never dropped.
         if ("quarantine" in values && values.quarantine && values.url) throw new Error("shards directory status --quarantine reads the registry of an environment: pass --env, not --url");
       }
+      for (const k of ["by", "yes"] as const) if (sub !== "directory" && sub !== "accept" && k in values) throw new TypeError(`Unknown option '--${k}'`);
       const project = loadProject();
       if (sub === "directory") return await shardsDirectory(project, positionals.slice(1), values);
       if ((sub ?? "ls") === "ls") {
@@ -999,11 +1004,17 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         } else console.log(formatShardListing(listing));
         return 0;
       }
-      if (sub !== "inspect" || !shard || positionals.length > 2) throw new Error("usage: ember shards ls [--env name] [--kind k] [--json] [--admin-token T] | ember shards inspect <kind:key> [--env name | --url URL] [--json]");
+      if ((sub !== "inspect" && sub !== "accept") || !shard || positionals.length > 2) throw new Error("usage: ember shards ls [--env name] [--kind k] [--json] [--admin-token T] | ember shards inspect <kind:key> [--env name | --url URL] [--json] | ember shards accept <kind:key> --by <name> [--env name | --url URL] [--yes] [--json]");
       const adminToken = values["admin-token"] ?? process.env.EMBER_ADMIN_TOKEN;
-      if (!adminToken) throw new Error("shards inspect reads the shard through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)");
+      if (!adminToken) throw new Error(`shards ${sub} reads the shard through the admin endpoints: set EMBER_ADMIN_TOKEN (or pass --admin-token)`);
       // Without --env and --url: the local `ember dev`.
-      const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(values.env ? { env: resolveEnv(project, values.env).name } : {}) });
+      const env = values.env ? resolveEnv(project, values.env).name : undefined;
+      const url = resolveBaseUrl(project, { ...(values.url ? { url: values.url } : {}), ...(env !== undefined ? { env } : {}) });
+      if (sub === "accept") {
+        const by = "by" in values && typeof values.by === "string" ? values.by : undefined;
+        const r = await acceptCommand({ url, adminToken, ...(env !== undefined ? { headers: { "x-ember-env": env } } : {}) }, { shard, ...(by !== undefined ? { by } : {}), ...("yes" in values && values.yes ? { yes: true } : {}), ...(values.json ? { json: true } : {}) });
+        return r && !r.refused ? 0 : 1; // declined: not accepted
+      }
       const r = await inspectShard({ url, adminToken }, shard);
       console.log(values.json ? JSON.stringify(r, null, 2) : formatShardReport(r));
       return 0;

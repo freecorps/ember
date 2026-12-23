@@ -246,9 +246,9 @@ describe("engine import", () => {
     driver.exec = ((s: string, ...p: any[]) => (statements.push({ s, p }), exec(s, ...p))) as typeof driver.exec;
     expect(engine.importer.finish().refcounts).toBe(2000);
     driver.exec = exec;
-    const recount = statements.filter(({ s }) => s.startsWith(`UPDATE "_files" SET "refcount" = "c"`));
+    const recount = statements.filter(({ s }) => s.startsWith(`INSERT INTO "_ember_recount"`));
     expect(recount.length).toBeGreaterThan(0);
-    // What `json_each(?1)` walks: one JSON array of `[id, n]` pairs per chunk, every counted file exactly once.
+    // What `json_each(?)` walks: one JSON array of `[id, n]` pairs per chunk, every counted file exactly once.
     const pairs = recount.flatMap(({ p }) => {
       expect(p).toHaveLength(1);
       const chunk = JSON.parse(p[0] as string) as unknown;

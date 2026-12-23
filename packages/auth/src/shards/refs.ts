@@ -604,6 +604,11 @@ export function createRefs(h: RefsHost) {
         return `Auth shard ${k}: no answer (${e instanceof Error ? e.message : String(e)})`;
       }
     },
+    /** Whether `prune` has something to write now: asked first, so an alarm with nothing to prune writes nothing. */
+    pruneDue(now: number): boolean {
+      const t = this.nextPrune();
+      return (t !== null && t <= now) || sql.exec(`SELECT 1 FROM "${META}" WHERE "deleted" = 1 AND "deletedAt" IS NULL LIMIT 1`).toArray().length > 0;
+    },
     /** When the next `prune` has something to remove, or null. */
     nextPrune(): number | null {
       const r = sql

@@ -219,6 +219,8 @@ export class Database {
       else all();
       return;
     }
+    // (`authComponent.getAuthUser(ctx)`: of the component's own tables.)
+    if (ts.isCallExpression(x) && a.auth?.classify(x)?.k === "sync" && !(ts.isPropertyAccessExpression(callee) && callee.name.text === "setUserId")) return void own.reads.add("_auth");
     for (const e of x.arguments ?? []) {
       const f = isFnNode(skipOuter(e)) ? undefined : this.callback(e);
       if (f) run(f, x); // (`ids.map(load)`, `rows.filter(R.isOpen)`)
