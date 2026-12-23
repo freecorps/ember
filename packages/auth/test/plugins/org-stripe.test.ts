@@ -100,6 +100,34 @@ describe.each([1, ORG_STRIPE_SHARDS])("N = %i", (N) => {
     expect(await w.seats()).toEqual([1, 1]);
   });
 
+  it("a member's open invitation is not accepted (#596): Better Auth's own refusal, before any hook, and it stays pending", async () => {
+    const w = await world();
+    const members = [w.owner.id, w.user.id].sort();
+    const [invitationId, other] = [await w.invite(), await world()];
+    expect(await auth.api("addMember", { body: { userId: w.user.id, organizationId: w.id, role: "member" } }, env as never)).toMatchObject({ ok: true });
+    const again = await req("/organization/invite-member", w.owner.token, { email: w.user.email, role: "member", organizationId: w.id });
+    const accept = () => req("/organization/accept-invitation", w.user.token, { invitationId });
+    orgFail.at = "beforeAcceptInvitation"; // the app's hook would refuse it too: it is not asked
+    const refused = await accept();
+    expect([refused.status, refused.json, refused.ran]).toEqual([400, again.json, []]);
+    expect(refused.json.code).toBe("USER_IS_ALREADY_A_MEMBER_OF_THIS_ORGANIZATION");
+    orgLog.length = 0;
+    expect(await auth.api("acceptInvitation", { body: { invitationId }, headers: [["authorization", `Bearer ${w.user.token}`]] }, env as never)).toMatchObject({ ok: false, error: { status: 400, code: refused.json.code } });
+    expect(orgLog).toEqual([]);
+    orgFail.at = undefined;
+    const status = async () => (await on(at(w.id), `SELECT "status" FROM "invitation" WHERE "id" = ?`, invitationId))[0]!.status;
+    expect([await status(), (await w.members()).sort(), await w.seats()]).toEqual(["pending", members, [2, 2]]);
+
+    // Of another organization: not a member there. Removed from this one: the same invitation is good again.
+    const elsewhere = await req("/organization/invite-member", other.owner.token, { email: w.user.email, role: "member", organizationId: other.id });
+    expect((await req("/organization/accept-invitation", w.user.token, { invitationId: elsewhere.json.id })).status).toBe(200);
+    expect((await req("/organization/remove-member", w.owner.token, { memberIdOrEmail: w.user.email, organizationId: w.id })).status).toBe(200);
+    const accepted = await accept();
+    // Still registered with their home, from the moments before.
+    expect([accepted.status, accepted.ran]).toEqual([200, ["app beforeAcceptInvitation", "app afterAcceptInvitation", ...w.seatSync]]);
+    expect([await status(), (await w.members()).sort()]).toEqual(["accepted", members]);
+  });
+
   it("afterAddMember (the server-only addMember): the app's hooks, then Stripe's seats", async () => {
     const w = await world();
     orgLog.length = 0;
