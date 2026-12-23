@@ -2,7 +2,7 @@
 // vectors, and every way a token can be wrong.
 import { spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createEngine, defineSchema, defineTable, mutationGeneric, stableHash, v } from "../src/index.ts";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import { actionTokens, equalBytes, equalText, mintToken, tokenHash, tokenKeys, verifyToken, type TokenMintOptions, type TokenVerifyOptions } from "../src/tokens.ts";
@@ -101,7 +101,8 @@ describe("mint", () => {
     expect(mint({ ttlMs: "never" }).expiresAt).toBeNull();
   });
 
-  it.each([0, -1, NaN, Infinity, -Infinity, 0xffffffff * 1000, 2 ** 53, "60000", null, undefined])("refuses ttlMs %s", (ttlMs) => {
+  // `0xffffffff * 1000 - NOW` ends in the very second that means `never`.
+  it.each([0, -1, 0.00001, 0.99, NaN, Infinity, -Infinity, 0xffffffff * 1000 - NOW, 0xffffffff * 1000, 2 ** 53, "60000", null, undefined])("refuses ttlMs %s", (ttlMs) => {
     expect(() => mint({ ttlMs: ttlMs as number })).toThrow(/ttlMs must be/);
   });
 
@@ -109,6 +110,16 @@ describe("mint", () => {
     const t = mint({ ttlMs: 0xfffffffe * 1000 - NOW });
     expect(t.expiresAt).toBe(0xfffffffe * 1000);
     expect(verify(t.token)).toMatchObject({ ok: true, expiresAt: 0xfffffffe * 1000 });
+  });
+
+  it("takes its nonce from `crypto.getRandomValues`", () => {
+    const spy = vi.spyOn(crypto, "getRandomValues").mockImplementation((a) => (new Uint8Array(a!.buffer).fill(7), a));
+    try {
+      expect(Buffer.from(mint().token.slice(4), "base64url").subarray(6, 22)).toEqual(Buffer.alloc(16, 7));
+      expect(spy).toHaveBeenCalledOnce();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("refuses a bind that is present and not a string (a missing cookie), or too long", () => {
@@ -176,11 +187,23 @@ describe("verify", () => {
     for (const x of [null, undefined, "", 7, {}, [mint().token], "et1_", "et1_!!!!", "x".repeat(100_000), `et1_${"A".repeat(100_000)}`]) expect(verify(x)).toEqual(INVALID);
   });
 
+  it("decodes nothing that is longer than the longest token", () => {
+    const spy = vi.spyOn(globalThis, "atob");
+    try {
+      expect(verify(`et1_${"A".repeat(2000)}`)).toEqual(INVALID);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("says `expired` only of a real token, at its second", () => {
     const t = mint();
     expect(verify(t.token, {}, { now: NOW + 59_999 }).ok).toBe(true);
     expect(verify(t.token, {}, { now: NOW + 60_000 })).toEqual({ ok: false, why: "expired" });
     expect(verify(t.token, { purpose: "share" }, { now: NOW + 60_000 })).toEqual(INVALID);
+    // The kind is read after the expiry (routing.md §2.3).
+    expect(verify(t.token, { kind: "user" }, { now: NOW + 60_000 })).toEqual({ ok: false, why: "expired" });
     expect(verify(mint({ ttlMs: "never" }).token, {}, { now: NOW * 10 }).ok).toBe(true);
   });
 
@@ -229,6 +252,22 @@ describe("keys", () => {
     expect(verifyToken(tokenKeys([[1, SECRET], [0, short]]), at, forged, o)).toEqual(INVALID);
   });
 
+  it("counts the secret's 32 bytes in bytes, and keeps the keys of two secrets of one length apart", () => {
+    const at16 = tokenKeys([[0, "é".repeat(16)]]);
+    expect(at16.secrets.size).toBe(1);
+    expect(() => tokenKeys([[0, "é".repeat(15) + "e"]])).toThrow(/shorter than 32 bytes/);
+    const [a, b] = ["a", "b"].map((c) => tokenKeys([[0, c.repeat(32)]])) as [typeof keys, typeof keys];
+    const from = (k: typeof keys) => mintToken(k, { shard: SHARD, component: "", now: NOW }, { purpose: "invite", ttlMs: "never" }).token;
+    const [ta, tb] = [from(a), from(b)];
+    expect([verifyToken(a, at, ta, o).ok, verifyToken(b, at, tb, o).ok]).toEqual([true, true]);
+    expect([verifyToken(a, at, tb, o), verifyToken(b, at, ta, o)]).toEqual([INVALID, INVALID]);
+  });
+
+  it("refuses a generation that does not fit in a token", () => {
+    expect(tokenKeys([[0xffff, SECRET]]).newest).toBe(0xffff);
+    for (const gen of [0x10000, -1, 1.5]) expect(() => tokenKeys([[0, SECRET], [gen, SECRET]])).toThrow(expect.objectContaining({ code: "TokenSecretMissing", message: expect.stringContaining(`generation ${gen} `) }));
+  });
+
   it("compares in a time that does not depend on where two values differ", () => {
     expect(equalBytes(Uint8Array.of(1, 2), Uint8Array.of(1, 2))).toBe(true);
     expect(equalBytes(Uint8Array.of(1, 2), Uint8Array.of(1, 3))).toBe(false);
@@ -247,8 +286,8 @@ describe("ctx.tokens", () => {
       return t;
     },
   });
-  const engine = (o: { shard?: string; tokens?: () => ReturnType<typeof tokenKeys> }) => {
-    const e = createEngine({ schema, functions: { invites: { invite } }, driver: createNodeSqliteDriver(), now: () => NOW, ...(o.tokens ? { tokens: o.tokens } : {}), ...(o.shard ? { shardName: () => o.shard } : {}) });
+  const engine = (o: { shard?: string; tokens?: () => ReturnType<typeof tokenKeys>; random?: () => number }) => {
+    const e = createEngine({ ...(o.random ? { random: o.random } : {}), schema, functions: { invites: { invite } }, driver: createNodeSqliteDriver(), now: () => NOW, ...(o.tokens ? { tokens: o.tokens } : {}), ...(o.shard ? { shardName: () => o.shard } : {}) });
     e.migrate();
     return e;
   };
@@ -256,6 +295,11 @@ describe("ctx.tokens", () => {
   it("a mutation's token names its shard", () => {
     const t = engine({ shard: SHARD, tokens: () => keys }).runMutation("invites:invite", {}).value as ReturnType<typeof mint>;
     expect(verify(t.token)).toEqual({ ok: true, shard: SHARD, hash: t.hash, expiresAt: t.expiresAt });
+  });
+
+  it("its nonce never comes from `ctx.random()`: two runs with the same randomness mint two tokens", () => {
+    const token = () => (engine({ shard: SHARD, tokens: () => keys, random: () => 0.5 }).runMutation("invites:invite", {}).value as ReturnType<typeof mint>).token;
+    expect(token()).not.toBe(token());
   });
 
   it("without a secret, or in a shard that does not know its name, `mint` throws", () => {

@@ -39,10 +39,10 @@
 //   double1..12 = 0   double13 = the Auth shard's number
 //
 // Refused routable tokens (#248, `recordTokenEvent`): a point with `blob5 = "token"` per `ctx.tokens.verify` that refused one,
-// not sampled, never the token:
+// sampled as executions are (anybody can send tokens that are refused), never the token:
 //   blob1..9 = project, env, "", "", "token", why ("invalid" | "ahead": a newer key generation than this Worker's |
 //              "expired"), "", "", ""
-//   double1..12 = 0
+//   double1..12 = 0   double13 = weight (1 / sample rate; double5, the execution weight, is 0)
 //
 // Sampling: EMBER_METRICS_SAMPLE (Worker var, 0..1, default 1). Errors are always written.
 // EMBER_TRACE = "1" also logs one `ember:exec {json}` line per execution (what `ember logs --fn/--shard` filters on).
@@ -335,16 +335,17 @@ export function recordLineageEvent(env: TelemetryEnv, e: { source: number; why: 
   }
 }
 
-/** Counts a token `ctx.tokens.verify` refused (#248). Never throws. */
-export function recordTokenEvent(env: TelemetryEnv, why: "invalid" | "ahead" | "expired"): void {
+/** Counts a token `ctx.tokens.verify` refused (#248), under the sample rate: whoever sends junk decides how many there are. Never throws. */
+export function recordTokenEvent(env: TelemetryEnv, why: "invalid" | "ahead" | "expired", random: () => number = Math.random): void {
   try {
     const project = str(env.EMBER_PROJECT, "unknown");
     const envName = str(env.EMBER_ENV, "unknown");
     if (env.EMBER_TRACE === "1") console.log(`ember:token ${JSON.stringify({ project, env: envName, why })}`);
+    if (!sampleExecution(env, false, random)) return;
     dataset(env)?.writeDataPoint({
       indexes: [`${project}/${envName}`],
       blobs: [project, envName, "", "", "token", why, "", "", ""],
-      doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 / sampleRate(env)],
     });
   } catch (err) {
     console.error("ember: metrics write failed", err);

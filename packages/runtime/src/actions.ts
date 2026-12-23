@@ -185,6 +185,8 @@ export interface RunActionOptions {
   prepared?: boolean;
   /** The id of the job that runs it (the same on each of the job's runs): `ctx.authAdmin`'s writes derive theirs from it. */
   job?: string;
+  /** An HTTP action called it, itself or through others: it has no shard of its own to mint a token for. */
+  http?: boolean;
 }
 
 /**
@@ -316,7 +318,7 @@ export class ActionRunner {
     try {
       const system = !!opts.system && identity === null;
       checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
-      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }));
+      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http);
       const value = await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");
@@ -383,8 +385,7 @@ export class ActionRunner {
     try {
       shard = typeof route.shard === "function" ? route.shard(request) : (route.shard ?? "global:main");
       if (!isValidShardName(shard)) throw new ActionCallError("bad_shard", `Invalid shard ${JSON.stringify(shard)} for ${label}`);
-      // No `mint`: its shard is only its calls' target, `global:main` by default, where no token should lead.
-      const ctx = { ...this.ctx(shard, identity, scope), tokens: this.tokens(scope, null) };
+      const ctx = this.ctx(shard, identity, scope, false, undefined, true);
       const res = await runHandler((own) => route.handler.handler(own(ctx), request));
       if (!(res instanceof Response)) throw new Error(`${label} did not return a Response`);
       status = res.status;
@@ -412,8 +413,12 @@ export class ActionRunner {
     }
   }
 
-  /** `system`: a system run's ctx (no identity): its shard calls check no `fromAuth` claim. */
-  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun): ActionCtx {
+  /**
+   * `system`: a system run's ctx (no identity): its shard calls check no `fromAuth` claim. `http`: an HTTP action's, or
+   * that of an action it runs. No `ctx.tokens.mint`: the shard is only the calls' target, `global:main` by default, where
+   * no token should lead.
+   */
+  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun, http = false): ActionCtx {
     system &&= identity === null;
     const handle = this.handle(shard, identity, scope, system);
     const storage = actionStorage(this.env, shard, () => this.shardApi(shard));
@@ -424,7 +429,7 @@ export class ActionRunner {
     return {
       ...handle,
       storage,
-      tokens: this.tokens(scope, shard),
+      tokens: this.tokens(scope, http ? null : shard),
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {
@@ -438,7 +443,7 @@ export class ActionRunner {
       runAction: async (ref: unknown, args?: unknown, o?: { /** `runActionAs`, from a component. */ runKey?: string }) => {
         const { name } = this.resolve(scope, ref, "action");
         const of = scope.path.length && o?.runKey !== undefined ? { job: JSON.stringify([...scope.path, o.runKey]), writes: new Map() } : run;
-        const out = await this.run(name, args ?? {}, shard, identity, { internal: true, ...(system ? { system } : {}), ...(of ? { run: of } : {}) });
+        const out = await this.run(name, args ?? {}, shard, identity, { internal: true, ...(system ? { system } : {}), ...(of ? { run: of } : {}), ...(http ? { http } : {}) });
         if (!out.ok) throw callError(out.error);
         return out.value;
       },

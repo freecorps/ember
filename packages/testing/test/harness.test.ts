@@ -863,10 +863,17 @@ describe("routable tokens (ctx.tokens)", () => {
       check: c.action({ args: { token: v.string() }, handler: async (ctx, { token }) => (await ctx.tokens.verify(token, { purpose: "invite", kind: "org" })).ok }),
       mintInAction: c.action({ args: {}, handler: async (ctx) => ctx.tokens.mint({ purpose: "invite", ttlMs: 60_000 }).token }),
     };
+    const viaHttp = httpRouter().route({
+      path: "/box",
+      method: "POST",
+      handler: httpAction(async (ctx) => Response.json(await ctx.runAction(anyApi.own!.box!, { fn: "mintInAction" }).then(() => "minted", (e: { message: string }) => e.message))),
+    });
     const box = action({ args: { fn: v.string(), token: v.optional(v.string()) }, handler: async (ctx, a) => ctx.runAction(unsafeRef(`@box/lib:${a.fn}`), a.token === undefined ? {} : { token: a.token }) });
-    using t = emberTest({ schema, modules: { invites: { invite }, own: { box } }, app: defineApp().use(defineComponent({ name: "box", schema: none, functions: { lib } })) });
+    using t = emberTest({ schema, http: viaHttp, modules: { invites: { invite }, own: { box } }, app: defineApp().use(defineComponent({ name: "box", schema: none, functions: { lib } })) });
     const theirs = (await t.run((ctx) => (ctx as unknown as { runMutation(r: unknown, a: unknown): string }).runMutation(unsafeRef("@box/lib:mint"), {}), { shard: "org:a" })) as string;
     const ours = (await t.mutation(anyApi.invites!.invite!, {}, { shard: "org:a" })) as string;
+    // An HTTP action has no shard of its own, nor have the actions it runs, however deep.
+    expect(await (await t.fetch("/box", { method: "POST" })).json()).toMatch(/HTTP action has no shard of its own/);
     const inBox = (fn: string, token?: string) => t.action(anyApi.own!.box!, { fn, token }, { shard: "org:a" }) as Promise<unknown>;
     expect((await t.tokens.verify(theirs, { purpose: "invite", kind: "org" })).ok).toBe(false);
     expect([await inBox("check", theirs), await inBox("check", ours), await inBox("check", (await inBox("mintInAction")) as string)]).toEqual([true, false, true]);

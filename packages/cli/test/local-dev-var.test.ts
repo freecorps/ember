@@ -11,6 +11,9 @@ import { miniflareOptions } from "../src/local.ts";
 import { fakeAccount } from "./fake-account.ts";
 import { TMP } from "./helpers.ts";
 
+/** The runtime's own reading of a Worker's variables (by URL: its files are not in this project's types). */
+const TOKENS = new URL("../../runtime/src/tokens.ts", import.meta.url).href;
+
 const root = join(TMP, `local-dev-var-${process.pid}`);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 let n = 0;
@@ -50,6 +53,24 @@ describe("EMBER_LOCAL_DEV: ember dev only", () => {
     await run(cf, repo(), "local");
     expect(uploaded(cf).map((b) => b.name)).toContain("EMBER_ENV");
     expect(uploaded(cf).map((b) => b.name)).not.toContain(LOCAL_DEV_VAR);
+  });
+
+  it("so the Worker of that deploy has no token secret of its own: what the repository publishes signs nothing there", async () => {
+    const { tokenKeysOf } = (await import(TOKENS)) as { tokenKeysOf(env: Record<string, unknown>): { newest: number } };
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    await run(cf, repo(), "local");
+    const vars = Object.fromEntries(uploaded(cf).flatMap((b) => (b.text === undefined ? [] : [[b.name, b.text]])));
+    expect(vars.EMBER_ENV).toBe("local");
+    expect(() => tokenKeysOf(vars)).toThrow(expect.objectContaining({ code: "TokenSecretMissing" }));
+    expect(tokenKeysOf({ ...vars, [LOCAL_DEV_VAR]: "1" }).newest).toBe(0);
+  });
+
+  it("ember deploy refuses a token secret in ember.json vars (a committed file), and says how to set it", async () => {
+    for (const name of ["EMBER_TOKEN_SECRET", "EMBER_TOKEN_SECRET_R3"]) {
+      const cf = fakeAccount({ namespaces: true, versions: true });
+      await expect(run(cf, repo({ environments: { prod: { vars: { [name]: "x".repeat(40) } } } }), "prod")).rejects.toThrow(new RegExp(`${name} signs the app's tokens.*wrangler secret put EMBER_TOKEN_SECRET --name ember-chat-prod`));
+      expect(cf.calls).toEqual([]);
+    }
   });
 
   it("ember deploy refuses it in ember.json vars (before any Cloudflare call), and as a component binding", async () => {

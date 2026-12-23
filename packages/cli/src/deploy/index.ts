@@ -397,6 +397,9 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   if (env.config.vars && Object.hasOwn(env.config.vars, E2EE_SEEN_VAR)) throw new Error(`ember.json vars: ${E2EE_SEEN_VAR} is set by ember deploy (the app has used .e2ee()); remove it`);
   // EMBER_LOCAL_DEV marks `ember dev` (Better Auth's rate limiter off): never on a deployed Worker.
   if (env.config.vars && Object.hasOwn(env.config.vars, LOCAL_DEV_VAR)) throw new Error(`ember.json vars: ${LOCAL_DEV_VAR} marks the Worker \`ember dev\` runs (it turns Better Auth's rate limiter off); remove it`);
+  // A var is plain text in a committed file: whoever reads it could mint tokens.
+  const tokenVars = Object.keys(env.config.vars ?? {}).filter((n) => /^EMBER_TOKEN_SECRET(_R\d+)?$/.test(n));
+  if (tokenVars.length) throw new Error(`ember.json vars: ${tokenVars.join(", ")} signs the app's tokens (ctx.tokens) and must be a secret, not a var; remove it and run \`openssl rand -base64 32 | bunx wrangler secret put EMBER_TOKEN_SECRET --name ${workerName(c.project, env.name)}\``);
   for (const name of [AUTH_SHARDS_VAR, PLACE_KEY_SECRET]) if (env.config.vars && Object.hasOwn(env.config.vars, name)) throw new Error(`ember.json vars: ${name} is set by ember deploy from ember.shards (auth.config.ts); remove it`);
   if (env.config.vars && Object.hasOwn(env.config.vars, QUEUE_PARTITIONS_VAR)) throw new Error(`ember.json vars: ${QUEUE_PARTITIONS_VAR} is set by ember deploy from "queues.partitions"; remove it`);
   // EMBER_ACTIONS_<i> / EMBER_INDEXING_<i> / EMBER_QUEUE_DRAINING: the queue partitions' bindings, before any Cloudflare call.

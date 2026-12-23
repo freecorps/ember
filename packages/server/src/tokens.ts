@@ -25,6 +25,8 @@ const BLOCK = 32;
 const MAX_NAME_BYTES = 635;
 const MAX_BYTES = HEAD + Math.ceil((2 + MAX_NAME_BYTES) / BLOCK) * BLOCK + TAG;
 const MAX_CHARS = TOKEN_PREFIX.length + Math.ceil((MAX_BYTES * 4) / 3);
+/** The highest generation that fits in a token (`_R<n>`). */
+export const MAX_TOKEN_GENERATION = 0xffff;
 /** The longest `purpose` and `bind`, in bytes. */
 const MAX_TEXT_BYTES = 256;
 
@@ -36,7 +38,7 @@ const decode = (b: Uint8Array): string => new TextDecoder("utf-8", { fatal: true
 export interface TokenMintOptions {
   /** What the token is for (`"invite"`). `verify` must name the same; the token does not show it. */
   purpose: string;
-  /** How long it is valid, or `"never"`: then only its row can end it. */
+  /** How long it is valid (at least 1), or `"never"`: then only its row can end it. */
   ttlMs: number | "never";
   /**
    * A value that `verify` must be given again: a cookie set for this flow (OAuth's `state`), a user's id. At most 256 bytes.
@@ -64,8 +66,8 @@ export interface TokenVerifyOptions {
 }
 
 /**
- * `invalid`: not a token of this deployment, purpose, `bind` and kind (which one is not said). `expired`: it was, and its
- * time is over.
+ * `invalid`: not a token of this deployment, purpose, `bind` and kind (which one is not said). `expired`: a token of this
+ * deployment, purpose and `bind` whose time is over; the kind of its shard is not looked at.
  */
 export type VerifiedToken = { ok: true; shard: string; hash: string; expiresAt: number | null } | { ok: false; reason: "invalid" | "expired" };
 
@@ -75,7 +77,7 @@ export interface TokenMinter {
   mint(options: TokenMintOptions): MintedToken;
 }
 
-/** `ctx.tokens` of an action. An HTTP action has no shard of its own: its `mint` throws. */
+/** `ctx.tokens` of an action. An HTTP action has no shard of its own: its `mint` throws, and so does that of the actions it runs. */
 export interface ActionTokens extends TokenMinter {
   /**
    * Checks a token and reads its shard, with no request of any kind. It proves only that this deployment minted it: ask the
@@ -99,13 +101,13 @@ export interface TokenKeys {
 
 /**
  * The keys of `EMBER_TOKEN_SECRET[_R<n>]`, as `[generation, secret]`. Throws `TokenSecretMissing` without one, or when the
- * newest is too short. An older one that is too short verifies nothing.
+ * newest is too short, or for a generation that does not fit in a token. An older one that is too short verifies nothing.
  */
 export function tokenKeys(generations: Iterable<readonly [number, string]>): TokenKeys {
   const secrets = new Map<number, string>();
   let newest = -1;
   for (const [gen, secret] of generations) {
-    if (!Number.isInteger(gen) || gen < 0 || gen > 0xffff) continue;
+    if (!Number.isInteger(gen) || gen < 0 || gen > MAX_TOKEN_GENERATION) throw new EmberError("TokenSecretMissing", `ctx.tokens: generation ${gen} of EMBER_TOKEN_SECRET does not fit in a token (0 to ${MAX_TOKEN_GENERATION})`);
     newest = Math.max(newest, gen);
     if (enc.encode(secret).length >= MIN_TOKEN_SECRET_BYTES) secrets.set(gen, secret);
   }
@@ -204,7 +206,7 @@ export const tokenHash = (token: string): string | null => (parse(token) ? hashO
 const bad = (message: string): EmberError => new EmberError("ValidationError", `ctx.tokens.${message}`);
 
 /** A `purpose`, or a `bind` to mint with. */
-const isText = (x: unknown): x is string => typeof x === "string" && wellFormed(x) === x && enc.encode(x).length <= MAX_TEXT_BYTES;
+const isText = (x: unknown): x is string => typeof x === "string" && x.length <= MAX_TEXT_BYTES && wellFormed(x) === x && enc.encode(x).length <= MAX_TEXT_BYTES;
 
 function checkPurpose(call: string, purpose: unknown): asserts purpose is string {
   if (!isText(purpose) || !purpose) throw bad(`${call}: purpose must be a non-empty string of at most ${MAX_TEXT_BYTES} bytes`);
@@ -225,8 +227,8 @@ export function mintToken(keys: TokenKeys, at: MintAt, o: TokenMintOptions): Min
   if ("bind" in o && !isText(bind)) throw bad(`mint: bind must be a string of at most ${MAX_TEXT_BYTES} bytes, or left out (is a cookie missing?)`);
   let exp = NEVER;
   if (ttlMs !== "never") {
-    exp = typeof ttlMs === "number" && ttlMs > 0 ? Math.ceil((at.now + ttlMs) / 1000) : NaN;
-    if (!(exp < NEVER)) throw bad(`mint: ttlMs must be a positive number of milliseconds that ends before the year 2106, or "never"`);
+    exp = typeof ttlMs === "number" && ttlMs >= 1 ? Math.ceil((at.now + ttlMs) / 1000) : NaN;
+    if (!(exp < NEVER)) throw bad(`mint: ttlMs must be a number of milliseconds, at least 1, that ends before the year 2106, or "never"`);
   }
   const name = enc.encode(at.shard);
   if (wellFormed(at.shard) !== at.shard || name.length > MAX_NAME_BYTES) throw bad(`mint: the shard's name ${JSON.stringify(at.shard)} does not fit in a token`);
@@ -292,7 +294,7 @@ export function actionTokens(host: {
 }): ActionTokens {
   return {
     mint: (o) => {
-      if (host.shard === null) throw new EmberError("InvalidFunction", "ctx.tokens.mint: an HTTP action has no shard of its own: run a mutation in the shard the token must lead to");
+      if (host.shard === null) throw new EmberError("InvalidFunction", "ctx.tokens.mint: an HTTP action has no shard of its own, nor have the actions it runs: run a mutation in the shard the token must lead to");
       return mintToken(host.keys(), { shard: host.shard, component: host.component, now: host.now() }, o);
     },
     verify: async (token, o) => {

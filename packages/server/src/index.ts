@@ -240,6 +240,7 @@ export {
   equalText,
   TOKEN_PREFIX,
   MIN_TOKEN_SECRET_BYTES,
+  MAX_TOKEN_GENERATION,
   type ActionTokens,
   type MintedToken,
   type TokenKeys,

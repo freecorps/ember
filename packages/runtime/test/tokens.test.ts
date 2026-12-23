@@ -4,7 +4,7 @@ import { createExecutionContext, env, waitOnExecutionContext } from "cloudflare:
 import { afterEach, describe, expect, it } from "vitest";
 import { mintToken, type MintedToken } from "@freecorps/ember-server";
 import { expectedTokenVectors, runTokenVectors } from "../../server/test/token-vectors.ts";
-import { setMetricsSink } from "../src/metrics.ts";
+import { recordTokenEvent, setMetricsSink } from "../src/metrics.ts";
 import { tokenKeysOf } from "../src/tokens.ts";
 import { api } from "./helpers.ts";
 import worker from "./worker.ts";
@@ -103,9 +103,29 @@ describe("ctx.tokens", () => {
     expect(await post("/t/accept", token, { EMBER_TOKEN_SECRET: undefined })).toMatchObject({ status: 500, objects: 0 });
   });
 
-  it("only `EMBER_ENV = local` has a secret of its own", () => {
-    expect(tokenKeysOf({ EMBER_ENV: "local" }).newest).toBe(0);
-    for (const e of ["dev", "production", "LOCAL", undefined]) expect(() => tokenKeysOf({ EMBER_ENV: e })).toThrow(expect.objectContaining({ code: "TokenSecretMissing" }));
-    expect(() => tokenKeysOf({ EMBER_ENV: "local", EMBER_TOKEN_SECRET: "short" })).toThrow(expect.objectContaining({ code: "TokenSecretMissing" }));
+  it("an action that an HTTP action runs cannot mint either, however deep; the same action run in a shard can", async () => {
+    expect(await post("/t/mint-nested", "")).toMatchObject({ status: 200, body: { refused: "InvalidFunction" } });
+    expect(await mint("tokens:mintDeeper", "action")).toMatchObject({ token: expect.stringMatching(/^et1_/) });
+  });
+
+  it("a name that is no generation's is refused, not left out", () => {
+    const S = "a-secret-of-at-least-32-bytes-for-tests";
+    for (const name of ["_R0", "_R01", "_R65536", "_R20261223"]) {
+      for (const base of [{}, { EMBER_TOKEN_SECRET: S }, { EMBER_TOKEN_SECRET: S, EMBER_TOKEN_SECRET_R1: S }]) {
+        expect(() => tokenKeysOf({ ...base, [`EMBER_TOKEN_SECRET${name}`]: S }), name).toThrow(expect.objectContaining({ code: "TokenSecretMissing", message: expect.stringContaining(`EMBER_TOKEN_SECRET${name} is no generation`) }));
+      }
+    }
+    expect(tokenKeysOf({ EMBER_TOKEN_SECRET: S, EMBER_TOKEN_SECRET_R1: S, EMBER_TOKEN_SECRET_R65535: S, EMBER_TOKEN_SECRET_R0: "" }).newest).toBe(65535);
+  });
+
+  it("refused tokens are counted under the sample rate", () => {
+    const seen: Array<number[] | undefined> = [];
+    setMetricsSink({ writeDataPoint: (p) => void seen.push(p?.doubles) });
+    recordTokenEvent({ EMBER_METRICS_SAMPLE: "0.25" }, "invalid", () => 0.3);
+    recordTokenEvent({ EMBER_METRICS_SAMPLE: "0" }, "invalid", () => 0);
+    expect(seen).toEqual([]);
+    recordTokenEvent({ EMBER_METRICS_SAMPLE: "0.25" }, "invalid", () => 0.2);
+    recordTokenEvent({}, "expired", () => 0.99);
+    expect(seen).toEqual([[...new Array(12).fill(0), 4], [...new Array(12).fill(0), 1]]);
   });
 });

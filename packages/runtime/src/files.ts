@@ -11,6 +11,7 @@
 // `confirmUpload`, which is idempotent.
 
 import type { FileId } from "@freecorps/ember-values";
+import { isLocalDev } from "./local-dev.ts";
 import { readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { isRefusedCommit } from "./turn-guard.ts";
@@ -146,7 +147,7 @@ export function fileSignerFromEnv(env: EmberEnv, basePath = ""): FileSigner | nu
   if (s3) return s3Signer(s3);
   let secret = rotatedSecrets(env, "EMBER_STORAGE_SECRET")[0];
   if (!secret) {
-    if (!warnedDevSecret && env.EMBER_ENV !== "local") console.warn("ember: EMBER_STORAGE_SECRET is not set; file download URLs use an insecure dev secret");
+    if (!warnedDevSecret && !isLocalDev(env)) console.warn("ember: EMBER_STORAGE_SECRET is not set; file download URLs use an insecure dev secret");
     warnedDevSecret = true;
     secret = DEV_STORAGE_SECRET;
   }

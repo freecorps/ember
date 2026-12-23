@@ -753,7 +753,8 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       queue(shard, r.scheduled, r.cancelled);
       return r.value;
     };
-    const runAction = async (name: string, args: unknown, shard: string, internal: boolean): Promise<unknown> => {
+    /** `http`: an HTTP action called it (the runtime's `RunActionOptions.http`): it mints no token. */
+    const runAction = async (name: string, args: unknown, shard: string, internal: boolean, http = false): Promise<unknown> => {
       const f = fns.get(name) as AnyRegisteredFunction | undefined;
       if (!f || f.type !== "action" || (!internal && f.visibility !== "public")) throw errorFromWire({ code: "FunctionNotFound", message: `Function ${name} not found` });
       const a = withDefaults(f.args, args ?? {});
@@ -761,7 +762,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       if (!r.ok) throw errorFromWire({ code: "ValidationError", message: `Invalid arguments for ${name}: ${r.path}: ${r.message}`, data: { path: r.path, issues: [{ path: r.path, message: r.message }] } });
       try {
         checkShard(name, f.shard, shard, a, auth);
-        return await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path)), fail: failApi(f) }, a));
+        return await actionRun((own) => f.handler({ ...own(actionCtx(shard, splitFunctionName(name).path, http)), fail: failApi(f) }, a));
       } catch (e) {
         return asClientError(e);
       }
@@ -774,7 +775,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       queue(shard, [{ id, fn: name, args: args ?? {}, runAt, kind: f.type }], []);
       return id;
     };
-    const actionCtx = (shard: string, scope: readonly string[] = []): Record<string, unknown> => {
+    const actionCtx = (shard: string, scope: readonly string[] = [], http = false): Record<string, unknown> => {
       const handle = (s: string) => ({
         shard: s,
         runQuery: async (ref: AnyFunctionReference, args?: unknown) => runQuery(resolve(scope, ref), args, s),
@@ -842,7 +843,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         ...handle(shard),
         onShard: (s: string) => handle(s),
         shards: { list, fanOut },
-        runAction: async (ref: AnyFunctionReference, args?: unknown) => runAction(resolve(scope, ref), args, shard, true),
+        runAction: async (ref: AnyFunctionReference, args?: unknown) => runAction(resolve(scope, ref), args, shard, true, http),
         ...(scope.length ? { component: { name: scope.join("/"), config: scopesOf(schema).scope(scope)?.config } } : {}),
         auth: {
           getUserIdentity: async () => me(),
@@ -862,7 +863,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           bucket,
           now,
         }),
-        tokens: tokensOf(scope.join("/"), shard),
+        tokens: tokensOf(scope.join("/"), http ? null : shard),
         images: unsupported("ctx.images"),
         browser: unsupported("ctx.browser"),
         authAdmin: new Proxy({}, { get: (_t, m) => (typeof m === "string" && m !== "then" ? unsupported(`ctx.authAdmin.${m}`) : undefined) }),
@@ -976,7 +977,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
       if ("methodMismatch" in hit) return new Response(JSON.stringify({ ok: false, error: { code: "method_not_allowed", message: `${request.method} is not allowed on ${url.pathname}` } }), { status: 405 });
       const route = hit.route;
       const shard = typeof route.shard === "function" ? route.shard(request) : (route.shard ?? defaultShard);
-      const res = await actionRun((own) => route.handler.handler(own({ ...actionCtx(shard, route.scope), tokens: tokensOf(route.scope.join("/"), null) }) as never, request));
+      const res = await actionRun((own) => route.handler.handler(own(actionCtx(shard, route.scope, true)) as never, request));
       if (!(res instanceof Response)) throw new Error(`fetch(): ${route.method} ${url.pathname} did not return a Response`);
       return res;
     };
