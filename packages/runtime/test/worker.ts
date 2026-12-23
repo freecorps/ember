@@ -28,6 +28,8 @@ export const probes = {
   originSessions: new Map<string, boolean>(),
   originLookups: [] as string[],
   /** Deliveries of the replication test DO (`ReplicaBox`). */
+  /** Its targets that never answer (#597). */
+  replicaHangs: new Set<string>(),
   replicaDeliveries: [] as Array<{ target: string; args: import("@freecorps/ember-server").ReplicaApplyArgs }>,
 };
 
@@ -233,6 +235,7 @@ const replication: AuthOutboxOptions["replication"] = {
   backoffBaseMs: 1_000,
   backoffMaxMs: 4_000,
   deliver: async (_env, target, args) => {
+    if (probes.replicaHangs.has(target)) return new Promise(() => {});
     probes.replicaDeliveries.push({ target, args });
     if ("snapshot" in args && args.snapshot) return { seq: args.snapshot.end?.cut ?? 0, applied: args.snapshot.rows.length, skipped: 0 };
     const rows = (args as { rows: Array<{ seq: number }> }).rows;
