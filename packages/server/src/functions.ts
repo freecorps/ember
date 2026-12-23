@@ -51,6 +51,7 @@ import type { VectorSearchQuery, VectorSearchResult } from "./vector.ts";
 import type { AiSearchQuery, AiSearchResult } from "./aiSearch.ts";
 import type { AuthAdmin } from "./auth-admin.ts";
 import type { AuthCommands } from "./auth-commands.ts";
+import type { TxnState } from "./txn.ts";
 
 // ------------------------------------------------------------------------------------------------ db types
 
@@ -235,6 +236,12 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
    * (offline, optimistic) records nothing.
    */
   authCommands: AuthCommands;
+  /**
+   * State of this transaction (`defineTxnState`, contracts.md "Transaction state"): `ctx.txn.get(slot)` returns the
+   * slot's value, created on first use and shared by the handler, its middlewares, triggers and flushes; a slot with a
+   * `flush` is written out before the mutation commits. Not in component functions (v1).
+   */
+  txn: TxnState;
 }
 /**
  * SQL over the app's private tables, inside a mutation. `exec` runs one statement with bound parameters and returns

@@ -91,7 +91,22 @@ export {
 } from "./auth-admin.ts";
 export { errorCodesOf, isLazyFunction, lazyActions, loadFunction, type LazyActionMeta } from "./lazy.ts";
 export * from "./crons.ts";
-export * from "./triggers.ts";
+export {
+  defineTriggers,
+  isTriggersDefinition,
+  resolveTriggers,
+  trigger,
+  TRIGGER_BIND,
+  triggersOf,
+  type Change,
+  type DefineTriggers,
+  type Trigger,
+  type TriggerCtx,
+  type TriggerOptions,
+  type TriggersDefinition,
+  type TriggersInput,
+} from "./triggers.ts";
+export { defineTxnState, type DefineTxnState, type TxnState, type TxnStateOptions, type TxnStateSlot } from "./txn.ts";
 export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
 export { actionRun, syncRun, syncValue, syncValues, type SyncValue } from "./sync-value.ts";
