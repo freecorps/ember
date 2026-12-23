@@ -91,6 +91,7 @@ const SHAPES: Record<string, Shape> = {
   hookArgsGone: { is: `customAction(action, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, onSuccess: async ({ args }) => { if (args.note && !(await ctx.auth.getUserIdentity())) throw new Error("denied"); } }) })`, args: `note: v.string(),`, sent: { note: "secret" }, handler: `async (_ctx: any, args: any) => { delete args.note; return 1; }` },
   hookArgsDeep: { is: hooked(`async ({ args }) => { await ctx.db.insert("audit", { by: (args.tags as any).join() }); }`), args: `tags: v.array(v.string()),`, sent: { tags: ["a"] }, handler: `async (_ctx: any, args: any) => { args.tags.push("b"); args.tags = ["c"]; return 1; }` },
   hookArgsHeld: { is: `customMutation(mutation, desk12)`, pre: `const given = 12;\nconst desk12 = { args: {}, input: async (ctx: MutationCtx, _args: {}) => { ${SIGNED} return { ctx: { reader: given }, args: {}, onSuccess: async ({ args }: { args: any }) => { await ctx.db.insert("audit", { by: String(args.note) }); } }; } };`, args: `note: v.string(),`, sent: { note: "n" }, handler: `async (ctx: any, args: any) => { args.note = "other"; return ctx.reader; }` },
+  hookQuoted: { is: `customMutation(mutation, desk13)`, pre: `const desk13 = { "args": { "card": v.string() }, "input": async (ctx: MutationCtx, { card }: { card: string }) => { ${SIGNED} return { "ctx": { "reader": card }, "args": {}, "onSuccess": async ({ "ctx": c, "result": result }: { ctx: MutationCtx; result: unknown }) => { await c.db.insert("audit", { by: JSON.stringify(result) }); } }; } };`, sent: { card: "c1" } },
   hookMethod: { is: `customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: {}, args: {}, async onSuccess() { ${SIGNED} } }) })` },
   hookThrows: { is: hooked(`async () => { throw new Error("denied"); }`).replace(SIGNED, `if (await ctx.auth.getUserIdentity()) return { ctx: {}, args: {} };`) },
   hookMaybe: { is: `customMutation(mutation, { args: {}, input: async (ctx) => { if (!(await ctx.auth.getUserIdentity())) return { ctx: {}, args: {}, onSuccess: async () => { throw new Error("denied"); } }; return { ctx: { reader: 2 }, args: {} }; } })` },
@@ -309,6 +310,12 @@ export const leveledFn = leveled({ level: "staff", args: { id: v.id("docs") }, h
 const byLevel = async (ctx: QueryCtx, { level }: { level?: Level }) => { if (level && !(await ctx.auth.getUserIdentity())) throw new Error("denied"); return { floor: 1 }; };
 export const floors = customQuery(query, customCtx(byLevel));
 export const floorsFn = floors({ args: {}, handler: async (ctx) => ctx.floor.toFixed() });
+export const methods = customQuery(query, { args: {}, async input(ctx, _args, extra: { level: Level }) { if (extra.level === "staff" && !(await ctx.auth.getUserIdentity())) throw new Error("denied"); return { ctx: { level: extra.level }, args: {} }; } });
+export const methodsFn = methods({ level: "staff", args: { id: v.id("docs") }, handler: async (ctx) => ctx.level });
+export const hooked = customMutation(mutation, { args: {}, input: async (ctx) => ({ ctx: { a: 1 }, args: {}, onSuccess: async ({ result }) => { await ctx.db.insert("audit", { by: String(result) }); } }) });
+export const hookedFn = hooked({ args: { id: v.id("docs") }, handler: async (ctx) => ctx.a });
+export const hookedBoth = customMutation(mutation, { args: {}, input: async (_ctx) => ({ ctx: { a: 1 }, args: {}, async onSuccess({ ctx, result }) { await ctx.db.insert("audit", { by: String(result) }); } }) });
+export const hookedBothFn = hookedBoth({ args: { id: v.id("docs") }, handler: async (ctx) => ctx.a });
 type Books = NamedTableInfo<DataModel, "docs">;
 const spine = (book: Books["document"]): string => book.body;
 const isShown = (by?: string): ExpressionOrValue<boolean> => by !== "nobody";
@@ -320,7 +327,7 @@ export const spines = query({ args: {}, handler: async (ctx) => (await ctx.db.qu
     const manual = a.r.findings.filter((f) => f.severity === "manual");
     expect(manual.map((f) => f.code)).toEqual(["trigger-builder"]);
     expect(manual[0]!.message).toMatch(/in Ember it does: `inlineFn` \(b\.ts:\d+\)\. Decide/);
-    const out = await compare(a, ["lendFn", "leveledFn"].map((fn): Call => ({ fn, kind: fn === "leveledFn" ? "query" : "mutation", ...(fn === "lendFn" ? { args: { card: "c1", note: "soon" } } : {}) })));
+    const out = await compare(a, ["lendFn", "leveledFn", "methodsFn", "hookedFn", "hookedBothFn"].map((fn): Call => ({ fn, kind: ["leveledFn", "methodsFn"].includes(fn) ? "query" : "mutation", ...(fn === "lendFn" ? { args: { card: "c1", note: "soon" } } : {}) })));
     expect(holes(out)).toEqual({});
     for (const line of [`type Books = DataModel["docs"];`, `type ExprOrValue as ExpressionOrValue, type IndexRange,`]) expect(a.text).toContain(line);
     const files = ["b.ts", "triggers.ts"].map((f) => join(a.dir, "ember", f));
@@ -361,11 +368,68 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
         { "renews.ts": `import type { MutationCtx } from "./_generated/server";\nexport async function renews({ ctx: c }: { ctx: MutationCtx; n: number }) { const { db } = c; const inner = async () => { await db.insert("docs", { body: "x" }); }; await inner(); }\n` },
       ),
     ).toEqual([["manual", expect.stringMatching(new RegExp(`^${["plain", "byId", "byAny", "byTable", "helped", "among", "bySigned"].map((n) => `\`${n}\` \\(b\\.ts:\\d+\\)`).join(", ")}$`)), ""]]);
+    // What a component runs, and what it answers for a row of the table, however its keys are written.
+    const define = (n: string, table: string, one: string) => `export const ${n} = migrations.define({ ${table}: "docs", ${one}: async (_c: any, _d: any) => ({ body: "x" }) } as any);\n`;
+    const writes = (n: string, one: string) => `export const ${n} = migrations.define({ table: "audit", ${one}: async (c: any, _d: any) => { await c.db.insert("docs", { body: "x" }); } } as any);\n`;
+    expect(await item("item-component", `import { Migrations } from "@convex-dev/migrations";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${define("bare", "table", "migrateOne")}${define("quoted", '"table"', '"migrateOne"')}${define("computed", '["table"]', '["migrateOne"]')}${writes("writes", "migrateOne")}${writes("writesComputed", '["migrateOne"]')}`)).toEqual([["manual", expect.stringMatching(new RegExp(`^${["bare", "quoted", "computed", "writes", "writesComputed"].map((n) => `\`${n}\` \\(b\\.ts:\\d+\\)`).join(", ")}$`)), ""]]);
     // In Convex a write runs the triggers of the `Triggers` it is wrapped with.
     expect(await item("item-twice", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("docs", async (ctx) => { await ctx.db.insert("audit", { by: "other" }); });\n`)).toEqual([["manual", "", "`docs`: more than one `Triggers`"]]);
     expect(await item("item-other", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("audit", async () => {});\n`)).toEqual([["review", "", ""]]);
     expect(await item("item-no-triggers", `export const one = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); } });\n`)).toEqual([]);
   }, 120_000);
+
+  it("a write with no trigger in Convex is named by whatever way its ctx goes, and one whose ctx is wrapped is not", async () => {
+    const WRITE = `insert("docs", { body: "x" })`;
+    const F = "async (c: any) =>";
+    // What each mutation runs with its `ctx` (`CTX`), and what stands beside it. Each writes to `docs`.
+    const ways: Record<string, [string, string?]> = {
+      copyDeclares: [`const copy = { ...triggers.wrapDB(ctx), reader: { db: CTX.db } }; await copy.reader.db.${WRITE};`],
+      copyHanded: [`await copyHanded0({ ...triggers.wrapDB(ctx), reader: CTX });`, `const copyHanded0 = ${F} { await c.reader.db.${WRITE}; };`],
+      copyNested: [`const copy = { ...triggers.wrapDB(ctx), reader: CTX }; const again = { ...copy, n: 1 }; await again.reader.db.${WRITE};`],
+      rest: [`await rest0(1, CTX);`, `const rest0 = async (...args: any[]) => { await args[1].db.${WRITE}; };`],
+      restPattern: [`await restPattern0(CTX, 1);`, `const restPattern0 = async (...[c]: any[]) => { await c.db.${WRITE}; };`],
+      restOn: [`await restOn0(1, CTX);`, `const restOn0 = async (...args: any[]) => { await restOn1(...args); };\nconst restOn1 = async (n: number, c: any) => { await c.db.${WRITE}; };`],
+      restEach: [`await restEach0(CTX);`, `const restEach0 = async (...args: any[]) => { for (const c of args) await c.db.${WRITE}; };`],
+      byDefault: [`await byDefault0(CTX);`, `const byDefault0 = async (c: any, on = c) => { await on.db.${WRITE}; };`],
+      byDefaultInner: [`const save = async (c: any = CTX) => { await c.db.${WRITE}; }; await save();`],
+      byDefaultPattern: [`await byDefaultPattern0(CTX, {});`, `const byDefaultPattern0 = async (c: any, { db = c.db }: any) => { await db.${WRITE}; };`],
+      args: [`await args0(CTX);`, `async function args0(_c: any) { await arguments[0].db.${WRITE}; }`],
+      returned: [`const c = returned0(CTX); await c.db.${WRITE};`, `const returned0 = (c: any) => ({ ...c, n: 1 });`],
+      returnedLater: [`const { on } = await returnedLater0(CTX); await on.db.${WRITE};`, `const returnedLater0 = async (c: any) => { return { on: c }; };`],
+      closure: [`await closure0(CTX)();`, `const closure0 = (c: any) => async () => { await c.db.${WRITE}; };`],
+      later: [`let c: any; const save = async () => { await c.db.${WRITE}; }; c = CTX; await save();`],
+      module: [`module0 = CTX; await module1();`, `let module0: any;\nconst module1 = async () => { await module0.db.${WRITE}; };`],
+      field: [`const box: any = {}; box.c = CTX; await box.c.db.${WRITE};`],
+      made: [`await new Made0(CTX).save();`, `class Made0 { constructor(private readonly c: any) {} async save() { await this.c.db.${WRITE}; } }`],
+      list: [`for (const c of [CTX]) await c.db.${WRITE};`],
+      listEach: [`await Promise.all([CTX].map(async (c: any) => await c.db.${WRITE}));`],
+      assigned: [`const c: any = Object.assign({}, CTX, { n: 1 }); await c.db.${WRITE};`],
+      called: [`await called0.call(null, CTX);`, `const called0 = ${F} { await c.db.${WRITE}; };`],
+      applied: [`await applied0.apply(null, [CTX]);`, `const applied0 = ${F} { await c.db.${WRITE}; };`],
+      bound: [`await bound0.bind(null, CTX)();`, `const bound0 = ${F} { await c.db.${WRITE}; };`],
+      method: [`const save = CTX.db.insert.bind(CTX.db); await save("docs", { body: "x" });`],
+      methodNamed: [`const how = "insert" as const; await (CTX.db as any)[how]("docs", { body: "x" });`],
+      methodQuoted: [`await CTX.db["insert"]("docs", { body: "x" });`],
+      and: [`const c: any = 1 && CTX; await c.db.${WRITE};`],
+      computed: [`const at = "k"; const o: any = { [at]: CTX }; await o.k.db.${WRITE};`],
+      key: [`const at = "db"; await (CTX as any)[at].${WRITE};`],
+      overloaded: [`await overloaded0(CTX);`, `async function overloaded0(c: any): Promise<void>;\nasync function overloaded0(c: any, n: number): Promise<void>;\nasync function overloaded0(c: any) { await c.db.${WRITE}; }`],
+      heir: [`const d: Heir0 = new Heir1(); await d.save(CTX);`, `class Heir0 { async save(_c: any) {} }\nclass Heir1 extends Heir0 { override async save(c: any) { await c.db.${WRITE}; } }`],
+      among: [`await [${F} { await c.db.${WRITE}; }][0]!(CTX);`],
+      caught: [`try { throw CTX; } catch (c: any) { await c.db.${WRITE}; }`],
+      tagged: [`const { ...all } = CTX; await all.db.${WRITE};`],
+      switched: [`let w: any = triggers.wrapDB(ctx); w = CTX; await w.db.${WRITE};`],
+    };
+    const sourceOf = (of: string) => `${HEAD}${TRIGGERS}\n${Object.entries(ways).map(([n, [run, pre]]) => `${pre ?? ""}\nexport const ${n} = mutation({ args: {}, handler: async (ctx: any) => { ${run.replaceAll("CTX", of)} } });`).join("\n")}\n`;
+    const named = async (name: string, of: string) => {
+      const { r } = await app(name, sourceOf(of), {}, true);
+      const f = r.findings.filter((x) => x.code === "trigger-builder");
+      return [f.map((x) => x.severity), Object.keys(ways).filter((n) => !f[0]!.message.includes(`\`${n}\` (`))] as const;
+    };
+    expect(await named("ways-plain", "ctx")).toEqual([["manual"], []]);
+    // The same through a wrapped one: every write fires them in both.
+    expect(await named("ways-wrapped", "triggers.wrapDB(ctx)")).toEqual([["review"], Object.keys(ways)]);
+  }, 60_000);
 
   it("one made from itself is refused, however many builders one is made from", async () => {
     const made = async (name: string, source: string) => (await app(name, `${HEAD}${source}`, {}, true)).r.findings.filter((f) => f.code === "custom-builder").map((f) => f.message);
@@ -373,6 +437,9 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
     expect(await made("cycle-names", `const d: any = e;\nconst e: any = d;\n${uses("d")}${uses("e")}`)).toEqual([expect.stringContaining("`d` is a constant made from itself"), expect.stringContaining("`e` is a constant made from itself")]);
     expect(await made("cycle-builders", `const d: any = customMutation(e, customCtx(async (ctx: any) => { ${SIGNED} return {}; }));\nconst e: any = customMutation(d, customCtx(async () => ({})));\n${uses("d")}${uses("e")}`)).toEqual([expect.stringMatching(/^d \(customMutation\) was not converted.*it is made from itself/), expect.stringMatching(/^e \(customMutation\) was not converted.*it is made from itself/)]);
     expect(await made("cycle-one", `const d: any = customMutation(d, customCtx(async () => ({})));\n${uses("d")}`)).toEqual([expect.stringContaining("it is made from itself")]);
+    // Those that are not on it say so, asked before the ones that are or after, and those that are not over it convert, also one on another.
+    expect(await made("cycle-beside", `const d: any = customMutation(e, customCtx(async () => ({})));\nconst e: any = customMutation(d, customCtx(async () => ({})));\nconst over = customMutation(d, customCtx(async () => ({ a: 1 })));\nconst beside = customMutation(mutation, customCtx(async (ctx) => { ${SIGNED} return { a: 1 }; }));\nconst besideTwo = customMutation(beside, customCtx(async () => ({ b: 1 })));\n${["d", "over", "beside", "besideTwo"].map(uses).join("")}`)).toEqual([expect.stringMatching(/^d \(/), expect.stringMatching(/^e \(/), expect.stringMatching(/^over \(.*it is made from a builder that is made from itself/)]);
+    expect(await made("cycle-over", `const over: any = customMutation(d, customCtx(async () => ({ a: 1 })));\nconst d: any = customMutation(d, customCtx(async () => ({})));\n${uses("over")}`)).toEqual([expect.stringMatching(/^over \(.*it is made from a builder that is made from itself/), expect.stringMatching(/^d \(.*it is made from itself/)]);
     // (From the last to the first, so that each asks for all those under it.)
     const N = 1200;
     const many = Array.from({ length: N }, (_, i) => `const m${N - i} = customMutation(${i === N - 1 ? "mutation" : `m${N - i - 1}`}, customCtx(async () => ({ k: 1 })));`).join("\n");

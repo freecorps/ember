@@ -47,7 +47,7 @@ import type { ReplicaStatus } from "./replica.ts";
 import type { SqlValue } from "@freecorps/ember-values";
 import type { AnyDataModel, BlindFields, GenericDataModel } from "./schema.ts";
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
-import type { AnyClaims, AuthCtx, ClaimName, Identity } from "./types.ts";
+import type { AnyClaims, AuthCtx, ClaimName, Doc, Identity } from "./types.ts";
 import type { VectorSearchQuery, VectorSearchResult } from "./vector.ts";
 import type { AiSearchQuery, AiSearchResult } from "./aiSearch.ts";
 import type { AuthAdmin } from "./auth-admin.ts";
@@ -141,11 +141,20 @@ export interface DatabaseWriter<DM extends GenericDataModel> extends DatabaseRea
 }
 
 /** `ctx.auth` of queries and mutations; `Claims`: the identity's claims (`_generated/claims.d.ts`). */
-export interface Auth<Claims = AnyClaims> {
+export interface Auth<Claims = AnyClaims, User = Record<string, unknown>> {
   getUserIdentity(): Identity<Claims> | null;
   /** The caller's identity; throws `Unauthenticated` (a system error) when nobody is signed in. */
   require(): Identity<Claims>;
+  /**
+   * The caller's Better Auth user, from this shard's copy (`auth:user`, `ember.replicate.organization` in
+   * ember/auth.config.ts): the row `ctx.db.query("auth:user")` has, by its `id`. Null when nobody is signed in, or when
+   * the caller is not in the organization this shard belongs to. Throws where there is no copy to answer from: in
+   * `global:main` and any kind that gets none (`WrongShard`), in a shard its first copy has not reached (`Unavailable`), in an app that copies none.
+   */
+  user(): User | null;
 }
+/** The document of `auth:user` in a data model (never: the app does not copy Better Auth's tables). */
+export type AuthUserOf<DM extends GenericDataModel> = string extends keyof DM ? Record<string, unknown> : "auth:user" extends keyof DM ? DM["auth:user"]["document"] : never;
 /** `ctx.auth` of actions (it may ask the Auth DO, so it is async). */
 export interface ActionAuth<Claims = AnyClaims> {
   getUserIdentity(): Promise<Identity<Claims> | null>;
@@ -180,7 +189,7 @@ export interface ComponentInfo<Config = unknown> {
 
 export interface QueryCtx<DM extends GenericDataModel = AnyDataModel, Claims = AnyClaims> {
   db: DatabaseReader<DM>;
-  auth: Auth<Claims>;
+  auth: Auth<Claims, AuthUserOf<DM>>;
   /** Fixed for the whole function (deterministic). */
   now: number;
   /** File metadata and short-lived download URLs (PLAN §7). */
@@ -203,7 +212,7 @@ export interface QueryCtx<DM extends GenericDataModel = AnyDataModel, Claims = A
 }
 export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims = AnyClaims> {
   db: DatabaseWriter<DM>;
-  auth: Auth<Claims>;
+  auth: Auth<Claims, AuthUserOf<DM>>;
   now: number;
   /** Seeded per mutation, so a client can replay it. */
   random(): number;
@@ -218,6 +227,8 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
    * targets as `runQuery`: own scope, a direct child component's public functions, or a function handle.
    */
   runMutation<F extends FunctionReference<"mutation", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
+  /** The shard this mutation runs in (`<kind>:<key>`, as an action's `ctx.shard`). Absent in a local run (offline, optimistic) and where the engine is not told its shard. */
+  readonly shard?: string;
   /**
    * This transaction's usage against its limits: `ctx.meta.getTransactionMetrics()` (Convex's shape, synchronous).
    * Nested `ctx.runQuery`/`ctx.runMutation` calls and triggers share it.
@@ -665,9 +676,9 @@ export interface ComponentBuilders<DM extends GenericDataModel, Config> {
 
 /**
  * `ctx.auth` of queries and mutations. With `track`, every read of the identity sets `track.read` (the engine shares a
- * query result between identities only when its run never read one).
+ * query result between identities only when its run never read one). `userOf`: the row `user()` answers for a caller.
  */
-export function authApi(identity: Identity | null, track?: { read: boolean }): Auth {
+export function authApi(identity: Identity | null, track: { read: boolean } | undefined, userOf: (identity: Identity) => Doc | null): Auth {
   if (track) {
     return {
       getUserIdentity: () => {
@@ -679,6 +690,10 @@ export function authApi(identity: Identity | null, track?: { read: boolean }): A
         if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
         return identity;
       },
+      user: () => {
+        track.read = true;
+        return identity && userOf(identity);
+      },
     };
   }
   return {
@@ -687,6 +702,7 @@ export function authApi(identity: Identity | null, track?: { read: boolean }): A
       if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
       return identity;
     },
+    user: () => identity && userOf(identity),
   };
 }
 

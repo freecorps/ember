@@ -1,6 +1,7 @@
 // `ember shards directory status` (#218, docs/design/catalog.md §9.2, §15 row 33): the bucketed shard catalog's layout
 // as the runtime reports it (`GET /api/_ember/shards/migration`). Read-only.
 
+import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
 import type { LossFacts, LossRow } from "./directory-losses.ts";
 import { adminRequest, AdminApiError, type AdminTarget } from "./shards.ts";
 
@@ -34,6 +35,8 @@ export interface MigrationStatus {
   mismatch?: string;
   /** Level 32: false when a decided root holds no layout in a bucketed environment (it lost it, §4.5 m2). */
   rootLayout?: false;
+  /** Transactions of the directory root found saved halfway (#493). */
+  savedHalfway?: SavedHalfway;
   note?: string;
 }
 
@@ -92,6 +95,7 @@ function migrationStatusOf(raw: Answer): MigrationStatus {
     ...(typeof raw.restoresLost === "boolean" ? { restoresLost: raw.restoresLost } : {}),
     ...(isText(raw.mismatch) ? { mismatch: raw.mismatch } : {}),
     ...(raw.rootLayout === false ? { rootLayout: false as const } : {}),
+    ...(isSavedHalfway(raw.savedHalfway) ? { savedHalfway: raw.savedHalfway } : {}),
     ...(isText(raw.note) ? { note: raw.note } : {}),
   };
 }
@@ -138,6 +142,7 @@ export function formatDirectoryStatus(s: MigrationStatus | null): string {
   if (s.restoresLost) lines.push("restores    a reset of the directory root lost its restore records: a later `migrate` starts lossy");
   if (s.mismatch) lines.push(`MISMATCH    ${s.mismatch}`);
   if (s.rootLayout === false) lines.push("NO LAYOUT   the directory root lost its layout: the first bucket that remembers the older root re-adopts it (catalog §4.5)");
+  if (s.savedHalfway) lines.push(halfwayLine("the directory root", s.savedHalfway));
   if (s.note) lines.push(`note        ${s.note}`);
   return lines.join("\n");
 }

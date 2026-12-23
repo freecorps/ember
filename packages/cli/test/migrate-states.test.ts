@@ -81,6 +81,13 @@ const CONVERTS: Record<string, Case> = {
   },
   checked: { source: TWICE(`if (totals.n > 0) throw new Error("late");`) },
   throughHelper: { source: lend(input({ hook: "async ({ ctx: c }) => { await finish(c, touched); }" }), `${TRIGGER}\n${INDEX}\nasync function finish(ctx: MutationCtx, touched: Set<string>) { await reindex(ctx, touched); }`), has: ["flush: (ctx, state) => finish(ctx, state)"] },
+  quoted: { source: lend(`{ "args": {}, "input": async (ctx) => { const touched = new Set<string>(); return { "ctx": triggers.wrapDB({ ...ctx, "touched": touched }), "args": {}, "onSuccess": async ({ "ctx": c }) => { await reindex(c as any, touched); } }; } }`), has: ["export const lend = mutation;"] },
+  // Built without the builder, and its `ctx` goes to the helper by a way that is not followed.
+  outOfSight: {
+    source: `${lend(input(), `${TRIGGER}\n${INDEX}\nconst mark = (ctx: MutationCtx & { touched?: Set<string> }, by: string): void => { ctx.touched?.add(by); };\nconst TOOLS = new Map([["mark", mark]]);`, `mark(ctx, "n");`)}export const plainFn = ${ADD("mutation", `TOOLS.get("mark")!(ctx, "n");`)};\n`,
+    calls: ["lendFn"],
+    manual: /^`ctx\.touched` was there only .*: `plainFn` \(\w+\.ts:\d+\), whose `ctx` goes where it is not followed\. Decide/,
+  },
   noFlush: { source: lend(`{ args: {}, input: async (ctx) => ({ ctx: triggers.wrapDB({ ...ctx, touched: new Set<string>() }), args: {} }) }`, `triggers.register("docs", async (ctx: any, change: any) => { if (!isNew(change)) return; ctx.touched.add(change.newDoc!.body); await ctx.db.insert("audit", { by: "seen " + ctx.touched.size }); });`), has: [/create: \(\) => new Set<string>\(\),\n\}\);/] },
   flushThrows: { source: lend(input({ hook: "async () => { await check(ctx, touched); }" }), `${TRIGGER}\nconst check = async (ctx: MutationCtx, touched: Set<string>) => { if (!(await ctx.auth.getUserIdentity()) && touched.size) throw new Error("denied"); await ctx.db.insert("audit", { by: "checked" }); };`) },
   elsewhere: {

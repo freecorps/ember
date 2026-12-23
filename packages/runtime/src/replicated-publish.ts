@@ -168,6 +168,11 @@ export interface Head {
 
 export const sameTl = (a: Lineage | null, b: Lineage | null) => !!a && !!b && a[0] === b[0] && a[1] === b[1];
 const named = (g: HeadGroup): string[] => [...g.snap.chunks.map((c) => c.key), ...g.deltas.map((d) => d.key), ...g.older.map((d) => d.key)];
+/** The next boot check starts a new lineage, so every target reloads a snapshot: the log no longer tells them what changed. */
+export function forgetLineage(db: SqlDriver): void {
+  ensureBroadcastTables(db);
+  db.exec(`DELETE FROM ${META} WHERE k = 'pub_tl'`);
+}
 /** Every key a head names. */
 export const headKeys = (h: Head): Set<string> => new Set(Object.values(h.groups).flatMap(named));
 

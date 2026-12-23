@@ -4,7 +4,7 @@
 #   - changes: sparse-checkouts only package.json manifests + scripts/ci-changes.mjs on preinstalled Node (~3s) and
 #              maps changed files through the workspace dependency graph to the exact jobs affected. Pushes to main,
 #              releases (`workflow_call`), and global/root changes fail open and run everything;
-#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, test:scripts;
+#   - types:   tsgo typecheck for packages/*, apps/dashboard, apps/example-expo, knip dead-code check, lint:any, lint:singletons, lint:turn-guard, test:scripts;
 #   - pack:    parallel DAG `bun run build` + `verify-pack` with cached npm store;
 #   - test_*:  parallel sharded suites tuned to finish in ~45-70s each on GitHub's 20-runner public quota.
 #              `test_rest` automatically discovers every other workspace with a `test` script;
@@ -95,11 +95,11 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           save-bun-cache: "true"
-      - name: Typecheck (tsgo), knip, lint:any, lint:singletons, and script tests
+      - name: Typecheck (tsgo), knip, lint:any, lint:singletons, lint:turn-guard, and script tests
         run: |
           set -euo pipefail
           # tsgo runs cold in ~2-3s, so run all static checks in parallel without .tsbuild cache overhead.
-          (bun run lint:any && bun run lint:singletons && bun run test:scripts) &
+          (bun run lint:any && bun run lint:singletons && bun run lint:turn-guard && bun run test:scripts) &
           p_scripts=$!
           bun run knip &
           p_knip=$!
@@ -142,7 +142,7 @@ jobs:
           key: ${{ steps.npm-cache.outputs.cache-primary-key }}
 
   test_runtime:
-    name: test (runtime ${{ matrix.shard }}/4)
+    name: test (runtime ${{ matrix.shard }}/5)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_runtime != 'false' }}
     runs-on: ubuntu-latest
@@ -150,11 +150,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/4
+      - run: bun run --cwd packages/runtime test:workerd --shard=${{ matrix.shard }}/5
 
   # The shard catalog's model check (docs/design/catalog.md §12.1): Node, pure state machines, `a1`, `b`, `a2`, `a2-bugs`,
   # `a2-facets` and `g` run in parallel via packages/runtime/test/directory-model/job.ts (each held under 2 minutes). Gated on its own paths

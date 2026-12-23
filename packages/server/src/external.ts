@@ -181,15 +181,16 @@ export const OUTBOX_PENDING_CAP = 100;
 /**
  * Drivers whose database is known to hold the outbox. It is created with the system tables by every migration
  * (`SYSTEM_DDL`) and a shard never drops it, so a table seen once stays (a point-in-time restore restarts the object,
- * with a new driver). Until then — a fresh object whose first migration was refused — every call checks
- * sqlite_master. Should it go anyway (a local database wiped, `wipeLocalDatabase`), the first statement fails, the
- * driver is forgotten and the call answers as without an outbox (`ifOutbox`).
+ * with a new driver). Until then — a fresh object whose first migration was refused — every call checks the schema
+ * (`pragma_table_info` reads no row, a query of sqlite_master one per table and index). Should it go anyway (a local
+ * database wiped, `wipeLocalDatabase`), the first statement fails, the driver is forgotten and the call answers as
+ * without an outbox (`ifOutbox`).
  */
 const outboxSeen = new WeakSet<SqlDriver>();
 
 function hasOutbox(driver: SqlDriver): boolean {
   if (outboxSeen.has(driver)) return true;
-  const found = driver.exec(`SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = '${OUTBOX_TABLE}'`).rows.length > 0;
+  const found = driver.exec(`SELECT 1 AS x FROM pragma_table_info('${OUTBOX_TABLE}') LIMIT 1`).rows.length > 0;
   if (found) outboxSeen.add(driver);
   return found;
 }

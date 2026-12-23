@@ -8,6 +8,9 @@
 import ts from "typescript";
 import { outerOf, skipOuter, type Analysis } from "./analyze.ts";
 
+/** Written by the app, in its functions directory or beside it: not a declaration file, nor a package. */
+export const isOwn = (sf: ts.SourceFile): boolean => !sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName);
+
 const deployed = new WeakMap<ts.Program, Set<ts.SourceFile>>();
 /** A test is not deployed: what it calls is no caller. One that the app imports is no test, whatever its name. */
 export function isTest(program: ts.Program, sf: ts.SourceFile): boolean {
@@ -15,7 +18,7 @@ export function isTest(program: ts.Program, sf: ts.SourceFile): boolean {
   if (!isNamedSo(sf)) return false;
   let app = deployed.get(program);
   if (!app) {
-    deployed.set(program, (app = new Set(program.getSourceFiles().filter((f) => !f.isDeclarationFile && !/\/node_modules\//.test(f.fileName) && !isNamedSo(f)))));
+    deployed.set(program, (app = new Set(program.getSourceFiles().filter((f) => isOwn(f) && !isNamedSo(f)))));
     const checker = program.getTypeChecker();
     for (const f of app) {
       const visit = (n: ts.Node): void => {
@@ -60,7 +63,7 @@ export class References {
   constructor(a: Analysis) {
     this.a = a;
     this.checker = a.checker;
-    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName) && !isTest(a.program, sf)) this.walk(sf);
+    for (const sf of a.program.getSourceFiles()) if (isOwn(sf) && !isTest(a.program, sf)) this.walk(sf);
     this.guess();
   }
 

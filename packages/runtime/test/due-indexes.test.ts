@@ -259,6 +259,8 @@ const wake = async (shard: string) => {
 /** Every alarm invocation of the shards (name, `retryCount`, `isRetry`, what it threw), in order. */
 const alarms: Array<{ id: string; at: number; isRetry: boolean; retryCount: number; threw?: string }> = [];
 const fallbacks: number[] = [];
+/** The time each of those alarms was set for. */
+const wakes: number[] = [];
 const alarmsOf = (shard: string) => alarms.filter((a) => a.id === env.SHARD.idFromName(shard).toString());
 const realAlarm = Shard.prototype.alarm;
 
@@ -281,12 +283,12 @@ afterAll(() => {
 });
 beforeEach(() => {
   deploy(dueConfig);
-  calls.length = alarms.length = fallbacks.length = 0;
+  calls.length = alarms.length = fallbacks.length = wakes.length = 0;
   for (const k of Object.keys(on)) delete on[k];
   delete dueTest.skipSync;
   delete dueTest.duringSync;
   delete dueTest.kill;
-  dueTest.onFallback = (t, at) => void fallbacks.push(at - t);
+  dueTest.onFallback = (t, at) => void (fallbacks.push(at - t), wakes.push(at));
 });
 /** Kills the isolate in the first `n` batches of `table`. */
 const killFirst = (table: string, n: number): void => {
@@ -653,8 +655,9 @@ describe("a handler that kills the isolate", () => {
     // Two rows: bisected. One row: charged once, then its next delivery is clean.
     expect(of("solo").map((c) => c.ids)).toEqual([[a, b], [a], [b], [a]]);
     expect(fallbacks).toEqual([2000, 4000, 8000, 2000]);
-    expect(of("solo")[1]!.now - of("solo")[0]!.now).toBeGreaterThanOrEqual(1990);
-    expect(of("solo")[2]!.now - of("solo")[1]!.now).toBeGreaterThanOrEqual(3990);
+    // Each crash waited for its alarm. (Not for 2 s and 4 s after the handler's `now`: the alarm counts from the start of
+    // the turn, and the handler runs only once the disk has confirmed the marker, some ms later on a slow one.)
+    for (const i of [0, 1]) expect(of("solo")[i + 1]!.now).toBeGreaterThanOrEqual(wakes[i]! - 10);
     expect(Date.now() - t0).toBeLessThan(12_000);
     expect(alarmsOf(shard).every((x) => !x.isRetry && x.retryCount === 0)).toBe(true);
     await until("the marker's end", async () => Object.keys(await dueMeta(shard)).length === 0);
@@ -1464,6 +1467,47 @@ describe("lifecycle", () => {
     expect(calls).toEqual([]);
     await wake(shard);
     await until("the delivery", () => count(id!) === 1);
+  });
+
+  it("an overdue job keeps its alarm when a request wakes the shard before the platform's retry, with a due row an hour away", async () => {
+    const shard = "due:wake-job";
+    const [id] = await put(shard, "plain", [{ n: 1 }]);
+    await put(shard, "sessions", [{ expiresAt: Date.now() + 3_600_000 }]);
+    // The alarm's first try fails: the platform holds its retry (about 2 s), and the stored time is in the past.
+    let failed = 0;
+    await inside(shard, (inst) => {
+      (inst as unknown as { alarm(): Promise<void> }).alarm = () => {
+        failed++;
+        return Promise.reject(new Error("the first try fails"));
+      };
+    });
+    await call("mutation", shard, "t:later", { ms: 0, id });
+    await until("the first try", () => failed > 0);
+    await wake(shard);
+    const at = await alarmOf(shard);
+    expect(at === null || at <= Date.now()).toBe(true);
+    await until("the job", async () => (await sql(shard, "SELECT 1 FROM _jobs WHERE state = 'pending'")).length === 0);
+  });
+
+  it("a job scheduled by a commit the shard does not survive keeps its alarm", async () => {
+    const shard = "due:killed-publish";
+    const [id] = await put(shard, "plain", [{ n: 1 }]);
+    await noTick(shard);
+    await wake(shard); // nothing in memory remembers the alarm that `noTick` deleted
+    await inside(shard, (inst, s) => {
+      const i = inst as unknown as { publish(): void; armAlarm(): void };
+      // `publish` re-runs subscriptions: a likely place for a kill. What was committed is on disk, the rest of the turn never runs.
+      i.publish = () => {
+        i.armAlarm = () => undefined;
+        void s.storage.sync().then(() => s.abort("killed in publish"));
+      };
+    });
+    // Sooner than the hourly tick, which the same commit may arm: only the job explains this alarm.
+    await call("mutation", shard, "t:later", { ms: 60_000, id }).catch(() => undefined);
+    await sleep(50);
+    const jobs = await sql<{ run_at: number }>(shard, "SELECT run_at FROM _jobs WHERE state = 'pending'");
+    expect(jobs).toEqual([{ run_at: expect.any(Number) as number }]);
+    expect(await alarmOf(shard)).toBe(jobs[0]!.run_at);
   });
 
   it("the fallback's delays: 2 s doubling, at most 60 s", () => {

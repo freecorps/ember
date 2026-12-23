@@ -106,6 +106,15 @@ export const isFnNode = (n: ts.Node): n is FnNode =>
 /** The parameters that a call gives its arguments to, in order: not a `this` that only has a type. */
 export const paramsOf = (fn: FnNode | undefined): readonly ts.ParameterDeclaration[] => fn?.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === "this")) ?? [];
 
+/** Whether a function reads its `arguments`, in it, its defaults or its arrows: not a member of that name, nor those of a function in it. */
+export function usesArguments(fn: FnNode): boolean {
+  const visit = (n: ts.Node): boolean => {
+    if (ts.isIdentifier(n) && n.text === "arguments") return !((ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent) || ts.isMethodSignature(n.parent) || ts.isPropertySignature(n.parent)) && n.parent.name === n) && !(ts.isBindingElement(n.parent) && n.parent.propertyName === n);
+    return !(ts.isFunctionLike(n) && !ts.isArrowFunction(n)) && !!ts.forEachChild(n, visit);
+  };
+  return !ts.isArrowFunction(fn) && [...fn.parameters, ...(fn.body ? [fn.body] : [])].some(visit);
+}
+
 export function skipOuter(e: ts.Expression): ts.Expression {
   for (;;) {
     if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e)) e = e.expression;
@@ -251,11 +260,20 @@ function isAlgo(e: ts.Expression | undefined, name: string): boolean {
   const p = x.properties[0]!;
   return ts.isPropertyAssignment(p) && propName(p) === "name" && ts.isStringLiteralLike(p.initializer) && p.initializer.text.toUpperCase() === name;
 }
-const propName = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : undefined);
+/** What a property (or a binding's key) is called, however it is written: `name`, `"name"` or `["name"]`; undefined when it is computed. */
+export const keyOf = (name: ts.Node | undefined): string | undefined => {
+  if (name && ts.isComputedPropertyName(name)) return ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined;
+  return name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) ? name.text : undefined;
+};
+const propName = (p: ts.ObjectLiteralElementLike): string | undefined => keyOf(p.name);
+/** A node that is only a type: `class A extends make(x)` has an expression there, which runs. */
+export function isTypeOnly(n: ts.Node): boolean {
+  return ts.isTypeNode(n) && !(ts.isExpressionWithTypeArguments(n) && ts.isHeritageClause(n.parent) && n.parent.token === ts.SyntaxKind.ExtendsKeyword && ts.isClassLike(n.parent.parent));
+}
 /** Inside a type (`typeof f`, an annotation): a reference that names a declaration, never calls it. */
 function inType(n: ts.Node): boolean {
   for (let p: ts.Node | undefined = n.parent; p && !ts.isSourceFile(p); p = p.parent) {
-    if (ts.isTypeNode(p) && !ts.isExpressionWithTypeArguments(p)) return true;
+    if (isTypeOnly(p)) return true;
     if (ts.isStatement(p) || isFnNode(p)) return false;
   }
   return false;
@@ -277,6 +295,20 @@ export const useText = (at: ts.Node): string => {
   const up = outerOf(at).parent;
   return norm(ts.isCallExpression(up) || ts.isPropertyAccessExpression(up) ? up : at, 40);
 };
+/** What the app's Better Auth component changes in the analysis (better-auth.ts). */
+export interface AuthHooks {
+  /** Code of the functions that build Better Auth's options and instance: it leaves the functions directory. */
+  owns(n: ts.Node): boolean;
+  /** The component's `GenericCtx` type: a ctx of queries, mutations and actions. */
+  isGenericCtx(name: ts.Identifier): boolean;
+  /** What a call of the component's client is once converted (undefined: another call). */
+  classify(e: ts.CallExpression): Klass | undefined;
+  /** The handlers of `createClient({ triggers })`, which run in the mutation that writes, and the call each is given to. */
+  readonly triggerCalls: ReadonlyMap<FnNode, ts.CallExpression>;
+  /** The component's calls that other code replaces (`authCompat.ts`'s, which fails by itself in an action). */
+  readonly converted: ReadonlySet<ts.Node>;
+}
+
 const OTHERS = "not only queries and mutations may call it";
 const ALWAYS_TRUE = "`ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`";
 /** `export default` on a declaration. */
@@ -308,18 +340,24 @@ export class Analysis {
   typeless = false;
   /** The synchronous copies to add, by the mixed-ctx helper they copy (`planTwins`). */
   readonly twins = new Map<FnNode, Twin>();
+  /** Set before `run` in an app that uses `@convex-dev/better-auth`. */
+  auth: AuthHooks | undefined;
   readonly program: ts.Program;
   /** Files of the app (absolute paths), not `_generated` nor node_modules. */
   readonly files: ReadonlySet<string>;
+  /** A file's path in the output, relative to the functions folder. */
   readonly rel: (file: string) => string;
+  /** What a file is called to a person: the original of a copy (outside.ts), else `rel`. */
+  readonly name: (file: string) => string;
 
   /** The claims of the user's row that the app's own `ember.claims` returns (identity.ts). */
   replacedClaims: ReadonlySet<string> = new Set();
 
-  constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string) {
+  constructor(program: ts.Program, files: ReadonlySet<string>, rel: (file: string) => string, name = rel) {
     this.program = program;
     this.files = files;
     this.rel = rel;
+    this.name = name;
     this.checker = program.getTypeChecker();
   }
 
@@ -331,7 +369,8 @@ export class Analysis {
   }
   /** The declaration a name refers to, through imports (undefined when it does not resolve). */
   declOf(n: ts.Node): ts.Declaration | undefined {
-    let s = this.symbolOf(n);
+    // `{ x }`: the value, not the property.
+    let s = this.symbolOf(ts.isIdentifier(n) && ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n);
     if (s && s.flags & ts.SymbolFlags.Alias) {
       try {
         s = this.checker.getAliasedSymbol(s);
@@ -468,7 +507,7 @@ export class Analysis {
     const arg = skipOuter(a);
     if (!ts.isObjectLiteralExpression(arg)) return this.functionOf(arg);
     for (const p of arg.properties) {
-      if (!p.name || !ts.isIdentifier(p.name) || p.name.text !== "handler") continue;
+      if (propName(p) !== "handler") continue;
       if (ts.isMethodDeclaration(p)) return p;
       if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
       if (ts.isShorthandPropertyAssignment(p)) {
@@ -502,7 +541,7 @@ export class Analysis {
     }
     if (ts.isTypeLiteralNode(t)) {
       for (const m of t.members) {
-        if (ts.isPropertySignature(m) && m.name && ts.isIdentifier(m.name) && m.name.text === "db") {
+        if (ts.isPropertySignature(m) && keyOf(m.name) === "db") {
           const r = this.ctxType(m.type, depth + 1);
           if (r && r.path.join(".") === "ctx.db") return { kinds: r.kinds, path: ["ctx"] };
         }
@@ -532,6 +571,7 @@ export class Analysis {
       }
       return undefined;
     }
+    if (this.auth?.isGenericCtx(last)) return { kinds: new Set(["query", "mutation", "action"]), path: ["ctx"] };
     const base = CTX_TYPES[last.text];
     return base ? { kinds: new Set([base.kind]), path: base.path } : undefined;
   }
@@ -570,9 +610,8 @@ export class Analysis {
     if (ts.isObjectBindingPattern(name)) {
       for (const el of name.elements) {
         if (el.dotDotDotToken) continue;
-        const prop = el.propertyName ?? el.name;
-        if (!ts.isIdentifier(prop) && !ts.isStringLiteral(prop)) continue;
-        this.bind(el.name, this.member(path, prop.text, el));
+        const prop = keyOf(el.propertyName ?? el.name);
+        if (prop !== undefined) this.bind(el.name, this.member(path, prop, el));
       }
     }
   }
@@ -698,10 +737,10 @@ export class Analysis {
     return sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
   }
   where(n: ts.Node): string {
-    return `${this.rel(n.getSourceFile().fileName)}:${this.line(n)}`;
+    return `${this.name(n.getSourceFile().fileName)}:${this.line(n)}`;
   }
   find(n: ts.Node, severity: Severity, code: string, message: string): void {
-    const f: Finding = { file: this.rel(n.getSourceFile().fileName), line: this.line(n), severity, code, message };
+    const f: Finding = { file: this.name(n.getSourceFile().fileName), line: this.line(n), severity, code, message };
     this.findings.push(f);
     this.nodeOf.set(f, n);
   }
@@ -732,7 +771,7 @@ export class Analysis {
     // 2. Helpers: a parameter typed with a ctx type.
     for (const sf of sources) {
       const visit = (n: ts.Node) => {
-        if (isFnNode(n) && !this.actionHandlers.has(n)) this.visitParams(n);
+        if (isFnNode(n) && !this.actionHandlers.has(n) && !this.auth?.owns(n)) this.visitParams(n);
         ts.forEachChild(n, visit);
       };
       visit(sf);
@@ -814,7 +853,7 @@ export class Analysis {
       for (const hook of this.hooksOf(fn)) {
         if (this.callers.unseen(hook)) continue;
         const got = paramsOf(hook)[0]?.name;
-        if (got && ts.isObjectBindingPattern(got)) for (const x of got.elements) if (!x.dotDotDotToken && (x.propertyName ?? x.name).getText() === "ctx") this.bind(x.name, ["ctx"]);
+        if (got && ts.isObjectBindingPattern(got)) for (const x of got.elements) if (!x.dotDotDotToken && keyOf(x.propertyName ?? x.name) === "ctx") this.bind(x.name, ["ctx"]);
         if (!isInside(hook, fn)) this.add(hook, kind, "middleware", `${name}'s onSuccess`);
       }
     }
@@ -833,6 +872,12 @@ export class Analysis {
   /** An async function outside actions that is not a candidate yet: may it become a pure one? */
   private mayBePure(fn: FnNode): boolean {
     return isAsync(fn) && !this.candidates.has(fn) && !this.actionHandlers.has(fn) && !this.insideAction(fn) && !this.takesAction(fn);
+  }
+  /** A call or a name that stays one when it is rewritten (no `?.`, whose short circuit parentheses end). */
+  private plainCall(x: ts.Expression): boolean {
+    if (ts.isIdentifier(x)) return true;
+    if (!(ts.isCallExpression(x) || ts.isPropertyAccessExpression(x)) || ts.isOptionalChain(x)) return false;
+    return !ts.isCallExpression(x) || !(promiseStatic(x) || isSettle(x) || this.subtleMethod(x));
   }
   /** Whether `fn` awaits a WebCrypto call that has a synchronous form. */
   private awaitsCrypto(fn: FnNode): boolean {
@@ -948,7 +993,7 @@ export class Analysis {
     if (!refs) return "it is a default export or re-exported";
     if ((this.symbolOf(name)?.declarations?.length ?? 0) > 1) return "it has overloads";
     for (const r of refs) {
-      const d = this.symbolOf(r)?.declarations?.[0];
+      const d = this.symbolOf(ts.isShorthandPropertyAssignment(r.parent) ? r.parent : r)?.declarations?.[0];
       const named = (ts.isPropertyAccessExpression(r.parent) && r.parent.name === r) || (d && (ts.isImportSpecifier(d) || d === name.parent || d === fn));
       if (!named) return `\`${norm(r.parent, 50)}\` (${this.where(r)}) names it in a form the copy cannot take`;
       // `need.locked = true`: the copy would read its own.
@@ -963,6 +1008,7 @@ export class Analysis {
   }
 
   private insideAction(n: ts.Node): boolean {
+    if (this.auth?.owns(n)) return true; // it runs in the Auth Durable Object, as an action's code does
     for (let p: ts.Node | undefined = n; p; p = p.parent) if (isFnNode(p) && this.actionHandlers.has(p)) return true;
     return false;
   }
@@ -1018,7 +1064,7 @@ export class Analysis {
       const init = depth < 8 ? this.constInit(e) : undefined;
       return init ? this.middlewareName(init, depth + 1) : {};
     }
-    const p = ts.isObjectLiteralExpression(e) ? e.properties.find((x) => x.name?.getText() === "input") : undefined;
+    const p = ts.isObjectLiteralExpression(e) ? e.properties.find((x) => keyOf(x.name) === "input") : undefined;
     return p && ts.isPropertyAssignment(p) ? name(p.initializer) : p && ts.isShorthandPropertyAssignment(p) ? { at: p.name } : {};
   }
   /** Whether every query and mutation builder made with `fn` takes its synchronous copy. */
@@ -1041,7 +1087,7 @@ export class Analysis {
   }
   /** The function an object literal has as `name`: a method, a value, or a shorthand. */
   private memberFn(o: ts.ObjectLiteralExpression, name: string): FnNode | undefined {
-    const p = o.properties.find((x) => x.name && ts.isIdentifier(x.name) && x.name.text === name);
+    const p = o.properties.find((x) => keyOf(x.name) === name);
     if (!p || ts.isMethodDeclaration(p)) return p;
     if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
     return ts.isShorthandPropertyAssignment(p) ? this.fnOfDecl(this.checker.getShorthandAssignmentValueSymbol(p)?.declarations?.map((d) => (ts.isImportSpecifier(d) ? this.declOf(d.name) : d))[0]) : undefined;
@@ -1252,6 +1298,8 @@ export class Analysis {
         const r = this.settleKlass(e, depth);
         if (r) return r;
       }
+      const auth = this.auth?.classify(e);
+      if (auth) return auth;
       const segs = this.chain(e);
       if (segs && segs[0] === "ctx" && segs[1] === "runAction") return { k: "promise", why: `\`ctx.runAction(${e.arguments[0] ? norm(e.arguments[0], 60) : ""})\` (an action-only call)`, io: true, root: { kind: "run-action", at: e } };
       if (ts.isIdentifier(callee) && callee.text === "fetch" && !this.inProjectDecl(callee)) return { k: "promise", why: "`fetch` (I/O: an action-only call)", io: true, root: { kind: "fetch", at: e } };
@@ -1898,7 +1946,7 @@ export class Analysis {
       if (t.c.node.getSourceFile() === sf) this.twinOwnEdits(t);
       for (const r of t.refs) {
         if (r.id.getSourceFile() !== sf) continue;
-        target(r.id)!.replace(r.id.getStart(sf), r.id.end, r.local);
+        target(r.id)!.replace(r.id.getStart(sf), r.id.end, ts.isShorthandPropertyAssignment(r.id.parent) ? `${r.id.text}: ${r.local}` : r.local);
         if (r.module) imp(r.module, t.name, r.local);
       }
     }
@@ -1931,6 +1979,12 @@ export class Analysis {
           const x = n.expression;
           if (!(ts.isCallExpression(x) && promiseStatic(x) === "reject" && this.rejectAnchor(x))) e.delete(n.getStart(sf), x.getStart(sf));
           count("await removed");
+          // `(await f(x)).name` → `f(x).name`: the parentheses were the await's.
+          const paren = n.parent;
+          if (ts.isParenthesizedExpression(paren) && this.plainCall(x) && !ts.isNewExpression(paren.parent) && !/[\w$]/.test(text[paren.getStart(sf) - 1] ?? "")) {
+            e.delete(paren.getStart(sf), n.getStart(sf));
+            e.delete(x.end, paren.end);
+          }
         } else if (ts.isReturnStatement(n) && n.expression && returnedInTry(n.expression) && this.classify(n.expression).k === "sync") {
           this.find(n, "review", "return-in-try", `${c.name}: \`return ${norm(n.expression, 60)}\` inside a \`try\` with a \`catch\`: in Convex the returned Promise's rejection skipped that catch; synchronous, its error now reaches it. Check the catch should handle it`);
         } else if (ts.isForOfStatement(n) && n.awaitModifier) {
@@ -1948,7 +2002,7 @@ export class Analysis {
         } else if (ts.isCallExpression(n)) {
           const callee = skipOuter(n.expression);
           const ps = promiseStatic(n);
-          if (this.isPromiseInActions(n) && !this.callers.isOwnCtx(n)) {
+          if (this.isPromiseInActions(n) && !this.callers.isOwnCtx(n) && !this.auth?.converted.has(n)) {
             e.insert(n.getStart(sf), `${imp(EMBER_SERVER, "syncValue")}(`);
             e.insert(n.end, ")");
             count("calls on ctx that refuse to run in an action (syncValue)");
@@ -2059,7 +2113,7 @@ export class Analysis {
       const name = fresh(`${decl}Sync`, texts);
       const out: Twin["refs"] = [];
       for (const r of use) {
-        const d = this.symbolOf(r)?.declarations?.[0];
+        const d = this.symbolOf(ts.isShorthandPropertyAssignment(r.parent) ? r.parent : r)?.declarations?.[0];
         if (d && ts.isImportSpecifier(d)) {
           const local = d.name.text === decl ? name : fresh(`${d.name.text}Sync`, [r.getSourceFile().text]);
           out.push({ id: r, local, module: (d.parent.parent.parent.moduleSpecifier as ts.StringLiteral).text });
@@ -2138,7 +2192,7 @@ export class Analysis {
           const st = c.mixed!.stmt;
           const sf = st.getSourceFile();
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
-          const sites = new Set(t.refs.map((r) => `${this.rel(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
+          const sites = new Set(t.refs.map((r) => `${this.name(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
           this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); actions keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
         } else if (c.pure && this.converts(c) && !c.parent) {
           this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (its WebCrypto calls have synchronous forms, or it awaits only functions that do): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);

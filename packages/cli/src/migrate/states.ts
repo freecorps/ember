@@ -16,7 +16,7 @@
 // Anything else is a reason, and the builder refuses as before (builders.ts).
 
 import ts from "typescript";
-import { isAsync, isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { readsOutside } from "./trigger-writes.ts";
 import { constantOf, isAssigned, isTopLevel, onlyDecl, outer, readFn, triggerFns, triggerReads, usesOf, writtenBy } from "./builders.ts";
@@ -70,7 +70,6 @@ const literalOf = (a: Analysis, e: ts.Expression): ts.ObjectLiteralExpression | 
   const o = y && skipOuter(y);
   return o && ts.isObjectLiteralExpression(o) ? o : undefined;
 };
-const keyOf = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) ? p.name.text : undefined);
 const valueOf = (p: ts.ObjectLiteralElementLike): ts.Expression | undefined => (ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined);
 const statementOf = (n: ts.Node): ts.Statement => {
   let x = n;
@@ -157,7 +156,7 @@ class Maker {
         if (init) this.hold(x as ts.Identifier, "all");
         continue;
       }
-      const key = keyOf(p);
+      const key = keyOf(p.name);
       if (key === undefined || !wanted.has(key)) continue;
       const value = valueOf(p);
       const x = value && skipOuter(value);
@@ -188,12 +187,12 @@ class Maker {
   private all(e: ts.Expression): string[] | undefined {
     const o = literalOf(this.a, e);
     if (o) {
-      const keys = o.properties.map(keyOf);
+      const keys = o.properties.map((p) => keyOf(p.name));
       if (keys.some((k) => k === undefined)) return undefined;
       for (const p of o.properties) {
         const v = valueOf(p);
-        if (v) this.make(keyOf(p)!, v);
-        else this.fail(WHY.create(keyOf(p)!));
+        if (v) this.make(keyOf(p.name)!, v);
+        else this.fail(WHY.create(keyOf(p.name)!));
       }
       return keys as string[];
     }
@@ -236,13 +235,13 @@ class Maker {
   /** The keys of a record of the module, in its order; undefined when some cannot be read. */
   private keysOf(d: ts.VariableDeclaration): string[] | undefined {
     const o = literalOf(this.a, d.initializer!);
-    const keys = o?.properties.map(keyOf);
+    const keys = o?.properties.map((p) => keyOf(p.name));
     // (Numbers go first, whatever the order they are written in.)
     return keys?.length && keys.every((k) => k !== undefined && !/^\d/.test(k)) ? (keys as string[]) : undefined;
   }
   /** `RUNS[key].flush`: `{ create, flush }`, or what a function that gives back its argument is given. */
   private member(d: ts.VariableDeclaration, key: string, name: string): FnNode | undefined {
-    const p = literalOf(this.a, d.initializer!)?.properties.find((x) => keyOf(x) === key);
+    const p = literalOf(this.a, d.initializer!)?.properties.find((x) => keyOf(x.name) === key);
     let v = p && valueOf(p);
     const call = v && skipOuter(v);
     if (call && ts.isCallExpression(call) && call.arguments.length === 1) {
@@ -251,7 +250,7 @@ class Maker {
       if (!f || !back || !ts.isIdentifier(skipOuter(back)) || this.a.symbolOf(skipOuter(back)) !== this.a.checker.getSymbolAtLocation(paramsOf(f)[0]!.name)) return undefined;
       v = call.arguments[0];
     }
-    const m = v && literalOf(this.a, v)?.properties.find((x) => keyOf(x) === name);
+    const m = v && literalOf(this.a, v)?.properties.find((x) => keyOf(x.name) === name);
     if (!m) return undefined;
     if (ts.isMethodDeclaration(m)) return m.asteriskToken ? undefined : m;
     const e = valueOf(m);
@@ -428,7 +427,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   const answer = answerOf(a, fn);
   const o = answer && skipOuter(answer);
   if (!o || !ts.isObjectLiteralExpression(o)) return undefined;
-  const prop = (key: string) => o.properties.find((p) => keyOf(p) === key);
+  const prop = (key: string) => o.properties.find((p) => keyOf(p.name) === key);
   const held = prop("ctx");
   const ctxValue = held && valueOf(held);
   if (!ctxValue) return undefined;
@@ -465,7 +464,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
     if (got && ts.isObjectBindingPattern(got)) {
       // (convex-helpers gives it the ctx that `input` got.)
       for (const x of got.elements) {
-        const s = (x.propertyName ?? x.name).getText() === "ctx" ? a.checker.getSymbolAtLocation(x.name) : undefined;
+        const s = keyOf(x.propertyName ?? x.name) === "ctx" ? a.checker.getSymbolAtLocation(x.name) : undefined;
         if (s) scope.set(s, { is: "ctx", fires: false });
       }
     }
@@ -567,7 +566,7 @@ function addedKeys(a: Analysis): ReadonlyMap<FnNode, ReadonlySet<string>> {
     if (ts.isCallExpression(x) && a.isWrapDB(x)) return keys(x.arguments[0]!, to, depth + 1);
     for (const p of (depth < 8 && literalOf(a, x)?.properties) || []) {
       if (ts.isSpreadAssignment(p)) keys(p.expression, to, depth + 1);
-      const key = keyOf(p);
+      const key = keyOf(p.name);
       if (key !== undefined) to.add(key);
       const v = key === "ctx" ? valueOf(p) : undefined;
       if (v) keys(v, to, depth + 1);
@@ -622,11 +621,11 @@ function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: Fn
     } else if (ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) && n.argumentExpression.text === key) {
       if (a.ctxPath(n.expression) || !isOther(a.checker.getTypeAtLocation(n.expression).getProperty(key))) bad(n);
     } else if (ts.isElementAccessExpression(n) && a.ctxPath(n.expression)?.length === 1 && !ts.isStringLiteralLike(n.argumentExpression)) bad(n);
-    else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent) && (n.propertyName ?? n.name).getText().replace(/^["']|["']$/g, "") === key) {
+    else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent) && keyOf(n.propertyName ?? n.name) === key) {
       const of = n.parent.parent;
       const isCtx = ts.isVariableDeclaration(of) && !!of.initializer && a.ctxPath(of.initializer)?.length === 1;
       if (isCtx || !isOther(a.checker.getTypeAtLocation(n.parent).getProperty(key))) bad(n);
-    } else if (ts.isObjectLiteralExpression(n) && n.properties.some((p) => keyOf(p) === key && !gone.has(p)) && n.properties.some((p) => ts.isSpreadAssignment(p) && a.ctxPath(p.expression)?.length === 1)) bad(n);
+    } else if (ts.isObjectLiteralExpression(n) && n.properties.some((p) => keyOf(p.name) === key && !gone.has(p)) && n.properties.some((p) => ts.isSpreadAssignment(p) && a.ctxPath(p.expression)?.length === 1)) bad(n);
     else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InKeyword && ts.isStringLiteralLike(skipOuter(n.left)) && (skipOuter(n.left) as ts.StringLiteralLike).text === key) bad(n);
     else if (ts.isParameter(n) && n.type && n !== paramsOf(input)[0] && ts.isIdentifier(n.name) && a.ctxPath(n.name) && a.checker.getTypeAtLocation(n).getProperty(key)) out.params.push(n);
     ts.forEachChild(n, visit);

@@ -11,6 +11,7 @@
 // and the alarm turns it into an outbox row carrying the user's *current* state (delete: just the id).
 
 import { authReplicaSource, flattenFunctions, type ReplicaTableSpec } from "@freecorps/ember-server";
+import { guarded, GUARD_DDL } from "@freecorps/ember-server/turn-guard";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
@@ -118,6 +119,8 @@ export interface AuthOutbox {
   replicas?: { tables: ReplicaTableSpec[]; sources: Record<string, (env: EmberEnv) => ReplicationSourceRpc> };
 }
 
+/** The Auth object's SQLite: a transaction of it is saved whole or not at all (docs/design/partial-writes.md §4). The maps here are keyed by its `sql`. */
+const dbOf = (storage: DurableObjectStorage) => guarded(storage, "the Auth object");
 /** Per Auth DO instance (its `SqlStorage`): what is known to exist, so a request does not probe or run DDL again. */
 const journalSeen = new WeakSet<SqlStorage>();
 const outboxReady = new WeakSet<SqlStorage>();
@@ -204,7 +207,8 @@ function readLineage(sql: SqlStorage): StoredLineage | null {
  * owes its announcement to every app shard this shard sent rows to (a `first` one too: an app shard adopts it with its
  * mark kept, and refuses it when the mark is above this shard's last row to it, `announceLineage`'s `tip`).
  */
-function mintLineage(sql: SqlStorage, why: LineageWhy, gen: string | null, env: Record<string, unknown>, self: number, floor: string | null = null): { epoch: string; why: LineageWhy } {
+function mintLineage(storage: DurableObjectStorage, why: LineageWhy, gen: string | null, env: Record<string, unknown>, self: number, floor: string | null = null): { epoch: string; why: LineageWhy } {
+  const { sql, transaction } = dbOf(storage);
   const stored = readLineage(sql);
   const before = stored ? ("epoch" in stored ? stored.epoch : stored.after) : null;
   const base = [before, floor].reduce<string | null>((m, e) => (e && LINEAGE_EPOCH.test(e) && (m === null || e > m) ? e : m), null);
@@ -213,8 +217,12 @@ function mintLineage(sql: SqlStorage, why: LineageWhy, gen: string | null, env: 
   const g = Math.max(current, b.g);
   const t = g > b.g ? Date.now() : Math.max(Date.now(), b.t + 1);
   const epoch = g.toString(16).padStart(8, "0") + t.toString(16).padStart(12, "0") + [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, "0")).join("");
-  sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, EPOCH_KEY, JSON.stringify({ epoch, gen, why } satisfies StoredLineage));
-  sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, ANNOUNCE_KEY, JSON.stringify({ epoch, after: "" } satisfies Announcement));
+  transaction(() => {
+    sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, EPOCH_KEY, JSON.stringify({ epoch, gen, why } satisfies StoredLineage));
+    sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, ANNOUNCE_KEY, JSON.stringify({ epoch, after: "" } satisfies Announcement));
+    // Inside, like a row's: the drain announces it, and an audit that sends no row (`appSyncAudit`) arms nothing itself.
+    void storage.setAlarm(Date.now());
+  });
   recordLineageEvent(env as EmberEnv, { source: self, why, epoch });
   if (why !== "first") console.warn(`ember: auth outbox: Auth shard ${self} minted a new lineage epoch ${epoch} (${why}${before ? `, after ${before}` : ""}); app shards reconcile the users they hold from it`);
   const lineage = { epoch, why };
@@ -239,7 +247,7 @@ function mintLineage(sql: SqlStorage, why: LineageWhy, gen: string | null, env: 
  * of an Auth shard by Ember itself (none exists yet: #217 c7) must mint in its finish step, before the object sends.
  */
 async function outboxEpoch(storage: DurableObjectStorage, env: Record<string, unknown>, self: number): Promise<{ epoch: string; why: LineageWhy }> {
-  const sql = storage.sql;
+  const sql = dbOf(storage).sql;
   const known = lineages.get(sql);
   if (known !== undefined) return known;
   let gen: string | null = null;
@@ -255,12 +263,12 @@ async function outboxEpoch(storage: DurableObjectStorage, env: Record<string, un
     return lineage;
   }
   const why: LineageWhy = !stored ? "first" : "rebuilt" in stored ? "rebuilt" : gen === null || stored.gen === null ? "unreadable" : "generation";
-  return mintLineage(sql, why, gen, env, self);
+  return mintLineage(storage, why, gen, env, self);
 }
 
 /** #396: mints past the lineage an answer proved over (`drainTargets`' `onEnd`), unless a newer one was minted since. */
 async function endLineage(storage: DurableObjectStorage, env: Record<string, unknown>, self: number, ended: string, ends: LineageEnd[]): Promise<void> {
-  const sql = storage.sql;
+  const sql = dbOf(storage).sql;
   if (lineages.get(sql)?.epoch !== ended || !ends.length) return;
   let gen: string | null = null;
   try {
@@ -270,7 +278,7 @@ async function endLineage(storage: DurableObjectStorage, env: Record<string, unk
   }
   const refused = ends.filter((e): e is Extract<LineageEnd, { why: "refused" }> => e.why === "refused");
   const floor = refused.map((e) => e.above).reduce<string | null>((m, e) => (e !== null && (m === null || e > m) ? e : m), null);
-  if (lineages.get(sql)?.epoch === ended) mintLineage(sql, refused.length === ends.length ? "refused" : "self-check", gen, env, self, floor);
+  if (lineages.get(sql)?.epoch === ended) mintLineage(storage, refused.length === ends.length ? "refused" : "self-check", gen, env, self, floor);
 }
 
 /**
@@ -282,13 +290,14 @@ async function endLineage(storage: DurableObjectStorage, env: Record<string, unk
  * next send mints a newer one.
  */
 function ensureOutbox(storage: DurableObjectStorage): void {
-  const sql = storage.sql;
+  const { sql, transaction } = dbOf(storage);
   if (outboxReady.has(sql)) return;
   sql.exec(DDL);
+  sql.exec(GUARD_DDL); // here, so a hook's transaction creates nothing
   const unique = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND tbl_name = '_ember_outbox' AND name LIKE 'sqlite_autoindex_%'`).toArray().length > 0;
   if (unique) {
     try {
-      storage.transactionSync(() => {
+      transaction(() => {
         sql.exec("DROP TABLE IF EXISTS _ember_outbox_new");
         sql.exec(outboxDDL("_ember_outbox_new"));
         sql.exec(`INSERT INTO _ember_outbox_new (${OUTBOX_COLUMNS}) SELECT ${OUTBOX_COLUMNS} FROM _ember_outbox`);
@@ -350,7 +359,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
 
   /** Journal rows whose hook never ran (older than the grace period) become outbox rows with the current state. */
   async function recover(storage: DurableObjectStorage, loadUser: UserLoader | undefined, shard?: AppSyncShard): Promise<number> {
-    const sql = storage.sql;
+    const { sql, transaction } = dbOf(storage);
     if (!hasJournal(sql)) return 0;
     const now = Date.now();
     const rows = sql.exec(`SELECT * FROM ${USER_JOURNAL_TABLE} WHERE at <= ? ORDER BY seq LIMIT ?`, now - grace, batch).toArray();
@@ -360,7 +369,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       const id = String(r.user_id);
       if (shard) {
         // N > 1 (#217 c5c): the current state from the consistent read, in the transaction that consumes the journal row.
-        const sent = storage.transactionSync(() => {
+        const sent = transaction(() => {
           const ok = recordSync(sql, shard, { id, event, old: event === "delete" ? oldRow(r.data) : null, key: `${event}:${id}:recovered:${r.seq}`, fn, now: Date.now(), plain: plainUser, target: shardOf });
           sql.exec(`DELETE FROM ${USER_JOURNAL_TABLE} WHERE seq = ?`, r.seq);
           return ok;
@@ -374,7 +383,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       let user: Record<string, unknown> | null;
       if (event === "delete") user = { ...(oldRow(r.data) ?? {}), id };
       else user = await loadUser(id);
-      storage.transactionSync(() => {
+      transaction(() => {
         if (user) record(sql, event, plainUser(user), `${event}:${id}:recovered:${r.seq}`, Date.now());
         sql.exec(`DELETE FROM ${USER_JOURNAL_TABLE} WHERE seq = ?`, r.seq);
       });
@@ -453,7 +462,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   };
   /** Journal rows waiting (or a bootstrap not done): wake up when the conversion may run. */
   const armForJournal = async (storage: DurableObjectStorage) => {
-    if (reader!.journalPending(storage.sql) || !bootstrapped(storage.sql)) await armAt(storage, convertAt(storage.sql));
+    const { sql } = dbOf(storage);
+    if (reader!.journalPending(sql) || !bootstrapped(sql)) await armAt(storage, convertAt(sql));
   };
   /**
    * One replication turn (alarm): bootstrap, journal → outbox, deliveries; re-arms for what is left. Answers the turn's
@@ -461,15 +471,15 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
    * async function returning a promise is awaited through it (Mira r4902101642).
    */
   async function replicate(storage: DurableObjectStorage, env: Record<string, unknown>): Promise<{ asked: Promise<void> | null }> {
-    const sql = storage.sql;
+    const { sql, transaction } = dbOf(storage);
     ensureReplication(sql);
     const now = Date.now();
     const failed = convertFailure(sql, true);
     if (!failed || failed.retryAt <= now) {
       try {
-        storage.transactionSync(() => reader!.bootstrap(sql));
+        transaction(() => reader!.bootstrap(sql));
         // Journal → outbox in bounded transactions (each one atomic: journal rows out, outbox rows in).
-        for (let i = 0; i < 20 && storage.transactionSync(() => reader!.convert(sql)) > 0; i++);
+        for (let i = 0; i < 20 && transaction(() => reader!.convert(sql)) > 0; i++);
         if (failed) {
           sql.exec(`DELETE FROM ${META} WHERE key = 'auth_convert'`);
           failureCache.set(sql, null);
@@ -491,7 +501,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   }
 
   async function drain(storage: DurableObjectStorage, env: Record<string, unknown>, loadUser?: UserLoader, shard?: AppSyncShard) {
-    const sql = storage.sql;
+    const { sql, transaction } = dbOf(storage);
     ensureOutbox(storage);
     const on = isEnabled();
     const recovered = (loadUser || shard) && on ? await recover(storage, loadUser, shard) : 0;
@@ -507,7 +517,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       const ends: LineageEnd[] = [];
       let next = await drainTargets({
         sql,
-        tx: (f) => storage.transactionSync(f),
+        tx: transaction,
         now: Date.now,
         batch,
         delay: (a) => Math.min(cap, base * 2 ** (a - 1)),
@@ -625,11 +635,11 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   return {
     async onUserChange(event, user, ctx) {
       const { storage } = ctx;
-      if (!isEnabled()) return discardJournal(storage.sql);
+      if (!isEnabled()) return discardJournal(dbOf(storage).sql);
       const u = plainUser(user);
       const key = `${event}:${u.id}:${crypto.randomUUID()}`;
       const now = Date.now();
-      const sql = storage.sql;
+      const { sql, transaction } = dbOf(storage);
       // The wrapped class creates the table when the object starts (`ensureOutbox`). Not `ensureOutbox` here: this hook
       // may run inside Better Auth's transaction, and a DDL rolled back with it must not be remembered as done.
       if (!outboxReady.has(sql)) sql.exec(DDL);
@@ -645,7 +655,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       }
       // The outbox row and the consumption of the trigger's journal row commit together. At N > 1 (#217 c5c) the row is
       // the consistent read's, never the hook's argument (a write may have committed since): `auth-sync-out.ts`.
-      storage.transactionSync(() => {
+      let armed: Promise<void> | undefined;
+      transaction(() => {
         if (shard) recordSync(sql, shard, { id: u.id, event, old: u, key, fn, now, plain: plainUser, target: shardOf });
         else record(sql, event, u, key, now, false); // not sharded: checked above (one lookup per hook, re-check C C-1)
         if (journal) {
@@ -654,8 +665,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             u.id, event,
           );
         }
+        // Inside: neither is saved without the other. Nothing at boot looks for a row whose alarm is missing.
+        armed = storage.setAlarm(now);
       });
-      await storage.setAlarm(now);
+      await armed;
     },
     wrap<C extends abstract new (...args: any[]) => object>(Auth: C): C {
       const stoppedWhy = (o: object): string | null => (o as { [AUTH_STOPPED]?: () => string | null })[AUTH_STOPPED]?.() ?? null;
@@ -677,7 +690,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         }
         constructor(...args: any[]) {
           super(...args);
-          owners.set(this.ctx.storage.sql, this as AppSyncOwner);
+          owners.set(dbOf(this.ctx.storage).sql, this as AppSyncOwner);
           // After a crash the journal may hold changes whose hook never ran: make sure an alarm will look at them.
           const storage = this.ctx.storage;
           void this.ctx.blockConcurrencyWhile(async () => {
@@ -693,12 +706,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             try {
               if (reader) {
                 // Replication: unconverted journal rows, queued rows, or a first boot with it enabled (bootstrap).
-                const due = replicationDue(storage.sql);
+                const due = replicationDue(dbOf(storage).sql);
                 if (due !== null) await armAt(storage, due);
                 await armForJournal(storage);
               }
-              if (!hasJournal(storage.sql)) return;
-              const j = storage.sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
+              if (!hasJournal(dbOf(storage).sql)) return;
+              const j = dbOf(storage).sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
               if (j && j.at !== null && (await storage.getAlarm()) === null) await storage.setAlarm(Math.max(Date.now(), (j.at as number) + grace));
             } catch (e) {
               console.error("ember: auth outbox journal check failed", e);
@@ -761,7 +774,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           if (typeof own !== "function") throw new Error("authStatus: this Auth class does not report its status");
           const status = await own.call(this);
           if ("shardsChanged" in status || !(this as AppSyncOwner)[APP_SYNC]?.() || !isEnabled()) return status;
-          const sql = this.ctx.storage.sql;
+          const sql = dbOf(this.ctx.storage).sql;
           // The status writes nothing: an outbox the boot could not set up is reported as unknown, never built here.
           if (!outboxReady.has(sql)) return { ...status, syncTargets: { shards: [], truncated: true } };
           const shards: string[] = [];
@@ -776,7 +789,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         /** The app shards this shard sent a user's profile rows to (`ember auth events skip` without `--app-shard`). */
         async appSyncTargets(userId: string): Promise<string[]> {
           this.#appSync();
-          return this.ctx.storage.sql.exec(`SELECT "target" FROM "_ember_auth_user_sev" WHERE "userId" = ? AND "kind" = 'profile' ORDER BY "target"`, userId).toArray().map((r) => String(r.target));
+          return dbOf(this.ctx.storage).sql.exec(`SELECT "target" FROM "_ember_auth_user_sev" WHERE "userId" = ? AND "kind" = 'profile' ORDER BY "target"`, userId).toArray().map((r) => String(r.target));
         }
         /**
          * The audit after a restore of app shard `target` (§10.1, D-90): every user whose latest row to it from this shard
@@ -787,7 +800,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           const s = this.#appSync();
           const int = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
           if (!isValidShardName(target) || !int(mark) || (cursor !== undefined && (!int(cursor.after) || !int(cursor.until))) || (epoch !== undefined && epoch !== null && typeof epoch !== "string")) throw new Error(`appSyncAudit: invalid target ${JSON.stringify(target)}, mark ${mark}, cursor ${JSON.stringify(cursor)} or epoch ${JSON.stringify(epoch)}`);
-          const sql = this.ctx.storage.sql;
+          const { sql, transaction } = dbOf(this.ctx.storage);
           if (!outboxReady.has(sql)) ensureOutbox(this.ctx.storage);
           // #396 (M1): a mark of another lineage than this shard's (it was restored, or its outbox rebuilt, since the app
           // shard's bookmark) says nothing of this numbering: audited from 0, every user sent to `target`. So is a mark
@@ -802,19 +815,18 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           }
           const from = all ? 0 : mark;
           const now = Date.now();
-          const page = this.ctx.storage.transactionSync((): AuditPage => {
+          return transaction((): AuditPage => {
             const until = cursor?.until ?? lastOutboxSeq(sql);
             const users = auditUsers(sql, s.self, target, from, { after: cursor?.after ?? 0, until, limit: auditPage });
             const sent = users.filter((u) => recordSync(sql, s, { id: u.userId, event: "update", key: `audit:${u.userId}:${crypto.randomUUID()}`, fn, now, plain: plainUser, target: shardOf, to: target })).length;
+            if (sent) void this.ctx.storage.setAlarm(now); // with the rows, as in `onUserChange`
             return { sent, next: users.length === auditPage ? { after: users.at(-1)!.pseq, until, ...(all ? { all: true } : {}) } : null };
           });
-          if (page.sent) await armAt(this.ctx.storage, now);
-          return page;
         }
         /** Resync one org shard (or every one: `null`) from the Auth DO's current rows (admin endpoint). */
         async replicaResync(shard: string | null): Promise<{ ok: true; targets: number } | { ok: false; error: string }> {
           if (!reader) return { ok: false, error: "replication is not enabled (ember.replicate in auth.config.ts)" };
-          const sql = this.ctx.storage.sql;
+          const { sql, transaction } = dbOf(this.ctx.storage);
           ensureReplication(sql);
           const targets = shard === null ? reader.allTargets(sql) : [shard];
           if (shard !== null && (!isValidShardName(shard) || !shard.startsWith(`${opts.replicate!.shardKind}:`))) {
@@ -825,7 +837,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           const home = shard !== null && s ? s.homeOf(shard.slice(opts.replicate!.shardKind.length + 1)) : undefined;
           if (s && home !== undefined && home !== s.self) return { ok: false, error: `${shard} is homed on Auth shard ${home}, not ${s.self}: only its home snapshots it (D-95)` };
           const now = Date.now();
-          this.ctx.storage.transactionSync(() => {
+          transaction(() => {
             for (const t of targets) requestSnapshot(sql, t, now);
           });
           await armAt(this.ctx.storage, now);
@@ -833,7 +845,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         }
         /** Replication state: journal backlog and targets (pending, parked, errors). */
         async replicaStatus(shard?: string): Promise<AuthReplicationStatus> {
-          const sql = this.ctx.storage.sql;
+          const sql = dbOf(this.ctx.storage).sql;
           const maxAttempts = opts.replication?.maxAttempts ?? 10;
           if (!reader) return { enabled: false, journal: 0, convert: null, targets: [], next: null, outbox: { seq: 0, depth: 0, parked: 0, oldestAt: null }, maxAttempts, waiting: { count: 0, oldestSince: null, oldest: null } };
           ensureReplication(sql);
@@ -843,7 +855,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         /** Pending and parked rows (inspection, tests). */
         async outbox(): Promise<OutboxRow[]> {
           ensureOutbox(this.ctx.storage);
-          return this.ctx.storage.sql
+          return dbOf(this.ctx.storage).sql
             .exec(`SELECT seq, key, fn, shard, event, attempts, next_at, dead, last_error FROM _ember_outbox ORDER BY seq`)
             .toArray() as unknown as OutboxRow[];
         }
@@ -861,7 +873,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
               try {
                 return await (orig as (...x: unknown[]) => Promise<unknown>).apply(this, a);
               } finally {
-                if (reader!.journalPending(this.ctx.storage.sql)) await armAt(this.ctx.storage, convertAt(this.ctx.storage.sql));
+                if (reader!.journalPending(dbOf(this.ctx.storage).sql)) await armAt(this.ctx.storage, convertAt(dbOf(this.ctx.storage).sql));
               }
             },
           });

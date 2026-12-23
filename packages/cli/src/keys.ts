@@ -49,6 +49,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
 import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
+import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
 
 export type RotateKind = "jwt" | "files" | "auth-secret";
 
@@ -877,7 +878,7 @@ async function readAuthStatus(
   } catch (e) {
     return { ok: false, message: `GET /api/_ember/auth/status failed: ${(e as Error).message}`, permanent: false, network: true };
   }
-  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; missingShards?: unknown; staticJwks?: unknown; staticSource?: unknown; error?: { code: string; message: string } };
+  const body = (await r.json().catch(() => ({}))) as { ok?: boolean; grantKey?: unknown; wrappedUnder?: unknown; shards?: unknown; missingShards?: unknown; staticJwks?: unknown; staticSource?: unknown; savedHalfway?: unknown; error?: { code: string; message: string } };
   if (!r.ok || !body.ok) {
     if (r.status === 404 && body.error?.code === "not_found") return { ok: false, message: "this runtime has no auth/status endpoint (an older @freecorps/ember-runtime): update it and redeploy", permanent: true };
     if (r.status === 501) return { ok: false, message: "this @freecorps/ember-auth does not report its key status: update it and redeploy", permanent: true };
@@ -893,11 +894,11 @@ async function readAuthStatus(
   const gens = Array.isArray(body.shards) ? (body.shards as Array<{ shard?: unknown; wrappedUnder?: unknown }>).map((s) => ({ shard: Number(s.shard), wrappedUnder: typeof s.wrappedUnder === "number" ? s.wrappedUnder : null })) : [];
   const staticJwks = typeof body.staticJwks === "string" || body.staticJwks === null ? { staticJwks: body.staticJwks } : {};
   const staticSource = body.staticSource === "settings" || body.staticSource === "env" || body.staticSource === null ? { staticSource: body.staticSource as "settings" | "env" | null } : {};
-  return { ok: true, status: { grantKey, wrappedUnder }, sharded: Array.isArray(body.shards), missing, gens, ...staticJwks, ...staticSource };
+  return { ok: true, status: { grantKey, wrappedUnder, ...(isSavedHalfway(body.savedHalfway) ? { savedHalfway: body.savedHalfway } : {}) }, sharded: Array.isArray(body.shards), missing, gens, ...staticJwks, ...staticSource };
 }
 
 /** The Auth DO's key material (`AuthKeyStatus` of `@freecorps/ember-auth`). */
-type AuthKeyStatus = { grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null };
+type AuthKeyStatus = { grantKey: "ok" | "unreadable" | "absent"; wrappedUnder: number | null; savedHalfway?: SavedHalfway };
 
 export interface KeysStatusOptions {
   /** To compare with the generations bound to the Worker (optional: without a Cloudflare account, not compared). */
@@ -918,6 +919,8 @@ export interface KeysStatus {
   boundGenerations?: number[];
   /** N Auth shards: the ones that did not answer (`grantKey` is then the answering shards' worst, not the tier's). */
   missingShards?: number[];
+  /** One Auth DO: transactions of it found saved halfway (#493). N Auth shards: `ember auth shards status`. */
+  savedHalfway?: SavedHalfway;
 }
 
 /**
@@ -932,8 +935,8 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
   checkCredentialUrl(o.url);
   const st = await readAuthStatus(o.fetch ?? fetch, o.url, o.adminToken);
   if (!st.ok) throw new Error(`keys status: ${st.message}`);
-  const { grantKey, wrappedUnder } = st.status;
-  const out: KeysStatus = { grantKey, wrappedUnder, ...(st.missing.length ? { missingShards: st.missing } : {}) };
+  const { grantKey, wrappedUnder, savedHalfway } = st.status;
+  const out: KeysStatus = { grantKey, wrappedUnder, ...(savedHalfway ? { savedHalfway } : {}), ...(st.missing.length ? { missingShards: st.missing } : {}) };
   if (o.client && o.worker) {
     try {
       const gens = generations(await secretNames(o.client, o.worker), "EMBER_AUTH_SECRET");
@@ -946,6 +949,7 @@ export async function keysStatus(o: KeysStatusOptions): Promise<KeysStatus> {
     }
   }
   const partial = st.missing.length ? ` on the Auth shards that answered; unknown on shard ${st.missing.join(", ")} (no answer)` : "";
+  if (savedHalfway) log(`  ${halfwayLine("the Auth object", savedHalfway)}`);
   log(`  grant key: ${grantKey === "absent" ? "none yet (Worker-side refresh not used)" : grantKey}${partial}`);
   log(`  key material wrapped under: ${wrappedUnder === null ? "-" : `auth secret generation ${wrappedUnder}`}${out.newestGeneration !== undefined ? ` (newest bound: ${out.newestGeneration})` : ""}`);
   if (out.boundGenerations) {

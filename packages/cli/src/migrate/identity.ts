@@ -3,8 +3,9 @@
 // `undefined`, and a check that denies on a claim (`if (identity.banned) throw`) lets everyone in, in silence.
 
 import ts from "typescript";
-import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { classesOf } from "./classes.ts";
+import { isOwn, isTest } from "./references.ts";
 import { argumentAt, isAssigned, isRealAuth, isWritten } from "./real-ctx.ts";
 
 export interface IdentityUse {
@@ -180,13 +181,51 @@ export function movesClaim(a: Analysis, u: IdentityUse): boolean {
   if (!identitiesOf(a).named.has(n) || tellsNull(a, n)) return false;
   if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return isIdentity(a, n.expression);
   if (!ts.isBindingElement(n) || (n.initializer && (acts(n.initializer) || isFnNode(skipOuter(n.initializer))))) return false;
-  return ts.isObjectBindingPattern(n.parent) && !n.parent.elements.some((x) => (x.propertyName ?? x.name).getText() === "claims") && whatIsNamed(a, n.parent.parent) !== undefined;
+  return ts.isObjectBindingPattern(n.parent) && !n.parent.elements.some((x) => keyOf(x.propertyName ?? x.name) === "claims") && whatIsNamed(a, n.parent.parent) !== undefined;
 }
 
 /** The item about the claims that moved, one for the app. */
 export function claimsItem(a: Analysis): void {
   const u = [...usesOfIdentities(a).values()].find((x) => movesClaim(a, x));
   if (u) a.find(u.node, "review", "identity-claims", `\`${u.field}\` of an identity is read as \`${claimRead(u.field!)}\`, and so are \`email\`, \`name\` and \`emailVerified\` wherever the identity is only read: every Ember token has the user's. Do not return one of the three from \`ember.claims\` in ember/auth.config.ts: a JWT would then have the app's value, and a session the user's`);
+}
+
+/**
+ * What reads an identity in code of the app that was not converted: a module beside the functions directory with nothing of
+ * Convex's in it (`async (ctx: any) => …`, outside.ts), also one of another package of the workspace. One item for each module;
+ * of one that has its types only, one for each function that gets a `ctx`.
+ */
+export function unconvertedItems(a: Analysis): void {
+  const isBeside = (sf: ts.SourceFile) => a.rel(sf.fileName).startsWith("../") && !/\/node_modules\//.test(sf.fileName);
+  const why = "What it reads of an identity besides `subject` and `issuer` is `undefined` in Ember, where the other claims are in `claims`, so a check of one may let everyone through";
+  for (const sf of a.program.getSourceFiles()) {
+    if (a.files.has(sf.fileName) || !isOwn(sf) || !isBeside(sf) || isTest(a.program, sf) || !sf.text.includes("getUserIdentity")) continue;
+    const at: ts.Node[] = [];
+    const visit = (n: ts.Node): void => {
+      if (isIdentityCall(n) ? followIdentity(a, n).uses.some((u) => u.field !== "subject" && u.field !== "issuer") : isTaken(n)) at.push(n);
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    if (at.length) a.find(at[0]!, "manual", "outside-identity", `\`${norm(at[0]!, 60)}\` (${at.length === 1 ? "line" : "lines"} ${[...new Set(at.map((n) => a.line(n)))].join(", ")}): this module is outside the functions folder and was not converted, since it imports nothing of Convex's. ${why}. Give its \`ctx\` its type from \`_generated/server\` and run the codemod again, or port it by hand`);
+  }
+  const said = new Set<ts.Node>();
+  const isCtx = (e: ts.Expression): boolean => {
+    const t = a.checker.getTypeAtLocation(e);
+    return !!(t.flags & ts.TypeFlags.Any) || ["auth", "getUserIdentity"].some((m) => t.getProperty(m));
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && n.arguments.length) {
+      const c = skipOuter(n.expression);
+      const d = a.declOf(ts.isPropertyAccessExpression(c) ? c.name : c);
+      const sf = d?.getSourceFile();
+      if (d && sf?.isDeclarationFile && !said.has(d) && isBeside(sf) && n.arguments.some((x) => isCtx(ts.isSpreadElement(x) ? x.expression : x))) {
+        said.add(d);
+        a.find(n, "manual", "outside-identity", `\`${norm(n, 60)}\`: only the types of \`${norm(c, 40)}\` are here (${a.where(d)}), so what it does with a \`ctx\` is not known, and it was not converted. ${why}. Port what it asks of the \`ctx\` by hand`);
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
 }
 
 /** `….getUserIdentity`, `…["getUserIdentity"]` */
@@ -196,7 +235,7 @@ const isWhoAsks = (n: ts.Node): n is WhoAsks => (ts.isPropertyAccessExpression(n
 export const isIdentityCall = (n: ts.Node): n is ts.CallExpression => ts.isCallExpression(n) && isWhoAsks(skipOuter(n.expression));
 /** `getUserIdentity` itself, taken and not called: `const { getUserIdentity } = ctx.auth`. */
 function isTaken(n: ts.Node): boolean {
-  if (ts.isBindingElement(n)) return (n.propertyName ?? n.name).getText() === "getUserIdentity" && ts.isObjectBindingPattern(n.parent);
+  if (ts.isBindingElement(n)) return keyOf(n.propertyName ?? n.name) === "getUserIdentity" && ts.isObjectBindingPattern(n.parent);
   if (!isWhoAsks(n)) return false;
   const x = outerOf(n);
   return !isWritten(x) && !isPresence(x.parent, x) && !(ts.isCallExpression(x.parent) && x.parent.expression === x);
@@ -359,10 +398,6 @@ const isConsole = (a: Analysis, callee: ts.Expression): boolean => {
   const c = skipOuter(callee);
   return ts.isPropertyAccessExpression(c) && ts.isIdentifier(c.expression) && c.expression.text === "console" && !a.inProjectDecl(c.expression);
 };
-function usesArguments(fn: FnNode): boolean {
-  const visit = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === "arguments") || !!ts.forEachChild(n, visit);
-  return !!fn.body && visit(fn.body);
-}
 
 interface Identities {
   uses: Map<ts.Node, IdentityUse>;

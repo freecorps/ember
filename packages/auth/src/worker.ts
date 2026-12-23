@@ -17,6 +17,7 @@ import { isAPIError } from "better-auth/api";
 import { getCookieCache } from "better-auth/cookies";
 import { getAuthTables } from "better-auth/db";
 import type { JSONWebKeySet } from "jose";
+import { guarded, type GuardedStorage } from "@freecorps/ember-server/turn-guard";
 import { doSqliteAdapter, sqlStorageExecutor, type SqlExecutor } from "./adapter.ts";
 import { migrate, replicaJournalDDL, replicaJournalDropDDL, schemaFingerprint, ssoGuardDDL, ssoGuardDropDDL, tableSpecs, USER_JOURNAL_TABLE, userJournalDDL, userJournalDropDDL, type MigrateOptions } from "./ddl.ts";
 import { fetchTimeoutOf, resolveAuthConfig, type AuthEnv, type EmberAuthConfig, type EmberAuthFactory } from "./define.ts";
@@ -724,6 +725,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #filter: { id: string; value: Promise<AuthFeedSpill | null> } | null = null;
     /** Auth shards (§2.1): this object's index among the N, from its name (null: none of them); undefined at N = 1. */
     readonly #shard: number | null | undefined;
+    /** A synchronous transaction of it is saved whole or not at all (docs/design/partial-writes.md §4; Better Auth's own, `storage.transaction`, is without it). */
+    readonly #db: GuardedStorage<SqlStorage>;
     /** The uniqueness directory (§5, #217 c2): on an Auth shard only; null at N = 1. */
     #directory: Directory | null = null;
     /** The adapter's router (§4.1, #217 c3a): on an Auth shard only; null at N = 1. */
@@ -748,6 +751,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     constructor(ctx: DurableObjectState, env: AuthEnv, opts?: { deferBoot?: boolean }) {
       super(ctx, env);
+      this.#db = guarded(ctx.storage, "the Auth object");
       this.#shard = layout ? authShardIndexOf(env, bindingName, instance, ctx.id, layout.n) : undefined;
       // The re-run's pinned ids (#217 c3b): read through the router, created below.
       const placement = layout
@@ -769,12 +773,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (!this.#serving) return ctx.storage.transaction(() => fn(executor));
         let open: { h: number; t: number } | undefined;
         const run = ctx.storage.transaction(() => {
-          open = this.#safe.open(feedHead(ctx.storage.sql), this.#now());
+          open = this.#safe.open(feedHead(this.#db.sql), this.#now());
           return fn(executor);
         });
         return run.finally(() => open && this.#safe.close(open));
       };
-      const executor = sqlStorageExecutor(ctx.storage.sql, transaction);
+      const executor = sqlStorageExecutor(this.#db.sql, transaction);
       const password: PasswordHooks = {
         hash: async (pw) => {
           const hit = planStore.getStore()?.hashes.find(([p]) => p === pw);
@@ -812,7 +816,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
               n: layout.n,
               self,
               placeKey: placeKeyOf,
-              sql: ctx.storage.sql,
+              sql: this.#db.sql,
               keys: () => this.#dir().keys,
               remote: async (k, op) => {
                 // #217 c4b (§7.2, D-77): a write sent while this shard serves a refresh-path request for a session it
@@ -883,11 +887,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         database: doSqliteAdapter(executor, {
           onCreate: (table, row) => {
             const n = jwksTable;
-            if (n && table === n.table) noteJwksRowid(ctx.storage.sql, n, row[n.id]);
+            if (n && table === n.table) noteJwksRowid(this.#db.sql, n, row[n.id]);
           },
           rowidFloor: (table) => {
             const n = jwksTable;
-            return n && table === n.table ? jwksRowidFloor(ctx.storage.sql, n) : null;
+            return n && table === n.table ? jwksRowidFloor(this.#db.sql, n) : null;
           },
           ...(placement ? { placement } : {}),
           // Read when a write runs, after the directory exists (it needs the resolved options' tables).
@@ -927,8 +931,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           n: layout.n,
           self,
           placeKey: placeKeyOf,
-          sql: ctx.storage.sql,
-          tx: (fn) => ctx.storage.transactionSync(fn),
+          sql: this.#db.sql,
+          tx: this.#db.transaction,
           now: () => Date.now(),
           stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
           specs: tableSpecs(this.options),
@@ -938,25 +942,26 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // §6.2 (#217 c5a1): the references' queue kinds and their retention.
           apply: (msg) => this.#ref().apply(msg) || (this.#mirror?.apply(msg) ?? false),
           prune: (now) => this.#ref().prune(now),
+          pruneDue: (now) => this.#ref().pruneDue(now),
           nextPrune: () => this.#ref().nextPrune(),
           // §6.4 (#217 c5b1): a request's membership changes reach their users' homes before it answers.
           flushTargets: (own) => this.#mir().flushTargets(own),
           // Tests only (the `testShards` flag's knob): the flush's deadline as a gate the test settles.
           ...(layout.deadline ? { flushDeadline: () => layout.deadline!("flush") } : {}),
         });
-        this.#mirror = createMirror({ sql: ctx.storage.sql, options: this.options });
+        this.#mirror = createMirror({ sql: this.#db.sql, options: this.options });
         this.#refs = createRefs({
           n: layout.n,
           self,
-          sql: ctx.storage.sql,
-          tx: (fn) => ctx.storage.transactionSync(fn),
+          sql: this.#db.sql,
+          tx: this.#db.transaction,
           now: () => Date.now(),
           stub: (k) => authStub<AuthRpc>(env, bindingName, instance, at(k)),
           specs: tableSpecs(this.options),
           rep: rep.columns,
           ...(layout.deadline ? { deadline: () => layout.deadline!("refAdd") } : {}),
         });
-        this.#appSync = createAppSync({ sql: ctx.storage.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id), askHome: (k) => this.#ref().askHome(k) });
+        this.#appSync = createAppSync({ sql: this.#db.sql, specs: tableSpecs(this.options), hidden: () => this.hiddenUser, self, n: layout.n, replicaUser: (id) => this.#ref().replicaUser(id), askHome: (k) => this.#ref().askHome(k) });
       }
       // RC17 (#217 c3b): a send callback called inside a transaction run waits for the run that commits. Wrapped in the
       // options themselves, before `betterAuth()` reads them, so its context holds the wrappers from the start (a throw
@@ -1176,7 +1181,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // `placeKey` is read only at N > 1 (`checkBootRecord`), so `layout` is set where it runs. From `ember.shards` only, a
       // shard k > 0's first boot asks shard 0's record (m-B3 on #420; shard 0 never asks, so no cycle).
       const zero = layout?.record === undefined ? {} : { shardZero: () => stubOf(this.env, 0).authStatus() as unknown as Promise<ShardZero> };
-      const b = await checkBootRecord(this.ctx.storage.sql, { n: layout?.n ?? 1, k: this.#shard, ...(layout?.locationHint ? { h: layout.locationHint } : {}), placeKey: () => placeKeyIn(layout!, getEnv()), deployed: deployedMismatch(layout, getEnv()), ...zero });
+      const b = await checkBootRecord(this.#db.sql, { n: layout?.n ?? 1, k: this.#shard, ...(layout?.locationHint ? { h: layout.locationHint } : {}), placeKey: () => placeKeyIn(layout!, getEnv()), deployed: deployedMismatch(layout, getEnv()), ...zero });
       this.#bootRecord = b.record;
       this.#stop = b.refused === null ? null : { why: b.refused };
       if (this.#stop) return console.error(`ember: auth ${shardsChanged(this.#stop.why).message}`);
@@ -1200,7 +1205,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         try {
           // A shard k > 0 at N > 16 keeps a window of P < 16 pages (#217 c4b, §7.2); every other feed keeps (b)'s 16.
           ddl = feedDDL(this.options, this.#refresh.ignoreColumns, this.#feedPages());
-          gap = feedGap(this.ctx.storage.sql, ddl);
+          gap = feedGap(this.#db.sql, ddl);
         } catch (e) {
           console.error(`ember: auth refresh feed (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
         }
@@ -1211,7 +1216,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // and its triggers with it: a real gap too (b2, m2). Trigger bodies it made stale (an added column) are not one.
       if (ddl && !gap) {
         try {
-          gap = feedGap(this.ctx.storage.sql, ddl);
+          gap = feedGap(this.#db.sql, ddl);
         } catch (e) {
           gap = true;
           console.error(`ember: auth refresh feed (boot) failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1221,12 +1226,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // appended past the rows it reads); surplus live keys retired, the signing key moved to the lowest rowid (not under
       // `generateId: "serial"`, where the id is the rowid), a bounded batch of past-grace rows deleted.
       const kept = maintainJwks({
-        sql: this.ctx.storage.sql,
+        sql: this.#db.sql,
         n: jwksNames(this.options),
         graceMs: jwksGraceMs(this.options),
         readLimit: jwksReadLimit(this.options),
         tokenTtlMs: jwksTokenTtlMs(this.options),
-        transaction: (fn) => this.ctx.storage.transactionSync(fn),
+        transaction: this.#db.transaction,
       });
       for (const line of jwksBootWarnings(kept)) console.warn(line);
       if (kept.error !== undefined) console.error(`ember: auth jwks maintenance (boot) failed: ${kept.error}`);
@@ -1243,7 +1248,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // holds exactly the triggers the DDL creates (one read on a wake instead of ~25–38 DROP/CREATE).
       // Organization replication (PLAN §22 L3): the same atomic journal for the organization tables; off → no
       // triggers (nothing would consume their journal). On again: the journal asks for a resync of every organization.
-      const storage = this.ctx.storage;
+      const { sql, transaction } = this.#db;
       const replicate = (config as { ember?: { replicate?: { organization?: unknown } } }).ember?.replicate?.organization;
       // Profile sync off: the user journal triggers of an earlier boot go (idempotent: nothing to do once they are gone).
       const user = settings.onUserChange ? userJournalDDL(this.options, this.hiddenUser) : userJournalDropDDL();
@@ -1251,17 +1256,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // The directory (§5.1, #217 c2): its tables and commit triggers, on Auth shards only.
       if (this.#directory && typeof this.#shard === "number") {
         const dir = [...DIRECTORY_TABLES_DDL, ...QUEUE_DDL, ...directoryTriggersDDL(tableSpecs(this.options), this.#shard), ...refsDDL(tableSpecs(this.options), this.#shard, rep.columns), ...mirrorDDL(this.options, this.#shard), ...(this.#directory.sso?.ddl() ?? [])];
-        if (!triggersCurrent(storage.sql, dir)) storage.transactionSync(() => { for (const stmt of dir) storage.sql.exec(stmt); });
+        if (!triggersCurrent(sql, dir)) transaction(() => { for (const stmt of dir) sql.exec(stmt); });
         // D-94's backfill, when the replica spec changed: recorded here, run by the alarm (armed below).
-        storage.transactionSync(() => this.#ref().repVersion(rep.version));
+        transaction(() => this.#ref().repVersion(rep.version));
         await this.#armAt(Date.now());
       }
       // sso (#408): a provider's accounts go with its row and a providerId in use is not taken again; N = 1 only.
       const sso = layout ? ssoGuardDropDDL() : ssoGuardDDL(this.options);
-      if (triggersCurrent(storage.sql, [...user, ...replica, ...sso])) return;
-      if (user.length) storage.transactionSync(() => { for (const stmt of user) storage.sql.exec(stmt); });
-      storage.transactionSync(() => { for (const stmt of replica) storage.sql.exec(stmt); });
-      storage.transactionSync(() => { for (const stmt of sso) storage.sql.exec(stmt); });
+      if (triggersCurrent(sql, [...user, ...replica, ...sso])) return;
+      if (user.length) transaction(() => { for (const stmt of user) sql.exec(stmt); });
+      transaction(() => { for (const stmt of replica) sql.exec(stmt); });
+      transaction(() => { for (const stmt of sso) sql.exec(stmt); });
     }
 
     /**
@@ -1272,8 +1277,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * (every RPC refuses), never a failed boot.
      */
     async #bootFeed(ddl: ReturnType<typeof feedDDL> | null, gap: boolean): Promise<void> {
-      const sql = this.ctx.storage.sql;
-      const tx = (fn: () => void) => this.ctx.storage.transactionSync(fn);
+      const sql = this.#db.sql;
+      const tx = this.#db.transaction;
       this.#serving = false;
       try {
         const r = this.#refresh;
@@ -1303,10 +1308,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** The claims version record of `r` (§2.6, G11), and its warnings logged. */
     #recordClaimsVersion(r: NonNullable<ReturnType<typeof refreshSettingsOf>>): void {
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       let warnings: string[] = [];
       const visible = r.getSession ? visibleNamesOf(outputSchemaOf(this.options)) : null;
-      this.ctx.storage.transactionSync(() => (warnings = recordClaimsVersion(sql, this.options, r, r.now(), visible).warnings));
+      this.#db.transaction(() => (warnings = recordClaimsVersion(sql, this.options, r, r.now(), visible).warnings));
       for (const w of warnings) console.warn(w);
     }
 
@@ -1328,7 +1333,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** `Kf` of the current grant key (§2.1), derived once per stored key. */
     async #feed(): Promise<{ kid: string; kf: CryptoKey; kg: CryptoKey; kc: CryptoKey; kb: CryptoKey }> {
-      const raw = readGrantKey(this.ctx.storage.sql)?.raw;
+      const raw = readGrantKey(this.#db.sql)?.raw;
       if (this.#feedKey && this.#feedKey.raw === raw) return this.#feedKey;
       const { sql, c } = await this.#keyContext();
       let g: Awaited<ReturnType<typeof readableGrantKey>>;
@@ -1346,12 +1351,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** The safe point, floor, epoch and claims version, in one synchronous step. */
     #point(): FeedPoint {
-      return readFeedPoint(this.ctx.storage.sql, this.#safe, this.#now());
+      return readFeedPoint(this.#db.sql, this.#safe, this.#now());
     }
 
     async #pages(point: FeedPoint, from: number, max?: number): Promise<AuthFeedPage[]> {
       const { kid, kf } = await this.#feed();
-      return buildPages({ sql: this.ctx.storage.sql, index: this.#index, kf, kid, point, from, ...(max === undefined ? {} : { max }) });
+      return buildPages({ sql: this.#db.sql, index: this.#index, kf, kid, point, from, ...(max === undefined ? {} : { max }) });
     }
 
     async invalidations(q: { from: number } | { spill: number }): Promise<AuthFeedPage[] | AuthFeedSpill | null> {
@@ -1370,10 +1375,10 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // The prune (§3.3), at most once a minute, before this answer's safe point.
         if (this.#now() - this.#prunedAt >= PRUNE_EVERY_MS) {
           const now = this.#now();
-          const sql = this.ctx.storage.sql;
+          const sql = this.#db.sql;
           try {
             const head = this.#point().head;
-            this.ctx.storage.transactionSync(() => void pruneFeed(sql, { head, retentionMs: r.feedRetentionMs, now }));
+            this.#db.transaction(() => void pruneFeed(sql, { head, retentionMs: r.feedRetentionMs, now }));
             // Only a prune that ran counts as this minute's: a failed one is retried by the next call.
             this.#prunedAt = now;
           } catch (e) {
@@ -1404,7 +1409,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const id = idOf({ ep: point.ep, kid, ...point.spill });
       if (this.#filter?.id === id) return this.#filter.value;
       const pages = this.#feedPages();
-      const value = buildSpillFilter({ sql: this.ctx.storage.sql, kf, kid, safe: this.#safe, now: this.#now(), transaction: (fn) => this.ctx.storage.transactionSync(fn), ...(pages === WINDOW_PAGES ? {} : { bytes: filterBytesOf(pages) }) });
+      const value = buildSpillFilter({ sql: this.#db.sql, kf, kid, safe: this.#safe, now: this.#now(), transaction: this.#db.transaction, ...(pages === WINDOW_PAGES ? {} : { bytes: filterBytesOf(pages) }) });
       this.#filter = { id, value };
       const built = await value.catch((e: unknown) => {
         this.#filter = null;
@@ -1444,7 +1449,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     async #rotateJwks(rotationId: string | undefined, emergency: boolean): Promise<RotatedJwks> {
       const ctx = await this.auth.$context;
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       const n = jwksNames(this.options);
       const graceMs = jwksGraceMs(this.options);
       const c = ctx.secretConfig as SecretConfig;
@@ -1454,7 +1459,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         rotationId,
         kids: () => (n ? allKids(sql, n) : []),
         // Before every answer, the replayed one too: a rotation that minted but failed before its ordering step (#298).
-        settle: () => settleJwks({ sql, n, transaction: (fn) => this.ctx.storage.transactionSync(fn) }),
+        settle: () => settleJwks({ sql, n, transaction: this.#db.transaction }),
         rotate: async () => {
           if (rotationDelay) await new Promise((r) => setTimeout(r, rotationDelay));
           if (!n) throw new Error("auth: no jwks table");
@@ -1463,7 +1468,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             // §4.3: the key rows, the grant key and the spill (rows and folded pages) in one transaction. The new grant
             // key is wrapped first (async), under the newest generation.
             const grant = await newGrantKey(c);
-            urgent = await emergencyJwkRows({ sql, n, grant, transaction: (fn) => this.ctx.storage.transactionSync(fn), mint, extra: () => emptySpill(sql) });
+            urgent = await emergencyJwkRows({ sql, n, grant, transaction: this.#db.transaction, mint, extra: () => emptySpill(sql) });
             console.warn(`ember: auth emergency key rotation: deleted ${urgent.deletedKids.length} JWT key(s)${urgent.grantKid ? ", replaced the grant key" : ""}, emptied the refresh spill (docs/design/auth-refresh.md §4.3)`);
             return;
           }
@@ -1472,7 +1477,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
             sql,
             n,
             graceMs,
-            transaction: (fn) => this.ctx.storage.transactionSync(fn),
+            transaction: this.#db.transaction,
             mint,
           });
         },
@@ -1501,7 +1506,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * (`$context.secretConfig`), the same rules recomputed at boot (`secretConfigOf`), which must not initialize it.
      */
     async #keyContext(c?: SecretConfig) {
-      return { sql: this.ctx.storage.sql, n: jwksNames(this.options), c: c ?? ((await this.auth.$context).secretConfig as SecretConfig) };
+      return { sql: this.#db.sql, n: jwksNames(this.options), c: c ?? ((await this.auth.$context).secretConfig as SecretConfig) };
     }
 
     #noteGrantUnreadable(): void {
@@ -1520,7 +1525,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * elsewhere each write applies only to the value it was planned from.
      */
     async #rewrapKeys(when: "boot" | "rotation", c: SecretConfig | (() => SecretConfig)): Promise<void> {
-      const r = await rewrapKeys({ sql: this.ctx.storage.sql, n: jwksNames(this.options), c, transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      const r = await rewrapKeys({ sql: this.#db.sql, n: jwksNames(this.options), c, transaction: this.#db.transaction });
       // Never a reason for the object not to start: Better Auth reads the keys as before.
       if (r.error !== undefined) console.error(`ember: auth key re-wrap (${when}) failed: ${r.error}`);
       if (r.grantUnreadable) this.#noteGrantUnreadable();
@@ -1575,15 +1580,17 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * shard (N > 1) an `AuthShardStatus`: the key status and this shard's own lines (§9, #217 c6).
      */
     async authStatus(): Promise<AuthKeyStatus> {
-      // A refused shard (§11.1) answers why, and its record's N and fingerprint, nothing else (its boot read nothing more).
+      const half: Pick<AuthKeyStatus, "savedHalfway"> = this.#db.savedHalfway ? { savedHalfway: this.#db.savedHalfway } : {};
+      // A refused shard (§11.1) answers why, its record's N and fingerprint, and a transaction found saved halfway (the
+      // constructor looked), nothing else (its boot read nothing more).
       if (this.#stop) {
         if (typeof this.#shard !== "number") throw shardsChanged(this.#stop.why);
         const r = this.#bootRecord;
-        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}) } as AuthKeyStatus;
+        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}), ...half } as AuthKeyStatus;
       }
-      const status = await this.#keyStatus();
+      const status = { ...(await this.#keyStatus()), ...half };
       if (typeof this.#shard !== "number") return status;
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       const now = Date.now();
       // The two counts read every row of their tables' smallest index: kept for 5 minutes, as the live count below.
       if (!this.#counts || now - this.#counts.at >= LIVE_COUNT_TTL_MS) {
@@ -1643,12 +1650,12 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** Additive migration on boot; skipped when the schema fingerprint is unchanged. */
     protected async migrate(opts: MigrateOptions = {}) {
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       sql.exec(`CREATE TABLE IF NOT EXISTS "_ember_auth_meta" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL)`);
       const fp = await schemaFingerprint(this.options, opts);
       const row = sql.exec(`SELECT "value" FROM "_ember_auth_meta" WHERE "key" = 'schema'`).toArray()[0];
       if (row?.value === fp) return;
-      this.ctx.storage.transactionSync(() => {
+      this.#db.transaction(() => {
         this.applied = migrate(sql, this.options, opts);
         sql.exec(`INSERT OR REPLACE INTO "_ember_auth_meta" ("key", "value") VALUES ('schema', ?)`, fp);
       });
@@ -1700,7 +1707,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           console.warn(`ember: auth refresh mode "worker" is off (${off}): every /token goes to Better Auth, which issues no grant`);
           this.#refresh = null;
           this.#serving = false;
-          dropFeed(this.ctx.storage.sql, (fn) => this.ctx.storage.transactionSync(fn));
+          dropFeed(this.#db.sql, this.#db.transaction);
           return;
         }
         const r = this.#refresh;
@@ -1912,7 +1919,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         }
       }
       // From here on, synchronous: no other event runs before the answer leaves (§2.2 step 6).
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       const headers = new Headers(response.headers);
       // Only this code sets the internal headers: one an app or plugin hook set never passes through.
       headers.delete(REFRESH_HEADER);
@@ -1950,7 +1957,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** #320: whether any `s:` or `u:` feed row (exact, or folded into the spill since) committed in `(after, head]`. */
     #identityRowSince(after: number): boolean {
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       const head = feedHead(sql);
       if (head <= after) return false;
       const like = `(substr(k, 1, 2) = 's:' OR substr(k, 1, 2) = 'u:')`;
@@ -1972,7 +1979,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Whether the captured session is a row of `session` now (id and token). */
     #live(c: CapturedSession): boolean {
       const t = this.#sessionTable();
-      return !!t && this.ctx.storage.sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? AND ${qi(t.token)} = ?`, c.session.id, c.session.token).toArray().length > 0;
+      return !!t && this.#db.sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? AND ${qi(t.token)} = ?`, c.session.id, c.session.token).toArray().length > 0;
     }
 
     /**
@@ -1988,7 +1995,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
 
     /** Whether a feed row (exact, or folded into the spill since) for one of `keys` committed in `(after, head]`. */
     #wroteRow(keys: string[], after: number): boolean {
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       const head = feedHead(sql);
       if (head <= after) return false;
       const list = JSON.stringify(keys);
@@ -2003,7 +2010,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const t = this.names()?.session;
       const exp = t?.col("expiresAt");
       if (!t || !exp) return false;
-      const row = this.ctx.storage.sql.exec(`SELECT ${qi(exp)} AS e FROM ${qi(t.name)} WHERE ${qi(t.col("id")!)} = ? LIMIT 1`, sid).toArray()[0];
+      const row = this.#db.sql.exec(`SELECT ${qi(exp)} AS e FROM ${qi(t.name)} WHERE ${qi(t.col("id")!)} = ? LIMIT 1`, sid).toArray()[0];
       return !!row && new Date(row.e as string).getTime() > this.#now();
     }
 
@@ -2012,7 +2019,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const t = this.names()?.session;
       const tok = t?.col("token");
       if (!t || !tok) return null;
-      const row = this.ctx.storage.sql.exec(`SELECT ${qi(t.col("id")!)} AS sid, ${qi(t.col("userId")!)} AS sub FROM ${qi(t.name)} WHERE ${qi(tok)} = ? LIMIT 1`, token).toArray()[0];
+      const row = this.#db.sql.exec(`SELECT ${qi(t.col("id")!)} AS sid, ${qi(t.col("userId")!)} AS sub FROM ${qi(t.name)} WHERE ${qi(tok)} = ? LIMIT 1`, token).toArray()[0];
       return row ? { sid: String(row.sid), sub: String(row.sub) } : null;
     }
 
@@ -2022,7 +2029,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      */
     #keptSince(point: FeedPoint): boolean {
       try {
-        const p = readFeedPoint(this.ctx.storage.sql, this.#safe, this.#now());
+        const p = readFeedPoint(this.#db.sql, this.#safe, this.#now());
         return p.ep === point.ep && (p.spill?.from ?? p.floor) <= point.head + 1;
       } catch {
         return false;
@@ -2098,7 +2105,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /** Whether `sid` is a row of `session` now. */
     #sessionRow(sid: string): boolean {
       const t = this.#sessionTable();
-      return !!t && this.ctx.storage.sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? LIMIT 1`, sid).toArray().length > 0;
+      return !!t && this.#db.sql.exec(`SELECT 1 AS x FROM ${qi(t.name)} WHERE ${qi(t.id)} = ? LIMIT 1`, sid).toArray().length > 0;
     }
 
     /**
@@ -2124,7 +2131,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       // D-b22: a renewal of this session's grant that its age or its slide sent here (check 5 or 6).
       const r = this.#refresh;
       if (r && (route === "/token" || route === "/get-session") && g?.sid === cap.session.id && (point.at - g.conf > r.reconfirmAfterMs || (g.slide !== 0 && g.slide <= point.at + SKEW_MS))) {
-        if (this.#reconfirm.note(this.ctx.storage.sql, point.at) > SUPPORTED_RECONFIRM_RATE && !this.#scaleLogged) {
+        if (this.#reconfirm.note(this.#db.sql, point.at) > SUPPORTED_RECONFIRM_RATE && !this.#scaleLogged) {
           this.#scaleLogged = true;
           console.warn(
             `ember: auth reconfirmation renewals above ${SUPPORTED_RECONFIRM_RATE}/s over the last 10 minutes: beyond the supported scale of Worker refresh ` +
@@ -2171,7 +2178,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      */
     async #checkDrift(g: GrantPayload, cap: CapturedSession, th: string, p: Record<string, unknown>, point: FeedPoint): Promise<boolean> {
       if (g.sid !== cap.session.id || g.th !== th || g.ep !== point.ep || g.cv !== point.record.cv || g.seq < point.floor || g.seq > point.head) return false;
-      const sql = this.ctx.storage.sql;
+      const sql = this.#db.sql;
       // Rows up to the head now, not `h0`: `p` was computed after the session read, so a row committed while the
       // endpoint awaited (another tab's org switch, an admin's role change) explains a difference too.
       const head = feedHead(sql);
@@ -2225,7 +2232,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (!body || typeof body !== "object" || !Array.isArray(body.keys)) return response;
       const headers = new Headers(response.headers);
       headers.delete("content-length");
-      return new Response(JSON.stringify(newestFirst(body, this.ctx.storage.sql, n)), { status: response.status, statusText: response.statusText, headers });
+      return new Response(JSON.stringify(newestFirst(body, this.#db.sql, n)), { status: response.status, statusText: response.statusText, headers });
     }
 
     /** The recovery's unpublished table still holds rows (#298): `#drainSome` deletes the next batch. */
@@ -2240,7 +2247,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #drainSome(): void {
       if (!this.#undrained || Date.now() - this.#drainedAt < 60_000) return;
       this.#drainedAt = Date.now();
-      const r = drainJwks({ sql: this.ctx.storage.sql, transaction: (fn) => this.ctx.storage.transactionSync(fn) });
+      const r = drainJwks({ sql: this.#db.sql, transaction: this.#db.transaction });
       if (r.error !== undefined) console.error(`ember: auth jwks drain failed: ${r.error}`);
       this.#undrained = r.left;
     }
@@ -2324,7 +2331,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     async #homeOf(kind: string, key: string): Promise<number | undefined> {
       if (!layout || typeof this.#shard !== "number") return undefined;
       if ((await place(await placeKeyOf(), `${kind}:${key}`)) % layout.n !== this.#shard) return undefined;
-      return dirHome(this.ctx.storage.sql, this.#shard, kind, key);
+      return dirHome(this.#db.sql, this.#shard, kind, key);
     }
 
     async #credentialHash(lookup: CredentialLookup): Promise<string | null | { home: number }> {
@@ -2338,7 +2345,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         if (n) {
           // `findUserByEmail(email, { includeAccounts })` and the credential account among them, in one statement.
           const { user: u, account: a } = n;
-          const row = this.ctx.storage.sql
+          const row = this.#db.sql
             .exec(
               `SELECT u.${qi(u.col("email")!)} AS email, a.${qi(a.col("password")!)} AS password FROM ${qi(u.name)} u ` +
                 `LEFT JOIN ${qi(a.name)} a ON a.${qi(a.col("userId")!)} = u.${qi(u.col("id")!)} AND a.${qi(a.col("providerId")!)} = 'credential' AND a.${qi(a.col("accountId")!)} = u.${qi(u.col("id")!)} ` +
@@ -2428,7 +2435,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // The session row and its user in one statement (`adapter.findOne` + `findUserById`).
           const { session: s, user: u } = n;
           const org = s.col("activeOrganizationId");
-          const row = this.ctx.storage.sql
+          const row = this.#db.sql
             .exec(
               `SELECT s.${qi(s.col("id")!)} AS sid, s.${qi(s.col("expiresAt")!)} AS expiresAt${org ? `, s.${qi(org)} AS org` : ""}, ` +
                 `u.${qi(u.col("id")!)} AS uid, u.${qi(u.col("email")!)} AS email, u.${qi(u.col("name")!)} AS name, u.${qi(u.col("emailVerified")!)} AS emailVerified ` +
@@ -2552,7 +2559,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return bounded(async () => {
         const set = (await this.auth.api.getJwks!()) as JSONWebKeySet;
         const n = jwksNames(this.options);
-        return n ? newestFirst(set, this.ctx.storage.sql, n) : set;
+        return n ? newestFirst(set, this.#db.sql, n) : set;
       });
     }
 
@@ -2642,7 +2649,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         return out;
       };
       const result = { ok: true as const, imported: {} as Record<string, number>, skipped: 0 };
-      const journaled = this.ctx.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
+      const journaled = this.#db.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, USER_JOURNAL_TABLE).toArray().length > 0;
       const importedUsers: string[] = [];
       // Auth shards: the keys of every row are reserved before the transaction, owned by the row's id (§5.2).
       const wanted: Array<{ kind: string; key: string; owner: string }> = [];
@@ -2678,7 +2685,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           // outbox alarm never recovers them as `create`s (no hook ran, none should). One statement for the whole
           // import (the journal has no index on user_id: one DELETE per user scanned it once per user).
           if (journaled && importedUsers.length) {
-            this.ctx.storage.sql.exec(`DELETE FROM "${USER_JOURNAL_TABLE}" WHERE event = 'create' AND user_id IN (SELECT value FROM json_each(?))`, JSON.stringify(importedUsers));
+            this.#db.sql.exec(`DELETE FROM "${USER_JOURNAL_TABLE}" WHERE event = 'create' AND user_id IN (SELECT value FROM json_each(?))`, JSON.stringify(importedUsers));
           }
         }));
       } catch (e) {
@@ -2695,7 +2702,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const spec = tableSpecs(this.options).find((t) => t.key === "user");
       if (typeof this.#shard !== "number" || !spec) throw notRoutable(`adminUsersPage on ${typeof this.#shard === "number" ? "an Auth shard without a user table" : "no Auth shard"}`);
       const col = (f: string) => spec.columns.find((c) => c.field === f)?.name ?? f;
-      return { shard: this.#shard, ...listShardUsers(this.ctx.storage.sql, { table: spec.name, col }, { q: o.q, limit: Math.max(1, Math.min(LIST_DEPTH, Math.floor(o.limit) || 50)), after: o.after }) };
+      return { shard: this.#shard, ...listShardUsers(this.#db.sql, { table: spec.name, col }, { q: o.q, limit: Math.max(1, Math.min(LIST_DEPTH, Math.floor(o.limit) || 50)), after: o.after }) };
     }
 
     async adminSessions(userId: string) {
@@ -2743,8 +2750,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     }
     #applier(): ReturnType<typeof createCommandApplier> {
       return (this.#commands ??= createCommandApplier({
-        sql: this.ctx.storage.sql,
-        transactionSync: (fn) => this.ctx.storage.transactionSync(fn),
+        sql: this.#db.sql,
+        transaction: this.#db.transaction,
         context: () => this.auth.$context as unknown as Promise<CommandContext>,
         hooks: this.#databaseHooks,
         hiddenUserFields: hiddenUserFieldsOf(config),

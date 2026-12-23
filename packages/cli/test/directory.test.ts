@@ -45,6 +45,13 @@ describe("ember shards directory status", () => {
     expect(formatDirectoryStatus(s)).toMatch(/legacy\s+unknown/);
   });
 
+  it("a transaction of the directory root saved halfway is shown (#493)", async () => {
+    const savedHalfway = { first: Date.UTC(2026, 0, 1), last: Date.UTC(2026, 0, 3), times: 2 };
+    const s = await directoryStatus(fakeWorker({ status: [{ ...BUCKETS, savedHalfway }] }).target);
+    expect(s).toEqual({ ...BUCKETS, savedHalfway });
+    expect(formatDirectoryStatus(s)).toMatch(/\nHALF SAVED  a transaction of the directory root was saved halfway \(found 2026-01-03T00:00:00.000Z, 2 times since 2026-01-01T00:00:00.000Z\): its data may be inconsistent$/);
+  });
+
   it("an answer that does not fit the status is an error, never a status", async () => {
     for (const bad of [{ ...GLOBAL, layout: "sharded" }, { ...GLOBAL, root: "" }, { ...GLOBAL, n: -1 }, { ...GLOBAL, incarnation: 7 }, { ...GLOBAL, dirDoId: {} }, { maxRowid: 0 }, { ...GLOBAL, state: "paused" }, { ...GLOBAL, state: 1 }]) {
       await expect(directoryStatus(fakeWorker({ status: [bad] }).target), JSON.stringify(bad)).rejects.toThrow(/answered an unexpected (layout|root|n|incarnation|dirDoId|state)/);

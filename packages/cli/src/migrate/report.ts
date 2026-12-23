@@ -100,10 +100,10 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
 
   out.push("## Per file", "");
   for (const f of r.files) {
-    const info = r.findings.filter((x) => x.file === f.file && x.severity === "info");
+    const info = r.findings.filter((x) => x.file === (f.from ?? f.file) && x.severity === "info");
     const changes = Object.entries(f.changes);
     if (f.status === "copied" || (f.status === "unchanged" && !info.length)) continue;
-    out.push(`### \`${f.file}\` (${f.status})`, "");
+    out.push(`### \`${f.file}\` (${f.status}${f.from ? ` from \`${f.from}\`` : ""})`, "");
     if (f.note) out.push(f.note, "");
     if (changes.length) out.push(...changes.map(([k, n]) => `- ${k}: ${n}`));
     const grouped = new Map<string, number[]>();

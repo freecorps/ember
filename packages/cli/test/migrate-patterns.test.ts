@@ -31,6 +31,24 @@ function snippet(files: Record<string, string>): MigrateResult {
 const HEAD = 'import { query, mutation, action, type QueryCtx, type MutationCtx, type ActionCtx } from "./_generated/server";\nimport { v } from "convex/values";\n';
 const manual = (r: MigrateResult) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.line}:${f.code}`);
 
+describe("the parentheses of `(await x).y`", () => {
+  it("only the await's own go, also around a call of a function written in place", () => {
+    const forms = {
+      "(await (() => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "(await (async () => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "((await (async () => (await ctx.db.get(id))!)()))._id": "((() => ctx.db.get(id)!)())._id",
+      "(await ctx.db.get((await (async () => id)())))!._id": "ctx.db.get((() => id)())!._id",
+      "(await (one)(ctx, id)).length": "(one)(ctx, id).length",
+    };
+    for (const [from, to] of Object.entries(forms)) {
+      const r = snippet({ "a.ts": `${HEAD}const one = async (ctx: QueryCtx, id: string) => (await ctx.db.query("t").collect());\nexport const q = query({ args: { id: v.string() }, handler: async (ctx, { id }: any) => {\n  return ${from};\n} });\n` });
+      const text = r.outputs["a.ts"]!;
+      expect(ts.transpileModule(text, { reportDiagnostics: true }).diagnostics?.map((d) => d.messageText), text).toEqual([]);
+      expect(text, from).toContain(`return ${to};`);
+    }
+  });
+});
+
 describe("item 3: indexed-access ctx types", () => {
   it("QueryCtx[\"db\"], Parameters<typeof fn>[0] (typed or a handler's ctx), aliases of either: synchronous", () => {
     const r = snippet({
@@ -54,8 +72,8 @@ export async function viaAlias(db: ViaCount) {
 `,
     });
     const text = r.outputs["a.ts"]!;
-    expect(text).toContain("export function count(db: Db) {\n  return (db.query(\"t\").collect()).length;");
-    expect(text).toContain("export function who(auth: Auth) {\n  return (syncValue(auth.getUserIdentity()))?.subject;");
+    expect(text).toContain("export function count(db: Db) {\n  return db.query(\"t\").collect().length;");
+    expect(text).toContain("export function who(auth: Auth) {\n  return syncValue(auth.getUserIdentity())?.subject;");
     expect(text).toContain("export function viaHandler(ctx: Parameters<typeof handler>[0]) {\n  return ctx.db.query");
     expect(text).toContain("export function viaAlias(db: ViaCount) {\n  return db.get(");
     expect(manual(r)).toEqual([]);
@@ -573,7 +591,7 @@ export const act = action(async (ctx) => await mustBe(ctx));
     });
     const lib = r.outputs["lib/auth.ts"]!;
     expect(lib).toContain("export async function who(ctx: AnyCtx): Promise<string | null> {\n  return (await ctx.auth"); // the original stays
-    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return (syncValue(ctx.auth.getUserIdentity()))?.subject ?? null;\n}");
+    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return syncValue(ctx.auth.getUserIdentity())?.subject ?? null;\n}");
     expect(lib).toContain("export const need = async (ctx: QueryCtx | ActionCtx) => {\n  const id = await who(ctx);");
     expect(lib).toContain("export const needSync = (ctx: QueryCtx) => {\n  const id = whoSync(ctx);");
     const a = r.outputs["a.ts"]!;
@@ -919,7 +937,7 @@ export const client = { component: components.hits };
 export const q = query(async (ctx) => await ctx.runQuery(components.rateLimiter.lib.check, {}));
 `,
     });
-    expect(r.outputs["counter/lib.ts"]).toContain('export const get = query({ args: {}, handler: (ctx) => (ctx.db.query("hits").first())?.n ?? 0 });');
+    expect(r.outputs["counter/lib.ts"]).toContain('export const get = query({ args: {}, handler: (ctx) => ctx.db.query("hits").first()?.n ?? 0 });');
     expect(r.findings.filter((f) => f.code === "local-component" || f.code === "component-call")).toEqual([]);
   });
 });

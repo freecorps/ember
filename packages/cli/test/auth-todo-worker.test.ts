@@ -110,7 +110,7 @@ export const forced = true;
     const lines: string[] = [];
     const session = await dev(app('export default defineAuth({ databaseHooks: { user: { create: { after: async () => void todo("after") } } } });\n'), { port: 0, persist: false, log: (l) => lines.push(l) });
     await session.close();
-    expect(lines.filter((l) => l.startsWith("warning: a todo() that codegen did not reach"))).toEqual([expect.stringMatching(/nothing deploys: ember\/auth\.config\.ts:3$/)]);
+    expect(lines.filter((l) => l.startsWith("warning: a todo() that codegen did not reach"))).toEqual([expect.stringMatching(/nothing deploys: ember\/auth\.config\.ts:3\. \(With no call left, .*computed name/)]);
   }, 60_000);
 
   it("ember dev runs, warns on each build, and auth fails until the option is there", async () => {

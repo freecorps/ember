@@ -15,54 +15,7 @@ import { refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
 import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
-
-export const AUTH_TABLE_PREFIX = "auth:";
-
-/**
- * Model names used by Better Auth core and its first-party plugins (1.7.x). User tables may not
- * use them (nor the `auth:` prefix), whether or not the plugin is enabled today, so enabling a
- * plugin later never collides with app data. Extend user records via `user.additionalFields`.
- */
-export const RESERVED_AUTH_TABLES = [
-  "user",
-  "session",
-  "account",
-  "verification",
-  "rateLimit",
-  "jwks",
-  "organization",
-  "member",
-  "invitation",
-  "team",
-  "teamMember",
-  "organizationRole",
-  "twoFactor",
-  "passkey",
-  "apikey",
-  "ssoProvider",
-  "scimProvider",
-  "scimConnectionBinding",
-  "scimSubject",
-  "scimUser",
-  "scimGroup",
-  "scimGroupMember",
-  "scimProjectionGrant",
-  "scimIdentityTombstone",
-  "scimManagedConnection",
-  "scimManagedCredential",
-  "scimManagedConnectionEvent",
-  "oauthApplication",
-  "oauthClient",
-  "oauthAccessToken",
-  "oauthRefreshToken",
-  "oauthConsent",
-  "oauthResource",
-  "oauthClientResource",
-  "oauthClientAssertion",
-  "deviceCode",
-  "walletAddress",
-  "subscription",
-] as const;
+import { AUTH_TABLE_PREFIX, isReservedAuthTable } from "./reserved-tables.ts";
 
 export type AuthFieldType = "string" | "number" | "boolean" | "date" | "json" | "string[]" | "number[]" | { enum: string[] };
 
@@ -204,7 +157,7 @@ export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | 
  * `auth:` prefix, or a model/physical name produced by this auth config (custom `modelName`s).
  */
 export function assertNoReservedTables(userTables: Iterable<string>, config?: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions) {
-  const reserved = new Set<string>(RESERVED_AUTH_TABLES);
+  const reserved = new Set<string>();
   if (config) {
     for (const t of authTablesManifest(config)) {
       reserved.add(t.model);
@@ -213,7 +166,7 @@ export function assertNoReservedTables(userTables: Iterable<string>, config?: Em
   }
   const bad: string[] = [];
   for (const name of userTables) {
-    if (name.startsWith(AUTH_TABLE_PREFIX) || reserved.has(name)) bad.push(name);
+    if (isReservedAuthTable(name) || reserved.has(name)) bad.push(name);
   }
   if (bad.length) {
     throw new Error(
@@ -330,7 +283,8 @@ function appIndexes(model: string, declared: Record<string, unknown>, table: Pic
   if (count > MAX_REPLICA_INDEXES) throw new Error(`auth: ember.replicate.${model}.indexes: ${count} indexes; a model takes at most ${MAX_REPLICA_INDEXES}`);
   const columns = replicaColumns(table.fields.length, table.indexes.length + count);
   if (columns > MAX_TABLE_COLUMNS) {
-    throw new Error(`auth: ember.replicate.${model}.indexes: ${table.name} would need up to ${columns} columns (${table.fields.length} fields, ${table.indexes.length} automatic indexes, ${count} of the app's), and a Durable Object's table holds ${MAX_TABLE_COLUMNS}: declare ${columns - MAX_TABLE_COLUMNS} fewer`);
+    const room = Math.max(0, count - (columns - MAX_TABLE_COLUMNS));
+    throw new Error(`auth: ember.replicate.${model}.indexes: ${table.name} would need up to ${columns} columns (${table.fields.length} fields, ${table.indexes.length} automatic indexes, ${count} of the app's), and a Durable Object's table holds ${MAX_TABLE_COLUMNS}: ${room ? `declare at most ${room}` : "its fields and automatic indexes leave no room for an index of the app's"}`);
   }
   for (const [name, fields] of Object.entries(declared)) {
     const at = `auth: ember.replicate.${model}.indexes.${name}`;
@@ -405,5 +359,7 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
 }
 
 /** The replica tables alone (`emberTest({ replicas })`, `createEmberWorker({ replicas })`). */
-export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) =>
-  (authReplicaSpec(config, o)?.tables ?? []).map(({ name, source, idType, fields, indexes }) => ({ name, source, idType, fields, indexes }));
+export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) => {
+  const spec = authReplicaSpec(config, o);
+  return (spec?.tables ?? []).map(({ name, source, idType, fields, indexes }) => ({ name, source, shardKind: spec!.shardKind, idType, fields, indexes }));
+};

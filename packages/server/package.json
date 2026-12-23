@@ -36,6 +36,11 @@
       "types": "./dist/testing.d.ts",
       "default": "./dist/testing.js"
     },
+    "./turn-guard": {
+      "@freecorps/ember-source": "./src/turn-guard.ts",
+      "types": "./dist/turn-guard.d.ts",
+      "default": "./dist/turn-guard.js"
+    },
     "./e2ee-envelope": {
       "@freecorps/ember-source": "./src/e2ee-envelope.ts",
       "types": "./dist/e2ee-envelope.d.ts",
