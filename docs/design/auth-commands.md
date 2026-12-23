@@ -1,6 +1,6 @@
 # Auth commands and Auth triggers (#235)
 
-Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks), 4 (`ctx.authAdmin`) and 5 (session events) are built. contracts.md's "Auth commands", "`ctx.authAdmin`" and "Session events" say what they do.
+Status: **Accepted**, with the decisions of §16. The code comes in the slices of §15; slices 1 (one Auth DO), 2 (N > 1 Auth shards), 3 (tenant checks), 4 (`ctx.authAdmin`), 5 (session events) and 6 (subscription changes) are built. contracts.md's "Auth commands", "`ctx.authAdmin`", "Session events" and "Organizations in the org shard" say what they do.
 
 Issue #235 (L15, epic #255, roadmap #256). This note builds on [`auth-sharding.md`](auth-sharding.md) (#217, accepted), on c5c's profile sync as built (§Appendix C there) and on #396's outbox lineage as built (#462). It refines that note's §10.1 sketch. Where it departs from that sketch, the departure is recorded in §16. Code is cited at ce9c5327 as `path:line`.
 
@@ -26,7 +26,7 @@ The protocol is checked by an exhaustive model in `packages/auth/test/commands-m
 
 **Triggers, Auth → shards.**
 - **`session` events** travel on c5c's per-target drain and the app shard's per-user inbox. They are applied in commit order per user (`sev`). A gap is closed by an automatic resync, and an app-shard restore by the audit. Nothing parks. #396's epoch resets every user on a switch (§9).
-- **`subscription` changes** with `replicate: true` join the org replica set, from the org's home O. Their app triggers fire in the org shard like any replica table's (§10).
+- **`subscription` changes** with `ember.replicate.subscription` join the org replica set, from the org's home O. Their app triggers fire in the org shard like any replica table's (§10).
 
 **`ctx.authAdmin`**, in actions only, is a routed RPC with a 2 s deadline. Its reads and writes follow the same authority classes as a command, its reads pass the public filter, and secrets never leave the Auth shard. It fails with `Unavailable` (§11).
 
@@ -62,7 +62,8 @@ export const renamed = internalMutation({
 | `opts.key` | | string, ≤ 128 chars | Replaces the random id: dedup across the app's own re-issues (§6.3) |
 | `authCommandResult` | `@freecorps/ember-server` | `v.*` validator | For `onComplete`'s `args` |
 | `ctx.authAdmin.<model>.findOne/findMany/count/create/update/delete/deleteMany` | actions | async, with the result | §11 |
-| `ember.replicate.events` in `auth.config.ts` | | `{ session?: { to, fn, kinds? }, subscription?: { to?, fn?, replicate?: true } }` | §9, §10 |
+| `ember.replicate.events` in `auth.config.ts` | | `{ session?: { to, fn, kinds? } }` | §9 |
+| `ember.replicate.subscription` in `auth.config.ts` | | `true \| { indexes }` | §10. Needs `ember.replicate.organization` |
 | `ember.commands` in `auth.config.ts` | | `{ system?: string[]; userShard?: string; orgMemberUsers?: boolean }` | §7.1. `global:main` is always a system source. `orgMemberUsers` is off by default. |
 | `CommandNotRoutable` | `EmberError` code | thrown at insert | §4.2. Thrown at N > 1. At N = 1 it is a dev-time warning (auth-sharding.md §10.1, Q9) |
 | `CommandRefused` and the other result codes | the `error.code` of a result | — | §6.1. Another tenant's row answers `NotFound`, never `CommandRefused` (§7.2) |
@@ -521,11 +522,20 @@ The Auth DO uses the same path for session events: per-target drain, inbox, `sev
 
 ## 10. Subscription changes (Auth → org shard)
 
-`ember.replicate.events.subscription: { replicate: true }` adds `subscription` to the org replica set (auth-sharding.md §6.5).
-- **What is replicated.** Org-referenced subscriptions only: those whose `referenceId` is an organization id. The journal conversion detects that by an organization row with that id on the shard. The source is the org's home O at N > 1, and the table is `auth:subscription` in `<kind>:<orgId>`.
-- **App triggers.** Declared as `defineTriggers({ "auth:subscription": … })`, they fire on the replica's applier (contracts.md "Triggers"), once per row per catch-up, in the org shard. `fn`, if set, is a shorthand for that trigger.
-- **Turning it on** changes the replica spec's version. That resyncs every org replica once, as any change to the replica set does today. Operator note.
-- **User-referenced subscriptions** are not replicated in v1: they have no org shard. Decision 12.
+`ember.replicate.subscription: true` (or `{ indexes }`), next to the other copied models, adds the `subscription` rows of `@better-auth/stripe` to the org replica set (auth-sharding.md §6.5). It is off by default and needs `ember.replicate.organization`.
+
+- **What is copied.** An organization's subscriptions only: those whose `referenceId` is an organization's id. The table is `auth:subscription` in `<kind>:<orgId>`. The source is the org's home O at N > 1, which is also where a subscription lives (`referenceId` places it).
+- **Reacting to a change.** `defineTriggers({ "auth:subscription": … })`, as for any replica table: it fires on the replica's applier, in the org shard, once per row per catch-up (two quick changes may arrive as one). There is no `fn` option: one way to say it.
+- **Whose it is, is decided in the journal's trigger**, in the transaction of the write: `subscription`'s triggers journal a row only if an organization with that `referenceId` exists. A user's subscription costs no row and never names a shard `<kind>:<user id>`. A snapshot applies the same rule, so a resync that a shard of that name asks for carries no subscription.
+- **A subscription written before its organization.** Better Auth's plugin has no such path: an upgrade for an organization reads the organization first, and the webhook that records a subscription made in Stripe's dashboard finds its owner by `stripeCustomerId`. An import does (`importAuthTables` in several calls, or in one where the plugin order puts `subscription` first: it declares no foreign key to `organization`), and so may an `authorizeReference` that accepts an id not used yet. The **organization's insert trigger** therefore journals the subscriptions that already name it, found by the index on `referenceId`. A resync reads them too.
+- **Deleting an organization.** Better Auth keeps its ended subscriptions (it refuses to delete an organization with an active one). A `BEFORE DELETE` trigger on `organization` journals their deletes, as the one on `team` does for its members, so nothing stays in the org shard. A later write to such a row is no organization's, and is not journaled.
+- **An update that changes `referenceId`** (never by the plugin) journals a delete for the old organization and an upsert for the new one. An earlier journal row may still name the old one, and the conversion reads the row as it is now: it sends it only while it is that organization's, a rule for every copied model (`member`, `invitation`, `team`, `teamMember` too).
+- **Integer ids** (`generateId: "serial"`) are refused at codegen: `referenceId` 5 is user 5's or organization 5's, and nothing in the row says which (§7.3's rule for commands). With text ids, a user and an organization of one id are the same ambiguity, and only an import makes them: `importAuthTables` refuses the second (one read by id per imported user or organization, in the import's transaction, so within one import too). Rows from before the option and an id set by a system command are not checked; the public docs say so.
+- **The Stripe ids** (`stripeCustomerId`, `stripeSubscriptionId`, `stripeScheduleId`) are copied. The org shard can already read them (§6.1's filter does not hide them; only writing them is the system's, §7.3). The public docs name them, so that an app does not return the whole row to a browser.
+- **Turning it on** changes the replica spec's version, which resyncs every organization once, as any change to the set does. An app that does not turn it on keeps its version: no resync. A boot that finds the subscriptions' triggers missing also journals a `resync`, so writes made while it was off are never lost. It looks for the organization's triggers too: a version from before this option, rolled back to for a while without replication, drops those and leaves the subscriptions'. What it leaves writes a journal row per write of an organization's subscription, into a table that is still there; nothing reads them until this version is back, which converts them and then resyncs.
+- **An organization deleted meanwhile.** Its shard kept its rows, Stripe ids included. A resync of every organization also asks for the known targets with no organization now (at N > 1, those homed on the shard): their snapshot is empty and deletes them.
+- **An older runtime** converts the journal's rows, but its snapshot leaves the subscriptions out, and a snapshot deletes what it does not carry. The runtime's package.json says it copies them (`"ember": { "subscriptionReplica": 1 }`), and the build refuses one that does not.
+- **User-referenced subscriptions** are not copied in v1: they have no org shard. Decision 12. An app reads them with `ctx.authAdmin.subscription`.
 
 ## 11. `ctx.authAdmin` in actions
 
@@ -806,7 +816,7 @@ This is auth-sharding.md §10.1's R17–R19, which D-89 moved to #235, without m
 | 4 | `ctx.authAdmin`: reads by class with the public filter, writes with the job-derived id and the `retry` loop | ≈ 800 | routed reads and writes, a system-only model refused to org authority, no secret in any result, `Unavailable`, the `authAdmin` allowlist entry |
 | 5a | Session events, the app shard: the wire format, the inbox, `_ember_auth_sev` by source, `_ember_auth_resyncs`, timer, `sevResync` and the audit as asked, `userGone`, the lineage reset, `ember auth events skip --kind session`. Inert until 5b: no Auth object sends one, and the tables come with the first delivery | ≈ 1,300 | runtime workerd, over a scripted Auth object: ordering per user, a gap's resync, a restore's audit, a switch, a failing subscriber not holding others, a session deleted after an update, each queue noticing a restore on its own |
 | 5b | Session events, the Auth object: `ember.replicate.events.session`, the journal with the row image, `sev` at conversion, the drain, the answers to `sevResync` and the audit, codegen's warning | ≈ 1,300 | end to end at N = 1 and N = 2, a random walk over both halves; the rows written per session write, with and without a subscriber |
-| 6 | Subscription `replicate: true`, triggers on `auth:subscription` | ≈ 600 | an org shard's trigger fires on a subscription update (the acceptance criterion) |
+| 6 | `ember.replicate.subscription`, triggers on `auth:subscription` | ≈ 600 | an org shard's trigger fires on a subscription update (the acceptance criterion) |
 | 7 | The codemod | ≈ 600 | fixtures per pattern of §8 |
 | 8 | The public docs and this note's "as built". contracts.md is not left for here: each slice that ships updates its "Auth commands" section in the same PR | docs | — |
 
@@ -880,6 +890,15 @@ Made in slice 5b (§9.2 "As built"), for the review of its PR:
 41. **No event for the sessions that existed before the subscription.** An app that needs them reads them once, with `ctx.authAdmin.session` on a system shard.
 42. **A `tip` goes with a newer epoch only** (§9.3), never on a timer, and an acceptance of half-saved data owes both audits.
 
+Made in slice 6, confirmed by the manager (§10):
+
+43. **`ember.replicate.subscription`**, next to the other copied models, instead of `ember.replicate.events.subscription: { replicate: true }`, and no `fn`: `defineTriggers` is the one way to react.
+44. **The journal's trigger decides whose a subscription is**, instead of the conversion: a user's costs no row. The organization's insert picks up the subscriptions older than it, and its delete takes them away.
+45. **Integer ids are refused at codegen** with `ember.replicate.subscription`.
+46. **The Stripe ids are copied**, and the public docs name them.
+47. **An import refuses a user and an organization of one id** while subscriptions are copied; not the trigger, which would refuse a sign-up's write.
+48. **A resync of every organization includes the shards of organizations deleted since** (the admin's `all` too): their snapshot is empty.
+
 ## 17. Open risks
 
 - **The authority TOCTOU** (§7.2): one command already admitted can pass a concurrent membership removal when H ≠ O. The same holds for `set-active`'s checks: a session can be pointed at an org the user was removed from after the read, as with Better Auth's own `set-active` at N > 1.
@@ -897,5 +916,5 @@ Made in slice 5b (§9.2 "As built"), for the review of its PR:
 - **Erased commands' late calls** after an app-shard restore (§5.5) land in the Auth shard's timeline. This is the same as any external effect of erased work.
 - **A subscriber that kills the isolate** (§9.3) is contained, but its first kill takes back the turn it happened in: subscribers already run in that turn run again, as a rolled-back transaction's do.
 - **The journal's cost on H**: one more trigger on `session` writes, one `_ember_auth_user_sev` row per event and target (auth-sharding.md §10.1's cost, unchanged). Slice 5 measures it.
-- **Subscription replication's first resync** on a large tenant set (§10).
+- **Subscription replication's first resync** (§10): turning it on resyncs every organization once, every copied table of each, not the subscriptions alone.
 - **The model is a model** (§14): it checks the rules with small bounds, not the code. Each slice's workerd tests check the code against the same cases.
