@@ -226,6 +226,8 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
    * targets as `runQuery`: own scope, a direct child component's public functions, or a function handle.
    */
   runMutation<F extends FunctionReference<"mutation", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
+  /** The shard this mutation runs in (`<kind>:<key>`, as an action's `ctx.shard`). Absent in a local run (offline, optimistic) and where the engine is not told its shard. */
+  readonly shard?: string;
   /**
    * This transaction's usage against its limits: `ctx.meta.getTransactionMetrics()` (Convex's shape, synchronous).
    * Nested `ctx.runQuery`/`ctx.runMutation` calls and triggers share it.
