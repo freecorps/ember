@@ -69,8 +69,7 @@ const isRefusal = (o: Outcome) => o === REFUSED || ("error" in o && /a Promise|m
 async function matrix(name: string, text: string, calls: Call[]) {
   const a = await app(name, text);
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  const out = await compare(a, calls);
-  log.mockRestore();
+  const out = await compare(a, calls).finally(() => log.mockRestore());
   const how: Record<string, string> = {};
   const wrong: Record<string, unknown> = {};
   for (const { fn } of calls) {

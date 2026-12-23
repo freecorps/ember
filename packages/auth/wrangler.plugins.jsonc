@@ -31,10 +31,12 @@
       { "name": "AUTH_INIT_WRITES_ONE", "class_name": "InitWritesOneAuth" },
       { "name": "AUTH_INIT_WRITES_FOUR", "class_name": "InitWritesFourAuth" },
       { "name": "AUTH_SESSIONS_ONE", "class_name": "SessionsOneAuth" },
-      { "name": "AUTH_SESSIONS_TWO", "class_name": "SessionsTwoAuth" }
+      { "name": "AUTH_SESSIONS_TWO", "class_name": "SessionsTwoAuth" },
+      { "name": "AUTH_SUBS_ONE", "class_name": "SubsOneAuth" },
+      { "name": "AUTH_SUBS_FOUR", "class_name": "SubsFourAuth" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth", "ShardsOutboxLazyAuth", "ShardsHookAuth"] }, { "tag": "v3", "new_sqlite_classes": ["ShapesAuth"] }, { "tag": "v4", "new_sqlite_classes": ["ShardsCommandsAuth"] }, { "tag": "v5", "new_sqlite_classes": ["TenantOneAuth", "TenantFourAuth", "TenantSerialAuth", "BeforeTenantsAuth"] }, { "tag": "v6", "new_sqlite_classes": ["OrgStripeOneAuth", "OrgStripeFourAuth"] }, { "tag": "v7", "new_sqlite_classes": ["RenamedOneAuth", "RenamedFourAuth"] }, { "tag": "v8", "new_sqlite_classes": ["OrgFrozenOneAuth", "OrgFrozenFourAuth", "OrgGetterOneAuth", "OrgGetterFourAuth", "OrgInstanceOneAuth", "OrgInstanceFourAuth", "InitWritesOneAuth", "InitWritesFourAuth"] }, { "tag": "v9", "new_sqlite_classes": ["SessionsOneAuth", "SessionsTwoAuth"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Shard", "System", "Auth"] }, { "tag": "v2", "new_sqlite_classes": ["ShardsOutboxAuth", "ShardsOutboxLazyAuth", "ShardsHookAuth"] }, { "tag": "v3", "new_sqlite_classes": ["ShapesAuth"] }, { "tag": "v4", "new_sqlite_classes": ["ShardsCommandsAuth"] }, { "tag": "v5", "new_sqlite_classes": ["TenantOneAuth", "TenantFourAuth", "TenantSerialAuth", "BeforeTenantsAuth"] }, { "tag": "v6", "new_sqlite_classes": ["OrgStripeOneAuth", "OrgStripeFourAuth"] }, { "tag": "v7", "new_sqlite_classes": ["RenamedOneAuth", "RenamedFourAuth"] }, { "tag": "v8", "new_sqlite_classes": ["OrgFrozenOneAuth", "OrgFrozenFourAuth", "OrgGetterOneAuth", "OrgGetterFourAuth", "OrgInstanceOneAuth", "OrgInstanceFourAuth", "InitWritesOneAuth", "InitWritesFourAuth"] }, { "tag": "v9", "new_sqlite_classes": ["SessionsOneAuth", "SessionsTwoAuth"] }, { "tag": "v10", "new_sqlite_classes": ["SubsOneAuth", "SubsFourAuth"] }],
   "vars": {
     "EMBER_AUTH_SECRET": "test-secret-test-secret-test-secret-0123456789",
     "EMBER_AUTH_URL": "http://localhost:8787",

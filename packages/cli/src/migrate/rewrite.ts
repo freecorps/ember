@@ -2,12 +2,15 @@
 // convex-helpers forms Ember has natively (triggers, middlewares). Each rewrite is a set of edits around the code it
 // keeps (edits.ts); whatever has no safe mechanical form is reported instead.
 
+import { posix } from "node:path";
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerReads, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
+import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
+import { readsOfState, type State } from "./states.ts";
+import { caughtWrites } from "./trigger-writes.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { isWritten } from "./real-ctx.ts";
 import type { Routes } from "./routes.ts";
@@ -70,6 +73,12 @@ const isAlone = (n: ts.Node): boolean => {
   return ts.isSpreadAssignment(p) || ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isReturnStatement(p) || ts.isArrayLiteralExpression(p) || ts.isParenthesizedExpression(p) || (ts.isCallExpression(p) && p.expression !== n);
 };
 
+/** Whether a statement ends with a block: nothing after it goes on it. */
+const isClosed = (st: ts.Statement): boolean => {
+  if (ts.isIfStatement(st)) return isClosed(st.elseStatement ?? st.thenStatement);
+  if (ts.isIterationStatement(st, false) && !ts.isDoStatement(st)) return isClosed(st.statement);
+  return ts.isBlock(st) || ts.isTryStatement(st) || ts.isSwitchStatement(st) || ts.isClassDeclaration(st) || ts.isInterfaceDeclaration(st) || ts.isEnumDeclaration(st) || (ts.isFunctionDeclaration(st) && !!st.body);
+};
 /** Whether a member can follow an expression as it is written (after `a?.b`, it would be left out with `b`). */
 const isPlain = (e: ts.Expression): boolean =>
   ts.isIdentifier(e) || e.kind === ts.SyntaxKind.ThisKeyword || ts.isParenthesizedExpression(e) || ((ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e)) && !ts.isOptionalChain(e));
@@ -149,20 +158,28 @@ export class FileRewriter {
   }
   /**
    * Code without semicolons: a statement that now starts with what would go on the one before it (`await f(x)` → `(x)(…)`) gets a
-   * `;`. Asked of what is written, once every edit is made, so no rewrite has to think of it. `own`: the edits of a copy.
+   * `;`. Asked of what is written, once the edits are made, so no rewrite has to think of it. `own`: the edits of a copy.
    */
   private separate(within: ts.Node, own?: Edits): void {
     const all = () => [...this.e.list, ...(own?.list ?? [])];
-    const starts = new Set(all().map((e) => e.start));
+    const changed = all().filter((e) => e.end > e.start || e.text || e.parts);
+    if (!changed.length) return;
+    /** What is written for a statement, without comments: nothing for one that is removed. */
+    const written = (st: ts.Statement): string => {
+      const [start, end] = [st.getStart(this.sf), st.end];
+      // (Also by a rearrange that keeps none of the code there: one that takes a statement out has the space after it too.)
+      const over = all().find((e) => e.end > e.start && e.start <= start && e.end >= end && (e.parts ?? []).every((p) => typeof p === "string"));
+      return (over ? (over.parts?.join("") ?? over.text) : this.e.renderWith(start, end, own?.list ?? [])).replace(/^(\s|\/\/.*(\n|$)|\/\*[^]*?\*\/)+/, "").trimEnd();
+    };
     const visit = (n: ts.Node): void => {
       const list = ts.isBlock(n) || ts.isSourceFile(n) || ts.isCaseOrDefaultClause(n) || ts.isModuleBlock(n) ? n.statements : undefined;
       list?.forEach((st, i) => {
         const at = st.getStart(this.sf);
-        const before = list[i - 1];
-        if (!before || !starts.has(at) || !ts.isExpressionStatement(st) || this.sf.text[before.end - 1] === ";") return;
-        if (all().some((e) => !e.parts && e.end > e.start && e.start <= at && e.end >= st.end)) return;
-        const text = this.e.renderWith(at, st.end, own?.list ?? []).replace(/^(\s|\/\/.*\n|\/\*[^]*?\*\/)+/, "");
-        if (/^[([`+\-/<]/.test(text)) (own ?? this.e).prepend(at, ";", all());
+        if (!i || !ts.isExpressionStatement(st) || !changed.some((e) => e.start <= at && e.end >= list[i - 1]!.getStart(this.sf))) return;
+        if (!/^[([`+\-/<]/.test(written(st)) || all().some((e) => !e.parts && e.end > e.start && e.start <= at && e.end >= st.end)) return;
+        // (One that is removed took its `;` along: the last that is there counts.)
+        const last = list.slice(0, i).findLast((x) => written(x));
+        if (last && !written(last).endsWith(";") && !isClosed(last)) (own ?? this.e).prepend(at, ";", all());
       });
       ts.forEachChild(n, visit);
     };
@@ -218,6 +235,7 @@ export class FileRewriter {
       this.identity(n);
       ts.forEachChild(n, visit);
     };
+    this.txnStates();
     visit(this.sf);
     const routes = this.st.routes?.apply(this.sf, this.e, (n) => this.deleteLine(n));
     if (routes) this.count("routes on Ember's own paths left out", routes);
@@ -226,6 +244,8 @@ export class FileRewriter {
     this.twins();
     this.freeze();
     this.imports();
+    // (The imports it removes are statements too.)
+    this.separate(this.sf);
     if (!this.e.size) return null;
     return this.e.apply();
   }
@@ -581,6 +601,12 @@ export class FileRewriter {
     const close = `${open && ")"}${isFactory(this.a, base) ? "({})" : ""}`;
     const extra = plan.form === "base" || !plan.takes.extra ? undefined : freshName(this.a, "extra", [plan.form === "ctx" ? (plan.name ?? plan.fn) : (plan.custom.name ?? plan.custom.input)]);
     this.e.replace(n.getStart(sf), base.getStart(sf), `${extra && plan.form !== "base" ? `(${extra}: ${this.extraType(plan)}) => ` : ""}${open}`);
+    if (plan.form === "base" && plan.of === "states") {
+      this.e.rearrange(base.end, n.end, [close]);
+      this.dropped.set(n.arguments[1]!, undefined);
+      this.count("customMutation(…, { args, input }) that keeps values for its triggers → builder");
+      return this.keptItem(n, plan.states.states);
+    }
     if (plan.form === "base") {
       this.e.replace(base.end, n.end, close);
       if (plan.of === "NoOp") return this.count("custom builders with NoOp → builder");
@@ -642,8 +668,103 @@ export class FileRewriter {
         this.e.override(input.getStart(sf), input.end, `${start}${copy ?? input.name.text}${end}`);
       }
     }
+    if (plan.states) this.keptItem(n, plan.states.states);
     this.count(`${which}({ args, input }) → .use({ args, handler })`);
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
+  }
+
+  private keptItem(n: ts.CallExpression, states: readonly State[]): void {
+    const flushed = states.filter((s) => s.flush);
+    this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${flushed.length ? "; one that puts nothing in it flushes nothing, where `onSuccess` ran each time: check that a flush of an empty value did nothing" : ""}${caughtWrites(this.a).at ? "" : ". A `catch` after a write whose trigger filled one and then threw makes the mutation fail (`TxnStateRolledBack`)"}`);
+  }
+  /** `ctx.touched` → `ctx.txn.get(touchedState)`, what makes and flushes it → `defineTxnState` (states.ts). */
+  private txnStates(): void {
+    const sf = this.sf;
+    const { states, gone } = appStates(this.a);
+    if (!states.length) return;
+    const here = (n: ts.Node): boolean => n.getSourceFile() === sf;
+    const made = new Map<ts.Statement, string[]>();
+    for (const s of states) {
+      if (here(s.at)) {
+        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(s.key)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
+        made.set(s.at, [...(made.get(s.at) ?? []), text]);
+        this.count("a value kept for triggers → defineTxnState");
+      }
+      for (const r of readsOfState(this.a, s.key).reads.filter(here)) {
+        this.e.replace(r.expression.end, r.name.end, `${r.questionDotToken ? "?." : "."}txn.get(${s.name})`);
+        if (!here(s.at)) this.addImport(this.modulePath(s.at.getSourceFile()), s.name, false);
+        this.count("ctx.<value> → ctx.txn.get(…)");
+      }
+    }
+    // A parameter typed with them (`MutationCtx & { touched: Set<string> }`) is given a `ctx` that has none. (A trigger's is `TriggerCtx`.)
+    const typed = new Map<ts.ParameterDeclaration, string[]>();
+    for (const s of states) for (const p of readsOfState(this.a, s.key).params.filter(here)) typed.set(p, [...(typed.get(p) ?? []), s.key]);
+    const ofTriggers = new Set<ts.Node>(this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])));
+    for (const [p, keys] of typed) {
+      if (ofTriggers.has(p.parent)) continue;
+      this.e.insert(p.type!.getStart(sf), "Omit<");
+      this.e.insert(p.type!.end, `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
+    }
+    // (What is written right after a statement that is taken out goes with that edit, whose place it would share.)
+    const cuts = new Map<number, ts.Node>();
+    for (const n of gone) {
+      if (!here(n)) continue;
+      this.dropped.set(n, undefined);
+      if (ts.isStatement(n)) {
+        const texts = made.get(n as ts.Statement);
+        made.delete(n as ts.Statement);
+        if (texts) this.e.rearrange(n.getStart(sf), n.end, [texts.join("\n")]);
+        else cuts.set(this.afterStatement(n), n);
+      }
+    }
+    for (const o of new Set([...gone].filter((n) => here(n) && ts.isObjectLiteralExpression(n.parent)).map((n) => n.parent as ts.ObjectLiteralExpression))) this.removeProperties(o, gone);
+    for (const [st, texts] of made) {
+      const after = states.find((s) => s.at === st)!.after;
+      if (after) this.e.insert(st.end, `\n${texts.map((t) => `\n${t}`).join("\n")}`);
+      else {
+        const at = this.above(st);
+        const text = `${texts.join("\n")}\n\n`;
+        const cut = cuts.get(at);
+        if (cut) this.e.rearrange(cut.getStart(sf), at, [text]);
+        else this.e.insert(at, text);
+        cuts.delete(at);
+      }
+    }
+    for (const [end, n] of cuts) this.e.rearrange(n.getStart(sf), end, []);
+  }
+  /** A name of `_generated/server`, imported here: typed with the app's tables. */
+  private generatedName(name: string): string {
+    const module = `${this.prefix}_generated/server`;
+    const local = this.freeName(module, name);
+    this.addImport(module, name, false, local);
+    return local;
+  }
+  /** `./lib/loans`, of a file of the app as this one imports it. */
+  private modulePath(of: ts.SourceFile): string {
+    const p = posix.relative(posix.dirname(this.rel), this.a.rel(of.fileName).replace(/\.[cm]?[jt]sx?$/, ""));
+    return p.startsWith(".") ? p : `./${p}`;
+  }
+  /** Where a statement starts, with the comment right above it. */
+  private above(st: ts.Statement): number {
+    const { text } = this.sf;
+    let at = st.getStart(this.sf);
+    for (const c of [...(ts.getLeadingCommentRanges(text, st.getFullStart()) ?? [])].reverse()) if (/^[ \t]*\r?\n?[ \t]*$/.test(text.slice(c.end, at))) at = c.pos;
+    return at;
+  }
+  /** Where what follows a statement starts, when the statement is taken out. */
+  private afterStatement(n: ts.Node): number {
+    let end = skipSpace(this.sf.text, n.end);
+    if (this.sf.text[end] === "\r") end++;
+    if (this.sf.text[end] === "\n") end++;
+    // (With the indentation of the next line, when it is in a block.)
+    return ts.isSourceFile(n.parent) ? end : skipSpace(this.sf.text, end);
+  }
+  /** Takes properties out of an object literal, each with one comma. */
+  private removeProperties(o: ts.ObjectLiteralExpression, gone: ReadonlySet<ts.Node>): void {
+    const all = o.properties;
+    const last = all.findLastIndex((p) => !gone.has(p));
+    all.forEach((p, i) => void (i < last && gone.has(p) && this.e.rearrange(p.getStart(this.sf), all[i + 1]!.getStart(this.sf), [])));
+    if (last < all.length - 1) this.e.rearrange(last < 0 ? all[0]!.getStart(this.sf) : all[last]!.end, all.at(-1)!.end, []);
   }
 
   /** `const d: any = e; const e: any = d;`, and `d({ … })`: no builder is behind the names. */
@@ -880,21 +1001,24 @@ export class FileRewriter {
       const k = (used.get(base) ?? 0) + 1;
       used.set(base, k);
       const name = k === 1 ? base : `${base}${k}`;
-      this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = `);
-      this.e.replace(fnExpr.end, stmt.end, ";");
+      const nested = !nesting(this.a).not.has(r.table);
+      this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = ${nested ? "" : `${this.generatedName("trigger")}(`}`);
+      this.e.replace(fnExpr.end, stmt.end, nested ? ";" : ", { nested: false });");
+      if (!nested) this.find(r.call, "review", "trigger", `the trigger on ${r.table} became \`trigger(fn, { nested: false })\`: what the app's triggers write to ${r.table} goes through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember the others of the table (\`auditTriggers\`, an \`.e2ee()\` table's guard) do see those writes`);
       const fn = fnExpr as FnNode;
       // In Convex a builder may add to the `ctx` of its triggers. Here they run for every write: what is not there must not pass for `undefined`.
       const reads = triggerReads(this.a, fn).filter((x) => x !== "ctx");
-      const missing = reads.filter((x) => x !== "innerDb");
-      const inner = innerReads(this.a, fn);
-      const writes = !inner || missing.length !== reads.length;
+      const missing = reads.filter((x) => x !== "innerDb" && !appStates(this.a).states.some((s) => s.key === x));
+      const inner = innerUses(this.a, fn);
+      const both = nesting(this.a).mixed.get(fn);
+      const writes = !inner || both !== undefined || reads.includes("innerDb");
       const who = asksWho(this.a, fn) && wrapsOther(this.a, r.registry);
-      for (const n of inner ?? []) {
+      for (const n of inner?.at ?? []) {
         if (this.e.consumed(n.getStart(sf), n.end)) continue;
         if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(sf), "db: ");
         else this.e.replace(n.getStart(sf), n.end, "db");
       }
-      if (inner?.length) this.count("ctx.innerDb (a read, in a trigger) → ctx.db");
+      if (inner?.at.length) this.count("ctx.innerDb (in a trigger) → ctx.db");
       if ((missing.length || writes || who) && fn.body) {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
         const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : []), ...(who ? ["it asks who is calling, by a ctx.auth that may be another in Convex"] : [])].join(", and ");
@@ -904,7 +1028,7 @@ export class FileRewriter {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
           this.e.insert(fn.body.end, "; }");
         }
-        if (writes) this.find(fn, "manual", "trigger", `the trigger on ${r.table} may write through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and check that the triggers this write runs may run`);
+        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${r.table} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${r.table} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${r.table} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
         if (who) this.find(fn, "manual", "trigger", `the trigger on ${r.table} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${r.table} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
@@ -1113,6 +1237,14 @@ export class FileRewriter {
         const sym = spec && ts.isImportSpecifier(spec) ? this.a.symbolOf(spec.name) : undefined;
         if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
       }
+    }
+    // One of what its module has no more: a `Triggers`, what made and flushed the values kept for them.
+    const removed = new Set<ts.Node>(this.a.triggerRegistrations.flatMap((r) => r.registry.declarations ?? []));
+    const { gone } = appStates(this.a);
+    for (const d of decls) for (const spec of d.importClause?.namedBindings && ts.isNamedImports(d.importClause.namedBindings) ? d.importClause.namedBindings.elements : []) {
+      const sym = this.a.symbolOf(spec.name);
+      const of = sym && this.a.declOf(spec.name);
+      if (of && (removed.has(of) || gone.has(of) || gone.has(of.parent?.parent)) && !this.refsOutside(sym)) emptied.add(spec);
     }
     // The same for names only Better Auth's own code used (createClient, the options): it went to auth.config.ts.
     const auth = this.st.auth;

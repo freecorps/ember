@@ -1191,6 +1191,10 @@ export class Analysis {
     const d = this.registryOf(callee.expression);
     return !!d && this.registrationsMove(d);
   }
+  /** The `Triggers` of a `triggers.wrapDB(ctx)`. In Convex a write runs the triggers of that one, and in Ember those of all. */
+  wrappedBy(n: ts.CallExpression): ts.VariableDeclaration {
+    return this.registryOf((skipOuter(n.expression) as ts.PropertyAccessExpression).expression)!;
+  }
   private readonly moving = new Map<ts.VariableDeclaration, boolean>();
   /** Whether a `Triggers` is only wrapped with, and registered on at the top level of a module, with functions written there. */
   registrationsMove(d: ts.VariableDeclaration): boolean {
@@ -1759,10 +1763,37 @@ export class Analysis {
     return [...new Set(out.filter((f) => f !== undefined))];
   }
 
+  /** The type the app writes for a function where it goes: `entry({ flush: async (ctx, run) => … })`. */
+  private givenSignature(fn: FnNode): ts.SignatureDeclaration | undefined {
+    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn) && !ts.isMethodDeclaration(fn)) return undefined;
+    const member = ts.isMethodDeclaration(fn) && ts.isObjectLiteralExpression(fn.parent) ? this.checker.getContextualType(fn.parent)?.getProperty(fn.name.getText()) : undefined;
+    const t = ts.isMethodDeclaration(fn) ? member && this.checker.getTypeOfSymbolAtLocation(member, fn) : this.checker.getContextualType(fn);
+    const [of, ...more] = t ? this.checker.getSignaturesOfType(this.checker.getNonNullableType(t), ts.SignatureKind.Call) : [];
+    const d = more.length ? undefined : of?.declaration;
+    return d && !ts.isJSDocSignature(d) && this.inProject(d) ? d : undefined;
+  }
+  private givenType(fn: FnNode, p: ts.ParameterDeclaration): ts.TypeNode | undefined {
+    const at = this.givenSignature(fn)?.parameters.filter((x) => !(ts.isIdentifier(x.name) && x.name.text === "this"))[paramsOf(fn).indexOf(p)];
+    return at?.dotDotDotToken ? undefined : at?.type;
+  }
+  private plain: ReadonlyArray<ts.TypeReferenceNode> | undefined;
+  /** The `Promise<T>` of the types written for functions that are all synchronous now. */
+  private plainTypes(): ReadonlyArray<ts.TypeReferenceNode> {
+    if (this.plain) return this.plain;
+    const all = new Map<ts.TypeReferenceNode, boolean>();
+    const visit = (n: ts.Node): void => {
+      const t = isFnNode(n) ? this.givenSignature(n) : undefined;
+      if (t && ts.isFunctionTypeNode(t) && ts.isTypeReferenceNode(t.type) && PROMISE_TYPES.has(t.type.typeName.getText()) && t.type.typeArguments?.length === 1) all.set(t.type, all.get(t.type) !== false && this.becomesSync(n as FnNode));
+      ts.forEachChild(n, visit);
+    };
+    for (const sf of this.program.getSourceFiles()) if (this.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+    return (this.plain = [...all].flatMap(([t, ok]) => (ok ? [t] : [])));
+  }
+
   private visitParams(fn: FnNode): void {
     if (!fn.body) return; // (an overload, `declare`, `abstract`: what runs is another declaration)
     for (const p of fn.parameters) {
-      const t = this.ctxType(p.type);
+      const t = this.ctxType(p.type ?? this.givenType(fn, p));
       if (!t) continue;
       const hasAction = t.kinds.has("action");
       if (hasAction && t.kinds.size > 1) {
@@ -2611,7 +2642,7 @@ export class Analysis {
       if (max === undefined) return other();
       if (max === 0) return;
       const f = args[0] && this.callbackOf(args[0]);
-      if (f && f.parameters.length <= max && !f.parameters.some((q) => q.dotDotDotToken) && (ts.isArrowFunction(f) || !/\barguments\b/.test(f.getText()))) return;
+      if (f && paramsOf(f).length <= max && !f.parameters.some((q) => q.dotDotDotToken) && (ts.isArrowFunction(f) || !/\barguments\b/.test(f.getText()))) return;
       return other();
     }
     if (ts.isElementAccessExpression(p) && p.expression === n) {
@@ -2796,6 +2827,13 @@ export class Analysis {
     }
     this.cacheEdits(sf, target, count);
     for (const at of new Set(this.started.unmarked(sf))) main.insert(at, `${STAYS}\n${/[ \t]*$/.exec(sf.text.slice(0, at))![0]}`);
+    for (const t of this.plainTypes()) {
+      if (t.getSourceFile() !== sf) continue;
+      const [arg] = t.typeArguments!;
+      main.delete(t.getStart(sf), arg!.getStart(sf));
+      main.delete(arg!.end, t.end);
+      count("Promise<T> → T");
+    }
     for (const c of own) {
       const fn = c.node;
       // A handler that is not `async` and stays for what it keeps at module level, or for a Promise that it does not wait for, must still be refused.
@@ -3352,7 +3390,7 @@ export class Analysis {
           const sf = st.getSourceFile();
           const lines = sf.getLineAndCharacterOfPosition(st.end).line - sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1;
           const sites = new Set(t.refs.map((r) => `${this.name(r.id.getSourceFile().fileName)}:${this.line(r.id)}`));
-          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} ${c.callbacks ? `runs a function it is given (\`${norm(c.mixed!.param, 60)}\`), synchronous in some calls and not in others` : `takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type!, 60)}\`)`}`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); ${c.callbacks ? "the other calls" : "actions"} keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
+          this.find(c.mixed!.stmt, "review", "sync-twin", `${c.name} ${c.callbacks ? `runs a function it is given (\`${norm(c.mixed!.param, 60)}\`), synchronous in some calls and not in others` : `takes a ctx of queries/mutations ${c.mixed!.caller ? `(\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`), and ${OTHERS} (${this.useWhat(c.node)})` : `and of actions (\`${norm(c.mixed!.param.type ?? c.mixed!.param, 60)}\`)`}`}: \`${t.name}\`, a synchronous copy for queries and mutations, was added after it (${lines} lines duplicated) and ${sites.size === 1 ? "the 1 call site in synchronous code uses it" : `the ${sites.size} call sites in synchronous code use it`} (${[...sites].slice(0, 4).join(", ")}${sites.size > 4 ? ", …" : ""}); ${c.callbacks ? "the other calls" : "actions"} keep \`${c.name}\`. Keep the two in step, or merge them by hand`);
         } else if (c.pure && this.converts(c) && !c.parent) {
           this.find(c.node, "info", "sync-helper", `${c.name} became synchronous (${c.callbacks ? "every call hands it functions that are" : "its WebCrypto calls have synchronous forms, or it awaits only functions that do"}): every caller in the functions folder awaited it; a caller elsewhere that uses its result as a Promise (\`.then\`) must await it`);
         }

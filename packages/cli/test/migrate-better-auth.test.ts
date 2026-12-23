@@ -710,8 +710,8 @@ describe("the options, the routes and the triggers", () => {
     expect(messages).toHaveLength(4);
     expect(messages[0]).toContain("internal.users.sync");
     expect(messages[1]).toContain('"auth:member": authTrigger<"auth:member">(authTriggers.member)');
-    expect(messages[2]).toContain("#235 slice 5");
-    expect(messages[3]).toContain("#235 slice 6");
+    expect(messages[2]).toContain("ember.replicate.events.session");
+    expect(messages[3]).toContain("ember.replicate.subscription: true");
   });
 });
 
