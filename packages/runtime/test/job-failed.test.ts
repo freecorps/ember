@@ -70,6 +70,7 @@ const make = (name: string, jobFailed: boolean) =>
 
 const flow = new WorkflowManager(anyComponents.workflows);
 const pool = new Workpool(anyComponents.workpool, { maxParallelism: 1 });
+const forgetful = new Workpool(anyComponents.workpool, { maxParallelism: 1, retentionMs: 0 });
 const ref = (name: string) => unsafeRef<"mutation">(name) as never;
 /** `ctx`, for calls by names that the types do not know. */
 type Loose = { runMutation(fn: unknown, args: unknown): unknown; runQuery(fn: unknown, args: unknown): unknown; scheduler: { runAfter(ms: number, fn: unknown, args: unknown): unknown } };
@@ -116,7 +117,19 @@ const functions = {
       args: { items: v.array(v.object({ s: v.string(), label: v.string(), kills: v.optional(v.boolean()), lastKills: v.optional(v.boolean()) })) },
       handler: (ctx, a) => a.items.map(({ lastKills, ...x }) => pool.enqueueMutation(ctx as never, ref("app:item"), x as never, { onComplete: ref("app:itemDone"), context: { s: x.s, label: x.label, kills: lastKills ?? false } } as never)),
     }),
-    itemDone: internalMutation({ args: vOnCompleteArgs, handler: (ctx, a) => complete(ctx, a.context as Context, a.result) }),
+    enqueueForgotten: mutation({
+      args: { s: v.string(), label: v.string(), lastKills: v.boolean() },
+      handler: (ctx, { s, label, lastKills }) => forgetful.enqueueMutation(ctx as never, ref("app:item"), { s, label, kills: true } as never, { onComplete: ref("app:itemDone"), context: { s, label, kills: lastKills } } as never),
+    }),
+    itemDone: internalMutation({
+      args: vOnCompleteArgs,
+      handler: (ctx, a) => {
+        const c = a.context as Context;
+        called(c.s, `itemDone:${c.label}:${pool.status(ctx as never, a.workId as never)?.state ?? "gone"}`);
+        complete(ctx, c, a.result);
+      },
+    }),
+    heardBy: query({ args: { fns: v.array(v.string()) }, handler: (ctx, a) => a.fns.map((fn) => loose(ctx).runQuery(unsafeRef(fn), {})) }),
     putTold: mutation({ args: { fn: v.string(), a: v.any() }, handler: (ctx, { fn, a }) => loose(ctx).runMutation(unsafeRef(fn), a) }),
     putPlain: mutation({ args: {}, handler: (ctx) => loose(ctx).scheduler.runAfter(0, unsafeRef("app:plain"), {}) }),
     seen: query({
@@ -141,7 +154,7 @@ const functions = {
 const { crons: _c, triggers: _t, dispatchAction: _d, ...base } = config;
 const app = {
   ...base,
-  app: defineApp({}).use(make("told", true)).use(make("quiet", false)).use(workflows).use(workpool),
+  app: defineApp({}).use(make("told", true)).use(make("quiet", false)).use(make("outer", true).use(make("silent", false)).use(make("hears", true))).use(workflows).use(workpool),
   schema: defineSchema({ tables: { done: defineTable({ label: v.string(), result: v.any() }) } }),
   functions,
   scheduler: { ...config.scheduler, backoffBaseMs: 20, maxAttempts: 2 },
@@ -250,6 +263,15 @@ describe.concurrent("a component's own job", { timeout: 60_000 }, () => {
     expect(x.jobs.map((j) => [j.fn, j.state])).toEqual([["@told/lib:work", "success"], ["@quiet/lib:work", "failed"], ["app:plain", "failed"]]);
   });
 
+  it("a nested install's failed job: told to that install, never to the one around it", async () => {
+    const s = "heard:nested";
+    for (const fn of ["@outer/@silent/lib:put", "@outer/@hears/lib:put"]) await call(s, "app:putTold", { fn: `&${fn}`, a: { s, how: "throws" } });
+    const x = await until(s, (y) => over(y) && y.jobs.length === 3);
+    expect(x.jobs.map((j) => [j.fn, j.state])).toEqual([["@outer/@silent/lib:work", "failed"], ["@outer/@hears/lib:work", "failed"], ["@outer/@hears/lib:heard", "success"]]);
+    const heard = await inside(s, async (i) => ((await i.query(s, "app:heardBy", { fns: ["@outer/lib:all", "&@outer/@hears/lib:all"] } as never, null, true)) as unknown as Out).value);
+    expect(heard).toMatchObject([[], [{ fn: "lib:work" }]]);
+  });
+
   it("the notice and the failure are one write: neither without the other", async () => {
     const s = "heard:atomic";
     const [state, notices] = await inside(s, async (i, st) => {
@@ -320,4 +342,15 @@ describe.concurrent("the workpool", { timeout: 60_000 }, () => {
     expect(x.stats).toMatchObject({ running: 0, pending: 0 });
     expect(ticks(x)).toEqual([]);
   });
+
+  for (const lastKills of [false, true]) {
+    it(`with retentionMs 0, an item is there for an onComplete that ${lastKills ? "kills" : "ends well"}, and is deleted after it`, async () => {
+      const s = `pool:forgotten:${lastKills}`;
+      const id = await call<string>(s, "app:enqueueForgotten", { s, label: "x", lastKills });
+      const x = await until(s, (y) => over(y) && jobsOf(y, "@workpool/lib:onComplete").length === 1, { items: [id] });
+      expect(new Set((calls.get(s) ?? []).filter((c) => c.startsWith("itemDone:")))).toEqual(new Set(["itemDone:x:finished"]));
+      expect(jobsOf(x, "@workpool/lib:onComplete")).toMatchObject([{ state: lastKills ? "failed" : "success" }]);
+      expect(x.items).toEqual([null]);
+    });
+  }
 });

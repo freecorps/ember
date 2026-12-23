@@ -445,7 +445,8 @@ function finish(ctx: Ctx, w: Work, result: WorkResult, extra: Partial<Work> = {}
     });
   }
   const set = settingsOf(ctx, pool(ctx));
-  if (set.retentionMs === 0) ctx.db.delete(w._id);
+  // An onComplete still to run finds its item: `callbackOver` deletes it.
+  if (set.retentionMs === 0 && !(w.onComplete && how === "later")) ctx.db.delete(w._id);
   // The tick armed while items ran stays, even when the pool goes idle: moving it to the GC of the oldest result here
   // cancelled one job and scheduled another on every burst's end (and the next start moved it back). The reclaim tick
   // finds nothing running and moves itself to the GC (`lib:tick`), once. It is brought sooner when this result's GC
@@ -836,11 +837,13 @@ export const functions = {
     onComplete: internalMutation({
       args: { fn: v.string(), id: v.id("work"), context: v.any(), result: v.any() },
       handler: (ctx, { fn, id, context, result }) => {
+        let error: string | undefined;
         try {
           ctx.runMutation(unsafeRef<"mutation">(fn), { workId: id, context, result });
         } catch (e) {
-          onCompleteFailed(ctx, id, message(e));
+          error = message(e);
         }
+        callbackOver(ctx, id, error);
       },
     }),
 
@@ -851,7 +854,7 @@ export const functions = {
         if (fn === "lib:run" || fn === "lib:runMutation") {
           const w = fencedRef(ctx, args as RunRef);
           if (w) settle(ctx, w, { ok: false, error }, "later");
-        } else if (fn === "lib:onComplete") onCompleteFailed(ctx, (args as { id: WId }).id, error);
+        } else if (fn === "lib:onComplete") callbackOver(ctx, (args as { id: WId }).id, error);
         else if (fn === "lib:cancelAllNext") {
           // The rest is canceled by the pump as slots free: it only has to run.
           pump(ctx);
@@ -867,9 +870,12 @@ export const functions = {
   },
 };
 
-function onCompleteFailed(ctx: Ctx, id: WId, error: string) {
-  console.error(`workpool ${ctx.component.name}: onComplete of ${id} failed: ${error}`);
-  if (ctx.db.get(id)) ctx.db.patch(id, { onCompleteError: error }); // gone: past its retention
+/** The end of an item's `lib:onComplete` job: the item records its error, and goes now when the pool keeps none. */
+function callbackOver(ctx: Ctx, id: WId, error?: string) {
+  if (error !== undefined) console.error(`workpool ${ctx.component.name}: onComplete of ${id} failed: ${error}`);
+  if (!ctx.db.get(id)) return; // past its retention
+  if (settingsOf(ctx, readPool(ctx)).retentionMs === 0) ctx.db.delete(id);
+  else if (error !== undefined) ctx.db.patch(id, { onCompleteError: error });
 }
 
 /** `lib:tick`: reclaims lost slots, deletes expired results, pumps, and schedules the next tick while there is work. */
