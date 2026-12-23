@@ -308,14 +308,15 @@ export class Packaged {
     return this.isHandedTo(x, by);
   }
   /**
-   * Whether what a call answers may be an object of the app, that the app may put a function on later: `wrap(o)`, `box({ inner: o }).value`. It is
-   * when an argument has one with a name, whatever the types say. What was given in place, or by another call (`new Box(o)`, then `held.get()`),
-   * has to be given back as what the package says that it answers: a type may only say that it is one.
+   * Whether what a call answers may be an object that the package holds, and that the app may put a function on later: `wrap(o)`, `box({ inner: o }).value`,
+   * `last()`. A call that is not given the `ctx` may always answer one, and one with an argument that has a name of the app's in it: the package may have put more
+   * on it, so its type need not be that of what it was given. Of a call that only takes the `ctx` and what is written in place (`limiter.limit(ctx, "lend")`), the
+   * answer is one when something that the app gave has its type: a type may only say that it is one.
    */
   private mayGiveBack(n: Call, by: string): boolean {
     let out = this.gives.get(n);
     if (out === undefined) {
-      out = !!n.arguments?.some((x) => this.hasNamed(x));
+      out = !n.arguments?.some((x) => ctxPathOf(this.a, skipOuter(x))?.length === 1) || n.arguments.some((x) => this.hasNamed(x));
       const answers = out ? [] : [...objectsIn(this.a, this.a.checker.getTypeAtLocation(n))];
       out ||= answers.some((to) => [...this.givenTo(by)].some((of) => this.a.checker.isTypeAssignableTo(of, to)));
       this.gives.set(n, out);
@@ -436,6 +437,9 @@ export class Packaged {
     const visit = (n: ts.Node): void => {
       if ((ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) || ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return;
       if (isCallOrNew(n)) {
+        // (`Object.assign("lend", o)`: an object, by the type of a text with a brand.)
+        const [first] = n.arguments ?? [];
+        if (first && /^Object\.assign$/.test(n.expression.getText()) && this.isPrimitive(first)) out.add(ANY);
         const d = Packaged.calledBy(this.a, n);
         // (Also on what this knows only by its type: `(limiter: Limiter) => limiter.on(fn)`.)
         if (d && !this.isFedSafe(n, packageOf(d))) out.add(packageOf(d));
@@ -469,7 +473,7 @@ export class Packaged {
   }
 }
 const GENERATED = "_generated";
-/** `import(path)`: it may be any. */
+/** `import(path)`, `Object.assign("lend", o)`: it may be any. */
 const ANY = "*";
 /**
  * `@acme/limits`, of a file in it. (The files of convex-helpers keep nothing of each other: what `customMutation` is given does not
