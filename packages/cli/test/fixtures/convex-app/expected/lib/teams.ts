@@ -1,3 +1,4 @@
+import { syncValue } from "@freecorps/ember-server";
 import { errors } from "../errors";
 import type { DatabaseReader, QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -37,5 +38,5 @@ export function teamWithMembers(ctx: TeamCtx) {
 /** Transitive: its parameter type is opaque, but everything it awaits converts. */
 export function userName(ctx: AnyReader): string {
   const user = requireUser(ctx);
-  return user.name;
+  return syncValue(user.name);
 }

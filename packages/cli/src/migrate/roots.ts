@@ -121,7 +121,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     if (kind === "async-function" && hint.decl) return a.callers.unseen(hint.decl) && !a.isActionOnly(hint.decl) ? callerRoot(hint.decl) : fnRoot(kind, hint.decl);
     const e = ts.isExpression(at) ? skipOuter(at) : at;
     let label: string;
-    if (kind === "promise-all") return located(kind, norm(e), e);
+    if (kind === "promise-all" || kind === "started-promise") return located(kind, norm(e), e);
     if (kind === "fetch") label = "fetch";
     else if (kind === "new-promise") label = "new Promise";
     else if (kind === "run-action" && ts.isCallExpression(e)) label = `ctx.runAction(${e.arguments[0] ? norm(e.arguments[0]) : ""})`;
@@ -168,7 +168,7 @@ export function rootReport(a: Analysis, findings: readonly Finding[]): RootRepor
     // are read from declarations (Analysis.typeless).
     a.typeless = !!c.parent && c.blockers.length === 1 && c.blockers[0]!.why.startsWith("inside ");
     try {
-      for (const b of a.ownBlocks(c.node)) out.push(...edgesOf(b.node, b.klass, b.returned ? "returns" : "awaits", 0));
+      for (const b of a.ownBlocks(c.node)) out.push(...edgesOf(b.node, b.klass, b.verb, 0));
     } finally {
       a.typeless = false;
     }

@@ -6,7 +6,7 @@
 // `test/references-check.ts` holds this index to the language service's own `findReferences`.
 
 import ts from "typescript";
-import { outerOf, skipOuter, type Analysis } from "./analyze.ts";
+import { outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
 
 /** Written by the app, in its functions directory or beside it: not a declaration file, nor a package. */
 export const isOwn = (sf: ts.SourceFile): boolean => !sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName);
@@ -49,7 +49,7 @@ export class References {
   private readonly a: Analysis;
   private readonly checker: ts.TypeChecker;
   /** By the declaration they name; members (`x.name`) apart, by their text. */
-  private readonly names = new Map<ts.Node, ts.Identifier[]>();
+  private readonly plain = new Map<ts.Node, ts.Identifier[]>();
   private readonly members = new Map<string, ts.Identifier[]>();
   /** Every other name something is imported or exported under, in any file. */
   private readonly renamed = new Map<string, Set<string>>();
@@ -58,6 +58,7 @@ export class References {
   private readonly lost = { names: new Map<string, ts.Node>(), modules: new Map<string, ts.Node>() };
   private readonly walked = new Set<ts.Symbol>();
   private readonly resolved = new Map<ts.Identifier, readonly ts.Declaration[]>();
+  private readonly writes = new Map<ts.Node, boolean>();
   private readonly found = new Map<ts.Node, readonly ts.Identifier[]>();
 
   constructor(a: Analysis) {
@@ -75,9 +76,11 @@ export class References {
     const names = new Set<string>(own === undefined ? [] : [own]);
     if (ts.isExportAssignment(d) || ts.getCombinedModifierFlags(d as ts.Declaration) & ts.ModifierFlags.Default) names.add("default");
     for (const n of names) for (const m of this.renamed.get(n) ?? []) names.add(m);
-    const out = [...(this.names.get(d) ?? [])];
+    const out = [...(this.plain.get(d) ?? [])];
     for (const name of names) for (const n of this.members.get(name) ?? []) if (this.declared(n).includes(d as ts.Declaration)) out.push(n);
     this.found.set(d, out);
+    // (`q.note()` of a `Quiet`: that of a class that extends it, or implements it, too.)
+    for (const b of this.above(d)) for (const n of this.of(b)) if (!out.includes(n)) out.push(n);
     return out;
   }
   /**
@@ -124,6 +127,23 @@ export class References {
     return (this.related = out);
   }
   private related: Heritage | undefined;
+  /** Whether `r` names `d` itself, not what `d` overrides. */
+  names(r: ts.Identifier, d: ts.Declaration): boolean {
+    return this.declared(r).includes(d);
+  }
+  /** What a member of a class is another one of: of the class it extends, of an interface it implements. */
+  private above(d: ts.Node): readonly ts.Declaration[] {
+    const name = ts.isClassElement(d) && ts.isClassLike(d.parent) ? textOf(d.name) : undefined;
+    if (name === undefined) return [];
+    const types = ((d.parent as ts.ClassLikeDeclaration).heritageClauses ?? []).flatMap((h) => [...h.types]);
+    return types.flatMap((t) => this.checker.getTypeAtLocation(t).getProperty(name)?.declarations ?? []).filter((b) => b !== d && !b.getSourceFile().isDeclarationFile);
+  }
+  /** Whether one of its uses gives it another value. */
+  isWritten(d: ts.Node): boolean {
+    let hit = this.writes.get(d);
+    if (hit === undefined) this.writes.set(d, (hit = this.of(d).some((r) => writeOf(r) !== undefined)));
+    return hit;
+  }
   /** Where the module that exports `d` is taken whole, if one is: uses of it may not be in `of`. */
   exposed(d: ts.Node): ts.Node | undefined {
     return this.exposures.get(d);
@@ -159,11 +179,12 @@ export class References {
       if (!(ts.isPropertyAccessExpression(x.parent) && x.parent.expression === x && x === n)) this.open(ns.parent.parent.moduleSpecifier, n);
       return;
     }
+    // (Its own name in a declaration, that of an overload too.)
+    if (s?.declarations?.some((d) => (d as ts.VariableDeclaration).name === n)) return;
     for (const d of s?.declarations ?? []) {
-      if ((d as ts.VariableDeclaration).name === n) continue;
-      const list = this.names.get(d);
+      const list = this.plain.get(d);
       if (list) list.push(n);
-      else this.names.set(d, [n]);
+      else this.plain.set(d, [n]);
     }
   }
   private renames(n: ts.ImportDeclaration | ts.ExportDeclaration): void {

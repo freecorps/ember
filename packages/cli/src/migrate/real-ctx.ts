@@ -242,7 +242,7 @@ function registrations(a: Analysis): Map<FnNode, Set<ts.Node>> {
         if (n.arguments[0] && n.arguments[1] && isBuilderOf(a, n.arguments[0])) add(a.middlewareOf(n.arguments[1]), n);
       } else {
         const callee = skipOuter(n.expression);
-        const d = ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && n.arguments[1] ? a.triggersOf(callee.expression) : undefined;
+        const d = ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && n.arguments[1] ? a.registryOf(callee.expression) : undefined;
         if (d && isWrappedWithReal(a, d)) add(a.functionOf(n.arguments[1]!), n);
       }
     }

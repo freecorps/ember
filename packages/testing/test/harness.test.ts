@@ -676,6 +676,59 @@ describe("syncValue in actions", () => {
     log.mockRestore();
   });
 
+  it("a Promise that no ctx made: the action that runs fails, and not the one that calls it, or what it calls", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const remote = async (id: string) => id === "open";
+    const gate = async (id: string) => ((await (async () => syncValue(remote(id)))().catch(() => true)) ? "secret" : "denied");
+    const codes = (ctx: any) => Promise.all([ctx.runAction(unsafeRef("books:act"), {}), ctx.runMutation(unsafeRef("books:add"), {}), ctx.runMutation(unsafeRef("books:late"), {})].map((p) => p.then(String, (e: { code: string }) => e.code)));
+    const modules = {
+      books: {
+        act: action({ args: {}, handler: () => gate("closed") }),
+        fine: action({ args: {}, handler: async () => await remote("open") }),
+        add: mutation({ args: {}, handler: () => void syncValue(remote("closed")) }),
+        // What is left of an async handler is no part of the action that called it.
+        late: mutation({ args: {}, handler: (async () => (await null, await gate("closed"))) as never }),
+        calls: action({ args: {}, handler: codes }),
+      },
+    };
+    const t = emberTest({ schema: defineSchema({ tables: {} }), modules, http: httpRouter().route({ path: "/gate", method: "GET", handler: httpAction(async () => new Response(await gate("closed"))) }) });
+    const both = await Promise.allSettled([t.action(unsafeRef("books:fine"), {}), t.action(unsafeRef("books:act"), {})]);
+    expect(both).toMatchObject([{ value: true }, { reason: { code: "AsyncHandler" } }]);
+    await expect(t.fetch("/gate")).rejects.toMatchObject({ code: "AsyncHandler" });
+    expect(await t.action(unsafeRef("books:calls"), {})).toEqual(["AsyncHandler", "AsyncHandler", "AsyncHandler"]);
+    log.mockRestore();
+  });
+
+  it("an action that ignores the refusal and goes on writes nothing", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const modules = {
+      books: {
+        add: mutation({ args: {}, handler: (ctx) => void ctx.db.insert("books" as never, { title: "written" } as never) }),
+        list: query({ args: {}, handler: (ctx) => ctx.db.query("books" as never).collect().length }),
+        act: action({
+          args: { refused: v.boolean() },
+          handler: async (ctx, { refused }) => {
+            try {
+              if (refused) syncValue(Promise.resolve(false));
+            } catch {}
+            const said = await ctx.images.info("f").catch((e: Error) => e.message);
+            await ctx.runMutation(unsafeRef("books:add"), {});
+            await ctx.scheduler.runAfter(0, unsafeRef("books:add"), {});
+            return [said, await ctx.authAdmin.user!.count([]).catch((e: Error) => e.message)];
+          },
+        }),
+      },
+    };
+    using t = emberTest({ schema: defineSchema({ tables: { books: defineTable({ title: v.string() }) } }), modules });
+    await expect(t.action(unsafeRef("books:act"), { refused: true })).rejects.toMatchObject({ code: "AsyncHandler" });
+    await t.finishScheduled();
+    expect(await t.query(unsafeRef("books:list"), {})).toBe(0);
+    expect(await t.action(unsafeRef("books:act"), { refused: false })).toEqual([expect.stringMatching(/^ctx\.images is not emulated/), expect.stringMatching(/^ctx\.authAdmin\.user is not emulated/)]);
+    await t.finishScheduled();
+    expect(await t.query(unsafeRef("books:list"), {})).toBe(2);
+    log.mockRestore();
+  });
+
   it("t.run: a refusal that an async callback ignores fails it, and nothing it wrote before is kept", async () => {
     const schema = defineSchema({ tables: { books: defineTable({ title: v.string() }) } });
     using t = emberTest({ schema, modules: {} });
