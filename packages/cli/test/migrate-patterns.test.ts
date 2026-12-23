@@ -31,6 +31,24 @@ function snippet(files: Record<string, string>): MigrateResult {
 const HEAD = 'import { query, mutation, action, type QueryCtx, type MutationCtx, type ActionCtx } from "./_generated/server";\nimport { v } from "convex/values";\n';
 const manual = (r: MigrateResult) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.line}:${f.code}`);
 
+describe("the parentheses of `(await x).y`", () => {
+  it("only the await's own go, also around a call of a function written in place", () => {
+    const forms = {
+      "(await (() => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "(await (async () => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "((await (async () => (await ctx.db.get(id))!)()))._id": "((() => ctx.db.get(id)!)())._id",
+      "(await ctx.db.get((await (async () => id)())))!._id": "ctx.db.get((() => id)())!._id",
+      "(await (one)(ctx, id)).length": "(one)(ctx, id).length",
+    };
+    for (const [from, to] of Object.entries(forms)) {
+      const r = snippet({ "a.ts": `${HEAD}const one = async (ctx: QueryCtx, id: string) => (await ctx.db.query("t").collect());\nexport const q = query({ args: { id: v.string() }, handler: async (ctx, { id }: any) => {\n  return ${from};\n} });\n` });
+      const text = r.outputs["a.ts"]!;
+      expect(ts.transpileModule(text, { reportDiagnostics: true }).diagnostics?.map((d) => d.messageText), text).toEqual([]);
+      expect(text, from).toContain(`return ${to};`);
+    }
+  });
+});
+
 describe("item 3: indexed-access ctx types", () => {
   it("QueryCtx[\"db\"], Parameters<typeof fn>[0] (typed or a handler's ctx), aliases of either: synchronous", () => {
     const r = snippet({
