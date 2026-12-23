@@ -16,6 +16,8 @@ export const view = v.object({ kind: v.literal("view"), page: v.string(), durati
 export default defineSchema({
   tables: {
     events: defineTable(v.union(click, view)).index("by_page", ["page"]).index("by_x", ["x"], { sparse: true }),
+    // One name, another type per variant (docs/design/union-tables.md "Fields with several types").
+    values: defineTable(v.union(v.object({ kind: v.literal("text"), value: v.string() }), v.object({ kind: v.literal("ref"), value: v.object({ to: v.id("events") }) }))),
   },
 });
 `;
@@ -34,6 +36,22 @@ assert<
     | { _id: Id<"events">; _creationTime: number; kind: "view"; page: string; durationMs: number; referrer?: string }
   >
 >();
+
+assert<
+  Equal<
+    Doc<"values">,
+    | { _id: Id<"values">; _creationTime: number; kind: "text"; value: string }
+    | { _id: Id<"values">; _creationTime: number; kind: "ref"; value: { to: Id<"events"> } }
+  >
+>();
+
+export const values = query({
+  handler: (ctx) => ctx.db.query("values").collect(),
+});
+
+export const texts = query({
+  handler: (ctx) => ctx.db.query("values").collect().map((d) => (d.kind === "text" ? d.value.length : d.value.to)),
+});
 
 export const track = mutation({
   args: { page: v.string(), x: v.optional(v.number()) },
@@ -90,6 +108,8 @@ describe("codegen: union tables", () => {
     expect(dm).toMatch(/events:\n {4}\| \{\n[\s\S]*kind: "click";[\s\S]*\}\n {4}\| \{\n[\s\S]*kind: "view";[\s\S]*referrer\?: string;\n {4}\};/);
     const api = gen("api.d.ts");
     expect(api).toMatch(/byPage: Query<\{\s*page: string;?\s*\}, Doc<"events">\[\], never>/);
+    expect(api).toMatch(/values: Query<[^\n]*Doc<"values">\[\], never>/);
+    expect(api).toMatch(/texts: Query<[^\n]*\(Id<"events"> \| number\)\[\], never>/);
     // `Doc<"events"> | null` flattens into the variants and null: printed back as the document.
     expect(api).toMatch(/one: Query<\{\s*id: Id<"events">;?\s*\}, Doc<"events"> \| null, never>/);
   });
@@ -98,6 +118,7 @@ describe("codegen: union tables", () => {
     const m = JSON.parse(gen("manifest.json")) as { schema: { tables: Record<string, { document: { fields: Record<string, { optional: boolean }> }; variants?: unknown[] }> } };
     const t = m.schema.tables.events!;
     expect(t.variants).toHaveLength(2);
+    expect(m.schema.tables.values!.document.fields.value).toMatchObject({ optional: false, shape: { kind: "union", members: [{ kind: "string" }, { kind: "object" }] } });
     expect(Object.fromEntries(Object.entries(t.document.fields).map(([k, f]) => [k, f.optional]))).toEqual({
       kind: false,
       page: false,
