@@ -201,6 +201,57 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     });
   });
 
+  describe("an organization's people, once each (#585)", () => {
+    const create = (model: string, data: Data, source = X.from) => { const id = idOn(at(X.id)); return to(at(X.id), source, model, "create", [], { id, ...data }).then((a) => ({ id, a })); };
+    const invite = (email: string, more: Data = {}): Data => ({ organizationId: X.id, email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: X.user, createdAt: now(), ...more });
+    const count = async (model: string, field: string, value: string) => (await on(at(X.id), `SELECT "id" FROM "${model}" WHERE "organizationId" = ? AND "${field}" = ?`, X.id, value)).length;
+
+    it("a user's second member row is a Conflict, whoever asks and however close; removed, they are added again", async () => {
+      const user = await userOn(2);
+      const answers = await Promise.all([X.from, MAIN, X.from].map((source) => create("member", rowsOf.member(X.id, user), source)));
+      const refused = (a: AuthCommandOut) => "error" in a;
+      expect(answers.filter(({ a }) => refused(a)).map(({ a }) => code(a))).toEqual(["Conflict", "Conflict"]);
+      expect(await count("member", "userId", user)).toBe(1);
+      const first = answers.find(({ a }) => !refused(a))!;
+      applied(await remove(X.from, "member", first.id));
+      applied((await create("member", rowsOf.member(X.id, user))).a);
+      expect(await count("member", "userId", user)).toBe(1);
+      // The same user in another organization is another member.
+      applied(await to(at(Y.id), Y.from, "member", "create", [], { id: idOn(at(Y.id)), ...rowsOf.member(Y.id, user) }));
+    });
+
+    it("nor is a row moved onto another member's, by a system source; rows doubled before this keep their other updates", async () => {
+      const user = await userOn(at(X.user));
+      const other = await create("member", rowsOf.member(X.id, user));
+      applied(other.a);
+      expect(code(await update(MAIN, "member", other.id, { userId: X.user }))).toBe("Conflict");
+      expect((await rowOf("member", other.id))!.userId).toBe(user);
+      const twin = idOn(at(X.id));
+      await on(at(X.id), `INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") SELECT ?, "organizationId", "userId", "role", "createdAt" FROM "member" WHERE "id" = ?`, twin, X.member);
+      applied(await update(X.from, "member", twin, { role: "admin" }));
+      applied(await update(MAIN, "member", twin, { userId: X.user, role: "member" }));
+    });
+
+    it("an address has one open invitation to an organization, in lower case as Better Auth looks it up; a closed or expired one does not count", async () => {
+      const email = `Tenant-${rnd()}@Example.test`;
+      const lower = email.toLowerCase();
+      const first = await create("invitation", invite(email));
+      applied(first.a);
+      expect((await rowOf("invitation", first.id))!.email).toBe(lower);
+      for (const [source, address] of [[X.from, lower], [MAIN, email.toUpperCase()]] as const) expect(code((await create("invitation", invite(address), source)).a)).toBe("Conflict");
+      // Closed ones, beside it and in its place.
+      const closed = await create("invitation", invite(email, { status: "canceled" }));
+      applied(closed.a);
+      expect(code(await update(X.from, "invitation", closed.id, { status: "pending" }))).toBe("Conflict");
+      applied(await update(X.from, "invitation", first.id, { status: "canceled" }));
+      applied(await update(X.from, "invitation", closed.id, { status: "pending" }));
+      await on(at(X.id), `UPDATE "invitation" SET "expiresAt" = ? WHERE "id" = ?`, new Date(now() - 1_000).toISOString(), closed.id);
+      applied((await create("invitation", invite(email))).a);
+      expect(await count("invitation", "email", lower)).toBe(3);
+      applied(await to(at(Y.id), Y.from, "invitation", "create", [], { id: idOn(at(Y.id)), ...invite(email, { organizationId: Y.id, inviterId: Y.user }) }));
+    });
+  });
+
   describe("a team's memberships keep what Better Auth keeps beside them", () => {
     const seats = async (t: string) => Number((await rowOf("team", t))!.memberCount);
     const add = (t: string, user: string, source = X.from) => to(at(t), source, "teamMember", "create", [], { id: idOn(at(t)), teamId: t, userId: user, createdAt: now() });

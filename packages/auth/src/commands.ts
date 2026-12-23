@@ -53,6 +53,7 @@ import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransac
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { checkActive, checkTeam, ownRows, owns, Permanent, READ_OPS, refusal, tenantFields, visible } from "./command-authority.ts";
 import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
+import { onlyOne } from "./command-members.ts";
 import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
 import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
@@ -451,8 +452,8 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     return fields[name]!;
   };
   /**
-   * One value of a command's JSON as the adapter takes it: a `date` from ms or an ISO string, a user's email in lower
-   * case (as Better Auth writes and looks it up). A value the field cannot hold is a permanent `ValidationError`:
+   * One value of a command's JSON as the adapter takes it: a `date` from ms or an ISO string, a user's or an invitation's
+   * email in lower case (as Better Auth writes and looks it up). A value the field cannot hold is a permanent `ValidationError`:
    * sent on to SQLite it would throw on every try and hold its pair for ever.
    */
   const valueToDb = (model: string, name: string, field: Fields[string] | null, x: unknown): unknown => {
@@ -472,7 +473,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // An enum field's type is the list of its values.
     if (typeof x !== (type === "number" || type === "boolean" ? type : "string")) throw bad();
     if (Array.isArray(type) && !(type as readonly string[]).includes(x as string)) throw new Permanent("ValidationError", `${model}.${name} is one of ${type.join(", ")}`);
-    return model === "user" && name === "email" ? (x as string).toLowerCase() : x;
+    return (model === "user" || model === "invitation") && name === "email" ? (x as string).toLowerCase() : x;
   };
   const toDb = (options: BetterAuthOptions, model: string, data: Record<string, unknown>): Record<string, unknown> => {
     const fields = fieldsOf(options, model);
@@ -558,7 +559,15 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const data = toDb(ctx.options, c.model, c.data);
       await checkTeam(a, db, c);
       const created: object | null = await userKnown(ctx, db, c, t, () =>
-        c.model === "teamMember" ? hooks.createWithHooks(data, model, { fn: (d) => createTeamMember(db, d as Record<string, unknown>) }) : hooks.createWithHooks(data, model),
+        hooks.createWithHooks(data, model, {
+          // After the hooks, which may change the row: what the table must not hold twice is looked up on what is written.
+          fn: async (d) => {
+            const next = d as Record<string, unknown>;
+            if (c.model === "teamMember") return createTeamMember(db, next);
+            await onlyOne(db, c.model, next, now());
+            return db.create({ model: c.model, data: next, forceAllowId: true });
+          },
+        }),
       );
       if (!created) throw refusedBy("create");
       return written(data, created);
@@ -583,7 +592,15 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     if (c.op === "update") {
       const set = toDb(ctx.options, c.model, c.data);
       const data = c.model === "session" ? await checkActive(a, db, row, set) : set;
-      const updated: object | null = await userKnown(ctx, db, c, t, () => hooks.updateWithHooks(data, byId, model));
+      const updated: object | null = await userKnown(ctx, db, c, t, () =>
+        hooks.updateWithHooks(data, byId, model, {
+          fn: async (d) => {
+            const update = d as Record<string, unknown>;
+            await onlyOne(db, c.model, { ...row, ...update }, now(), row);
+            return db.update({ model: c.model, where: byId, update });
+          },
+        }),
+      );
       if (!updated) throw refusedBy("update");
       return written({ ...row, ...data }, updated);
     }
