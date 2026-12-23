@@ -50,7 +50,7 @@ const q = (ident: string) => `"${ident.replaceAll('"', '""')}"`;
 
 /** The plain `ReplicaTableSpec`s (what the Shards' schema gets). */
 export const replicaTablesOfSpec = (spec: AuthReplicaSpec): ReplicaTableSpec[] =>
-  spec.tables.map(({ name, source, idType, fields, indexes }) => ({ name, source, idType, fields, ...(indexes ? { indexes } : {}) }));
+  spec.tables.map(({ name, source, idType, fields, indexes }) => ({ name, source, shardKind: spec.shardKind, idType, fields, ...(indexes ? { indexes } : {}) }));
 
 function decode(kind: string, x: unknown): unknown {
   if (x === null || x === undefined) return undefined;

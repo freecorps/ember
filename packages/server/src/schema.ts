@@ -29,6 +29,7 @@ import {
 import { aggregateKind } from "./aggregate.ts";
 import { BLIND_INDEX_PREFIX, checkE2eeIndex, E2EE_FIELD, resolveE2ee, storedDocument, type E2eeManifest, type E2eeTableConfig } from "./e2ee.ts";
 import type { E2eeEnvelope } from "./e2ee-envelope.ts";
+import { textReadAsFile } from "./files.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { layoutOf } from "./layout.ts";
 import { exportTable, storedDocValidator, withSystemFields, type DocValidator, type ExportedTable, type StoredDocValidator } from "./introspect.ts";
@@ -314,35 +315,51 @@ function variantsOf(shape: Shape, where: string): ObjectShape[] {
   return shape.members.flatMap((m) => variantsOf(m, where));
 }
 
-const literalsOf = (s: Shape): Shape[] => (s.kind === "union" ? s.members : [s]);
+const membersOf = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(membersOf) : [s]);
 
 /**
  * The merged document of a union table (docs/design/union-tables.md "Column derivation"): every field of any variant,
- * optional unless every variant requires it, one type per name (storage shape; literal sets merge into their union).
+ * optional unless every variant requires it. A name with one storage shape keeps it; one with several is the union of
+ * them (a discriminator's literals, or "Fields with several types"), except a `v.file()` where another variant has
+ * text: file references are counted from the merged document, so that text would be counted too.
  */
 export function mergeVariants(table: string, variants: readonly ObjectShape[]): ObjectShape {
   const fields: Record<string, FieldShape> = {};
-  const from: Record<string, number> = {};
+  const declared: Record<string, Array<{ variant: number; shape: Shape }>> = {};
   variants.forEach((variant, i) => {
     for (const [name, f] of Object.entries(variant.fields)) {
       const prev = Object.hasOwn(fields, name) ? fields[name]! : undefined;
       if (!prev) {
         fields[name] = { shape: f.shape, optional: f.optional };
-        from[name] = i;
+        declared[name] = [{ variant: i, shape: f.shape }];
         continue;
       }
       let shape: Shape;
       if (JSON.stringify(prev.shape) === JSON.stringify(f.shape)) shape = prev.shape;
       else if (JSON.stringify(storageShape(prev.shape)) === JSON.stringify(storageShape(f.shape))) shape = storageShape(f.shape);
-      else if (isLiteralSet(prev.shape) && isLiteralSet(f.shape)) {
-        const members = [...literalsOf(prev.shape)];
-        for (const m of literalsOf(f.shape)) if (!members.some((x) => JSON.stringify(x) === JSON.stringify(m))) members.push(m);
+      else {
+        for (const d of declared[name]!) {
+          if (JSON.stringify(storageShape(d.shape)) === JSON.stringify(storageShape(f.shape))) continue;
+          const [file, text] = [textReadAsFile(f.shape, d.shape), textReadAsFile(d.shape, f.shape)];
+          const at = file ?? text;
+          if (at === undefined) continue;
+          const [a, b] = file !== undefined ? [d.variant, i] : [i, d.variant];
+          throw new Error(
+            `Table ${table}: ${name}${at} is a v.file() in variant ${a} and text in variant ${b}. File references are counted from the merged field, so text shaped like a storage id would be counted as one: rename the field in one variant, or declare v.union(v.file(), v.string()) in both`,
+          );
+        }
+        // The first declaration's members as they are, then the new ones.
+        const members = membersOf(storageShape(prev.shape));
+        const seen = new Set(members.map((m) => JSON.stringify(m)));
+        for (const m of membersOf(storageShape(f.shape))) {
+          const k = JSON.stringify(m);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          members.push(m);
+        }
         shape = members.length === 1 ? members[0]! : { kind: "union", members };
-      } else {
-        throw new Error(
-          `Table ${table}: field ${name} has one type in variant ${from[name]} and another in variant ${i} (a union table stores one type per field: give it the same validator in both, or rename one)`,
-        );
       }
+      declared[name]!.push({ variant: i, shape: f.shape });
       fields[name] = { shape, optional: prev.optional || f.optional };
     }
   });
@@ -459,6 +476,8 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
   readonly componentConfigs?: ReadonlyMap<string, unknown>;
   /** The app's private SQL tables (`SchemaOptions.privateSql`), checked. */
   readonly privateSql?: PrivateSql;
+  /** By replica table, the kind of the shards its source fills (`ReplicaTableSpec.shardKind`, `withReplicas`). */
+  readonly replicaKinds?: Readonly<Record<string, string>>;
 
   constructor(
     readonly tables: Tables,
@@ -539,6 +558,12 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
         if (!s) throw new Error(`Table ${name}: unknown shard ${def.shardRef.name}`);
         const f = shapeAtPath(document, def.shardRef.field);
         if (!f) throw new Error(`Table ${name}: shard field ${def.shardRef.field} does not exist`);
+        // One type in every variant: a key that is itself a union would otherwise match the merged union.
+        const types = (variants ?? []).map((x) => shapeAtPath(x, def.shardRef!.field)?.shape).filter((x) => x !== undefined);
+        const other = types.findIndex((x) => JSON.stringify(storageShape(x)) !== JSON.stringify(storageShape(types[0]!)));
+        if (other > 0 && !types.every(isLiteralSet)) {
+          throw new Error(`Table ${name}: shard field ${def.shardRef.field} has one type in variant 0 and another in variant ${other} (a shard key has one type: give it the same validator in every variant)`);
+        }
         if (f.optional || JSON.stringify(f.shape) !== JSON.stringify(s.key)) {
           throw new Error(`Table ${name}: shard field ${def.shardRef.field} must be required and match the shard key validator`);
         }

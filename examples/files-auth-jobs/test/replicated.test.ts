@@ -102,6 +102,34 @@ describe(".replicated() tables", () => {
     expect(listed.sources["global:main"].targets[0]).toMatchObject({ oldest_at: null, last_seq: expect.any(Number) });
     client.close();
   });
+
+  it("a resync that starts and ends in one group commit re-runs a live replicaStatus, though no row changed", async () => {
+    const client = testClient();
+    const org = uid();
+    await rateIn(client, org);
+    await settle([org]);
+    const seen: Array<{ value?: any }> = [];
+    const stop = client.subscribe(api.rates.rate, { base: "USD", quote: "BRL" }, { shard: `org:${org}` }, (s) => seen.push(s));
+    await expect.poll(() => seen.at(-1)?.value?.status.state).toBe("ready");
+    const before = seen.at(-1)!.value.status.seq as number;
+    // Every row as it is here, so the only thing that moves is how far the copy is.
+    const rows = await runInDurableObject(orgShard(org), (_i, state) => state.storage.sql.exec(`SELECT "_id", "base", "quote", "rate" FROM "fxRates"`).toArray());
+    const docs = rows.map(({ _id, ...doc }) => ({ table: "fxRates", id: _id, doc }));
+    type Inst = { mutation(shard: string, fn: string, args: unknown, identity: null, internal: boolean): Promise<{ ok: boolean }>; inspect(): { stats: { batches: number } } | Promise<{ stats: { batches: number } }> };
+    // Both called in one turn of the object, so that they share a commit.
+    const [out, batches] = await runInDurableObject(orgShard(org), async (i) => {
+      const inst = i as unknown as Inst;
+      const page = (snapshot: unknown) => inst.mutation(`org:${org}`, "_ember:replicaApply", { source: "global:main", snapshot }, null, true);
+      const was = (await inst.inspect()).stats.batches;
+      const done = await Promise.all([page({ id: "again", first: true, rows: docs }), page({ id: "again", rows: [], end: { cut: before + 100 } })]);
+      return [done, (await inst.inspect()).stats.batches - was] as const;
+    });
+    expect(out).toMatchObject([{ ok: true }, { ok: true }]);
+    expect(batches).toBe(1);
+    await expect.poll(() => seen.at(-1)?.value?.status).toMatchObject({ state: "ready", seq: before + 100 });
+    stop();
+    client.close();
+  });
 });
 
 describe("ctx.shards", () => {

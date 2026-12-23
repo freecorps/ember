@@ -4,6 +4,7 @@
 // `E2EE_RELAXED_BY` says. The engine applies an allowance only to the schema version it was given for.
 
 import { describe, expect, test } from "vitest";
+import type { GenericValidator } from "@freecorps/ember-values";
 import { createNodeSqliteDriver } from "../src/testing.ts";
 import { createEngine, defineSchema, FileStore, defineTable, mutationGeneric, v, type E2eeEnvelope, type MutationCtx, type SchemaDefinition } from "../src/index.ts";
 import { E2EE_PLANNER_VERSION, E2EE_RELAXED_BY, formatE2eeAllow, isE2eeArmToken, parseE2eeAllow, planMigration, type E2eeAllow, type MigrationStep } from "../src/migrate.ts";
@@ -61,6 +62,22 @@ describe("E2eeDowngradeError: required -> optional over encrypted documents (§7
     expect(p.steps).toContainEqual(expect.objectContaining({ op: "noop", e2ee: "downgrade", reason: expect.stringMatching(/^allowed by --allow-e2ee-downgrade: E2eeDowngradeError/) }));
     // The optional table's columns for the encrypted fields come with it.
     expect(p.steps).toContainEqual(expect.objectContaining({ op: "addColumn", field: "subject" }));
+  });
+
+  // The flag lifts the `.e2ee()` refusal only: what the same deploy does to a field in clear is checked all the same.
+  test("--allow-e2ee-downgrade does not hide another change that would lose a file reference: both are told", () => {
+    const clear = (note: GenericValidator) => ({ mailboxId: v.string(), subject: v.string(), note: v.optional(note), cover: v.optional(v.file()) });
+    const cfg = { mode: "required", scope, fields: ["subject"] } as const;
+    const b = boot(tbl(clear(v.string()), cfg));
+    const file = b.file();
+    b.ins({ mailboxId: "mbx_1", _e2ee: env(), cover: file });
+    b.ins({ mailboxId: "mbx_1", _e2ee: env(), note: file });
+    const next = tbl(clear(v.union(v.string(), v.file())), { ...cfg, mode: "optional" });
+    const refs = expect.objectContaining({ field: "note", reason: expect.stringMatching(/^1 document\(s\) hold text in note that is a v\.file\(\) reference/) });
+    const p = plan(b.driver, next, { downgrade: true });
+    expect(p.ok).toBe(false);
+    expect(refusals(p.steps)).toEqual([refs]);
+    expect(refusals(plan(b.driver, next).steps)).toEqual([expect.objectContaining({ e2ee: "downgrade" }), refs]);
   });
 });
 

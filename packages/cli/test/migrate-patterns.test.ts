@@ -5,7 +5,9 @@
 // patterns.ts) holds the positive cases end to end: golden output, codegen, tsc and emberTest.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import * as emberServer from "@freecorps/ember-server";
 import { Edits } from "../src/migrate/edits.ts";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
@@ -28,6 +30,24 @@ function snippet(files: Record<string, string>): MigrateResult {
 
 const HEAD = 'import { query, mutation, action, type QueryCtx, type MutationCtx, type ActionCtx } from "./_generated/server";\nimport { v } from "convex/values";\n';
 const manual = (r: MigrateResult) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.line}:${f.code}`);
+
+describe("the parentheses of `(await x).y`", () => {
+  it("only the await's own go, also around a call of a function written in place", () => {
+    const forms = {
+      "(await (() => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "(await (async () => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "((await (async () => (await ctx.db.get(id))!)()))._id": "((() => ctx.db.get(id)!)())._id",
+      "(await ctx.db.get((await (async () => id)())))!._id": "ctx.db.get((() => id)())!._id",
+      "(await (one)(ctx, id)).length": "(one)(ctx, id).length",
+    };
+    for (const [from, to] of Object.entries(forms)) {
+      const r = snippet({ "a.ts": `${HEAD}const one = async (ctx: QueryCtx, id: string) => (await ctx.db.query("t").collect());\nexport const q = query({ args: { id: v.string() }, handler: async (ctx, { id }: any) => {\n  return ${from};\n} });\n` });
+      const text = r.outputs["a.ts"]!;
+      expect(ts.transpileModule(text, { reportDiagnostics: true }).diagnostics?.map((d) => d.messageText), text).toEqual([]);
+      expect(text, from).toContain(`return ${to};`);
+    }
+  });
+});
 
 describe("item 3: indexed-access ctx types", () => {
   it("QueryCtx[\"db\"], Parameters<typeof fn>[0] (typed or a handler's ctx), aliases of either: synchronous", () => {
@@ -52,8 +72,8 @@ export async function viaAlias(db: ViaCount) {
 `,
     });
     const text = r.outputs["a.ts"]!;
-    expect(text).toContain("export function count(db: Db) {\n  return (db.query(\"t\").collect()).length;");
-    expect(text).toContain("export function who(auth: Auth) {\n  return (auth.getUserIdentity())?.subject;");
+    expect(text).toContain("export function count(db: Db) {\n  return db.query(\"t\").collect().length;");
+    expect(text).toContain("export function who(auth: Auth) {\n  return auth.getUserIdentity()?.subject;");
     expect(text).toContain("export function viaHandler(ctx: Parameters<typeof handler>[0]) {\n  return ctx.db.query");
     expect(text).toContain("export function viaAlias(db: ViaCount) {\n  return db.get(");
     expect(manual(r)).toEqual([]);
@@ -430,6 +450,88 @@ export const kick = mutation({
   });
 });
 
+describe("an array of promises: every way a value gets into it is followed", () => {
+  const MAIL = `${HEAD}async function mail(to: string): Promise<string> {
+  const r = await fetch("https://mail.test/" + to);
+  return await r.text();
+}
+function fill(ps: Promise<unknown>[]) {
+  ps.push(mail("a"));
+}
+async function load(ctx: QueryCtx, id: string) {
+  return await ctx.db.get(id as never);
+}
+`;
+  const run = (body: string, kind = "mutation") => {
+    const text = `${MAIL}export const m = ${kind}({
+  args: { ids: v.array(v.string()) },
+  handler: async (ctx, { ids }) => {
+${body}
+  },
+});
+`;
+    const r = snippet({ "a.ts": text });
+    return { r, out: r.outputs["a.ts"] ?? text, why: r.findings.find((f) => f.code === "async-handler")?.message };
+  };
+
+  // Each of these used to convert with no finding: the array was judged by its initializer alone, so the I/O added
+  // later was no longer awaited.
+  it.each([
+    ["push into []", "    const ps: Promise<string>[] = [];\n    for (const id of ids) ps.push(mail(id));", "element `mail(id)` (added by `ps.push`)"],
+    ["push onto a synchronous .map", '    const ps: Promise<unknown>[] = ids.map((id) => ctx.db.get(id as never));\n    ps.push(mail("a"));', 'element `mail("a")` (added by `ps.push`)'],
+    ["an index write", '    const ps: Promise<string>[] = [];\n    ps[0] = mail("a");', 'element `mail("a")` (added by `ps[…] =`)'],
+    ["an index write with ??=", '    const ps: Promise<string>[] = [];\n    ps[0] ??= mail("a");', 'element `mail("a")` (added by `ps[…] =`)'],
+    ["unshift", '    const ps: Promise<string>[] = [];\n    ps.unshift(mail("a"));', "added by `ps.unshift`"],
+    ["splice", '    const ps: Promise<string>[] = [];\n    ps.splice(0, 0, mail("a"));', "added by `ps.splice`"],
+    ["fill", '    const ps: Promise<string>[] = [ctx.db.get(ids[0] as never)];\n    ps.fill(mail("a"));', "added by `ps.fill`"],
+    ["a spread in push", "    const ps: Promise<string>[] = [];\n    ps.push(...ids.map((id) => mail(id)));", "over `ids.map((id) => mail(id))`"],
+    ["another name of it", '    const ps: Promise<string>[] = [];\n    const also = ps;\n    also.push(mail("a"));', "added by `also.push`"],
+    ["a cast", '    const ps = [ctx.db.get(ids[0] as never)];\n    (ps as unknown[]).push(mail("a"));', "added by `ps.push`"],
+    ["passed to a function", "    const ps: Promise<unknown>[] = [];\n    fill(ps);", "`fill(ps)` (line 17) may add to `ps` where the analysis does not look"],
+    ["held in an object", '    const ps: Promise<unknown>[] = [];\n    const o = { ps };\n    o.ps.push(mail("a"));', "may add to `ps`"],
+    ["push borrowed", '    const ps: Promise<unknown>[] = [];\n    ps.push.apply(ps, [mail("a")]);', "may add to `ps`"],
+    ["push by a computed name", '    const ps: Promise<unknown>[] = [];\n    ps["push"](mail("a"));', "may add to `ps`"],
+    ["a let, reassigned", '    let other: Promise<unknown>[] = [];\n    const ps = other;\n    other.push(mail("a"));', "over `other`"],
+    ["the array handed to a callback", '    const ps: Promise<unknown>[] = [ctx.db.get(ids[0] as never)];\n    ps.forEach((_, i, all) => (all[i + 1] = mail("a")));', "may add to `ps`"],
+    ["a destructuring target", '    const ps: Promise<unknown>[] = [];\n    [ps[0]] = [mail("a")];', "may add to `ps`"],
+  ])("negative: %s with I/O: the function stays as it was, with a manual item", (_, body, why) => {
+    const { r, out, why: message } = run(`${body}\n    await Promise.all(ps);`);
+    expect(out).toContain(`async (ctx, { ids }) => {\n${body}\n    await Promise.all(ps);`);
+    expect(manual(r)).toContain("15:async-handler");
+    expect(message).toContain(why);
+  });
+
+  it("negative: an exported array (another module may add to it), in either form", () => {
+    for (const [decl, tail] of [["export const ps", ""], ["const ps", "export { ps };\n"]] as const) {
+      const text = `${HEAD}${decl}: Promise<unknown>[] = [];\n${tail}export const m = mutation(async () => {\n  await Promise.all(ps);\n});\n`;
+      const r = snippet({ "a.ts": text });
+      expect(r.outputs["a.ts"] ?? text).toContain("await Promise.all(ps)");
+      expect(manual(r)).toEqual([`${tail ? 5 : 4}:async-handler`]);
+    }
+  });
+
+  it("every value synchronous: converts, whatever way it gets in, and reads of the array change nothing", () => {
+    const body = `    const ps = [ctx.db.get(ids[0] as never)];
+    for (const id of ids) ps.push(load(ctx, id));
+    ps.push(...ids.map((id) => load(ctx, id)), ...ps);
+    ps.unshift(load(ctx, "a"));
+    ps.splice(0, 1, load(ctx, "b"));
+    ps[0] = load(ctx, "c");
+    const also = ps;
+    also.push(load(ctx, "d"));
+    if (ps.length === 0) return [];
+    ps.length = 3;`;
+    const { r, out } = run(`${body}\n    return await Promise.all(ps);`, "query");
+    expect(manual(r)).toEqual([]);
+    expect(out).toContain(`handler: (ctx, { ids }) => {\n${body}\n    return ps;`);
+  });
+
+  it("one value of many that stays a Promise is the one named", () => {
+    const { why } = run('    const ps: Promise<unknown>[] = [];\n    ps.push(load(ctx, "a"));\n    ps.push(mail("b"));\n    ps.push(load(ctx, "c"));\n    await Promise.all(ps);');
+    expect(why).toContain('`Promise.all`, element `mail("b")` (added by `ps.push`): `mail` (a.ts:3), an async function that is not a database helper');
+  });
+});
+
 describe("item 8: a Promise.all is explained element by element", () => {
   it("every element that stays async is an edge of the root graph (not only the first)", () => {
     const r = snippet({
@@ -489,7 +591,7 @@ export const act = action(async (ctx) => await mustBe(ctx));
     });
     const lib = r.outputs["lib/auth.ts"]!;
     expect(lib).toContain("export async function who(ctx: AnyCtx): Promise<string | null> {\n  return (await ctx.auth"); // the original stays
-    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return (ctx.auth.getUserIdentity())?.subject ?? null;\n}");
+    expect(lib).toContain("export function whoSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {\n  return ctx.auth.getUserIdentity()?.subject ?? null;\n}");
     expect(lib).toContain("export const need = async (ctx: QueryCtx | ActionCtx) => {\n  const id = await who(ctx);");
     expect(lib).toContain("export const needSync = (ctx: QueryCtx) => {\n  const id = whoSync(ctx);");
     const a = r.outputs["a.ts"]!;
@@ -644,7 +746,7 @@ export const m = mutation(async (ctx) => {
     expect(a).toContain('import { sha256 as emberSha256, hmacSha256 } from "@freecorps/ember-server";');
     expect(a).toContain('function hex(text: string) {\n  const d = emberSha256(new TextEncoder().encode(text));');
     expect(a).toContain("return new Uint8Array(emberSha256(bytes)).byteLength;");
-    expect(a).toContain("const key = secret;\n  const sig = hmacSha256(key, body);");
+    expect(a).toContain('const key = secret;\n  if (!key.length) throw new DOMException("Zero-length key is not supported", "DataError");\n  const sig = hmacSha256(key, body);');
     expect(a).toContain("function both(text: string) {\n  return [hex(text), size(new Uint8Array(1))];");
     expect(a).toContain("export const m = mutation((ctx) => {");
     expect(manual(r)).toEqual([]);
@@ -678,6 +780,99 @@ export const direct = mutation(async (ctx) => new Uint8Array(await crypto.subtle
     const handlers = r.findings.filter((f) => f.code === "async-handler").map((f) => f.message);
     expect(handlers[0]).toContain("`sha1` (a.ts:3), an async function that is not a database helper");
     expect(handlers[1]).toContain('awaits `crypto.subtle.digest("SHA-512", …)` (WebCrypto is asynchronous: `sha256` and `hmacSha256` replace only an awaited SHA-256 digest');
+  });
+
+  describe("what WebCrypto refuses, the converted code refuses with the same error", () => {
+    const IMPORT = '{ name: "HMAC", hash: "SHA-256" }, false';
+    const MAC = `export async function raw(secret: Uint8Array, text: string) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)));
+}
+export async function encoded(secret: string, text: string) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["sign", "verify"]), body = enc.encode(text);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, body));
+}
+export async function wiped(secret: Uint8Array, text: string) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, ["sign"]);
+  secret.fill(0);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)));
+}
+export async function check(secret: string, sig: Uint8Array, text: string) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["verify"]);
+  return await crypto.subtle.verify("HMAC", key, sig, enc.encode(text));
+}
+export async function both(secret: string, sig: Uint8Array, text: string) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["sign", "verify"]);
+  const mine = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(text)));
+  return mine.length === sig.length && (await crypto.subtle.verify("HMAC", key, sig, enc.encode(text)));
+}
+export async function unusable(secret: Uint8Array) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, []);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, secret));
+}
+export async function verifyOnly(secret: Uint8Array) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, ["verify"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, secret));
+}
+`;
+    const NAMES = ["raw", "encoded", "wiped", "check", "both", "unusable", "verifyOnly"];
+    const r = snippet({ "a.ts": `${HEAD}${MAC}export const m = mutation(async () => [${NAMES.map((n) => `await ${n}(...([] as never))`).join(", ")}]);\n` });
+    type Fn = (...args: unknown[]) => unknown;
+    const load = (source: string): Record<string, Fn> => {
+      const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+      const exports: Record<string, Fn> = {};
+      const builders = { mutation: (f: unknown) => f };
+      new Function("exports", "require", js)(exports, (id: string) => (id === "@freecorps/ember-server" ? emberServer : builders));
+      return exports;
+    };
+    const was = load(HEAD + MAC);
+    const is = load(r.outputs["a.ts"]!);
+    /** What a call gives: its value, or the error. */
+    const outcome = async (f: Fn, args: unknown[]) => {
+      try {
+        return { value: await f(...args) };
+      } catch (e) {
+        return { name: (e as Error).name, message: (e as Error).message };
+      }
+    };
+    const empty = { name: "DataError", message: "Zero-length key is not supported" };
+
+    it("sign, with the key as raw bytes and as text through TextEncoder", async () => {
+      expect(r.outputs["a.ts"]).toContain("export function raw(secret: Uint8Array, text: string) {");
+      expect(r.outputs["a.ts"]).toContain('  const key = enc.encode(secret), body = enc.encode(text);\n  if (!key.length) throw new DOMException("Zero-length key is not supported", "DataError");');
+      for (const [name, none, some] of [["raw", new Uint8Array(0), new Uint8Array([1])], ["encoded", "", "k"]] as const) {
+        expect(await outcome(was[name]!, [none, "body"])).toEqual(empty);
+        expect(() => is[name]!(none, "body")).toThrow(expect.objectContaining(empty));
+        expect(is[name]!(some, "body")).toEqual(await was[name]!(some, "body"));
+        expect(is[name]!(some, "body")).toHaveLength(32);
+      }
+    });
+
+    it("the key is a copy of the bytes, as WebCrypto's, when they may be written after it", async () => {
+      expect(r.outputs["a.ts"]).toContain("  const key = new Uint8Array(secret);\n  if (!key.length)");
+      const mac = await was.wiped!(new Uint8Array([1, 2, 3]), "body");
+      expect(is.wiped!(new Uint8Array([1, 2, 3]), "body")).toEqual(mac);
+      expect(is.raw!(new Uint8Array([1, 2, 3]), "body")).toEqual(mac);
+    });
+
+    it("verify is not converted, so WebCrypto itself refuses the key", async () => {
+      for (const name of ["check", "both"]) {
+        expect(r.outputs["a.ts"]).toContain(`export async function ${name}(`);
+        expect(await outcome(was[name]!, ["", new Uint8Array(32), "body"])).toEqual(empty);
+        expect(await outcome(is[name]!, ["", new Uint8Array(32), "body"])).toEqual(empty);
+      }
+    });
+
+    it("a key that may not sign is not converted", async () => {
+      for (const [name, error] of [["unusable", "SyntaxError"], ["verifyOnly", "InvalidAccessError"]] as const) {
+        const refused = await outcome(was[name]!, [new Uint8Array(1)]);
+        expect(refused).toMatchObject({ name: error });
+        expect(await outcome(is[name]!, [new Uint8Array(1)])).toEqual(refused);
+      }
+    });
   });
 
   it("negative: a helper some caller does not await (.then) stays async", () => {
@@ -742,7 +937,7 @@ export const client = { component: components.hits };
 export const q = query(async (ctx) => await ctx.runQuery(components.rateLimiter.lib.check, {}));
 `,
     });
-    expect(r.outputs["counter/lib.ts"]).toContain('export const get = query({ args: {}, handler: (ctx) => (ctx.db.query("hits").first())?.n ?? 0 });');
+    expect(r.outputs["counter/lib.ts"]).toContain('export const get = query({ args: {}, handler: (ctx) => ctx.db.query("hits").first()?.n ?? 0 });');
     expect(r.findings.filter((f) => f.code === "local-component" || f.code === "component-call")).toEqual([]);
   });
 });

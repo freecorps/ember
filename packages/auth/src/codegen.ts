@@ -330,7 +330,8 @@ function appIndexes(model: string, declared: Record<string, unknown>, table: Pic
   if (count > MAX_REPLICA_INDEXES) throw new Error(`auth: ember.replicate.${model}.indexes: ${count} indexes; a model takes at most ${MAX_REPLICA_INDEXES}`);
   const columns = replicaColumns(table.fields.length, table.indexes.length + count);
   if (columns > MAX_TABLE_COLUMNS) {
-    throw new Error(`auth: ember.replicate.${model}.indexes: ${table.name} would need up to ${columns} columns (${table.fields.length} fields, ${table.indexes.length} automatic indexes, ${count} of the app's), and a Durable Object's table holds ${MAX_TABLE_COLUMNS}: declare ${columns - MAX_TABLE_COLUMNS} fewer`);
+    const room = Math.max(0, count - (columns - MAX_TABLE_COLUMNS));
+    throw new Error(`auth: ember.replicate.${model}.indexes: ${table.name} would need up to ${columns} columns (${table.fields.length} fields, ${table.indexes.length} automatic indexes, ${count} of the app's), and a Durable Object's table holds ${MAX_TABLE_COLUMNS}: ${room ? `declare at most ${room}` : "its fields and automatic indexes leave no room for an index of the app's"}`);
   }
   for (const [name, fields] of Object.entries(declared)) {
     const at = `auth: ember.replicate.${model}.indexes.${name}`;
@@ -405,5 +406,7 @@ export function authReplicaSpec(config: EmberAuthConfig | EmberAuthFactory | Bet
 }
 
 /** The replica tables alone (`emberTest({ replicas })`, `createEmberWorker({ replicas })`). */
-export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) =>
-  (authReplicaSpec(config, o)?.tables ?? []).map(({ name, source, idType, fields, indexes }) => ({ name, source, idType, fields, indexes }));
+export const authReplicaTables = (config: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions, o: ManifestOptions = {}) => {
+  const spec = authReplicaSpec(config, o);
+  return (spec?.tables ?? []).map(({ name, source, idType, fields, indexes }) => ({ name, source, shardKind: spec!.shardKind, idType, fields, indexes }));
+};
