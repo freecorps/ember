@@ -587,6 +587,9 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
 
 let tokenHooksWarned = false;
 
+/** What a shard answers to a request named for another (`#misrouted`), whole: what `api` tells from an app's own error. */
+const misroutedMessage = (routed: number | null, reached: number | null | undefined) => `${AUTH_MISROUTED}: routed to Auth shard ${routed ?? "?"}, reached ${reached ?? "an object that is no Auth shard"}`;
+
 /** `request` naming the Auth shard it is routed to (§2.1): a client's routing headers are replaced or removed. */
 export { withRoutedShard };
 
@@ -1702,7 +1705,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (this.#shard !== null && (routed === null || routed === this.#shard)) return null;
       const label = typeof what === "function" ? what() : what;
       console.error(`ember: auth ${AUTH_MISROUTED}: ${label} routed to shard ${routed ?? "?"} reached shard ${this.#shard ?? "none (not one of the Auth shards)"}`);
-      const e = new Error(`${AUTH_MISROUTED}: routed to Auth shard ${routed ?? "?"}, reached ${this.#shard ?? "an object that is no Auth shard"}`);
+      const e = new Error(misroutedMessage(routed, this.#shard));
       e.name = AUTH_MISROUTED;
       return e;
     }
@@ -1858,8 +1861,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
 
-    /** The session a request's credential names, read as Better Auth will: null for none, undefined with no session token. */
-    async #ownSession(request: Request): Promise<{ activeOrganizationId?: unknown } | null | undefined> {
+    /** The session a request's credential names, read as Better Auth will (`fresh`: its `disableCookieCache`): null for none, undefined with no session token. */
+    async #ownSession(request: Request, fresh = false): Promise<{ activeOrganizationId?: unknown } | null | undefined> {
       const token = await this.#ownToken(request);
       if (token === null) return undefined;
       const ctx = (await this.auth.$context) as unknown as { secret: string; authCookies: { sessionData: { name: string } }; options: BetterAuthOptions; internalAdapter: { findSession(t: string): Promise<unknown> } };
@@ -1867,7 +1870,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const cc = ctx.options.session?.cookieCache;
       const full = ctx.authCookies.sessionData.name;
       const [prefix = "", ...name] = full.replace(/^__Secure-/, "").split(".");
-      const cached = cc?.enabled ? ((await getCookieCache(request, { secret: ctx.secret, strategy: cc.strategy ?? "compact", cookiePrefix: prefix, cookieName: name.join("."), isSecure: full.startsWith("__Secure-"), ...(cc.version ? { version: cc.version } : {}) }).catch(() => null)) as { session?: { token?: unknown } } | null) : null;
+      const cached = cc?.enabled && !fresh ? ((await getCookieCache(request, { secret: ctx.secret, strategy: cc.strategy ?? "compact", cookiePrefix: prefix, cookieName: name.join("."), isSecure: full.startsWith("__Secure-"), ...(cc.version ? { version: cc.version } : {}) }).catch(() => null)) as { session?: { token?: unknown } } | null) : null;
       const s = cached?.session?.token === token ? cached : await this.#adapterRouter!.remember(() => ctx.internalAdapter.findSession(token));
       return (s as { session?: { activeOrganizationId?: unknown } } | null)?.session ?? null;
     }
@@ -2603,7 +2606,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
         // Once, and never served here after a call that got no answer: it may have been applied.
         const a = await authStub<AuthRpc>(this.env, bindingName, instance, at(to)).api(endpoint, input, to);
         // A version before #589 ignores `home` and refuses the call before anything runs: served here, as that version does.
-        if (a.ok || a.error.code !== AUTH_MISROUTED) return a;
+        // By its whole message: an app's hook may throw the same code, after the change was made.
+        if (a.ok || a.error.code !== AUTH_MISROUTED || a.error.message !== misroutedMessage(this.#shard!, to)) return a;
       }
       return bounded(() =>
         this.#routed(
@@ -2618,8 +2622,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /**
      * #589: the Auth shard that holds the organization of a server-side call Better Auth cannot run anywhere else
      * (`ORG_HOME_PATHS`), when it is not this one, the credential's; else null. The organization is the one Better Auth
-     * takes: the body's, else (removing a member or a team) the session's active one. With no session of its own (an API key is answered on its shard
-     * only) the call stays here.
+     * takes: the body's, else (removing a member or a team) the session's active one. With no session of its own (an API
+     * key is answered on its shard only) the call stays here.
      */
     async #orgHome(endpoint: string, input: AuthApiInput): Promise<number | null> {
       if (!layout || this.#shard === undefined || this.#shard === null) return null;
@@ -2628,7 +2632,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       if (typeof path !== "string" || !ORG_HOME_PATHS.has(path) || apiShardOf(input) !== this.#shard) return null;
       const headers = new Headers(input.headers ?? []);
       if (apiKeyHeader && headers.get(apiKeyHeader)) return null;
-      const session = await this.#ownSession(new Request("https://auth.invalid/", { headers }));
+      const session = await this.#ownSession(new Request("https://auth.invalid/", { headers }), !!input.query?.disableCookieCache);
       if (!session) return null;
       const named = (input.body as { organizationId?: unknown } | null | undefined)?.organizationId;
       const org = named || (path === "/organization/leave" || path === "/organization/delete" ? null : session.activeOrganizationId);

@@ -2,13 +2,16 @@
 // `leaveOrganization`, `removeTeam` and `deleteOrganization` delete rows in a transaction and need the count, so they run on
 // the organization's home. The issue's table, with teams on, at one Auth DO and at N = 4.
 import { env } from "cloudflare:test";
+import { APIError } from "better-auth/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthApiInput, AuthRpc } from "../../src/worker.ts";
+import { ORIGIN } from "./helpers.ts";
 import { now, tenantWorld, type Data } from "./tenant-world.ts";
-import { tenantFour, tenantOne } from "./worker.ts";
+import { tenantFour, tenantHooks, tenantOne } from "./worker.ts";
 
 afterEach(() => {
   vi.restoreAllMocks();
+  tenantHooks.removing = undefined;
 });
 
 describe.each([1, 4])("a server-side call for an organization of another Auth shard, N = %i", (N) => {
@@ -79,6 +82,38 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
     expect([await w.rowOf("organization", t.id), await w.rowOf("team", t.team), await w.rowOf("member", t.ownerMember)]).toEqual([undefined, undefined, undefined]);
   });
 
+  it("a stale cookie cache is not read when the query disables it: the organization is the row's", async () => {
+    const [t, before] = [await world(N === 1 ? 0 : 3), await w.tenant(2, 2)];
+    const session = await w.session(t.owner, before.id);
+    const token = (await w.on(w.at(t.owner), `SELECT "token" FROM "session" WHERE "id" = ?`, session))[0]!.token as string;
+    const authorization: [string, string] = ["authorization", `Bearer ${token}`];
+    const res = (await auth.fetch(new Request(`${ORIGIN}/api/auth/get-session`, { headers: [authorization] }), env as never))!;
+    expect(await res.json()).toMatchObject({ session: { activeOrganizationId: before.id } });
+    const cookie = res.headers.getSetCookie().map((c) => c.split(";")[0]!).join("; ");
+    expect(cookie).toContain("session_data=");
+    await w.on(w.at(t.owner), `UPDATE "session" SET "activeOrganizationId" = ? WHERE "id" = ?`, t.id, session);
+    const remove = (query?: Data) => auth.api("removeMember", { body: { memberIdOrEmail: t.email }, headers: [authorization, ["cookie", cookie]], ...(query ? { query } : {}) }, env as never);
+    // With the cache, Better Auth takes the organization it still names.
+    expect(await remove()).toMatchObject({ ok: false, error: { status: 400 } });
+    expect(await left(t)).toEqual([true, true, true]);
+    expect(await remove({ disableCookieCache: true })).toMatchObject({ ok: true, value: { member: { id: t.member } } });
+    expect(await left(t)).toEqual([false, false, false]);
+  });
+
+  it("an app's hook that throws the code of a misrouted call: its error is the answer, and nothing runs twice", async () => {
+    for (const when of ["before", "after"] as const) {
+      const t = await world(N === 1 ? 0 : 3);
+      const ran: string[] = [];
+      tenantHooks.removing = (w) => {
+        ran.push(w);
+        if (w === when) throw new APIError("CONFLICT", { code: "AuthMisrouted", message: "AuthMisrouted: the app's own" });
+      };
+      expect(await api("removeMember", t.ownerToken, { memberIdOrEmail: t.member, organizationId: t.id })).toEqual({ ok: false, error: { status: 409, code: "AuthMisrouted", message: "AuthMisrouted: the app's own" } });
+      expect(ran).toEqual(when === "before" ? ["before"] : ["before", "after"]);
+      expect((await left(t))[0]).toBe(when === "before");
+    }
+  });
+
   if (N === 1) return;
 
   it("one call to the organization's shard; an endpoint that works where it is stays there", async () => {
@@ -103,10 +138,13 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
     expect(await direct.api("removeMember", input)).toMatchObject({ ok: false, error: { code: "AuthMisrouted" } });
     // A target from before #589: it reads two arguments, and refuses a credential of another shard. Then as it was.
     const real = tenantFour.Auth.prototype.api;
+    let older = 0;
     const old = vi.spyOn(tenantFour.Auth.prototype, "api").mockImplementation(async function (this: AuthRpc, endpoint: string, i?: AuthApiInput, home?: number) {
-      return home === undefined ? real.call(this as never, endpoint, i) : { ok: false as const, error: { status: 500, code: "AuthMisrouted", message: "" } };
+      if (home !== undefined) older++;
+      return real.call(this as never, endpoint, i);
     } as never);
     expect(await api("removeMember", t.ownerToken, input.body as Data)).toMatchObject({ ok: false, error: { code: "AuthNotRoutable" } });
+    expect(older).toBe(1);
     old.mockRestore();
     // No answer at all: the call fails, and nothing runs here.
     const lost = vi.spyOn(tenantFour.Auth.prototype, "api").mockImplementation(async function (this: AuthRpc, endpoint: string, i?: AuthApiInput, home?: number) {
