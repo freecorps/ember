@@ -10,6 +10,7 @@
 import ts from "typescript";
 import { isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
+import { ModuleState } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 
 type Holder = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
@@ -76,6 +77,7 @@ export class Caches {
   readonly all: Cache[] = [];
   private readonly a: Analysis;
   private readonly held: Held;
+  private readonly state: ModuleState;
   /** `.get(key)` calls, and `.values()` calls, by the cache they read. */
   private readonly reads = new Map<ts.Expression, Cache>();
   private readonly sets = new Map<ts.Node, ts.Expression>();
@@ -86,6 +88,7 @@ export class Caches {
   constructor(a: Analysis, held: Held) {
     this.a = a;
     this.held = held;
+    this.state = new ModuleState(a, held);
   }
 
   /** The cache a `.get(key)`, a `.values()` or a field reads. */
@@ -799,6 +802,8 @@ export class Caches {
     const classes = new Set<ts.Node>();
     const globals = new Map<string, ts.Expression[]>();
     const locals: ts.VariableDeclaration[] = [];
+    const ofFns = new Map<string, ts.Expression[]>();
+    const push = (to: Map<string, ts.Expression[]>, k: string, e: ts.Expression) => void to.set(k, [...(to.get(k) ?? []), e]);
     const fields: Array<{ d: ts.PropertyDeclaration | ts.ParameterDeclaration; of: ts.ClassLikeDeclaration }> = [];
     for (const sf of sources) {
       const visit = (n: ts.Node): void => {
@@ -815,7 +820,15 @@ export class Caches {
           if (d) classes.add(d);
         } else if (ts.isIdentifier(n) && n.text === "globalThis") {
           const p = outer(n).parent;
-          if (ts.isPropertyAccessExpression(p)) globals.set(p.name.text, [...(globals.get(p.name.text) ?? []), p]);
+          for (const g of ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) ? a.varRefs(p) : [n]) {
+            const x = outer(g).parent;
+            const name = ts.isPropertyAccessExpression(x) ? x.name.text : ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression) ? x.argumentExpression.text : undefined;
+            if (name !== undefined) push(globals, name, x as ts.Expression);
+          }
+        } else if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && writeOf(outer(n)) !== undefined) {
+          // (`isOpen.done = true`, of a function.)
+          const d = a.declOf(n.expression);
+          if (d && ts.isFunctionDeclaration(d) && d.name && !fnOf(d)) push(ofFns, `${d.getSourceFile().fileName} ${d.pos} ${n.name.text}`, n);
         }
         ts.forEachChild(n, visit);
       };
@@ -824,9 +837,15 @@ export class Caches {
     for (const { d, of } of fields) if (classes.has(of) || (ts.isClassExpression(of) && ts.isVariableDeclaration(of.parent) && classes.has(of.parent))) this.moduleState(d, (d.name as ts.Identifier).text, a.memberRefs(d));
     for (const d of locals) {
       const refs = a.refsOf(d);
-      if (refs.some((r) => fnOf(r) !== fnOf(d)) && refs.some((r) => this.saved(r).length) && this.atModule(d)) this.moduleState(d, d.name.getText(), refs);
+      if (refs.some((r) => fnOf(r) !== fnOf(d)) && refs.some((r) => this.state.writes(r).length) && this.atModule(d)) this.moduleState(d, d.name.getText(), refs);
     }
     for (const [name, refs] of globals) this.moduleState(refs[0]!, `globalThis.${name}`, refs);
+    for (const [w] of ofFns.values()) {
+      const { expression, name } = w as ts.PropertyAccessExpression;
+      const all = (a.refsTo(a.declOf(expression) as FnNode) ?? [expression as ts.Identifier]).map((r) => outer(r).parent);
+      const refs = all.filter((x): x is ts.PropertyAccessExpression => ts.isPropertyAccessExpression(x) && x.name.text === name.text);
+      this.moduleState(w!, `${expression.getText()}.${name.text}`, refs.length ? refs : [w!]);
+    }
   }
   private readonly once = new Map<FnNode, boolean>();
   /** The functions `atModule` answers for only because some use of them is out of sight. */
@@ -856,11 +875,21 @@ export class Caches {
     // Under other names too: `const m = cache`, `put(cache, id, doc)`, and what is inside it (`const list = cache.get(id)`).
     const refs = first.map((e) => ({ e, alias: false, inside: false }));
     const seen = new Set<ts.Node>();
-    for (const r of refs)
-      for (const { to, inside } of this.namesFor(r.e)) {
-        if (seen.has(to)) continue;
-        seen.add(to);
-        refs.push(...a.refsOf(to).map((e) => ({ e, alias: true, inside: r.inside || inside })));
+    // (`const state = () => kept; state().ok = true`: what a function gives.)
+    const given: Array<{ e: ts.Expression; alias: boolean; inside: boolean }> = [];
+    for (const all of [refs, given])
+      for (const r of all) {
+        const p = outer(r.e).parent;
+        const f = ts.isReturnStatement(p) ? fnOf(p) : ts.isArrowFunction(p) && p.body === outer(r.e) ? p : undefined;
+        if (f && !seen.has(f)) {
+          seen.add(f);
+          given.push(...(a.callsOf(f) ?? []).map((e) => ({ e, alias: true, inside: r.inside })));
+        }
+        for (const { to, inside } of this.namesFor(r.e)) {
+          if (seen.has(to)) continue;
+          seen.add(to);
+          all.push(...a.refsOf(to).map((e) => ({ e, alias: true, inside: r.inside || inside })));
+        }
       }
     const whole = refs.filter((r) => !r.inside).map((r) => r.e);
     if (this.all.some((c) => (c.at === at || c.top === at) && c.problem)) return;
@@ -869,10 +898,12 @@ export class Caches {
       if (!trigger) return;
       return this.keep(at, whole, { k: "promise", why: `\`${name}\` (${a.where(at)}), ${this.triggerWhy(trigger)}`, root: { kind: "promise-cache", at } });
     }
-    const stores = refs.flatMap((r) => this.saved(r.e, r.alias).map((v) => ({ ...v, at: r.e })));
-    const saved = stores.find((v) => v.of.some((e) => this.fromDb(e, v.key, 0)))?.of[0];
-    if (!saved) return;
-    const klass: Klass = { k: "promise", why: `\`${name}\` (${a.where(at)}), ${ts.isVariableDeclaration(at) && !fnOf(at) ? "a module-level variable" : this.unseen.has(fnOf(at)!) ? `which may live as long as the isolate (not every call of \`${a.nameOf(fnOf(at)!)}\` can be followed),` : "which lives as long as the isolate,"} that keeps what \`${norm(saved, 40)}\` (${a.where(saved)}) read: ${MODULE_WHY}`.replace("isolate, that", "isolate and").replace("followed), that", "followed) and"), root: { kind: "promise-cache", at } };
+    const stores = [...refs, ...given].flatMap((r) => this.state.writes(r.e, r.alias));
+    const by = this.state.taint(whole, refs.filter((r) => r.inside).map((r) => r.e), stores);
+    if (!by) return;
+    const what = `\`${norm(by.by, 40)}\` (${a.where(by.by)})`;
+    const lives = ts.isVariableDeclaration(at) && !fnOf(at) ? "a module-level variable that" : this.unseen.has(fnOf(at)!) ? `which may live as long as the isolate (not every call of \`${a.nameOf(fnOf(at)!)}\` can be followed) and` : "which lives as long as the isolate and";
+    const klass: Klass = { k: "promise", why: `\`${name}\` (${a.where(at)}), ${lives} ${by.how === "value" ? `keeps what ${what} read` : by.how === "tells" ? `an earlier call writes and ${what} reads` : `is written where ${what} decides`}: ${MODULE_WHY}`, root: { kind: "promise-cache", at } };
     this.keep(at, [...whole, ...stores.map((v) => v.at)], klass);
   }
   /** What touches `refs` stays as it was, for the reason of `klass`. */
@@ -953,89 +984,6 @@ export class Caches {
   /** Whether `f` touches what a module-level variable keeps of the database. */
   touchesModule(f: FnNode): boolean {
     return this.kept.has(f) || this.all.some((c) => c.problem && c.touches.has(f) && c.top);
-  }
-  /**
-   * What a reference to a module-level variable puts in it: `x = v`, `x.set(k, v)`, `x[k] = v`, `x.push(v)`. With the
-   * names its key is made of: what is computed from those alone (`x.set(source, new RegExp(source))`) is the same for all.
-   */
-  private saved(r: ts.Expression, alias = false): Array<{ of: readonly ts.Expression[]; key: ReadonlySet<ts.Declaration> }> {
-    const names = (e: ts.Expression | undefined): Set<ts.Declaration> => {
-      const out = new Set<ts.Declaration>();
-      const visit = (n: ts.Node): void => {
-        const d = ts.isIdentifier(n) ? this.a.declOf(n) : undefined;
-        if (d) out.add(d);
-        ts.forEachChild(n, visit);
-      };
-      if (e) visit(e);
-      return out;
-    };
-    let x = outer(r);
-    let key: ts.Expression | undefined;
-    while ((ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent)) && x.parent.expression === x) {
-      const call = x.parent.parent;
-      if (ts.isPropertyAccessExpression(x.parent) && ts.isCallExpression(call) && call.expression === x.parent) {
-        const m = x.parent.name.text;
-        if (call.arguments.some((y) => this.a.ctxPath(y))) return []; // (`counter.add(ctx, …)`: a component's client)
-        if (m === "get" || m === "at") {
-          x = outer(call); // `byName.get(name)!.push(doc)`
-          continue;
-        }
-        const args = call.arguments.map((y) => (ts.isSpreadElement(y) ? y.expression : y));
-        if (m === "set") return [{ of: args.slice(1), key: names(args[0]) }];
-        return ["add", "push", "unshift"].includes(m) ? [{ of: args, key: new Set() }] : [];
-      }
-      if (ts.isElementAccessExpression(x.parent)) key = x.parent.argumentExpression;
-      x = outer(x.parent);
-    }
-    const p = x.parent;
-    if (alias && x === outer(r)) return []; // (another value for that name)
-    return ts.isBinaryExpression(p) && p.left === x && p.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && p.operatorToken.kind <= ts.SyntaxKind.LastAssignment ? [{ of: [p.right], key: names(key) }] : [];
-  }
-  /** Whether a value comes from the database or from who is signed in: read there, held in a variable, or a document by its type. */
-  private fromDb(e: ts.Expression, key: ReadonlySet<ts.Declaration>, depth: number): boolean {
-    if (depth > 8 || !fnOf(e)) return false;
-    const own = ts.isIdentifier(skipOuter(e)) ? this.a.declOf(skipOuter(e)) : undefined;
-    if (own && key.has(own)) return false;
-    const t = this.a.checker.getTypeAtLocation(skipOuter(e));
-    if (this.parts(t).some((p) => this.isDoc(p) || (this.a.checker.isArrayType(p) && this.parts(this.a.checker.getTypeArguments(p as ts.TypeReference)[0] ?? p).some((q) => this.isDoc(q))))) return true;
-    const eff = this.held.total(e);
-    if (eff.reads.size) return true;
-    let hit = false;
-    const visit = (n: ts.Node): void => {
-      if (hit || isFnNode(n)) return;
-      if (ts.isCallExpression(n) && this.a.ctxPath(n.expression)?.[1] === "auth") hit = true;
-      else if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n)) {
-        let d: ts.Node | undefined = this.a.declOf(n);
-        if (d && key.has(d as ts.Declaration)) return;
-        while (d && (ts.isBindingElement(d) || ts.isObjectBindingPattern(d) || ts.isArrayBindingPattern(d))) d = d.parent;
-        if (d && ts.isParameter(d) && isFnNode(d.parent)) hit = this.given(d, d.parent).some((v) => v === "unseen" || this.fromDb(v, new Set(), depth + 1));
-        else if (d && ts.isVariableDeclaration(d) && this.a.inProject(d) && fnOf(d)) {
-          const of = d.parent.parent;
-          const values = ts.isForOfStatement(of) ? [of.expression] : ts.isIdentifier(d.name) ? (this.held.assigned(d) ?? []) : d.initializer ? [d.initializer] : [];
-          hit = values.some((v) => !(v.pos <= n.pos && v.end >= n.end) && this.fromDb(v, key, depth + 1));
-        }
-      }
-      ts.forEachChild(n, visit);
-    };
-    visit(e);
-    return hit;
-  }
-  /** What a parameter is given: the argument of each call, or for a callback (`rows.map((r) => ...)`) what it runs over. */
-  private given(d: ts.ParameterDeclaration, f: FnNode): Array<ts.Expression | "unseen"> {
-    const c = this.a.candidates.get(f);
-    if (c?.role === "handler" || this.a.ctxPath(d.name as ts.Expression)) return []; // the client's arguments
-    const uses = this.a.usesOf(f);
-    if (!uses) return ["unseen"];
-    const i = paramsOf(f).indexOf(d);
-    return uses.flatMap((u) => {
-      const call = u.parent as ts.CallExpression;
-      if (call.expression === u) return call.arguments[i] ?? [];
-      const callee = skipOuter(call.expression);
-      return [...(ts.isPropertyAccessExpression(callee) ? [callee.expression] : []), ...call.arguments.filter((x) => x !== u && !isFnNode(skipOuter(x)))].map((x) => (ts.isSpreadElement(x) ? x.expression : x));
-    });
-  }
-  private isDoc(t: ts.Type): boolean {
-    return !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) && !!t.getProperty("_id") && !!t.getProperty("_creationTime");
   }
 }
 
