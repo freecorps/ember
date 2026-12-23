@@ -25,6 +25,8 @@ const DOMAIN = "app.example";
 const N = 4;
 /** Where the verifies wait (a barrier between two racers), when a test sets it. */
 let gate: (() => Promise<void>) | undefined;
+/** The same past the lookups of a wallet that nobody has: before anything of its new user is written. */
+let missed: (() => Promise<void>) | undefined;
 
 const config = (anonymous = true) => {
   const base = pluginsConfig();
@@ -39,6 +41,11 @@ const config = (anonymous = true) => {
         verifyMessage: async (a) => {
           await gate?.();
           return Wallet.verify(a);
+        },
+        // (What siwe itself writes without one: siwe asks it between its lookups and the new user.)
+        ensLookup: async ({ walletAddress }) => {
+          await missed?.();
+          return { name: walletAddress, avatar: "" };
         },
       }),
     ],
@@ -244,15 +251,20 @@ describe("#406 (D-100): siwe at N > 1", () => {
     const race = async (n: 1 | 4, anonymous: boolean) => {
       const wallet = new Wallet(`0x${(anonymous ? "d4" : "e5").repeat(20)}`);
       const w = await world(n, { anonymous });
-      // Both verifies wait for each other past the signature: each one's lookups miss, neither has committed.
-      let arrived = 0;
-      let open!: () => void;
-      const both = new Promise<void>((r) => (open = r));
-      gate = () => (++arrived === 2 && open(), both);
+      const barrier = () => {
+        let arrived = 0;
+        let open!: () => void;
+        const both = new Promise<void>((r) => (open = r));
+        return () => (++arrived === 2 && open(), both);
+      };
+      // Both verifies wait for each other: past their lookups, which both miss, neither having committed. With the
+      // placeholder email at N = 1 past the signature only: there the second's lookup is after the first's commit.
+      if (n === 1 && anonymous) gate = barrier();
+      else missed = barrier();
       try {
         const email = (e: string) => (anonymous ? undefined : e);
         const rs = await Promise.all([w.signIn(0, wallet, 1, email("p@example.com")), w.signIn(n === 1 ? 0 : 2, wallet, 137, email("q@example.com"))]);
-        gate = undefined;
+        gate = missed = undefined;
         const users = () => new Set(w.c.shards.flatMap((s) => s.store.peek(`SELECT DISTINCT "userId" FROM "walletAddress"`).map((r) => String(r.userId))));
         if (n === N) w.c.invariants();
         const out = { statuses: rs.map((r) => r.status).sort(), codes: rs.map((r) => r.code).filter(Boolean), messages: rs.map((r) => r.body?.message).filter((m) => m && rs.some((x) => x.status === 422)), users: users().size };
@@ -266,7 +278,7 @@ describe("#406 (D-100): siwe at N > 1", () => {
         w.c.invariants();
         return out;
       } finally {
-        gate = undefined;
+        gate = missed = undefined;
       }
     };
     const taken = { statuses: [200, 422], codes: ["KEY_ALREADY_EXISTS"], messages: ["This wallet is already taken"], users: 1 };
@@ -275,7 +287,7 @@ describe("#406 (D-100): siwe at N > 1", () => {
     expect(await race(1, true)).toEqual({ statuses: [200, 200], codes: [], messages: [], users: 1 });
     expect(await race(N, true)).toEqual(taken);
     // anonymous: false, each with its own email: N = 1 makes two users of one address (no uniqueness on it, its email
-    // claim's awaits let both lookups miss); N > 1 refuses the second on the wallet's key.
+    // claim's awaits can let both lookups miss, as here); N > 1 refuses the second on the wallet's key.
     expect(await race(1, false)).toEqual({ statuses: [200, 200], codes: [], messages: [], users: 2 });
     expect(await race(N, false)).toEqual(taken);
   });

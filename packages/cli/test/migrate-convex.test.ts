@@ -206,12 +206,17 @@ export async function byOrg({ db }: OrgCtx, orgId: string) {
 }
 export const removeAll = mutation({
   args: { ids: v.array(v.id("nodes")) },
-  async handler(ctx, { ids }) {
+  async handler(ctx, { ids }: { ids: Id<"nodes">[] }) {
     const loads = ids.map((id) => ctx.db.get(id));
     const docs = await Promise.all(loads);
     await Promise.all(ids.map(async (id) => { await ctx.db.delete(id); }));
-    ids.forEach(async (id) => { await ctx.db.patch(id, { gone: true }); });
     return docs.length;
+  },
+});
+export const eachOf = mutation({
+  args: { ids: v.array(v.id("nodes")) },
+  async handler(ctx, { ids }) {
+    ids.forEach(async (id) => { await ctx.db.patch(id, { gone: true }); });
   },
 });
 export const d = query({ args: { id: v.id("nodes") }, handler: (ctx, { id }) => depth(ctx, id) });
@@ -226,10 +231,14 @@ export const later = mutation(async (ctx: MutationCtx) => {
     expect(text).toContain("function depth(ctx: QueryCtx, id: Id<\"nodes\">, n = 0): number {\n  const node = ctx.db.get(id);");
     expect(text).toContain("  return depth(ctx, node.parent, n + 1);");
     expect(text).toContain("export function byOrg({ db }: OrgCtx, orgId: string) {\n  const reader = db;\n  return reader.query");
-    expect(text).toContain("  handler(ctx, { ids }) {\n    const loads = ids.map((id) => ctx.db.get(id));\n    const docs = loads;\n    ids.map((id) => { ctx.db.delete(id); });\n    ids.forEach((id) => { ctx.db.patch(id, { gone: true }); });");
+    expect(text).toContain("  handler(ctx, { ids }: { ids: Id<\"nodes\">[] }) {\n    const loads = ids.map((id) => ctx.db.get(id));\n    const docs = syncValues(loads);\n    syncValues(ids.map((id) => { ctx.db.delete(id); }));\n    return docs.length;");
+    // (Nothing waits for these.)
+    expect(text).toContain("ids.forEach(async (id) => { await ctx.db.patch(id, { gone: true }); });");
     expect(text).toContain("export const later = mutation(async (ctx: MutationCtx) => {\n  const first = await ctx.db"); // untouched: it waits on a timer
-    expect(r.findings.map((f) => f.code)).toEqual(["async-handler"]);
-    expect(r.findings[0]!.message).toContain("new Promise");
+    expect(r.findings.map((f) => f.code).sort()).toEqual(["async-handler", "async-handler", "sync-value", "sync-value"]);
+    const [each, timer] = r.findings.filter((f) => f.code === "async-handler").map((f) => f.message);
+    expect(each).toMatch(/eachOf stays async because it calls `ids\.forEach\(.*`, which waits for none of them.*Write `for \(const x of ids\) await/);
+    expect(timer).toContain("new Promise");
   });
 
   it("ctx.db.system on _scheduled_functions → ctx.scheduler.get/list", () => {
@@ -296,6 +305,25 @@ export const list = query({
     expect(text).toContain(`.paginate({ ...paginationOpts, maximumBytesRead: 4_000_000, maximumRowsRead: 500 })`);
     expect(text).not.toContain("await ctx.db");
     expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  });
+
+  it("a shorthand property that names a mixed helper gets its synchronous copy, and the import goes with the last use", () => {
+    const r = snippet("shorthand", {
+      "names.ts": `import type { ActionCtx, QueryCtx } from "./_generated/server";
+export const titleOf = async (ctx: QueryCtx | ActionCtx) => (await ctx.auth.getUserIdentity())?.subject ?? "none";
+`,
+      "a.ts": `import { query } from "./_generated/server";
+import { titleOf } from "./names";
+export const q = query({ args: {}, handler: async (ctx) => { const used = { titleOf }; return Object.keys(used).join() + (await titleOf(ctx)); } });
+`,
+      "b.ts": `import { action } from "./_generated/server";
+import { titleOf } from "./names";
+export const act = action({ args: {}, handler: async (ctx) => await titleOf(ctx) });
+`,
+    });
+    expect(r.outputs["a.ts"]).toContain('import { titleOfSync } from "./names";');
+    expect(r.outputs["a.ts"]).toContain("const used = { titleOf: titleOfSync }; return Object.keys(used).join() + titleOfSync(ctx);");
+    expect(r.outputs["b.ts"] ?? "await titleOf(ctx)").toContain("await titleOf(ctx)");
   });
 
   it("leaves helpers that do I/O or await unknown promises, and reports them", () => {

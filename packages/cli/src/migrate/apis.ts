@@ -145,3 +145,22 @@ export const QUERY_TERMINALS = new Set(["collect", "first", "unique", "take", "p
 export const IDENTITY_FIELDS = new Set(["subject", "issuer", "exp", "iat", "claims"]);
 
 export const WEEKDAYS: Record<string, number> = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 };
+
+/**
+ * Functions that an official component (or convex-helpers) runs in a query or a mutation of its own, each checked in its
+ * published source: the function or the method it is given to, which argument, and the members to it (`*`: any).
+ * `()` is what `makeMigration(…)` returns.
+ */
+export const COMPONENT_CALLBACKS: ReadonlyArray<{ module: string; call: string; argument: number; members: ReadonlyArray<readonly string[]> }> = [
+  { module: "@convex-dev/migrations", call: "define", argument: 0, members: [["migrateOne"], ["customRange"]] },
+  { module: "convex-helpers/server/migrations", call: "()", argument: 0, members: [["migrateOne"], ["customRange"]] },
+  { module: "@convex-dev/workpool", call: "defineOnComplete", argument: 0, members: [["handler"]] },
+  { module: "@convex-dev/rate-limiter", call: "hookAPI", argument: 1, members: [["key"]] },
+  { module: "@convex-dev/r2", call: "clientApi", argument: 0, members: [["checkUpload"], ["checkReadKey"], ["checkReadBucket"], ["checkDelete"], ["onUpload"], ["onDelete"], ["onSyncMetadata"]] },
+  { module: "@convex-dev/prosemirror-sync", call: "syncApi", argument: 0, members: [["checkRead"], ["checkWrite"], ["onSnapshot"]] },
+  { module: "@convex-dev/resend", call: "defineOnEmailEvent", argument: 0, members: [[]] },
+  { module: "@convex-dev/workos-authkit", call: "events", argument: 0, members: [["*"]] },
+  { module: "@convex-dev/workos-authkit", call: "actions", argument: 0, members: [["*"]] },
+  { module: "@convex-dev/better-auth", call: "createClient", argument: 1, members: [["triggers", "*", "onCreate"], ["triggers", "*", "onUpdate"], ["triggers", "*", "onDelete"]] },
+  { module: "@convex-dev/auth", call: "convexAuth", argument: 0, members: [["callbacks", "createOrUpdateUser"], ["callbacks", "afterUserCreatedOrUpdated"]] },
+];
