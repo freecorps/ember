@@ -251,6 +251,24 @@ ctx.txn.get(touched).add(change.id);
 - **After the mutation** `ctx.txn` throws, as `ctx.db` does. In `emberTest`'s async `t.run`, whose ctx goes on, `ctx.txn.get` throws after the first `await`, and each later write flushes what its own triggers filled. When what ran before that `await` fails, in a flush for example, `t.run` rejects and its ctx ends.
 - **Local runs** (optimistic, offline): `get` works and nothing is flushed, as triggers do not run there either.
 
+### Merged streams (`mergeStreams`, #240)
+
+Several index ranges read as one ordered list, with one cursor:
+
+```ts
+const page = mergeStreams(
+  ["out", "late"].map((state) => ctx.db.query("loans").withIndex("by_reader", (q) => q.eq("reader", id).eq("state", state)).order("desc")),
+  ["dueAt"],                                              // the index is ["reader", "state", "dueAt"]
+).paginate(paginationOpts);
+```
+
+- **API:** `mergeStreams(queries, orderBy)` returns `{ take, collect, first, unique, paginate }`, synchronous as a query's, and runs once as a query does. The queries may be of different tables; the documents are then a union.
+- **Which queries:** `ctx.db.query(...)` with an index range, before its terminal, all in one direction. The fields of each index must end with `orderBy`, and the fields before those must each have an `eq`. `_creationTime` and `_id` break ties, so `orderBy` may be `[]` (by creation). `.filter()` is allowed. Anything else throws `QueryError`, which names the stream by its number, table and index.
+- **A document that two of the queries have** is returned once.
+- **Cursor:** one place in the order, for all the queries: the last document's `orderBy` values, `_creationTime` and `_id`. A document inserted between two pages is on the right side of it, whichever query it belongs to. The same queries and `orderBy` must be given for the next page. It is not a cursor of `paginate` on a query, and neither accepts the other's. `endCursor`, `maximumRowsRead` and `maximumBytesRead` work as in `paginate`, so the clients' paginated hooks work unchanged.
+- **Reactivity:** each range is recorded as read up to the place where the page ends, so a write past it, in any of the queries, re-runs nothing.
+- **Rows read:** for a page of `N` from `k` queries, `N + 1`, what each query read ahead (first `max(8, 2(N + 1) / k)` rows, then never more than the page still lacks, or 8), and what `.filter()` drops.
+
 ## Cross-shard replication (`@freecorps/ember-server` ⇄ `@freecorps/ember-runtime`) — PLAN §22
 
 A single primitive serving L3 (Better Auth in the org shard), L5 (replicated tables), and §5 projections: a **source** (the Durable Object owning the rows) maintains an outbox and delivers changes to N **target shards**, where they become read-only **replica tables**. Current sources: the `Auth` DO (`auth:*`, below) and `global:main` (`.replicated()`, "Replicated tables").

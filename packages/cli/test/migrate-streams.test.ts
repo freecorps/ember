@@ -1,0 +1,124 @@
+// The streams of convex-helpers (`stream`, `mergedStream`, `paginator`) → `ctx.db.query(...)` and `mergeStreams` (#240): each
+// app here is run as it was written, under the real convex-helpers, and converted, in Ember's engine.
+import { seededRandom } from "@freecorps/ember-server";
+import { describe, expect, it } from "vitest";
+import { app, compare, holes, HEAD, type App, type Call } from "./migrate-app.ts";
+
+const SCHEMA = `import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+export default defineSchema({
+  docs: defineTable({ body: v.string() }),
+  audit: defineTable({ by: v.string() }),
+  loans: defineTable({ reader: v.string(), state: v.string(), at: v.number(), n: v.number() })
+    .index("by_reader", ["reader", "state", "at"]).index("by_state", ["state", "at"]).index("by_at", ["at"]),
+  fines: defineTable({ reader: v.string(), at: v.number(), n: v.number() }).index("by_reader", ["reader", "at"]),
+});
+`;
+const STREAMS = `import { mergedStream, stream } from "convex-helpers/server/stream";
+import { paginator } from "convex-helpers/server/pagination";
+import schema from "./schema";
+const STATES = ["out", "late", "back"] as const;
+const READERS = ["ana", "bo", "cy"];
+const fill = async (ctx: MutationCtx) => {
+  for (const d of await ctx.db.query("loans").collect()) await ctx.db.delete(d._id);
+  for (const d of await ctx.db.query("fines").collect()) await ctx.db.delete(d._id);
+  let x = 7;
+  for (let n = 0; n < 40; n++) {
+    x = (x * 31 + 11) % 97;
+    await ctx.db.insert("loans", { reader: READERS[x % 3]!, state: STATES[(x >> 2) % 3]!, at: x % 7, n });
+    if (n % 4 === 0) await ctx.db.insert("fines", { reader: READERS[(x + n) % 3]!, at: x % 5, n: 100 + n });
+  }
+};
+const ns = (docs: Array<{ n: number }>) => docs.map((d) => d.n);
+`;
+/** Every page of a list, read with the cursors it answers. */
+const pages = (list: string, size: number) =>
+  `const out: number[][] = []; let cursor: string | null = null; for (let k = 0; k < 60; k++) { const got: any = await ${list}.paginate({ numItems: ${size}, cursor }); if (got.page.length) out.push(ns(got.page)); if (got.isDone) return out; cursor = got.continueCursor; } return "no end";`;
+const files = { "schema.ts": SCHEMA };
+const run = (fns: Record<string, string>) => `${HEAD}${STREAMS}${Object.entries(fns).map(([name, body]) => `export const ${name} = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => { await fill(ctx); ${body} } });\n`).join("")}`;
+const calls = (fns: object): Call[] => Object.keys(fns).map((fn) => ({ fn, kind: "mutation" }));
+
+/** What the reads answer. (Each function writes its own rows first, in tables the harness does not compare.) */
+const answers = async (a: App, fns: object) => {
+  const out = await compare(a, calls(fns));
+  for (const x of Object.values(out)) delete x.wrote;
+  return out;
+};
+
+describe("ember migrate convex: convex-helpers streams", () => {
+  it("one stream, several merged, held in names, given by helpers, and read in pages", async () => {
+    const loansIn = `STATES.map((s) => stream(ctx.db, schema).query("loans").withIndex("by_reader", (q) => q.eq("reader", "ana").eq("state", s)).order("desc"))`;
+    const fns = {
+      one: `return ns(await stream(ctx.db, schema).query("loans").withIndex("by_state", (q) => q.eq("state", "late").gte("at", 2)).order("desc").collect());`,
+      paged: pages(`paginator(ctx.db, schema).query("loans").withIndex("by_at")`, 7),
+      merged: `return ns(await mergedStream(${loansIn}, ["at"]).collect());`,
+      mergedPages: pages(`mergedStream(${loansIn}, ["at"])`, 4),
+      first: `const m = mergedStream(${loansIn}, ["at"]); const d = await m.first(); return d?.n ?? null;`,
+      some: `return ns(await mergedStream(${loansIn}, ["at"]).take(5));`,
+      loop: `let sum = 0; for await (const d of mergedStream(${loansIn}, ["at"])) sum = sum * 3 % 1009 + d.n; return sum;`,
+      held: `const db = stream(ctx.db, schema); const of = (reader: string) => db.query("loans").withIndex("by_reader", (q) => q.eq("reader", reader)); const list = [of("ana")]; list.push(of("bo")); return ns(await mergedStream(list, ["state", "at"]).collect());`,
+      // Two tables, and an \`eq\` on part of the order.
+      tables: `return ns(await mergedStream<any>([stream(ctx.db, schema).query("loans").withIndex("by_reader", (q) => q.eq("reader", "bo").eq("state", "out")), stream(ctx.db, schema).query("fines").withIndex("by_reader", (q) => q.eq("reader", "bo"))], ["at"]).collect());`,
+      partly: `return ns(await mergedStream(STATES.map((s) => stream(ctx.db, schema).query("loans").withIndex("by_reader", (q) => q.eq("reader", "cy").eq("state", s).eq("at", 3))), ["at"]).collect());`,
+      helped: `return ns(await loansOf(ctx, "cy").take(6));`,
+      none: `return await mergedStream([], ["at"]).first();`,
+    };
+    const source = `${run(fns)}function loansOf(ctx: QueryCtx, reader: string) { return mergedStream(STATES.map((s) => stream(ctx.db, schema).query("loans").withIndex("by_reader", (q) => q.eq("reader", reader).eq("state", s))), ["at"]); }\n`;
+    const a = await app("streams", source, files);
+    const out = await answers(a, fns);
+    // (Both refuse a merge of nothing, each in its words.)
+    expect(out.none!.original[0]).toEqual({ error: "threw: Cannot union empty array of streams" });
+    expect(out.none!.converted[0]).toMatchObject({ error: expect.stringContaining("mergeStreams takes a list of queries") });
+    delete out.none;
+    expect(holes(out)).toEqual({});
+    for (const [fn, x] of Object.entries(out)) expect(x.original[1], fn).toHaveProperty("value");
+    expect(JSON.stringify(out.merged!.original[1]).length).toBeGreaterThan(30);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    // Nothing of convex-helpers is left, nor the schema its streams were given.
+    expect(a.text).not.toMatch(/convex-helpers|from "\.\/schema"|\bstream\(|mergedStream|paginator/);
+    expect(a.r.findings.filter((f) => f.code === "merged-stream").length).toBeGreaterThan(5);
+  }, 60_000);
+
+  it("random merges read as under convex-helpers", async () => {
+    const rnd = seededRandom(Number(process.env.EMBER_BUILDERS_SEED ?? 240));
+    const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(rnd() * xs.length)]!;
+    const fns: Record<string, string> = {};
+    for (let i = 0; i < 60; i++) {
+      const order = pick(["asc", "desc"]);
+      const bound = () => pick(["", "", `.gte("at", ${pick([0, 2, 4])})`, `.lt("at", ${pick([3, 5])})`, `.gt("at", 1).lte("at", 5)`]);
+      const make = [
+        () => `stream(ctx.db, schema).query("loans").withIndex("by_reader", (q) => q.eq("reader", "${pick(["ana", "bo"])}").eq("state", "${pick(["out", "late", "back"])}")${bound()}).order("${order}")`,
+        () => `stream(ctx.db, schema).query("loans").withIndex("by_state", (q) => q.eq("state", "${pick(["out", "late"])}")${bound()}).order("${order}")`,
+        () => `stream(ctx.db, schema).query("fines").withIndex("by_reader", (q) => q.eq("reader", "${pick(["ana", "bo", "cy"])}")${bound()}).order("${order}")`,
+      ];
+      // (One range per list: a document that two ranges have is the one difference, as Ember answers it once.)
+      const ranges = new Map(Array.from({ length: 1 + Math.floor(rnd() * 5) }, () => pick([make[0]!, make[2]!])()).map((x) => [/query\("\w+"\)|"reader", "\w+"|"state", "\w+"/g[Symbol.match](x)!.join(), x]));
+      const merged = `mergedStream<any>([${(rnd() < 0.2 ? [make[1]!()] : [...ranges.values()]).join(", ")}], ["at"])`;
+      fns[`r${i}`] = pick([
+        `return ns(await ${merged}.collect());`,
+        `return ns(await ${merged}.take(${pick([1, 3, 9])}));`,
+        pages(merged, pick([1, 2, 5, 11])),
+        `const m = ${merged}; const d = await m.first(); return d ? d.n : null;`,
+      ]);
+    }
+    const a = await app("random-streams", run(fns), files);
+    const out = await answers(a, fns);
+    expect(Object.fromEntries(Object.entries(holes(out)).map(([f, x]) => [fns[f], x]))).toEqual({});
+    expect(Object.values(out).filter((x) => /\d/.test(JSON.stringify(x.converted[1]))).length).toBeGreaterThan(40);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  }, 120_000);
+
+  it("what Ember's queries do not have, and a stream over another database, are left to port with an item", async () => {
+    const fns = {
+      distinct: `return ns(await stream(ctx.db, schema).query("loans").withIndex("by_reader").distinct(["reader"]).collect());`,
+      filtered: `return ns(await mergedStream([stream(ctx.db, schema).query("loans").withIndex("by_at")], ["at"]).filterWith(async (d) => d.n > 3).take(2));`,
+      mapped: `const q = stream(ctx.db, schema).query("loans").withIndex("by_at"); return await q.map(async (d) => d.n).collect();`,
+      other: `return ns(await stream(secured(ctx) as any, schema).query("loans").withIndex("by_at").collect());`,
+    };
+    const { r } = await app("left-streams", run(fns), files);
+    const items = r.findings.filter((f) => f.severity === "manual" && f.code === "convex-helpers").map((f) => f.message);
+    for (const name of ["distinct", "filterWith", "map"]) expect(items.filter((m) => m.includes(`\`.${name}()\``)), name).toHaveLength(1);
+    expect(items.filter((m) => m.includes("convex-helpers `stream`"))).toHaveLength(1);
+    expect(r.outputs["b.ts"]).toContain("stream(secured(ctx) as any, schema)");
+  }, 60_000);
+});

@@ -673,8 +673,8 @@ export class Analysis {
       const p = this.ctxPath(e.expression);
       return p ? this.member(p, e.name.text, e) : undefined;
     }
-    // `triggers.wrapDB(ctx)` becomes `ctx`: Ember fires triggers on every write.
-    return ts.isCallExpression(e) && this.isWrapDB(e) ? this.ctxPath(e.arguments[0]!) : undefined;
+    // `triggers.wrapDB(ctx)` becomes `ctx`: Ember fires triggers on every write. `stream(ctx.db, schema)` becomes `ctx.db`.
+    return ts.isCallExpression(e) && (this.isWrapDB(e) || this.isStreamDb(e)) ? this.ctxPath(e.arguments[0]!) : undefined;
   }
   /** The `Triggers` of convex-helpers a name holds. */
   triggersOf(e: ts.Expression): ts.VariableDeclaration | undefined {
@@ -690,6 +690,20 @@ export class Analysis {
     if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "wrapDB" || n.arguments.length !== 1 || ts.isSpreadElement(n.arguments[0]!)) return false;
     const d = this.triggersOf(callee.expression);
     return !!d && this.registrationsMove(d);
+  }
+  /** `stream(ctx.db, schema)` of convex-helpers (`paginator` is the same function): Ember's own queries do what its do. */
+  isStreamDb(n: ts.CallExpression): boolean {
+    if (n.arguments.length !== 2 || !(this.isStreamCall(n, "stream", "stream") || this.isStreamCall(n, "paginator", "pagination"))) return false;
+    const path = this.ctxPath(n.arguments[0]!);
+    return path?.length === 2 && path[1] === "db";
+  }
+  /** `mergedStream(streams, orderBy)` of convex-helpers: Ember's `mergeStreams`. */
+  isMerged(n: ts.CallExpression): boolean {
+    return n.arguments.length === 2 && this.isStreamCall(n, "mergedStream", "stream");
+  }
+  private isStreamCall(n: ts.CallExpression, name: string, module: string): boolean {
+    const r = n.arguments.some(ts.isSpreadElement) ? undefined : this.importOf(n.expression);
+    return r?.name === name && r.module.replace(/\.js$/, "") === `convex-helpers/server/${module}`;
   }
   private readonly moving = new Map<ts.VariableDeclaration, boolean>();
   /** Whether a `Triggers` is only wrapped with, and registered on at the top level of a module, with functions written there. */
@@ -713,7 +727,7 @@ export class Analysis {
   /** Segments of a call chain on a ctx path: `ctx.db.query("t").withIndex(...).collect()` → ctx, db, query, withIndex, collect. */
   chain(e: ts.Expression): string[] | undefined {
     e = skipOuter(e);
-    if (ts.isCallExpression(e)) return this.isWrapDB(e) ? this.ctxPath(e) : this.chain(e.expression);
+    if (ts.isCallExpression(e)) return this.isWrapDB(e) || this.isStreamDb(e) ? this.ctxPath(e) : this.chain(e.expression);
     if (ts.isPropertyAccessExpression(e)) {
       const s = this.chain(e.expression);
       return s ? this.member(s, e.name.text, e) : undefined;
@@ -1647,6 +1661,7 @@ export class Analysis {
       return !!values && values.length > 0 && values.every((v) => this.isQueryValue(v, seen));
     }
     if (ts.isCallExpression(b)) {
+      if (this.isMerged(b)) return true;
       const f = this.functionOf(b.expression);
       if (!f || !this.candidates.has(f) || !this.sync.has(f)) return false;
       if (seen.has(f)) return true;

@@ -116,6 +116,7 @@ export * from "./dashboard.ts";
 export * from "./http.ts";
 export { MAX_HTTP_BODY_BYTES, readLimited, readLimitedText } from "./body.ts";
 export { createMatchIndex, IntervalSet, type MatchIndex, type MatchResult } from "./matchIndex.ts";
+export { mergeStreams, type MergedStream } from "./merge.ts";
 export * from "./query.ts";
 export {
   aggregateKind,

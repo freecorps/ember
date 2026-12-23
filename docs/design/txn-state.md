@@ -1,6 +1,6 @@
 # Transaction state, converted builders and merged streams (#240)
 
-Status: **accepted**, with the answers in §5. A1, A2 and B are implemented; C is not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
+Status: **accepted**, with the answers in §5. All of it is implemented. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
 (`c556b7ab`) or read in convex-helpers' source.
 
 Many Convex apps build their own `mutation` with convex-helpers: `customMutation` for the permission check, `Triggers.wrapDB` for
@@ -337,8 +337,9 @@ const page = mergeStreams([
 ], ["createdAt"]).paginate(paginationOpts);
 ```
 
-- **Streams.** Each is an index range with an equality prefix and all in one direction. After the prefix, the index fields must be exactly
-  `orderBy`, else `QueryError` names the stream. `_creationTime` and `_id` break ties, so the order is total. `.filter()` is kept.
+- **Streams.** Each is an index range, and all go in one direction. The fields of its index must end with `orderBy`, and each one before
+  those must have an `eq`, else `QueryError` names the stream. An `eq` on a part of `orderBy` is allowed too, as in convex-helpers.
+  `_creationTime` and `_id` break ties, so the order is total. `.filter()` is kept.
 - **Cursor.** One position for all streams: the encoded index key of the page's last row, from `orderBy` on (`orderBy` values,
   `_creationTime`, `_id`), with its own tag so that no other query accepts it. The key encoding already preserves order, so each stream
   resumes at its own prefix plus those bytes. Nothing per stream is stored, and a row inserted between two pages is on the right side
@@ -349,8 +350,9 @@ const page = mergeStreams([
 - **Rows read.** At most `N + 1 + k·b` for a page of `N` from `k` streams read in batches of `b`, plus what `.filter()` drops. The first batch
   is about `max(8, 2(N+1)/k)`, at most `N + 1`. For 3 streams and a page of 50: 153 rows at most.
 - **A document in two streams** is returned once. convex-helpers returns it twice; the item says so.
-- **Codemod.** `stream(ctx.db, schema)` becomes `ctx.db`, and `mergedStream(streams, order)` becomes `mergeStreams`. `filterWith`, `map`,
-  `flatMap` and `distinct` stay manual.
+- **Codemod.** `stream(ctx.db, schema)` (and `paginator`, the same function) becomes `ctx.db`, and `mergedStream(streams, order)` becomes
+  `mergeStreams`. `for await` over either reads `.collect()`. `filterWith`, `map`, `flatMap` and `distinct` stay manual, each with an item
+  where it is called; so does a `stream` over a database that is not `ctx.db`.
 
 Acceptance: 3 ranges paginated under random concurrent inserts and deletes against an oracle, with no gap and no duplicate; the same
 under pinned `endCursor`; one reactive test over a WebSocket; the rows-read bound asserted from the usage counters.

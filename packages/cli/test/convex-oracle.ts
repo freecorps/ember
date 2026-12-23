@@ -97,9 +97,10 @@ export async function oracle(dir: string): Promise<Oracle> {
       };
       const q = {
         withIndex(name: string, range?: (q: unknown) => unknown) {
-          const index = schema.tables[table]![" indexes"]().find((x) => x.indexDescriptor === name);
+          const index = name === "by_creation_time" ? { fields: [] } : schema.tables[table]![" indexes"]().find((x) => x.indexDescriptor === name);
           if (!index) throw new Error(`no index ${table}.${name}`);
-          fields = index.fields;
+          // (Every index ends with these two, and a page of a stream starts from them.)
+          fields = [...index.fields, "_creationTime", "_id"];
           if (range) isIn = inRange(fields, range);
           return q;
         },
@@ -122,7 +123,7 @@ export async function oracle(dir: string): Promise<Oracle> {
     async insert(table: string, doc: object) {
       await later();
       const _id = `${table}|${++next}`;
-      (tables[table] ??= []).push({ ...doc, _id });
+      (tables[table] ??= []).push({ ...doc, _creationTime: next, _id });
       return _id;
     },
     async patch(a: string, b: string | object, c?: object) {

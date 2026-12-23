@@ -160,7 +160,7 @@ flowchart LR
 | Package | Description |
 |---|---|
 | [`@freecorps/ember-cli`](packages/cli) | `ember` CLI: `init`, `dev` (`--remote`, `--dashboard`), `codegen`, `types`, `openapi`, `mcp`, `deploy`, `env`, `logs`, `domains`, `metrics`, `restore`, `export`, `import`, `migrate`, `e2ee`, `dashboard` |
-| [`@freecorps/ember-server`](packages/server) | `defineSchema`, `defineTable`, `defineShard`, `defineComponent`, `defineTriggers`, `defineTxnState`, `query`/`mutation`/`action` builders, SQL compiler, schema planner |
+| [`@freecorps/ember-server`](packages/server) | `defineSchema`, `defineTable`, `defineShard`, `defineComponent`, `defineTriggers`, `defineTxnState`, `mergeStreams`, `query`/`mutation`/`action` builders, SQL compiler, schema planner |
 | [`@freecorps/ember-runtime`](packages/runtime) | Worker + Durable Objects (`Shard`, `Auth`, `System`): transactions, group commit, WebSocket protocol, scheduler, files, cross-shard replication |
 | [`@freecorps/ember-values`](packages/values) | `v.*` validators, `Shape`, JSON Schema, order-preserving index key encoding |
 | [`@freecorps/ember-auth`](packages/auth) | First-party Better Auth running in a dedicated `Auth` Durable Object, with org/member replication to shards |

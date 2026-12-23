@@ -7,8 +7,6 @@
 // read records the key range it actually covered: when it stopped early, only up to the last row examined.
 
 import {
-  bytesToBase64,
-  base64ToBytes,
   compareBytes,
   encodeKey,
   keySuccessor,
@@ -23,6 +21,7 @@ import { readBytes, type Usage } from "./limits.ts";
 import { andAll, filterBuilder, passes, toExpr } from "./filter.ts";
 import type { IndexKind } from "./indexKinds.ts";
 import { decodeValues, keyColumn, type Layout } from "./layout.ts";
+import { checkPage, decodeCursor, encodeCursor, pageBudget, type PageBudget } from "./page.ts";
 import type { PushedFilter } from "./pushdown.ts";
 import type { TableInfo, TableManifest } from "./schema.ts";
 import type { Doc, FilterExpr, IndexSpec, ReadSet } from "./types.ts";
@@ -197,20 +196,9 @@ export const newQueryProfile = (): QueryProfile => ({ scanned: 0, filteredOut: 0
 
 export const END_CURSOR = "e";
 const EMPTY = new Uint8Array(0);
-const encodeCursor = (key: Uint8Array) => "k" + bytesToBase64(key, true);
-function decodeCursor(c: string): Uint8Array {
-  if (typeof c !== "string" || c[0] !== "k") throw new EmberError("InvalidCursor", "Invalid pagination cursor");
-  try {
-    return base64ToBytes(c.slice(1));
-  } catch {
-    throw new EmberError("InvalidCursor", "Invalid pagination cursor");
-  }
-}
 export const asBytes = (x: unknown): Uint8Array =>
   x instanceof Uint8Array ? x : x instanceof ArrayBuffer ? new Uint8Array(x) : (() => { throw new Error("Index key column is not a BLOB"); })();
 /** Rows of the `n`th batch of a filtered scan wanting `want` matches: 2×want (8..128), then 32, then 128. */
-/** What a page may still read (`paginate`): bytes of the documents it keeps, index entries it examines. */
-type PageBudget = { bytes: number; rows: number };
 const filterBatch = (want: number, n: number): number => {
   const first = Math.min(128, Math.max(want * 2, 8));
   return n === 0 ? first : n === 1 ? Math.max(first, 32) : 128;
@@ -253,6 +241,18 @@ function rangeOp(self: unknown, op: RangeOp["op"], field: string, value: unknown
   if (!b) throw new EmberError("QueryError", `withIndex(): ${op}() called outside the index range callback`);
   b.ops.push({ op, field, value });
   return b;
+}
+
+/** One query as `mergeStreams` reads it: `prefix` is the part of its keys before what orders the merge. */
+export interface QueryStream {
+  env: QueryEnv;
+  t: TableRuntime;
+  index: string;
+  prefix: Uint8Array;
+  lo: Uint8Array;
+  hi: Uint8Array;
+  asc: boolean;
+  filter: FilterExpr | undefined;
 }
 
 export class QueryImpl {
@@ -313,6 +313,11 @@ export class QueryImpl {
     }
     QueryImpl.classes.set(kinds, C);
     return C;
+  }
+
+  /** `loans.by_reader`, for a message. */
+  get name(): string {
+    return `${this.t.name}.${this.index}`;
   }
 
   fullTableScan(): this {
@@ -399,11 +404,7 @@ export class QueryImpl {
   }
 
   paginate(opts: PaginationOptions): PaginationResult<Doc> {
-    if (!opts || !Number.isInteger(opts.numItems) || opts.numItems < 0) throw new EmberError("QueryError", "paginate() needs numItems >= 0");
-    for (const k of ["maximumRowsRead", "maximumBytesRead"] as const) {
-      const x = opts[k];
-      if (x !== undefined && !(typeof x === "number" && x > 0)) throw new EmberError("QueryError", `paginate() needs ${k} > 0`);
-    }
+    checkPage(opts);
     if (this.plugin) {
       // Plugin results are bounded (e.g. 1024 for search): one page, done.
       const { docs } = this.run(opts.numItems);
@@ -418,7 +419,7 @@ export class QueryImpl {
     // What the page may read: `maximumBytesRead`/`maximumRowsRead` and what the transaction's `bytesRead` has left. A
     // page that reaches it ends early, `continueCursor` where it stopped: a page with an `endCursor` (a pinned reactive
     // page) then returns a cursor that is not its end, and the client goes on from there (paginate.ts).
-    const budget = this.pageBudget(opts);
+    const budget = pageBudget(this.env.usage, opts);
     if (opts.endCursor) {
       const { docs, cut } = this.run(Infinity, after, end, budget);
       if (cut) return { page: docs, isDone: false, continueCursor: encodeCursor(cut) };
@@ -433,12 +434,19 @@ export class QueryImpl {
     return { page: docs, isDone: true, continueCursor: END_CURSOR };
   }
 
-  /** `paginate`'s budget; undefined when nothing bounds it (offline without the options). */
-  private pageBudget(opts: PaginationOptions): PageBudget | undefined {
-    const u = this.env.usage;
-    const bytes = Math.min(opts.maximumBytesRead ?? Infinity, u ? u.limits.bytesRead - u.bytesRead : Infinity);
-    const rows = opts.maximumRowsRead ?? Infinity;
-    return bytes === Infinity && rows === Infinity ? undefined : { bytes, rows };
+  /**
+   * What `mergeStreams` reads of it (merge.ts): its index range, run by the merge instead of here. `fields`: what orders
+   * it, when that is not `orderBy`.
+   */
+  stream(orderBy: readonly string[]): QueryStream | { fields: string[] } {
+    this.consume();
+    if (this.plugin) throw new EmberError("QueryError", `mergeStreams: ${this.t.name}.${this.plugin.name} is a ${this.plugin.kind.kind} index, whose results have an order of their own`);
+    const { env, t, index, eqs } = this;
+    const fields = indexFields(t.manifest, index) ?? [];
+    // (An `eq` may be on one of `orderBy` too: that part of the order is one value.)
+    const at = fields.length - orderBy.length;
+    if (at < 0 || at > eqs.length || orderBy.some((f, i) => fields[at + i] !== f)) return { fields: fields.slice(eqs.length) };
+    return { env, t, index, prefix: rangeFor(eqs.slice(0, at)).lo, ...rangeFor(eqs, this.lower, this.upper), asc: this.direction === "asc", filter: andAll(this.filters) };
   }
 
   private consume() {
