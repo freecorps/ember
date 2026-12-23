@@ -13,7 +13,7 @@
 // no case of its own in `ownOf`, is `ALL`. So is each form that runs code without a call, where that code is not found by
 // the name it has in the app (`Written`): an accessor, a `toJSON`, an iterator, a method that another class or object has too.
 import ts from "typescript";
-import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, promiseStatic, skipOuter, writeOf, paramsOf } from "./analyze.ts";
+import { type Analysis, type FnNode, isAsync, isFnNode, LOGICAL, outerOf, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { QUERY_TERMINALS } from "./apis.ts";
 
 const ALL = "*";
@@ -1131,7 +1131,7 @@ export class Database {
       if (all_) for (const g of all_) run(g, x); // (`ids.map(load)`, `rows.filter(R.isOpen)`)
       else if (f) all();
     }
-    if (ts.isCallExpression(x) && promiseStatic(x)) this.list(x.arguments[0], own);
+    if (ts.isCallExpression(x) && this.a.promiseStatic(x)) this.list(x.arguments[0], own);
     if (ts.isCallExpression(x) && a.asyncMapOf(x)) return this.over(x.arguments[0]!, own, all); // (it calls what it is given)
     if (isFnNode(callee) || a.importOf(callee)?.module === "convex/values") return; // (walked; `new ConvexError(...)`)
     const fs = ts.isCallExpression(x) ? this.targets(callee) : undefined;
@@ -1259,7 +1259,7 @@ export class Database {
         const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
         // (What the language makes of it has the same parts.)
         if (this.isLibrary(this.a.checker.getResolvedSignature(p)?.declaration) && (ts.isNewExpression(p) || isPure(name))) return flow(p);
-        if (promiseStatic(p) || this.a.ctxPath(callee) || this.isRange(callee) || this.a.importOf(callee)?.module === "convex/values") return;
+        if (this.a.promiseStatic(p) || this.a.ctxPath(callee) || this.isRange(callee) || this.a.importOf(callee)?.module === "convex/values") return;
         return void (all.open = true);
       }
       if (ts.isBinaryExpression(p)) {

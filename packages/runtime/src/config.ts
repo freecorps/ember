@@ -178,6 +178,19 @@ export interface EmberAuthHook {
     };
   };
   /**
+   * Session events (#235, docs/design/auth-commands.md §9), where the app subscribes to them (`ember.replicate.events`):
+   * what an app shard asks of the Auth objects, `shards` of them. `resync` and `audit` are answered through the queue
+   * (`Shard.authSessionEvents`): the first for each user named, the second, after a restore of the app shard, a page of
+   * the users it was sent an event of above `mark` (every one when `epoch` is not the Auth object's). `targets`: the app
+   * shards a user's events were sent to. Absent: no table, no read, and a delivery is refused.
+   */
+  sessionEvents?: {
+    shards: number;
+    resync(env: EmberEnv, source: number, target: string, users: Array<{ userId: string; reason: "gap" | "restore" }>): Promise<void>;
+    audit(env: EmberEnv, source: number, target: string, mark: number, cursor: AuditCursor | undefined, epoch: string | null): Promise<AuditPage>;
+    targets(env: EmberEnv, userId: string): Promise<string[]>;
+  };
+  /**
    * Auth commands (#235, docs/design/auth-commands.md §4.3): the Shard alarm's sender. `apply` sends one pair's batch
    * to Auth shard `target` (its `applyCommands`, through `authStub`: counted under the `authCommands` allowlist entry)
    * with the shard's own name as `source`, and answers one result per command, in order, up to the first `retry`.

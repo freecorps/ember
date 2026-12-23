@@ -144,7 +144,7 @@ export function syncRun<R>(kind: string, fn: string, run: () => R): R {
 }
 
 /** The members of an action's `ctx` whose functions it calls, besides its own functions. */
-const PARTS = ["auth", "storage", "scheduler", "shards"] as const;
+const PARTS = ["auth", "storage", "scheduler", "shards", "tokens"] as const;
 /** Those read when they are used: Better Auth's models, what the host may only have as a Proxy. */
 const OPEN = ["authAdmin", "browser", "images"] as const;
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;

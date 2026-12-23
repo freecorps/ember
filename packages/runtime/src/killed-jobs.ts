@@ -18,7 +18,7 @@ export const jobKillTest: {
 } = {};
 export const JOB_TEST_FLAG = DUE_TEST_FLAG;
 
-/** `record`: it found a marker, and runs no mutation job. `suspect`: one suspect and nothing else. */
+/** `record`: it found a marker (a job's, or an inbox entry's), and runs no job and no subscriber. `suspect`: one suspect and nothing else. */
 export type JobTurn = "normal" | "record" | "suspect";
 
 /** The error of a job whose turn was killed while it ran. The platform does not say what killed it. */
@@ -47,12 +47,54 @@ interface Stored {
 
 /** One row of the shard's meta table, absent while there is no sign of a kill. */
 const META = "jobs_inflight";
+interface KillHost {
+  getMeta(k: string): string | null;
+  setMeta(k: string, v: string): void;
+  deleteMeta(k: string): void;
+  inTransaction(): boolean;
+}
+
+/** An entry of an auth inbox (profile sync's or session events') whose subscriber is about to run: its row's own key. */
+export interface SubscriberMark {
+  lane: "profile" | "session";
+  userId: string;
+  source: number;
+  key: string;
+}
+/** The error of an inbox entry whose subscriber was running when the shard stopped (#235). */
+export const SUBSCRIBER_KILLED = { code: "SubscriberKilled", message: "the shard stopped while this subscriber was running (its CPU or memory limit, or a restart)" };
+export const subscriberKilled = (error: string | null): boolean => error?.startsWith(`${SUBSCRIBER_KILLED.code}:`) ?? false;
+
+/**
+ * The same for the auth inboxes' subscribers: one entry, since they run one by one once there is a sign of a kill. An entry
+ * never fails for good, so its kill is always counted: a deploy in its place costs it one backoff.
+ */
+export class SubscriberKills {
+  private static readonly META = "auth_inflight";
+  private none = false;
+
+  constructor(private readonly host: KillHost) {}
+
+  read(): SubscriberMark | null {
+    if (this.none) return null;
+    const v = this.host.getMeta(SubscriberKills.META);
+    this.none = v === null && !this.host.inTransaction();
+    return v === null ? null : (JSON.parse(v) as SubscriberMark);
+  }
+  mark(m: SubscriberMark): void {
+    this.none = false;
+    this.host.setMeta(SubscriberKills.META, JSON.stringify(m));
+  }
+  clear(): void {
+    this.host.deleteMeta(SubscriberKills.META);
+  }
+}
 
 export class JobKills {
   /** A read outside a transaction found no row, and none was written since: what one reads inside may be undone. */
   private none = false;
 
-  constructor(private readonly host: { getMeta(k: string): string | null; setMeta(k: string, v: string): void; deleteMeta(k: string): void; inTransaction(): boolean }) {}
+  constructor(private readonly host: KillHost) {}
 
   read(): Stored | null {
     if (this.none) return null;

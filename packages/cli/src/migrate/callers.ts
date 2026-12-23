@@ -12,7 +12,7 @@
 // has. References: references.ts.
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, COMPONENT_CALLBACKS, CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
 import { Records, type End } from "./records.ts";
 import { isInNamespace, isTest, textOf, type References } from "./references.ts";
@@ -28,6 +28,8 @@ export class Callers {
   private readonly guarded: ReadonlySet<FnNode>;
   /** The functions a query or a mutation is registered with, and the calls that do. (An action builder's own: `guarded`.) */
   private readonly registered = new Map<FnNode, Set<ts.Node>>();
+  /** Those that are the function of a customization of convex-helpers. */
+  private readonly inputs = new Set<FnNode>();
   /** The uses of each function, class or object of the app. */
   readonly references: References;
   /** Where each function is called. */
@@ -44,29 +46,31 @@ export class Callers {
     this.a = a;
     this.guarded = guarded;
     this.references = a.references;
-    const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(sf));
-    for (const sf of app) this.register(sf, guarded);
+    const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(a.program, sf));
+    a.each(app, (sf) => sf, (sf) => this.register(sf, guarded));
     for (const [fn, call] of a.auth?.triggerCalls ?? []) this.registered.set(fn, new Set([call]));
-    this.records = new Records(a, this.references, (call, i, path) => this.runs(call, i, path));
+    // (What an `input` returns as `onSuccess` runs where it does.)
+    const isHook = (fn: FnNode, at: ts.Node, path: readonly unknown[]) => path.length === 1 && path[0] === "onSuccess" && this.inputs.has(fn) && this.registers(at, fn);
+    this.records = new Records(a, this.references, (call, i, path) => this.runs(call, i, path), isHook);
     const visit = (n: ts.Node): void => {
       if (isFnNode(n)) this.units.add(this.unitOf(n) ?? n);
       else if (ts.isClassLike(n)) this.units.add(n);
       ts.forEachChild(n, visit);
     };
-    for (const sf of app) visit(sf);
+    a.each(app, (sf) => sf, visit);
     // Greatest fixed point: all are known until a reference says otherwise.
     for (let before = -1; before !== this.unknown.size; ) {
       before = this.unknown.size;
-      for (const u of this.units) {
+      a.each(this.units, (u) => u, (u) => {
         const at = this.unknown.has(u) ? undefined : this.blame(u);
         if (at) this.unknown.set(u, at);
-      }
+      });
     }
   }
 
   /** What may call `fn` besides queries and mutations: the reference (or `fn`, when its callers cannot be seen). */
   unseen(fn: FnNode): ts.Node | undefined {
-    if (isTest(fn.getSourceFile())) return undefined;
+    if (isTest(this.a.program, fn.getSourceFile())) return undefined;
     const u = this.unitOf(fn) ?? fn;
     return this.units.has(u) ? this.unknown.get(u)?.at : fn;
   }
@@ -125,28 +129,35 @@ export class Callers {
    * The kind of a builder, when it is certain: Convex's own, one of convex-helpers made from one, a `const` that is one,
    * or a function of the app that only returns such. (`let`, a conditional or a table may hold an action's.)
    */
-  private kindOf(e: ts.Expression, depth = 0): BuilderKind | undefined {
-    if (depth > 8) return undefined;
+  private kindOf(e: ts.Expression): BuilderKind | undefined {
+    if (!this.kinds.has(e)) {
+      this.kinds.set(e, undefined);
+      this.kinds.set(e, this.readKind(e));
+    }
+    return this.kinds.get(e);
+  }
+  private readonly kinds = new Map<ts.Expression, BuilderKind | undefined>();
+  private readKind(e: ts.Expression): BuilderKind | undefined {
     const x = skipOuter(e);
     const r = this.a.exportOf(x);
     if (r && isServer(r.module)) return Object.hasOwn(BUILDERS, r.name) ? BUILDERS[r.name] : undefined;
     if (ts.isCallExpression(x)) {
       const callee = skipOuter(x.expression);
       const h = this.a.importOf(callee);
-      if (h && CUSTOM_BUILDERS.has(h.name) && !h.module.startsWith(".")) return x.arguments[0] && this.kindOf(x.arguments[0], depth + 1);
+      if (h && CUSTOM_BUILDERS.has(h.name) && !h.module.startsWith(".")) return x.arguments[0] && this.kindOf(x.arguments[0]);
       // (An app that was converted: `query.use(...)`.)
-      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") return this.kindOf(callee.expression, depth + 1);
+      if (ts.isPropertyAccessExpression(callee) && callee.name.text === "use") return this.kindOf(callee.expression);
       const wrapped = this.a.wrapped.baseOf(x, (y) => this.a.builderKind(y));
-      if (wrapped) return this.kindOf(wrapped.base, depth + 1);
+      if (wrapped) return this.kindOf(wrapped.base);
       const f = this.a.functionOf(callee);
-      const kinds = f ? this.a.returnsOf(f).map((y) => y && this.kindOf(y, depth + 1)) : [];
+      const kinds = f ? this.a.returnsOf(f).map((y) => y && this.kindOf(y)) : [];
       return kinds.length && kinds.every((k) => k && k === kinds[0]) ? kinds[0]! : undefined;
     }
     // (In the app's own wrapper: an action's, when one of those it is given is.)
-    const given = this.a.wrapped.given(e)?.map((y) => this.kindOf(y, depth + 1));
+    const given = this.a.wrapped.given(e)?.map((y) => this.kindOf(y));
     if (given?.length) return given.every((k) => k) ? (given.find((k) => k === "action") ?? given[0]) : undefined;
     const init = ts.isIdentifier(x) ? this.a.constInit(x) : undefined;
-    return init && this.kindOf(init, depth + 1);
+    return init && this.kindOf(init);
   }
   /** Whether a call makes a builder itself: convex-helpers' own, or `.use()`. */
   private isMade(n: ts.CallExpression): boolean {
@@ -166,8 +177,10 @@ export class Callers {
         else if (own && this.isMade(n)) {
           // `customQuery(query, …)`, `query.use(…)` (not a factory of the app: what it does with an argument is its own)
           const mw = n.arguments.at(-1);
-          const fn = mw && (this.a.middlewareOf(mw) ?? this.a.functionOf(mw) ?? this.a.handlerOf(n));
+          const input = mw && this.a.middlewareOf(mw);
+          const fn = input ?? (mw && (this.a.functionOf(mw) ?? this.a.handlerOf(n)));
           if (fn && (own !== "action" || guarded.has(fn))) add(fn, n);
+          if (input) this.inputs.add(input);
         } else {
           if (this.registersTrigger(n)) add(n.arguments[1] && this.a.functionOf(n.arguments[1]), n);
           // (Ember's own, in an app that was converted: `defineTriggers({ … })`.)
@@ -189,11 +202,7 @@ export class Callers {
   /** `triggers.register(table, fn)` of convex-helpers, wherever it is written: `fn` runs in the mutation that writes. */
   private registersTrigger(call: ts.CallExpression): boolean {
     const callee = skipOuter(call.expression);
-    const on = ts.isPropertyAccessExpression(callee) && callee.name.text === "register" ? skipOuter(callee.expression) : undefined;
-    const init = on && ts.isIdentifier(on) ? this.a.constInit(on) : undefined;
-    const made = init && skipOuter(init);
-    const of = made && ts.isNewExpression(made) ? this.a.exportOf(made.expression) : undefined;
-    return of?.name === "Triggers" && of.module === "convex-helpers/server/triggers";
+    return ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && !!this.a.registryOf(callee.expression);
   }
   /** Whether what is at `path` in an argument is a function that `call` runs in a query or a mutation. */
   private runs(call: ts.CallExpression, i: number, path: readonly unknown[]): boolean {
@@ -236,8 +245,11 @@ export class Callers {
       for (const m of u.members) {
         const f = isFnNode(m) ? m : ts.isPropertyDeclaration(m) && m.initializer ? skipOuter(m.initializer) : undefined;
         if (!f || !isFnNode(f)) continue;
-        // (`rows.filter(this.isActive)` in the class above it: another of its name goes there. That tells of a ctx it is given.)
-        const at = m.name && textOf(m.name) === undefined ? m : this.references.of(m).find((r) => !this.isCall(r) && (this.references.names(r, m) || this.takesCtx(f)));
+        // (One that has no ctx, of a parameter or of the object, only reads data: who calls it by another class says nothing.
+        // `rows.filter(this.isActive)` in the class above it: another of its name goes there.)
+        const has = this.takesCtx(f) || this.hasCtx(f);
+        const uses = [...this.references.of(m).filter((r) => has || this.references.names(r, m)), ...(has ? this.references.ofKin(m) : [])];
+        const at = m.name && textOf(m.name) === undefined ? m : uses.find((r) => !this.isCall(r));
         if (at) return lost(at);
       }
       return undefined;
@@ -267,6 +279,33 @@ export class Callers {
         return ts.isCallExpression(x.parent) ? x.parent.arguments[0] === x : ts.isPropertyAccessExpression(x.parent) ? on.has(x.parent.name.text) : ts.isSpreadAssignment(x.parent) || ts.isVariableDeclaration(x.parent);
       });
     });
+  }
+  /** Whether a method may have a ctx: a parameter is one or holds one (`{ ctx, id }`), or the object does (`this.ctx`, `this.db`). */
+  private hasCtx(fn: FnNode, seen = new Set<FnNode>()): boolean {
+    if (seen.has(fn)) return false;
+    seen.add(fn);
+    const { checker } = this.a;
+    /** `depth`: how far inside it is looked for. */
+    const isCtx = (t: ts.Type, at: ts.Node, depth: number): boolean => {
+      if (t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) return true;
+      if (t.isUnionOrIntersection()) return t.types.some((x) => isCtx(x, at, depth));
+      if (!(t.flags & ts.TypeFlags.Object)) return false;
+      if (checker.isArrayType(t) || checker.isTupleType(t)) return checker.getTypeArguments(t as ts.TypeReference).some((x) => isCtx(x, at, depth));
+      return ["auth", "db", "runQuery"].some((k) => t.getProperty(k)) || (depth > 0 && t.getProperties().some((p) => isCtx(checker.getTypeOfSymbolAtLocation(p, at), at, depth - 1)));
+    };
+    const uses = (n: ts.Node): boolean => {
+      if (n.kind !== ts.SyntaxKind.ThisKeyword) return !!ts.forEachChild(n, (x) => uses(x) || undefined);
+      const m = outerOf(n).parent;
+      // (The object itself, given to something.)
+      if (!ts.isPropertyAccessExpression(m)) return true;
+      const called = ts.isCallExpression(outerOf(m).parent) && (outerOf(m).parent as ts.CallExpression).expression === outerOf(m);
+      const own = called ? this.a.functionOf(m) : undefined;
+      if (own) return this.hasCtx(own, seen);
+      // (Not told which: it may hold one. A method with no body here has it in the classes under it.)
+      if (called && this.a.mayBeOwn(m) && !(ts.isMethodDeclaration(this.a.declOf(m.name)!) && !this.a.fnOfDecl(this.a.declOf(m.name)))) return true;
+      return ["auth", "db", "storage", "scheduler", "runQuery", "runMutation"].includes(m.name.text) || isCtx(checker.getTypeAtLocation(m), m, 2);
+    };
+    return fn.parameters.some((p) => isCtx(checker.getTypeAtLocation(p), p, 2)) || (!!fn.body && uses(fn.body));
   }
   /**
    * Whether the ctx a call is made on is that of a function written where it is registered (`query({ handler: async (ctx)
@@ -342,7 +381,9 @@ export function componentRuns(a: Analysis, call: ts.CallExpression, i: number, p
 /** `hooks.check = async (ctx) => …`, `hooks.push(…)`: kept for a caller that is not seen. */
 const isStored = (fn: FnNode): boolean => {
   const p = outerOf(fn).parent;
-  return isWritten(fn, "right") || (ts.isCallExpression(p) && ts.isPropertyAccessExpression(p.expression) && ["push", "unshift", "splice", "set", "add"].includes(p.expression.name.text));
+  const callee = ts.isCallExpression(p) ? skipOuter(p.expression) : undefined;
+  const name = callee && (ts.isPropertyAccessExpression(callee) ? callee.name.text : ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression) ? callee.argumentExpression.text : "");
+  return isWritten(fn, "right") || (!!name && ["push", "unshift", "splice", "set", "add"].includes(name));
 };
 const isConst = (d: ts.VariableDeclaration): boolean => ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const);
 /** Where a class hands itself out while it is defined: a decorator, or `this` and its name in what is static. */

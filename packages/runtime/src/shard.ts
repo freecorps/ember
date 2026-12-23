@@ -101,6 +101,8 @@ import {
   type ActionJobMessage,
   type ActionQueue,
   type AppSyncRead,
+  type AuditCursor,
+  type AuditPage,
   type EmberConfig,
   type EmberEnv,
   type ReplicationSourceRpc,
@@ -115,6 +117,7 @@ import {
   type Id,
   type ServerMessage,
 } from "./protocol.ts";
+import { tokenKeysOf } from "./tokens.ts";
 import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
@@ -147,9 +150,10 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
-import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
+import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
+import { isLocalDev } from "./local-dev.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
 import { parse, stableStringify, stringify } from "./wire.ts";
@@ -158,7 +162,8 @@ import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
 import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
-import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditAlso, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, sessionAsked, sessionAskFailed, sessionBehind, sessionBookmarkMarks, sessionDefer, sessionDue, sessionEvent, sessionFailed, sessionForget, sessionHead, sessionMarks, sessionNextAt, sessionPick, sessionPrune, sessionRecord, sessionSkip, sessionStatus, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEntry, type SessionSkipAnswer, type SessionStatus } from "./auth-session-inbox.ts";
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
@@ -299,10 +304,18 @@ const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity doe
 const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
 /**
  * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
- * structured clone keeps it, JSON leaves it out).
+ * structured clone keeps it, JSON leaves it out). A clone, since the app's `verify` may keep, and change, the one it gave;
+ * a structured one, as its attachment is, so an instance of an app's class is plain data from the start and every
+ * function gets a copy of it (`ownIdentity`).
  */
 const kept = (identity: Identity): Identity => {
-  const own = ownIdentity(identity); // the app's `verify` may keep, and change, the one it gave
+  let own: Identity;
+  try {
+    // `ownIdentity` first: it keeps only the bytes a view covers, where a structured clone takes the whole buffer behind it.
+    own = structuredClone(ownIdentity(identity));
+  } catch {
+    own = ownIdentity(identity); // a function in the claims: no attachment takes it, and the client is told so
+  }
   return { ...own, claims: own.claims } as Identity;
 };
 /**
@@ -715,6 +728,8 @@ export interface ShardStatus {
     /** How many users are stuck (exact). */
     stuck: number;
   };
+  /** #235 (docs/design/auth-commands.md §9): session events, once this shard got one (`ember auth events skip --kind session`). */
+  authSessions?: SessionStatus;
 }
 
 export interface ShardInspection {
@@ -907,6 +922,8 @@ export const MAX_LEASE_BATCH = 100;
 export type ActionJobOutcome = ({ jobId: string; error: { code: string; message: string } | null } | { jobId: string; released: true }) & { leaseUntil?: number };
 /** What `Shard.claimActionJobs` answers per job. `checked`: this shard takes an outcome only under the claim it names. */
 export type ActionJobClaim = { run: boolean; leaseMs?: number; leaseUntil?: number; checked?: true };
+/** What `Shard.settleActionJobs` answers. `final`: the shard refused that outcome (`EmberError`): sending it again is no use. */
+export type SettleAnswer = { stale: string[]; failed?: Array<{ jobId: string; message: string; final?: true }> };
 
 /** Changes of one delivery pass, per socket; `skip`: subscribers handled at the end of the pass. */
 type Delivery = { perSocket: Map<string, string[]>; skip: Set<string>; diffs?: Map<QueryEntry, { from: EntrySnapshot; json: string | null }> };
@@ -1267,6 +1284,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private nextInboxAt: number | null | undefined = undefined;
   /** #217 c5c: whether this shard holds `_ember_auth_inbox` (probed once, only at N Auth shards: `cfg.auth.appSync`). */
   private inboxTables: boolean | undefined = undefined;
+  /** #235: when session events (or their restore audit) are next due, and whether their tables exist here: as the two above. */
+  private nextSessionAt: number | null | undefined = undefined;
+  private sessionTables: boolean | undefined = undefined;
+  /** What an app that no longer subscribes left waiting is gone (`forgetSessions`). */
+  private sessionsForgotten = false;
   /** #235: whether this shard holds `_ember_auth_commands` (its first command creates it), probed once, set by a commit that wrote one. */
   private cmdTables: boolean | undefined = undefined;
   /** #235: when the Auth commands' first pair is next due, as `armAlarm` last read it; dropped by a commit that wrote one and by each send. */
@@ -1397,7 +1419,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const g = dirGenOf(this.env);
         return Math.max(g?.all?.[0] ?? 0, ...[...(g?.b?.values() ?? [])].map((x) => x[0]));
       },
-      local: raw.EMBER_ENV === "local",
+      local: isLocalDev(raw),
       registry: raw.EMBER_REGISTRY as RootRegistry | undefined,
       project: str(raw.EMBER_PROJECT),
       env: str(raw.EMBER_ENV),
@@ -1560,6 +1582,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       now: () => Date.now(),
       random: Math.random,
       storage: this.storageOpts,
+      tokens: () => tokenKeysOf(this.env as Record<string, unknown>),
       ...(this.cfg.triggers !== undefined ? { triggers: this.cfg.triggers } : {}),
       // #235: `ctx.authCommands` routes by the app's Auth shards.
       ...(this.cfg.auth?.commands?.shards !== undefined ? { authShards: this.cfg.auth.commands.shards } : {}),
@@ -4865,7 +4888,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** This object's colo for a RUM socket: known → returned; else probed, then sent as `{t:"colo"}` to RUM sockets. */
   private coloFor(): string | null {
-    this.coloCache ??= new ColoCache(this.env as { EMBER_COLO?: unknown; EMBER_ENV?: unknown });
+    this.coloCache ??= new ColoCache(this.env as { EMBER_COLO?: unknown; EMBER_LOCAL_DEV?: unknown });
     return this.coloCache.get((c) => {
       for (const ws of this.ctx.getWebSockets()) {
         const att = ws.deserializeAttachment() as Attachment | null;
@@ -5511,6 +5534,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** Every subsystem is read again on the next arm (an alarm turn, an outbox flush, a restore, a boot). */
   private resetAlarmCache(): void {
     this.nextInboxAt = undefined;
+    this.nextSessionAt = undefined;
     this.nextCmdAt = undefined;
     this.nextJobAt = undefined;
     this.nextFilesAt = undefined;
@@ -5640,6 +5664,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (this.cfg.auth?.appSync) {
       if (this.nextInboxAt === undefined) this.nextInboxAt = this.inboxAlarmAt();
       if (this.nextInboxAt !== null) candidates.push(Math.max(this.nextInboxAt, now));
+    }
+    // #235: session events, only where the app subscribes to them (else nothing is read).
+    if (this.cfg.auth?.sessionEvents) {
+      if (this.nextSessionAt === undefined) this.nextSessionAt = this.sessionAlarmAt();
+      if (this.nextSessionAt !== null) candidates.push(Math.max(this.nextSessionAt, now));
     }
     if (this.hasExternal && !this.flushing) {
       if (!jobsOnly || this.nextOutboxAt === undefined) {
@@ -6205,7 +6234,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** The inbox's next due user, a lineage sweep (now), or the restore audit's next try. */
   private inboxAlarmAt(): number | null {
-    const at = [this.hasInbox() ? inboxNextAt(this.driver) : null, this.hasInbox() && inboxSweeping(this.driver) ? Date.now() : null, this.inboxAudit()?.at ?? null].filter((t): t is number => t !== null);
+    const at = [this.hasInbox() ? inboxNextAt(this.driver) : null, this.hasInbox() && inboxSweeping(this.driver) ? Date.now() : null, this.auditOwed(PROFILE_AUDIT)?.at ?? null].filter((t): t is number => t !== null);
     return at.length ? Math.min(...at) : null;
   }
 
@@ -6220,8 +6249,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const n = this.cfg.auth?.appSync?.shards;
     if (!n || this.readOnlyStop) throw new Error("authInbox: this deployment has no Auth shards (N = 1), or the shard refuses to run");
     if (!Number.isSafeInteger(source) || source < 0 || source >= n || !Array.isArray(rows)) throw new Error(`authInbox: source ${source} is not an Auth shard of ${n}, or no rows`);
-    const l: unknown = lineage;
-    if (l !== undefined && !(typeof l === "object" && l !== null && typeof (l as InboxLineage).epoch === "string" && LINEAGE_EPOCH.test((l as InboxLineage).epoch) && typeof (l as InboxLineage).why === "string" && typeof (l as InboxLineage).fn === "string" && ((l as InboxLineage).tip === undefined || Number.isSafeInteger((l as InboxLineage).tip)))) throw new Error(`authInbox: invalid lineage ${JSON.stringify(l)} from Auth shard ${source}`);
+    if (lineage !== undefined && !isLineage(lineage)) throw new Error(`authInbox: invalid lineage ${JSON.stringify(lineage)} from Auth shard ${source}`);
     const had = this.hasInbox();
     const answer = this.driver.transaction(() => {
       if (!had) for (const q of INBOX_DDL) this.driver.exec(q);
@@ -6236,6 +6264,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** RPC (`ember auth events skip --kind profile`): a stuck user's newest row skipped and recorded, or `notStuck`. */
   async authInboxSkip(shard: string, userId: string, force = false): Promise<SkipAnswer> {
     this.setShardName(shard);
+    if (this.readOnlyStop) throw new Error("authInboxSkip: the shard refuses to run: nothing was skipped");
     if (!this.hasInbox()) return { notStuck: true };
     const r = this.driver.transaction(() => inboxSkip(this.driver, userId, Date.now(), force));
     this.nextInboxAt = undefined;
@@ -6243,15 +6272,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return r;
   }
 
-  /** The restore audit owed (meta `auth_audit`): the marks to ask from, the Auth shards left to ask, the next try. */
-  private inboxAudit(): InboxAudit | null {
-    const v = this.getMeta("auth_audit");
+  /** A restore audit owed (profile sync's or session events'): the marks to ask from, the Auth shards left to ask, the next try. */
+  private auditOwed(key: AuditKey): InboxAudit | null {
+    const v = this.getMeta(key);
     return v === null ? null : (JSON.parse(v) as InboxAudit);
   }
 
-  /** The inbox's marks now, for a bookmark about to be taken (null at N = 1 or before any delivery: 0 everywhere). */
+  /** The inboxes' marks now, for a bookmark about to be taken (null before any delivery: 0 everywhere). */
   private inboxMarksNow(): InboxMarks | null {
-    return this.hasInbox() ? inboxMarks(this.driver) : null;
+    const marks: InboxMarks | null = this.hasInbox() ? inboxMarks(this.driver) : null;
+    return this.hasSessions() ? { ...marks, s: sessionMarks(this.driver) } : marks;
   }
 
   /**
@@ -6261,9 +6291,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private oweInboxAudit(info: RestoreFinishInfo): void {
     const n = this.cfg.auth?.appSync?.shards;
-    if (!n) return;
-    this.setMeta("auth_audit", JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.inboxAudit(), crypto.randomUUID())));
+    if (n) this.setMeta(PROFILE_AUDIT, JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.auditOwed(PROFILE_AUDIT), crypto.randomUUID())));
+    const m = this.cfg.auth?.sessionEvents?.shards;
+    if (m) this.setMeta(SESSION_AUDIT, JSON.stringify(inboxAuditOwed(m, sessionBookmarkMarks(info.rows), info.bookmark, this.auditOwed(SESSION_AUDIT), crypto.randomUUID())));
     this.nextInboxAt = undefined;
+    this.nextSessionAt = undefined;
   }
 
   /**
@@ -6272,7 +6304,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async authInboxTurn(): Promise<void> {
     try {
-      await this.authAuditTurn();
+      const appSync = this.cfg.auth!.appSync!;
+      // #396: with the epoch each mark belongs to (an audit owed before #396 has none: asked as before).
+      await this.authAuditTurn(PROFILE_AUDIT, (k, target, mark, after, epoch) => (epoch === undefined ? appSync.audit(this.env, k, target, mark, after) : appSync.audit(this.env, k, target, mark, after, epoch)));
       if (!this.hasInbox()) return;
       const sync = this.cfg.auth!.appSync!;
       // #396: a page of a lineage sweep (the users held from an Auth shard whose outbox has a newer epoch), each its own
@@ -6288,14 +6322,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return;
       }
       this.stuckWarned = 0;
-      // A row is applied as it is picked, with no await in between (a delivery during one could replace it). §5.2: a row
+      // A row is applied as it is picked, with no await in between (a delivery during one could replace it; a marker's wait
+      // is followed by another pick). §5.2: a row
       // older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its id's tag), never
       // applied blindly: their homes are read together after (#396: `rows`, one call per home), then each is picked again.
       const late: InboxRow[] = [];
       for (const userId of due) {
-        const p = this.driver.transaction(() => inboxPick(this.driver, userId, Date.now()));
-        if (p?.late) late.push(p.row);
-        else if (p) this.applyInboxRow(p.row);
+        const row = await this.applyInboxUser(userId);
+        if (row) late.push(row);
       }
       if (!late.length) return;
       const answers = await this.readHomes(late.map((r) => r.args.user.id));
@@ -6306,8 +6340,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           this.driver.transaction(() => this.inboxFail(row, errInfo(answer ? new Error(answer.error) : new Error("no answer from the user's home"), "internal")));
           continue;
         }
-        const p = this.driver.transaction(() => (inboxReconciled(this.driver, row, answer, Date.now()), inboxPick(this.driver, userId, Date.now())));
-        if (p && !p.late) this.applyInboxRow(p.row);
+        await this.applyInboxUser(userId, () => inboxReconciled(this.driver, row, answer, Date.now()));
       }
     } catch (e) {
       console.error(`ember: auth inbox turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
@@ -6349,23 +6382,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * its last page answered (#382 M2). The answers are written back in one transaction, and only into the audit this
    * turn read (review B M-B): a `restoreFinish` that owed a new audit during the awaits keeps it whole.
    */
-  private async authAuditTurn(): Promise<void> {
-    const audit = this.inboxAudit();
+  private async authAuditTurn(key: AuditKey, ask: (k: number, target: string, mark: number, after?: AuditCursor, epoch?: string | null) => Promise<AuditPage>): Promise<void> {
+    const audit = this.auditOwed(key);
     const now = Date.now();
     if (!audit || audit.at > now || !this.shardName) return;
-    const sync = this.cfg.auth!.appSync!;
     const shardName = this.shardName;
     const answers = await auditCalls(
       auditDue(audit, now),
-      // #396: with the epoch each mark belongs to (an audit owed before #396 has none: asked as before).
-      (k) => (audit.epochs ? sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k], audit.epochs[k] ?? null) : sync.audit(this.env, k, shardName, audit.marks[k] ?? 0, audit.after?.[k])),
+      (k) => ask(k, shardName, audit.marks[k] ?? 0, audit.after?.[k], audit.epochs ? (audit.epochs[k] ?? null) : undefined),
       AUDIT_CALL_TIMEOUT_MS,
-      (k, e) => console.error(`ember: auth inbox audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`),
+      (k, e) => console.error(`ember: ${key === PROFILE_AUDIT ? "auth inbox" : "session events"} audit of Auth shard ${k} failed (retried): ${errInfo(e, "internal").message}`),
     );
     this.driver.transaction(() => {
-      const next = auditAfterTurn(this.inboxAudit(), audit.id, answers, Date.now(), (t) => this.backoff(t));
-      if (next) this.setMeta("auth_audit", JSON.stringify(next));
-      else if (next === null) this.deleteMeta("auth_audit");
+      const next = auditAfterTurn(this.auditOwed(key), audit.id, answers, Date.now(), (t) => this.backoff(t));
+      if (next) this.setMeta(key, JSON.stringify(next));
+      else if (next === null) this.deleteMeta(key);
     });
   }
 
@@ -6381,28 +6412,126 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     else if (this.stuckWarned === STUCK_WARNINGS + 1) console.warn(`ember: stuckProfileSync: more users became stuck in this turn (status().authInbox counts them)`);
   }
 
+  /**
+   * The user's newest row, applied, or answered when it is late (to be reconciled first). `before`: in the transaction that
+   * picks it. After a sign of a kill it runs under a marker, picked again once that is durable.
+   */
+  private async applyInboxUser(userId: string, before?: () => void): Promise<InboxRow | null> {
+    for (let marked: string | null = null; ; before = undefined) {
+      const p = this.driver.transaction(() => (before?.(), inboxPick(this.driver, userId, Date.now())));
+      if (!p) return null;
+      if (p.late) return p.row;
+      const { key, at } = p.row.args;
+      if (key === marked || !this.inboxCareful(Math.max(p.row.nextAt, at), p.row.error)) return this.applyInboxRow(p.row), null;
+      marked = key;
+      await this.markSubscriber({ lane: "profile", userId, source: p.row.source, key });
+    }
+  }
+
+  // ------------------------------------------------------------------ subscribers that kill the shard (#235; as #505's jobs)
+
+  private readonly subscriberKills = new SubscriberKills({ getMeta: (k) => this.getMeta(k), setMeta: (k, v) => this.setMeta(k, v), deleteMeta: (k) => this.deleteMeta(k), inTransaction: () => this.driver.depth > 0 });
+  /** This alarm turn's inbox entries run one by one under a marker: from its start (a sign of a kill), or since the first that did. */
+  private inboxMarking = false;
+  /** The turn before found a marker. Lost with the instance: then the platform's retry, or an entry's lateness, is the sign. */
+  private inboxSuspect = false;
+
+  /**
+   * The auth inboxes' part of an alarm turn: profile sync's, then session events'. A subscriber that kills the shard (a CPU
+   * or memory limit) takes back everything the turn did, its own attempt included. So once there is a sign of a kill each
+   * entry runs under a marker, stored and durable before it (`markSubscriber`), as is then the outcome of the one before.
+   * The turn that finds a marker (`recordSubscriberKill`) runs no subscriber: the shard's other work gets that turn whole.
+   * Nothing is written while there is no sign.
+   */
+  private async authEventsTurn(retry: boolean): Promise<void> {
+    this.inboxMarking = retry || this.inboxSuspect;
+    const marks = this.inboxMarks;
+    if (this.cfg.auth?.appSync) await this.authInboxTurn();
+    if (this.cfg.auth?.sessionEvents) await this.authSessionsTurn();
+    else this.forgetSessions();
+    this.inboxSuspect = false;
+    if (this.inboxMarks === marks) return;
+    // A kill in a later task must not bring the last marker back.
+    this.subscriberKills.clear();
+    await this.ctx.storage.sync();
+  }
+  /** Markers written by this instance. */
+  private inboxMarks = 0;
+
+  /** Whether an entry due since `since` runs under a marker: a sign of a kill, its own lateness or last failure included. */
+  private inboxCareful(since: number, error: string | null): boolean {
+    return this.inboxMarking || Date.now() - since > LATE_JOB_MS || subscriberKilled(error);
+  }
+
+  private async markSubscriber(m: SubscriberMark): Promise<void> {
+    // The next entries too: this one's outcome is durable only with the next marker, or at the turn's end.
+    this.inboxMarking = true;
+    this.inboxMarks++;
+    this.subscriberKills.mark(m);
+    await this.ctx.storage.sync();
+  }
+
+  /** Whether a marker is there: the turn that wrote it died, and its entry, if still there, has failed once more. */
+  private async recordSubscriberKill(): Promise<boolean> {
+    const m = this.subscriberKills.read();
+    if (!m) return false;
+    this.inboxSuspect = true;
+    let attempts = 0;
+    try {
+      this.driver.transaction(() => {
+        const now = Date.now();
+        const error = `${SUBSCRIBER_KILLED.code}: ${SUBSCRIBER_KILLED.message}`;
+        const delay = (a: number) => this.backoff(a);
+        if (m.lane === "session" && this.hasSessions()) {
+          const e = sessionHead(this.driver, m.userId, m.source);
+          if (e?.args.key === m.key) attempts = sessionFailed(this.driver, e, error, now, delay);
+        } else if (m.lane === "profile" && this.hasInbox()) {
+          const p = inboxPick(this.driver, m.userId, now);
+          if (p?.row.args.key === m.key) attempts = inboxFailed(this.driver, p.row, error, now, delay);
+        }
+        this.subscriberKills.clear();
+      });
+    } catch (e) {
+      console.error(`ember: the subscriber that ran when the shard stopped could not be recorded: ${errInfo(e, "internal").message}`);
+      this.subscriberKills.clear();
+    }
+    this.nextInboxAt = undefined;
+    this.nextSessionAt = undefined;
+    await this.ctx.storage.sync();
+    if (attempts) console.warn(`ember: ${m.lane === "session" ? "session events" : "auth inbox"}: user ${m.userId}: ${SUBSCRIBER_KILLED.message}; attempt ${attempts} counted${attempts >= STUCK_AFTER ? ` (\`ember auth events skip --kind ${m.lane}\`)` : ""}`);
+    return true;
+  }
+
   /** The app's `internal.users.sync` for one row, under `_ember_auth_sync`'s check, in one transaction (as a mutation job). */
   private applyInboxRow(row: InboxRow): void {
+    const { event, user, key } = row.args;
+    this.applyAuthRow(row.fn, { event, user, key }, () => inboxApplied(this.driver, row, Date.now()), (e, count) => this.inboxFail(row, e, count));
+  }
+
+  /**
+   * Runs the app's internal mutation `name` for a row an Auth object sent, in one transaction with `applied` (what
+   * records it as such), or with `failed` when it throws (`count` false: nothing ran). Answers whether it committed.
+   */
+  private applyAuthRow(name: string, args: unknown, applied: () => void, failed: (e: { code: string; message: string }, count: boolean) => void): boolean {
     this.warmAll();
     let committed: { v: number; changes: RowChange[] } | null = null;
     let cmds = false;
-    const { event, user, key } = row.args;
     try {
       committed = this.committing(() => this.driver.transaction(() => {
-        const [r] = this.engine.runMutationBatch([{ name: row.fn, args: { event, user, key }, ctx: SYSTEM }]);
+        const [r] = this.engine.runMutationBatch([{ name, args, ctx: SYSTEM }]);
         if (!r) throw new Error("engine returned no result");
         if (!r.ok) {
-          this.inboxFail(row, r.error);
+          failed(r.error, true);
           return null;
         }
-        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? [], () => inboxApplied(this.driver, row, Date.now()));
+        const v = this.recordCommit(r.changes, r.scheduled, r.cancelled ?? [], applied);
         if (r.authCommands) cmds = true;
         return { v, changes: r.changes };
       }));
     } catch (e) {
       this.ringPending = null;
       // The replicas' pause refused the commit: nothing ran, so it is not an attempt (#370 A-M1).
-      this.driver.transaction(() => this.inboxFail(row, errInfo(e, "internal"), !isPauseError(e)));
+      this.driver.transaction(() => failed(errInfo(e, "internal"), !isPauseError(e)));
     }
     if (committed) {
       this.applyRing();
@@ -6412,6 +6541,151 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.publish(committed.v, committed.changes);
       if (this.touchesExternal(committed.changes)) this.kickOutbox();
     } else this.ringPending = null;
+    return committed !== null;
+  }
+
+  // ------------------------------------------------------------------ session events (#235, auth-commands.md §9)
+
+  /** Whether the session events' tables exist here (a first delivery creates them): read only where the app subscribes. */
+  private hasSessions(): boolean {
+    if (!this.cfg.auth?.sessionEvents || this.readOnlyStop) return false;
+    this.sessionTables ??= this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length > 0;
+    return this.sessionTables;
+  }
+
+  /** Once per instance, where the app does not subscribe: what it left waiting when it did goes (`sessionForget`). */
+  private forgetSessions(): void {
+    if (this.sessionsForgotten || this.readOnlyStop) return;
+    if (this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length) this.driver.transaction(() => sessionForget(this.driver));
+    this.sessionsForgotten = true;
+  }
+
+  /** The next due user, the users of an older epoch (now), or the restore audit's next try. */
+  private sessionAlarmAt(): number | null {
+    const has = this.hasSessions();
+    const at = [has ? sessionNextAt(this.driver) : null, has && sessionSweeping(this.driver) ? Date.now() : null, this.auditOwed(SESSION_AUDIT)?.at ?? null].filter((t): t is number => t !== null);
+    return at.length ? Math.min(...at) : null;
+  }
+
+  /**
+   * RPC from an Auth object's session queue: a delivery recorded (no app code runs), answered as `authInbox` answers one
+   * with a lineage. A queue, a mark and an epoch of its own: neither this nor `authInbox` tells the other of a restore.
+   */
+  async authSessionEvents(shard: string, source: number, rows: SessionDelivery[], lineage: InboxLineage): Promise<InboxAnswer> {
+    this.setShardName(shard);
+    const n = this.cfg.auth?.sessionEvents?.shards;
+    if (!n || this.readOnlyStop) throw new Error("authSessionEvents: this deployment subscribes to no session events, or the shard refuses to run");
+    if (!Number.isSafeInteger(source) || source < 0 || source >= n || !Array.isArray(rows)) throw new Error(`authSessionEvents: source ${source} is not an Auth object of ${n}, or no rows`);
+    if (!isLineage(lineage)) throw new Error(`authSessionEvents: invalid lineage ${JSON.stringify(lineage)} from Auth object ${source}`);
+    const had = this.hasSessions();
+    const answer = this.driver.transaction(() => {
+      if (!had) for (const q of SESSION_INBOX_DDL) this.driver.exec(q);
+      const behind = sessionBehind(this.driver, source, rows, lineage);
+      const a = sessionRecord(this.driver, source, rows, lineage, Date.now());
+      if (behind !== null && !("refused" in a)) {
+        console.warn(`ember: session events: rows from Auth object ${source} above ${behind} are missing here (this shard was restored, or lost them): their users are asked for`);
+        this.setMeta(SESSION_AUDIT, JSON.stringify(auditAlso(this.auditOwed(SESSION_AUDIT), source, behind, lineage.epoch, crypto.randomUUID())));
+      }
+      return a;
+    });
+    this.sessionTables = true;
+    this.nextSessionAt = undefined;
+    this.armAlarm();
+    return answer;
+  }
+
+  /** RPC (`ember auth events skip --kind session`): the event a stuck user fails on, skipped and recorded, or `notStuck`. */
+  async authSessionSkip(shard: string, userId: string, force = false): Promise<SessionSkipAnswer> {
+    this.setShardName(shard);
+    if (this.readOnlyStop) throw new Error("authSessionSkip: the shard refuses to run: nothing was skipped");
+    if (!this.hasSessions()) return { notStuck: true };
+    const r = this.driver.transaction(() => sessionSkip(this.driver, userId, Date.now(), force));
+    this.nextSessionAt = undefined;
+    this.armAlarm();
+    return r;
+  }
+
+  /**
+   * One alarm turn of the session events: a page of the restore audit, a page of the users of an older epoch, then the due
+   * users, each event in a transaction of its own, and last the resyncs they ask for, one call per Auth object. Isolated
+   * from the rest of the alarm, as `authInboxTurn` is.
+   */
+  private async authSessionsTurn(): Promise<void> {
+    try {
+      const hook = this.cfg.auth!.sessionEvents!;
+      await this.authAuditTurn(SESSION_AUDIT, (k, target, mark, after, epoch) => hook.audit(this.env, k, target, mark, after, epoch ?? null));
+      if (!this.hasSessions()) return;
+      const now = Date.now();
+      if (sessionSweeping(this.driver)) this.driver.transaction(() => sessionSweep(this.driver, now));
+      const due = sessionDue(this.driver, now, MAX_JOBS_PER_ALARM);
+      if (!due.length) return;
+      if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) {
+        const at = Date.now();
+        this.driver.transaction(() => sessionDefer(this.driver, at, at + CATALOG_JOB_RETRY_MS));
+        return;
+      }
+      this.stuckWarned = 0;
+      const asks = new Map<number, Array<{ userId: string; reason: ResyncReason }>>();
+      let room = MAX_JOBS_PER_ALARM;
+      for (const { userId, source, at } of due) {
+        // A user's events in a row while they apply; one that fails has backed off, and what is left past `room` is still due.
+        for (let marked: string | null = null; room > 0; ) {
+          const t = this.driver.transaction(() => sessionPick(this.driver, userId, source, now));
+          if (t && "ask" in t) asks.set(source, [...(asks.get(source) ?? []), { userId, reason: t.ask }]);
+          if (!t || "ask" in t) break;
+          const { key } = t.apply.args;
+          if (key !== marked && this.inboxCareful(at, t.apply.state.error)) {
+            // Picked again after the wait: a delivery, or a skip, may have changed what comes next.
+            marked = key;
+            await this.markSubscriber({ lane: "session", userId, source, key });
+            continue;
+          }
+          room--;
+          if (!this.applySessionEntry(t.apply)) break;
+        }
+      }
+      await Promise.all([...asks].map(([source, users]) => this.askSessions(hook, source, users, now)));
+    } catch (e) {
+      console.error(`ember: session events turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
+    } finally {
+      this.nextSessionAt = undefined;
+    }
+  }
+
+  /** The resyncs `users` ask of `source`, a page per call, each bounded; the first that fails backs the source off. */
+  private async askSessions(hook: NonNullable<NonNullable<EmberConfig["auth"]>["sessionEvents"]>, source: number, users: Array<{ userId: string; reason: ResyncReason }>, askedAt: number): Promise<void> {
+    for (let i = 0; i < users.length; i += SESSION_ASK_PAGE) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const call = hook.resync(this.env, source, this.shardName!, users.slice(i, i + SESSION_ASK_PAGE));
+        call.catch(() => {}); // an answer after the timeout is dropped: its resyncs come as any delivery
+        await Promise.race([call, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${AUDIT_CALL_TIMEOUT_MS} ms`)), AUDIT_CALL_TIMEOUT_MS)))]);
+      } catch (e) {
+        console.error(`ember: session events: Auth object ${source} did not take a resync request (retried): ${errInfo(e, "internal").message}`);
+        this.driver.transaction(() => sessionAskFailed(this.driver, source, users.slice(i).map((u) => u.userId), askedAt, Date.now(), (t) => Math.min(this.backoff(t), SESSION_GAP_MS)));
+        return;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
+    this.driver.transaction(() => sessionAsked(this.driver, source));
+  }
+
+  /** One entry: the app's subscriber (nothing to run for a deleted user it knows of), recorded with it. Answers whether it applied. */
+  private applySessionEntry(e: SessionEntry): boolean {
+    const event = sessionEvent(e);
+    if (event) return this.applyAuthRow(e.fn, event, () => sessionApplied(this.driver, e, Date.now()), (err, count) => this.sessionFail(e, err, count));
+    this.driver.transaction(() => sessionApplied(this.driver, e, Date.now()));
+    return true;
+  }
+
+  /** A failed attempt, warned about as `inboxFail` does: once per user, `STUCK_WARNINGS` per turn. */
+  private sessionFail(e: SessionEntry, err: { code: string; message: string }, count: boolean): void {
+    const attempts = sessionFailed(this.driver, e, `${err.code}: ${err.message}`, Date.now(), (a) => this.backoff(a), count);
+    if (!count || attempts !== STUCK_AFTER) return;
+    this.stuckWarned++;
+    if (this.stuckWarned <= STUCK_WARNINGS) console.warn(`ember: stuckSessionEvents: user ${e.state.userId}'s ${e.args.kind} event failed ${attempts} times (retried; \`ember auth events skip --kind session\`): ${err.message}`);
+    else if (this.stuckWarned === STUCK_WARNINGS + 1) console.warn("ember: stuckSessionEvents: more users became stuck in this turn (status().authSessions counts them)");
   }
 
   /**
@@ -6670,10 +6944,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    *
    * An outcome that names its claim (`leaseUntil`) is taken only while that claim is the job's current one, so a report
    * sent again after its answer was lost never settles a later claim (#566). The claim is the row's `run_at`: while a job
-   * is `claimed`, only the claim and `released` write it, and a later claim's lease ends later. `stale`: the jobs whose
-   * outcome named a claim that is over.
+   * is `claimed`, only the claim and `released` write it. A later claim's lease ends at another time: after the earlier
+   * lease, or, when that claim was `released`, maybe before it (a deploy shortened `leaseMs`). `stale`: the jobs whose
+   * outcome named a claim that is over. `failed`: those whose outcome could not be written, which does not hold
+   * back the others; a consumer that names no claim is told by a throw, at the end.
    */
-  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<{ stale: string[] }> {
+  async settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<SettleAnswer> {
     this.setShardName(shard);
     // The consumer logs it and acks: the jobs are still `claimed`, and run again when their lease runs out (at least once).
     this.assertNotAhead();
@@ -6683,14 +6959,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let settled = false;
     let arm = false;
     const stale: string[] = [];
-    for (const o of outcomes) {
-      if (!o || typeof o.jobId !== "string") continue;
+    const failed: NonNullable<SettleAnswer["failed"]> = [];
+    let thrown: unknown;
+    const settle = (o: ActionJobOutcome) => {
       const job = this.driver.exec("SELECT * FROM _jobs WHERE job_id = ? AND state = 'claimed'", o.jobId).rows[0];
       if (typeof o.leaseUntil === "number" && job?.run_at !== o.leaseUntil) {
         stale.push(o.jobId);
-        continue;
+        return;
       }
-      if (!job) continue;
+      if (!job) return;
       settled = true;
       if ("released" in o && o.released === true) {
         this.warmAll();
@@ -6699,7 +6976,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.driver.exec("UPDATE _jobs SET run_at = ?, updated_at = ? WHERE id = ? AND state = 'claimed'", now, now, job.id as number);
         this.jobChanged(o.jobId);
         arm = true;
-        continue;
+        return;
       }
       const error = "error" in o ? o.error : null;
       if (error === null) {
@@ -6710,16 +6987,30 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.driver.transaction(() => this.failJob(job, error));
         arm = true;
       }
+    };
+    for (const o of outcomes) {
+      if (!o || typeof o.jobId !== "string") continue;
+      try {
+        settle(o);
+      } catch (e) {
+        thrown ??= e;
+        failed.push({ jobId: o.jobId, message: errorInfo(e).message, ...(e instanceof EmberError ? { final: true as const } : {}) });
+        settled = arm = true; // its row is as it was, `claimed`: the alarm of its lease stands
+      }
     }
-    if (!settled) return { stale };
+    const answer = (): SettleAnswer => {
+      if (failed.length && !outcomes.every((o) => typeof o?.leaseUntil === "number")) throw thrown;
+      return failed.length ? { stale, failed } : { stale };
+    };
+    if (!settled) return answer();
     // A settled job released the rows it leased (due-indexes.md §8.2): their next time may come first.
     if (this.due.needsArm) arm = true;
     if (!arm) {
       this.nextJobAt = known;
-      return { stale };
+      return answer();
     }
     this.armAlarm(undefined, true);
-    return { stale };
+    return answer();
   }
 
   /**
@@ -6774,6 +7065,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return;
       }
       kind = await this.jobTurn(retry);
+      // A turn after a kill, a job's or a subscriber's, runs neither: the platform drops an alarm that fails 7 times in a row.
+      if (await this.recordSubscriberKill()) kind = "record";
       if (JOB_TEST_FLAG) jobKillTest.onTurn?.(this.shardName ?? "", kind, retry);
       // An app alarm is a request (§6.1): a due pull check runs first (up to `waitMs`). The live-subscription alarm's own
       // check is this one too (D-55).
@@ -6853,7 +7146,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (marked) await this.ctx.storage.sync();
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       if (this.due.active) await this.dueTurn(gateFailed);
-      if (this.cfg.auth?.appSync) await this.authInboxTurn();
+      if (kind === "normal") await this.authEventsTurn(retry);
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
       // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
       if (this.hasAuthCommands()) commands = this.authCommandsTurn();
@@ -7074,6 +7367,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.expireBookmarks(cutoff);
       if (this.subIdentInUse()) this.driver.exec("DELETE FROM _ember_sub_ident WHERE at < ?", cutoff);
       if (this.hasInbox()) inboxPrune(this.driver, now);
+      if (this.hasSessions()) sessionPrune(this.driver, now);
       this.setMeta("maint_version", version);
       if (active) this.setMeta("next_maint", String(now + HOUR));
       else this.deleteMeta("next_maint");
@@ -8335,6 +8629,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       databaseSize: this.ctx.storage.sql.databaseSize,
       ...(accepted.length ? { accepted } : {}),
       ...(this.hasInbox() ? { authInbox: { stuckProfileSync: inboxStuck(this.driver), stuck: inboxStuckCount(this.driver) } } : {}),
+      ...(this.hasSessions() ? { authSessions: sessionStatus(this.driver) } : {}),
       ...(this.hasAuthCommands() ? { authCommands: this.authCommandsStatus() } : {}),
     };
   }
@@ -8436,7 +8731,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (!a) throw e;
       throw new EmberError(a.code, `${a.message} The bookmarks cannot be read by this runtime either (${errInfo(e, "Error").message}).`);
     }
-    const inbox = this.hasInbox() ? inboxBookmarkMarks(this.driver) : null;
+    const inbox = this.hasInbox() || this.hasSessions() ? inboxBookmarkMarks(this.driver) : null;
     return rows.map((r) => {
       const marks = inbox?.get(String(r.bookmark));
       return { id: Number(r.id), at: Number(r.at), bookmark: String(r.bookmark), reason: String(r.reason), ...(marks ? { inbox: marks } : {}) };
@@ -8793,6 +9088,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           // #396 re-check: a mark restored without an epoch is of a lineage no longer known here (`UNKNOWN_LINEAGE`).
           inboxRestored(this.driver);
           this.inboxTables = true;
+        }
+        this.sessionTables = undefined;
+        if (this.cfg.auth?.sessionEvents) {
+          for (const q of SESSION_INBOX_DDL) this.driver.exec(q);
+          this.sessionTables = true;
+        }
+        if (this.hasInbox() || this.hasSessions()) {
           for (const r of info.rows) if (r.inbox) inboxNoteBookmark(this.driver, r.bookmark, r.at, r.inbox);
           const pre = info.rows.filter((r) => r.reason === `pre-restore:${info.label}` && r.inbox).at(-1);
           if (info.undo && pre) inboxNoteBookmark(this.driver, info.undo, at, pre.inbox!);
@@ -8803,6 +9105,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (this.reportsLive()) this.reports.owe(info.nonce);
         // #217 c5c (§10.1, D-90): the profile rows acknowledged after the bookmark are gone here, and their homes deleted
         // them: every Auth shard is asked for them, from the marks recorded with the bookmark (owed in this transaction).
+        // Session events' audit is their own, from their own marks (#235): neither answers for the other.
         this.oweInboxAudit(info);
       });
       this.epoch = epoch;
@@ -9193,6 +9496,8 @@ export const SHARD_ENTRY_POINTS = [
   "revokeSockets",
   "authInbox",
   "authInboxSkip",
+  "authSessionEvents",
+  "authSessionSkip",
   "checkIdentity",
   "enqueueJob",
   "cancelJob",
@@ -9234,6 +9539,15 @@ export const SHARD_ENTRY_POINTS = [
   "fileOrphansDone",
   "fileDelete",
 ] as const satisfies readonly (keyof Shard)[];
+/** Meta: the restore audit owed for profile sync's rows, and for session events (#235). */
+const PROFILE_AUDIT = "auth_audit";
+const SESSION_AUDIT = "session_audit";
+type AuditKey = typeof PROFILE_AUDIT | typeof SESSION_AUDIT;
+/** A delivery's lineage as an Auth object's RPC carries it (#396). */
+const isLineage = (l: unknown): l is InboxLineage => {
+  const x = l as Partial<InboxLineage> | null;
+  return typeof x === "object" && x !== null && typeof x.epoch === "string" && LINEAGE_EPOCH.test(x.epoch) && typeof x.why === "string" && typeof x.fn === "string" && (x.tip === undefined || Number.isSafeInteger(x.tip));
+};
 /** Meta key of the replica target's owed announcement (`announcePending`): `"announce"` or `"resync"`. */
 const BCAST_PENDING = "bcast_pending";
 /** Meta: the replica sources (`cfg.replicas`: the Auth DO) have not been asked for a fresh copy yet. */

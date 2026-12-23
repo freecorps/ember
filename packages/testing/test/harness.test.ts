@@ -658,6 +658,28 @@ describe("transaction state (defineTxnState)", () => {
   });
 });
 
+describe("the identity an action gets", () => {
+  it("is a copy of its own: what the action or an HTTP action changes in it reaches nothing it calls, nor the test's own", async () => {
+    type Who = { auth: { getUserIdentity(): unknown }; runQuery(f: unknown, a: object): Promise<unknown> };
+    const promote = async (ctx: unknown) => {
+      const c = ctx as Who;
+      const me = (await c.auth.getUserIdentity()) as { claims: { role: string } };
+      me.claims.role = "admin";
+      expect(await c.auth.getUserIdentity()).toBe(me);
+      return c.runQuery(unsafeRef("books:role"), {});
+    };
+    const role = query({ args: {}, handler: (ctx) => (ctx.auth.getUserIdentity()?.claims as { role: string } | undefined)?.role ?? null });
+    const http = httpRouter().route({ path: "/promote", method: "GET", handler: httpAction(async (ctx) => new Response(String(await promote(ctx)))) });
+    const t = emberTest({ schema: defineSchema({ tables: {} }), modules: { books: { promote: action({ args: {}, handler: promote }), role } }, http });
+    const identity = { subject: "eve", issuer: "test", claims: { role: "guest" } };
+    const eve = t.withIdentity(identity);
+    expect(await eve.action(unsafeRef("books:promote"), {})).toBe("guest");
+    expect(await (await eve.fetch("/promote")).text()).toBe("guest");
+    expect(identity.claims.role).toBe("guest");
+    t.close();
+  });
+});
+
 describe("syncValue in actions", () => {
   it("an action and an HTTP action that ignore its error fail, as in the runtime", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -773,5 +795,87 @@ describe("defineComponent({ jobFailed })", () => {
     await expect(t.finishScheduled()).rejects.toThrow("no luck");
     await t.finishScheduled();
     expect(await call("runQuery", "@box/lib:all")).toMatchObject([{ fn: "lib:work", args: { n: 1 }, error: expect.stringContaining("no luck") }]);
+  });
+});
+
+describe("routable tokens (ctx.tokens)", () => {
+  // The invitation of docs/design/routing.md §2: minted in the org's shard, opened by a request with no session.
+  const schema = defineSchema({
+    tables: { invites: defineTable({ tokenHash: v.string(), expiresAt: v.nullable(v.number()), usedBy: v.nullable(v.string()) }).index("by_token_hash", ["tokenHash"]) },
+  });
+  const accept = internalMutation({
+    args: { tokenHash: v.string(), who: v.string() },
+    handler: (ctx, a) => {
+      const row = ctx.db.query("invites").withIndex("by_token_hash", (q) => q.eq("tokenHash", a.tokenHash)).unique();
+      if (!row || row.usedBy !== null || (row.expiresAt !== null && (row.expiresAt as number) <= ctx.now)) return false;
+      ctx.db.patch(row._id, { usedBy: a.who });
+      return true;
+    },
+  });
+  const invite = mutation({
+    args: { forever: v.optional(v.boolean()) },
+    handler: (ctx, a) => {
+      const t = ctx.tokens.mint({ purpose: "invite", ttlMs: a.forever ? "never" : 60_000 });
+      ctx.db.insert("invites", { tokenHash: t.hash, expiresAt: t.expiresAt, usedBy: null });
+      return t.token;
+    },
+  });
+  const http = httpRouter().route({
+    path: "/accept",
+    method: "POST",
+    handler: httpAction(async (ctx, request) => {
+      const { token, who } = (await request.json()) as { token: string; who: string };
+      const r = await ctx.tokens.verify(token, { purpose: "invite", kind: "org" });
+      if (!r.ok) return new Response(r.reason, { status: r.reason === "expired" ? 410 : 404 });
+      return new Response(null, { status: (await ctx.onShard(r.shard).runMutation(unsafeRef("invites:accept"), { tokenHash: r.hash, who })) ? 200 : 409 });
+    }),
+  });
+  const make = () => emberTest({ schema, modules: { invites: { accept, invite } }, http });
+  const mint = (t: ReturnType<typeof make>, shard = "org:a", forever = false) => t.mutation(anyApi.invites!.invite!, { forever }, { shard }) as Promise<string>;
+  const open = async (t: ReturnType<typeof make>, token: string, who = "ana") => (await t.fetch("/accept", { method: "POST", body: JSON.stringify({ token, who }) })).status;
+
+  it("leads to its shard, is spent once even by two requests at once, and expires by the harness's clock", async () => {
+    using t = make();
+    const token = await mint(t);
+    expect(await t.tokens.verify(token, { purpose: "invite", kind: "org" })).toMatchObject({ ok: true, shard: "org:a", expiresAt: t.now() + 60_000 });
+    expect((await Promise.all([open(t, token, "ana"), open(t, token, "bia")])).sort()).toEqual([200, 409]);
+    const late = await mint(t, "org:b");
+    const forever = await mint(t, "org:b", true);
+    await t.advance(60_000);
+    expect(await open(t, late)).toBe(410);
+    expect(await open(t, forever)).toBe(200);
+  });
+
+  it("t.tokens.rotate: older tokens keep working, and after an emergency they do not", async () => {
+    using t = make();
+    const [a, b] = [await mint(t), await mint(t)];
+    t.tokens.rotate();
+    expect([await open(t, a), await open(t, await mint(t))]).toEqual([200, 200]);
+    t.tokens.rotate({ emergency: true });
+    expect([await open(t, b), await open(t, await mint(t))]).toEqual([404, 200]);
+  });
+
+  it("a component's tokens are its own", async () => {
+    const c = componentBuilders<typeof none, undefined>();
+    const none = defineSchema({ tables: {} });
+    const lib = {
+      mint: c.mutation({ args: {}, handler: (ctx) => ctx.tokens.mint({ purpose: "invite", ttlMs: 60_000 }).token }),
+      check: c.action({ args: { token: v.string() }, handler: async (ctx, { token }) => (await ctx.tokens.verify(token, { purpose: "invite", kind: "org" })).ok }),
+      mintInAction: c.action({ args: {}, handler: async (ctx) => ctx.tokens.mint({ purpose: "invite", ttlMs: 60_000 }).token }),
+    };
+    const viaHttp = httpRouter().route({
+      path: "/box",
+      method: "POST",
+      handler: httpAction(async (ctx) => Response.json(await ctx.runAction(anyApi.own!.box!, { fn: "mintInAction" }).then(() => "minted", (e: { message: string }) => e.message))),
+    });
+    const box = action({ args: { fn: v.string(), token: v.optional(v.string()) }, handler: async (ctx, a) => ctx.runAction(unsafeRef(`@box/lib:${a.fn}`), a.token === undefined ? {} : { token: a.token }) });
+    using t = emberTest({ schema, http: viaHttp, modules: { invites: { invite }, own: { box } }, app: defineApp().use(defineComponent({ name: "box", schema: none, functions: { lib } })) });
+    const theirs = (await t.run((ctx) => (ctx as unknown as { runMutation(r: unknown, a: unknown): string }).runMutation(unsafeRef("@box/lib:mint"), {}), { shard: "org:a" })) as string;
+    const ours = (await t.mutation(anyApi.invites!.invite!, {}, { shard: "org:a" })) as string;
+    // An HTTP action has no shard of its own, nor have the actions it runs, however deep.
+    expect(await (await t.fetch("/box", { method: "POST" })).json()).toMatch(/HTTP action has no shard of its own/);
+    const inBox = (fn: string, token?: string) => t.action(anyApi.own!.box!, { fn, token }, { shard: "org:a" }) as Promise<unknown>;
+    expect((await t.tokens.verify(theirs, { purpose: "invite", kind: "org" })).ok).toBe(false);
+    expect([await inBox("check", theirs), await inBox("check", ours), await inBox("check", (await inBox("mintInAction")) as string)]).toEqual([true, false, true]);
   });
 });

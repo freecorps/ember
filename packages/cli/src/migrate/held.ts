@@ -12,7 +12,7 @@
 // function as it was, with a manual item that says what to do. A variable of the function itself (`const p = load(ctx)`)
 // is judged by started.ts alone.
 import ts from "typescript";
-import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, paramsOf, promiseReturn, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
+import { forEachDirect, isAsync, isFnNode, isSettle, LOGICAL, norm, paramsOf, promiseReturn, skipOuter, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { repeatable, type Cache } from "./caches.ts";
 
 /** What a piece of code reads and writes, by table; `*`: some table, not known which. */
@@ -219,7 +219,7 @@ export class Held {
     this.cache.set(fn, out);
     forEachDirect(fn, (n) => {
       if (ts.isVariableDeclaration(n)) this.ofVariable(n, out);
-      else if (ts.isCallExpression(n) && promiseStatic(n) === "all" && n.arguments[0]) this.ofAll(n, n.arguments[0], () => this.a.arrayOfSync(n.arguments[0]!), out);
+      else if (ts.isCallExpression(n) && this.a.promiseStatic(n) === "all" && n.arguments[0]) this.ofAll(n, n.arguments[0], () => this.a.arrayOfSync(n.arguments[0]!), out);
       else if (ts.isCallExpression(n)) {
         const each = this.a.asyncMapOf(n)?.fn; // (a `Promise.all` in convex-helpers)
         if (each) this.ofAll(n, each, () => this.a.classify(n).k === "sync", out);
@@ -315,7 +315,7 @@ export class Held {
     if (this.a.caches.readBy(x)) return ts.isNonNullExpression(x.parent);
     if (!ts.isCallExpression(x)) return false;
     if (isSettle(x)) return to((skipOuter(x.expression) as ts.PropertyAccessExpression).expression);
-    if (promiseStatic(x)) return true;
+    if (this.a.promiseStatic(x)) return true;
     const f = this.a.functionOf(x.expression);
     const fns = f ? [f] : this.a.handedTo(x.expression);
     if (!fns?.length) return this.a.started.isStarted(x);
@@ -607,7 +607,7 @@ export class Held {
     let p: ts.Node = outer(r).parent;
     if (ts.isSpreadElement(p)) p = p.parent;
     if (ts.isArrayLiteralExpression(p)) p = p.parent;
-    return ts.isCallExpression(p) && promiseStatic(p) === "all";
+    return ts.isCallExpression(p) && this.a.promiseStatic(p) === "all";
   }
   private isAlias(r: ts.Expression): boolean {
     const x = outer(r);
@@ -777,8 +777,8 @@ export class Held {
       const then = h && this.returned(h);
       return c.name.text === "then" ? then : either([sub(c.expression), then]);
     }
-    if (promiseStatic(x) === "all") return OBJECT;
-    if (promiseStatic(x) === "resolve") return x.arguments[0] ? sub(x.arguments[0]) : UNDEFINED;
+    if (this.a.promiseStatic(x) === "all") return OBJECT;
+    if (this.a.promiseStatic(x) === "resolve") return x.arguments[0] ? sub(x.arguments[0]) : UNDEFINED;
     return this.answer(x);
   }
   private typed(type: ts.Type, depth: number): Answer | undefined {
@@ -882,14 +882,14 @@ export class Held {
   }
   /** The rewrite of a `Promise.all` (or an `asyncMap`) that needs one: its failure is caught and it can be done exactly. */
   runAllOf(n: ts.CallExpression): RunAll | undefined {
-    const arg = promiseStatic(n) === "all" ? n.arguments[0] : this.a.asyncMapOf(n)?.fn;
+    const arg = this.a.promiseStatic(n) === "all" ? n.arguments[0] : this.a.asyncMapOf(n)?.fn;
     if (!arg || !this.writesPastFirst(arg) || !this.swallowed(n)) return undefined;
     const plan = this.runAll(n, arg);
     return typeof plan === "string" ? undefined : plan;
   }
   private planRunAll(n: ts.CallExpression, arg: ts.Expression): RunAll | string {
     const plan: RunAll = { elements: [], callbacks: [] };
-    const bad = promiseStatic(n) === "all" ? this.thunks(arg, plan) : this.thunk(arg, plan);
+    const bad = this.a.promiseStatic(n) === "all" ? this.thunks(arg, plan) : this.thunk(arg, plan);
     if (bad) return bad;
     const rest = noEffects();
     const parts: ts.Node[] = [...plan.elements, ...plan.callbacks.map((c) => this.a.callbackOf(c.fn)!)];
@@ -1017,13 +1017,13 @@ export class Held {
     if (!ts.isCallExpression(x)) return plain(x);
     const callee = skipOuter(x.expression);
     if (isSettle(x)) return to((callee as ts.PropertyAccessExpression).expression) ?? first(x.arguments, plain);
-    if (promiseStatic(x) === "all" && x.arguments.length === 1) {
+    if (this.a.promiseStatic(x) === "all" && x.arguments.length === 1) {
       const list = skipOuter(x.arguments[0]!);
       if (ts.isArrayLiteralExpression(list)) return first(list.elements, (y) => (ts.isSpreadElement(y) ? y : to(y)));
       const each = ts.isCallExpression(list) && ts.isPropertyAccessExpression(list.expression) && list.expression.name.text === "map" ? this.a.callbackOf(list.arguments[0]!) : undefined;
       return each ? (plain((list as ts.CallExpression & { expression: ts.PropertyAccessExpression }).expression.expression) ?? to(each)) : list;
     }
-    if (["resolve", "reject"].includes(promiseStatic(x) ?? "")) return first(x.arguments, plain);
+    if (["resolve", "reject"].includes(this.a.promiseStatic(x) ?? "")) return first(x.arguments, plain);
     if (this.a.isSyncCtxCall(x) || this.a.isQueryTerminal(x)) {
       for (let y: ts.Expression | undefined = x; y && ts.isCallExpression(y); ) {
         const at = first(y.arguments, (z) => (isFnNode(z) ? this.asksOf(z) : plain(z)));
@@ -1096,7 +1096,7 @@ export class Held {
     for (const f of seen) {
       let hit = false;
       const visit = (x: ts.Node): void => {
-        if (ts.isThrowStatement(x) || (ts.isCallExpression(x) && promiseStatic(x) === "reject")) hit = true;
+        if (ts.isThrowStatement(x) || (ts.isCallExpression(x) && this.a.promiseStatic(x) === "reject")) hit = true;
         if (!hit) ts.forEachChild(x, visit);
       };
       visit(f);
@@ -1262,7 +1262,7 @@ export class Held {
   }
   /** A call that hands on the error of what it is given: an array's methods, `Promise.all`. */
   private passes(call: ts.CallExpression): boolean {
-    if (promiseStatic(call) === "all" || promiseStatic(call) === "resolve") return true;
+    if (this.a.promiseStatic(call) === "all" || this.a.promiseStatic(call) === "resolve") return true;
     const c = skipOuter(call.expression);
     return ts.isPropertyAccessExpression(c) && PASSES_ERRORS.test(c.name.text) && !this.a.functionOf(c);
   }

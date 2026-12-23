@@ -28,7 +28,7 @@
 // - `for await` and `yield*` go over a query or a direct call of a generator that converted. Not over a list that is
 //   checked first: that would run a generator to its end.
 import ts from "typescript";
-import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, promiseStatic, skipOuter, writeOf, paramsOf } from "./analyze.ts";
+import { type Analysis, type Candidate, type FnNode, forEachDirect, isAsync, isFnNode, isSettle, type Klass, LOGICAL, norm, outerOf, promiseReturn, skipOuter, writeOf, paramsOf } from "./analyze.ts";
 import { BUILDERS, EMBER_SERVER, QUERY_TERMINALS } from "./apis.ts";
 import { Awaits } from "./awaits.ts";
 import { testOf } from "./held.ts";
@@ -256,7 +256,7 @@ export class StartedCalls {
       return !segs.includes("normalizeId") && (!segs.includes("query") || QUERY_TERMINALS.has(segs[segs.length - 1]!));
     }
     if (a.isQueryTerminal(x) || a.auth?.classify(x)?.k === "sync") return true;
-    if (promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
+    if (a.promiseStatic(x) || isSettle(x) || a.subtleMethod(x)) return a.classify(x).k === "sync";
     const own = a.functionOf(skipOuter(x.expression));
     // (`fn(x)`, of a function that is given it by all that call it.)
     return (own ? [own] : (a.handedTo(x.expression) ?? [])).some((f) => a.sync.has(f) && !(f as ts.FunctionDeclaration).asteriskToken && (isAsync(f) || promiseReturn(f) || (depth < 8 && a.returnsOf(f).some((r) => !!r && this.gives(r, depth + 1)))));
@@ -330,7 +330,7 @@ export class StartedCalls {
       if (ts.isSpreadElement(p) && ts.isArrayLiteralExpression(p.parent)) return this.waitOf(p.parent, true);
       if (ts.isConditionalExpression(p) && p.condition !== y) return this.waitOf(p, true); // (`Promise.all(ids ? ids.map(load) : [])`)
       // (What waits for the `Promise.all` is asked of that call.)
-      return ts.isCallExpression(p) && promiseStatic(p) === "all" && p.arguments[0] === y && this.isStarted(p) ? { at: p, list: y as ts.Expression } : undefined;
+      return ts.isCallExpression(p) && this.a.promiseStatic(p) === "all" && p.arguments[0] === y && this.isStarted(p) ? { at: p, list: y as ts.Expression } : undefined;
     }
     if (ts.isArrayLiteralExpression(p)) return this.waitOf(p, true);
     const fn = runOf(p);
@@ -352,7 +352,7 @@ export class StartedCalls {
     const p = y.parent;
     if (this.a.held.keeps(p, y)) return;
     if (ts.isVariableDeclaration(p) && !isLocalConst(p) && this.a.held.isFollowed(p)) return;
-    if (ts.isPropertyAccessExpression(p) && isSettle(p.parent)) return; // (what comes after it is asked of the `.then()`)
+    if (ts.isPropertyAccessExpression(p) && isSettle(outerOf(p).parent)) return; // (what comes after it is asked of the `.then()`)
     if (ts.isExpressionStatement(p) || ts.isVoidExpression(p)) return this.dropped(root, n, p);
     if (this.a.keptInClass(y as ts.Expression)) return void this.alone.add(n);
     if (!isList && this.pushed(root, n, gives)) return;
@@ -526,7 +526,7 @@ export class StartedCalls {
     };
     for (let n = at; n.parent && !isOwnRun(n); n = n.parent) {
       const p = n.parent;
-      const call = ts.isPropertyAccessExpression(p) && p.expression === n && isSettle(p.parent) ? (p.parent as ts.CallExpression) : undefined;
+      const call = ts.isPropertyAccessExpression(p) && p.expression === n && isSettle(outerOf(p).parent) ? (outerOf(p).parent as ts.CallExpression) : undefined;
       const h = call && (p as ts.PropertyAccessExpression).name.text !== "finally" ? call.arguments[(p as ts.PropertyAccessExpression).name.text === "catch" ? 0 : 1] : undefined;
       if (h) {
         const f = this.a.callbackOf(h);
@@ -695,7 +695,7 @@ export class StartedCalls {
 
   /** `ctx.auth`: it does not fail, and has nothing to do with the database. (And what is given to `Promise.resolve` is asked itself.) */
   isSafe(n: ts.CallExpression): boolean {
-    return !isSettle(n) && (this.a.chain(n)?.[1] === "auth" || ["resolve", "reject"].includes(promiseStatic(n) ?? ""));
+    return !isSettle(n) && (this.a.chain(n)?.[1] === "auth" || ["resolve", "reject"].includes(this.a.promiseStatic(n) ?? ""));
   }
   /** The first thing that runs after `n` and before `end` that is not known to leave no trace. */
   private between(n: ts.CallExpression, end: ts.Node, block: ts.Node): ts.Node | undefined {
@@ -819,7 +819,7 @@ export class StartedCalls {
       const x = skipOuter(e);
       if (ts.isConditionalExpression(x)) return wait(x.whenTrue, returned), wait(x.whenFalse, returned);
       if (ts.isBinaryExpression(x) && LOGICAL.has(x.operatorToken.kind)) return wait(x.left, returned), wait(x.right, returned);
-      if (ts.isCallExpression(x) && promiseStatic(x) === "all" && x.arguments[0]) {
+      if (ts.isCallExpression(x) && this.a.promiseStatic(x) === "all" && x.arguments[0]) {
         const list = skipOuter(x.arguments[0]);
         for (const y of ts.isArrayLiteralExpression(list) ? list.elements : []) if (!ts.isSpreadElement(y)) wait(y);
         return;
@@ -930,7 +930,7 @@ function memberOf(o: ts.ObjectLiteralExpression, name: string): ts.Node | undefi
   const p = o.properties.find((x) => x.name?.getText() === name);
   return p && ts.isPropertyAssignment(p) ? skipOuter(p.initializer) : p;
 }
-const isSettled = (x: ts.Node): boolean => ts.isPropertyAccessExpression(outerOf(x).parent) && isSettle(outerOf(x).parent.parent);
+const isSettled = (x: ts.Node): boolean => ts.isPropertyAccessExpression(outerOf(x).parent) && isSettle(outerOf(outerOf(x).parent).parent);
 const isIn = (n: ts.Node, of: ts.Node): boolean => of.pos <= n.pos && n.end <= of.end && n.getSourceFile() === of.getSourceFile();
 /** `const p = ...` in the statements of a function or a block. */
 const isLocalConst = (d: ts.VariableDeclaration): boolean => ts.isIdentifier(d.name) && ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const) && !(d.parent.flags & ts.NodeFlags.Using) && ts.isVariableStatement(d.parent.parent) && ts.isBlock(d.parent.parent.parent);

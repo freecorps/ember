@@ -382,7 +382,7 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(41); // level 41: `partial-write/accept` (#493)
+    expect(caps.level).toBe(42); // level 42: `events/skip`'s kind `session` (#235)
     expect(caps.features).toContain("replicas/publish");
   });
 });

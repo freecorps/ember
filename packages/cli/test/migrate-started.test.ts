@@ -678,7 +678,7 @@ export const f0 = written({ args: { id: v.id("docs") }, handler: async (ctx, { i
 `;
     const a = await app(`started-beside-${name}`, `${head.replace(/import \{ Triggers \}.*\n/, "")}${code}`);
     // (What a trigger keeps at module level is refused by itself, so the converted app does not run.)
-    const out = /innerDb|fired/.test(on) ? {} : await answered(a, [{ fn: "f0", kind: "mutation" }]);
+    const out = /innerDb\.insert|fired/.test(on) ? {} : await answered(a, [{ fn: "f0", kind: "mutation" }]);
     expect(holes(out)).toEqual({});
     return { out: out.f0!, items: a.r.findings.filter((f) => f.severity === "manual").map((f) => f.message).join("\n") };
   };
@@ -706,9 +706,10 @@ export const f0 = written({ args: { id: v.id("docs") }, handler: async (ctx, { i
   });
   it("knows what a trigger reads by `innerDb`", async () => {
     const on = 'triggers.register("docs", async (ctx: any) => { await ctx.innerDb.query("audit").first(); });\n';
-    const { items } = await beside("inner", on, 'ctx.db.patch(id, { body: "x" }), isPut(ctx)', 'async function isPut(ctx: MutationCtx) { return (await ctx.db.query("audit").first()) !== null; }\n');
-    expect(items).toContain("without `innerDb`"); // (the builder has its own item)
-    expect(items).not.toContain(" beside ");
+    // (It runs: a read by `innerDb` becomes one by `ctx.db`.)
+    const { out, items } = await beside("inner", on, 'ctx.db.patch(id, { body: "x" }), isPut(ctx)', 'async function isPut(ctx: MutationCtx) { return (await ctx.db.query("audit").first()) !== null; }\n');
+    expect(items).toBe("");
+    expect(out.converted).toEqual(out.original);
   });
 });
 

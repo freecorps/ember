@@ -8,8 +8,30 @@
 import ts from "typescript";
 import { outerOf, skipOuter, writeOf, type Analysis } from "./analyze.ts";
 
-/** A test is not deployed: what it calls is no caller. */
-export const isTest = (sf: ts.SourceFile): boolean => /\.(test|spec)\.[cm]?[jt]sx?$/.test(sf.fileName);
+/** Written by the app, in its functions directory or beside it: not a declaration file, nor a package. */
+export const isOwn = (sf: ts.SourceFile): boolean => !sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName);
+
+const deployed = new WeakMap<ts.Program, Set<ts.SourceFile>>();
+/** A test is not deployed: what it calls is no caller. One that the app imports is no test, whatever its name. */
+export function isTest(program: ts.Program, sf: ts.SourceFile): boolean {
+  const isNamedSo = (f: ts.SourceFile) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(f.fileName);
+  if (!isNamedSo(sf)) return false;
+  let app = deployed.get(program);
+  if (!app) {
+    deployed.set(program, (app = new Set(program.getSourceFiles().filter((f) => isOwn(f) && !isNamedSo(f)))));
+    const checker = program.getTypeChecker();
+    for (const f of app) {
+      const visit = (n: ts.Node): void => {
+        const spec = ts.isImportDeclaration(n) || ts.isExportDeclaration(n) ? n.moduleSpecifier : ts.isExternalModuleReference(n) ? n.expression : ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || n.expression.getText() === "require") ? n.arguments[0] : undefined;
+        const to = spec && checker.getSymbolAtLocation(spec)?.declarations?.find(ts.isSourceFile);
+        if (to) app!.add(to);
+        ts.forEachChild(n, visit);
+      };
+      visit(f);
+    }
+  }
+  return !app.has(sf);
+}
 
 /** The text a declaration is looked up by. A computed name (`["user"]`) has none: `of` would miss its uses. */
 export const textOf = (name: ts.Node | undefined): string | undefined => (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isPrivateIdentifier(name)) ? name.text : undefined);
@@ -20,6 +42,8 @@ export const isInNamespace = (n: ts.Node): boolean => {
   while (p && !ts.isModuleBlock(p)) p = p.parent;
   return !!p;
 };
+
+type Heritage = Record<"up" | "down", Map<ts.Node, Set<ts.Node>>>;
 
 export class References {
   private readonly a: Analysis;
@@ -42,7 +66,7 @@ export class References {
   constructor(a: Analysis) {
     this.a = a;
     this.checker = a.checker;
-    for (const sf of a.program.getSourceFiles()) if (!sf.isDeclarationFile && !/\/node_modules\//.test(sf.fileName) && !isTest(sf)) this.walk(sf);
+    a.eachFile((sf) => this.walk(sf), (sf) => isOwn(sf) && !isTest(a.program, sf));
     this.guess();
   }
 
@@ -61,6 +85,50 @@ export class References {
     for (const b of this.above(d)) for (const n of this.of(b)) if (!out.includes(n)) out.push(n);
     return out;
   }
+  /**
+   * The uses of a method by the type of a class that it overrides it in, or of one that overrides it: `desk.whoIs(ctx)`, of
+   * a `Desk` that is a `NightDesk`. (Not one by a type that only looks the same: `named` has all.)
+   */
+  ofKin(d: ts.Node): readonly ts.Identifier[] {
+    const name = ts.isClassElement(d) ? textOf(d.name) : undefined;
+    if (name === undefined || !this.members.has(name)) return [];
+    const kin = this.kinOf(d as ts.ClassElement, name).filter((m) => m !== d);
+    return kin.length ? this.named(name).filter((n) => this.declared(n).some((x) => kin.includes(x)) && !this.declared(n).includes(d as ts.Declaration)) : [];
+  }
+  /** Every `x.name` in the app, whatever it is of. */
+  named(name: string): readonly ts.Identifier[] {
+    return this.members.get(name) ?? [];
+  }
+  /** A member of a class, and those of its name in what the class extends or implements, and in what extends it, at any depth. */
+  private kinOf(d: ts.ClassElement, name: string): ts.Node[] {
+    const isStatic = (m: ts.Node) => !!(ts.getCombinedModifierFlags(m as ts.Declaration) & ts.ModifierFlags.Static);
+    const { up, down } = this.heritage;
+    return [up, down].flatMap((next) => {
+      const seen = new Set<ts.Node>([d.parent]);
+      for (const c of seen) for (const other of next.get(c) ?? []) seen.add(other);
+      return [...seen].flatMap((c) => (ts.isClassLike(c) || ts.isInterfaceDeclaration(c) ? (c.members as ts.NodeArray<ts.ClassElement | ts.TypeElement>).filter((m) => textOf(m.name) === name && isStatic(m) === isStatic(d)) : []));
+    });
+  }
+  /** Each class and interface of the app: those that it names in `extends` or `implements`, and those that name it there. */
+  private get heritage(): Heritage {
+    if (this.related) return this.related;
+    const out: Heritage = { up: new Map(), down: new Map() };
+    const link = (of: Map<ts.Node, Set<ts.Node>>, a: ts.Node, b: ts.Node) => void of.set(a, (of.get(a) ?? new Set()).add(b));
+    const visit = (n: ts.Node): void => {
+      if (ts.isClassLike(n) || ts.isInterfaceDeclaration(n))
+        for (const t of (n.heritageClauses ?? []).flatMap((h) => h.types)) {
+          const type = this.checker.getTypeAtLocation(t);
+          for (const b of (type.isIntersection() ? type.types : [type]).flatMap((x) => x.symbol?.declarations ?? [])) {
+            link(out.up, n, b);
+            link(out.down, b, n);
+          }
+        }
+      ts.forEachChild(n, visit);
+    };
+    this.a.eachFile(visit);
+    return (this.related = out);
+  }
+  private related: Heritage | undefined;
   /** Whether `r` names `d` itself, not what `d` overrides. */
   names(r: ts.Identifier, d: ts.Declaration): boolean {
     return this.declared(r).includes(d);

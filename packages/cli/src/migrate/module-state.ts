@@ -77,7 +77,7 @@ export class ModuleState {
       else for (const el of n.elements) if (ts.isBindingElement(el)) add(el.name, el, f);
     };
     for (const sf of sources) {
-      if (isTest(sf) || /(^|\/)test\.setup\.[cm]?[jt]sx?$/.test(sf.fileName)) continue; // (Convex deploys neither)
+      if (isTest(this.a.program, sf) || /(^|\/)test\.setup\.[cm]?[jt]sx?$/.test(sf.fileName)) continue; // (Convex deploys neither)
       const visit = (n: ts.Node): void => {
         if (ts.isTypeNode(n)) return;
         if ((ts.isVariableDeclaration(n) && !ts.isCatchClause(n.parent)) || (ts.isParameter(n) && isFnNode(n.parent))) {

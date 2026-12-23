@@ -8,7 +8,7 @@
 // Here too: what a module-level variable keeps of the database (documents as much as Promises). One isolate serves
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
-import { inType, isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { inType, isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
 import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
@@ -248,7 +248,7 @@ export class Caches {
       if (ts.isPropertyAccessExpression(p) && p.expression === x) return use(p, path);
       if (ts.isCallExpression(p) && p.expression !== x) {
         const callee = skipOuter(p.expression);
-        if (promiseStatic(p) === "all" && isField(path[0])) return out(p, path);
+        if (this.a.promiseStatic(p) === "all" && isField(path[0])) return out(p, path);
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "set" && p.arguments[1] === x) return this.isMap(callee.expression) ? from(callee.expression, [GET, ...path]) : lost(p);
         const f = a.functionOf(callee);
         const param = f && paramsOf(f)[p.arguments.indexOf(x)];
@@ -278,7 +278,7 @@ export class Caches {
       if (ts.isBinaryExpression(x) && x.operatorToken.kind === ts.SyntaxKind.EqualsToken) return from(x.right, path);
       if (ts.isCallExpression(x)) {
         const callee = skipOuter(x.expression);
-        if (promiseStatic(x) === "all" && x.arguments[0] && isField(path[0])) return from(x.arguments[0], path);
+        if (this.a.promiseStatic(x) === "all" && x.arguments[0] && isField(path[0])) return from(x.arguments[0], path);
         if (ts.isPropertyAccessExpression(callee) && callee.name.text === "get" && this.isMap(callee.expression)) return from(callee.expression, [GET, ...path]);
         const f = a.functionOf(callee);
         if (f) return returned(f, path);
@@ -591,7 +591,7 @@ export class Caches {
     let p: ts.Node = outer(call).parent;
     if (ts.isSpreadElement(p)) p = p.parent;
     for (; ts.isArrayLiteralExpression(p) || (ts.isCallExpression(p) && p.expression.getText() === "Array.from" && p.arguments.length === 1); p = p.parent);
-    const ps = ts.isCallExpression(p) ? promiseStatic(p) : undefined;
+    const ps = ts.isCallExpression(p) ? this.a.promiseStatic(p) : undefined;
     return !!ps && ps !== "resolve" && ps !== "reject"; // (`allSettled` and `race` have a reason of their own)
   }
   /** A cache of the last Promise of each key, to run one after another: a mutation already does. */

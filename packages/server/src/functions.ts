@@ -39,6 +39,7 @@ import { checkLimits, QUERY_LIMIT_KEYS, type Limits, type MutationMeta, type Que
 import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
 import type { StorageReader, StorageWriter } from "./files.ts";
+import type { ActionTokens, TokenMinter } from "./tokens.ts";
 import type { ListScheduledOptions, ScheduledFunction, SchedulerReader } from "./scheduled.ts";
 import type { AggregateRangeOptions } from "./aggregate.ts";
 import type { FieldTypeFromPath, IndexRange, IndexRangeBuilder, QueryInitializer } from "./query.ts";
@@ -219,6 +220,11 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
   scheduler: Scheduler;
   /** Upload tickets, download URLs, metadata, delete (PLAN §7). Refcounts follow `v.file()` fields automatically. */
   storage: StorageWriter;
+  /**
+   * Routable tokens (contracts.md "Routable tokens"): `ctx.tokens.mint({ purpose, ttlMs })` makes a string that leads back
+   * to this shard with no directory. Store its `hash` in a row, which decides access. Not in a local run (offline, optimistic).
+   */
+  tokens: TokenMinter;
   /** Runs a query in this transaction (see `QueryCtx.runQuery`). */
   runQuery<F extends FunctionReference<"query", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
   /**
@@ -360,6 +366,11 @@ export interface ActionCtx<DM extends GenericDataModel = AnyDataModel, Claims = 
   now: number;
   /** Files of this action's shard: read bytes, store new ones, URLs (PLAN §7). */
   storage: ActionStorage;
+  /**
+   * Routable tokens (contracts.md "Routable tokens"): `await ctx.tokens.verify(raw, { purpose, kind })` checks one and reads
+   * its shard with no request. `mint` as in a mutation, for this action's shard (not in an HTTP action).
+   */
+  tokens: ActionTokens;
   /** Images binding helpers (thumbnails). Throws when the Worker has no `EMBER_IMAGES` binding. */
   images: ActionImages;
   /**
@@ -691,12 +702,22 @@ export function markTokenRead(track: IdentityTrack | undefined): void {
   for (let t = track; t && !t.token; t = t.parent) t.token = true;
 }
 
-/** A deep copy of what a function could change in place. Anything else, such as an instance of an app's class, is shared. */
+/**
+ * A deep copy of the data a function could change in place. An instance of any other class is shared, methods and all: an
+ * action may get one from the app's `verify`, a socket keeps none (the runtime's `kept`).
+ */
 function copyOf<T>(x: T): T {
   if (typeof x !== "object" || x === null) return x;
   if (Array.isArray(x)) return x.map(copyOf) as T;
   if (x instanceof Date) return new Date(x.getTime()) as T;
   if (x instanceof Uint8Array) return Uint8Array.prototype.slice.call(x) as T; // a Node Buffer's own `slice` shares its memory
+  if (x instanceof ArrayBuffer) return x.slice(0) as T;
+  if (ArrayBuffer.isView(x)) {
+    // The other typed arrays and `DataView`: each on the bytes it covers, not the whole buffer behind it.
+    const view = x as ArrayBufferView & { length?: number };
+    const bytes = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+    return new (x.constructor as new (b: ArrayBufferLike, at: number, n: number) => T)(bytes, 0, view.length ?? view.byteLength);
+  }
   if (x instanceof Map) return new Map(Array.from(x, copyOf)) as T;
   if (x instanceof Set) return new Set(Array.from(x, copyOf)) as T;
   const proto = Object.getPrototypeOf(x) as object | null;

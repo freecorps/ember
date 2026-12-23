@@ -102,7 +102,8 @@ export const inAction = byName({ base: action })(${def()});\n`;
     expect(items[0]!.message).toMatch(/^role gives back the function builder it is given.*b\.ts:list/);
     expect(items.map((f) => [f.severity, /^`[^`]*`/.exec(f.message)?.[0]])).toEqual([["manual", undefined], ["manual", "`stored(query)`"], ["manual", "`usual()`"], ["manual", "`byName({ base: query })`"], ["manual", "`byNameUsual()`"], ["manual", "`listed([query])`"]]);
     const out = await compare(a, [{ fn: "list", kind: "query" }, { fn: "lend", kind: "mutation" }, { fn: "kept", kind: "query" }, ...["usualFn", "byNameFn", "byShortFn", "listedFn", "heldFn"].map((fn): Call => ({ fn, kind: "query" })), { fn: "byNameUsualFn", kind: "mutation" }]);
-    for (const x of Object.values(out)) for (const c of x.converted) expect(c).not.toEqual({ value: "secret" });
+    // Each stays as it was, asynchronous, and Ember refuses it: it answers nobody.
+    for (const [fn, x] of Object.entries(out)) expect(x.converted, fn).toEqual([1, 2].map(() => ({ error: expect.stringMatching(/returned a Promise/) })));
   }, 60_000);
 
   it("on a builder of convex-helpers, and under another", async () => {

@@ -7,8 +7,8 @@
     "codegen": "failed"
   },
   "ai-town": {
-    "manual": 19,
-    "roots": 18,
+    "manual": 20,
+    "roots": 19,
     "tsc": null,
     "codegen": "failed"
   },
@@ -19,20 +19,20 @@
     "codegen": "ok"
   },
   "chef": {
-    "manual": 16,
-    "roots": 16,
+    "manual": 13,
+    "roots": 13,
     "tsc": null,
     "codegen": "failed"
   },
   "convex-helpers": {
-    "manual": 49,
-    "roots": 49,
+    "manual": 47,
+    "roots": 47,
     "tsc": null,
     "codegen": "failed"
   },
   "fixture": {
-    "manual": 3,
-    "roots": 2,
+    "manual": 4,
+    "roots": 3,
     "tsc": 1,
     "codegen": "ok"
   }
