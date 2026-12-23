@@ -227,7 +227,7 @@ export const ADMIN_FEATURES = [
   "partial-write/accept",
   // level 42 (#235 slice 5): `POST auth/events/skip` takes `kind: "session"` too, at any N, where the app subscribes to
   // session events: the event a user reported in an app shard's `status().authSessions.stuckSessionEvents` fails on
-  // (auth-commands.md §9.3); a stuck `userGone` answers `needsForce` unless `force` is set
+  // (auth-commands.md §9.3); a stuck `delete` or `userGone` answers `needsForce` unless `force` is set
   "auth/events/skip-session",
 ] as const;
 

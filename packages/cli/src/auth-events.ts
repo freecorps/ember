@@ -13,7 +13,7 @@ export interface SkipResult {
   /** The skipped row's event (`needsForce`: the stuck row's). */
   event?: "create" | "update" | "delete" | "reconcile" | "sessionsResync" | "userGone";
   notStuck?: true;
-  /** The stuck row is the user's delete: not skipped without `--force` (the app would keep the user's data). */
+  /** The stuck row is the user's delete (or a session's, or `userGone`): not skipped without `--force` (the app would keep the user's data). */
   needsForce?: true;
   uver?: number;
   /** The same for a session event. */
@@ -34,6 +34,11 @@ export async function skipAuthEvents(t: AdminTarget, o: { userId: string; kind: 
 function sessionSkipLine(userId: string, r: SkipResult): string {
   if (r.error !== undefined) return `${r.shard}: error: ${r.error}`;
   if (r.notStuck) return `${r.shard}: not stuck (nothing skipped)`;
+  if (r.needsForce && r.event === "delete")
+    return (
+      `${r.shard}: not skipped: the stuck event is the end of one of ${userId}'s sessions${r.sev !== undefined ? ` (sev ${r.sev})` : ""}. Skipping it may leave the app showing that session as live. ` +
+      `Fix the subscriber so it applies, or pass --force and remove that session on ${r.shard} yourself`
+    );
   if (r.needsForce)
     return (
       `${r.shard}: not skipped: the stuck event is ${userId}'s userGone${r.sev !== undefined ? ` (sev ${r.sev})` : ""}. Skipping it leaves what the app keeps of the user's sessions. ` +
@@ -43,6 +48,8 @@ function sessionSkipLine(userId: string, r: SkipResult): string {
   switch (r.event) {
     case "userGone":
       return `${r.shard}: skipped userGone${at}. WARNING: the app on ${r.shard} still holds what it kept of ${userId}'s sessions, and Ember will not tell it again: remove it yourself`;
+    case "delete":
+      return `${r.shard}: skipped the delete${at}. WARNING: the app on ${r.shard} never saw that session end and may still show it as live: remove it yourself; the user's next events arrive as usual`;
     case "sessionsResync":
       return `${r.shard}: skipped a sessionsResync${at}: the app keeps the session list it had, which may name sessions that ended and miss new ones; the user's next events arrive as usual`;
     default:

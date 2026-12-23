@@ -42,6 +42,7 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/accept-sweep-boots.test.ts": 34,
   "test/singleton-guard.test.ts": 33,
   "test/accept-sweep-twice-3.test.ts": 30,
+  "test/killed-subscribers.test.ts": 27,
   "test/accept-sweep-rollback.test.ts": 26,
   "test/replicated-pull-shard.test.ts": 25,
   "test/rows-written.test.ts": 22,

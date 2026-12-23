@@ -7,7 +7,8 @@ import { internalMutation, v, type MutationCtx } from "@freecorps/ember-server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ADMIN_FEATURES, handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
 import type { InboxLineage } from "../src/auth-inbox.ts";
-import { SESSION_GAP_MS, SESSION_INBOX_DDL, sessionPick, sessionRecord, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEvent, type SessionImage, type SessionRowArgs } from "../src/auth-session-inbox.ts";
+import { auditAlso, INBOX_DDL, inboxRecord, type InboxAudit } from "../src/auth-inbox.ts";
+import { SESSION_GAP_MS, SESSION_INBOX_DDL, sessionBehind, sessionPick, sessionRecord, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEvent, type SessionImage, type SessionRowArgs } from "../src/auth-session-inbox.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/shard.ts";
 import { shardStub, sleep } from "./helpers.ts";
@@ -40,11 +41,14 @@ class Source {
   sev = new Map<string, number>();
   /** Per user, its last row to the shard; deleted users keep theirs. */
   sent = new Map<string, number>();
-  gone = new Set<string>();
+  /** When each deleted user was deleted. */
+  gone = new Map<string, number>();
   queue: SessionDelivery[] = [];
   asks: Array<{ userId: string; reason: ResyncReason }> = [];
   audits: Array<{ mark: number; epoch: string | null }> = [];
   down = false;
+  /** Its answers cannot be read by the shard (a session without an expiry), and are delivered as they are asked for. */
+  garbled = false;
   constructor(readonly shard: string, readonly k = 0) {
     sources.set(`${shard}/${k}`, this);
   }
@@ -65,18 +69,29 @@ class Source {
   }
   deleteUser(userId: string) {
     this.live.delete(userId);
-    this.gone.add(userId);
+    this.gone.set(userId, Date.now());
     this.sev.set(userId, (this.sev.get(userId) ?? 0) + 1);
     this.push(userId, { kind: "userGone" });
   }
   resync(userId: string, reason: ResyncReason) {
     const deleted = !this.live.has(userId);
-    this.push(userId, { kind: "sessionsResync", sessions: [...(this.live.get(userId)?.values() ?? [])], reason, ...(deleted ? { deleted: true } : {}) });
+    this.push(userId, { kind: "sessionsResync", sessions: [...(this.live.get(userId)?.values() ?? [])].map((s) => (this.garbled ? { ...s, expiresAt: NaN } : s)), reason, ...(deleted ? { deleted: true, at: this.gone.get(userId) ?? 0 } : {}) });
   }
-  /** Delivers what is queued (`lose`: those rows vanish after the shard acknowledged them, as a lost inbox entry does). */
-  async deliver(lose: number[] = []) {
-    const rows = this.queue.filter((r) => !lose.includes(r.pseq));
-    const answer = await shardStub(this.shard).authSessionEvents(this.shard, this.k, rows, { epoch: this.epoch, why: this.why, fn: FN });
+  /**
+   * Delivers what is queued. `lose`: those rows vanish after the shard acknowledged them, as a lost inbox entry does: the rows
+   * behind them follow the ones before (`noticed`: they still name them, as rows that never came do).
+   */
+  async deliver(lose: number[] = [], noticed = false) {
+    let prev: number | undefined;
+    const rows = this.queue.filter((r) => !lose.includes(r.pseq)).map((r) => {
+      const row = noticed || !lose.length ? r : { ...r, args: { ...r.args, prev: prev ?? r.pseq - 1 } as SessionRowArgs };
+      prev = r.pseq;
+      return row;
+    });
+    if (!noticed && lose.length && rows[0] && lose.some((p) => p < rows[0]!.pseq)) (rows[0].args as { prev: number }).prev = 0;
+    // As the real one: the last row's number, when nothing waits.
+    const tip = rows.length ? {} : { tip: Math.max(0, ...this.sent.values()) };
+    const answer = await shardStub(this.shard).authSessionEvents(this.shard, this.k, rows, { epoch: this.epoch, why: this.why, fn: FN, ...tip });
     if ("mark" in answer) this.queue = this.queue.filter((r) => r.pseq > answer.mark);
     return answer;
   }
@@ -91,6 +106,7 @@ const sessionEvents: NonNullable<NonNullable<EmberConfig["auth"]>["sessionEvents
     if (s.down) throw new Error("Auth object down");
     s.asks.push(...users);
     for (const u of users) s.resync(u.userId, u.reason);
+    if (s.garbled) await s.deliver();
   },
   audit: async (_env, k, target, mark, _cursor, epoch) => {
     const s = sourceOf(target, k);
@@ -247,9 +263,9 @@ describe("session events on an app shard", () => {
       s.resync("w", "restore");
       await s.deliver();
       expect(await until(() => seen(s.shard), (l) => l.length === 1)).toEqual(["resync:w:a+b:restore"]);
-      s.down = false;
-      await pass(s.shard, SESSION_GAP_MS);
-      await until(async () => s.asks.length, (n) => n === 1);
+      s.down = false; // its backoff ends by itself: time passed by hand here would have the shard ask twice
+      await until(async () => s.asks, (a) => a.length > 0);
+      expect(s.asks).toEqual([{ userId: "u", reason: "gap" }]);
       await s.deliver();
       expect((await until(() => seen(s.shard), (l) => l.length === 2))[1]).toBe("resync:u:a+b:gap");
     } finally {
@@ -347,6 +363,165 @@ describe("session events on an app shard", () => {
   });
 });
 
+describe("what an answer, or a lost row, may not do", () => {
+  const quiet = () => [vi.spyOn(console, "error").mockImplementation(() => undefined), vi.spyOn(console, "warn").mockImplementation(() => undefined)];
+  const loud = (spies: Array<{ mockRestore(): void }>) => spies.forEach((x) => x.mockRestore());
+
+  it("an answer the shard cannot read is asked for again after 10 minutes, not at once, and its user is in the status until one can be read", async () => {
+    const s = new Source("org:se-garbled");
+    const spies = quiet();
+    try {
+      s.event("create", "u", "a");
+      s.event("create", "w", "x");
+      await s.deliver();
+      await until(() => seen(s.shard), (l) => l.length === 2);
+      s.live.delete("w");
+      s.garbled = true;
+      Object.assign(s, { epoch: newEpoch(), why: "generation", pseq: 0, queue: [] });
+      await s.deliver();
+      const status = async () => (await shardStub(s.shard).status(s.shard)).authSessions!;
+      const waiting = await until(status, (a) => a.unreadable.count > 0);
+      expect(waiting).toMatchObject({ stuck: 0, unreadable: { count: 1, users: [{ userId: "u", since: expect.any(Number) }] } });
+      for (let i = 0; i < 5; i++) await alarm(s.shard);
+      expect(s.asks.filter((a) => a.userId === "u")).toHaveLength(1);
+      // Its later events wait with it.
+      s.event("create", "u", "b");
+      await s.deliver();
+      await alarm(s.shard);
+      expect((await seen(s.shard)).filter((l) => l.includes(":u:"))).toEqual(["create:u:a"]);
+      s.garbled = false;
+      await pass(s.shard, SESSION_GAP_MS);
+      await until(async () => s.asks.filter((a) => a.userId === "u").length, (n) => n === 2);
+      await s.deliver();
+      expect((await until(() => seen(s.shard), (l) => l.some((x) => x.startsWith("resync:u")))).at(-1)).toBe("resync:u:a+b:restore");
+      expect((await status()).unreadable).toEqual({ count: 0, users: [] });
+    } finally {
+      loud(spies);
+    }
+  });
+
+  it("a row it cannot read behind an answer it can has the sessions asked for once more: the answer does not know of it", async () => {
+    const s = new Source("org:se-behind-answer");
+    const spies = quiet();
+    try {
+      s.event("create", "u", "a");
+      await s.deliver();
+      await until(() => seen(s.shard), (l) => l.length === 1);
+      Object.assign(s, { epoch: newEpoch(), why: "generation", pseq: 0, queue: [] });
+      await s.deliver();
+      await until(async () => s.asks.length, (n) => n === 1);
+      s.event("delete", "u", "a");
+      (s.queue.at(-1)!.args as { kind: string }).kind = "renamed";
+      await s.deliver();
+      await until(async () => s.asks.length, (n) => n === 2);
+      await s.deliver();
+      expect((await until(() => seen(s.shard), (l) => l.length === 2))[1]).toBe("resync:u::restore");
+    } finally {
+      loud(spies);
+    }
+  });
+
+  it("entries that are there without their mark (a half-written delivery, accepted) are replaced by the re-send: nobody else from that source waits", async () => {
+    const s = new Source("org:se-half");
+    refuse.add("u");
+    s.event("create", "u", "a");
+    s.event("create", "w", "x");
+    const rows = [...s.queue];
+    await s.deliver();
+    await until(() => seen(s.shard), (l) => l.length === 1);
+    await sql(s.shard, `DELETE FROM "_ember_auth_session_hw"`);
+    s.queue = rows;
+    s.event("create", "w", "y");
+    expect(await s.deliver()).toMatchObject({ mark: 3 });
+    expect(await until(() => seen(s.shard), (l) => l.length === 2)).toEqual(["create:w:x", "create:w:y"]);
+    // Profile sync's insert has the same form.
+    const marks = await inDO(shardStub("org:se-half-profile"), (_i, st) => {
+      const sqlOf = { exec: (q: string, ...p: unknown[]) => ({ rows: st.storage.sql.exec(q, ...p).toArray() }) } as unknown as Parameters<typeof inboxRecord>[0];
+      for (const q of INBOX_DDL) sqlOf.exec(q);
+      const row = { pseq: 1, fn: "users:sync", args: { event: "create" as const, user: { id: "u" }, key: "k", uver: 1, at: 1, prev: 0 } };
+      const once = () => inboxRecord(sqlOf, 0, [row], { epoch: s.epoch, why: "first", fn: "users:sync" });
+      const first = once();
+      sqlOf.exec(`DELETE FROM "_ember_auth_inbox_hw"`);
+      return [first, once()];
+    });
+    expect(marks).toEqual([{ mark: 1, key: "k" }, { mark: 1, key: "k" }]);
+  });
+
+  it("an answer that says a user was deleted dates the tombstone from the deletion: imported again after 30 days, their first events apply", async () => {
+    const s = new Source("org:se-deleted-at");
+    const deletedAt = Date.now() - 31 * 86_400_000;
+    s.event("create", "u", "a");
+    await s.deliver();
+    await until(() => seen(s.shard), (l) => l.length === 1);
+    s.live.delete("u");
+    s.gone.set("u", deletedAt);
+    s.sev.set("u", 2);
+    s.resync("u", "restore");
+    await s.deliver();
+    await until(() => seen(s.shard), (l) => l.length === 2);
+    expect(await sql(s.shard, `SELECT "gone_at" FROM "_ember_auth_sev"`)).toEqual([{ gone_at: deletedAt }]);
+    s.sev.set("u", 0);
+    s.event("create", "u", "z");
+    await s.deliver();
+    expect(await until(() => seen(s.shard), (l) => l.length === 3)).toEqual(["create:u:a", "gone:u", "create:u:z"]);
+  });
+
+  it.each<[string, number, (s: Source) => Promise<unknown>]>([
+    ["the next row names it", 1, (s) => (s.event("create", "v", "1"), s.deliver([2], true))],
+    // The answer's own row follows the lost one too, so it is noticed a second time, and no more.
+    ["the source says its last row", 2, (s) => ((s.queue = []), s.deliver())],
+  ])("a row that never came is noticed at once, though nothing of its user follows: %s", async (name, audits, reveal) => {
+    const s = new Source(`org:se-behind-${name.length}`);
+    const spies = quiet();
+    try {
+      s.event("create", "u", "a");
+      await s.deliver();
+      await until(() => seen(s.shard), (l) => l.length === 1);
+      s.event("delete", "u", "a"); // lost
+      await reveal(s);
+      await until(async () => s.audits, (a) => a.length > 0);
+      expect(s.audits).toEqual([{ mark: 1, epoch: s.epoch }]);
+      await s.deliver();
+      expect((await until(() => seen(s.shard), (l) => l.some((x) => x.startsWith("resync:")))).filter((l) => l.includes(":u:"))).toEqual(["create:u:a", "resync:u::restore"]);
+      for (let i = 0; i < 3; i++) {
+        await until(() => sql(s.shard, `SELECT 1 FROM _ember_rt_meta WHERE k = 'session_audit'`), (r) => r.length === 0);
+        await s.deliver();
+      }
+      expect(s.audits).toHaveLength(audits);
+    } finally {
+      loud(spies);
+    }
+  });
+
+  it("a new epoch's numbering, which goes on from the old one's, is not taken for a loss until its first row is here", async () => {
+    const out = await inDO(shardStub("org:se-behind-epoch"), (_i, st) => {
+      const sqlOf = { exec: (q: string, ...p: unknown[]) => ({ rows: st.storage.sql.exec(q, ...p).toArray() }) } as unknown as Parameters<typeof sessionRecord>[0];
+      for (const q of SESSION_INBOX_DDL) sqlOf.exec(q);
+      const [e1, e2] = [1, 2].map(() => ({ epoch: newEpoch(), why: "first" as const, fn: FN })) as [InboxLineage, InboxLineage];
+      const row = (pseq: number, prev: number): SessionDelivery => ({ pseq, fn: FN, args: { kind: "create", userId: "u", sev: pseq, key: `${pseq}`, prev, at: 1, session: image("u", "s") } });
+      const behind = (l: InboxLineage, rows: SessionDelivery[], record = true) => {
+        const at = sessionBehind(sqlOf, 0, rows, l);
+        if (record) sessionRecord(sqlOf, 0, rows, l, 1);
+        return at;
+      };
+      return { never: behind(e1, [row(3, 2)], false), first: behind(e1, [row(2, 0)]), switched: behind(e2, [row(10, 9)], false), told: behind(e2, []), firstOfNew: behind(e2, [row(10, 9)]), then: behind(e2, [row(12, 11)]) };
+    });
+    expect(out).toEqual({ never: 0, first: null, switched: null, told: null, firstOfNew: null, then: 10 });
+  });
+
+  it("an audit already owed takes in what else was lost, from the lower mark, or from 0 across epochs", () => {
+    const owed = (more: Partial<InboxAudit> = {}): InboxAudit => ({ id: "old", marks: { 0: 5, 1: 7 }, epochs: { 0: "e", 1: "e" }, left: [0, 1], at: 9, ...more });
+    expect(auditAlso(null, 1, 4, "e", "new")).toEqual({ id: "new", marks: { 1: 4 }, epochs: { 1: "e" }, left: [1], at: 0 });
+    expect(auditAlso(owed(), 0, 6, "e", "new")).toEqual(owed()); // covered
+    expect(auditAlso(owed(), 0, 3, "e", "new")).toEqual(owed({ id: "new", marks: { 0: 3, 1: 7 }, after: {}, at: 0 }));
+    // Its first page has fixed how far it goes: it starts again, and the other's cursor stays.
+    const cursors = { 0: { after: 8, until: 9 }, 1: { after: 8, until: 9 } };
+    expect(auditAlso(owed({ after: cursors }), 0, 9, "e", "new")).toEqual(owed({ id: "new", after: { 1: cursors[1] }, at: 0 }));
+    expect(auditAlso(owed(), 0, 6, "f", "new")).toEqual(owed({ id: "new", marks: { 0: 0, 1: 7 }, epochs: { 0: null, 1: "e" }, after: {}, at: 0 }));
+    expect(auditAlso(owed({ left: [1] }), 0, 6, "f", "new")).toEqual(owed({ id: "new", marks: { 0: 6, 1: 7 }, epochs: { 0: "f", 1: "e" }, left: [1, 0], after: {}, at: 0 }));
+  });
+});
+
 describe("the lineage and restores, of each queue on its own", () => {
   it("a newer epoch of the Auth object: every user from it gets a resync, asked at once, one with only waiting entries too; the older epoch is refused", async () => {
     const s = new Source("org:se-switch");
@@ -373,6 +548,7 @@ describe("the lineage and restores, of each queue on its own", () => {
       const after = (await until(() => seen(s.shard), (l) => l.length >= 6)).slice(3).sort();
       // u's event 2 is in the resync behind it, not applied by itself over the old timeline's 2.
       expect(after).toEqual(["gone:w", "resync:g:1+2:restore", "resync:u:a+c:restore"]);
+      expect(s.audits).toEqual([]); // the switch asks for everyone by itself
       // Nothing of the old numbering waits (g's second event).
       expect(await sql(s.shard, `SELECT "userId", "sev" FROM "_ember_auth_session_inbox"`)).toEqual([]);
       expect(await shardStub(s.shard).authSessionEvents(s.shard, 0, [], { epoch: old, why: "first", fn: FN })).toEqual({ refused: "stale_epoch", epoch: s.epoch });
@@ -560,6 +736,126 @@ describe("where nothing subscribes, and the operator's skip", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  it("a session's delete is not skipped without force: the app would go on showing the session", async () => {
+    const s = new Source("org:se-skip-delete");
+    s.event("create", "u", "a");
+    await s.deliver();
+    await until(() => seen(s.shard), (l) => l.length === 1);
+    refuse.add("u");
+    s.event("delete", "u", "a");
+    await s.deliver();
+    await until(async () => (await shardStub(s.shard).status(s.shard)).authSessions!.stuck, (n) => n === 1);
+    expect(await shardStub(s.shard).authSessionSkip(s.shard, "u")).toEqual({ needsForce: true, event: "delete", sev: 2 });
+    expect(await last(s.shard, "u")).toBe(1);
+    expect(await shardStub(s.shard).authSessionSkip(s.shard, "u", true)).toEqual({ skipped: 2, event: "delete" });
+  });
+
+  it("the app stops subscribing: what waited, IP addresses included, goes with the shard's next alarm; subscribed again, its users get a resync", async () => {
+    const s = new Source("org:se-unsubscribed");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      refuse.add("u");
+      s.event("create", "u", "a");
+      await s.deliver();
+      await until(() => sql(s.shard, `SELECT "attempts" FROM "_ember_auth_sev"`), (r) => Number(r[0]?.attempts) >= 1);
+      setEmberConfig(config);
+      await evictDurableObject(shardStub(s.shard));
+      await until(async () => (await alarm(s.shard), sql(s.shard, `SELECT 1 FROM "_ember_auth_session_inbox"`)), (r) => r.length === 0);
+      setEmberConfig(withHook);
+      await evictDurableObject(shardStub(s.shard));
+      refuse.clear();
+      s.event("create", "u", "b");
+      await s.deliver();
+      expect(await until(async () => s.asks, (a) => a.length > 0)).toEqual([{ userId: "u", reason: "restore" }]);
+      await s.deliver();
+      expect(await until(() => seen(s.shard), (l) => l.length > 0)).toEqual(["resync:u:a+b:restore"]);
+    } finally {
+      setEmberConfig(withHook);
+      warn.mockRestore();
+    }
+  });
+
+  it("the shard's maintenance prunes what is older than 30 days, and only that; a tombstone counts from its event, not from its arrival", async () => {
+    const s = new Source("org:se-prune");
+    const DAY = 86_400_000;
+    const at = Date.now() - 5 * DAY;
+    for (const u of ["old", "new"]) {
+      s.event("create", u, "a");
+      s.deleteUser(u);
+      s.queue.at(-1)!.args.at = at;
+    }
+    await s.deliver();
+    await until(() => seen(s.shard), (l) => l.length === 4);
+    expect(await sql(s.shard, `SELECT DISTINCT "gone_at" FROM "_ember_auth_sev"`)).toEqual([{ gone_at: at }]);
+    await sql(s.shard, `UPDATE "_ember_auth_sev" SET "gone_at" = ? WHERE "userId" = 'old'`, Date.now() - 31 * DAY);
+    for (const [u, days] of [["old", 31], ["new", 29]] as const) await sql(s.shard, `INSERT INTO "_ember_auth_resyncs" VALUES (?, 1, 2, 'gap', ?)`, u, Date.now() - days * DAY);
+    await inDO(shardStub(s.shard), (i) => (i as unknown as { maintenance(): Promise<void> }).maintenance());
+    expect(await sql(s.shard, `SELECT "userId" FROM "_ember_auth_sev"`)).toEqual([{ userId: "new" }]);
+    expect(await sql(s.shard, `SELECT "userId" FROM "_ember_auth_resyncs"`)).toEqual([{ userId: "new" }]);
+  });
+
+  it("deliveries do not pace a failing subscriber: a later event of the user leaves its backoff as it is", async () => {
+    const s = new Source("org:se-paced");
+    refuse.add("u");
+    s.event("create", "u", "a");
+    await s.deliver();
+    await until(() => sql(s.shard, `SELECT "attempts" FROM "_ember_auth_sev"`), (r) => Number(r[0]?.attempts) >= 1);
+    const at = Date.now() + 3_600_000;
+    await sql(s.shard, `UPDATE "_ember_auth_sev" SET "next_at" = ?`, at);
+    s.event("create", "u", "b");
+    await s.deliver();
+    expect(await sql(s.shard, `SELECT "next_at" FROM "_ember_auth_sev"`)).toEqual([{ next_at: at }]);
+  });
+
+  it("a request for a user's sessions is not repeated before 10 minutes; one the Auth object never answers is given up, and backs that object off", async () => {
+    const s = new Source("org:se-asked-again");
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const real = sessionEvents.resync;
+    try {
+      s.event("create", "u", "a");
+      s.event("create", "u", "b");
+      await s.deliver([1]);
+      await alarm(s.shard);
+      await pass(s.shard, SESSION_GAP_MS);
+      await until(async () => s.asks.length, (n) => n === 1);
+      await alarm(s.shard);
+      await pass(s.shard, SESSION_GAP_MS - 60_000);
+      expect(s.asks).toHaveLength(1);
+      await pass(s.shard, 60_000);
+      await until(async () => s.asks.length, (n) => n === 2);
+
+      const waits: number[] = [];
+      sessionEvents.resync = () => new Promise(() => {});
+      await sql(s.shard, `UPDATE "_ember_auth_sev" SET "asked_at" = 1, "next_at" = 1`);
+      await inDO(shardStub(s.shard), async (i) => {
+        const set = globalThis.setTimeout;
+        // Only the bound of the call is cut short.
+        globalThis.setTimeout = ((f: () => void, ms?: number) => (ms === 10_000 && waits.push(ms), set(f, ms === 10_000 ? 5 : ms))) as never;
+        try {
+          await (i as unknown as { authSessionsTurn(): Promise<void> }).authSessionsTurn();
+        } finally {
+          globalThis.setTimeout = set;
+        }
+      });
+      expect(waits).toEqual([10_000]);
+      expect(await sql(s.shard, `SELECT "ask_tries" FROM "_ember_auth_session_hw"`)).toEqual([{ ask_tries: 1 }]);
+    } finally {
+      sessionEvents.resync = real;
+      error.mockRestore();
+    }
+  });
+
+  it("a source past the Auth objects there are is refused, and a list cut short says so to the app", async () => {
+    const s = new Source("org:se-bounds");
+    const call = (k: number) => shardStub(s.shard).authSessionEvents(s.shard, k, [], { epoch: s.epoch, why: "first", fn: FN }).then(() => "resolved", (e: Error) => e.message);
+    expect(await call(1)).toBe("resolved");
+    for (const k of [2, -1, 0.5]) expect(await call(k)).toMatch(/is not an Auth object of 2/);
+    s.push("u", { kind: "sessionsResync", sessions: [image("u", "a")], reason: "gap", truncated: true }, 1);
+    await s.deliver();
+    await until(() => seen(s.shard), (l) => l.length === 1);
+    expect(JSON.parse((await labels(s.shard))[0]!)).toEqual({ kind: "sessionsResync", userId: "u", sessions: [image("u", "a")], reason: "gap", truncated: true });
   });
 
   it("without the hook the delivery is refused, no table exists, and the status says nothing", async () => {

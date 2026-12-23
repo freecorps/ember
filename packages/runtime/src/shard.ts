@@ -146,7 +146,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
-import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
+import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -157,8 +157,8 @@ import { deflateFrame, ZFRAME_MIN_CHARS, zframeSupported } from "./zframe.ts";
 import { EphemeralChannels, memberId, type EphemeralAttachment } from "./ephemeral.ts";
 import { queryAdvice, ReactivityLog, reactivityReport, returnedOf, type ProfileResult, type ReactivityReport } from "./reactivity.ts";
 import { AUTH_COMMANDS_BACKOFF_BASE_MS, AUTH_COMMANDS_BACKOFF_MAX_MS, AUTH_COMMANDS_BATCH, AUTH_COMMANDS_TIMEOUT_MS, CMD_KEYS_PAIR, cmdBatch, cmdCallFailed, cmdCheckAnswer, cmdKeysAt, cmdNextAt, cmdPairs, cmdPending, cmdRecord, cmdResolveKeys, cmdSend, cmdStuck, cmdTablesExist, type AuthCommandAnswer } from "./auth-commands.ts";
-import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
-import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, sessionAsked, sessionAskFailed, sessionBookmarkMarks, sessionDefer, sessionDue, sessionEvent, sessionFailed, sessionMarks, sessionNextAt, sessionPick, sessionPrune, sessionRecord, sessionSkip, sessionStatus, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEntry, type SessionSkipAnswer, type SessionStatus } from "./auth-session-inbox.ts";
+import { AUDIT_CALL_TIMEOUT_MS, auditAfterTurn, auditAlso, auditCalls, auditDue, INBOX_DDL, inboxApplied, inboxAuditOwed, inboxBookmarkMarks, inboxDefer, inboxDueUsers, inboxFailed, inboxMarks, inboxNextAt, inboxNoteBookmark, inboxPick, inboxPrune, inboxReconciled, inboxRecord, inboxRestored, inboxSkip, inboxStuck, inboxStuckCount, inboxSweep, inboxSweeping, inboxUpgrade, LINEAGE_EPOCH, STUCK_AFTER, SWEEP_PAGE, type InboxAnswer, type InboxAudit, type InboxDelivery, type InboxLineage, type InboxMarks, type InboxRow, type SkipAnswer, type StuckUser } from "./auth-inbox.ts";
+import { SESSION_ASK_PAGE, SESSION_GAP_MS, SESSION_INBOX_DDL, sessionApplied, sessionAsked, sessionAskFailed, sessionBehind, sessionBookmarkMarks, sessionDefer, sessionDue, sessionEvent, sessionFailed, sessionForget, sessionHead, sessionMarks, sessionNextAt, sessionPick, sessionPrune, sessionRecord, sessionSkip, sessionStatus, sessionSweep, sessionSweeping, type ResyncReason, type SessionDelivery, type SessionEntry, type SessionSkipAnswer, type SessionStatus } from "./auth-session-inbox.ts";
 import { ACCEPT_TRIAL, acceptedOf, acceptedUnusable, acceptHalfSaved, TRIAL_DUE, TRIAL_RUNNING, VERIFY_SCHEMA, type AcceptAnswer, type AcceptResult, type PartialWriteAccepted } from "./accept.ts";
 import { AHEAD_MARKER_KEY, aheadFinishDecision, isAheadMarker, type AheadMarker, type BookmarkRow, type RestoreFinishInfo, type RestoreOutcome, type RestorePrepared, type RestoreRpc } from "./restore.ts";
 
@@ -1246,6 +1246,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** #235: when session events (or their restore audit) are next due, and whether their tables exist here: as the two above. */
   private nextSessionAt: number | null | undefined = undefined;
   private sessionTables: boolean | undefined = undefined;
+  /** What an app that no longer subscribes left waiting is gone (`forgetSessions`). */
+  private sessionsForgotten = false;
   /** #235: whether this shard holds `_ember_auth_commands` (its first command creates it), probed once, set by a commit that wrote one. */
   private cmdTables: boolean | undefined = undefined;
   /** #235: when the Auth commands' first pair is next due, as `armAlarm` last read it; dropped by a commit that wrote one and by each send. */
@@ -6142,14 +6144,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return;
       }
       this.stuckWarned = 0;
-      // A row is applied as it is picked, with no await in between (a delivery during one could replace it). §5.2: a row
+      // A row is applied as it is picked, with no await in between (a delivery during one could replace it; a marker's wait
+      // is followed by another pick). §5.2: a row
       // older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its id's tag), never
       // applied blindly: their homes are read together after (#396: `rows`, one call per home), then each is picked again.
       const late: InboxRow[] = [];
       for (const userId of due) {
-        const p = this.driver.transaction(() => inboxPick(this.driver, userId, Date.now()));
-        if (p?.late) late.push(p.row);
-        else if (p) this.applyInboxRow(p.row);
+        const row = await this.applyInboxUser(userId);
+        if (row) late.push(row);
       }
       if (!late.length) return;
       const answers = await this.readHomes(late.map((r) => r.args.user.id));
@@ -6160,8 +6162,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           this.driver.transaction(() => this.inboxFail(row, errInfo(answer ? new Error(answer.error) : new Error("no answer from the user's home"), "internal")));
           continue;
         }
-        const p = this.driver.transaction(() => (inboxReconciled(this.driver, row, answer, Date.now()), inboxPick(this.driver, userId, Date.now())));
-        if (p && !p.late) this.applyInboxRow(p.row);
+        await this.applyInboxUser(userId, () => inboxReconciled(this.driver, row, answer, Date.now()));
       }
     } catch (e) {
       console.error(`ember: auth inbox turn failed (retried by the next alarm): ${errInfo(e, "internal").message}`);
@@ -6233,6 +6234,96 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     else if (this.stuckWarned === STUCK_WARNINGS + 1) console.warn(`ember: stuckProfileSync: more users became stuck in this turn (status().authInbox counts them)`);
   }
 
+  /**
+   * The user's newest row, applied, or answered when it is late (to be reconciled first). `before`: in the transaction that
+   * picks it. After a sign of a kill it runs under a marker, picked again once that is durable.
+   */
+  private async applyInboxUser(userId: string, before?: () => void): Promise<InboxRow | null> {
+    for (let marked: string | null = null; ; before = undefined) {
+      const p = this.driver.transaction(() => (before?.(), inboxPick(this.driver, userId, Date.now())));
+      if (!p) return null;
+      if (p.late) return p.row;
+      const { key, at } = p.row.args;
+      if (key === marked || !this.inboxCareful(Math.max(p.row.nextAt, at), p.row.error)) return this.applyInboxRow(p.row), null;
+      marked = key;
+      await this.markSubscriber({ lane: "profile", userId, source: p.row.source, key });
+    }
+  }
+
+  // ------------------------------------------------------------------ subscribers that kill the shard (#235; as #505's jobs)
+
+  private readonly subscriberKills = new SubscriberKills({ getMeta: (k) => this.getMeta(k), setMeta: (k, v) => this.setMeta(k, v), deleteMeta: (k) => this.deleteMeta(k), inTransaction: () => this.driver.depth > 0 });
+  /** This alarm turn's inbox entries run one by one under a marker: from its start (a sign of a kill), or since the first that did. */
+  private inboxMarking = false;
+  /** The turn before found a marker. Lost with the instance: then the platform's retry, or an entry's lateness, is the sign. */
+  private inboxSuspect = false;
+
+  /**
+   * The auth inboxes' part of an alarm turn: profile sync's, then session events'. A subscriber that kills the shard (a CPU
+   * or memory limit) takes back everything the turn did, its own attempt included. So once there is a sign of a kill each
+   * entry runs under a marker, stored and durable before it (`markSubscriber`), as is then the outcome of the one before.
+   * The turn that finds a marker (`recordSubscriberKill`) runs no subscriber: the shard's other work gets that turn whole.
+   * Nothing is written while there is no sign.
+   */
+  private async authEventsTurn(retry: boolean): Promise<void> {
+    this.inboxMarking = retry || this.inboxSuspect;
+    const marks = this.inboxMarks;
+    if (this.cfg.auth?.appSync) await this.authInboxTurn();
+    if (this.cfg.auth?.sessionEvents) await this.authSessionsTurn();
+    else this.forgetSessions();
+    this.inboxSuspect = false;
+    if (this.inboxMarks === marks) return;
+    // A kill in a later task must not bring the last marker back.
+    this.subscriberKills.clear();
+    await this.ctx.storage.sync();
+  }
+  /** Markers written by this instance. */
+  private inboxMarks = 0;
+
+  /** Whether an entry due since `since` runs under a marker: a sign of a kill, its own lateness or last failure included. */
+  private inboxCareful(since: number, error: string | null): boolean {
+    return this.inboxMarking || Date.now() - since > LATE_JOB_MS || subscriberKilled(error);
+  }
+
+  private async markSubscriber(m: SubscriberMark): Promise<void> {
+    // The next entries too: this one's outcome is durable only with the next marker, or at the turn's end.
+    this.inboxMarking = true;
+    this.inboxMarks++;
+    this.subscriberKills.mark(m);
+    await this.ctx.storage.sync();
+  }
+
+  /** Whether a marker is there: the turn that wrote it died, and its entry, if still there, has failed once more. */
+  private async recordSubscriberKill(): Promise<boolean> {
+    const m = this.subscriberKills.read();
+    if (!m) return false;
+    this.inboxSuspect = true;
+    let attempts = 0;
+    try {
+      this.driver.transaction(() => {
+        const now = Date.now();
+        const error = `${SUBSCRIBER_KILLED.code}: ${SUBSCRIBER_KILLED.message}`;
+        const delay = (a: number) => this.backoff(a);
+        if (m.lane === "session" && this.hasSessions()) {
+          const e = sessionHead(this.driver, m.userId, m.source);
+          if (e?.args.key === m.key) attempts = sessionFailed(this.driver, e, error, now, delay);
+        } else if (m.lane === "profile" && this.hasInbox()) {
+          const p = inboxPick(this.driver, m.userId, now);
+          if (p?.row.args.key === m.key) attempts = inboxFailed(this.driver, p.row, error, now, delay);
+        }
+        this.subscriberKills.clear();
+      });
+    } catch (e) {
+      console.error(`ember: the subscriber that ran when the shard stopped could not be recorded: ${errInfo(e, "internal").message}`);
+      this.subscriberKills.clear();
+    }
+    this.nextInboxAt = undefined;
+    this.nextSessionAt = undefined;
+    await this.ctx.storage.sync();
+    if (attempts) console.warn(`ember: ${m.lane === "session" ? "session events" : "auth inbox"}: user ${m.userId}: ${SUBSCRIBER_KILLED.message}; attempt ${attempts} counted${attempts >= STUCK_AFTER ? ` (\`ember auth events skip --kind ${m.lane}\`)` : ""}`);
+    return true;
+  }
+
   /** The app's `internal.users.sync` for one row, under `_ember_auth_sync`'s check, in one transaction (as a mutation job). */
   private applyInboxRow(row: InboxRow): void {
     const { event, user, key } = row.args;
@@ -6284,6 +6375,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return this.sessionTables;
   }
 
+  /** Once per instance, where the app does not subscribe: what it left waiting when it did goes (`sessionForget`). */
+  private forgetSessions(): void {
+    if (this.sessionsForgotten || this.readOnlyStop) return;
+    if (this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length) this.driver.transaction(() => sessionForget(this.driver));
+    this.sessionsForgotten = true;
+  }
+
   /** The next due user, the users of an older epoch (now), or the restore audit's next try. */
   private sessionAlarmAt(): number | null {
     const has = this.hasSessions();
@@ -6304,7 +6402,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const had = this.hasSessions();
     const answer = this.driver.transaction(() => {
       if (!had) for (const q of SESSION_INBOX_DDL) this.driver.exec(q);
-      return sessionRecord(this.driver, source, rows, lineage, Date.now());
+      const behind = sessionBehind(this.driver, source, rows, lineage);
+      const a = sessionRecord(this.driver, source, rows, lineage, Date.now());
+      if (behind !== null && !("refused" in a)) {
+        console.warn(`ember: session events: rows from Auth object ${source} above ${behind} are missing here (this shard was restored, or lost them): their users are asked for`);
+        this.setMeta(SESSION_AUDIT, JSON.stringify(auditAlso(this.auditOwed(SESSION_AUDIT), source, behind, lineage.epoch, crypto.randomUUID())));
+      }
+      return a;
     });
     this.sessionTables = true;
     this.nextSessionAt = undefined;
@@ -6345,12 +6449,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.stuckWarned = 0;
       const asks = new Map<number, Array<{ userId: string; reason: ResyncReason }>>();
       let room = MAX_JOBS_PER_ALARM;
-      for (const { userId, source } of due) {
+      for (const { userId, source, at } of due) {
         // A user's events in a row while they apply; one that fails has backed off, and what is left past `room` is still due.
-        while (room > 0) {
+        for (let marked: string | null = null; room > 0; ) {
           const t = this.driver.transaction(() => sessionPick(this.driver, userId, source, now));
           if (t && "ask" in t) asks.set(source, [...(asks.get(source) ?? []), { userId, reason: t.ask }]);
           if (!t || "ask" in t) break;
+          const { key } = t.apply.args;
+          if (key !== marked && this.inboxCareful(at, t.apply.state.error)) {
+            // Picked again after the wait: a delivery, or a skip, may have changed what comes next.
+            marked = key;
+            await this.markSubscriber({ lane: "session", userId, source, key });
+            continue;
+          }
           room--;
           if (!this.applySessionEntry(t.apply)) break;
         }
@@ -6748,6 +6859,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         return;
       }
       kind = await this.jobTurn(retry);
+      // A turn after a kill, a job's or a subscriber's, runs neither: the platform drops an alarm that fails 7 times in a row.
+      if (await this.recordSubscriberKill()) kind = "record";
       if (JOB_TEST_FLAG) jobKillTest.onTurn?.(this.shardName ?? "", kind, retry);
       // An app alarm is a request (§6.1): a due pull check runs first (up to `waitMs`). The live-subscription alarm's own
       // check is this one too (D-55).
@@ -6827,8 +6940,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (marked) await this.ctx.storage.sync();
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       if (this.due.active) await this.dueTurn(gateFailed);
-      if (this.cfg.auth?.appSync) await this.authInboxTurn();
-      if (this.cfg.auth?.sessionEvents) await this.authSessionsTurn();
+      if (kind === "normal") await this.authEventsTurn(retry);
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
       // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
       if (this.hasAuthCommands()) commands = this.authCommandsTurn();

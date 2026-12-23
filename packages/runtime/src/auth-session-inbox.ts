@@ -8,7 +8,8 @@
 // - **Apply** (`sessionPick`, `sessionApplied`): per (user, source), the entry `last + 1`, in the subscriber's transaction
 //   with the new `last`. An entry after a gap waits, and holds only its user.
 // - **A gap** older than `SESSION_GAP_MS` asks the source for the user's current sessions (`sessionsResync`), which passes
-//   everything at or below its `sev`.
+//   everything at or below its `sev`. A row that follows one this shard never got (`sessionBehind`) says so at once: its Auth
+//   object is audited from there.
 // - **A newer epoch** of the source (it was restored, or its queue rebuilt) restarts the numbering: every user held from
 //   it waits for a resync (`last` = `AWAITING`), asked at once. `gen` counts the epochs, so the switch itself is one row; the
 //   users follow a page at a time (`sessionSweep`), or as they are touched.
@@ -41,7 +42,11 @@ interface SessionRowBase {
   /** Unique per row, and the row before it to this shard (`prev`): the lineage's self-checks (`auth-inbox.ts`). */
   key: string;
   prev?: number;
-  /** When it was committed on the Auth object. */
+  /**
+   * When it was committed on the Auth object. On a resync that says `deleted`: when the USER was deleted, never when the
+   * answer was written (0: the Auth object does not know any more). The tombstone here is dated from it, so it is over
+   * before the Auth object forgets the user and numbers one imported again from 1.
+   */
   at: number;
 }
 /** What one row carries. */
@@ -75,15 +80,16 @@ export const AWAITING = -1;
 
 /**
  * Created by the first delivery. `_ember_auth_sev`: one row per (user, source), its next turn in `next_at` (null: nothing
- * waits). `ask_*` in the mark's row: the source's own backoff when it does not answer a resync request.
+ * waits; `unreadable`: since when the answers it waits for cannot be read here). `ask_*` in the mark's row: the source's own backoff when it does not answer a resync request.
  */
 export const SESSION_INBOX_DDL = [
   `CREATE TABLE IF NOT EXISTS "_ember_auth_session_inbox" ("userId" TEXT NOT NULL, "source" INTEGER NOT NULL, "sev" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, "fn" TEXT NOT NULL, "args" TEXT NOT NULL, PRIMARY KEY ("userId", "source", "sev", "pseq")) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS "_ember_auth_session_hw" ("source" INTEGER PRIMARY KEY, "pseq" INTEGER NOT NULL, "epoch" TEXT NOT NULL, "gen" INTEGER NOT NULL DEFAULT 0, "key" TEXT, "ask_tries" INTEGER NOT NULL DEFAULT 0, "ask_at" INTEGER NOT NULL DEFAULT 0)`,
-  `CREATE TABLE IF NOT EXISTS "_ember_auth_sev" ("userId" TEXT NOT NULL, "source" INTEGER NOT NULL, "last" INTEGER NOT NULL, "gen" INTEGER NOT NULL, "next_at" INTEGER, "attempts" INTEGER NOT NULL DEFAULT 0, "failing_since" INTEGER, "error" TEXT, "gap_since" INTEGER, "asked_at" INTEGER, "gone_at" INTEGER, PRIMARY KEY ("userId", "source")) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS "_ember_auth_sev" ("userId" TEXT NOT NULL, "source" INTEGER NOT NULL, "last" INTEGER NOT NULL, "gen" INTEGER NOT NULL, "next_at" INTEGER, "attempts" INTEGER NOT NULL DEFAULT 0, "failing_since" INTEGER, "error" TEXT, "gap_since" INTEGER, "asked_at" INTEGER, "gone_at" INTEGER, "unreadable" INTEGER, PRIMARY KEY ("userId", "source")) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sev_due" ON "_ember_auth_sev" ("next_at") WHERE "next_at" IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sev_gen" ON "_ember_auth_sev" ("source", "gen")`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sev_stuck" ON "_ember_auth_sev" ("userId") WHERE "attempts" >= ${STUCK_AFTER}`,
+  `CREATE INDEX IF NOT EXISTS "_ember_auth_sev_unreadable" ON "_ember_auth_sev" ("userId") WHERE "unreadable" IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_sev_gone" ON "_ember_auth_sev" ("gone_at") WHERE "gone_at" IS NOT NULL`,
   `CREATE TABLE IF NOT EXISTS "_ember_auth_resyncs" ("userId" TEXT NOT NULL, "fromSev" INTEGER NOT NULL, "toSev" INTEGER NOT NULL, "reason" TEXT NOT NULL, "at" INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS "_ember_auth_resyncs_at" ON "_ember_auth_resyncs" ("at")`,
@@ -97,6 +103,7 @@ interface SevState {
   source: number;
   last: number;
   attempts: number;
+  error: string | null;
   gapSince: number | null;
   askedAt: number | null;
   goneAt: number | null;
@@ -108,25 +115,26 @@ const genOf = (sql: Sql, source: number): number => Number(sql.exec(`SELECT "gen
 
 /**
  * The user's state under epoch number `gen`, created or taken over from an older epoch (then waiting for a resync) as
- * needed. A tombstone past its retention is as good as pruned: its source may have forgotten the user too, and starts over.
+ * needed. A tombstone past its retention is as good as pruned: its source may have forgotten the user too, and starts over
+ * (`idle`: unless nothing waits for the user; then it is left to be pruned).
  */
-function stateOf(sql: Sql, userId: string, source: number, gen: number, now: number): SevState {
+function stateOf(sql: Sql, userId: string, source: number, gen: number, now: number, idle?: () => boolean): SevState {
   const r = sql.exec(`SELECT * FROM "_ember_auth_sev" WHERE "userId" = ? AND "source" = ?`, userId, source).rows[0];
   const goneAt = num(r?.gone_at);
-  if (!r || (goneAt !== null && goneAt < now - SYNC_TOMBSTONE_MS)) {
+  if (!r || (goneAt !== null && goneAt < now - SYNC_TOMBSTONE_MS && !idle?.())) {
     sql.exec(`INSERT OR REPLACE INTO "_ember_auth_sev" ("userId", "source", "last", "gen") VALUES (?, ?, 0, ?)`, userId, source, gen);
-    return { userId, source, last: 0, attempts: 0, gapSince: null, askedAt: null, goneAt: null };
+    return { userId, source, last: 0, attempts: 0, error: null, gapSince: null, askedAt: null, goneAt: null };
   }
   if (Number(r.gen) < gen) {
     await_(sql, userId, source, gen, now);
-    return { userId, source, last: AWAITING, attempts: 0, gapSince: null, askedAt: null, goneAt };
+    return { userId, source, last: AWAITING, attempts: 0, error: null, gapSince: null, askedAt: null, goneAt };
   }
-  return { userId, source, last: Number(r.last), attempts: Number(r.attempts), gapSince: num(r.gap_since), askedAt: num(r.asked_at), goneAt };
+  return { userId, source, last: Number(r.last), attempts: Number(r.attempts), error: text(r.error), gapSince: num(r.gap_since), askedAt: num(r.asked_at), goneAt };
 }
 
 /** The user waits for a resync, asked for at its next turn (now). Whatever failed or waited before it no longer counts. */
 function await_(sql: Sql, userId: string, source: number, gen: number, now: number): void {
-  sql.exec(`UPDATE "_ember_auth_sev" SET "last" = ?, "gen" = ?, "next_at" = ?, "attempts" = 0, "failing_since" = NULL, "error" = NULL, "gap_since" = NULL, "asked_at" = NULL WHERE "userId" = ? AND "source" = ?`, AWAITING, gen, now, userId, source);
+  sql.exec(`UPDATE "_ember_auth_sev" SET "last" = ?, "gen" = ?, "next_at" = ?, "attempts" = 0, "failing_since" = NULL, "error" = NULL, "gap_since" = NULL, "asked_at" = NULL, "unreadable" = NULL WHERE "userId" = ? AND "source" = ?`, AWAITING, gen, now, userId, source);
 }
 
 const EVENTS = new Set(["create", "update", "delete"]);
@@ -189,20 +197,55 @@ export function sessionRecord(sql: Sql, source: number, rows: readonly SessionDe
     const args = typeof r.fn === "string" ? checkedArgs(a, a.userId) : null;
     if (!args) {
       console.error(`ember: session events: row ${r.pseq} from Auth object ${source} for user ${a.userId} is not one this shard can apply; the user gets a sessionsResync instead`);
+      // Asked for already, and not here yet: what comes covers this row. When this row was the answer, asking again now
+      // would bring the same one: the user waits for its next turn to ask (`SESSION_GAP_MS`), and `status()` names it.
+      if (st.last === AWAITING && st.askedAt !== null && !sql.exec(`SELECT 1 AS x FROM "_ember_auth_session_inbox" WHERE "userId" = ? AND "source" = ? AND json_extract("args", '$.kind') = 'sessionsResync' LIMIT 1`, a.userId, source).rows.length) {
+        if (a.kind === "sessionsResync") sql.exec(`UPDATE "_ember_auth_sev" SET "unreadable" = COALESCE("unreadable", ?) WHERE "userId" = ? AND "source" = ?`, now, a.userId, source);
+        continue;
+      }
       sql.exec(`DELETE FROM "_ember_auth_session_inbox" WHERE "userId" = ? AND "source" = ?`, a.userId, source);
       await_(sql, a.userId, source, gen, now);
       continue;
     }
     if (st.last !== AWAITING && args.sev <= st.last) continue; // applied already, or a resync a later event overtook
-    sql.exec(`INSERT INTO "_ember_auth_session_inbox" ("userId", "source", "sev", "pseq", "fn", "args") VALUES (?, ?, ?, ?, ?, ?)`, a.userId, source, args.sev, r.pseq, r.fn, JSON.stringify(args));
-    // A user backing off keeps its time: deliveries never pace a failing subscriber.
-    if (!st.attempts) sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = ? WHERE "userId" = ? AND "source" = ?`, now, a.userId, source);
+    // Replaced, not refused: a half-written delivery the operator accepted (#493) may hold it without its mark.
+    sql.exec(`INSERT OR REPLACE INTO "_ember_auth_session_inbox" ("userId", "source", "sev", "pseq", "fn", "args") VALUES (?, ?, ?, ?, ?, ?)`, a.userId, source, args.sev, r.pseq, r.fn, JSON.stringify(args));
+    // A user backing off keeps its time: deliveries never pace a failing subscriber. One due already keeps its own, which
+    // says how late it is (a sign that its turn was killed).
+    if (!st.attempts) sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = MIN(COALESCE("next_at", ?1), ?1) WHERE "userId" = ?2 AND "source" = ?3`, now, a.userId, source);
   }
   sql.exec(
     `INSERT INTO "_ember_auth_session_hw" ("source", "pseq", "epoch", "gen", "key") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("source") DO UPDATE SET "pseq" = excluded."pseq", "epoch" = excluded."epoch", "gen" = excluded."gen", "key" = excluded."key"`,
     source, mark, lineage.epoch, gen, key,
   );
   return { mark, key };
+}
+
+/**
+ * The mark below which nothing is missing, when this delivery shows that rows above it never came (or are gone from here): a row
+ * whose `prev` is above the row before it, or a `tip` above the last one (sent only when nothing waits in the source's queue).
+ * Null: none missing. A new epoch asks for every user held anyway, until its first row is here.
+ */
+export function sessionBehind(sql: Sql, source: number, rows: readonly SessionDelivery[], lineage: InboxLineage): number | null {
+  const hw = sql.exec(`SELECT "pseq", "epoch", "gen" FROM "_ember_auth_session_hw" WHERE "source" = ?`, source).rows[0];
+  if (hw && (hw.epoch !== lineage.epoch || (Number(hw.pseq) === 0 && Number(hw.gen) > 0))) return null;
+  let at = Number(hw?.pseq ?? 0);
+  for (const r of rows) {
+    if (!isObject(r as unknown) || !Number.isSafeInteger(r.pseq) || r.pseq <= at) continue;
+    const prev = isObject(r.args as unknown) ? r.args.prev : undefined;
+    if (typeof prev === "number" && prev > at) return at;
+    at = r.pseq;
+  }
+  return typeof lineage.tip === "number" && lineage.tip > at ? at : null;
+}
+
+/**
+ * The app no longer subscribes: the entries waiting (with their IP addresses and user agents) go. Its marks are of no known
+ * epoch then: subscribed again, or rolled back, the next delivery is a new epoch's, and every user held gets a resync.
+ */
+export function sessionForget(sql: Sql): void {
+  sql.exec(`DELETE FROM "_ember_auth_session_inbox"`);
+  sql.exec(`UPDATE "_ember_auth_session_hw" SET "epoch" = '', "pseq" = 0, "key" = NULL WHERE "epoch" <> ''`);
 }
 
 const SWEEP_FROM = `FROM "_ember_auth_session_hw" h CROSS JOIN "_ember_auth_sev" s ON s."source" = h."source" AND s."gen" < h."gen"`;
@@ -219,9 +262,9 @@ export function sessionSweep(sql: Sql, now: number, limit = SESSION_SWEEP_PAGE):
 export function sessionNextAt(sql: Sql): number | null {
   return num(sql.exec(`SELECT MIN("next_at") AS m FROM "_ember_auth_sev" WHERE "next_at" IS NOT NULL`).rows[0]?.m);
 }
-/** The users due now, the longest due first. */
-export function sessionDue(sql: Sql, now: number, limit: number): Array<{ userId: string; source: number }> {
-  return sql.exec(`SELECT "userId", "source" FROM "_ember_auth_sev" WHERE "next_at" IS NOT NULL AND "next_at" <= ? ORDER BY "next_at" LIMIT ?`, now, limit).rows.map((r) => ({ userId: String(r.userId), source: Number(r.source) }));
+/** The users due now, the longest due first (`at`: since when). */
+export function sessionDue(sql: Sql, now: number, limit: number): Array<{ userId: string; source: number; at: number }> {
+  return sql.exec(`SELECT "userId", "source", "next_at" FROM "_ember_auth_sev" WHERE "next_at" IS NOT NULL AND "next_at" <= ? ORDER BY "next_at" LIMIT ?`, now, limit).rows.map((r) => ({ userId: String(r.userId), source: Number(r.source), at: Number(r.next_at) }));
 }
 /** Every user due by `now` waits until `at`, no attempt counted (the shard is gated on the catalog: nothing ran). */
 export function sessionDefer(sql: Sql, now: number, at: number): void {
@@ -243,17 +286,22 @@ export type SessionTurn = { apply: SessionEntry } | { ask: ResyncReason } | null
  * resync to ask for (a gap past its bound, or a new epoch), or nothing until `next_at`, which this sets.
  */
 export function sessionPick(sql: Sql, userId: string, source: number, now: number): SessionTurn {
-  const st = stateOf(sql, userId, source, genOf(sql, source), now);
+  const from = `FROM "_ember_auth_session_inbox" WHERE "userId" = ? AND "source" = ?`;
+  const idle = () => !sql.exec(`SELECT 1 AS x ${from} LIMIT 1`, userId, source).rows.length;
+  const st = stateOf(sql, userId, source, genOf(sql, source), now, idle);
   if (st.last !== AWAITING) sql.exec(`DELETE FROM "_ember_auth_session_inbox" WHERE "userId" = ? AND "source" = ? AND "sev" <= ?`, userId, source, st.last);
   const entry = (r: Record<string, unknown> | undefined): SessionEntry | null => (r ? { source, pseq: Number(r.pseq), fn: String(r.fn), args: JSON.parse(String(r.args)) as SessionRowArgs, state: st } : null);
-  const from = `FROM "_ember_auth_session_inbox" WHERE "userId" = ? AND "source" = ?`;
   const resync = `json_extract("args", '$.kind') = 'sessionsResync'`;
   const next =
     (st.last === AWAITING ? null : entry(sql.exec(`SELECT * ${from} AND "sev" = ? AND NOT ${resync} LIMIT 1`, userId, source, st.last + 1).rows[0])) ??
     entry(sql.exec(`SELECT * ${from} AND ${resync} ORDER BY "sev" DESC, "pseq" DESC LIMIT 1`, userId, source).rows[0]);
   if (next) return { apply: next };
-  const wait = (at: number | null, gap: number | null, asked = st.askedAt) => void sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = ?, "gap_since" = ?, "asked_at" = ? WHERE "userId" = ? AND "source" = ?`, at, gap, asked, userId, source);
-  if (st.last !== AWAITING && !sql.exec(`SELECT 1 AS x ${from} LIMIT 1`, userId, source).rows.length) return wait(null, null, null), null;
+  const wait = (at: number, gap: number, asked = st.askedAt) => void sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = ?, "gap_since" = ?, "asked_at" = ? WHERE "userId" = ? AND "source" = ?`, at, gap, asked, userId, source);
+  if (st.last !== AWAITING && idle()) {
+    // Nothing waits. After its last event that is what the row says already (`sessionApplied`): no write.
+    sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = NULL, "gap_since" = NULL, "asked_at" = NULL WHERE "userId" = ? AND "source" = ? AND ("next_at" IS NOT NULL OR "gap_since" IS NOT NULL OR "asked_at" IS NOT NULL)`, userId, source);
+    return null;
+  }
   const since = st.gapSince ?? now;
   // A new epoch's resync is asked at once; a gap's once the missing event had its time to arrive. Either again after a bound.
   const held = Number(sql.exec(`SELECT "ask_at" FROM "_ember_auth_session_hw" WHERE "source" = ?`, source).rows[0]?.ask_at ?? 0);
@@ -293,7 +341,7 @@ export function sessionApplied(sql: Sql, e: SessionEntry, now: number): void {
   sql.exec(`DELETE FROM "_ember_auth_session_inbox" WHERE "userId" = ? AND "source" = ? AND "sev" <= ?`, userId, source, a.sev);
   const more = sql.exec(`SELECT 1 AS x FROM "_ember_auth_session_inbox" WHERE "userId" = ? AND "source" = ? LIMIT 1`, userId, source).rows.length > 0;
   sql.exec(
-    `UPDATE "_ember_auth_sev" SET "last" = ?, "next_at" = ?, "attempts" = 0, "failing_since" = NULL, "error" = NULL, "gap_since" = NULL, "asked_at" = NULL, "gone_at" = ? WHERE "userId" = ? AND "source" = ?`,
+    `UPDATE "_ember_auth_sev" SET "last" = ?, "next_at" = ?, "attempts" = 0, "failing_since" = NULL, "error" = NULL, "gap_since" = NULL, "asked_at" = NULL, "unreadable" = NULL, "gone_at" = ? WHERE "userId" = ? AND "source" = ?`,
     a.sev, more ? now : null, gone ? (e.state.goneAt ?? Math.min(a.at, now)) : null, userId, source,
   );
   if (a.kind === "sessionsResync") sql.exec(`INSERT INTO "_ember_auth_resyncs" ("userId", "fromSev", "toSev", "reason", "at") VALUES (?, ?, ?, ?, ?)`, userId, last, a.sev, a.reason, now);
@@ -319,9 +367,17 @@ export interface StuckSessionUser {
 export interface SessionStatus {
   stuckSessionEvents: StuckSessionUser[];
   stuck: number;
+  /** Users whose sessions were asked for, and whose Auth object's answer this shard cannot read (asked again every 10 minutes). */
+  unreadable: { count: number; users: Array<{ userId: string; since: number }> };
   sessionResyncs: { count: number; users: Array<{ userId: string; fromSev: number; toSev: number; reason: ResyncReason; at: number }> };
 }
 const STUCK_WHERE = `WHERE "attempts" >= ${STUCK_AFTER}`; // a literal: the partial index's own condition
+
+/** The entry a user is at, or null: `stuckEntry` of one user. */
+export function sessionHead(sql: Sql, userId: string, source: number): SessionEntry | null {
+  const r = sql.exec(`SELECT * FROM "_ember_auth_sev" WHERE "userId" = ? AND "source" = ?`, userId, source).rows[0];
+  return r ? stuckEntry(sql, r) : null;
+}
 
 /** The entry a stuck user fails on: what `sessionPick` answers it, read without writing. */
 function stuckEntry(sql: Sql, r: Record<string, unknown>): SessionEntry | null {
@@ -331,7 +387,7 @@ function stuckEntry(sql: Sql, r: Record<string, unknown>): SessionEntry | null {
     userId, source, last === AWAITING ? AWAITING : last + 1,
   ).rows[0];
   if (!e) return null;
-  return { source, pseq: Number(e.pseq), fn: String(e.fn), args: JSON.parse(String(e.args)) as SessionRowArgs, state: { userId, source, last, attempts: Number(r.attempts), gapSince: num(r.gap_since), askedAt: num(r.asked_at), goneAt: num(r.gone_at) } };
+  return { source, pseq: Number(e.pseq), fn: String(e.fn), args: JSON.parse(String(e.args)) as SessionRowArgs, state: { userId, source, last, attempts: Number(r.attempts), error: text(r.error), gapSince: num(r.gap_since), askedAt: num(r.asked_at), goneAt: num(r.gone_at) } };
 }
 
 export function sessionStatus(sql: Sql): SessionStatus {
@@ -343,6 +399,10 @@ export function sessionStatus(sql: Sql): SessionStatus {
   return {
     stuckSessionEvents: stuck,
     stuck: Number(sql.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_sev" ${STUCK_WHERE}`).rows[0]?.n ?? 0),
+    unreadable: {
+      count: Number(sql.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_sev" WHERE "unreadable" IS NOT NULL`).rows[0]?.n ?? 0),
+      users: sql.exec(`SELECT "userId", "unreadable" FROM "_ember_auth_sev" WHERE "unreadable" IS NOT NULL ORDER BY "userId" LIMIT ?`, STUCK_LISTED).rows.map((r) => ({ userId: String(r.userId), since: Number(r.unreadable) })),
+    },
     sessionResyncs: {
       count: Number(sql.exec(`SELECT COUNT(*) AS n FROM "_ember_auth_resyncs"`).rows[0]?.n ?? 0),
       users: sql.exec(`SELECT "userId", "fromSev", "toSev", "reason", "at" FROM "_ember_auth_resyncs" ORDER BY "at" DESC, rowid DESC LIMIT ?`, STUCK_LISTED).rows.map((r) => ({ userId: String(r.userId), fromSev: Number(r.fromSev), toSev: Number(r.toSev), reason: r.reason as ResyncReason, at: Number(r.at) })),
@@ -351,18 +411,19 @@ export function sessionStatus(sql: Sql): SessionStatus {
 }
 
 /** What a skip did: the skipped entry's `sev` and kind (a resync of a deleted user is its `userGone`). */
-export type SessionSkipAnswer = { skipped: number; event: SessionRowArgs["kind"] } | { notStuck: true } | { needsForce: true; event: "userGone"; sev: number };
+export type SessionSkipAnswer = { skipped: number; event: SessionRowArgs["kind"] } | { notStuck: true } | { needsForce: true; event: "userGone" | "delete"; sev: number };
 
 /**
  * `ember auth events skip <userId> --kind session`: only a user reported stuck. The entry it fails on counts as applied,
- * without the subscriber; the ones after it go on. The user's `userGone` only with `force`: the app keeps their data.
+ * without the subscriber; the ones after it go on. The user's `userGone`, or a session's `delete`, only with `force`: the app
+ * keeps their data, or shows a session that ended.
  */
 export function sessionSkip(sql: Sql, userId: string, now: number, force = false): SessionSkipAnswer {
   const r = sql.exec(`SELECT * FROM "_ember_auth_sev" ${STUCK_WHERE} AND "userId" = ? LIMIT 1`, userId).rows[0];
   const e = r && stuckEntry(sql, r);
   if (!e) return { notStuck: true };
   const event = sessionEvent(e)?.kind ?? e.args.kind;
-  if (event === "userGone" && !force) return { needsForce: true, event, sev: e.args.sev };
+  if ((event === "userGone" || event === "delete") && !force) return { needsForce: true, event, sev: e.args.sev };
   sql.exec(`INSERT INTO "_ember_auth_skips" ("userId", "kind", "event", "uver", "at", "error") VALUES (?, 'session', ?, ?, ?, ?)`, userId, event, e.args.sev, now, r!.error ?? null);
   sessionApplied(sql, e, now);
   return { skipped: e.args.sev, event };
@@ -370,7 +431,7 @@ export function sessionSkip(sql: Sql, userId: string, now: number, force = false
 
 /** Per source, the mark and the epoch it belongs to: what an audit after a restore starts from (`InboxMarks.s`). */
 export function sessionMarks(sql: Sql): NonNullable<InboxMarks["s"]> {
-  return Object.fromEntries(sql.exec(`SELECT "source", "pseq", "epoch" FROM "_ember_auth_session_hw"`).rows.map((r) => [Number(r.source), { mark: Number(r.pseq), epoch: String(r.epoch) }]));
+  return Object.fromEntries(sql.exec(`SELECT "source", "pseq", "epoch" FROM "_ember_auth_session_hw"`).rows.map((r) => [Number(r.source), { mark: Number(r.pseq), epoch: r.epoch === "" ? null : String(r.epoch) }]));
 }
 /** The session half of the marks a restore carried, in profile sync's shape: `inboxAuditOwed` merges either. */
 export function sessionBookmarkMarks(rows: ReadonlyArray<{ bookmark: string; inbox?: InboxMarks }>): Array<{ bookmark: string; inbox: InboxMarks }> {
@@ -385,7 +446,10 @@ export function sessionBookmarkMarks(rows: ReadonlyArray<{ bookmark: string; inb
   });
 }
 
-/** The retention, 30 days: tombstones, resyncs, skips and bookmarks' marks. */
+/**
+ * The retention, 30 days: tombstones, resyncs, skips and bookmarks' marks. By the shard's maintenance, which stands down on
+ * an idle shard: there they stay until it is written to again (an expired tombstone counts for nothing meanwhile, `stateOf`).
+ */
 export function sessionPrune(sql: Sql, now: number): void {
   const cutoff = now - SYNC_TOMBSTONE_MS;
   // One with entries waiting is not over: `stateOf` starts it again at its next one.

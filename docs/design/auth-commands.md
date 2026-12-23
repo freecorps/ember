@@ -448,14 +448,24 @@ ember: { replicate: { events: { session: { to: (s) => `user:${s.userId}`, fn: in
   - **A resync is asked for again** every 10 minutes while none has come. An Auth object that does not take the request backs off alone (at most 10 minutes), one call for up to 500 users.
   - **The event before the resync.** With `last + 1` and a resync both waiting, the event goes first; a resync it catches up with is dropped.
   - **`reason`** is `gap`, or `restore` for the audit and for a new epoch, which is a restore of H or a rebuild of its queue.
-  - **A row T cannot read** (an unknown kind, no `sev`) has its user's sessions asked for in its place; one that names no user is logged and passed over. Nothing behind either waits.
-  - **A deleted user** is told to the app once: after `userGone`, an answer that says `deleted` again only moves `last`. The tombstone counts 30 days from the event's own time, and is ignored once it is older, pruned or not, so a user imported again under the same id starts over.
-  - **A skip** passes the one event the user is stuck on; the ones after it go on. A `userGone` is skipped only with `--force`.
+  - **A row T cannot read** (an unknown kind, no `sev`) has its user's sessions asked for in its place; one that names no user is logged and passed over. Nothing behind either waits. When the row it cannot read is the answer itself, the user waits the usual 10 minutes before the next request (asking at once would bring the same answer), and `status()` lists them under `unreadable`.
+  - **A lost row is noticed at once** when anything follows it: a row's `prev`, or the `tip` of a delivery without rows, above T's mark names a row T does not hold. T then audits that Auth object from its mark, as after a restore. So a lost last event of a user (a session's end) does not wait for an event that may never come. H sends a `tip` for session events only when nothing waits in its queue for T; slice 5b holds to it. A loss at the very end of the queue is audited twice, as the first audit's own answer follows the lost row too.
+  - **A re-send over entries without their mark** (a half-written delivery, accepted by the operator) replaces them, in profile sync's inbox too.
+  - **A deleted user** is told to the app once: after `userGone`, an answer that says `deleted` again only moves `last`. The tombstone counts 30 days from the event's own time, and is ignored once it is older, pruned or not, so a user imported again under the same id starts over. **So `at` on an answer that says `deleted` is the deletion's time**, not the answer's, and 0 when H no longer knows it: a later date would hide the first events of that new user, whose numbers start at 1 again.
+  - **A skip** passes the one event the user is stuck on; the ones after it go on. A `userGone`, and a session's `delete`, are skipped only with `--force`: the app would keep the user's data, or go on showing a session that ended.
+  - **An app that stops subscribing**: what waited here (IP addresses and user agents included) is deleted at the shard's next alarm, which a waiting entry always has. The marks then belong to no known epoch, so subscribing again, or a rollback, gives every user held a resync.
+  - **Retention is the maintenance's**, and an idle shard has none: rows kept 30 days stay longer there, until the shard is written to again. The same holds for profile sync.
+  - **A subscriber that kills the shard** (out of memory or CPU time) is contained as a killed job is (#556, partial-writes.md §11), and so is profile sync's `users.sync`, by the same code:
+    - *The sign.* The platform says the alarm turn is a retry, the entry is over 5 s late, or its last failure was a kill. Without one, nothing is written.
+    - *After it*, each entry runs under a marker (one row, `auth_inflight`), made durable with `storage.sync()` before the subscriber runs. The outcome of the entry before it is durable with it.
+    - *The turn that finds a marker* counts the kill as a failed attempt of that entry alone, which backs off. It runs no subscriber, and no job, so the shard's Auth commands, maintenance, file GC and outbox get that turn whole. A turn that finds a job's marker runs no subscriber either. So the platform never sees more than two failed turns in a row, far from the 7 at which it drops the alarm.
+    - *An entry is never given up.* A deploy or a restart at the wrong moment costs it one attempt and one backoff.
+    - *Rows written per event on T* (measured, `killed-subscribers.test.ts`): 4 at apply (the app's own row, the change log's, the user's, the entry's delete), where the first version of this slice wrote 5; one more, and a `sync()`, only after a sign of a kill.
 
 **What changed on main since this note, and what it means here:**
   - **A transaction is saved whole or refused** (#493, #510 to #545). Every write here goes through the shard's guarded driver, so a killed turn leaves no half-recorded delivery and no `last` without its subscriber's writes. It costs two rows per transaction.
   - **No alarm earlier than 1 ms from now** (#565). T only names when it is due; `armAlarm` sets it.
-  - **Killed jobs are counted and isolated** (#556); these events are not. A subscriber that throws holds only its user. One that kills the isolate (out of memory) takes the whole alarm turn with it, at each try. Profile sync's `users.sync` has had the same limit since c5c. Named in §17.
+  - **Killed jobs are counted and isolated** (#556), and so are now these events and profile sync's rows, with the same means (above).
   - **`defineComponent({ jobFailed })`** (#564) and #562's test change nothing here.
 
 ### 9.4 The lineage
@@ -854,7 +864,7 @@ Made in slice 5, confirmed by the manager:
 - **`KeyUnstable`** (§4.3): a keyed command fails after its key moved eight times while it was in flight.
 - **A failing `retry` holds its pair** (§4.3): a member create waiting for its user, for as long as the user's own create is unanswered and 60 s more, delays that pair's later commands from the same app shard. So does a keyed command whose key is moving, until D's entry is active again.
 - **Erased commands' late calls** after an app-shard restore (§5.5) land in the Auth shard's timeline. This is the same as any external effect of erased work.
-- **A subscriber that kills the isolate** (§9.3): an event whose subscriber runs out of memory takes the shard's alarm turn with it at every try, so its user's failure is not contained, nor counted. Scheduled jobs are protected since #556; profile sync's `users.sync` and session events are not. A follow-up can give both the same markers.
+- **A subscriber that kills the isolate** (§9.3) is contained, but its first kill takes back the turn it happened in: subscribers already run in that turn run again, as a rolled-back transaction's do.
 - **The journal's cost on H**: one more trigger on `session` writes, one `_ember_auth_user_sev` row per event and target (auth-sharding.md §10.1's cost, unchanged). Slice 5 measures it.
 - **Subscription replication's first resync** on a large tenant set (§10).
 - **The model is a model** (§14): it checks the rules with small bounds, not the code. Each slice's workerd tests check the code against the same cases.

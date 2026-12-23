@@ -32,14 +32,18 @@ describe("ember auth events skip", () => {
     expect(w.seen).toEqual([]);
   });
 
-  it("--kind session (#235) skips the event a user is stuck on, and says what the app is left with; a userGone needs --force", async () => {
-    const shards: SkipResult[] = [{ shard: "user:u1", skipped: 4, event: "delete" }];
+  it("--kind session (#235) skips the event a user is stuck on, and says what the app is left with; a session's delete and a userGone need --force", async () => {
+    const shards: SkipResult[] = [{ shard: "user:u1", skipped: 4, event: "create" }];
     const w = worker({ body: { ok: true, value: { userId: "u1", kind: "session", shards } } });
     expect(await skipAuthEvents(w.target, { userId: "u1", kind: "session" })).toEqual(shards);
     expect(w.seen[0]!.body).toEqual({ userId: "u1", kind: "session" });
     const line = (r: Partial<SkipResult>) => formatSkip("u1", [{ shard: "user:u1", ...r }], "session");
-    expect(line(shards[0]!)).toBe("user:u1: skipped the delete at sev 4: the app never saw it; the user's next events arrive as usual");
+    expect(line(shards[0]!)).toBe("user:u1: skipped the create at sev 4: the app never saw it; the user's next events arrive as usual");
     expect(line({ skipped: 5, event: "sessionsResync" })).toMatch(/^user:u1: skipped a sessionsResync at sev 5: the app keeps the session list it had/);
+    const ended: SkipResult = { shard: "user:u1", needsForce: true, event: "delete", sev: 4 };
+    expect(line(ended)).toMatch(/not skipped: the stuck event is the end of one of u1's sessions \(sev 4\).*showing that session as live.*--force/);
+    expect(skipExitCode([ended])).toBe(1);
+    expect(line({ skipped: 4, event: "delete" })).toMatch(/skipped the delete at sev 4\. WARNING: .*may still show it as live/);
     const gone: SkipResult = { shard: "user:u1", needsForce: true, event: "userGone", sev: 6 };
     expect(line(gone)).toMatch(/not skipped: the stuck event is u1's userGone \(sev 6\).*--force/);
     expect(skipExitCode([gone])).toBe(1);

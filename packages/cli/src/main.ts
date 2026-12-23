@@ -191,8 +191,8 @@ Commands:
                                           Skip a user's profile row (status().authInbox.stuckProfileSync; N Auth shards
                                           only) or session event (status().authSessions.stuckSessionEvents) that an app
                                           shard's subscriber keeps refusing. Each app shard skips only a user it reports
-                                          stuck; a stuck delete or userGone only with --force (the app keeps the user's
-                                          data: remove it yourself)
+                                          stuck; a stuck delete (the user's, or a session's) or userGone only with
+                                          --force (the app keeps the data: remove it yourself)
   auth shards status [--inbox] [--env name | --url URL] [--json]
                                           Every Auth shard (N > 1): users, sessions, directory and pending entries,
                                           queues, rates, AUTH_BUSY count; --inbox: profile sync's stuck users over the
