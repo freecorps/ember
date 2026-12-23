@@ -18,6 +18,7 @@ import {
   splitFunctionName,
   v,
   type Job,
+  type ScheduledFunction,
 } from "@freecorps/ember-server";
 import { createNodeSqliteDriver } from "@freecorps/ember-server/testing";
 import { describe, expect, test } from "vitest";
@@ -204,11 +205,14 @@ type Counters = { rowsRead: number; rowsWritten: number; scheduled: Record<strin
  */
 const BUDGET = { chain2Written: 7, chain2Read: 7, chain40Read: 95, chain40Written: 102, actions10Read: 145 };
 
-function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name: string, n: number) => "before" | "after" | undefined } = {}) {
+function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name: string, n: number) => "before" | "after" | undefined; answer?: (name: string, value: any) => unknown } = {}) {
   let now = T0;
   const composed = composeApp({ schema, functions: { steps, flows, api, rogue: { driver: rogue } }, app: opts.app ?? app });
   const driver = createNodeSqliteDriver();
-  const engine = createEngine({ schema: composed.schema, functions: composed.functions, driver, now: () => now });
+  /** Every job so far, as `ctx.scheduler.get` shows it. */
+  const known = new Map<string, ScheduledFunction>();
+  const scheduledFunctions = { get: (id: string) => structuredClone(known.get(id) ?? null), list: () => [...known.values()] };
+  const engine = createEngine({ schema: composed.schema, functions: composed.functions, driver, now: () => now, scheduledFunctions });
   engine.migrate();
   const fns = new Map(Object.entries(composed.functions));
   let jobs: Job[] = [];
@@ -217,6 +221,7 @@ function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name:
   const commit = (r: { scheduled: Job[]; cancelled: string[] }) => {
     jobs.push(...r.scheduled);
     for (const j of r.scheduled) bump(counters.scheduled, j.fn);
+    for (const j of r.scheduled) known.set(j.id, { id: j.id, _creationTime: now, name: j.fn, args: j.args, scheduledTime: j.runAt, state: { kind: "pending" }, attempts: 0 });
     jobs = jobs.filter((j) => !r.cancelled.includes(j.id));
   };
   const injected = (e: unknown) => e instanceof Error && e.message.startsWith("injected failure ");
@@ -235,7 +240,7 @@ function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name:
     bump(counters.calls, name);
     const r = engine.runQuery(name, args);
     counters.rowsRead += r.usage?.rowsRead ?? 0;
-    return r.value;
+    return opts.answer ? opts.answer(name, r.value) : r.value;
   };
   const ctxFor = (name: string): any => {
     const path = splitFunctionName(name).path;
@@ -253,6 +258,7 @@ function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name:
    * Runs due jobs (in run_at order) until none is due. An action job that fails on an injected failure is retried
    * (like the queue), up to 5 times; any other error fails the test at once.
    */
+  const mark = (id: string, more: Partial<ScheduledFunction>) => known.has(id) && known.set(id, { ...known.get(id)!, ...more });
   const tick = async (limit?: number) => {
     for (let i = 0; i < (limit ?? 200); i++) {
       const due = jobs.filter((j) => j.runAt <= now).sort((a, b) => a.runAt - b.runAt)[0];
@@ -262,9 +268,12 @@ function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name:
       else {
         for (let attempt = 1; ; attempt++) {
           try {
+            mark(due.id, { state: { kind: "inProgress" } });
             await runAction(due.fn, due.args);
+            mark(due.id, { state: { kind: "success" } });
             break;
           } catch (e) {
+            mark(due.id, { attempts: attempt, lastError: String(e) });
             if (!injected(e) || attempt >= 5) throw e;
           }
         }
@@ -279,6 +288,13 @@ function harness(opts: { app?: ReturnType<typeof appWith>; failMutation?: (name:
     resetCounters: () => Object.assign(counters, { rowsRead: 0, rowsWritten: 0, scheduled: {}, calls: {} }),
     jobs: () => jobs,
     pushJob: (j: Job) => jobs.push(j),
+    /** Takes the first job of `fn` out of the queue. */
+    takeJob: (fn: string): Job => {
+      const job = jobs.find((j) => j.fn === fn);
+      if (!job) throw new Error(`no job of ${fn}: ${jobs.map((j) => j.fn).join(", ")}`);
+      jobs = jobs.filter((j) => j !== job);
+      return job;
+    },
     /** Runs an action job's handler now, outside `tick` (to overlap two deliveries of one job). */
     runJob: (j: Job) => runAction(j.fn, j.args),
     mutate,
@@ -666,15 +682,69 @@ describe("workflows component", () => {
       await h.tick();
       expect(h.status(id)).toMatchObject({ status: "completed", result: 201, stepCount: 4 });
       expect(h.sql(`SELECT v FROM saved ORDER BY v`)).toEqual([{ v: 100 }, { v: 201 }]);
-      // after: the retry resumes from the step count (`driving`), no second call; before: the action is at least once
-      expect(probe.remoteCalls).toBe(when === "after" ? 2 : 3);
+      // after: the run resumes from the step count (`driving`); before: the result is recorded alone. No second call.
+      expect(probe.remoteCalls).toBe(2);
       expect(h.sql(`SELECT "index", attempts FROM "workflows$steps" WHERE kind = 'action' ORDER BY "index"`)).toEqual([
         { index: 0, attempts: 1 },
         { index: 2, attempts: 1 },
       ]);
-      expect(h.counters.scheduled["@workflows/lib:drive"]).toBe(1);
+      expect(h.counters.scheduled["@workflows/lib:drive"]).toBe(when === "after" ? 1 : 2);
       expect(h.jobs()).toEqual([]);
     }
+  });
+
+  test("a runAction job whose result cannot be recorded at all runs again, and then records it alone", async () => {
+    probe.flaky = 0;
+    probe.remoteCalls = 0;
+    const h = harness({ failMutation: (name, n) => (name === "@workflows/lib:actionDone" && n <= 2 ? "before" : undefined) });
+    const id = h.mutate("api:start", { flow: "actions", args: { n: 1 } }) as string;
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "completed", result: 100 });
+    expect(probe.remoteCalls).toBe(2);
+    expect(h.counters.calls["@workflows/lib:actionDone"]).toBe(3);
+    expect(h.counters.scheduled["@workflows/lib:drive"]).toBe(2);
+  });
+
+  // `lib:actionStep` of the version before `attempts`: a Worker of a new deploy may still read a shard of the old one.
+  for (const old of ["at first", "always", "only after the action"]) {
+    test(`a result that failed to commit is recorded alone when the shard does not say its attempts, ${old}`, async () => {
+      probe.flaky = 0;
+      probe.remoteCalls = 0;
+      let n = 0;
+      const h = harness({
+        failMutation: (name, k) => (name === "@workflows/lib:actionDone" && k === 1 ? "before" : undefined),
+        answer: (name, value) => {
+          if (name !== "@workflows/lib:actionStep" || !value?.step) return value;
+          n++;
+          if (old === "at first" ? n > 1 : old === "only after the action" ? n === 1 : false) return value;
+          const { attempts: _attempts, ...step } = value.step;
+          return { ...value, step };
+        },
+      });
+      const id = h.mutate("api:start", { flow: "remoteOnly" }) as string;
+      await h.tick();
+      expect(h.status(id)).toMatchObject({ status: "completed", result: 101 });
+      expect(probe.remoteCalls).toBe(1);
+      expect(n).toBe(2);
+    });
+  }
+
+  test("a failed attempt whose answer is lost counts once, also when its job runs again before the next attempt", async () => {
+    probe.flaky = 1;
+    probe.remoteCalls = 0;
+    const h = harness({ failMutation: (name, n) => (name === "@workflows/lib:actionDone" && n === 1 ? "after" : undefined) });
+    const id = h.mutate("api:start", { flow: "remoteOnly" }) as string;
+    await h.tick(1);
+    const job = h.jobs()[0]!;
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "running", current: { attempts: 1 } });
+    await h.runJob(job);
+    expect(probe.remoteCalls).toBe(1);
+    h.advance(10);
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "completed", result: 101 });
+    expect(probe.remoteCalls).toBe(2);
+    expect(h.counters.scheduled["@workflows/lib:runAction"]).toBe(2);
   });
 
   test("a runAction job that dies in its inline run after actionDone is resumed by its retry", async () => {
@@ -944,6 +1014,91 @@ describe("workflows component", () => {
     h2.advance(1000);
     await h2.tick();
     expect(h2.status(f)).toBeNull();
+  });
+
+  /** Runs what is due but `fn`'s job, which fails for good: the component is told as the runtime tells it (`jobFailed`). */
+  const giveUp = (h: ReturnType<typeof harness>, fn: string, error = "JobKilled: x") => {
+    const job = h.takeJob(`@workflows/${fn}`);
+    h.mutate("@workflows/lib:jobFailed", { jobId: job.id, fn, args: job.args, error });
+  };
+
+  test("jobFailed: lib:runAction was one attempt of its step; the last one fails the step", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "remoteOnly" }) as string;
+    await h.tick(1);
+    giveUp(h, "lib:runAction");
+    expect(h.status(id)).toMatchObject({ status: "running", current: { attempts: 1 } });
+    h.advance(10);
+    giveUp(h, "lib:runAction");
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "failed", error: expect.stringContaining("JobKilled: x") });
+    expect(h.finished()).toHaveLength(1);
+    expect(h.jobs()).toEqual([]);
+  });
+
+  test("jobFailed: one step of a parallel batch: its siblings settle, and the last one drives on", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "fanOut", args: { n: 2 } }) as string;
+    await h.tick(1);
+    giveUp(h, "lib:runAction");
+    expect(h.status(id)).toMatchObject({ status: "running" });
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "failed", error: expect.stringContaining("JobKilled: x") });
+    expect(h.jobs()).toEqual([]);
+  });
+
+  test("jobFailed: lib:wake fails its step", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "waitOnly" }) as string;
+    await h.tick(1);
+    giveUp(h, "lib:wake");
+    await h.tick();
+    expect(h.status(id)).toMatchObject({ status: "failed", error: expect.stringContaining("JobKilled: x") });
+  });
+
+  test("jobFailed: lib:drive ends the workflow, with onComplete in a job of its own; a stale notice does nothing", async () => {
+    const h = harness();
+    const id = h.mutate("api:start", { flow: "mixed" }) as string;
+    const first = h.jobs()[0]!;
+    await h.tick(1); // up to the sleep
+    h.mutate("@workflows/lib:jobFailed", { jobId: first.id, fn: "lib:drive", args: first.args, error: "late" });
+    expect(h.status(id)).toMatchObject({ status: "running", stepCount: 3 });
+    h.advance(1000);
+    await h.tick(1); // the wake
+    giveUp(h, "lib:drive");
+    expect(h.status(id)).toMatchObject({ status: "failed", error: "JobKilled: x" });
+    expect(h.finished()).toEqual([]);
+    await h.tick();
+    expect(h.finished()).toEqual([{ outcome: { kind: "failed", error: "JobKilled: x" }, context: { flow: "mixed" } }]);
+  });
+
+  for (const [when, status] of [["before", { status: "failed", error: "JobKilled: x" }], ["after", { status: "completed" }]] as const) {
+    test(`jobFailed: a lib:runAction that dies in its inline run, ${when} the commit that schedules the next step: the workflow ${status.status}`, async () => {
+      const h = harness({ app: appWith(100), failMutation: (name, n) => (name === "@workflows/lib:advance" && n === 2 ? when : undefined) });
+      const id = h.mutate("api:start", { flow: "actions", args: { n: 2 } }) as string;
+      await h.tick(1);
+      const job = h.takeJob("@workflows/lib:runAction");
+      await expect(h.runJob(job)).rejects.toThrow(/injected/);
+      h.mutate("@workflows/lib:jobFailed", { jobId: job.id, fn: "lib:runAction", args: job.args, error: "JobKilled: x" });
+      await h.tick();
+      expect(h.status(id)).toMatchObject(status);
+      expect(h.finished()).toHaveLength(1);
+    });
+  }
+
+  test("jobFailed: of a parallel batch, only the job that drives on inline ends the workflow", async () => {
+    probe.flaky = 0;
+    const h = harness({ failMutation: (name, n) => (name === "@workflows/lib:advance" && n === 2 ? "before" : undefined) });
+    const id = h.mutate("api:start", { flow: "parallel" }) as string;
+    await h.tick(1);
+    const [first, last] = [h.takeJob("@workflows/lib:runAction"), h.takeJob("@workflows/lib:runAction")];
+    await h.runJob(first);
+    await expect(h.runJob(last)).rejects.toThrow(/injected/); // after the mutation step
+    const gone = (job: Job) => h.mutate("@workflows/lib:jobFailed", { jobId: job.id, fn: "lib:runAction", args: job.args, error: "JobKilled: x" });
+    gone(first);
+    expect(h.status(id)).toMatchObject({ status: "running", stepCount: 3 });
+    gone(last);
+    expect(h.status(id)).toMatchObject({ status: "failed", error: "JobKilled: x" });
   });
 
   test("the app cannot reach the component's internal loop functions", () => {

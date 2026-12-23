@@ -20,6 +20,7 @@ import {
   externalIndexes,
   FILES_DDL,
   FileStore,
+  jobFailedNotice,
   makeId,
   matchesFilter,
   outboxAck,
@@ -143,7 +144,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
-import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
+import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -273,6 +274,8 @@ function sendBytes(job: Record<string, unknown>, sent: { argsJson?: string } = q
 }
 /** Job states a job ends in: kept `scheduler.retainMs` (7 days by default) for `ctx.scheduler.get`, then deleted. */
 const TERMINAL_STATES = "('success', 'failed', 'canceled')";
+/** The most of a job's error its row keeps. */
+const JOB_ERROR_MAX = 8_192;
 export const JOB_RETENTION_MS = 7 * DAY;
 /** Finished jobs deleted per maintenance turn, in chunks of `JOB_GC_CHUNK`. */
 const JOB_GC_CHUNK = 1000;
@@ -5239,6 +5242,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         : state === "claimed" || state === "running" ? { kind: "inProgress" }
         : { kind: "pending" },
       attempts: r.attempts as number,
+      ...(terminal || r.last_error === null ? {} : { lastError: r.last_error as string }),
     };
   }
 
@@ -5552,14 +5556,49 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const attempts = forGood ? (job.attempts as number) + 1 : Math.min((job.attempts as number) + 1, (job.max_attempts as number) - 1);
     const now = Date.now();
     const final = attempts >= (job.max_attempts as number);
-    const args = [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), `${error.code}: ${error.message}`, now, job.id as number] as const;
-    const r =
+    const text = `${error.code}: ${error.message}`.slice(0, JOB_ERROR_MAX);
+    const values = (lastError: string | null) => [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), lastError, now, job.id as number] as const;
+    const write = (args: ReturnType<typeof values>) =>
       dispatchedAt === undefined
         ? this.driver.exec("UPDATE _jobs SET attempts = ?, state = ?, run_at = ?, last_error = ?, updated_at = ? WHERE id = ?", ...args)
         : this.driver.exec("UPDATE _jobs SET attempts = ?, state = ?, run_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'dispatched' AND updated_at = ? RETURNING id", ...args, dispatchedAt);
+    let r: ReturnType<typeof write>;
+    try {
+      r = write(values(text));
+    } catch (e) {
+      // Arguments so close to a row's size that their error does not fit: the failure commits without it. Of a kill, a
+      // mark stays: the next one asks for it.
+      console.error(`ember: ${this.shardName ?? "?"}: the error of job ${String(job.job_id)} (${String(job.fn)}) is not kept (${(e as Error).message}): ${text.slice(0, 500)}`);
+      r = write(values(error === JOB_KILLED ? KILLED_NO_ROOM : null));
+    }
     if (dispatchedAt === undefined || r.rows.length) {
       this.jobChanged(job.job_id as string | null);
-      if (final) this.due.jobEnded(job.job_id as string | null, now);
+      if (final) {
+        this.due.jobEnded(job.job_id as string | null, now);
+        this.tellJobFailed(job.id as number, text);
+      }
+    }
+  }
+
+  /**
+   * The component a failed job belongs to is told, in the transaction that failed it (`defineComponent({ jobFailed })`,
+   * #549). A notice that cannot be written, whatever the cause (arguments that do not parse, a row over SQLite's limit),
+   * goes without them: the job's failure commits all the same, or the job would come back for ever.
+   */
+  private tellJobFailed(row: number, error: string): void {
+    if (!this.cfg.jobFailed?.size) return;
+    const job = this.driver.exec("SELECT job_id, fn FROM _jobs WHERE id = ?", row).rows[0]!;
+    const jobId = (job.job_id as string | null) ?? `#${row}`;
+    const tell = (error: string, args: () => unknown) =>
+      this.driver.transaction(() => {
+        const notice = jobFailedNotice(this.cfg.jobFailed, { jobId, fn: job.fn as string, error }, args);
+        if (notice) this.insertJob(notice);
+      });
+    try {
+      tell(error, () => parse(this.driver.exec("SELECT args FROM _jobs WHERE id = ?", row).rows[0]!.args as string));
+    } catch (e) {
+      console.error(`ember: ${this.shardName ?? "?"}: the notice of failed job ${jobId} (${String(job.fn)}) goes without its arguments: ${(e as Error).message}`);
+      tell(error.slice(0, 500), () => null);
     }
   }
 
@@ -6308,11 +6347,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async runActionJob(job: Record<string, unknown>, route: QueueRoute | undefined, careful: boolean): Promise<boolean> {
     const fn = job.fn as string;
+    let args: unknown;
+    try {
+      args = parse(job.args as string);
+    } catch (e) {
+      // Thrown from here, it would end the turn, and every turn after it.
+      this.driver.transaction(() => this.failJob(job, errInfo(e, "internal")));
+      return false;
+    }
     const msg: ActionJobMessage = {
       shard: this.shardName ?? "",
       jobId: (job.job_id as string | null) ?? `#${job.id as number}`,
       fn,
-      args: parse(job.args as string),
+      args,
       attempt: (job.attempts as number) + 1,
     };
     const leaseOver = job.state === "dispatched" || job.state === "claimed";

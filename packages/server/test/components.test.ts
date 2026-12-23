@@ -15,6 +15,7 @@ import {
   httpActionGeneric,
   httpRouter,
   internalMutationGeneric,
+  jobFailedNotice,
   matchRoute,
   mutationGeneric,
   PARTITION_QUEUE_BINDING,
@@ -566,6 +567,24 @@ describe("private SQL with components", () => {
         }),
       }),
     ).toThrow(/cannot declare privateSql/);
+  });
+});
+
+describe("defineComponent({ jobFailed })", () => {
+  const fn = () => internalMutationGeneric({ args: {}, handler: () => null });
+  const named = (jobFailed?: string) => defineComponent({ name: "c", functions: { lib: { heard: fn(), seen: mutationGeneric({ args: {}, handler: () => null }), work: fn() } }, ...(jobFailed ? { jobFailed } : {}) });
+
+  test("names one of the component's own internal mutations", () => {
+    for (const bad of ["lib:nope", "lib:seen", "@x/lib:heard"]) expect(() => named(bad)).toThrow(/Component c: jobFailed must name one of its internal mutations/);
+  });
+
+  test("each install is told of its own functions' jobs only, by their local names", () => {
+    const app = defineApp().use(named("lib:heard").use(named("lib:heard"), { name: "in" }), { name: "a" }).use(named(), { name: "quiet" });
+    const { jobFailed } = composeApp({ schema: defineSchema({ tables: {} }), app });
+    expect([...jobFailed]).toEqual([["@a/", "@a/lib:heard"], ["@a/@in/", "@a/@in/lib:heard"]]);
+    const notice = (fn: string) => jobFailedNotice(jobFailed, { jobId: "j", fn, error: "e" }, () => 1);
+    expect(notice("@a/@in/lib:work")).toEqual({ fn: "@a/@in/lib:heard", args: { jobId: "j", fn: "lib:work", args: 1, error: "e" } });
+    for (const other of ["@a/lib:heard", "@quiet/lib:work", "app:work"]) expect(notice(other)).toBeNull();
   });
 });
 
