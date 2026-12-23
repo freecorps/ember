@@ -184,24 +184,32 @@ type Role = { builder: Builder; role: "handler" | "authorize" | "middleware" | "
 
 const parentOf = (n: unknown): unknown => (n as { parent?: unknown }).parent;
 const TRIGGERS_BUILDER: Builder = { kind: "mutation", visibility: "internal", name: "defineTriggers" };
+const TXN_STATE_BUILDER: Builder = { kind: "mutation", visibility: "internal", name: "defineTxnState" };
+/** `name(...)`, called by its own name. */
+const isCallOf = (n: unknown, name: string): n is Extract<Node, { type: "CallExpression" }> => is(n, "CallExpression") && is(n.callee, "Identifier") && n.callee.name === name;
 
 function roleOf(fn: Fn, aliases: Aliases): Role | null {
   let arg: unknown = fn;
   let field: "handler" | "authorize" = "handler";
-  const parent = parentOf(fn);
+  // `trigger(fn, { nested: false })` stands where the function would.
+  const outer = parentOf(fn);
+  const self: unknown = isCallOf(outer, "trigger") && outer.arguments[0] === fn ? outer : fn;
+  const parent = parentOf(self);
   const key = keyName(parent);
-  if (is(parent, "Property") && parent.value === fn && key !== null) {
+  if (is(parent, "Property") && parent.value === self && key !== null) {
     const obj = parentOf(parent);
     // defineTriggers({ table: fn }) / defineTriggers({ "table": [fn, fn] })
     const call = parentOf(obj);
-    if (is(call, "CallExpression") && call.arguments[0] === obj && is(call.callee, "Identifier") && call.callee.name === "defineTriggers") return { builder: TRIGGERS_BUILDER, role: "trigger" };
+    if (isCallOf(call, "defineTriggers") && call.arguments[0] === obj) return { builder: TRIGGERS_BUILDER, role: "trigger" };
+    // defineTxnState("name", { create, flush }): both run inside the mutation, as a trigger does.
+    if (isCallOf(call, "defineTxnState") && call.arguments[1] === obj && (key === "create" || key === "flush")) return { builder: TXN_STATE_BUILDER, role: "trigger" };
     if (key !== "handler" && key !== "authorize") return null;
     field = key;
     arg = obj;
   } else if (is(parent, "ArrayExpression")) {
     const prop = parentOf(parent);
     const call = parentOf(parentOf(prop));
-    if (is(prop, "Property") && is(call, "CallExpression") && is(call.callee, "Identifier") && call.callee.name === "defineTriggers") return { builder: TRIGGERS_BUILDER, role: "trigger" };
+    if (is(prop, "Property") && isCallOf(call, "defineTriggers")) return { builder: TRIGGERS_BUILDER, role: "trigger" };
     return null;
   }
   const call = parentOf(arg);
@@ -300,7 +308,7 @@ const noNondeterministicInSync: Rule = {
     const check = (node: Node, what: "clock" | "random", call: string) => {
       const r = enclosingRole(context, node, aliases());
       if (!r || (r.builder.kind !== "query" && r.builder.kind !== "mutation")) return;
-      const kind = r.role === "trigger" ? "trigger" : r.role === "middleware" ? `${r.builder.kind} middleware` : r.builder.name;
+      const kind = r.builder === TXN_STATE_BUILDER ? "defineTxnState" : r.role === "trigger" ? "trigger" : r.role === "middleware" ? `${r.builder.kind} middleware` : r.builder.name;
       const messageId = what === "clock" ? "clock" : r.builder.kind === "query" ? "randomQuery" : "randomMutation";
       context.report({ node, messageId, data: { call, kind } });
     };
