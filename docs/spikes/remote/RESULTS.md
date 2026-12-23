@@ -28,6 +28,7 @@ Run on 2026-11-04, between 16:35 and 17:20 UTC, against account `<ACCOUNT_ID>`, 
 | R23 | (2026-12-22, #493) **A turn can be made to refuse its own half-written commit.** After a memory kill in `transactionSync`, the first write and all rows are there and the last is not: 75 of 75. With a deferred foreign key violated before the first write and satisfied after the last, nothing is left in 120 of 120, which end as `exception` and so miss the plan's counting rule. The asynchronous `storage.transaction()` leaves nothing either: 90 of 90. A bookmark read before the turn restores exactly the state before it: 45 of 45, 0.7 s. No Ember code. | `partial-writes-r23.md`, `evidence/partial-writes-r23*` | Prevent rather than repair: `docs/design/partial-writes.md`, with its cost per operation. |
 | R24 | (2026-12-22, #493) Ember's transaction guard, deployed with the CLI. **176 memory kills inside a guarded transaction left no half-written state; without the guard 52 of 60 did.** By the plan's rule four of eight cases are not passed: the driver flagged 9 repeats, of which 8 are whole states when read and one CPU kill is unexplained. The alarm is rolled back with the transaction (24 of 24). An always killed job in Ember and an import with documents were not measured. | `turn-guard-r24.md`, `evidence/turn-guard-r24*` | The guard holds where it was measured. The admin routes answer a refused commit with 500 instead of 503. |
 | R25 | (2026-12-22, #493) What R24 did not measure, with a judge that reads the stored rows. **5 of 5 rules passed.** An import with documents: 24 of 24 memory kills left nothing (9 of 9 half-written without the guard), and its caller gets a 503. A due batch: 60 of 60 CPU kills left nothing. A job killed on all 7 tries runs once within 0.3 s of the next request (6 of 6). | `turn-guard-r25.md`, `evidence/turn-guard-r25*` | An isolate can outlive a CPU kill (8 of 60), so a shard could boot "cached" without an alarm and not look for its work (fixed since, #522). R24's unexplained CPU state did not show again. |
+| R26 | (2026-12-23, #505) Jobs that are always killed, on Ember with the fix. **6 rules passed, none failed, 3 not shown.** Every killer failed with `JobKilled` after its counted attempts, no neighbour was charged or run twice, and 42 kills in one shard did not lose its alarm. Not shown: that the memory limit is what ended the memory shards' turns (28 of 28 ended as `exception`), and 50 jobs over the limit only together. **Found: an alarm set again to the moment that just fired comes 26 to 60 s late** (19 of 19; 0 of 8 a millisecond later). | `killed-jobs-r26.md`, `evidence/killed-jobs-r26-238ba1*` | The design of partial-writes.md §11 stands. Its §11.4 has the late alarm, open |
 
 ---
 
@@ -295,6 +296,17 @@ Full plan and results: [`turn-guard-r25.md`](turn-guard-r25.md). R24's verdict i
 - **A job that is always killed:** the platform gives up after 7 tries and leaves no alarm. The next request makes Ember set one, and the job ran once (6 of 6).
 - **Found:** after 8 of 60 CPU kills the object booted in the same isolate. There Ember did not look for work without an alarm. No repeat
   lost a job to it on Cloudflare; the first local pass did. Fixed since (#522).
+
+## R26: a job that is always killed, with the fix (#505)
+
+Full plan and results: [`killed-jobs-r26.md`](killed-jobs-r26.md). An Ember app deployed with the CLI, CPU limit 2 s:
+
+- **A killer fails and the rest goes on:** all 13 CPU killers and a killing action failed with `JobKilled`; the good jobs ran once and the due rows were delivered once, with no request.
+- **The alarm outlives any number of kills:** 42 in one shard, at most 2 in a row.
+- **After a kill the boot reads the overdue alarm,** never null: 127 of 127.
+- **`sync()` in an alarm:** p50 23 ms, p95 24.
+- **Not shown:** the memory limit by name, and 50 jobs over the limit only together.
+- **Found:** an alarm turn that sets the alarm to the time that woke it, in that same millisecond, is woken 26 to 60 s later (19 of 19).
 
 ## Implications to fold into PLAN.md
 

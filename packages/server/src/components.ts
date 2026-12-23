@@ -423,16 +423,25 @@ function checkPublicEnv(names: unknown, env: PropertyValidators): readonly strin
   return Object.freeze([...seen]);
 }
 
+const checkedEnvs = new WeakMap<object, WeakMap<object, Record<string, unknown>>>();
+
 /**
  * `ctx.env` of an action with declared vars: those are checked when read (missing or invalid → `EnvMissing`), the rest
- * (bindings, undeclared vars) pass through.
+ * (bindings, undeclared vars) pass through. One view per env and declaration, so an app may keep a client by `ctx.env`.
  */
 export function checkedEnv(env: Record<string, unknown>, declared: PropertyValidators | undefined): Record<string, unknown> {
   if (!declared || !Object.keys(declared).length) return env;
-  return new Proxy(env, {
+  let views = checkedEnvs.get(env);
+  if (!views) checkedEnvs.set(env, (views = new WeakMap()));
+  let view = views.get(declared);
+  if (!view) views.set(declared, (view = checkedView(env, declared)));
+  return view;
+}
+const checkedView = (env: Record<string, unknown>, declared: PropertyValidators): Record<string, unknown> =>
+  new Proxy(env, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
-      if (typeof prop !== "string" || !(prop in declared)) return value;
+      if (typeof prop !== "string" || !Object.hasOwn(declared, prop)) return value;
       const v = declared[prop]!;
       if (value === undefined && v.isOptional === "optional") return undefined;
       const r = v.validate(value);
@@ -445,7 +454,6 @@ export function checkedEnv(env: Record<string, unknown>, declared: PropertyValid
       return value;
     },
   });
-}
 
 export const isAppDefinition = (x: unknown): x is AppDefinition<any> => typeof x === "object" && x !== null && (x as any)[IS_APP] === true;
 

@@ -42,13 +42,14 @@ describe("evaluating the project's code (ember dev rebuilds)", () => {
     expect(refs.map((r) => r.deref() === undefined)).toEqual([true, true, true]);
   });
 
-  it("the heap does not grow with the number of rebuilds (100 edits under a 160 MB heap; the import() fallback does)", () => {
-    // In its own process with a capped heap: V8 keeps compiled code of evaluated scripts as a cache it drops only
-    // under memory pressure, so an uncapped heap grows either way; a module Node keeps is never dropped.
+  it("the heap does not grow with the number of rebuilds (100 edits; the import() fallback does)", () => {
+    // In its own process, without V8's cache of compiled scripts: V8 drops from it in the collections it starts itself,
+    // not in those of `gc()`, so with the cache the heap also grows in a run where V8 starts none (a large heap, or the
+    // timing of a busy machine). Without it only what is still referenced stays: a module Node keeps, and nothing else.
     const run = (...flags: string[]) => {
       const r = spawnSync(
         process.execPath,
-        ["--expose-gc", "--max-old-space-size=160", "--experimental-transform-types", "--no-warnings", `--conditions=${SOURCE_CONDITION}`, fileURLToPath(new URL("./fixtures/eval-heap.ts", import.meta.url)), TMP, ...flags],
+        ["--expose-gc", "--no-compilation-cache", "--experimental-transform-types", "--no-warnings", `--conditions=${SOURCE_CONDITION}`, fileURLToPath(new URL("./fixtures/eval-heap.ts", import.meta.url)), TMP, ...flags],
         { encoding: "utf8", env: { ...process.env, ROUNDS: "5" }, timeout: 120_000 },
       );
       if (r.status !== 0) throw new Error(`eval-heap exited ${r.status}: ${r.stderr.slice(-2000)}`);
@@ -57,7 +58,7 @@ describe("evaluating the project's code (ember dev rebuilds)", () => {
     const cjs = run();
     const esm = run("--tla");
     console.log(`eval-gc: heap growth over ${cjs.edits} edits, CommonJS eval ${cjs.growthMiB.join(" / ")} MiB, import() ${esm.growthMiB.join(" / ")} MiB`);
-    expect(Math.max(...cjs.growthMiB)).toBeLessThan(16);
+    expect(Math.max(...cjs.growthMiB)).toBeLessThan(5);
     // The fallback keeps every module: it grows with each edit (about 0.35 MiB each for the sample).
     expect(esm.growthMiB.at(-1)!).toBeGreaterThan(2 * Math.max(...cjs.growthMiB));
     expect(esm.growthMiB.at(-1)!).toBeGreaterThan(esm.growthMiB[0]!);
