@@ -47,6 +47,7 @@ hits.push(own);
 export const defaults = () => own;
 class Registry { add(o) { add(o); } last() { return last(); } async load() { return last(); } }
 export const registry = () => new Registry();
+export const slow = { promised: async (c) => named, later: async (c) => named, loading: async (c) => named, frozen: async (c) => named, record: async (c) => ({ a: named }), map: async (c) => new Map([["a", named]]), set: async (c) => new Set([named]) };
 export const onText = (o) => { hits.push(o); };
 `,
   "../node_modules/boxes/index.d.ts": `${BOXES["../node_modules/boxes/index.d.ts"]}export interface Named { name: string }
@@ -66,6 +67,11 @@ export declare function settings(): { name: string; size: number };
 export declare function defaults(): { name: string };
 declare class Registry { add(o: Named): void; last(): Stamped; load(): Promise<Stamped>; }
 export declare function registry(): Registry;
+export interface Loading<T> { then<A>(done: (value: T) => A): Loading<A>; }
+export declare const slow: {
+  promised(c: AnyCtx): Promise<Named>; later(c: AnyCtx): PromiseLike<Named>; loading(c: AnyCtx): Loading<Named>; frozen(c: AnyCtx): Promise<Readonly<Named>>;
+  record(c: AnyCtx): Promise<Record<string, Named>>; map(c: AnyCtx): Promise<Map<string, Named>>; set(c: AnyCtx): Promise<Set<Named>>;
+};
 export declare function onText(o: string): void;
 `,
 };
@@ -167,6 +173,18 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["after an `await`", "const reg = registry();\nreg.add(o);\nexport const later = async () => { Object.assign(await reg.load(), HOOK); };"],
         ["and is no such object", "const at = placed({ name: \"a\" });\nput(at);"],
         ["and is no such object, and is read", "const { at } = placed({ name: \"a\" });\nexport const said = at + placed({ name: \"b\" }).at;", true],
+        // (What a call that gets the `ctx` answers has the type of what the app gave, in a type of the language or of the package.)
+        ...(
+          [
+            ["promised", "await slow.promised(ctx)"],
+            ["promised by less than a `Promise`", "await slow.later(ctx)"],
+            ["promised by the package's own promise", "await slow.loading(ctx)"],
+            ["in a record", "(await slow.record(ctx)).a!"],
+            ["read-only", "await slow.frozen(ctx)"],
+            ["in a `Map`", "(await slow.map(ctx)).get(\"a\")!"],
+            ["in a `Set`", "[...(await slow.set(ctx))][0]!"],
+          ] as const
+        ).map(([name, got]) => [`by a call with the \`ctx\`: ${name}`, `onNamed(o);\nexport const late = async (ctx: MutationCtx) => { put(${got}); };`] as [string, string]),
         ["by a call with the `ctx`, that has another type", "export const take = async (ctx: MutationCtx) => { const got = limiter.limit(ctx, \"a\"); return got; };", true],
       ] as Array<[string, string, true?]>
     ).map(([name, pre, same]) => [
@@ -174,7 +192,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       [
         used(`hit(ctx, "x");`, `const HOOK = { onHit: (c: any) => { c[K]?.add("p"); } };\nconst put = (x: { onHit?: (c: any) => void }): void => { x.onHit = HOOK.onHit; };\nconst o = { name: "a" };\n${pre}`),
         BACK,
-        boxes("add, box, Box, defaults, dict, find, hit, keepNamed, last, lastNamed, limiter, made, onHit, onNamed, placed, registry, settings, use, wrap"),
+        boxes("add, box, Box, defaults, dict, find, hit, keepNamed, last, lastNamed, limiter, made, onHit, onNamed, placed, registry, settings, slow, use, wrap"),
         same,
       ],
     ]),
