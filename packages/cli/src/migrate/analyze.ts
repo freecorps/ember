@@ -129,6 +129,8 @@ export const isSettle = (n: ts.Node): boolean => {
   const c = skipOuter(n.expression);
   return ts.isPropertyAccessExpression(c) && ["then", "catch", "finally"].includes(c.name.text);
 };
+/** A `yield` of the function that `n` is in. */
+const hasYield = (n: ts.Node): boolean => ts.isYieldExpression(n) || (!ts.isFunctionLike(n) && !!ts.forEachChild(n, (x) => hasYield(x) || undefined));
 /** `Promise.<name>(...)` (the global, not a local binding). */
 export const promiseStatic = (e: ts.Expression): string | undefined => {
   e = skipOuter(e);
@@ -899,7 +901,7 @@ export class Analysis {
   }
 
   /** Whether `e` is a module by its name: `lib`, `lib.rules` (`export * as rules`), a `const` of one, `await import("./lib")`. */
-  private isModule(e: ts.Expression): boolean {
+  isModule(e: ts.Expression): boolean {
     let x = skipOuter(e);
     if (ts.isAwaitExpression(x)) x = skipOuter(x.expression);
     if (ts.isCallExpression(x)) return x.expression.kind === ts.SyntaxKind.ImportKeyword;
@@ -1431,10 +1433,13 @@ export class Analysis {
     const callee = skipOuter(e.expression) as ts.PropertyAccessExpression;
     const recv = this.classify(callee.expression, depth + 1);
     if (recv.k === "promise" || recv.k === "unknown") return recv;
-    if (recv.k !== "sync" || e.arguments.length !== 1) return undefined;
+    if (recv.k !== "sync") return undefined;
+    // (On a call, that is: a value with a `then` of its own is what its type says.)
+    const stays = (why: string): Klass | undefined => (ts.isCallExpression(this.madeOf(callee.expression)) ? { k: "promise", why: `\`.${callee.name.text}()\` on \`${norm(callee.expression, 60)}\`, with ${why}: that is a value once synchronous, and has no \`.${callee.name.text}\`. Await it, and go on with what it gives`, root: { kind: "promise-method", at: e.expression } } : undefined);
+    if (e.arguments.length !== 1) return stays(`${e.arguments.length} arguments`);
     if (returnedInTry(e)) return { k: "promise", why: `\`.${callee.name.text}()\` returned inside \`try\` (its rejection skips the \`catch\`; rewritten, the error would reach it)`, root: { kind: "promise-method", at: e.expression } };
     const h = this.callbackOf(e.arguments[0]!);
-    if (!h) return undefined;
+    if (!h) return stays("a callback that is not known here");
     const c = this.candidateOf(h);
     if (c) return this.sync.has(h) ? { k: "sync" } : { k: "promise", why: `the \`.${callee.name.text}\` callback ${this.cascadeWhat(c)}`, io: c.blockers.some((b) => b.io), via: c };
     if (isAsync(h) || promiseReturn(h)) return { k: "promise", why: `the \`.${callee.name.text}\` callback ${this.asyncFnWhat(h)}`, root: { kind: "async-function", at: e, decl: h } };
@@ -1442,6 +1447,12 @@ export class Analysis {
     return bad ?? { k: "sync" };
   }
 
+  /** What a `const` was given (`const p = check(ctx)`), or `e` itself. */
+  private madeOf(e: ts.Expression): ts.Expression {
+    let x = skipOuter(e);
+    for (let i = 0; i < 8 && ts.isIdentifier(x); i++) x = skipOuter(this.constInit(x) ?? x);
+    return x;
+  }
   /** The function a callback argument is: inline, or a function by (plain) name. */
   callbackOf(e: ts.Expression): FnNode | undefined {
     const x = skipOuter(e);
@@ -1770,6 +1781,7 @@ export class Analysis {
    */
   syncEdits(sf: ts.SourceFile, main: Edits, count: (what: string, n?: number) => void, imp: (module: string, imported: string, local?: string) => string): void {
     const text = sf.text;
+    this.thenEdits(sf, main, count);
     const own = this.candidatesOf(sf);
     const mixed = own.filter((c) => c.mixed);
     const target = (n: ts.Node): Edits | null => {
@@ -1880,8 +1892,6 @@ export class Analysis {
               if (!plain) checked.push(on);
               this.settleEdits(n, e, count, plain ? undefined : imp(EMBER_SERVER, "syncValue"));
               if (!plain) count("syncValue added");
-            } else if (this.classify((callee as ts.PropertyAccessExpression).expression).k === "sync") {
-              this.find(n, "manual", "then-on-value", `${c.name}: \`.${(callee as ts.PropertyAccessExpression).name.text}()\` on a call that is synchronous in Ember (it returns the value, not a Promise), with ${n.arguments.length === 1 ? "a callback the analysis cannot make synchronous" : `${n.arguments.length} arguments`}: rewrite as plain code`);
             }
           }
           const plan = this.subtleMethod(n) ? this.cryptoPlan(n) : null;
@@ -1917,15 +1927,21 @@ export class Analysis {
 
   /** Whether the statement that starts with this `await` would go on the one before it, which has no `;`, without it. */
   private joins(n: ts.AwaitExpression): boolean {
+    if (!this.isAfterOpen(n)) return false;
+    const sf = n.getSourceFile();
+    let x: ts.Expression = n.expression;
+    while (ts.isCallExpression(x) && promiseStatic(x) && x.arguments[0]) x = x.arguments[0];
+    return /[([`+\-/<]/.test(sf.text[x.getStart(sf)] ?? "") || isSettle(skipOuter(n.expression));
+  }
+
+  /** Whether a statement starts with `n`, and the one before it has no `;`. */
+  private isAfterOpen(n: ts.Node): boolean {
     const sf = n.getSourceFile();
     let st: ts.Node = n;
     while (st.parent && !ts.isStatement(st) && st.parent.getStart(sf) === n.getStart(sf)) st = st.parent;
     if (!ts.isExpressionStatement(st) || !(ts.isBlock(st.parent) || ts.isSourceFile(st.parent) || ts.isCaseOrDefaultClause(st.parent) || ts.isModuleBlock(st.parent))) return false;
     const before = st.parent.statements[st.parent.statements.indexOf(st) - 1];
-    if (!before || sf.text[before.end - 1] === ";") return false;
-    let x: ts.Expression = n.expression;
-    while (ts.isCallExpression(x) && promiseStatic(x) && x.arguments[0]) x = x.arguments[0];
-    return /[([`+\-/<]/.test(sf.text[x.getStart(sf)] ?? "") || isSettle(skipOuter(n.expression));
+    return !!before && sf.text[before.end - 1] !== ";";
   }
 
   /** `crypto.subtle.digest("SHA-256", d)` → `sha256(d)`, `sign("HMAC", k, d)` → `hmacSha256(k, d)`, `importKey(..., k, ...)` → `k`. */
@@ -2054,8 +2070,12 @@ export class Analysis {
     const H: [number, number] = [h.getStart(sf), h.end];
     const takes = (this.callbackOf(h)?.parameters.length ?? 1) > 0;
     const call = (arg: Array<string | [number, number]>): Array<string | [number, number]> => (ts.isIdentifier(skipOuter(h)) ? [H, "(", ...arg, ")"] : ["(", H, ")(", ...arg, ")"]);
+    // (Of `x.then(f).then(g)` only the last one starts the statement.)
+    let last: ts.Node = n;
+    while (last.parent.getStart(sf) === n.getStart(sf) && !isSettle(last.parent) && !ts.isStatement(last.parent)) last = last.parent;
+    const semi = !isSettle(last.parent) && this.isAfterOpen(n) ? [";"] : [];
     if (name === "then") {
-      e.rearrange(n.getStart(sf), n.end, takes ? call(R) : ["(", ...R, ", ", ...call([]), ")"]);
+      e.rearrange(n.getStart(sf), n.end, [...semi, ...(takes ? call(R) : ["(", ...R, ", ", ...call([]), ")"])]);
       count(".then(f) → f(x)");
       return;
     }
@@ -2068,7 +2088,7 @@ export class Analysis {
     const handler = name === "catch" && takes ? call([err]) : call([]);
     const open = name === "finally" ? "; } finally { " : takes ? `; } catch (${err}${CAUGHT_TYPE}) { ` : "; } catch { ";
     if (stmt) e.rearrange(stmt.getStart(sf), stmt.end, ["try { ", ...R, open, ...handler, "; }"]);
-    else e.rearrange(n.getStart(sf), n.end, ["(() => { try { return ", ...R, name === "finally" ? open : `${open}return `, ...handler, "; } })()"]);
+    else e.rearrange(n.getStart(sf), n.end, [...semi, "(() => { try { return ", ...R, name === "finally" ? open : `${open}return `, ...handler, "; } })()"]);
     count(`.${name}(f) → try/${name}`);
   }
 
@@ -2112,20 +2132,52 @@ export class Analysis {
     }
   }
 
-  /** `.then` in a function that stays async, on a call that gives the value now: it throws, maybe where that is caught. */
-  private reportThen(): void {
-    for (const sf of this.program.getSourceFiles()) {
-      if (!this.files.has(sf.fileName)) continue;
-      const visit = (n: ts.Node, fn: FnNode | undefined): void => {
-        if (isFnNode(n)) fn = n;
-        if (isSettle(n) && !(fn && this.sync.has(fn))) {
-          const on = (skipOuter((n as ts.CallExpression).expression) as ts.PropertyAccessExpression).expression;
-          if (this.isValueNow(on)) this.find(n, "manual", "then-on-value", `${fn ? this.nameOf(fn) : "the module"}: \`${norm(on, 60)}.${((skipOuter((n as ts.CallExpression).expression)) as ts.PropertyAccessExpression).name.text}()\` on a call that is synchronous in Ember: it returns the value, not a Promise, so this throws. Use \`await\``);
+  /**
+   * `.then()` in a function that stays async, on a call that gives its value now: a value has none, and the code around it
+   * may swallow that. The call goes in a function that gives a Promise, as it did, and rejects when it throws
+   * (`(async () => check(ctx))().then(...)`). `call`: where that is written, unless it is under a `yield`.
+   */
+  private thens(sf: ts.SourceFile): Array<{ n: ts.CallExpression; fn: FnNode | undefined; call?: ts.Expression }> {
+    const out: ReturnType<Analysis["thens"]> = [];
+    const visit = (n: ts.Node, fn: FnNode | undefined): void => {
+      if (isFnNode(n)) fn = n;
+      if (isSettle(n) && !(fn && this.sync.has(fn))) {
+        const on = (skipOuter((n as ts.CallExpression).expression) as ts.PropertyAccessExpression).expression;
+        if (this.isValueNow(on)) {
+          // (`const p = check(ctx); p.then(...)`: what `p` is given.)
+          const call = this.madeOf(on);
+          const by = ts.findAncestor(call, isFnNode);
+          const isHere = call.getSourceFile() === sf && !(by && this.sync.has(by)) && !hasYield(call);
+          out.push({ n: n as ts.CallExpression, fn, ...(isHere ? { call } : {}) });
         }
-        ts.forEachChild(n, (x) => visit(x, fn));
-      };
-      visit(sf, undefined);
+      }
+      ts.forEachChild(n, (x) => visit(x, fn));
+    };
+    visit(sf, undefined);
+    return out;
+  }
+  private thenEdits(sf: ts.SourceFile, e: Edits, count: (what: string) => void): void {
+    for (const call of new Set(this.thens(sf).map((x) => x.call))) {
+      if (!call) continue;
+      const range = [call.getStart(sf), call.end] as const;
+      e.rearrange(...range, [`${this.isAfterOpen(call) ? ";" : ""}(async () => `, range, ")()"]);
+      count("calls kept a Promise for `.then()`");
     }
+  }
+  private reportThen(): void {
+    for (const sf of this.program.getSourceFiles())
+      if (this.files.has(sf.fileName))
+        for (const { n, fn, call } of this.thens(sf)) {
+          if (call) continue;
+          const { expression: on, name } = skipOuter(n.expression) as ts.PropertyAccessExpression;
+          this.find(n, "manual", "then-on-value", `${fn ? this.nameOf(fn) : "the module"}: \`${norm(on, 60)}.${name.text}()\` on a call that is synchronous in Ember: it returns the value, not a Promise, so this throws. Use \`await\``);
+        }
+  }
+  /** Why a `.then()` cannot be written without it, on what gives its value now: two arguments, a callback that waits. */
+  thenStays(n: ts.CallExpression): { why: string } | undefined {
+    if (this.classify((skipOuter(n.expression) as ts.PropertyAccessExpression).expression).k !== "sync") return undefined;
+    const is = this.settleKlass(n, 0);
+    return is && is.k !== "sync" && is.why ? { why: is.why } : undefined;
   }
   /** Whether what this names or calls gave a Promise, and gives the value once the functions in `sync` are synchronous. */
   private isValueNow(e: ts.Expression, depth = 0): boolean {

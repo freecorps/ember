@@ -215,8 +215,8 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
       expect(kind).toBe(OPEN.has(name) ? "open" : "checked");
     });
 
-  // `local(...)` gives its value now, which has no `.then`: the call throws, in code that may swallow it. Whatever the
-  // app answers then, each has an item that says so. (The one exception to the rule above, for these cases only.)
+  // `local(...)` gives its value now, which has no `.then`: the call would throw, in code that may swallow it. In a function
+  // that stays async it is called in one that gives a Promise (test/migrate-started.test.ts runs what it answers).
   const THEN: Record<string, string> = {
     "in a try": handler('try {\n    if (!(await local(ctx, id).then(() => remote(id)))) return "denied";\n  } catch {}'),
     "under Promise.allSettled": handler('let ok = true;\n  await Promise.allSettled(ids.map(async (x) => {\n    if (!(await local(ctx, x).then(() => remote(x)))) ok = false;\n  }));\n  if (!ok) return "denied";'),
@@ -227,13 +227,14 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "on a const": handler('const held = local(ctx, id);\n  try {\n    if (!(await held.then(() => remote(id)))) return "denied";\n  } catch {}'),
   };
   for (const [name, c] of Object.entries(THEN))
-    it(`a \`.then\` on what is a value now has an item: ${name}`, async () => {
-      expect(await onConvex(files(c))).toBe("denied");
-      const r = migrateFiles(files(c));
-      const items = manual(r).filter((m) => m.startsWith("then-on-value"));
-      expect(items).toHaveLength(1);
-      expect(items[0]).toContain("it returns the value, not a Promise, so this throws");
+    it(`a \`.then\` on what is a value now waits for a Promise: ${name}`, async () => {
+      const app = files(c);
+      expect(await onConvex(app)).toBe("denied");
+      const r = migrateFiles(app);
+      expect(r.outputs["a.ts"]).toMatch(/\(async \(\) => (local\(ctx, (id|x)\)|ctx\.db\.get\(.*?\))\)\(\)(\.then\(|;)/);
+      expect(manual(r).filter((m) => m.startsWith("then-on-value"))).toEqual([]);
       expect(manual(r).some((m) => m.startsWith("async-handler"))).toBe(true);
+      expect(await onEmber({ ...app, ...r.outputs })).toBe("AsyncHandler");
     });
 
   it("one root for a callee of no known type, however many wait on it", () => {

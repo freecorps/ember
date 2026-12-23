@@ -120,11 +120,14 @@ export async function compare(a: App, calls: readonly Call[]) {
 export const holes = (out: Awaited<ReturnType<typeof compare>>) =>
   Object.fromEntries(Object.entries(out).filter(([, x]) => x.wrote || x.converted.some((c, i) => c !== REFUSED && JSON.stringify(c) !== JSON.stringify(x.original[i]))));
 
-/** A handler that awaits a call the codemod does not know to be synchronous stays async, with an item: it runs for nobody. */
+/**
+ * A handler that awaits a call the codemod does not know to be synchronous stays async, with an item: it runs for nobody.
+ * (Nor when a check that did convert is given a Promise by it: that refuses before.)
+ */
 export const answered = async (a: App, calls: readonly Call[]) => {
   const out = await compare(a, calls);
   for (const [fn, x] of Object.entries(out))
-    if (x.converted.every((c) => "error" in c && /returned a Promise: \w+ handlers must be synchronous/.test(c.error)) && a.r.findings.some((f) => f.code === "async-handler" && f.message.includes(` ${fn} stays async`))) {
+    if (x.converted.every((c) => "error" in c && /returned a Promise: \w+ handlers must be synchronous|syncValues?\(\) was given a Promise in/.test(c.error)) && a.r.findings.some((f) => f.code === "async-handler" && f.message.includes(` ${fn} stays async`))) {
       x.converted = [REFUSED, REFUSED];
       delete x.wrote;
     }

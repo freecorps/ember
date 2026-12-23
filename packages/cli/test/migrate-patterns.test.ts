@@ -201,7 +201,7 @@ export async function finallyOnly(ctx: QueryCtx) {
     });
     const text = r.outputs["a.ts"]!;
     expect(text).toContain('export async function bare(ctx: QueryCtx) {\n  try {\n    return Promise.reject(new Error("x"));');
-    expect(text).toContain("export async function then(ctx: QueryCtx) {\n  try {\n    return ctx.db.query(\"t\").first().then((d) => d);");
+    expect(text).toContain("export async function then(ctx: QueryCtx) {\n  try {\n    return (async () => ctx.db.query(\"t\").first())().then((d) => d);");
     expect(text).toContain('export function awaited(ctx: QueryCtx) {\n  try {\n    throw new Error("x");\n  } catch {\n    return ctx.db.query("t").first();');
     expect(text).toContain('export function finallyOnly(ctx: QueryCtx) {\n  try {\n    throw new Error("x");\n  } finally {');
     const why = (line: number) => r.findings.find((f) => f.line === line && f.severity === "manual")!.message;
@@ -302,10 +302,10 @@ export const b = mutation({
 `,
     });
     const text = r.outputs["a.ts"]!;
-    expect(text).toContain("handler: async (ctx, { id }) => await ctx.db.get(id as never).then(async (d) =>");
-    expect(text).toContain("ctx.db.get(id as never).then((d) => d, () => null);");
-    expect(text).toContain("ctx.db.get(id as never).catch(handlers.onError);");
-    expect(manual(r)).toEqual(["6:then-on-value", "6:async-handler", "11:then-on-value", "12:then-on-value"]);
+    expect(text).toContain("handler: async (ctx, { id }) => await (async () => ctx.db.get(id as never))().then(async (d) =>");
+    expect(text).toContain("(async () => ctx.db.get(id as never))().then((d) => d, () => null);");
+    expect(text).toContain("(async () => ctx.db.get(id as never))().catch(handlers.onError);");
+    expect(manual(r)).toEqual(["6:async-handler", "10:async-handler"]);
     expect(r.findings.find((f) => f.line === 6 && f.code === "async-handler")!.message).toContain("the `.then` callback `a (nested function)`");
   });
 

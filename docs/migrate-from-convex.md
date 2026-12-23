@@ -46,28 +46,39 @@ Each function that got checks has one review item (`sync-value`) with its lines.
 
 - `Promise.resolve(x)` → `x` where it is awaited, returned (an arrow's body included), a branch of such a conditional or an element of a `Promise.all` literal, and only when `x` is known not to be a Promise; anywhere else it stays a Promise and keeps the function async;
 - `Promise.reject(e)` → `throw e` as `return Promise.reject(e)`, `await Promise.reject(e);` or an arrow's body (`=> { throw e; }`); in an expression it stays, and so does a bare `return Promise.reject(e)` in the `try` of a `try`/`catch` (the rejection skipped that catch, a `throw` would not; `return await` converts);
-- `x.then(f)` → `f(x)`, `x.catch(f)` → `try { x } catch (error: any) { f(error) }`, `x.finally(f)` → `try { x } finally { f() }` (statements when the call is one, else an arrow called in place), when `x` becomes synchronous and `f` is a synchronous function, inline or by name. A callback without parameters is called without the value (`(x, f())`). Two arguments, a callback the analysis cannot see (`.catch(handlers.onError)`) or one that stays async keep the call: it is reported (`then-on-value`) or keeps the function async. So does a bare `return x.then(f)` in the `try` of a `try`/`catch`, for the same reason as `Promise.reject`.
+- `x.then(f)` → `f(x)`, `x.catch(f)` → `try { x } catch (error: any) { f(error) }`, `x.finally(f)` → `try { x } finally { f() }` (statements when the call is one, else an arrow called in place), when `x` becomes synchronous and `f` is a synchronous function, inline or by name. A callback without parameters is called without the value (`(x, f())`). Two arguments, a callback the analysis cannot see (`.catch(handlers.onError)`) or one that stays async keep the call, and its function async. So does a bare `return x.then(f)` in the `try` of a `try`/`catch`, for the same reason as `Promise.reject`.
 
-A `.then()`, `.catch()` or `.finally()` that stays, on a call that gives its value now, throws in Ember: a value has no `.then`. Each has a manual item (`then-on-value`), also in a function that stays async, because the code around it may swallow that error (`try { if (!(await load(ctx, id).then(check))) return null; } catch {}`). Use `await` there.
+A `.then()`, `.catch()` or `.finally()` that stays keeps its function async. On a call that gives its value now it would throw (a value has no `.then`), maybe where the code around it swallows that, so the call is written in a function that gives a Promise, as it did, and rejects when it throws: `(async () => load(ctx, id))().then(check)`. Only with a `yield` in the call, which cannot go in there, it stays as it is, with a manual item (`then-on-value`): use `await`.
 
-**A Promise that is not awaited where it is made keeps its function async**, with a manual item that names the call, the line and what to write (code: `migrate/started.ts`; tests: `test/migrate-started.test.ts`). It is always truthy, and its error comes only when it is awaited, so the synchronous call would do something else:
+**A Promise that is not awaited where it is made keeps its function async**, with a manual item that names the call, the line and what to write (code: `migrate/started.ts`; tests: `test/migrate-started.test.ts`). It is always truthy, and its error comes only when it is awaited, so the synchronous call would do something else. These, and no others, are known to do the same:
+
+- the call is awaited or returned later in the same function, by a name (`const p = check(ctx); ... await p`, the default of a parameter too) or as an element of a list that ends in `await Promise.all(list)`;
+- it is given to a function of the app, called there by its name, whose parameter is only awaited or returned in it (`await allow(ctx, check(ctx))`);
+- it is a statement of its own, outside a `try` (`log(ctx);`, `void log(ctx);`);
+
+and in the first two, the call and its `await` are in the same `try`, or in none, and nothing between them shows which came first: a `return` before the `await` when the call may throw, a write, a read when the call writes. Everything else stays:
 
 | In the Convex app | Why it stays | Write |
 | --- | --- | --- |
 | `const p = id ? check(ctx) : undefined; if (p && !(await p)) return null;`, `if (p) list.push(p)`, `p instanceof Promise`, `[check(ctx), other].filter(Boolean)` | `p` is its answer now, so a "no" skips the check | `const ok = id ? await check(ctx) : true; if (!ok) return null;` |
+| `{ p: check(ctx) }`, `new Gate(check(ctx))`, `map.set(id, check(ctx))`, `const { p } = { p: check(ctx) }`, a rest parameter, a list that is filtered or looped over, a function the app does not declare | what is done with it is not followed | `const ok = await check(ctx);` first, and keep `ok` |
+| an async function that is given to such code: `rules({ read: async (ctx, row) => ... })` of a package | it gives a value there, where the code may do more than wait | call it here, and give what it returns |
 | `async function gate(ctx, extra) { if (extra && !(await extra)) ... }`, where `extra` is awaited and tested, and its type is not a primitive or a document | a caller may hand it a Promise | `const is = await extra;` first, or have the caller await |
-| `try { list.push(save(ctx, x)); } catch {}` with `await Promise.all(list)` outside, `try { return helper(ctx); } catch {}`, and a call outside the `try` that waits for it | the error would reach a `catch` that did not see it, or miss the one that did | `return await helper(ctx)`, or the call and its `await` in the same block |
+| `try { list.push(save(ctx, x)); } catch {}` with `await Promise.all(list)` outside, `try { return helper(ctx); } catch {}`, a call outside the `try` that waits for it, or that a function called in the `try` waits for | the error would reach a `catch` that did not see it, or miss the one that did | `return await helper(ctx)`, or the call and its `await` in the same block |
+| `const p = save(ctx); await other(ctx); await p;` | what each writes, and which error comes first, would change places | `await` each where it is called |
+| `try { await Promise.all([check(ctx), log(ctx)]); } catch {}`, `Promise.all(ids.map((id) => save(ctx, id)))` in a `try`, or in a function that is called in one | in Convex the others had started when one throws, and what they write stays; one after the other, they have not | `await` each in turn, or leave the `catch` out |
 | `for await (const x of given)` and `yield* given` | an iterator is read once, so it cannot be checked first | a query, an array written there, or a direct call of a generator that converts |
 
-A Promise that is held by a name and only awaited, returned or put in a list that is awaited converts. A `Promise.all` over a list that has a name gives a new array (`[...batch]`), so `batch.length = 0` after it empties only `batch`.
+A function that calls one of these without waiting for it stays async too. A `Promise.all` over a list that has a name gives a new array (`[...batch]`), so `batch.length = 0` after it empties only `batch`.
 
-Run the codemod again on the Convex source, not on what it wrote: a call that is synchronous already no longer shows that it was a Promise. On its own output it keeps what still has an `await`, but a function that stayed async for `try { return helper(ctx); } catch {}` alone would convert.
+Run the codemod again on the Convex source, not on what it wrote: a call that is synchronous already no longer shows that it was a Promise. On its own output it keeps what stayed async, except a function that was never async and tests a Promise that it returns (`const p = check(ctx); if (p) return p;`).
 
 **What is not seen.** These convert with no item. Look for them if the app has any:
 
 - a ctx that is changed through another name: a package that is given `ctx` and puts its own `db` on it, `box.ctx["db"] = guarded`, `Object.assign` on another name of it, a class that keeps the ctx and changes it later. The calls on that `ctx` are taken for Ember's own, and lose their `await` without a check;
 - an object that becomes a Promise later: `const a = new Ask(); a.then = ...`;
-- an async function that is started without `await` and writes to a variable outside it (`let seen = false; const mark = async () => { await ctx.db.get(id); seen = true; }; mark(); return seen;`): it runs to its end now, before the next line.
+- an async function that is started without `await` and writes to a variable outside it (`let seen = false; const mark = async () => { await ctx.db.get(id); seen = true; }; mark(); return seen;`): it runs to its end now, before the next line. The same for `check(ctx).finally(() => { seen = true; })` that nothing waits for;
+- an action that swallows the refusal of a query or a mutation it calls, or of a helper: `try { if (!(await check(ctx, remote(id)))) return "denied"; } catch {}` goes on when `check`, synchronous now, refuses the Promise it is given. Let the error out of the `catch`, or `await` what you give it.
 
 A callback passed by name (`ids.map(load)`) counts as synchronous only when its returns are: a function that is not async but returns `fetch(...)` keeps the `Promise.all`, and its function, async.
 

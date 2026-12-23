@@ -378,7 +378,7 @@ export class FileRewriter {
     if (d && ts.isParameter(d) && d.type && /\bUserIdentity\b/.test(d.type.getText())) this.identityField(n, n.name.text, isTested(this.a, n));
   }
   private identityField(n: ts.Node, field: string, tested: boolean): void {
-    if (IDENTITY_FIELDS.has(field)) return;
+    if (IDENTITY_FIELDS.has(field) || ["then", "catch", "finally"].includes(field)) return; // (of the Promise)
     // A check on it fails open: `if (identity.banned) throw`.
     const what = tested ? `it is \`undefined\` here and it decides something, so the check always passes or always fails until this is done: ${claimAdvice(field)}` : `use ${claimRead(field)}`;
     this.find(n, tested ? "manual" : "review", "identity-field", `\`${this.text(n)}\`: Ember's Identity is { subject, issuer?, claims? }: ${what}`);

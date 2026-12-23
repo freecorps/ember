@@ -11,9 +11,10 @@ const fnOf = (kind: "query" | "action", name: string, body: string) => `export c
 
 /**
  * What is written with the check, and how code with a ctx, `C`, asks it. `direct`: how a query asks it with nothing in
- * between, which has to answer as the original did. `open`: it stays asynchronous, with an item. `only`: no action calls it.
+ * between, which has to answer as the original did. `open`: it stays asynchronous, with an item. `stays`: so does
+ * the query that asks it `direct`ly. `only`: no action calls it.
  */
-const CASES: Record<string, { pre: string; ask: string; direct?: string; open?: true; only?: "query" }> = {
+const CASES: Record<string, { pre: string; ask: string; direct?: string; open?: true; stays?: true; only?: "query" }> = {
   "1: a generic helper that awaits what a callback gives": {
     pre: `async function present<T>(ctx: QueryCtx, load: (c: any) => T) { const row = await load(ctx); if (!row) throw new Error("denied"); return row; }
 const R: any = { present };
@@ -40,6 +41,8 @@ R.signedIn = async function (this: any, c: any) { await this.must(c, c.auth.getU
 const R: any = { must };
 R.signedIn = async function (this: any, c: any) { await this.must(c, { who: c.auth.getUserIdentity() }); };`,
     direct: 'await must(ctx, { who: (ctx as any).auth.getUserIdentity() });',
+    // (A member is not followed: it stays async, with an item.)
+    stays: true,
     ask: "await R.signedIn(C);",
   },
   "5: a helper that returns an `any` parameter": {
@@ -95,13 +98,14 @@ async function ends(a: App, calls: readonly Call[]) {
 }
 
 describe("a Promise that is handed on is never taken for its value", () => {
-  it.each(Object.entries(CASES))("%s", async (name, { pre, ask, direct, open, only }) => {
+  it.each(Object.entries(CASES))("%s", async (name, { pre, ask, direct, open, stays, only }) => {
     const kinds = only ? [only] : (["query", "action"] as const);
     const text = `${HEAD}${pre}\n${kinds.map((k) => fnOf(k, k[0]!, ask.replaceAll("C", k === "query" ? "ctx" : "(ctx as any)"))).join("")}${direct ? fnOf("query", "direct", direct) : ""}`;
     const a = await app(`handed-${name.replace(/\W+/g, "-")}`, text);
     const got = await ends(a, [...kinds.map((kind) => ({ fn: kind[0]!, kind })), ...(direct ? [{ fn: "direct", kind: "query" as const }] : [])]);
     // (In a query `R.signedIn` stays async, which Ember refuses. The action of an `open` one still waits.)
-    expect(got).toEqual({ q: ["refused", "refused"], ...(only ? {} : { a: open ? ["same", "same"] : ["refused", "refused"] }), ...(direct ? { direct: ["same", "same"] } : {}) });
+    expect(got).toEqual({ q: ["refused", "refused"], ...(only ? {} : { a: open ? ["same", "same"] : ["refused", "refused"] }), ...(direct ? { direct: stays ? ["refused", "refused"] : ["same", "same"] } : {}) });
+    if (stays) expect(a.r.findings.some((f) => f.code === "async-handler" && f.message.includes(" direct stays async"))).toBe(true);
     const items = a.r.findings.filter((f) => f.code === (open ? "async-helper" : "sync-value"));
     expect(items.map((f) => f.severity)).toContain(open ? "manual" : "review");
   });
@@ -160,7 +164,7 @@ async function given<T>(ctx: QueryCtx, x: T) { return x; }
 const slow: any = async (c: any) => { await new Promise<void>((r) => setTimeout(r, 0)); return await c.auth.getUserIdentity(); };\n`;
   const calls: Call[] = [];
   const asks = new Map<string, string>();
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 240; i++) {
     const hold = pick(HOLDS);
     const type = hold.type && random() < 0.7 ? hold.type : "any";
     text += `async function take${i}<T>(ctx: QueryCtx, v: ${type}): Promise<any> { ${pick(WAITS)(hold.get("v"))} }\n`;
