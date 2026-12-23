@@ -41,7 +41,27 @@ const edit = (me: Identity | null) => {
   if (me) me.subject = "root";
   return was;
 };
+/** A claim of the app's own class, and buffers other than a `Uint8Array`: kinds a copy may forget. */
+class Role {
+  constructor(public name: string) {}
+}
+type Kinds = { role?: Role; bits?: Int32Array; raw?: ArrayBuffer; view?: DataView };
+const kindsOf = (ctx: Ctx) => (me(ctx)?.claims ?? {}) as Kinds;
+const isAdmin = (k: Kinds) => k.role?.name === "admin" || k.bits?.[0] === 1 || (!!k.raw && new Uint8Array(k.raw)[0] === 1) || k.view?.getUint8(0) === 1;
 const app = {
+  /** Makes the identity it was given an admin's, whatever kind of value says so. */
+  promote: q((ctx) => {
+    const k = kindsOf(ctx);
+    const was = isAdmin(k);
+    if (k.role) k.role.name = "admin";
+    if (k.bits) k.bits[0] = 1;
+    if (k.raw) new Uint8Array(k.raw)[0] = 1;
+    k.view?.setUint8(0, 1);
+    return was;
+  }),
+  adminOnly: q((ctx) => `admin ${val(ctx)}`, (ctx) => {
+    if (!isAdmin(kindsOf(ctx))) throw new Error("not an admin");
+  }),
   /** Never asks who the caller is. */
   open: q((ctx) => val(ctx)),
   /** What a claim decides, in the handler and in `authorize`. */
@@ -84,7 +104,7 @@ const app = {
   }),
   put: mutation({ args: { kind: v.string(), val: v.string() }, handler: (ctx, a) => void (ctx as unknown as Ctx).db.insert("rows", a) }),
 };
-const QUERIES = Object.keys(app).filter((k) => !["put", "edit", "editAction"].includes(k));
+const QUERIES = Object.keys(app).filter((k) => !["put", "edit", "editAction", "promote", "adminOnly"].includes(k));
 
 const known = new Map<string, Identity>();
 const tokenOf = (identity: Identity) => {
@@ -370,6 +390,43 @@ describe("a function that changes the identity it was given (#570)", () => {
     edit(known.get(token)!);
     expect(await a.sub("page")).toEqual({ value: "banned guest none" });
     expect(await a.sub("secret")).toEqual({ error: "banned" });
+    a.c.close();
+  });
+
+  it.each([
+    ["an instance of a class", { role: new Role("guest") }],
+    ["a typed array", { bits: new Int32Array(new ArrayBuffer(12), 4, 1) }],
+    ["an ArrayBuffer", { raw: new ArrayBuffer(4) }],
+    ["a DataView", { view: new DataView(new ArrayBuffer(4), 1, 2) }],
+  ] as Array<[string, Kinds]>)("%s in the claims: a query that changes it changes no check, nor after a hibernation", async (what, claims) => {
+    const shard = `shares:kinds-${what.replaceAll(" ", "-")}`;
+    const token = ember({ ...claims });
+    const a = await open(shard, token);
+    // Twice each: what the first run changed is what the second would read.
+    for (let i = 0; i < 2; i++) {
+      expect(await a.q("promote")).toEqual({ value: false });
+      expect(await a.q("adminOnly")).toEqual({ error: "not an admin" });
+    }
+    expect(await a.sub("adminOnly")).toEqual({ error: "not an admin" });
+    await evictDurableObject(shardStub(shard));
+    expect(await a.q("adminOnly")).toEqual({ error: "not an admin" });
+    expect(await a.q("promote")).toEqual({ value: false });
+    expect(await a.q("adminOnly")).toEqual({ error: "not an admin" });
+    expect(isAdmin(known.get(token)!.claims as Kinds)).toBe(false);
+    a.c.close();
+  });
+
+  it.each([
+    ["Uint8Array", new Uint8Array(new ArrayBuffer(20_000), 0, 8)],
+    ["Int32Array", new Int32Array(new ArrayBuffer(20_000), 0, 1)],
+  ] as Array<[string, Uint8Array | Int32Array]>)("a small %s over a large buffer takes only its own bytes of the socket's attachment", async (what, key) => {
+    const shard = `shares:view-${what}`;
+    const a = await open(shard, ember({ key }));
+    expect(await a.q("promote")).toEqual({ value: false });
+    const stored = await runInDurableObject(shardStub(shard), (_, state) =>
+      state.getWebSockets().map((ws) => (ws.deserializeAttachment() as { identity?: Identity }).identity?.claims as { key?: Uint8Array | Int32Array } | undefined),
+    );
+    expect(stored.map((c) => c?.key?.buffer.byteLength)).toEqual([key.byteLength]);
     a.c.close();
   });
 
