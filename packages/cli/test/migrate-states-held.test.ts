@@ -129,6 +129,21 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
     "an object of the package": [used(`limiter.limit(ctx, "x");`, `const use = (l: any) => { l.on((c: any) => { c[K]?.add("p"); }); };\nuse(limiter);`), BOXES, boxes("limiter")],
     "an object that holds one": [used(`deps.own.limit(ctx, "x");`, `const deps = { own: new Limiter({}) };\ndeps.own.on((c: any) => { c[K]?.add("p"); });`), BOXES, boxes("Limiter")],
   },
+  "options with a callback, by a type of the package": Object.fromEntries(
+    (
+      [
+        ["a `let`", "let options: HookOptions = OF;\nonHit(options);"],
+        ["a `let` that gets them later", "let options: HookOptions;\noptions = OF;\nonHit(options);"],
+        ["a `let` of any object", "let options: object = OF;\nonHit(options);"],
+        ["a parameter", "const wire = (options: HookOptions): void => { onHit(options); };\nwire(OF);"],
+        ["a member of a parameter", "const wire = (o: { options: HookOptions }): void => { onHit(o.options); };\nwire({ options: OF });"],
+        ["what a function makes", "const make = (): HookOptions => OF;\nonHit(make());"],
+        ["a list", "const wire = (all: HookOptions[]): void => { onHit(...(all as [HookOptions])); };\nwire([OF]);"],
+        ["a `let` that has none", "let options: { name: string } = { name: \"a\" };\nonHit(options);", true],
+        ["a parameter that has none", "const wire = (name: string): void => { onHit({ name }); };\nwire(\"a\");", true],
+      ] as Array<[string, string, true?]>
+    ).map(([name, pre, same]) => [name, [used(`hit(ctx, "x");`, pre.replace("OF", `{ onHit: (c) => { c[K]?.add("p"); } }`)), BOXES, boxes("hit, onHit, type HookOptions"), same] as const]),
+  ),
   "a callback of the package": Object.fromEntries(
     (
       [

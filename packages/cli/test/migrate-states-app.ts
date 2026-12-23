@@ -83,6 +83,9 @@ export const wrap = (fns) => fns;
 const kept = [];
 export const onEvent = (fn) => { kept.push(fn); };
 export const emit = (ctx) => { for (const fn of kept) fn(ctx); };
+const hits = [];
+export const onHit = (o) => { hits.push(o); };
+export const hit = (c, by) => { for (const o of hits) o.onHit?.(c); };
 export const names = (x) => Object.keys(x);
 export const has = (x, k) => k in x;
 export const callPut = (c) => { c.put?.(c); };
@@ -105,6 +108,10 @@ export declare function run<C>(o: { ctx: C; fn: (c: C) => void }): void;
 export declare function wrap<T>(fns: T): T;
 export declare function onEvent(fn: (ctx: AnyCtx) => void): void;
 export declare function emit(ctx: AnyCtx): void;
+export interface HookOptions { name?: string; onHit?: (c: any) => void }
+export declare function onHit(o: HookOptions): void;
+export declare function hit(ctx: AnyCtx, by: string): void;
+export interface PoolOptions { onComplete: (ctx: any, job: { id: string }) => any }
 export declare function names(x: AnyCtx | object): string[];
 export declare function has(x: any, k: string): boolean;
 export declare function callPut(c: AnyCtx): void;
@@ -115,7 +122,7 @@ export declare function fill(c: AnyCtx, out: object): void;
 export declare const limiter: { on(fn: (ctx: AnyCtx) => void): void; limit(ctx: AnyCtx, name: string): { ok: boolean } };
 export declare function define<T>(base: T, def: any): any;
 export declare class Tree { constructor(component: unknown, o: { sortKey: (doc: any) => any }); insert(ctx: AnyCtx, doc: any): null; leak(ctx: AnyCtx, doc: any): void; }
-export declare class Pool { constructor(component: unknown, o: { onComplete: (ctx: any, job: { id: string }) => any }); }
+export declare class Pool { constructor(component: unknown, o: PoolOptions); }
 export declare class Limiter { constructor(component: unknown, o?: { rate?: number; onLimit?: (ctx: AnyCtx) => void }); on(fn: (ctx: AnyCtx) => void): void; limit(ctx: AnyCtx, name: string): { ok: boolean }; self(ctx: AnyCtx): { ok: boolean; held: unknown }; }
 `,
 };
