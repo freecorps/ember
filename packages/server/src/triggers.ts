@@ -34,6 +34,30 @@ export type TriggersInput<DM extends GenericDataModel> = {
 };
 
 const TRIGGERS = Symbol.for("ember.triggers");
+const NOT_NESTED = Symbol.for("ember.trigger.notNested");
+
+export interface TriggerOptions {
+  /**
+   * `false`: this trigger does not run for what triggers write with their own `ctx.db` (itself included). The other
+   * triggers of the table do: no write hides from `auditTriggers`. It runs as always for the writes of a mutation, also
+   * one that a trigger runs (`ctx.runMutation`), and for those of a `defineTxnState` flush. Default: as `fn` was, which is
+   * `true` for a plain function.
+   */
+  nested?: boolean;
+}
+
+/**
+ * A trigger with options, for `defineTriggers`: `books: trigger((ctx, change) => ..., { nested: false })`.
+ */
+export function trigger<Ctx, C>(fn: (ctx: Ctx, change: C) => void, options: TriggerOptions = {}): (ctx: Ctx, change: C) => void {
+  if (typeof fn !== "function") throw new EmberError("InvalidTrigger", "trigger(fn, options): fn must be a function (ctx, change) => void");
+  if (options.nested === undefined || options.nested === !skipsNested(fn)) return fn;
+  const bind = (fn as Bindable)[TRIGGER_BIND];
+  return Object.assign((ctx: Ctx, change: C) => fn(ctx, change), { [NOT_NESTED]: !options.nested, ...(bind ? { [TRIGGER_BIND]: bind } : {}) });
+}
+
+/** Whether a trigger is a `trigger(fn, { nested: false })`. For the engine: not in the package's exports. */
+export const skipsNested = (fn: unknown): boolean => (fn as Record<symbol, unknown>)[NOT_NESTED] === true;
 
 /** What `defineTriggers` returns (the default export of `ember/triggers.ts`). */
 export interface TriggersDefinition {
@@ -103,7 +127,8 @@ export function resolveTriggers(manifest: Pick<SchemaManifest, "tables">, input:
           const bind = (fn as Bindable)[TRIGGER_BIND];
           const bound = typeof bind === "function" ? bind(manifest.tables[table]!) : fn;
           if (typeof bound !== "function") throw new EmberError("InvalidTrigger", `Trigger of ${table}: its bind must return a function (ctx, change) => void`);
-          return bound as (ctx: unknown, change: Change) => unknown;
+          // What `bind` returned is a function of its own: the option is the trigger's.
+          return (skipsNested(fn) && bound !== fn ? trigger(bound as never, { nested: false }) : bound) as (ctx: unknown, change: Change) => unknown;
         }),
       );
   }

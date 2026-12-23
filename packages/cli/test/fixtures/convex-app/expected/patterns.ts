@@ -76,7 +76,7 @@ export const authorsOf = query({
     // `.flatMap` with arrays of reads, `.filter(...).map(...)`, and a callback passed by name.
     const pairs = notes.flatMap((n) => [ctx.db.get(n.authorId), ctx.db.get(n.teamId)]);
     const withFiles = notes.filter((n) => n.fileId !== undefined).map((n) => ctx.db.get(n.authorId));
-    const loadAuthor = (n: Doc<"notes">) => (authorOf(ctx, n))?.name ?? "?";
+    const loadAuthor = (n: Doc<"notes">) => authorOf(ctx, n)?.name ?? "?";
     const names = notes.map(loadAuthor);
     const first = (notes[0] ? requireNote(ctx, notes[0]._id) : null);
     return { pairs: pairs.length, withFiles: withFiles.length, names, first: first?.body ?? null };

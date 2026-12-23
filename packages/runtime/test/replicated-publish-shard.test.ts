@@ -88,8 +88,9 @@ async function head(): Promise<Head> {
   return JSON.parse(await o!.text()) as Head;
 }
 const counters = () => runInDurableObject(gm(), (i: Shard) => {
-  const d = (i as unknown as { driver: { rowsRead: number; rowsWritten: number } }).driver;
-  return { read: d.rowsRead, written: d.rowsWritten };
+  // What is billed: the transaction guard's rows (turn-guard.ts) too.
+  const { guardRows: g, ...d } = (i as unknown as { driver: { rowsRead: number; rowsWritten: number; guardRows: { rowsRead: number; rowsWritten: number } } }).driver;
+  return { read: d.rowsRead + g.rowsRead, written: d.rowsWritten + g.rowsWritten };
 });
 /**
  * Waits until the publisher has published everything (the log is collected only up to a published head) and is idle
@@ -203,7 +204,9 @@ describe("global:main publishes under the test flag", () => {
     expect(await sql("SELECT COUNT(*) AS n FROM _ember_bcast_targets")).toEqual([{ n: 0 }]);
     const at50 = await perWrite("fifty");
     expect(at50).toBe(at5);
-    expect(at5).toBe(12); // E1, exact (replicated-snapshots.md Appendix E): a change here changes the per-write cost
+    // E1, exact (replicated-snapshots.md Appendix E): a change here changes the per-write cost. 12 of the write and its
+    // publication, and 2 for the transaction guard (turn-guard.ts, #493) in each of their 4 transactions.
+    expect(at5).toBe(12 + 4 * 2);
     // E1's numbers (the PR body): rows written per write in global:main, and push RPCs, at 5 and 50 targets.
     console.log(`C1/E1: global:main rows written per write: ${at5} at 5 targets, ${at50} at 50; push RPCs: ${replicasTest.pushRpcs}`);
     // The push drain never ran: no target was delivered anything, and there is no target row to deliver to.

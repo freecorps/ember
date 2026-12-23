@@ -298,6 +298,25 @@ export const list = query({
     expect(r.findings.filter((f) => f.severity === "manual")).toEqual([]);
   });
 
+  it("a shorthand property that names a mixed helper gets its synchronous copy, and the import goes with the last use", () => {
+    const r = snippet("shorthand", {
+      "names.ts": `import type { ActionCtx, QueryCtx } from "./_generated/server";
+export const titleOf = async (ctx: QueryCtx | ActionCtx) => (await ctx.auth.getUserIdentity())?.subject ?? "none";
+`,
+      "a.ts": `import { query } from "./_generated/server";
+import { titleOf } from "./names";
+export const q = query({ args: {}, handler: async (ctx) => { const used = { titleOf }; return Object.keys(used).join() + (await titleOf(ctx)); } });
+`,
+      "b.ts": `import { action } from "./_generated/server";
+import { titleOf } from "./names";
+export const act = action({ args: {}, handler: async (ctx) => await titleOf(ctx) });
+`,
+    });
+    expect(r.outputs["a.ts"]).toContain('import { titleOfSync } from "./names";');
+    expect(r.outputs["a.ts"]).toContain("const used = { titleOf: titleOfSync }; return Object.keys(used).join() + titleOfSync(ctx);");
+    expect(r.outputs["b.ts"] ?? "await titleOf(ctx)").toContain("await titleOf(ctx)");
+  });
+
   it("leaves helpers that do I/O or await unknown promises, and reports them", () => {
     const r = snippet("blocked", {
       "a.ts": `${SERVER_IMPORTS}import type { QueryCtx, ActionCtx } from "./_generated/server";

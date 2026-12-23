@@ -16,7 +16,7 @@
 // - The arguments it declares do not reach the handlers, in the original: no handler may tell the difference.
 
 import ts from "typescript";
-import { isAsync, isFnNode, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, norm, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall } from "./identity.ts";
 
@@ -112,7 +112,7 @@ export function planBuilder(a: Analysis, n: ts.CallExpression, which: string): B
   }
 
   if (!ts.isObjectLiteralExpression(m)) return refuse(HOW.named);
-  const prop = (name: string) => m.properties.filter((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === name);
+  const prop = (name: string) => m.properties.filter((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && keyOf(p.name) === name);
   const [input] = prop("input");
   const [args] = prop("args");
   if (!input || m.properties.length !== (args ? 2 : 1)) return refuse(HOW.named);

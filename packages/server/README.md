@@ -91,6 +91,11 @@ export const send = mutation({
 - **Query and mutation handlers are synchronous**: no `await`, no I/O. A mutation is one SQLite transaction in one
   shard; network calls belong in actions, which run outside any transaction and call back in through
   `ctx.runQuery` / `ctx.runMutation`.
+- **A mutation is atomic**: all of its writes are saved, or none, whether it returns, throws or exceeds the CPU limit.
+  There is one exception on Cloudflare: if the shard runs out of memory (128 MB) while a mutation is running, the writes
+  it had already made can be saved without the rest, with no error in the data. Keep mutations small, and do large work
+  in actions or in pages. Ember has a guard against this case, not yet proven in Ember on Cloudflare
+  ([`partial-writes.md`](https://github.com/freecorps/ember/blob/main/docs/design/partial-writes.md)).
 - A shard is one Durable Object (`<kind>:<key>`, default `global:main`); a transaction never spans shards. Replicated
   tables are written only in `global:main` and are eventually consistent copies elsewhere.
 - Plan limits (rows read and written, result size, timeouts) are enforced per function; see `limits.ts` and
