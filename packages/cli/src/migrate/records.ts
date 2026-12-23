@@ -180,7 +180,15 @@ export class Records {
       if (!of) {
         // What a function of the app returns, whatever it is given: `{ open: opener("a") }`.
         const fns = this.values(x.expression, [], depth + 1);
-        return fns?.length ? all(fns.flatMap((f) => (isAsyncFn(f) || f.asteriskToken ? [undefined] : this.a.returnsOf(f).map((r) => (r ? to(r, path) : []))))) : undefined;
+        const back = (f: FnNode, r: ts.Expression) => {
+          // (`entry({ run })`, of `entry = (x) => x`: what it was given.)
+          const d = ts.isIdentifier(skipOuter(r)) ? this.symbolOf(skipOuter(r) as ts.Identifier)?.valueDeclaration : undefined;
+          const i = d && ts.isParameter(d) && ts.isIdentifier(d.name) && !d.dotDotDotToken && !d.initializer ? paramsOf(f).indexOf(d) : -1;
+          if (i < 0) return to(r, path);
+          const given = x.arguments[i];
+          return !given || x.arguments.slice(0, i + 1).some(ts.isSpreadElement) || this.isWritten(d!) || usesArguments(f) || (path.length && !this.intact(d!)) ? undefined : to(given, path);
+        };
+        return fns?.length ? all(fns.flatMap((f) => (isAsyncFn(f) || f.asteriskToken ? [undefined] : this.a.returnsOf(f).map((r) => (r ? back(f, r) : []))))) : undefined;
       }
       if (!arg) return undefined;
       if (of === "freeze") return to(arg, path);

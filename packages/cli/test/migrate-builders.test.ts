@@ -300,15 +300,28 @@ ${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v
 
   // M3, M2: `customCtx(triggers.wrapDB)` is Convex's own builder in Ember only when every trigger fires there.
   const GUARD = `async (ctx: any, change: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); if (change.operation === "insert") await ctx.db.insert("audit", { by: change.newDoc.body }); }`;
-  const TRIGGERS: Record<string, { source: string; stops?: RegExp }> = {
+  const TRIGGERS: Record<string, { source: string; stops?: RegExp; has?: string; item?: RegExp }> = {
     registered: { source: `const triggers = new Triggers<any>();\ntriggers.register("docs", ${GUARD});\ntriggers.register("audit", async () => {});` },
     loop: { source: `const triggers = new Triggers<any>();\nfor (const t of ["docs"] as const) triggers.register(t, ${GUARD});`, stops: /not every trigger/ },
     condition: { source: `const triggers = new Triggers<any>();\nif (mutation) triggers.register("docs", ${GUARD});`, stops: /not every trigger/ },
     namedFunction: { source: `const triggers = new Triggers<any>();\nconst guard = ${GUARD};\ntriggers.register("docs", guard);`, stops: /not every trigger/ },
     elsewhere: { source: `const triggers = new Triggers<any>();\nconst add = (t: typeof triggers) => t.register("docs", ${GUARD});\nadd(triggers);`, stops: /not every trigger/ },
     alias: { source: `const triggers = new Triggers<any>();\nconst same = triggers;\nsame.register("docs", ${GUARD});`, stops: /not every trigger/ },
-    innerDb: { source: `const triggers = new Triggers<any>();\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await ctx.innerDb.insert("audit", { by: "inner" }); });`, stops: /not every trigger/ },
-    // `innerDb` reads what `db` reads: only a write through it is another thing.
+// What goes through it runs no trigger: the table's do not run for what triggers write.
+    ...Object.fromEntries(
+      Object.entries({
+        innerDb: [`await ctx.innerDb.insert("audit", { by: "inner" });`, ``],
+        innerPatch: [`await ctx.innerDb.patch(change.id, { by: change.newDoc.by + "!" });`, ``],
+        // The other of the same table was not run by it either.
+        innerOther: [`await ctx.innerDb.insert("audit", { by: "inner" });`, `triggers.register("audit", async (ctx: any, change: any) => { await ctx.db.insert("docs", { body: "saw " + change.newDoc.by }); });`],
+        // Through \`ctx.db\` to another table: its triggers run.
+        innerAndDb: [`await ctx.innerDb.insert("audit", { by: "inner" }); await say(ctx, "outer");`, `const say = async (ctx: MutationCtx, body: string) => { await ctx.db.insert("docs", { body }); };\ntriggers.register("docs", async (ctx: any, change: any) => { if (change.newDoc?.body === "outer") await ctx.innerDb.insert("audit", { by: "from docs" }); });`],
+      }).map(([name, [does, more]]) => [name, { source: `const triggers = new Triggers<any>();\n${more}\ntriggers.register("audit", async (ctx: any, change: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); ${does} });`, has: `}, { nested: false });` }]),
+    ),
+    // One of each: no choice of the triggers of `audit` is both.
+    innerMixed: { source: `const triggers = new Triggers<any>();\ntriggers.register("docs", async (ctx: any, change: any) => { if (change.newDoc?.body === "x") await ctx.db.insert("audit", { by: "outer" }); });\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await ctx.innerDb.insert("audit", { by: "inner" }); });`, stops: /not every trigger/, item: /writes to audit through `ctx\.innerDb`.* and a trigger writes there through `ctx\.db`/ },
+    innerUnknown: { source: `const triggers = new Triggers<any>();\ntriggers.register("docs", async (ctx: any, change: any) => { if (change.newDoc?.body === "x") await ctx.db.patch(change.id as any, {}); });\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await ctx.innerDb.insert("audit", { by: "inner" }); });`, stops: /not every trigger/ },
+    // `innerDb` reads what `db` reads.
     ...Object.fromEntries(
       Object.entries({
         innerRead: [`ctx: any, change: any`, `(await ctx.innerDb.get(change.id)).body + (await ctx.innerDb.query("docs").collect()).length`],
@@ -324,9 +337,9 @@ ${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v
     innerInHelper: { source: `const triggers = new Triggers<any>();\nconst note = async (ctx: any) => { await ctx.innerDb.insert("audit", { by: "inner" }); };\ntriggers.register("audit", async (ctx) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); await note(ctx); });`, stops: /not every trigger|a trigger reads/ },
     ownClass: { source: `class Triggers { wrapDB = (ctx: any) => ({ ...ctx, db: secured(ctx) }); }\nconst triggers = new Triggers();`, stops: /not every trigger/ },
   };
-  it.each(Object.entries(TRIGGERS))("a builder over triggers: %s", async (name, { source, stops }) => {
+  it.each(Object.entries(TRIGGERS))("a builder over triggers: %s", async (name, { source, stops, has, item }) => {
     const head = name === "ownClass" ? HEAD.replace(/^import \{ Triggers \}.*\n/m, "") : HEAD;
-    const handler = name === "ownClass" ? READ : source.includes(`register("audit", async (ctx) => { if`) ? `async (ctx: any) => { await ctx.db.insert("audit", { by: "new" }); return 1; }` : `async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return 1; }`;
+    const handler = name === "ownClass" ? READ : /register\("audit", async \(ctx(: any, change: any)?\) => \{ if/.test(source) ? `async (ctx: any) => { await ctx.db.insert("audit", { by: "new" }); return 1; }` : `async (ctx: any) => { await ctx.db.insert("docs", { body: "new" }); return 1; }`;
     const a = await app(`triggers-${name}`, `${head}${source}\nexport const guarded = customMutation(mutation, customCtx(triggers.wrapDB as any));\nexport const add2 = guarded({ args: { id: v.id("docs") }, handler: ${handler} } as any);\n`);
     const out = await compare(a, [{ fn: "add2", kind: "mutation" }]);
     expect(holes(out)).toEqual({});
@@ -336,6 +349,8 @@ ${["one", "two", "three"].map((f) => `export const ${f} = authed({ args: { id: v
     expect(converted).toEqual(stops ? [REFUSED, REFUSED] : original);
     if (stops) expect(reasons(a.r, "guarded")).toMatch(stops);
     else expect(a.text).toContain("export const guarded = mutation;");
+    if (has) expect(a.text).toContain(has);
+    if (item) expect(a.r.findings.filter((f) => f.code === "trigger" && f.severity === "manual").map((f) => f.message).join("\n")).toMatch(item);
   }, 60_000);
 
   // A helper that a query builder and plain actions use: synchronous, its check would let everyone through in the actions.

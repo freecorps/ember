@@ -2,11 +2,13 @@
 // convex-helpers forms Ember has natively (triggers, middlewares). Each rewrite is a set of edits around the code it
 // keeps (edits.ts); whatever has no safe mechanical form is reported instead.
 
+import { posix } from "node:path";
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
 import { isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
-import { addedCtxType, extraOf, freshName, functionsBehind, helperArgs, innerReads, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
+import { addedCtxType, appStates, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
+import { readsOfState, type State } from "./states.ts";
 import { Edits, skipSpace } from "./edits.ts";
 
 export interface ErrorSite {
@@ -138,6 +140,7 @@ export class FileRewriter {
       this.identity(n);
       ts.forEachChild(n, visit);
     };
+    this.txnStates();
     visit(this.sf);
     this.triggerRegistrations();
     this.twins();
@@ -476,6 +479,12 @@ export class FileRewriter {
     const close = `${open && ")"}${isFactory(this.a, base) ? "({})" : ""}`;
     const extra = plan.form === "base" || !plan.takes.extra ? undefined : freshName(this.a, "extra", [plan.form === "ctx" ? (plan.name ?? plan.fn) : (plan.custom.name ?? plan.custom.input)]);
     this.e.replace(n.getStart(sf), base.getStart(sf), `${extra && plan.form !== "base" ? `(${extra}: ${this.extraType(plan)}) => ` : ""}${open}`);
+    if (plan.form === "base" && plan.of === "states") {
+      this.e.rearrange(base.end, n.end, [close]);
+      this.dropped.set(n.arguments[1]!, undefined);
+      this.count("customMutation(…, { args, input }) that keeps values for its triggers → builder");
+      return this.keptItem(n, plan.states.states);
+    }
     if (plan.form === "base") {
       this.e.replace(base.end, n.end, close);
       if (plan.of === "NoOp") return this.count("custom builders with NoOp → builder");
@@ -531,8 +540,94 @@ export class FileRewriter {
         this.e.insert(input.end, ` }).input${end}`);
       } else this.e.replace(input.getStart(sf), input.end, `${start}${input.name.text}${end}`);
     }
+    if (plan.states) this.keptItem(n, plan.states.states);
     this.count(`${which}({ args, input }) → .use({ args, handler })`);
     this.find(n, "review", "custom-input", `${which}(…, { args, input }) became \`.use({ args, handler })\` (docs/design/dx.md §3.8): the arguments it declares stay in the handler's \`args\` (convex-helpers takes them away; no handler here can tell)`);
+  }
+
+  private keptItem(n: ts.CallExpression, states: readonly State[]): void {
+    const flushed = states.filter((s) => s.flush);
+    this.find(n, "review", "txn-state", `what it kept for its triggers became ${states.map((s) => `\`${s.name}\``).join(", ")} (defineTxnState): made on the first \`ctx.txn.get\` of a mutation${flushed.length ? `, and flushed ${flushed.length > 1 ? "in the same order " : ""}before it commits` : ""}. In Ember that is every mutation, also one built without this builder${flushed.length ? "; one that puts nothing in it flushes nothing, where `onSuccess` ran each time: check that a flush of an empty value did nothing" : ""}`);
+  }
+  /** `ctx.touched` → `ctx.txn.get(touchedState)`, what makes and flushes it → `defineTxnState` (states.ts). */
+  private txnStates(): void {
+    const sf = this.sf;
+    const { states, gone } = appStates(this.a);
+    if (!states.length) return;
+    const here = (n: ts.Node): boolean => n.getSourceFile() === sf;
+    const made = new Map<ts.Statement, string[]>();
+    for (const s of states) {
+      if (here(s.at)) {
+        const text = `/** What \`${s.key}\` of \`ctx\` was: one value per transaction (contracts.md "Transaction state"). */\nexport const ${s.name} = ${this.generatedName("defineTxnState")}(${JSON.stringify(s.key)}, {\n  create: ${s.create},\n${s.flush ? `  flush: ${s.flush},\n` : ""}${s.order ? `  order: ${s.order},\n` : ""}});`;
+        made.set(s.at, [...(made.get(s.at) ?? []), text]);
+        this.count("a value kept for triggers → defineTxnState");
+      }
+      for (const r of readsOfState(this.a, s.key).reads.filter(here)) {
+        this.e.replace(r.expression.end, r.name.end, `${r.questionDotToken ? "?." : "."}txn.get(${s.name})`);
+        if (!here(s.at)) this.addImport(this.modulePath(s.at.getSourceFile()), s.name, false);
+        this.count("ctx.<value> → ctx.txn.get(…)");
+      }
+    }
+    // A parameter typed with them (`MutationCtx & { touched: Set<string> }`) is given a `ctx` that has none. (A trigger's is `TriggerCtx`.)
+    const typed = new Map<ts.ParameterDeclaration, string[]>();
+    for (const s of states) for (const p of readsOfState(this.a, s.key).params.filter(here)) typed.set(p, [...(typed.get(p) ?? []), s.key]);
+    const ofTriggers = new Set<ts.Node>(this.a.triggerRegistrations.flatMap((r) => (r.fn ? [r.fn] : [])));
+    for (const [p, keys] of typed) {
+      if (ofTriggers.has(p.parent)) continue;
+      this.e.insert(p.type!.getStart(sf), "Omit<");
+      this.e.insert(p.type!.end, `, ${keys.map((k) => JSON.stringify(k)).join(" | ")}>`);
+    }
+    for (const n of gone) {
+      if (!here(n)) continue;
+      this.dropped.set(n, undefined);
+      if (ts.isStatement(n)) {
+        const texts = made.get(n as ts.Statement);
+        made.delete(n as ts.Statement);
+        if (texts) this.e.rearrange(n.getStart(sf), n.end, [texts.join("\n")]);
+        else this.removeStatement(n);
+      }
+    }
+    for (const o of new Set([...gone].filter((n) => here(n) && ts.isObjectLiteralExpression(n.parent)).map((n) => n.parent as ts.ObjectLiteralExpression))) this.removeProperties(o, gone);
+    for (const [st, texts] of made) {
+      const after = states.find((s) => s.at === st)!.after;
+      if (after) this.e.insert(st.end, `\n${texts.map((t) => `\n${t}`).join("\n")}`);
+      else this.e.insert(this.above(st), `${texts.join("\n")}\n\n`);
+    }
+  }
+  /** A name of `_generated/server`, imported here: typed with the app's tables. */
+  private generatedName(name: string): string {
+    const module = `${this.prefix}_generated/server`;
+    const local = this.freeName(module, name);
+    this.addImport(module, name, false, local);
+    return local;
+  }
+  /** `./lib/loans`, of a file of the app as this one imports it. */
+  private modulePath(of: ts.SourceFile): string {
+    const p = posix.relative(posix.dirname(this.rel), this.a.rel(of.fileName).replace(/\.[cm]?[jt]sx?$/, ""));
+    return p.startsWith(".") ? p : `./${p}`;
+  }
+  /** Where a statement starts, with the comment right above it. */
+  private above(st: ts.Statement): number {
+    const { text } = this.sf;
+    let at = st.getStart(this.sf);
+    for (const c of [...(ts.getLeadingCommentRanges(text, st.getFullStart()) ?? [])].reverse()) if (/^[ \t]*\r?\n?[ \t]*$/.test(text.slice(c.end, at))) at = c.pos;
+    return at;
+  }
+  private removeStatement(n: ts.Node): void {
+    const start = n.getStart(this.sf);
+    let end = skipSpace(this.sf.text, n.end);
+    if (this.sf.text[end] === "\r") end++;
+    if (this.sf.text[end] === "\n") end++;
+    // (With the indentation of the next line, when it is in a block.)
+    if (!ts.isSourceFile(n.parent)) end = skipSpace(this.sf.text, end);
+    this.e.rearrange(start, end, []);
+  }
+  /** Takes properties out of an object literal, each with one comma. */
+  private removeProperties(o: ts.ObjectLiteralExpression, gone: ReadonlySet<ts.Node>): void {
+    const all = o.properties;
+    const last = all.findLastIndex((p) => !gone.has(p));
+    all.forEach((p, i) => void (i < last && gone.has(p) && this.e.rearrange(p.getStart(this.sf), all[i + 1]!.getStart(this.sf), [])));
+    if (last < all.length - 1) this.e.rearrange(last < 0 ? all[0]!.getStart(this.sf) : all[last]!.end, all.at(-1)!.end, []);
   }
 
   /** `const d: any = e; const e: any = d;`, and `d({ … })`: no builder is behind the names. */
@@ -757,20 +852,23 @@ export class FileRewriter {
       const k = (used.get(base) ?? 0) + 1;
       used.set(base, k);
       const name = k === 1 ? base : `${base}${k}`;
-      this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = `);
-      this.e.replace(fnExpr.end, stmt.end, ";");
+      const nested = !nesting(this.a).not.has(r.table);
+      this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = ${nested ? "" : `${this.generatedName("trigger")}(`}`);
+      this.e.replace(fnExpr.end, stmt.end, nested ? ";" : ", { nested: false });");
+      if (!nested) this.find(r.call, "review", "trigger", `the trigger on ${r.table} became \`trigger(fn, { nested: false })\`: what the app's triggers write to ${r.table} goes through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember the others of the table (\`auditTriggers\`, an \`.e2ee()\` table's guard) do see those writes`);
       const fn = fnExpr as FnNode;
       // In Convex a builder may add to the `ctx` of its triggers. Here they run for every write: what is not there must not pass for `undefined`.
       const reads = triggerReads(this.a, fn).filter((x) => x !== "ctx");
-      const missing = reads.filter((x) => x !== "innerDb");
-      const inner = innerReads(this.a, fn);
-      const writes = !inner || missing.length !== reads.length;
-      for (const n of inner ?? []) {
+      const missing = reads.filter((x) => x !== "innerDb" && !appStates(this.a).states.some((s) => s.key === x));
+      const inner = innerUses(this.a, fn);
+      const both = nesting(this.a).mixed.get(fn);
+      const writes = !inner || both !== undefined || reads.includes("innerDb");
+      for (const n of inner?.at ?? []) {
         if (this.e.consumed(n.getStart(sf), n.end)) continue;
         if (ts.isBindingElement(n.parent) && !n.parent.propertyName) this.e.insert(n.getStart(sf), "db: ");
         else this.e.replace(n.getStart(sf), n.end, "db");
       }
-      if (inner?.length) this.count("ctx.innerDb (a read, in a trigger) → ctx.db");
+      if (inner?.at.length) this.count("ctx.innerDb (in a trigger) → ctx.db");
       if ((missing.length || writes) && fn.body) {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
         const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : [])].join(", and ");
@@ -780,7 +878,7 @@ export class FileRewriter {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
           this.e.insert(fn.body.end, "; }");
         }
-        if (writes) this.find(fn, "manual", "trigger", `the trigger on ${r.table} may write through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and check that the triggers this write runs may run`);
+        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${r.table} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and a trigger writes there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${r.table} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${r.table} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
         if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${r.table} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
       const types = ["TriggerCtx", `Change<${JSON.stringify(r.table)}>`];
@@ -944,6 +1042,14 @@ export class FileRewriter {
         const sym = spec && ts.isImportSpecifier(spec) ? this.a.symbolOf(spec.name) : undefined;
         if (spec && ts.isImportSpecifier(spec) && sym && !this.refsOutside(sym)) emptied.add(spec);
       }
+    }
+    // One of what its module has no more: a `Triggers`, what made and flushed the values kept for them.
+    const removed = new Set<ts.Node>(this.a.triggerRegistrations.flatMap((r) => r.registry.declarations ?? []));
+    const { gone } = appStates(this.a);
+    for (const d of decls) for (const spec of d.importClause?.namedBindings && ts.isNamedImports(d.importClause.namedBindings) ? d.importClause.namedBindings.elements : []) {
+      const sym = this.a.symbolOf(spec.name);
+      const of = sym && this.a.declOf(spec.name);
+      if (of && (removed.has(of) || gone.has(of) || gone.has(of.parent?.parent)) && !this.refsOutside(sym)) emptied.add(spec);
     }
     for (const spec of emptied) {
       const d = spec.parent.parent.parent;

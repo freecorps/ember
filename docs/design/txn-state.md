@@ -1,6 +1,6 @@
 # Transaction state, converted builders and merged streams (#240)
 
-Status: **accepted**, with the answers in §5. A1 and A2 are implemented; B and C are not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
+Status: **accepted**, with the answers in §5. A1, A2 and B are implemented; C is not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
 (`c556b7ab`) or read in convex-helpers' source.
 
 Many Convex apps build their own `mutation` with convex-helpers: `customMutation` for the permission check, `Triggers.wrapDB` for
@@ -140,8 +140,9 @@ Inline object or named `const`, in the same file or imported from another conver
 | `customCtxAndArgs({ args, input })` | As the object form |
 | `customMutation(customA, B)`: a wrapper on a wrapper | `a.use(B)`. Order is the same: A's `input`, then B's |
 | `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Other fields added in the same place stay. Every `return` must wrap: a mix refuses, and so does `{ ...triggers.wrapDB(ctx), ...ctx }`, whose `db` is the plain one |
-| `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that may write through it, or hands it on, refuses every write to its table until B |
-| `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below. With B, which has the engine side |
+| `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that hands it on refuses every write to its table |
+| `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below |
+| `{ ...ctx, touched }` in `wrapDB`, for the triggers to fill | A `defineTxnState` (§3 "Codemod mapping"). When nothing else is left of the builder, it is its base |
 | `returns` | Unchanged |
 
 The arguments keep A1's rule: a builder is a stub when a handler (or `onSuccess`) uses its whole `args`, or when it and a function built with it declare
@@ -173,7 +174,8 @@ to: in convex-helpers a write through the plain `ctx.db` fires none, in Ember ev
 
 One trap: a trigger that reads a field the builder added (`triggers.wrapDB({ ...ctx, viewer })`, then `ctx.viewer` in the trigger).
 Ember's triggers also run in jobs and dashboard edits, and get a plain `TriggerCtx`. Such a trigger is converted to **throw**, not to
-read `undefined`, until it is rewritten. With B, the builder puts the value in a slot and the trigger reads it from there.
+read `undefined`, until it is rewritten. A value that needs nothing of the call becomes a slot
+(§3). One read from it, such as `viewer`, does not: the trigger reads it itself (`ctx.auth`), or the builder puts it in a slot by hand.
 
 ### `innerDb` writes
 
@@ -203,9 +205,10 @@ The codemod decides per table, over the writes the app's triggers make, those in
 | --- | --- |
 | All through `innerDb` | `ctx.db`, and `nested: false` on each of the app's triggers of `t` |
 | All through the wrapped `ctx.db`, or `t` has no trigger | `ctx.db`, no flag |
-| Some of each | Manual item naming the calls |
-| Table not known | Counts as a write to every table with triggers |
-| `innerDb` in a flush or a handler, on a table with triggers | Manual item naming the call |
+| Some of each | Manual: the trigger that writes through `innerDb` refuses every write to its table, and its item names `t` |
+| Table not known (no name, and an id whose type is not `Id<"t">`) | Counts as a write to every table with triggers |
+| `innerDb` in a flush | The builder is a stub |
+| `innerDb` in a handler | The function stays async and has a manual item naming the call |
 
 ## 3. B: `defineTxnState`
 
@@ -219,12 +222,13 @@ ctx.txn.get(searchRun).add(id);   // in handlers, .use(), triggers, flushes
 ```
 
 `create` runs on the first `get` in a transaction. `flush` is optional: without it the slot only carries values. Slots are known by
-object identity; two with one name throw at definition. A query has no `ctx.txn`.
+object identity; two with one name throw `InvalidTxnState` at the second one's first use, not at definition: a module evaluated twice (codegen, a hot
+reload) defines each slot twice, and only one of them ever runs. A query has no `ctx.txn`.
 
 ### Where the flush runs
 
 Inside `mutate()`, after the handler, its `onSuccess` hooks and the `returns` check, before the mutation's result is built. Used slots
-flush by `order`, then by name.
+flush by `order`, then by name. Slots of one order may fill each other while they flush: they are one step.
 
 | Subject | Behaviour |
 | --- | --- |
@@ -255,10 +259,28 @@ flush by `order`, then by name.
 
 ### Codemod mapping
 
-An object made in the builder's `input`, put on `ctx`, filled by triggers and written out in `onSuccess` becomes a slot when its
-creation needs nothing from `ctx` and `onSuccess` calls one function on it. Several become slots with `order` 1, 2, 3 in the order
-`onSuccess` flushes them. Reads of `ctx.<name>` become `ctx.txn.get(<name>)`. A condition between flushes, or a flush that uses the
-mutation's `args` or `result`, is manual. The builder is then a stub, by A1's rule.
+`states.ts`. A value of the literal given to `wrapDB` that a trigger reads becomes a slot when all of this is read in the app:
+
+- **What makes it needs nothing of the call.** `new Set<Id<"books">>()`, `open()`: only names of the module. A constant of the module shared
+  by every mutation, or something read from `ctx`, does not.
+- **`input` uses it for the literal and for `onSuccess` only.**
+- **`onSuccess` does nothing but flush**, each value once, one after the other, always: `await reindex(ctx, touched)`, there or in a
+  function that only does that. A condition, a flush that uses `args` or `result`, `Promise.all` or any other work refuses. Several become slots with
+  `order` 1, 2, 3 in the order they are flushed.
+- **No flush fills what was flushed**, itself or through the triggers its writes run: in Convex what is added then is never written out, in
+  Ember it is (or `TxnStateFlushed`). It passes when `onSuccess` checks it afterwards (`if (touched.size) throw ...`): that check goes away,
+  since the engine is it.
+- **Every `ctx.touched` in the app is a read**, and becomes `ctx.txn.get(touchedState)`. An assignment, `const { touched } = ctx`,
+  `ctx["touched"]`, or one whose object is not known refuses. A helper's `ctx` loses it from its type: `Omit<LoanCtx, "touched">`.
+
+Two things change, and the review item says both: every mutation has the slot, also one built without this builder; and a value that nothing
+used is not flushed, where `onSuccess` ran each time.
+
+The first matters where code asks for the value: a helper with an optional field (`ctx.touched?.add(id)`, `if (ctx.touched) ... else ...`,
+`ctx.touched ?? new Set()`) or an optional argument. In Convex a mutation built without the builder had none, in Ember it has one, and it is
+flushed. The codemod follows each mutation's `ctx` into the app's functions. One that comes to such a read and is built without the builder is
+named in a `manual` item, and so is a read whose callers it does not see. When a query or an action comes to the read, the builder is a stub: they
+have no `ctx.txn`.
 
 The accumulators may also be one literal record, with a loop over it:
 

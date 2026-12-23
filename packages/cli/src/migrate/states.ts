@@ -1,0 +1,636 @@
+// What a convex-helpers builder keeps while a mutation runs, for its triggers to fill and its `onSuccess` to write out →
+// `defineTxnState` (#240, docs/design/txn-state.md §3 "Codemod mapping"):
+//
+//   input: async (ctx) => {
+//     const touched = new Set<Id<"books">>();
+//     return { ctx: triggers.wrapDB({ ...ctx, touched }), args: {}, onSuccess: async () => { await reindex(ctx, touched); } };
+//   }
+//
+// Each value is a key of the literal given to `wrapDB` that a trigger reads. It becomes a state when all of this is read:
+//
+// - What makes it needs nothing of the call: it names only what its module has at the top level.
+// - `onSuccess` does nothing but flush them, each once, one after the other: `f(ctx, value)`, or a loop over the record that
+//   makes them (`RUNS[k].flush(ctx, ctx[k])`). A check that throws after the last flush goes: `TxnStateFlushed` is that check.
+// - Every `ctx.<key>` of the app is seen, and is a read.
+//
+// Anything else is a reason, and the builder refuses as before (builders.ts).
+
+import ts from "typescript";
+import { isAsync, isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { CUSTOM_BUILDERS } from "./apis.ts";
+import { readsOutside } from "./trigger-writes.ts";
+import { constantOf, isAssigned, isTopLevel, onlyDecl, outer, readFn, triggerFns, triggerReads, usesOf, writtenBy } from "./builders.ts";
+
+export interface State {
+  key: string;
+  /** The constant it becomes. */
+  name: string;
+  /** Its declaration goes before this statement (`after`: after it). */
+  at: ts.Statement;
+  after: boolean;
+  create: string;
+  /** `(ctx, value) => …` */
+  flush?: string;
+  order?: number;
+}
+export interface BuilderStates {
+  states: State[];
+  /** What the builder does not do any more: nothing in it is read, and it is taken out where the builder stays. */
+  gone: ReadonlySet<ts.Node>;
+  /** The functions that flush, which parameter of each is `ctx`, and whether that `ctx` fires triggers in Convex. */
+  flushes: Array<{ fn: FnNode; at: number; fires: boolean }>;
+  /** Nothing else is left of the builder. */
+  whole: boolean;
+}
+type Result = BuilderStates | { why: string };
+
+/** `ctx.<key>`, and the parameters whose written type has it. */
+export interface StateReads {
+  reads: ts.PropertyAccessExpression[];
+  params: ts.ParameterDeclaration[];
+}
+
+const WHY = {
+  create: (key: string) => `\`${key}\` is made from the call (its \`ctx\`, its arguments or what \`input\` read)`,
+  used: (key: string) => `\`input\` uses \`${key}\` for more than its \`ctx\` and \`onSuccess\``,
+  flush: (what: string) => `in \`onSuccess\`, \`${what}\` is not a call that flushes one of them, always, with its \`ctx\` and its value`,
+  twice: (key: string) => `\`onSuccess\` flushes \`${key}\` more than once`,
+  shape: "`input` does not return one object literal, with what it keeps in the literal given to `wrapDB`",
+  several: (key: string) => `another builder adds \`${key}\` too: make both from one \`{ args, input }\``,
+  read: (key: string, where: string) => `\`${key}\` is used at ${where} in a way that is not a read of \`ctx.${key}\``,
+  refills: (key: string, what: string) => `\`${what}\`, or a trigger that its writes run, uses \`${key}\` after it was flushed, and nothing writes that out in Convex: \`throw\` afterwards when it is not empty, or write to a table without that trigger`,
+  outside: (key: string, where: string, by: string) => `\`ctx.${key}\` is read at ${where} for ${by} too, which is no mutation: only a mutation has \`ctx.txn\``,
+  files: (key: string) => `what makes \`${key}\` and what flushes it are not in one module`,
+};
+
+/** The object literal of an expression, or of the constant it names. */
+const literalOf = (a: Analysis, e: ts.Expression): ts.ObjectLiteralExpression | undefined => {
+  const x = skipOuter(e);
+  const y = ts.isIdentifier(x) ? constantOf(a, x) : x;
+  const o = y && skipOuter(y);
+  return o && ts.isObjectLiteralExpression(o) ? o : undefined;
+};
+const keyOf = (p: ts.ObjectLiteralElementLike): string | undefined => (p.name && (ts.isIdentifier(p.name) || ts.isStringLiteralLike(p.name)) ? p.name.text : undefined);
+const valueOf = (p: ts.ObjectLiteralElementLike): ts.Expression | undefined => (ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined);
+const statementOf = (n: ts.Node): ts.Statement => {
+  let x = n;
+  while (!ts.isSourceFile(x.parent)) x = x.parent;
+  return x as ts.Statement;
+};
+/** The one expression a function answers. */
+const answerOf = (a: Analysis, fn: FnNode): ts.Expression | undefined => {
+  const all = a.returnsOf(fn);
+  return all.length === 1 && all[0] ? all[0] : undefined;
+};
+
+/** What a name or an expression is, while `onSuccess` is read. */
+type Value =
+  | { is: "ctx"; fires: boolean }
+  | { is: "value"; key: string }
+  /** The record of `{ create, flush }`, one entry of it, its keys, its entries, one key, one `[key, entry]`. */
+  | { is: "record" | "keys" | "entries"; of: ts.VariableDeclaration }
+  | { is: "entry" | "key" | "pair"; of: ts.VariableDeclaration; key: string };
+type Scope = Map<ts.Symbol, Value>;
+
+class Maker {
+  readonly gone = new Set<ts.Node>();
+  readonly made = new Map<string, { create: string; at: ts.Statement; after: boolean; record?: ts.VariableDeclaration }>();
+  readonly order: Array<{ key: string; text: string; at: ts.Statement; after: boolean; fn: FnNode; arg: number; fires: boolean }> = [];
+  why: string | undefined;
+  /** Those that a check after the flushes asks about. */
+  readonly checked = new Set<string>();
+  /** The constants of `input` that hold a value of a key, or all those of a record. */
+  private readonly held = new Map<ts.Symbol, string | "all">();
+  private readonly helpers = new Set<FnNode>();
+  private readonly a: Analysis;
+  constructor(a: Analysis) {
+    this.a = a;
+  }
+  private fail(why: string): undefined {
+    this.why ??= why;
+    return undefined;
+  }
+
+  // ------------------------------------------------------------------------------------------------ what makes them
+
+  /** Whether an expression means the same at the top level of its module. */
+  private hoists(e: ts.Expression): boolean {
+    let ok = true;
+    const visit = (n: ts.Node): void => {
+      if (n.kind === ts.SyntaxKind.ThisKeyword || ts.isAwaitExpression(n) || (isFnNode(n) && isAsync(n))) ok = false;
+      const member = (ts.isPropertyAccessExpression(n.parent) || ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n.parent) || ts.isQualifiedName(n.parent)) && (n.parent as { name?: ts.Node; right?: ts.Node }).name === n;
+      if (ts.isIdentifier(n) && !member) {
+        const d = this.a.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n)?.declarations?.[0];
+        const inside = !!d && d.getSourceFile() === e.getSourceFile() && d.pos >= e.pos && d.end <= e.end;
+        if (d && !inside && d.getSourceFile() === e.getSourceFile() && !isTopLevel(d) && !ts.isImportSpecifier(d) && !ts.isImportClause(d) && !ts.isNamespaceImport(d)) ok = false;
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(e);
+    return ok;
+  }
+  /** A key and what makes its value, as `input` or a function without parameters writes it. */
+  private make(key: string, e: ts.Expression, type?: ts.TypeNode): void {
+    const call = skipOuter(e);
+    const f = ts.isCallExpression(call) ? this.a.functionOf(call.expression) : undefined;
+    if (this.made.has(key) || !this.hoists(e) || (f && isAsync(f))) return void this.fail(WHY.create(key));
+    const body = ts.isObjectLiteralExpression(call) ? `(${e.getText()})` : e.getText();
+    this.made.set(key, { create: `()${type ? `: ${type.getText()}` : ""} => ${body}`, at: statementOf(e), after: false });
+  }
+
+  /** The keys of the literal given to `wrapDB`: those the triggers read. */
+  keys(o: ts.ObjectLiteralExpression, wanted: ReadonlySet<string>): void {
+    for (const p of o.properties) {
+      if (ts.isSpreadAssignment(p)) {
+        const x = skipOuter(p.expression);
+        const init = ts.isIdentifier(x) ? constantOf(this.a, x) : undefined;
+        const from = init ? skipOuter(init) : x;
+        if (!ts.isCallExpression(from) || from.arguments.length) continue;
+        const f = readFn(this.a, from.expression);
+        const answer = f && !paramsOf(f).length && !isAsync(f) ? answerOf(this.a, f) : undefined;
+        const keys = answer && this.all(answer);
+        // (One that makes none of them is the builder's own.)
+        if (!f || !keys?.some((k) => wanted.has(k))) continue;
+        if (keys.some((k) => !wanted.has(k))) for (const k of keys) (wanted as Set<string>).add(k);
+        this.helpers.add(f);
+        this.gone.add(p);
+        if (init) this.hold(x as ts.Identifier, "all");
+        continue;
+      }
+      const key = keyOf(p);
+      if (key === undefined || !wanted.has(key)) continue;
+      const value = valueOf(p);
+      const x = value && skipOuter(value);
+      const d = x && ts.isIdentifier(x) ? onlyDecl(this.a, x) : undefined;
+      this.gone.add(p);
+      // A constant of `input` that holds it; one of the module is shared by every mutation, and is not made at all.
+      if (d && ts.isVariableDeclaration(d) && !isTopLevel(d) && constantOf(this.a, x as ts.Identifier)) {
+        this.make(key, d.initializer!, d.type);
+        this.hold(x as ts.Identifier, key);
+      } else if (value && !(x && ts.isIdentifier(x))) this.make(key, value);
+      else this.fail(WHY.create(key));
+    }
+  }
+  private hold(id: ts.Identifier, key: string): void {
+    const d = onlyDecl(this.a, id) as ts.VariableDeclaration;
+    const s = this.a.checker.getSymbolAtLocation(d.name);
+    const st = d.parent.parent;
+    if (!s || !ts.isVariableStatement(st) || st.declarationList.declarations.length !== 1) return void this.fail(WHY.create(key));
+    this.held.set(s, key);
+    this.gone.add(st);
+  }
+  /** Each constant is read by the literal and by `onSuccess`, and nowhere else. */
+  heldElsewhere(within: readonly ts.Node[]): void {
+    for (const [s, key] of this.held) for (const u of usesOf(this.a, (s.valueDeclaration as ts.VariableDeclaration).name) ?? [s.valueDeclaration!]) if (!within.some((w) => w.getSourceFile() === u.getSourceFile() && w.pos <= u.pos && u.end <= w.end)) this.fail(WHY.used(key === "all" ? u.getText() : key));
+  }
+
+  /** `Object.fromEntries(Object.keys(RUNS).map((k) => [k, RUNS[k].create()]))`, or a literal: the keys it answers. */
+  private all(e: ts.Expression): string[] | undefined {
+    const o = literalOf(this.a, e);
+    if (o) {
+      const keys = o.properties.map(keyOf);
+      if (keys.some((k) => k === undefined)) return undefined;
+      for (const p of o.properties) {
+        const v = valueOf(p);
+        if (v) this.make(keyOf(p)!, v);
+        else this.fail(WHY.create(keyOf(p)!));
+      }
+      return keys as string[];
+    }
+    const from = this.libraryCall(e, "fromEntries");
+    const map = from && skipOuter(from);
+    if (!map || !ts.isCallExpression(map) || map.arguments.length !== 1) return undefined;
+    const callee = skipOuter(map.expression);
+    const f = readFn(this.a, map.arguments[0]!);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "map" || !f || isAsync(f)) return undefined;
+    const list = this.value(callee.expression, new Map());
+    const answer = answerOf(this.a, f);
+    const pair = answer && skipOuter(answer);
+    if (!list || (list.is !== "keys" && list.is !== "entries") || paramsOf(f).length !== 1 || !pair || !ts.isArrayLiteralExpression(pair) || pair.elements.length !== 2) return undefined;
+    const keys = this.keysOf(list.of);
+    if (!keys) return undefined;
+    for (const key of keys) {
+      const scope: Scope = new Map();
+      this.bind(paramsOf(f)[0]!.name, { is: list.is === "keys" ? "key" : "pair", of: list.of, key }, scope);
+      const [k, v] = pair.elements.map(skipOuter) as [ts.Expression, ts.Expression];
+      const at = this.value(k, scope);
+      const made = ts.isCallExpression(v) && !v.arguments.length ? skipOuter(v.expression) : undefined;
+      const member = made && ts.isPropertyAccessExpression(made) && this.value(made.expression, scope)?.is === "entry" ? made.name.text : undefined;
+      const fn = member === undefined ? undefined : this.member(list.of, key, member);
+      if (at?.is !== "key" || !fn || isAsync(fn)) return undefined;
+      const text = `${(list.of.name as ts.Identifier).text}${access(key)}`;
+      this.made.set(key, { create: `() => ${text}.${member}()`, at: statementOf(list.of), after: true, record: list.of });
+    }
+    return keys;
+  }
+  /** `Object.keys(x)` → x */
+  private libraryCall(e: ts.Expression, name: string): ts.Expression | undefined {
+    const x = skipOuter(e);
+    if (!ts.isCallExpression(x) || x.arguments.length !== 1) return undefined;
+    const callee = skipOuter(x.expression);
+    if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== name || !ts.isIdentifier(callee.expression) || callee.expression.text !== "Object") return undefined;
+    const d = this.a.declOf(callee.expression);
+    if (d && this.a.inProject(d)) return undefined;
+    return x.arguments[0];
+  }
+  /** The keys of a record of the module, in its order; undefined when some cannot be read. */
+  private keysOf(d: ts.VariableDeclaration): string[] | undefined {
+    const o = literalOf(this.a, d.initializer!);
+    const keys = o?.properties.map(keyOf);
+    // (Numbers go first, whatever the order they are written in.)
+    return keys?.length && keys.every((k) => k !== undefined && !/^\d/.test(k)) ? (keys as string[]) : undefined;
+  }
+  /** `RUNS[key].flush`: `{ create, flush }`, or what a function that gives back its argument is given. */
+  private member(d: ts.VariableDeclaration, key: string, name: string): FnNode | undefined {
+    const p = literalOf(this.a, d.initializer!)?.properties.find((x) => keyOf(x) === key);
+    let v = p && valueOf(p);
+    const call = v && skipOuter(v);
+    if (call && ts.isCallExpression(call) && call.arguments.length === 1) {
+      const f = readFn(this.a, call.expression);
+      const back = f && paramsOf(f).length === 1 ? answerOf(this.a, f) : undefined;
+      if (!f || !back || !ts.isIdentifier(skipOuter(back)) || this.a.symbolOf(skipOuter(back)) !== this.a.checker.getSymbolAtLocation(paramsOf(f)[0]!.name)) return undefined;
+      v = call.arguments[0];
+    }
+    const m = v && literalOf(this.a, v)?.properties.find((x) => keyOf(x) === name);
+    if (!m) return undefined;
+    if (ts.isMethodDeclaration(m)) return m.asteriskToken ? undefined : m;
+    const e = valueOf(m);
+    return e && readFn(this.a, e);
+  }
+
+  // ------------------------------------------------------------------------------------------------ what flushes them
+
+  private bind(name: ts.BindingName, v: Value | undefined, scope: Scope): void {
+    const set = (n: ts.Node, x: Value | undefined) => {
+      const s = this.a.checker.getSymbolAtLocation(n);
+      if (s && x) scope.set(s, x);
+    };
+    if (ts.isIdentifier(name)) return set(name, v);
+    if (v?.is === "pair" && ts.isArrayBindingPattern(name)) {
+      name.elements.forEach((x, i) => {
+        if (ts.isBindingElement(x) && !x.initializer && !x.dotDotDotToken) this.bind(x.name, i === 0 ? { ...v, is: "key" } : i === 1 ? { ...v, is: "entry" } : undefined, scope);
+      });
+    }
+  }
+  private value(e: ts.Expression, scope: Scope, depth = 0): Value | undefined {
+    const x = skipOuter(e);
+    if (depth > 8) return undefined;
+    if (ts.isIdentifier(x)) {
+      const s = this.a.symbolOf(x);
+      const known = s && scope.get(s);
+      if (known) return known;
+      const key = s && this.held.get(s);
+      if (key && key !== "all") return { is: "value", key };
+      const d = onlyDecl(this.a, x);
+      const init = constantOf(this.a, x);
+      if (!init || !d) return undefined;
+      const o = skipOuter(init);
+      return ts.isObjectLiteralExpression(o) && isTopLevel(d) ? { is: "record", of: d as ts.VariableDeclaration } : this.value(init, scope, depth + 1);
+    }
+    for (const [name, is] of [["keys", "keys"], ["entries", "entries"]] as const) {
+      const of = this.libraryCall(x, name);
+      const r = of && this.value(of, scope, depth + 1);
+      if (r) return r.is === "record" ? { is, of: r.of } : undefined;
+    }
+    if (ts.isCallExpression(x) && this.a.isWrapDB(x)) return { is: "ctx", fires: true };
+    if (!ts.isPropertyAccessExpression(x) && !ts.isElementAccessExpression(x)) return undefined;
+    const by = ts.isPropertyAccessExpression(x) ? x.name.text : this.keyIn(x.argumentExpression, scope);
+    if (by === undefined || x.questionDotToken) return undefined;
+    const on = skipOuter(x.expression);
+    // `runs[k]`, of the constant that holds all of them.
+    const s = ts.isIdentifier(on) ? this.a.symbolOf(on) : undefined;
+    if (s && this.held.get(s) === "all") return this.made.has(by) ? { is: "value", key: by } : undefined;
+    const of = this.value(on, scope, depth + 1);
+    if (of?.is === "ctx" && of.fires && this.made.has(by)) return { is: "value", key: by };
+    if (of?.is === "record" && this.keysOf(of.of)?.includes(by)) return { is: "entry", of: of.of, key: by };
+    return undefined;
+  }
+  private keyIn(e: ts.Expression, scope: Scope): string | undefined {
+    const x = skipOuter(e);
+    if (ts.isStringLiteralLike(x)) return x.text;
+    const v = this.value(x, scope);
+    return v?.is === "key" ? v.key : undefined;
+  }
+
+  /** Reads the statements of `onSuccess`, and of the functions it calls to flush. */
+  run(fn: FnNode, scope: Scope, depth = 0): void {
+    if (depth > 4 || !fn.body) return void this.fail(WHY.flush(norm(fn, 40)));
+    if (!ts.isBlock(fn.body)) return this.flush(fn.body, scope, depth);
+    for (const s of fn.body.statements) this.statement(s, scope, depth);
+  }
+  private statement(s: ts.Statement, scope: Scope, depth: number): void {
+    if (this.why) return;
+    if (ts.isEmptyStatement(s)) return;
+    if (ts.isExpressionStatement(s)) return this.flush(s.expression, scope, depth);
+    if (ts.isReturnStatement(s) && s === (s.parent as ts.Block).statements.at(-1)) return s.expression ? this.flush(s.expression, scope, depth) : undefined;
+    if (ts.isVariableStatement(s) && s.declarationList.flags & ts.NodeFlags.Const) {
+      for (const d of s.declarationList.declarations) if (!d.initializer || !this.value(d.initializer, scope)) this.fail(WHY.flush(norm(s, 60)));
+      return;
+    }
+    if (ts.isForOfStatement(s) && !s.awaitModifier && ts.isVariableDeclarationList(s.initializer) && s.initializer.flags & ts.NodeFlags.Const) {
+      const list = this.value(s.expression, scope);
+      const keys = list && (list.is === "keys" || list.is === "entries") ? this.keysOf(list.of) : undefined;
+      if (!list || !keys) return void this.fail(WHY.flush(norm(s, 60)));
+      for (const key of keys) {
+        const inner: Scope = new Map(scope);
+        this.bind(s.initializer.declarations[0]!.name, { is: list.is === "keys" ? "key" : "pair", of: (list as { of: ts.VariableDeclaration }).of, key }, inner);
+        for (const x of ts.isBlock(s.statement) ? s.statement.statements : [s.statement]) this.statement(x, inner, depth);
+      }
+      return;
+    }
+    if (ts.isIfStatement(s) && !s.elseStatement && this.isCheck(s, scope)) return;
+    this.fail(WHY.flush(norm(s, 60)));
+  }
+  /** `if (RUNS[k].pending(ctx[k])) throw …`, once every value it names was flushed. */
+  private isCheck(s: ts.IfStatement, scope: Scope): boolean {
+    const then = ts.isBlock(s.thenStatement) ? s.thenStatement.statements : [s.thenStatement];
+    if (then.length !== 1 || !ts.isThrowStatement(then[0]!)) return false;
+    const named = new Set<string>();
+    let ok = true;
+    const visit = (n: ts.Node): void => {
+      if (ts.isAwaitExpression(n) || isFnNode(n)) ok = false;
+      const v = ts.isIdentifier(n) || ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n) ? this.value(n, scope) : undefined;
+      if (v?.is === "value") {
+        named.add(v.key);
+        return void (ok &&= this.order.some((x) => x.key === v.key));
+      }
+      if (v?.is === "ctx") ok = false;
+      ts.forEachChild(n, visit);
+    };
+    visit(s.expression);
+    if (ok) for (const key of named) this.checked.add(key);
+    return ok && named.size > 0;
+  }
+  private flush(e: ts.Expression, scope: Scope, depth: number): void {
+    const x = skipOuter(e);
+    const call = ts.isAwaitExpression(x) ? skipOuter(x.expression) : x;
+    const bad = () => void this.fail(WHY.flush(norm(e, 60)));
+    if (!ts.isCallExpression(call) || call.questionDotToken || call.arguments.some(ts.isSpreadElement)) return bad();
+    const callee = skipOuter(call.expression);
+    const args = call.arguments.map((y) => this.value(y, scope));
+    const on = ts.isPropertyAccessExpression(callee) ? this.value(callee.expression, scope) : undefined;
+    const entry = on?.is === "entry" ? on : undefined;
+    const fn = entry ? this.member(entry.of, entry.key, (callee as ts.PropertyAccessExpression).name.text) : ts.isIdentifier(callee) ? readFn(this.a, callee) : undefined;
+    if (!fn) return bad();
+    const ctxAt = args.findIndex((v) => v?.is === "ctx");
+    const values = args.flatMap((v) => (v?.is === "value" ? [v.key] : []));
+    if (args.length === 2 && ctxAt >= 0 && values.length === 1 && this.isLeaf(fn, args)) {
+      const [key] = values as [string];
+      if (entry && entry.key !== key) return bad();
+      if (this.order.some((o) => o.key === key)) return void this.fail(WHY.twice(key));
+      const decl = entry ? entry.of : this.topLevel(callee as ts.Identifier);
+      if (!decl) return bad();
+      const names = args.map((v) => (v!.is === "ctx" ? "ctx" : "state")).join(", ");
+      const text = `(ctx, state) => ${entry ? `${(entry.of.name as ts.Identifier).text}${access(key)}.${(callee as ts.PropertyAccessExpression).name.text}` : callee.getText()}(${names})`;
+      const at = entry ? statementOf(entry.of) : statementOf(call);
+      this.order.push({ key, text, at, after: !!entry, fn, arg: ctxAt, fires: (args[ctxAt] as { fires: boolean }).fires });
+      return;
+    }
+    // One that flushes several: read as if it were written here.
+    if (entry || args.some((v) => !v) || !args.length || paramsOf(fn).some((p) => p.dotDotDotToken || p.initializer || !ts.isIdentifier(p.name))) return bad();
+    const inner: Scope = new Map();
+    paramsOf(fn).forEach((p, i) => this.bind(p.name, args[i], inner));
+    this.helpers.add(fn);
+    this.run(fn, inner, depth + 1);
+  }
+  /** Whether a function given `ctx` and one value writes it out itself: it is not one that calls another to. */
+  private isLeaf(fn: FnNode, args: ReadonlyArray<Value | undefined>): boolean {
+    const only = fn.body && ts.isBlock(fn.body) && fn.body.statements.length === 1 ? fn.body.statements[0] : undefined;
+    return !(only && ts.isForOfStatement(only) && this.value(only.expression, new Map()) !== undefined) && paramsOf(fn).length >= args.length;
+  }
+  /** A name of its module, which code at the top level of the file that calls it may use. */
+  private topLevel(id: ts.Identifier): ts.Declaration | undefined {
+    const d = this.a.symbolOf(id)?.declarations?.[0];
+    return d && (ts.isImportSpecifier(d) || isTopLevel(d)) ? d : undefined;
+  }
+
+  /** The functions that only made or flushed them go too: whoever else calls one would find nothing. */
+  dropHelpers(within: readonly ts.Node[]): void {
+    const statements = [...this.helpers].map((f) => statementOf(f));
+    const isIn = (u: ts.Node, w: ts.Node) => w.getSourceFile() === u.getSourceFile() && w.pos <= u.pos && u.end <= w.end;
+    for (const f of this.helpers) {
+      const st = statementOf(f);
+      const name = ts.isFunctionDeclaration(f) ? f.name : ts.isVariableStatement(st) && st.declarationList.declarations.length === 1 ? st.declarationList.declarations[0]!.name : undefined;
+      const uses = name && ts.isIdentifier(name) ? usesOf(this.a, name) : undefined;
+      if (uses?.every((u) => [...within, ...statements].some((w) => isIn(u, w)))) this.gone.add(st);
+      else this.fail(WHY.used(name?.getText() ?? norm(f, 40)));
+    }
+  }
+}
+const access = (key: string): string => (/^[A-Za-z_$][\w$]*$/.test(key) ? `.${key}` : `[${JSON.stringify(key)}]`);
+
+/**
+ * What a `{ args, input }` keeps for its triggers. Undefined: its triggers read nothing it adds, or something that is not
+ * there to be kept (`triggerReads` says so).
+ */
+function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefined {
+  // `return { ctx: triggers.wrapDB({ ...ctx, touched }), args: {}, onSuccess }`
+  const answer = answerOf(a, fn);
+  const o = answer && skipOuter(answer);
+  if (!o || !ts.isObjectLiteralExpression(o)) return undefined;
+  const prop = (key: string) => o.properties.find((p) => keyOf(p) === key);
+  const held = prop("ctx");
+  const ctxValue = held && valueOf(held);
+  if (!ctxValue) return undefined;
+  let wrapped = skipOuter(ctxValue);
+  const names: ts.Symbol[] = [];
+  if (ts.isIdentifier(wrapped)) {
+    const s = a.symbolOf(ts.isShorthandPropertyAssignment(wrapped.parent) ? wrapped.parent : wrapped);
+    const init = constantOf(a, wrapped);
+    if (!s || !init) return undefined;
+    names.push(s);
+    wrapped = skipOuter(init);
+  }
+  if (!ts.isCallExpression(wrapped) || !a.isWrapDB(wrapped)) return undefined;
+  const given = skipOuter(wrapped.arguments[0]!);
+  if (!ts.isObjectLiteralExpression(given)) return undefined;
+  const registry = a.triggersOf((skipOuter(wrapped.expression) as ts.PropertyAccessExpression).expression);
+  const reads = new Set(registry ? triggerFns(a, registry).flatMap((f) => triggerReads(a, f)).filter((x) => x !== "ctx" && x !== "innerDb") : []);
+  if (!reads.size) return undefined;
+
+  const m = new Maker(a);
+  m.keys(given, reads);
+  if (!m.made.size && !m.why) return undefined;
+  const hook = prop("onSuccess");
+  const inline = hook && (ts.isMethodDeclaration(hook) ? hook : valueOf(hook));
+  const after = inline && (ts.isMethodDeclaration(inline) ? inline : readFn(a, inline));
+  if (hook && (!after || paramsOf(after).length > 1)) return { why: WHY.shape };
+  if (hook && after && !m.why) {
+    const scope: Scope = new Map();
+    const own = paramsOf(fn)[0]?.name;
+    const raw = own && a.checker.getSymbolAtLocation(own);
+    if (raw) scope.set(raw, { is: "ctx", fires: false });
+    for (const s of names) scope.set(s, { is: "ctx", fires: true });
+    const got = paramsOf(after)[0]?.name;
+    if (got && ts.isObjectBindingPattern(got)) {
+      // (convex-helpers gives it the ctx that `input` got.)
+      for (const x of got.elements) {
+        const s = (x.propertyName ?? x.name).getText() === "ctx" ? a.checker.getSymbolAtLocation(x.name) : undefined;
+        if (s) scope.set(s, { is: "ctx", fires: false });
+      }
+    }
+    m.run(after, scope);
+    m.gone.add(hook);
+  }
+  const within = [...m.gone];
+  m.heldElsewhere(within);
+  m.dropHelpers(within);
+  if (m.why) return { why: m.why };
+
+  // In Convex a value that a flush fills again, itself or through a trigger, stays there: in Ember it is written out as well,
+  // or it is one flushed before, and the mutation fails (`TxnStateFlushed`).
+  const regs = a.triggerRegistrations.filter((r) => registry && r.registry.declarations?.includes(registry));
+  for (const [i, f] of m.order.entries()) {
+    const before = new Set(m.order.slice(0, i + 1).map((x) => x.key).filter((key) => !m.checked.has(key)));
+    const run = new Set<FnNode>();
+    const fire = (from: FnNode, at: number): void => {
+      const tables = writtenBy(a, from, at);
+      for (const r of regs) if (r.fn && !run.has(r.fn) && (tables.has(r.table) || tables.has(undefined))) {
+        run.add(r.fn);
+        fire(r.fn, 0);
+      }
+    };
+    if (f.fires) fire(f.fn, f.arg);
+    const reads = [...(f.fires ? triggerReads(a, f.fn, f.arg) : []), ...[...run].flatMap((t) => triggerReads(a, t))];
+    const again = reads.find((key) => before.has(key));
+    if (again) return { why: WHY.refills(again, f.text.replace(/^.*?=> /, "")) };
+  }
+
+  const states: State[] = [];
+  for (const [key, made] of m.made) {
+    const i = m.order.findIndex((x) => x.key === key);
+    const flushed = m.order[i];
+    if (flushed && flushed.at.getSourceFile() !== made.at.getSourceFile()) return { why: WHY.files(key) };
+    // (After the record that makes it, or before the builder: a flush only runs once every module is there.)
+    states.push({ key, name: "", at: made.at, after: made.after, create: made.create, ...(flushed ? { flush: flushed.text, ...(m.order.length > 1 ? { order: i + 1 } : {}) } : {}) });
+  }
+  const left = given.properties.filter((p) => !m.gone.has(p));
+  const whole = isEmpty && left.every((p) => ts.isSpreadAssignment(p) && a.symbolOf(skipOuter(p.expression)) === (paramsOf(fn)[0] && a.checker.getSymbolAtLocation(paramsOf(fn)[0]!.name))) && isOnly(fn, m.gone, answer!);
+  return { states, gone: m.gone, flushes: m.order.map((x) => ({ fn: x.fn, at: x.arg, fires: x.fires })), whole };
+}
+/** Whether `input` does nothing but make them and answer. */
+function isOnly(fn: FnNode, gone: ReadonlySet<ts.Node>, answer: ts.Expression): boolean {
+  if (!fn.body || !ts.isBlock(fn.body)) return true;
+  return fn.body.statements.every((s) => gone.has(s) || (ts.isReturnStatement(s) && !!s.expression && skipOuter(s.expression) === skipOuter(answer)) || (ts.isVariableStatement(s) && s.declarationList.declarations.every((d) => !!d.initializer && ts.isCallExpression(skipOuter(d.initializer)) && /\.wrapDB$/.test((skipOuter(d.initializer) as ts.CallExpression).expression.getText()))));
+}
+
+// ------------------------------------------------------------------------------------------------ the whole app
+
+interface Known {
+  /** By the function `input` is. */
+  by: Map<FnNode, Result | undefined>;
+  reads: Map<string, StateReads>;
+}
+const known = new WeakMap<Analysis, Known>();
+
+/** What the function of a `{ args, input }` keeps for triggers; `isEmpty`: it declares no arguments. */
+export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefined {
+  let k = known.get(a);
+  if (!k) known.set(a, (k = { by: new Map(), reads: new Map() }));
+  if (k.by.has(fn)) return k.by.get(fn);
+  let out = readStates(a, fn, isEmpty);
+  k.by.set(fn, out);
+  if (out && !("why" in out)) {
+    for (const s of out.states) {
+      const r = readsOf(a, s.key, out.gone, fn);
+      if ("why" in r) {
+        out = r;
+        break;
+      }
+      k.reads.set(s.key, r);
+      s.name = nameFor(a, s);
+    }
+    k.by.set(fn, out);
+  }
+  return out;
+}
+/** Where the app reads `ctx.<key>`. */
+export const readsOfState = (a: Analysis, key: string): StateReads => known.get(a)?.reads.get(key) ?? { reads: [], params: [] };
+
+/** `touchedState`: a name of nothing else in the app's files that use it. */
+function nameFor(a: Analysis, s: State): string {
+  const base = `${s.key.replace(/[^A-Za-z0-9_$]/g, "_").replace(/^(\d)/, "_$1")}State`;
+  const taken = (name: string) => a.program.getSourceFiles().some((sf) => a.files.has(sf.fileName) && new RegExp(`(^|[^\\w$])${name.replace(/\$/g, "\\$")}($|[^\\w$])`).test(sf.text));
+  let name = base;
+  for (let i = 2; taken(name); i++) name = `${base}${i}`;
+  return name;
+}
+
+/** What the other builders add to `ctx`: each function of a customization, with the keys of what it answers. */
+const adds = new WeakMap<Analysis, Map<FnNode, Set<string>>>();
+function addedKeys(a: Analysis): ReadonlyMap<FnNode, ReadonlySet<string>> {
+  let all = adds.get(a);
+  if (all) return all;
+  adds.set(a, (all = new Map()));
+  const keys = (e: ts.Expression, to: Set<string>, depth = 0): void => {
+    const x = skipOuter(e);
+    if (ts.isCallExpression(x) && a.isWrapDB(x)) return keys(x.arguments[0]!, to, depth + 1);
+    for (const p of (depth < 8 && literalOf(a, x)?.properties) || []) {
+      if (ts.isSpreadAssignment(p)) keys(p.expression, to, depth + 1);
+      const key = keyOf(p);
+      if (key !== undefined) to.add(key);
+      const v = key === "ctx" ? valueOf(p) : undefined;
+      if (v) keys(v, to, depth + 1);
+    }
+  };
+  const from = (e: ts.Expression | undefined, depth = 0): void => {
+    const f = e && readFn(a, e);
+    if (f) {
+      const to = new Set<string>();
+      for (const r of a.returnsOf(f)) if (r) keys(r, to);
+      return void all!.set(f, to);
+    }
+    const x = e && skipOuter(e);
+    if (!x || depth > 8) return;
+    if (ts.isIdentifier(x)) return from(constantOf(a, x), depth + 1);
+    if (ts.isCallExpression(x)) for (const y of x.arguments) from(y, depth + 1);
+    for (const p of ts.isObjectLiteralExpression(x) ? x.properties : []) {
+      if (ts.isMethodDeclaration(p)) {
+        const to = new Set<string>();
+        for (const r of a.returnsOf(p)) if (r) keys(r, to);
+        all!.set(p, to);
+      } else from(valueOf(p), depth + 1);
+    }
+  };
+  const visit = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "")) from(n.arguments[1]);
+    ts.forEachChild(n, visit);
+  };
+  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+  return all;
+}
+
+/** Every `ctx.<key>` of the app; why not, when one is something else, or may be. */
+function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: FnNode): StateReads | { why: string } {
+  const out: StateReads = { reads: [], params: [] };
+  let why = [...addedKeys(a)].some(([f, keys]) => f !== input && keys.has(key)) ? WHY.several(key) : undefined;
+  const bad = (n: ts.Node) => void (why ??= WHY.read(key, a.where(n)));
+  /** Declared by a value of the app that is no `ctx`: `{ touched: 1 }`, a class, a type of something else. */
+  const isOther = (s: ts.Symbol | undefined): boolean => !!s?.declarations?.length && !s.declarations.some((d) => gone.has(d));
+  const visit = (n: ts.Node): void => {
+    if (gone.has(n) || (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n))) return;
+    if (ts.isPropertyAccessExpression(n) && n.name.text === key) {
+      const path = a.ctxPath(n.expression);
+      if (path?.length === 1) {
+        if (isAssigned(n) || ts.isDeleteExpression(outer(n).parent)) bad(n);
+        else {
+          const by = readsOutside(a).get(n);
+          if (by) why ??= WHY.outside(key, a.where(n), by);
+          out.reads.push(n);
+        }
+      } else if (path || !isOther(a.checker.getSymbolAtLocation(n.name))) bad(n);
+    } else if (ts.isElementAccessExpression(n) && ts.isStringLiteralLike(n.argumentExpression) && n.argumentExpression.text === key) {
+      if (a.ctxPath(n.expression) || !isOther(a.checker.getTypeAtLocation(n.expression).getProperty(key))) bad(n);
+    } else if (ts.isElementAccessExpression(n) && a.ctxPath(n.expression)?.length === 1 && !ts.isStringLiteralLike(n.argumentExpression)) bad(n);
+    else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent) && (n.propertyName ?? n.name).getText().replace(/^["']|["']$/g, "") === key) {
+      const of = n.parent.parent;
+      const isCtx = ts.isVariableDeclaration(of) && !!of.initializer && a.ctxPath(of.initializer)?.length === 1;
+      if (isCtx || !isOther(a.checker.getTypeAtLocation(n.parent).getProperty(key))) bad(n);
+    } else if (ts.isObjectLiteralExpression(n) && n.properties.some((p) => keyOf(p) === key && !gone.has(p)) && n.properties.some((p) => ts.isSpreadAssignment(p) && a.ctxPath(p.expression)?.length === 1)) bad(n);
+    else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InKeyword && ts.isStringLiteralLike(skipOuter(n.left)) && (skipOuter(n.left) as ts.StringLiteralLike).text === key) bad(n);
+    else if (ts.isParameter(n) && n.type && n !== paramsOf(input)[0] && ts.isIdentifier(n.name) && a.ctxPath(n.name) && a.checker.getTypeAtLocation(n).getProperty(key)) out.params.push(n);
+    ts.forEachChild(n, visit);
+  };
+  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+  return why ? { why } : out;
+}

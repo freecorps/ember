@@ -26,11 +26,12 @@ export default defineSchema({
   tables: {
     projects: defineTable({ org: v.string(), name: v.string() }),
     tasks: defineTable({ projectId: v.id("projects"), title: v.string(), n: v.optional(v.int64()), cursor: v.optional(v.number()), snapshot: v.optional(v.string()) }).index("by_project", ["projectId"]),
+    mixed: defineTable(v.union(v.object({ org: v.string(), x: v.int64() }), v.object({ org: v.string(), x: v.string() }))),
   },
 });
 `;
 const CONFIG = `import { defineImport } from "@freecorps/ember-server";
-export default defineImport({ route: (table, doc) => (table === "projects" ? "org:" + doc.org : null), via: { tasks: "projectId" } });
+export default defineImport({ route: (table, doc) => (table === "projects" || table === "mixed" ? "org:" + doc.org : null), via: { tasks: "projectId" } });
 `;
 const FUNCTIONS = `import { queryGeneric, v } from "@freecorps/ember-server";
 export const all = queryGeneric({ args: {}, handler: (ctx) => ({ projects: ctx.db.query("projects").collect(), tasks: ctx.db.query("tasks").collect() }) });
@@ -65,7 +66,7 @@ function startFake(): Promise<void> {
     if (req.headers.authorization !== `Convex ${KEY}`) return void res.writeHead(401).end("bad key");
     const q = url.searchParams;
     res.setHeader("content-type", "application/json");
-    if (url.pathname === "/api/json_schemas") return void res.end(JSON.stringify({ projects: {}, tasks: {}, legacy: {} }));
+    if (url.pathname === "/api/json_schemas") return void res.end(JSON.stringify({ projects: {}, tasks: {}, mixed: {}, legacy: {} }));
     if (url.pathname === "/api/list_snapshot") {
       const snapshot = q.has("snapshot") ? BigInt(q.get("snapshot")!) : clock;
       const all = stateAt(snapshot, q.get("tableName")!);
@@ -289,5 +290,26 @@ describe("ember export → ember import ember", () => {
     const z = await ZipReader.open(out);
     expect(z.entries.map((e) => e.name)).toContain("ember-export.json");
     await z.close();
+  }, 60_000);
+});
+
+// Last: a fresh run imports everything again.
+describe("a union table without a discriminator", () => {
+  it("warns of the rows its variants read as different types, after the snapshot and in the deltas, never with a value", async () => {
+    const mixed = (x: string) => write("mixed", { _id: makeConvexId(10014, rnd), _creationTime: 1700000002000, org: "union", x });
+    const run = async (fresh: boolean) => {
+      const told: string[] = [];
+      await importConvexDeltas({ project, target, deployment: convexUrl, deployKey: KEY, fresh, log: (l) => told.push(l) });
+      return told.filter((l) => /several variants/.test(l));
+    };
+    mixed("7421");
+    mixed("hello");
+    const first = await run(true);
+    expect(first).toEqual([expect.stringMatching(/^warning: mixed\.x: 1 document\(s\) match several variants that read it as different types/)]);
+    mixed("7422");
+    mixed("7423");
+    const later = await run(false);
+    expect(later).toEqual([expect.stringMatching(/^warning: mixed\.x: 2 document\(s\)/)]);
+    expect([...first, ...later].join()).not.toMatch(/742/);
   }, 60_000);
 });

@@ -15,7 +15,7 @@ import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvex
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { renderReport } from "./report.ts";
 import { rootReport, type RootReport } from "./roots.ts";
-import { triggersItem } from "./trigger-writes.ts";
+import { stateReadsItems, triggersItem } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
@@ -196,6 +196,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   }
   a.reportBlocked();
   triggersItem(a);
+  stateReadsItems(a);
   claimsItem(a);
   a.forget(dropped);
   if (options.inPlace && existsSync(join(src, "_generated"))) {

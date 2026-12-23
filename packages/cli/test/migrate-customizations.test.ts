@@ -182,7 +182,7 @@ triggers.register("docs", async (ctx: any, change: any) => { if (change.operatio
 
   it("a trigger that reads what a builder added to its ctx refuses the write", async () => {
     const made = (name: string, is: string) =>
-      app(name, `${HEAD}const triggers = new Triggers<any, any>();\n${is}\nexport const lend = ${wrapping("triggers.wrapDB({ ...ctx, reader: 1 })")};
+      app(name, `${HEAD}const triggers = new Triggers<any, any>();\n${is}\nexport const lend = ${wrapping("triggers.wrapDB({ ...ctx, reader: who!.subject })", "", "const who = await ctx.auth.getUserIdentity();")};
 export const lendFn = lend({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("docs", { body: "x" }); return 1; } } as any);
 export const plain = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); return 1; } });\n`);
     const call = (a: App, fn: string) => outcome(() => a.t.withIdentity({ subject: "ana" }).mutation((anyApi as any).b[fn], {}));

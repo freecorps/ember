@@ -1,6 +1,6 @@
 // `ember/triggers.ts` (PLAN §22 L2): typed `defineTriggers` in `_generated/server`, passed to the worker, and checked
 // against the schema at codegen time.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -61,6 +61,50 @@ describe("codegen: ember/triggers.ts", () => {
     writeFileSync(join(project.dir, "triggers.ts"), TRIGGERS);
     const errs = TRIGGERS.split("\n").flatMap((l, i) => (l.includes("// ERR") ? [i + 1] : []));
     expect(check(project, "ember/triggers.ts")).toEqual(errs);
+  });
+
+  it("types defineTxnState, ctx.txn and trigger(fn, options) with the DataModel", async () => {
+    const source = `import { defineTriggers, defineTxnState, mutation, trigger } from "./_generated/server";
+import type { Id } from "./_generated/dataModel";
+
+const touched = defineTxnState("touched", {
+  create: () => new Set<Id<"messages">>(),
+  flush: (ctx, ids) => {
+    for (const id of ids) ctx.db.patch(id, { body: "seen" });
+    ctx.db.insert("notATable", {}); // ERR unknown table
+  },
+  order: 1,
+});
+export const add = mutation({ handler: (ctx) => { ctx.txn.get(touched).add(1); } }); // ERR not an id
+export default defineTriggers({
+  messages: trigger((ctx, change) => {
+    ctx.txn.get(touched).add(change.id);
+    const nope: number = change.newDoc?.body; // ERR string is not number
+    void nope;
+  }, { nested: false }),
+});
+`;
+    writeFileSync(join(project.dir, "triggers.ts"), `import { defineTriggers } from "./_generated/server";\nexport default defineTriggers({});\n`);
+    await codegen(project);
+    writeFileSync(join(project.dir, "triggers.ts"), source);
+    expect(check(project, "ember/triggers.ts")).toEqual(source.split("\n").flatMap((l, i) => (l.includes("// ERR") ? [i + 1] : [])));
+    // At run time too: codegen evaluates the file with the generated server.js.
+    writeFileSync(join(project.dir, "triggers.ts"), source.split("\n").filter((l) => !l.includes("// ERR")).join("\n"));
+    await codegen(project);
+  });
+
+  it("refuses two transaction states of one name, in any module, exported or not", async () => {
+    writeFileSync(join(project.dir, "triggers.ts"), `import { defineTriggers } from "./_generated/server";\nexport default defineTriggers({});\n`);
+    const state = (name: string) => `import { defineTxnState } from "./_generated/server";\nconst state = defineTxnState(${JSON.stringify(name)}, { create: () => 1 });\nvoid state;\n`;
+    writeFileSync(join(project.dir, "one.ts"), state("touched"));
+    writeFileSync(join(project.dir, "two.ts"), state("other"));
+    await codegen(project);
+    writeFileSync(join(project.dir, "two.ts"), state("touched"));
+    await expect(codegen(project)).rejects.toThrow(/Two transaction states are named "touched"/);
+    // One evaluation leaves nothing for the next.
+    writeFileSync(join(project.dir, "two.ts"), state("other"));
+    await codegen(project);
+    for (const f of ["one.ts", "two.ts"]) rmSync(join(project.dir, f));
   });
 
   it("refuses triggers on tables the app does not have", async () => {

@@ -123,6 +123,12 @@ export const norm = (n: ts.Node, max = 80): string => {
 /** The annotation of the error a `.catch` rewrite catches: Convex typed the rejection reason as any. */
 const CAUGHT_TYPE = ": any";
 const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
+/** Array methods that add nothing to the array and hand it to nobody (but its callback's last parameter), with how many parameters leave it out. */
+const ARRAY_READS = new Map(Object.entries({ map: 2, flatMap: 2, forEach: 2, filter: 2, some: 2, every: 2, find: 2, findIndex: 2, findLast: 2, findLastIndex: 2, reduce: 3, reduceRight: 3, slice: 0, concat: 0, at: 0, includes: 0, indexOf: 0, lastIndexOf: 0, join: 0, entries: 0, keys: 0, values: 0, pop: 0, shift: 0 }));
+const LOGICAL_ASSIGN = new Set([ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
+const COMPARISONS = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
+/** A value that gets into an array after its initializer (`spread`: the elements of `e`), or a use of it that is not followed (`why`). */
+type ArrayEntry = { e: ts.Expression; spread: boolean; how: string } | { why: string };
 const isSettle = (n: ts.Node): boolean => {
   if (!ts.isCallExpression(n)) return false;
   const c = skipOuter(n.expression);
@@ -178,7 +184,7 @@ function queryBase(e: ts.Expression): { base: ts.Expression; segs: string[] } {
   }
 }
 
-/** How a reference writes its variable: the value of `x = value`, "other" for any other write, undefined for a read. */
+/** How a reference (`x`, `x[i]`) is written: the value of `x = value`, "other" for any other write, undefined for a read. */
 export function writeOf(ref: ts.Expression): ts.Expression | "other" | undefined {
   let n: ts.Node = ref;
   while (ts.isParenthesizedExpression(n.parent) || ts.isNonNullExpression(n.parent)) n = n.parent;
@@ -1051,9 +1057,36 @@ export class Analysis {
     return [...new Set(out.filter((f) => f !== undefined))];
   }
 
+  /** The type the app writes for a function where it goes: `entry({ flush: async (ctx, run) => … })`. */
+  private givenSignature(fn: FnNode): ts.SignatureDeclaration | undefined {
+    if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn) && !ts.isMethodDeclaration(fn)) return undefined;
+    const member = ts.isMethodDeclaration(fn) && ts.isObjectLiteralExpression(fn.parent) ? this.checker.getContextualType(fn.parent)?.getProperty(fn.name.getText()) : undefined;
+    const t = ts.isMethodDeclaration(fn) ? member && this.checker.getTypeOfSymbolAtLocation(member, fn) : this.checker.getContextualType(fn);
+    const [of, ...more] = t ? this.checker.getSignaturesOfType(this.checker.getNonNullableType(t), ts.SignatureKind.Call) : [];
+    const d = more.length ? undefined : of?.declaration;
+    return d && !ts.isJSDocSignature(d) && this.inProject(d) ? d : undefined;
+  }
+  private givenType(fn: FnNode, p: ts.ParameterDeclaration): ts.TypeNode | undefined {
+    const at = this.givenSignature(fn)?.parameters.filter((x) => !(ts.isIdentifier(x.name) && x.name.text === "this"))[paramsOf(fn).indexOf(p)];
+    return at?.dotDotDotToken ? undefined : at?.type;
+  }
+  private plain: ReadonlyArray<ts.TypeReferenceNode> | undefined;
+  /** The `Promise<T>` of the types written for functions that are all synchronous now. */
+  private plainTypes(): ReadonlyArray<ts.TypeReferenceNode> {
+    if (this.plain) return this.plain;
+    const all = new Map<ts.TypeReferenceNode, boolean>();
+    const visit = (n: ts.Node): void => {
+      const t = isFnNode(n) ? this.givenSignature(n) : undefined;
+      if (t && ts.isFunctionTypeNode(t) && ts.isTypeReferenceNode(t.type) && PROMISE_TYPES.has(t.type.typeName.getText()) && t.type.typeArguments?.length === 1) all.set(t.type, all.get(t.type) !== false && this.becomesSync(n as FnNode));
+      ts.forEachChild(n, visit);
+    };
+    for (const sf of this.program.getSourceFiles()) if (this.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+    return (this.plain = [...all].flatMap(([t, ok]) => (ok ? [t] : [])));
+  }
+
   private visitParams(fn: FnNode): void {
     for (const p of fn.parameters) {
-      const t = this.ctxType(p.type);
+      const t = this.ctxType(p.type ?? this.givenType(fn, p));
       if (!t) continue;
       const hasAction = t.kinds.has("action");
       if (hasAction && t.kinds.size > 1) {
@@ -1259,6 +1292,7 @@ export class Analysis {
    * The synchronous form of an awaited WebCrypto call (#238 item 7), or null. `digest("SHA-256", bytes)` →
    * `sha256(bytes)`; `importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, ...)` held in a const used only as the
    * key of `sign("HMAC", key, bytes)` in the same function → the bytes, and the signature → `hmacSha256(key, bytes)`.
+   * What WebCrypto refuses stays refused: an empty key by a check after it (`cryptoEdits`), one that may not sign here.
    * Only where the value changes nothing: the inputs are typed as bytes, and the result (a Uint8Array instead of an
    * ArrayBuffer) is read only through `new Uint8Array(x)` or `x.byteLength`, directly or through a const.
    */
@@ -1341,8 +1375,27 @@ export class Analysis {
       else return false; // `length` (a truncated key) or anything else
     }
     const uses = skipOuter(a[4]!);
-    const usesOk = ts.isArrayLiteralExpression(uses) && uses.elements.every((u) => ts.isStringLiteralLike(u) && (u.text === "sign" || u.text === "verify"));
-    return name && hash && usesOk && !!constOfAwait(awaitOf(call));
+    const usage = (u: ts.Expression, want: string) => ts.isStringLiteralLike(u) && u.text === want;
+    const usesOk = ts.isArrayLiteralExpression(uses) && uses.elements.every((u) => usage(u, "sign") || usage(u, "verify")) && uses.elements.some((u) => usage(u, "sign"));
+    const d = constOfAwait(awaitOf(call));
+    return name && hash && usesOk && !!d && ts.isVariableStatement(d.parent.parent);
+  }
+  /** A value made there, or a name of this function used nowhere else in it. */
+  private usedOnce(e: ts.Expression): boolean {
+    const x = skipOuter(e);
+    if (ts.isCallExpression(x) || ts.isNewExpression(x)) return true;
+    const homeOf = (n: ts.Node | undefined): ts.Node | undefined => (!n || isFnNode(n) ? n : homeOf(n.parent));
+    const d = ts.isIdentifier(x) ? this.declOf(x) : undefined;
+    const home = homeOf(x.parent);
+    if (!d || !home || homeOf(d.parent) !== home) return false;
+    const sym = this.symbolOf(x);
+    let once = true;
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n !== x && n.parent !== d && n.text === (x as ts.Identifier).text && this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym) once = false;
+      if (once) ts.forEachChild(n, visit);
+    };
+    visit(home);
+    return once;
   }
   /** `await crypto.subtle.sign("HMAC", key, bytes)` read as bytes, the key a plain name (its import is checked apart). */
   private signOk(call: ts.CallExpression): boolean {
@@ -1635,9 +1688,121 @@ export class Analysis {
     }
     if (ts.isIdentifier(e)) {
       const init = this.constInit(e);
-      if (init) return this.allBlocks(init, depth + 1);
+      if (init) {
+        // Not only what the const starts as: every value added to it later is an element too.
+        const d = this.declOf(e) as ts.VariableDeclaration;
+        if (this.following.has(d)) return []; // `ps.push(...ps)`: its elements are being checked already
+        this.following.add(d);
+        try {
+          const out = this.allBlocks(init, depth + 1);
+          for (const x of this.arrayEntries(d)) {
+            if ("why" in x) out.push(...opaque(x.why));
+            else if (x.spread) out.push(...this.allBlocks(x.e, depth + 1));
+            else {
+              const k = this.classify(x.e, depth + 1);
+              if (k.k !== "value" && k.k !== "sync") out.push({ label: `element \`${norm(x.e, 60)}\` (added by \`${x.how}\`)`, klass: k });
+            }
+          }
+          return out;
+        } finally {
+          this.following.delete(d);
+        }
+      }
     }
     return opaque("the analysis follows array literals, `.map(fn)`, `.flatMap(fn)` and consts of those");
+  }
+
+  /** The array consts `allBlocks` is inside of. */
+  private readonly following = new Set<ts.VariableDeclaration>();
+  private readonly entries = new Map<ts.VariableDeclaration, ArrayEntry[]>();
+  /**
+   * What gets into the array a `const` holds after its initializer: `push`, `unshift`, `splice`, `fill`, `ps[i] = x`,
+   * through other names of it too (`const q = ps`). A use that may add to it where the analysis does not look (passed
+   * to a function, returned, held in an object, exported, a method not known to only read) is an entry with its `why`.
+   */
+  private arrayEntries(d: ts.VariableDeclaration): ArrayEntry[] {
+    const hit = this.entries.get(d);
+    if (hit) return hit;
+    const out: ArrayEntry[] = [];
+    this.entries.set(d, out); // first: an alias cycle ends here
+    const sf = d.getSourceFile();
+    const name = d.name.getText(sf);
+    const sym = this.symbolOf(d.name);
+    const stmt = d.parent.parent;
+    if (!sym || (ts.isVariableStatement(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))) {
+      out.push({ why: `\`${name}\` is exported, so another module may add to it` });
+      return out;
+    }
+    let scope: ts.Node = d;
+    while (scope.parent && !isFnNode(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n !== d.name && n.text === name && !inType(n) && (ts.isExportSpecifier(n.parent) || this.symbolOf(ts.isShorthandPropertyAssignment(n.parent) ? n.parent : n) === sym)) this.arrayUse(n, name, out);
+      ts.forEachChild(n, visit);
+    };
+    visit(scope);
+    return out;
+  }
+  /** One reference to an array const: the values it adds, nothing for a read, else why it is not followed. */
+  private arrayUse(id: ts.Identifier, name: string, out: ArrayEntry[]): void {
+    let n: ts.Expression = id;
+    const up = (x: ts.Expression): ts.Expression => {
+      while (ts.isParenthesizedExpression(x.parent) || ts.isAsExpression(x.parent) || ts.isSatisfiesExpression(x.parent) || ts.isNonNullExpression(x.parent) || ts.isTypeAssertionExpression(x.parent)) x = x.parent;
+      return x;
+    };
+    n = up(n);
+    const p = n.parent;
+    const other = () => {
+      const line = id.getSourceFile().getLineAndCharacterOfPosition(id.getStart()).line + 1;
+      out.push({ why: `\`${norm(p, 50)}\` (line ${line}) may add to \`${name}\` where the analysis does not look: add every element in this function` });
+    };
+    if (ts.isPropertyAccessExpression(p) && p.expression === n) {
+      const m = p.name.text;
+      const call = p.parent;
+      if (m === "length") return;
+      if (!ts.isCallExpression(call) || call.expression !== p) return other();
+      const add = (args: readonly ts.Expression[]) => {
+        for (const a of args) out.push(ts.isSpreadElement(a) ? { e: a.expression, spread: true, how: `${name}.${m}` } : { e: a, spread: false, how: `${name}.${m}` });
+      };
+      const args = call.arguments;
+      if (m === "push" || m === "unshift") return add(args);
+      if (m === "splice" && !args.slice(0, 2).some(ts.isSpreadElement)) return add(args.slice(2));
+      // `fill` and `reverse` return the array itself: read only as statements.
+      if (m === "fill" && args[0] && !ts.isSpreadElement(args[0]) && ts.isExpressionStatement(call.parent)) return add(args.slice(0, 1));
+      if (m === "reverse" && ts.isExpressionStatement(call.parent)) return;
+      const max = ARRAY_READS.get(m);
+      if (max === undefined) return other();
+      if (max === 0) return;
+      const f = args[0] && this.callbackOf(args[0]);
+      if (f && paramsOf(f).length <= max && !f.parameters.some((q) => q.dotDotDotToken) && (ts.isArrowFunction(f) || !/\barguments\b/.test(f.getText()))) return;
+      return other();
+    }
+    if (ts.isElementAccessExpression(p) && p.expression === n) {
+      const at = up(p);
+      const w = writeOf(at);
+      if (w === undefined) return ts.isCallExpression(at.parent) && at.parent.expression === at ? other() : undefined;
+      const e = w !== "other" ? w : ts.isBinaryExpression(at.parent) && LOGICAL_ASSIGN.has(at.parent.operatorToken.kind) ? at.parent.right : undefined;
+      if (!e) return other();
+      out.push({ e, spread: false, how: `${name}[…] =` });
+      return;
+    }
+    if (ts.isVariableDeclaration(p) && p.initializer === n) {
+      if (ts.isArrayBindingPattern(p.name)) return; // its elements, one by one
+      if (ts.isIdentifier(p.name) && ts.isVariableDeclarationList(p.parent) && p.parent.flags & ts.NodeFlags.Const) {
+        out.push(...this.arrayEntries(p));
+        return;
+      }
+      return other();
+    }
+    if (ts.isSpreadElement(p) || ts.isExpressionStatement(p) || ts.isIfStatement(p) || (ts.isConditionalExpression(p) && p.condition === n)) return;
+    if ((ts.isForOfStatement(p) || ts.isForInStatement(p)) && p.expression === n) return;
+    if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return;
+    if (ts.isBinaryExpression(p) && COMPARISONS.has(p.operatorToken.kind)) return;
+    if (ts.isCallExpression(p) && p.arguments[0] === n) {
+      const ps = promiseStatic(p);
+      if (ps && ps !== "resolve" && ps !== "reject") return;
+      if (ts.isPropertyAccessExpression(p.expression) && p.expression.expression.getText() === "Array" && ["from", "isArray"].includes(p.expression.name.text) && !this.inProjectDecl(p.expression.expression as ts.Identifier)) return;
+    }
+    other();
   }
 
   /** `` `loadUser` (lib/users.ts:4), which stays async because it awaits ... `` down to the first non-cascade reason. */
@@ -1737,6 +1902,13 @@ export class Analysis {
         if (r.module) imp(r.module, t.name, r.local);
       }
     }
+    for (const t of this.plainTypes()) {
+      if (t.getSourceFile() !== sf) continue;
+      const [arg] = t.typeArguments!;
+      main.delete(t.getStart(sf), arg!.getStart(sf));
+      main.delete(arg!.end, t.end);
+      count("Promise<T> → T");
+    }
     for (const c of this.candidates.values()) {
       const fn = c.node;
       if (fn.getSourceFile() !== sf || !this.sync.has(fn)) continue;
@@ -1809,8 +1981,15 @@ export class Analysis {
     const sf = n.getSourceFile();
     const [x, y] = plan.args as [ts.Expression, ts.Expression | undefined];
     if (plan.fn === "key") {
-      e.delete(n.getStart(sf), x.getStart(sf));
-      e.delete(x.end, n.end);
+      // `importKey` copies the bytes: a name used elsewhere may be written after it (`secret.fill(0)`).
+      const copy = !this.usedOnce(x);
+      e.replace(n.getStart(sf), x.getStart(sf), copy ? "new Uint8Array(" : "");
+      e.replace(x.end, n.end, copy ? ")" : "");
+      // WebCrypto refuses an empty key (a secret that is not set); `hmacSha256` would sign with it.
+      const d = constOfAwait(awaitOf(n))!;
+      const stmt = d.parent.parent;
+      const indent = /^[ \t]*/.exec(sf.text.slice(sf.text.lastIndexOf("\n", stmt.getStart(sf) - 1) + 1))![0];
+      e.insert(stmt.end, `\n${indent}if (!${d.name.getText(sf)}.length) throw new DOMException("Zero-length key is not supported", "DataError");`);
       count("crypto.subtle.importKey(HMAC) → the key bytes");
       return;
     }
