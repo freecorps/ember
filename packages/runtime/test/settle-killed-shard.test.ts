@@ -34,6 +34,7 @@ const app = {
     t: {
       act: action({ args, handler: act }),
       short: action({ args, leaseMs: 1_000, handler: act }),
+      two: action({ args, leaseMs: 2_000, handler: act }),
       long: action({ args, leaseMs: 20 * 60_000, handler: act }),
       die: internalMutation({ args: { s: v.string() }, handler: () => void objects.at(-1)!.abort("killed by the test") as never }),
       put: mutation({ args: { n: v.number() }, handler: (ctx, a) => void (ctx as unknown as { db: { insert(t: string, d: unknown): void } }).db.insert("docs", a) as never }),
@@ -240,17 +241,68 @@ describe("a report that fails is sent again", () => {
 
   it("no try starts after the lease", async () => {
     const shard = "again:short";
-    const m = await put(shard, "x", { fn: "t:short" });
+    const m = await put(shard, "x", { fn: "t:two" });
     const t = through((c, go) => {
       if (c.method === "settleActionJobs") throw lost();
       return go();
     });
     const { ms } = await consume([m], t.env);
-    // The second wait alone ends at least 0.94 s in, the third after 3 s: past the lease of 1 s, or never.
+    // The second wait ends 0.94 to 1.56 s in, the third after 3.19 s at the earliest: past the lease of 2 s.
     expect(t.settles().length).toBeLessThanOrEqual(3);
     expect(t.settles().length).toBeGreaterThanOrEqual(2);
-    expect(ms).toBeLessThan(2_000);
+    expect(ms).toBeLessThan(3_000);
     expect(notReported()).toHaveLength(1);
+  });
+
+  /** From now on the shard cannot write that job's row. */
+  const unwritable = (shard: string, jobId: string) =>
+    inside(shard, (_i, s) => void s.storage.sql.exec(`CREATE TRIGGER broken BEFORE UPDATE ON _jobs WHEN OLD.job_id = '${jobId}' BEGIN SELECT RAISE(ABORT, 'this row cannot be written'); END`));
+
+  it("one outcome that the shard cannot write: the others are taken, and only it is sent again and named", async () => {
+    const shard = "again:one-of-four";
+    const ms: ActionJobMessage[] = [];
+    for (const l of ["a", "b", "c", "d"]) ms.push(await put(shard, l, { fails: l === "d" }));
+    const bad = ms[1]!;
+    during.set(shard, async () => {
+      during.delete(shard);
+      await unwritable(shard, bad.jobId);
+    });
+    const t = through();
+    expect((await consume(ms, t.env)).got).toEqual(["ack", "ack", "ack", "ack"]);
+    expect(t.settles().map((c) => (c.args[1] as ActionJobOutcome[]).length)).toEqual([4, 1, 1, 1]);
+    expect(await Promise.all(ms.map(async (m) => (await jobOf(shard, m.jobId)).state))).toEqual(["success", "claimed", "success", expect.stringMatching(/pending|dispatched/)]);
+    expect(notTaken()).toEqual([]);
+    expect(notReported()).toHaveLength(1);
+    expect(notReported()[0]).toContain("could not report 1 action job(s)");
+    expect(notReported()[0]).toContain(bad.jobId);
+    expect(notReported()[0]).toContain("this row cannot be written");
+    for (const m of ms) if (m !== bad) expect(notReported()[0]).not.toContain(m.jobId);
+  });
+
+  it("the one that could not be written is taken once it can be", async () => {
+    const shard = "again:heals";
+    const [a, b] = [await put(shard, "a"), await put(shard, "b")];
+    during.set(shard, async () => {
+      during.delete(shard);
+      await unwritable(shard, a.jobId);
+    });
+    const t = through(async (c, go, nth) => {
+      if (c.method === "settleActionJobs" && nth === 2) await inside(shard, (_i, s) => void s.storage.sql.exec("DROP TRIGGER broken"));
+      return go();
+    });
+    await consume([a, b], t.env);
+    expect(t.settles()).toHaveLength(2);
+    for (const m of [a, b]) expect(await jobOf(shard, m.jobId)).toMatchObject({ state: "success", attempts: 1 });
+    expect([...notReported(), ...notTaken()]).toEqual([]);
+  });
+
+  it("a consumer of the runtime before the batch RPCs hears that its one outcome was not taken", async () => {
+    const shard = "again:one-rpc";
+    const m = await put(shard, "x");
+    await claim(m);
+    await unwritable(shard, m.jobId);
+    const told = await inside(shard, (i) => i.settleActionJob(shard, m.jobId, null).then(() => "nothing", (e: Error) => e.message));
+    expect(told).toContain("this row cannot be written");
   });
 
   it.each([

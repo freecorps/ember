@@ -47,6 +47,7 @@ import {
   replicatedSnapshot,
   seededRandom,
   outsideAction,
+  ownIdentity,
   setActionScope,
   setEnvSource,
   type EnvSource,
@@ -816,6 +817,9 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         }
         return out;
       };
+      // As in the runtime: a copy of its own, the same object for the whole action.
+      let seen: typeof identity;
+      const me = () => identity && (seen ??= ownIdentity(identity));
       return {
         ...handle(shard),
         onShard: (s: string) => handle(s),
@@ -823,10 +827,10 @@ export function emberTest(options: EmberTestOptions): EmberTest {
         runAction: async (ref: AnyFunctionReference, args?: unknown) => runAction(resolve(scope, ref), args, shard, true),
         ...(scope.length ? { component: { name: scope.join("/"), config: scopesOf(schema).scope(scope)?.config } } : {}),
         auth: {
-          getUserIdentity: async () => identity,
+          getUserIdentity: async () => me(),
           require: async () => {
             if (!identity) throw errorFromWire({ code: "Unauthenticated", message: "Not signed in" });
-            return identity;
+            return me();
           },
         },
         env: actionEnv,
