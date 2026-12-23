@@ -1,7 +1,7 @@
 // Jobs whose turn is killed (#505, docs/design/partial-writes.md §11). A kill is a real one: `ctx.abort()` in the job's
 // transaction, after its handler ran. Everything runs on the platform's own alarms: local workerd retries a killed one as
 // Cloudflare does (R20), after 2 s first. The tests wait for that side by side, each on a shard of its own.
-import { runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { action, defineApp, defineSchema, defineTable, dueArgs, internalMutation, mutation, unsafeRef, v } from "@freecorps/ember-server";
 import { setEmberConfig } from "../src/config.ts";
@@ -32,8 +32,9 @@ const functions = {
         throw new Error("an ordinary failure");
       },
     }),
-    putDue: mutation({ args: { bad: v.boolean() }, handler: (ctx, a) => db(ctx).insert("due", { at: Date.now() + 1_000, bad: a.bad }) }),
+    putDue: mutation({ args: { bad: v.boolean(), in: v.optional(v.number()) }, handler: (ctx, a) => db(ctx).insert("due", { at: Date.now() + (a.in ?? 1_000), bad: a.bad }) }),
     act: action({ args: {}, handler: async () => null }),
+    actQuick: action({ args, handler: async () => null }),
     /** Killed before its first I/O, always. */
     actDie: action({ args, handler: async () => null }),
     /** Waits, so its `running` row is durable by itself. */
@@ -153,13 +154,13 @@ const ranRows = (s: DurableObjectState): number[] => s.storage.sql.exec("SELECT 
 
 const id = (n: number) => `j${n}`;
 /** Schedules, all due together at one moment: `[function, job number]`, in order. */
-async function schedule(shard: string, jobs: Array<[fn: string, n: number, more?: Record<string, unknown>]>, before?: (s: DurableObjectState) => void): Promise<void> {
+async function schedule(shard: string, jobs: Array<[fn: string, n: number, more?: Record<string, unknown>]>, before?: (s: DurableObjectState) => void, inMs = 0): Promise<void> {
   await inside(shard, async (i, s) => {
     (i as unknown as { setMeta(k: string, v: string): void }).setMeta("catalog_registered", String(Date.now()));
     for (const [fn, n, more] of jobs) await i.enqueueJob(shard, { fn: `t:${fn}`, args: { s: shard, n }, runAt: Date.now() + 3_600_000, jobId: id(n), ...more } as never);
-    s.storage.sql.exec("UPDATE _jobs SET run_at = ?", Date.now());
+    s.storage.sql.exec("UPDATE _jobs SET run_at = ?", Date.now() + inMs);
     before?.(s);
-    await s.storage.setAlarm(Date.now());
+    await s.storage.setAlarm(Date.now() + inMs);
   });
 }
 /** Polls the shard until `f` holds; a poll may meet the object as it dies. */
@@ -553,6 +554,69 @@ describe.concurrent("an action that kills the shard before its first I/O", { tim
       expect(x.jobs[id(1)]).toMatchObject({ state: "success", attempts: 1, last_error: null });
       expect(timesCalled(s, 1)).toBe(1);
       expect(x.jobs[id(2)]).toMatchObject({ state: "failed", attempts: 2, last_error: KILLED });
+    });
+
+  for (const actions of [1, 4])
+    it(`${actions} that ended before the first kill: one kill more without a sign, however many they are`, async () => {
+      const s = `kill:act-extra-${actions}`;
+      const before = range(10, 10 + actions);
+      await schedule(s, [...before.map((n): [string, number, Record<string, unknown>] => ["actQuick", n, { kind: "action" }]), ["die", 1], ["fine", 2]]);
+      const x = await until(s, "all over", over);
+      for (const n of before) expect([x.jobs[id(n)], timesCalled(s, n)]).toMatchObject([{ state: "success", attempts: 1 }, 1]);
+      once(x, [2]);
+      expect(x.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 5, last_error: KILLED });
+      // The alarm an action sets before it runs is durable once it ended, and stands in for the retry: the next turn is
+      // no retry. Then as ever: 1 for the group, 5 counted.
+      expect(turnsOf(s).slice(0, 3).map((t) => [t.kind, t.retry, t.ended])).toEqual([["normal", false, false], ["normal", false, false], ["normal", true, false]]);
+      expect(timesCalled(s, 1)).toBe(8);
+      expect(worst(s)).toBeLessThanOrEqual(3);
+    });
+});
+
+// The boot of an alarm turn finds no stored alarm, as a shard that has none. It used to set one, from the due rows alone or
+// for a backfill, in place of the platform's retry.
+describe.concurrent("the boot of a killed turn leaves the platform's retry alone", { timeout: 60_000 }, () => {
+  const NEXT_TO: Record<string, number | null> = { "a row due much later": 600_000, "a row that is due": 1_500, "an index backfill": null };
+  for (const [kind, fn, more] of [["a mutation", "die", {}], ["an action", "actDie", { kind: "action" }]] as const)
+    for (const [at, [what, due]] of Object.entries(NEXT_TO).entries())
+      for (const asleep of [false, true])
+        it(`${kind} that kills a shard that was ${asleep ? "asleep" : "awake"}, next to ${what}: what is behind it waits for nothing else, and the retries keep the platform's pace`, async () => {
+          const s = `kill:boot-${fn}-${at}-${asleep}`;
+          if (due !== null) await inside(s, async (i) => expect(await i.mutation(s, "t:putDue", { bad: false, in: due }, null, true)).toMatchObject({ ok: true }));
+          await schedule(s, [[fn, 1, { maxAttempts: 2, ...more }], ["fine", 2]], (st) => void (due === null && st.storage.sql.exec("INSERT INTO _ember_rt_meta(k, v) VALUES ('backfill', '1')")), 1_500);
+          if (asleep) await evictDurableObject(shardStub(s));
+          // Nothing touches the shard until the job behind the killer ran: a request would boot it before the platform does.
+          for (const end = Date.now() + 25_000; !timesCalled(s, 2) && Date.now() < end; ) await sleep(100);
+          expect(timesCalled(s, 2)).toBeGreaterThan(0);
+          // 1 with no sign, 1 with the job behind it, 2 counted. With an alarm set again at each boot it was over 100.
+          expect(kills(s)).toBeLessThanOrEqual(4);
+          const x = await untilGivenBack(s, "all over", over);
+          expect(x.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 2, last_error: KILLED });
+          once(x, [2]);
+          expect(kills(s)).toBeLessThanOrEqual(4);
+        });
+});
+
+describe.concurrent("a shard whose boot finds no alarm looks for work at its first request", { timeout: 30_000 }, () => {
+  for (const [what, by] of [["a due row", "a query"], ["a due row", "a closed socket"], ["an index backfill", "a query"]] as const)
+    it(`${what}, by ${by}`, async () => {
+      const s = `kill:unarmed-${what.length}-${by.length}`;
+      await inside(s, async (i, st) => {
+        if (what === "a due row") await i.mutation(s, "t:putDue", { bad: false, in: 600_000 }, null, true);
+        else st.storage.sql.exec("INSERT INTO _ember_rt_meta(k, v) VALUES ('backfill', '1')");
+        st.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'next_maint'");
+        await st.storage.deleteAlarm();
+      });
+      await evictDurableObject(shardStub(s));
+      const [before, after] = await inside(s, async (i, st) => {
+        const none = await st.storage.getAlarm();
+        if (by === "a query") await i.status(s);
+        else await i.webSocketClose({ deserializeAttachment: () => null, close: () => undefined } as unknown as WebSocket, 1000, "");
+        return [none, await st.storage.getAlarm()];
+      });
+      expect(before).toBeNull();
+      expect(after! - Date.now()).toBeGreaterThan(what === "a due row" ? 500_000 : -5_000);
+      expect(after! - Date.now()).toBeLessThanOrEqual(what === "a due row" ? 600_000 : 0);
     });
 });
 

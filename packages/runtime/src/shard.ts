@@ -1152,12 +1152,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private drainAt = 0;
   private lastArmed: number | null | undefined = undefined;
   /**
-   * The alarm storage holds, null for none or one already spent (`alarm`): read once, at boot, then kept by every write of
+   * The alarm storage holds, null for none or one already spent (`alarm`; the boot of an alarm turn cannot tell which): read once, at boot, then kept by every write of
    * it (`writeAlarm`). `lastArmed` is what this instance armed, unknown until it does; this one is known from the boot, so
    * `armAlarm` stays synchronous when it must not lose an alarm an earlier instance set (#482).
    */
   private storedAlarm: number | null = null;
-  /** The boot found stored state and no alarm: `armUnarmed` looks for work once, at the first request. */
+  /** The boot found stored state and no alarm: `armUnarmed` looks for work once, at the first request or socket event. An alarm turn clears it: it arms by itself. */
   private unarmed = false;
   /** The alarm as it was before the arm inside the transaction now running (`armInside`). */
   private armedInside: { stored: number | null } | null = null;
@@ -1623,9 +1623,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
     // boot after a crash finds the marker.
     if (this.refused) return;
-    const all = migrated || this.getMeta("backfill") !== null;
-    if (all || this.due.active) this.armEarlier(all);
-    else if (this.spentAlarm()) this.writeAlarm(Date.now());
+    const backfill = this.getMeta("backfill") !== null;
+    if (migrated) this.armEarlier(true);
+    // No stored alarm: there is none, or it is the one that woke this instance, which the platform fires again if a kill
+    // ends its turn. An alarm written here would take that retry's place on every such boot: with a due row's time the
+    // overdue jobs would wait for it, and with `now` the kills would follow each other at once. Nothing is written: an
+    // alarm turn arms as it ends, and any other instance at its first request (`unarmed`), both from every table.
+    else if (this.storedAlarm !== null) {
+      if (backfill || this.due.active) this.armEarlier(backfill);
+      else if (this.spentAlarm()) this.writeAlarm(Date.now());
+    }
     // Cached or not: an isolate can outlive the kill that ended the platform's last retry (on Cloudflare 8 of 60 CPU kills
     // did not end it, #493). Most wakes of an idle shard are cached, so with nothing to arm this must stay cheap: 2 rows.
     this.unarmed = stored !== null && this.storedAlarm === null;
@@ -1664,8 +1671,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * The first request of an instance whose boot found no alarm: one is set if a table needs it (the platform dropped the
-   * alarm after its last retry, or a runtime before the guard was killed between a commit and its arm). Not at boot: an
-   * alarm's own boot might see none, and setting one there would restart its retries.
+   * alarm after its last retry, a runtime before the guard was killed between a commit and its arm, or this runtime is the
+   * first that delivers a due index). Not at boot: an alarm's own boot sees none either (`bootCurrent`).
    */
   private armUnarmed(): void {
     this.unarmed = false;
@@ -7605,6 +7612,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    if (this.unarmed) this.armUnarmed();
     const att = ws.deserializeAttachment() as Attachment | null;
     if (att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
@@ -7620,6 +7628,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
+    if (this.unarmed) this.armUnarmed();
     const att = ws.deserializeAttachment() as Attachment | null;
     if (att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
