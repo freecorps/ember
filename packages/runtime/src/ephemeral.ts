@@ -42,7 +42,7 @@ export interface EphemeralHost {
   attachment(sid: string): { identity: Identity | null; eph?: EphemeralAttachment } | undefined;
   /**
    * Writes `eph` into the socket's attachment (no row). False (nothing written) when a larger `eph` would not fit in
-   * it as it is: its subscriptions would move to `_ember_subs` (a row each), or its identity lose its claims or token.
+   * it as it is: its subscriptions would move to `_ember_subs` (a row each), or its token go.
    */
   saveEph(ws: WebSocket, eph: EphemeralAttachment): boolean;
   send(ws: WebSocket, frame: string): void;
