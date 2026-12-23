@@ -1340,22 +1340,10 @@ export class Analysis {
       const callee = r && upParens(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r);
       const call = callee?.parent;
       if (!call || !ts.isCallExpression(call) || call.expression !== callee || call.arguments.slice(0, i + 1).some(ts.isSpreadElement)) return { k: "promise", why: `\`${name}\`, a function its callers hand over, and not every call of \`${c.name}\` can be followed`, root: { kind: "async-function", at: p, decl: c.node } };
-      const b = this.callbackBlock(call.arguments[i], depth) ?? this.originalBlock(call, call.arguments[i], depth);
+      const b = this.callbackBlock(call.arguments[i], depth);
       if (b) return { ...b, why: `\`${name}\`, which the call at ${this.where(call)} hands over: ${b.why}` };
     }
     return undefined;
-  }
-  /**
-   * The same, where the call stays in code that is not converted: an action's, and the original of a function that gets a
-   * synchronous copy. What it hands over there is the original too.
-   */
-  private originalBlock(call: ts.CallExpression, arg: ts.Expression | undefined, depth: number): Klass | undefined {
-    const home = homeOf(call);
-    if (!arg || (home && this.candidates.has(home) && this.sync.has(home) && !this.copiedAround(call).length)) return undefined;
-    const own = this.callbackParam(arg);
-    if (own) return own.c.mixed ? this.siteBlock(own.c, own.p, depth + 1) : undefined;
-    const f = this.callbackOf(arg);
-    return f && this.candidateOf(f)?.mixed ? { k: "promise", why: `its callback ${this.asyncFnWhat(f)}`, root: { kind: "async-function", at: arg, decl: f } } : undefined;
   }
   /** What keeps a call of a helper that takes callbacks from being synchronous at this place. */
   private callbacksBlock(call: ts.CallExpression, c: Candidate, depth: number): Klass | undefined {
