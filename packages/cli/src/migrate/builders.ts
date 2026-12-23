@@ -1062,7 +1062,8 @@ class Reader {
         else this.name(n);
       }
       if (ts.isCallExpression(n)) this.call(fn, n);
-      if (ts.isCallExpression(n) && this.a.isWrapDB(n)) this.triggers((skipOuter(n.expression) as ts.PropertyAccessExpression).expression);
+      // (Only the tables are asked for of a trigger: `writtenBy`, which decides what `triggers` asks. One that wraps its own `ctx` may write to any, as `use` says.)
+      if (ts.isCallExpression(n) && this.a.isWrapDB(n) && this.fires !== true) this.triggers((skipOuter(n.expression) as ts.PropertyAccessExpression).expression);
       if (ts.isAwaitExpression(n) && !this.isAction && !this.known(n.expression)) this.reasons.add(HOW.promise(norm(n, 60)));
       if (ts.isForOfStatement(n) && n.awaitModifier && !this.isAction) this.reasons.add(HOW.promise(norm(n.expression, 60)));
       // A function inside: what it returns is its caller's, which is not followed.

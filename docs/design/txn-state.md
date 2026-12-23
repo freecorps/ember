@@ -292,19 +292,26 @@ list of what is accepted, and anything else refuses.
   not found or may be another, a definition in a file that is not converted and a builder that is handed on refuse: there the value may be asked for without a read that is rewritten.
 - **A file that is not converted has no reads.** A module outside the functions folder that the codemod does not copy (it imports nothing of Convex) keeps its `ctx.touched`, so
   a builder whose `ctx` comes to one refuses: type its parameter with Convex's `MutationCtx`, or move it into the folder.
-- **A package may be given it when it only takes it**: `await limiter.limit(ctx, "lend")`. All of this must be seen in the package's own types and in the app:
+- **A package may be given it when it only takes it**: `await limiter.limit(ctx, "lend")`. All of this must be seen in the package's own types and in the app (`packages/cli/src/migrate/packaged.ts`):
   - Its declared return type is plain data, promises of that or `void`: no `any`, `unknown`, `object`, type parameter, function or class at any depth.
   - The parameter that gets the `ctx` names one of Convex's members (`{ runMutation: ... }`), and neither the value's own name (`{ db, touched? }`) nor any name (an index signature).
-  - Nothing beside the `ctx` may have it afterwards: an argument that is an object of the app is plain data by its type (`fill(ctx, out)` with an `out: any` refuses).
-  - No function of the app is in reach of the package: in the call, on the `ctx` itself (`{ ...ctx, touched, put }`), in what the method is of or what made that, or handed to the same package anywhere in the
-    app, in any position (`const stop = onEvent((ctx) => ...)`). The modules of `convex-helpers` count one by one. An object that the package exports, or that another object holds, refuses as what a method is of.
-  - A function that cannot tell a `ctx` from data does not count: `new Aggregate(components.books, { sortKey: (book) => book._creationTime })`. Whatever its parameters are declared as, it is read as if each were, or held, the
+  - All else that it is given is safe. That is told by the value, never by its type: a type is a lower bound, and a `{ name: string }` may have a callback too, through a parameter, a return type, a type parameter,
+    a subclass or a cast. Safe is:
+    - a primitive, by its type;
+    - a literal, with safe values in it: an object without accessors, a list, one of two (`a ? {...} : {...}`), or a function that cannot tell a `ctx` from data;
+    - a `const` of such a literal, or a function of the app of that kind, that nothing else touches. Each use of it reads a primitive of it (`LIMITS.rate`), calls it when it is a function, or gives it to the same
+      package. An assignment to a member, `Object.assign`, `Object.defineProperty`, another name for it, a function of the app or another package that gets it, a list or a `return` refuse;
+    - what Convex generates (`components.limiter`, `internal.books.lend`), and the `ctx`;
+    - what the same package made (`new Limiter(...)`, what its calls answer), when nothing of the app is put on it.
+    Everything else refuses: a call, a `let` or a parameter that is no primitive, an instance of a class, an object of another package.
+  - What the call is on is the package's own: its import, or what it made, in a `const`.
+  - And that is so of every call of that package in the app, in any file. A function of the package that is used as a value (`hooks.forEach(onHit)`), an instance in an object, a field or a parameter, a class
+    of it that is extended, and its module taken whole refuse too: there a call may not be seen. The modules of `convex-helpers` count one by one.
+  - A function that cannot tell a `ctx` from data: `new Aggregate(components.books, { sortKey: (book) => book._creationTime })`. Whatever its parameters are declared as, it is read as if each were, or held, the
     `ctx`: it may read members by any other name, choose, calculate, and call the language's own methods and functions of the app that do no more. The value's name, a computed key, a list of members, `this`,
-    `arguments`, putting anything outside itself, or a call that is not known, and it counts (`packages/cli/src/migrate/blind.ts`).
-  - What it is given and is not written in place (a parameter, what a function or another package gives back, `all.get("a")`) may have such a function, unless its type is seen
-    whole and is plain data or Convex's own. `any`, `unknown`, `object`, `Record<string, any>`, any function type and a type too deep to read may (`packages/cli/src/migrate/packaged.ts`,
-    `takes`). It refuses more than it must, and the item says what converts it: the options in place, or a type of plain data.
-- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; and a `ctx` that the app makes up from entries and casts
+    `arguments`, putting anything outside itself, or a call that is not known, and it is not safe (`packages/cli/src/migrate/blind.ts`).
+  - This refuses more than it must. The item says what converts it: each thing in place, or in a constant that nothing else uses.
+- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; a function of the app that one package was given and passes to another package; and a `ctx` that the app makes up from entries and casts
   (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
 
 Three things change, and the items say them. Every mutation has the slot, also one built without this builder. A value that nothing used is not flushed, where
@@ -317,7 +324,8 @@ flushed. The codemod follows each mutation's `ctx` into the app's functions. One
 named in a `manual` item, and so is a read whose callers it does not see. When the read is in a function that others call, the item also names those that may come
 to it: a mutation, a query or an action whose `ctx` goes where it is not followed, or whose handler is not written in place or may be another (`handler: logged(...)`,
 `mutation(def)`, `{ handler, ...base }`); what is defined through a builder that is used for more than a definition or another builder (`{ m: mutation }`, `[mutation]`,
-`test ? internalQuery : mutation`, `wrap(mutation)`); and a function given to a package, which may run it in a mutation of its own (`new Pool(..., { onComplete })`). The item about
+`test ? internalQuery : mutation`, `wrap(mutation)`); and a function given to a package, which may run it in a mutation of its own (`new Pool(..., { onComplete })`). What a package is given and is not safe, as above, may
+have such a function, and so may what a function of the package is called with where it is used as a value: both are named. The item about
 triggers that now also run for functions built without `wrapDB` names the same ones. A query or an action has no `ctx.txn`, so it fails there; one that is seen to come to the read makes the builder a stub.
 
 The accumulators may also be one literal record, with a loop over it:

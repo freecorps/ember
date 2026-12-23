@@ -64,7 +64,7 @@ const WHY = {
   check: (what: string) => `in \`onSuccess\`, \`${what}\` is a check that cannot be kept in the flush of one value: it must come after that flush, ask only about that value (a comparison with a literal, or a function that returns one), not hold for a value that nothing used, and \`throw new Error("…")\``,
   reads: (what: string, field: string) => `\`${what}\` reads ${field} of its \`ctx\`, which Convex does not give it and a builder may: a flush has the \`ctx\` of every mutation`,
   use: (what: string, where: string) => `\`${what}\` (${where}) uses a \`ctx\` that has it in a way that is neither a read that can be rewritten, nor another member's name, nor an argument of functions that are followed`,
-  packaged: (what: string, where: string) => `\`${what}\` (${where}) gives a \`ctx\` that has it to a package that may run a function of the app with it, or give it back: write what the app gives that package in place, or give it a type of plain data (no \`any\`, no \`unknown\`, no callback)`,
+  packaged: (what: string, where: string) => `\`${what}\` (${where}) gives a \`ctx\` that has it to a package that may run a function of the app with it, or give it back: write each thing that the app gives that package in place, or in a constant that nothing else uses: a text or a number, or a literal of them. No type is enough (a \`{ name: string }\` may have a callback too)`,
   hidden: "not every function built with it can be seen",
   twice: (key: string) => `\`onSuccess\` flushes \`${key}\` more than once`,
   shape: "`input` does not return one object literal, with what it keeps in the literal given to `wrapDB`",

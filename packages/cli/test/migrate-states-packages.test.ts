@@ -1,17 +1,27 @@
-// What an app gives to a package that gets a `ctx` with what a builder kept (packaged.ts): it converts when none of it may have a function of the app, by how it is
-// written or by its type, and the item of the rest says how to write it. The other ways to a `ctx` are in migrate-states-held.test.ts.
+// What an app gives to a package that gets a `ctx` with what a builder kept (packaged.ts): it converts when all of it is seen whole, as it is written:
+// no type says enough, and the item of the rest says how to write it. Shapes that no type tells, run in both, are in migrate-states-unseen.test.ts.
 import { describe, expect, it } from "vitest";
 import { app, HEAD } from "./migrate-app.ts";
 import { BOXES, boxes, convertsHere, K, LOOSE, MIXED, PRE, reasons, used, type Files } from "./migrate-states-app.ts";
 
 const HINTS = `${boxes("hit, onAny, type HookOptions")}import { hitDeep, Meter, onDeep, type DeepOptions, type MeterOptions } from "loose";\n`;
 const metered = (pre: string) => used(`meter.take(ctx, "a");`, pre);
-/** Options of a package that takes a `ctx`: as they refuse, and as the item says to write them. */
-const UNSAID: ReadonlyArray<readonly [name: string, refuses: string, converts: string]> = [
-  ["a callback that gets data", `const of = (): { rate?: number; onOver?: MeterOptions["onOver"] } => ({ rate: 1 });\nconst meter = new Meter({}, of());`, "const meter = new Meter({}, { rate: 1, onOver: (name) => { void name; } });"],
-  ["a record of `any`", "const of = (): Record<string, any> => ({ a: 1 });\nconst meter = new Meter({}, { meta: of() });", "const of = (): Record<string, number> => ({ a: 1 });\nconst meter = new Meter({}, { meta: of() });"],
-  ["the package's own options", "const of = (): MeterOptions => ({ rate: 1 });\nconst meter = new Meter({}, of());", "const of = (): { rate: number } => ({ rate: 1 });\nconst meter = new Meter({}, of());"],
-  ["a member of type `unknown`", "const of = (): { rate: number; meta: { by: unknown } } => ({ rate: 1, meta: { by: 1 } });\nconst meter = new Meter({}, of());", "const of = (): { rate: number; meta: { by: number } } => ({ rate: 1, meta: { by: 1 } });\nconst meter = new Meter({}, of());"],
+/** Options of a package that takes a `ctx`: by a type, that says too little or that says it is plain data, and as the item says to write them. */
+const UNSAID: ReadonlyArray<readonly [name: string, byType: string, plain: string, inPlace: string]> = [
+  ["a callback that gets data", `const of = (): { rate?: number; onOver?: MeterOptions["onOver"] } => ({ rate: 1 });\nconst meter = new Meter({}, of());`, "const of = (): { rate: number } => ({ rate: 1 });\nconst meter = new Meter({}, of());", "const meter = new Meter({}, { rate: 1, onOver: (name) => { void name; } });"],
+  ["a record of `any`", "const of = (): Record<string, any> => ({ a: 1 });\nconst meter = new Meter({}, { meta: of() });", "const of = (): Record<string, number> => ({ a: 1 });\nconst meter = new Meter({}, { meta: of() });", "const meta: Record<string, any> = { a: 1 };\nconst meter = new Meter({}, { meta });"],
+  ["the package's own options", "const of = (): MeterOptions => ({ rate: 1 });\nconst meter = new Meter({}, of());", "const o: { rate: number } = Object.freeze({ rate: 1 });\nconst meter = new Meter({}, o);", "const o: MeterOptions = { rate: 1 };\nconst meter = new Meter({}, o);"],
+  ["a member of type `unknown`", "const of = (): { rate: number; meta: { by: unknown } } => ({ rate: 1, meta: { by: 1 } });\nconst meter = new Meter({}, of());", "const of = (): { rate: number; meta: { by: number } } => ({ rate: 1, meta: { by: 1 } });\nconst meter = new Meter({}, of());", "const meter = new Meter({}, { rate: 1, meta: { by: 1 } });"],
+];
+/** What the app gives a package, seen whole: a primitive, or the literal that makes it, in a constant that nothing else touches. */
+const SAFE: ReadonlyArray<readonly [name: string, pre: string, files?: Files, imports?: string]> = [
+  ["a constant whose members are read too", "const LIMITS = { rate: 1, by: { day: 2 } };\nconst meter = new Meter({}, LIMITS);\nexport const perDay = LIMITS.by.day * LIMITS.rate;"],
+  ["a constant in another", "const META = { a: 1 };\nconst LIMITS: MeterOptions = { rate: 1, meta: META };\nconst meter = new Meter({}, LIMITS);"],
+  ["a constant that two calls get", "const LIMITS = { rate: 1 };\nconst meter = new Meter({}, LIMITS);\nexport const other = new Meter({}, { ...LIMITS });"],
+  ["one of two literals, by a name that is assigned", `let day = "a";\nday = "b";\nconst meter = new Meter({}, day === "b" ? { rate: 1 } : { meta: { day } });`],
+  ["a function that cannot tell a `ctx`", `const over = (name: string): void => { void name; };\nconst meter = new Meter({}, { onOver: over });\nover("a");`],
+  ["of another file", "", { "meters.ts": `import { Meter } from "loose";\nconst LIMITS = { rate: 1 };\nexport const meter = new Meter({}, LIMITS);\n` }, `import { meter } from "./meters";\n`],
+  ["and what the package answers goes on", `const meter = new Meter({}, { rate: 1 });\nexport const take = async (ctx: MutationCtx, name: string) => { const got = meter.take(ctx, name, { key: name + 1 }); if (!got.ok) throw new Error("denied"); return got; };`],
 ];
 
 /** `true`: it converts. */
@@ -33,7 +43,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["a member of a parameter", "const wire = (o: { options: HookOptions }): void => { onHit(o.options); };\nwire({ options: OF });"],
         ["what a function makes", "const make = (): HookOptions => OF;\nonHit(make());"],
         ["a list", "const wire = (all: HookOptions[]): void => { onHit(...(all as [HookOptions])); };\nwire([OF]);"],
-        ["a `let` that has none", "let options: { name: string } = { name: \"a\" };\nonHit(options);", true],
+        ["a `let` that has none", "let options: { name: string } = { name: \"a\" };\nonHit(options);"],
         ["a parameter that has none", "const wire = (name: string): void => { onHit({ name }); };\nwire(\"a\");", true],
       ] as Array<[string, string, true?]>
     ).map(([name, pre, same]) => [name, [used(`hit(ctx, "x");`, pre.replace("OF", `{ onHit: (c) => { c[K]?.add("p"); } }`)), BOXES, boxes("hit, onHit, type HookOptions"), same] as const]),
@@ -65,10 +75,10 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["of another file", "onHit(options);", undefined, { "wiring.ts": "WIRED" }],
         ["of another file, frozen", "onHit(Object.freeze(options));", undefined, { "wiring.ts": "WIRED" }],
         ["of a file that is not converted", "onHit(options);", undefined, { "../shared/wiring.ts": "WIRED" }],
-        ["a copy that has none", "onHit(Object.assign({}, { name: \"a\" }));", true],
-        ["a parameter that has none, frozen", "const wire = (o: { name: string }): void => { onHit(Object.freeze(o)); };\nwire({ name: \"a\" });", true],
-        ["a `Map` that has none", "const all = new Map<string, { name: string }>([[\"a\", { name: \"a\" }]]);\nonHit(all.get(\"a\")!);", true],
-        ["another package's that has none", "onHit(defaults({ name: \"a\" }, { by: 1 }));", true],
+        ["a copy that has none", "onHit(Object.assign({}, { name: \"a\" }));"],
+        ["a parameter that has none, frozen", "const wire = (o: { name: string }): void => { onHit(Object.freeze(o)); };\nwire({ name: \"a\" });"],
+        ["a `Map` that has none", "const all = new Map<string, { name: string }>([[\"a\", { name: \"a\" }]]);\nonHit(all.get(\"a\")!);"],
+        ["another package's that has none", "onHit(defaults({ name: \"a\" }, { by: 1 }));"],
       ] as Array<[string, string, true?, Files?]>
     ).map(([name, pre, same, more = {}]) => {
       const of = `{ onHit: (c) => { c[K]?.add("p"); } }`;
@@ -121,11 +131,10 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       ] as Array<[string, string, string?]>
     ).map(([name, pre, by = "hit"]) => [name, [used(`${by}(ctx, "x");`, pre.replace("OF", `{ onHit: (c: any) => { c[K]?.add("p"); } }`)), { ...BOXES, ...LOOSE }, HINTS]]),
   ),
-  // (Nothing there takes the `ctx`, but the types say no more of it than of those above.)
-  "options of plain data, by a type that does not say so": Object.fromEntries(UNSAID.map(([name, of]) => [name, [metered(of), { ...BOXES, ...LOOSE }, HINTS]])),
-  "the same, by a type that says it, or in place": Object.fromEntries(
-    [...UNSAID.map(([name, , of]) => [name, of] as const), ["options in a constant", "const o: MeterOptions = { rate: 1 };\nconst meter = new Meter({}, o);"] as const].map(([name, of]) => [name, [metered(of), { ...BOXES, ...LOOSE }, HINTS, true]]),
-  ),
+  // (Nothing there takes the `ctx`. A type is a lower bound: it does not say so, whatever it is.)
+  "options of plain data, by a type": Object.fromEntries(UNSAID.flatMap(([name, byType, plain]) => [[name, byType] as const, [`${name}, by a type of plain data`, plain] as const]).map(([name, of]) => [name, [metered(of), { ...BOXES, ...LOOSE }, HINTS]])),
+  "the same, in place": Object.fromEntries(UNSAID.map(([name, , , of]) => [name, [metered(of), { ...BOXES, ...LOOSE }, HINTS, true]])),
+  "options that are seen whole": Object.fromEntries(SAFE.map(([name, of, files = {}, from = ""]) => [name, [metered(of), { ...BOXES, ...LOOSE, ...files }, from ? HINTS.replace("Meter, ", "") + from : HINTS, true]])),
 };
 describe.each(Object.entries(CASES))("%s", (_, cases) => {
   it.each(Object.entries(cases))("%s", async (name, [source, files, imports, same]) => void expect(await convertsHere(source, files, imports), name).toBe(same ?? false), 60_000);
@@ -135,6 +144,6 @@ describe("options that may have a function of the app, by their type", () => {
   it.each(UNSAID)("%s: the item says what converts it", async (name, refuses) => {
     const a = await app(`held-unsaid-${name.replace(/\W+/g, "-")}`, `${HEAD}${HINTS}${PRE}${metered(refuses)}`, { ...BOXES, ...LOOSE }, true);
     expect(reasons(a)).toContain('`meter.take(ctx, "a")` (b.ts:');
-    expect(reasons(a)).toContain("write what the app gives that package in place, or give it a type of plain data (no `any`, no `unknown`, no callback)");
+    expect(reasons(a)).toContain("write each thing that the app gives that package in place, or in a constant that nothing else uses: a text or a number, or a literal of them. No type is enough");
   }, 60_000);
 });

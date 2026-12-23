@@ -15,10 +15,10 @@ import { isBuiltin } from "node:module";
 import ts from "typescript";
 import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
-import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, readFn, runsWith, triggerReads, writtenBy } from "./builders.ts";
+import { addersOf, appStates, chainFns, isMadeWith, keepsOf, otherUses, readFn, runsWith, TRIGGER_CTX, triggerReads, writtenBy } from "./builders.ts";
 import { componentRuns } from "./callers.ts";
 import { classesOf } from "./classes.ts";
-import { Packaged } from "./packaged.ts";
+import { ctxPathOf, Packaged } from "./packaged.ts";
 import { readsOfState, type BuilderStates } from "./states.ts";
 
 /**
@@ -231,7 +231,7 @@ function follow(a: Analysis, watch: Watch): void {
     return usesThis(fn) || visit(fn);
   };
   /** What a member of an object is. */
-  const valueOf = (e: ts.Expression, names: Names): Held | undefined => held(e, names) ?? (use && packaged.bringsFn(e) ? UNKNOWN : undefined);
+  const valueOf = (e: ts.Expression, names: Names): Held | undefined => held(e, names) ?? (use && !packaged.isSafe(e) ? UNKNOWN : undefined);
   /** An object by its parts, in order (no key: a spread). `{ ...ctx, reader }` is a `ctx` too, with the `db` that comes last. */
   const merged = (parts: ReadonlyArray<readonly [string | undefined, Held | undefined]>): Held | undefined => {
     // (One of several objects: what each would make.)
@@ -395,7 +395,7 @@ function follow(a: Analysis, watch: Watch): void {
             if (h) out.has.set(key, out.has.has(key) ? UNKNOWN : h);
           }
         }
-      else if (packaged.bringsFn(x)) out.open = true;
+      else if (!packaged.isSafe(x)) out.open = true;
     };
     for (const fn of fns)
       for (const r of a.returnsOf(fn)) {
@@ -611,7 +611,7 @@ function follow(a: Analysis, watch: Watch): void {
       // `ctx.put = put`
       if (use && ts.isBinaryExpression(n) && ASSIGNS.has(n.operatorToken.kind)) {
         const to = skipOuter(n.left);
-        if ((ts.isPropertyAccessExpression(to) || ts.isElementAccessExpression(to)) && matters(held(to.expression, names)) && packaged.bringsFn(n.right)) use(n);
+        if ((ts.isPropertyAccessExpression(to) || ts.isElementAccessExpression(to)) && matters(held(to.expression, names)) && !packaged.isSafe(n.right)) use(n);
       }
       if (isRead(n)) {
         const h = held(n, names);
@@ -716,6 +716,8 @@ function follow(a: Analysis, watch: Watch): void {
       }
       adds = undefined;
     } else if (ts.isNewExpression(n) && !watch.of && watch.from.has("mutation")) handed(n);
+    // `hooks.forEach(onHit)`: a call of it that is not seen.
+    else if (ts.isIdentifier(n) && !watch.of && watch.from.has("mutation") && packaged.isValue(n) && runsWhat(n)) watch.lost?.(`a function given to \`${norm(outerOf(n), 60)}\` (${a.where(n)}) (it is used as a value: call it in place)`, none, true);
     ts.forEachChild(n, visit);
   };
   /** Whether the handler of a definition is that one and no other: nothing after it may have another, and nothing writes to its name. */
@@ -767,8 +769,8 @@ function follow(a: Analysis, watch: Watch): void {
       const fn = a.functionOf(x);
       if (!componentRuns(a, n, i, path, (y) => a.builderKind(y))) return;
       read.add(x);
-      // (A function that is not told may write.)
-      if (!fn) return void (a.mayBeOwn(x) && watch.lost?.(nameAt(n), none, true));
+      // (A function that is not told may write: also what no declaration of the app says, as `own.one` of an `own: any`.)
+      if (!fn) return void (packaged.isSafe(x) || watch.lost?.(nameAt(n), none, true));
       followed.add(fn);
       start(fn, n, false);
       // (What it returns is patched into the row.)
@@ -790,39 +792,52 @@ function follow(a: Analysis, watch: Watch): void {
   const handed = (n: ts.CallExpression | ts.NewExpression): void => {
     if (runsWhat(n.expression)) for (const x of n.arguments ?? []) given(x, n);
   };
-  /** The functions of the app in it, each that may take a `ctx`. */
+  /** The functions of the app in it, each that may take a `ctx`. What is not seen whole, and is not safe (packaged.ts), may have one. */
   const given = (e: ts.Expression, at: ts.CallExpression | ts.NewExpression, depth = 0, told = new Set<ts.Node>()): void => {
     const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
     const to = (y: ts.Expression) => given(y, at, depth + 1, told);
     const by = `a function given to \`${ts.isNewExpression(at) ? "new " : ""}${norm(at.expression, 60)}\` (${a.where(at)})`;
+    const mayHave = (n: ts.Node) => watch.lost?.(`${by} (\`${norm(n, 40)}\` may have one: write what it is given in place)`, none, true);
     const run = (fn: FnNode): void => {
       if (followed.has(fn)) return;
       followed.add(fn);
       const ps = paramsOf(fn).filter((p) => mayBeCtx(p));
       if (ps.length) start(fn, at, false, none, 0, (ctx) => ctx, undefined, paramsOf(fn).map((p) => ps.includes(p)), by);
     };
-    if (depth > 8 || read.has(x)) return;
+    /** What else is put in what a name has: `options = { … }`, `options.onComplete = …`. A use that may put something there is told. */
+    const puts = (d: ts.Declaration): void => {
+      // (What the same package made: its own calls are asked about one by one.)
+      const isTheirs = moduleOf(x) === moduleOf(at.expression);
+      if (a.references.exposed(d)) mayHave(d);
+      for (const r of a.references.of(d)) {
+        let left = outerOf(r);
+        while ((ts.isPropertyAccessExpression(left.parent) || ts.isElementAccessExpression(left.parent)) && left.parent.expression === left) left = outerOf(left.parent);
+        if (ts.isBinaryExpression(left.parent) && left.parent.left === left && ASSIGNS.has(left.parent.operatorToken.kind)) to(left.parent.right);
+        else if (!(isTheirs && left !== outerOf(r)) && !packaged.isOnlyRead(r, (call) => runsWhat(call.expression))) mayHave(left.parent);
+      }
+    };
+    const path = ctxPathOf(a, x);
+    // (A `ctx`, or Convex's own of it: where that goes is followed from who has it.)
+    if (read.has(x) || (path && (path.length === 1 || TRIGGER_CTX.has(path[1]!)))) return;
+    if (depth > 8) return void mayHave(x);
     if (ts.isObjectLiteralExpression(x)) {
       for (const p of x.properties) {
         if (ts.isMethodDeclaration(p)) run(p);
-        else if (!ts.isAccessor(p)) to(ts.isPropertyAssignment(p) ? p.initializer : ts.isSpreadAssignment(p) ? p.expression : p.name);
+        else if (ts.isAccessor(p)) mayHave(p);
+        else to(ts.isPropertyAssignment(p) ? p.initializer : ts.isSpreadAssignment(p) ? p.expression : p.name);
       }
     } else if (ts.isArrayLiteralExpression(x)) x.elements.forEach(to);
+    else if (ts.isConditionalExpression(x)) to(x.whenTrue), to(x.whenFalse);
     else {
       const fn = a.functionOf(x);
       const d = ts.isIdentifier(x) ? a.declOf(x) : undefined;
       if (fn) run(fn);
-      if (d && ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && a.files.has(d.getSourceFile().fileName)) {
+      if (d && ((ts.isVariableDeclaration(d) && ts.isIdentifier(d.name)) || ts.isFunctionDeclaration(d)) && a.files.has(d.getSourceFile().fileName)) {
         if (told.has(d)) return;
         told.add(d);
-        if (!fn && d.initializer) to(d.initializer);
-        // (`let options; options = { … }`, `options.onComplete = …`)
-        for (const r of a.references.of(d)) {
-          let left = outerOf(r);
-          while ((ts.isPropertyAccessExpression(left.parent) || ts.isElementAccessExpression(left.parent)) && left.parent.expression === left) left = outerOf(left.parent);
-          if (ts.isBinaryExpression(left.parent) && left.parent.left === left && ASSIGNS.has(left.parent.operatorToken.kind)) to(left.parent.right);
-        }
-      } else if (!fn && packaged.mayTake(x)) watch.lost?.(`${by} (\`${norm(x, 40)}\` may have one, by its type: write it in place, or give it a type of plain data)`, none, true);
+        if (!fn && ts.isVariableDeclaration(d) && d.initializer) to(d.initializer);
+        puts(d);
+      } else if (!fn && !packaged.isSafe(x) && moduleOf(x) !== moduleOf(at.expression)) mayHave(x);
     }
   };
   /** Whether what a package gives a parameter may be a `ctx`, or have one, by its type. */
