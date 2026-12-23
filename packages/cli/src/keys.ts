@@ -47,10 +47,11 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { embeddedJwksNote, embeddedJwksOf, publicJwk } from "./auth-jwks.ts";
-import { CloudflareApiError, type CfClient } from "./deploy/cf.ts";
+import type { CfClient } from "./deploy/cf.ts";
 import { apiUrl, checkCredentialUrl } from "./secure-url.ts";
 import { checkRotateTokens, rotateTokens } from "./token-keys.ts";
 import { halfwayLine, isSavedHalfway, type SavedHalfway } from "./halfway.ts";
+import { deleteSecret, putNewSecret, putSecret, secretNames } from "./worker-secrets.ts";
 
 export type RotateKind = "jwt" | "files" | "auth-secret" | "tokens";
 
@@ -110,14 +111,6 @@ export const PRUNE_LOSS =
 
 /** Cloudflare's cap on a Worker's environment variables and secrets together. */
 const WORKER_VARS_CAP = "64 on Workers Free, 128 on Workers Paid, variables and secrets together";
-
-async function secretNames(client: CfClient, worker: string): Promise<string[]> {
-  return ((await client.call<Array<{ name: string }>>("GET", `/workers/scripts/${worker}/secrets`)) ?? []).map((s) => s.name);
-}
-
-async function putSecret(client: CfClient, worker: string, name: string, text: string) {
-  await client.call("PUT", `/workers/scripts/${worker}/secrets`, { name, text, type: "secret_text" });
-}
 
 export interface RotateResult {
   jwt?: { kids: string[]; jwksSecret: boolean; wrappedUnder?: number; emergency?: { deletedKids: string[]; grantKid?: string } };
@@ -266,8 +259,18 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
   if (kinds.has("tokens")) out.tokens = await rotateTokens(tokenOptions);
   if (kinds.has("files")) {
     const plan = planRotation(names, "EMBER_STORAGE_SECRET");
-    await putSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
-    for (const n of plan.remove) await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
+    const put = await putNewSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
+    if (put.state !== "written") {
+      // Another run would take a write that landed for the previous generation, and delete the one that signed until now.
+      throw new Error(
+        `keys rotate --files: ${plan.next} could not be written (${put.error}); ` +
+          (put.state === "refused"
+            ? "nothing was changed"
+            : `it may have been written: look for it in \`bunx wrangler secret list --name ${o.worker}\`. If it is there, it signs and the rotation is done; another run would delete the generation that signed the download URLs already out. If it is not, wait a minute and look again; only then run this command again`),
+      );
+    }
+    if (put.error) log(`  files: the write of ${plan.next} failed (${put.error}), but ${plan.next} is there`);
+    for (const n of plan.remove) await deleteSecret(o.client, o.worker, n);
     out.files = { added: plan.next, removed: plan.remove };
     log(`  files: ${plan.next} signs from now on${plan.remove.length ? `; removed ${plan.remove.join(", ")}` : ""} (the previous generation keeps verifying until the next rotation)`);
     names = await secretNames(o.client, o.worker);
@@ -292,21 +295,21 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
         ? `  warning: --prune-old-generations: ${remove.join(", ")} will be deleted once the Auth DO confirms ${plan.next}; ${PRUNE_LOSS}`
         : `  --prune-old-generations: no generation is due for deletion once the Auth DO confirms ${plan.next}`);
     }
-    try {
-      await putSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
-    } catch (e) {
-      // Never a deletion to make room: the operator decides (#299). A 4xx refusal Cloudflare answered wrote nothing; a
-      // 5xx (an edge timeout can come after the write landed) or a request that got no answer may have (then
-      // `ember keys status` lists the generations bound) (Gitar 4933190794).
-      const refused = e instanceof CloudflareApiError && e.status >= 400 && e.status < 500;
+    const put = await putNewSecret(o.client, o.worker, plan.next, randomBytes(32).toString("base64url"));
+    if (put.state !== "written") {
+      // Never a deletion to make room: the operator decides (#299).
       throw new Error(
-        `keys rotate --auth-secret: ${plan.next} could not be written (${(e as Error).message}); ` +
-          (refused ? "the auth secret was not changed and nobody was signed out. " : `it may have been written: check with \`ember keys status\` before anything else. `) +
-          `The Worker has ${fresh.length} secrets bound (vars not counted), ${older.length} of them EMBER_AUTH_SECRET generations, all kept. If Cloudflare refused it for the Worker's limit on variables and secrets (${WORKER_VARS_CAP}), ` +
+        `keys rotate --auth-secret: ${plan.next} could not be written (${put.error}); ` +
+          (put.state === "refused"
+            ? "the auth secret was not changed and nobody was signed out. "
+            : `it may have been written: check with \`ember keys status\` before anything else. If ${plan.next} is bound, it signs and everyone was signed out: finish with \`ember keys rotate --jwt\`, ` +
+              `not with another --auth-secret, which would sign everyone out again. If it is not, wait a minute and look again; only then run this command again. `) +
+          `The Worker had ${fresh.length} secrets bound (vars not counted), ${older.length} of them EMBER_AUTH_SECRET generations, all kept. If Cloudflare refused it for the Worker's limit on variables and secrets (${WORKER_VARS_CAP}), ` +
           `free a slot (\`ember env rm\` an app secret or var you no longer need) and run it again. No generation is deleted to make room: ` +
           `--prune-old-generations deletes only after the new generation is confirmed (before that the grant key could become unreadable), and ${PRUNE_LOSS}`,
       );
     }
+    if (put.error) log(`  auth-secret: the write of ${plan.next} failed (${put.error}), but ${plan.next} is there`);
     log(`  auth-secret: ${plan.next} signs from now on; cookie sessions signed before are invalid`);
     const gen = Number(plan.next.slice("EMBER_AUTH_SECRET_R".length));
     const kept = remove.length ? `kept ${remove.join(", ")}` : o.pruneOldGenerations || !older.length ? "no older generation was due for deletion" : "every older generation stays bound";
@@ -380,14 +383,13 @@ export async function rotateKeys(o: RotateOptions): Promise<RotateResult> {
     const pruned: string[] = [];
     for (const n of remove) {
       try {
-        await o.client.call("DELETE", `/workers/scripts/${o.worker}/secrets/${n}`);
+        await deleteSecret(o.client, o.worker, n);
       } catch (e) {
-        // Only a 4xx refusal proves this one was not deleted; a 5xx or no answer may have deleted it (Gitar 4933366094).
-        const refused = e instanceof CloudflareApiError && e.status >= 400 && e.status < 500;
-        const left = remove.filter((x) => !pruned.includes(x) && (refused || x !== n));
+        // Whatever the last answer was, an earlier attempt of the client's may have deleted this one (#586).
+        const left = remove.filter((x) => !pruned.includes(x) && x !== n);
         throw new Error(
           `keys rotate --auth-secret: the rotation is confirmed and ${plan.next} signs, but pruning failed (${(e as Error).message}): ` +
-            `${pruned.length ? `deleted ${pruned.join(", ")}; ` : ""}${refused ? "" : `${n} may or may not have been deleted (\`ember keys status\` lists the generations bound); `}` +
+            `${pruned.length ? `deleted ${pruned.join(", ")}; ` : ""}${n} may or may not have been deleted (\`ember keys status\` lists the generations bound); ` +
             `${left.length ? `still bound: ${left.join(", ")}. That is safe (older generations only decrypt); only a later --auth-secret --prune-old-generations rotation that is confirmed deletes ${left.length === 1 ? "it" : "them"} (it signs everyone out again). ` : ""}` +
             `Do not run --auth-secret again to finish this one`,
         );

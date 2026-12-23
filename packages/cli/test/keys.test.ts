@@ -4,7 +4,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CloudflareApiError } from "../src/deploy/cf.ts";
+import { CfClient, CloudflareApiError } from "../src/deploy/cf.ts";
 import { EMBER_AUTH_JWKS_BUDGET, embeddedJwks, embeddedJwksNote } from "../src/auth-jwks.ts";
 import { generations, keysStatus, keysStatusExitCode, planRotation, PRUNE_LOSS, rotateKeys } from "../src/keys.ts";
 import { main } from "../src/main.ts";
@@ -440,7 +440,7 @@ describe("key rotation by secret generation", () => {
     for (const prune of [false, true]) {
       const d = deployment({ names: R123, putFails: "cap", prune });
       const err = await d.rotate().then(() => null, (e: Error) => e);
-      expect(err?.message).toMatch(/^keys rotate --auth-secret: EMBER_AUTH_SECRET_R3 could not be written \(.*too many environment variables.*\); the auth secret was not changed and nobody was signed out\. The Worker has 4 secrets bound \(vars not counted\), 3 of them EMBER_AUTH_SECRET generations, all kept\. If Cloudflare refused it for the Worker's limit on variables and secrets \(64 on Workers Free, 128 on Workers Paid/);
+      expect(err?.message).toMatch(/^keys rotate --auth-secret: EMBER_AUTH_SECRET_R3 could not be written \(.*too many environment variables.*\); the auth secret was not changed and nobody was signed out\. The Worker had 4 secrets bound \(vars not counted\), 3 of them EMBER_AUTH_SECRET generations, all kept\. If Cloudflare refused it for the Worker's limit on variables and secrets \(64 on Workers Free, 128 on Workers Paid/);
       expect(err?.message).toMatch(/No generation is deleted to make room/);
       expect(d.log.filter((l) => l.startsWith("DELETE") || l === "rotate")).toEqual([]);
       expect(d.names()).toEqual(expect.arrayContaining(R123));
@@ -465,12 +465,76 @@ describe("key rotation by secret generation", () => {
     // A 5xx: the failed one may have been deleted, so it is not named as bound (Gitar 4933366094).
     expect(err?.message).toMatch(/^keys rotate --auth-secret: the rotation is confirmed and EMBER_AUTH_SECRET_R4 signs, but pruning failed \(.*500.*\): deleted EMBER_AUTH_SECRET_R1; EMBER_AUTH_SECRET_R2 may or may not have been deleted \(`ember keys status` lists the generations bound\); Do not run --auth-secret again/);
     expect(err?.message).not.toMatch(/still bound/);
-    // A 4xx refusal: it was not deleted, and is named as bound.
-    const refused = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"], deleteFails: "EMBER_AUTH_SECRET_R2", deleteStatus: 403 });
+    // A 4xx is only the last answer of the client's own retries (#586): the same.
+    const refused = deployment({ names: ["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R1", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3"], deleteFails: "EMBER_AUTH_SECRET_R1", deleteStatus: 403 });
     const err4 = await refused.rotate().then(() => null, (e: Error) => e);
-    expect(err4?.message).toMatch(/\(.*403.*\): deleted EMBER_AUTH_SECRET_R1; still bound: EMBER_AUTH_SECRET_R2\. That is safe/);
+    expect(err4?.message).toMatch(/\(.*403.*\): EMBER_AUTH_SECRET_R1 may or may not have been deleted \(`ember keys status` lists the generations bound\); still bound: EMBER_AUTH_SECRET_R2\. That is safe/);
     expect(d.names()).toEqual(expect.arrayContaining(["EMBER_AUTH_SECRET", "EMBER_AUTH_SECRET_R2", "EMBER_AUTH_SECRET_R3", "EMBER_AUTH_SECRET_R4"]));
     expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R1");
+  });
+
+  /** The real `CfClient` over the deployment's secrets: `failing` answers these statuses, in order, whether or not the call was applied by the first. */
+  function throughCfClient(d: ReturnType<typeof deployment>, failing: { call: string; statuses: number[]; landed: boolean; listFails?: boolean }) {
+    const answered: number[] = [];
+    const api = async (u: URL | string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(u)).pathname;
+      const body = init?.body ? (JSON.parse(String(init.body)) as { name: string; text: string }) : undefined;
+      const answer = (status: number, result: unknown = null) => Response.json({ success: status < 400, errors: status < 400 ? [] : [{ code: 1, message: "no" }], result }, { status });
+      if (method === "GET" && failing.listFails && answered.length) return answer(403);
+      if (`${method} ${body?.name ?? path.split("/").pop()}` !== failing.call) return answer(200, await d.client.call(method, path, body));
+      if (failing.landed && !answered.length) await d.client.call(method, path, body);
+      answered.push(failing.statuses[answered.length]!);
+      return answer(answered.at(-1)!);
+    };
+    const client = new CfClient({ accountId: "acct", token: "token", fetch: api as typeof fetch, sleep: async () => {} });
+    const lines: string[] = [];
+    const rotate = (kind: "auth-secret" | "files", prune = false) =>
+      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: [kind], yes: true, pruneOldGenerations: prune, fetch: d.fetchImpl, log: (l) => void lines.push(l), sleep: async () => {} });
+    return { rotate, answered, lines };
+  }
+
+  it("#586: a write that landed with a 502 and then got a 429 from the client's own retries is found, and the rotation goes on", async () => {
+    const d = deployment({ names: R123 });
+    const c = throughCfClient(d, { call: "PUT EMBER_AUTH_SECRET_R3", statuses: [502, 429, 429, 429], landed: true });
+    const r = await c.rotate("auth-secret", true);
+    expect(c.answered).toEqual([502, 429, 429, 429]);
+    expect(r.authSecret).toEqual({ added: "EMBER_AUTH_SECRET_R3", removed: ["EMBER_AUTH_SECRET_R1"] });
+    expect(r.jwt?.wrappedUnder).toBe(3);
+    expect(c.lines.join("\n")).toMatch(/the write of EMBER_AUTH_SECRET_R3 failed \(.*429.*\), but EMBER_AUTH_SECRET_R3 is there/);
+
+    // --files: another run would have deleted the generation that signed until now.
+    const f = deployment({ names: ["EMBER_STORAGE_SECRET", "EMBER_STORAGE_SECRET_R1"] });
+    const files = throughCfClient(f, { call: "PUT EMBER_STORAGE_SECRET_R2", statuses: [502, 403], landed: true });
+    expect((await files.rotate("files")).files).toEqual({ added: "EMBER_STORAGE_SECRET_R2", removed: ["EMBER_STORAGE_SECRET"] });
+    expect(f.names().sort()).toEqual(["EMBER_AUTH_JWKS", "EMBER_STORAGE_SECRET_R1", "EMBER_STORAGE_SECRET_R2"]);
+  });
+
+  it("#586: nothing is said to be unchanged unless Cloudflare refused the write and the list lacks it", async () => {
+    const put = "PUT EMBER_AUTH_SECRET_R3";
+    // Refused, and not there.
+    const no = throughCfClient(deployment({ names: R123 }), { call: put, statuses: [403], landed: false });
+    await expect(no.rotate("auth-secret")).rejects.toThrow(/the auth secret was not changed and nobody was signed out/);
+    // Refused last, but the list cannot be read; or never answered with a refusal.
+    for (const failing of [
+      { call: put, statuses: [502, 403], landed: true, listFails: true },
+      { call: put, statuses: [502, 502, 502, 502], landed: false },
+    ]) {
+      const d = deployment({ names: R123 });
+      const e = (await throughCfClient(d, failing).rotate("auth-secret", true).catch((x: Error) => x)) as Error;
+      expect(e.message).toContain("it may have been written: check with `ember keys status` before anything else. If EMBER_AUTH_SECRET_R3 is bound, it signs and everyone was signed out: finish with `ember keys rotate --jwt`, not with another --auth-secret");
+      expect(e.message).not.toMatch(/was not changed|nobody was signed out/);
+      expect(d.log.filter((l) => l.startsWith("DELETE") || l === "rotate")).toEqual([]);
+    }
+    const files = throughCfClient(deployment({ names: ["EMBER_STORAGE_SECRET", "EMBER_STORAGE_SECRET_R1"] }), { call: "PUT EMBER_STORAGE_SECRET_R2", statuses: [502, 403], landed: true, listFails: true });
+    await expect(files.rotate("files")).rejects.toThrow(/EMBER_STORAGE_SECRET_R2 could not be written .*it may have been written: .*another run would delete the generation that signed the download URLs already out/);
+  });
+
+  it("#586: a deletion that landed with a 502 and whose retry got a 404 is done", async () => {
+    const d = deployment({ names: R123 });
+    const c = throughCfClient(d, { call: "DELETE EMBER_AUTH_SECRET_R1", statuses: [502, 404], landed: true });
+    expect((await c.rotate("auth-secret", true)).authSecret).toEqual({ added: "EMBER_AUTH_SECRET_R3", removed: ["EMBER_AUTH_SECRET_R1"] });
+    expect(c.answered).toEqual([502, 404]);
   });
 
   it("--auth-secret --prune-old-generations three times: preflight, one rotation, JWKS refreshed, the confirmation read, then the deletions", async () => {
