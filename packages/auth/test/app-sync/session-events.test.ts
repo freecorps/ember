@@ -13,11 +13,12 @@ import { organization } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
 import { dateMsSql } from "../../src/date-sql.ts";
 import { schemaDDL } from "../../src/ddl.ts";
-import { SESSION_JOURNAL_TABLE, SESSION_USER_AGENT_MAX, sessionJournalDDL, sessionJournalDropDDL, sessionSource, type SessionImage } from "../../src/session-journal.ts";
+import { SESSION_IP_MAX, SESSION_JOURNAL_TABLE, SESSION_USER_AGENT_MAX, sessionJournalDDL, sessionJournalDropDDL, sessionSource, type SessionImage } from "../../src/session-journal.ts";
 import { SESSION_EVENTS, type SessionEventKind } from "../../src/session-events.ts";
 import * as inbox from "../../../runtime/src/auth-session-inbox.ts";
 import * as out from "../../../runtime/src/auth-session-out.ts";
-import { announceLineage, drainTargets, type AuditCursor } from "../../../runtime/src/auth-sync-out.ts";
+import { SYNC_TOMBSTONE_MS } from "../../../runtime/src/auth-inbox.ts";
+import { announceLineage, BEHIND, DRAIN_BYTES, DRAIN_FRESH, DRAIN_IN_FLIGHT, DRAIN_RETRIES, DRAIN_SPACING_MS, drainTargets, type AuditCursor, type DrainPace } from "../../../runtime/src/auth-sync-out.ts";
 import { open, type Db } from "./walk.ts";
 
 const ALL: SessionEventKind[] = ["create", "update", "delete"];
@@ -82,8 +83,8 @@ describe("the journal", () => {
     const options = { user: { modelName: "people" }, session: { modelName: "logins", fields: { userId: "person", ipAddress: "ip" } }, advanced: { database: { generateId: "serial" as const } } } satisfies BetterAuthOptions;
     const h = auth(options);
     h.sql.exec(`INSERT INTO "people" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt") VALUES (7, 'U', 'u@example.com', 0, ?, ?)`, iso(T0), iso(T0));
-    h.sql.exec(`INSERT INTO "logins" ("id", "person", "token", "createdAt", "updatedAt", "expiresAt", "ip", "userAgent") VALUES (3, 7, 't', ?, ?, 'not a date', '::1', ?)`, iso(T0 + 1), iso(T0), "x".repeat(5_000));
-    const image = { ...IMAGE, id: "3", userId: "7", expiresAt: 0, ipAddress: "::1", userAgent: "x".repeat(SESSION_USER_AGENT_MAX) };
+    h.sql.exec(`INSERT INTO "logins" ("id", "person", "token", "createdAt", "updatedAt", "expiresAt", "ip", "userAgent") VALUES (3, 7, 't', ?, ?, 'not a date', ?, ?)`, iso(T0 + 1), iso(T0), "9".repeat(5_000), "x".repeat(5_000));
+    const image = { ...IMAGE, id: "3", userId: "7", expiresAt: 0, ipAddress: "9".repeat(SESSION_IP_MAX), userAgent: "x".repeat(SESSION_USER_AGENT_MAX) };
     expect(journal(h)).toEqual([{ kind: "create", user: "7", session: image }]);
     const src = sessionSource({ sql: h.sql, options, sub: { to: () => "app:x", fn: FN, kinds: ALL }, self: 0 });
     expect(src.sessions("7", 10)).toEqual([image]);
@@ -109,7 +110,7 @@ describe("the journal", () => {
 describe("the queue", () => {
   const world = (to: (s: { id: string; userId: string; createdAt: number }) => string = () => "app:x") => {
     const h = auth();
-    const src = sessionSource({ sql: h.sql, options: base, sub: { to, fn: FN, kinds: ALL }, self: 0 });
+    const src: out.SessionSource = sessionSource({ sql: h.sql, options: base, sub: { to, fn: FN, kinds: ALL }, self: 0 });
     const queue = () => h.peek(`SELECT "shard", "args" FROM "${out.SESSION_OUTBOX}" ORDER BY "seq"`).map((r) => ({ shard: String(r.shard), ...(JSON.parse(String(r.args)) as inbox.SessionRowArgs) }));
     const convert = (now = T0) => h.tx(() => out.convertSessions(h.sql, src, now));
     return { h, src, queue, convert };
@@ -130,6 +131,14 @@ describe("the queue", () => {
     w.h.sql.exec(`DELETE FROM "user" WHERE "id" = 'u1'`);
     w.convert();
     expect(w.queue().slice(6).map((r) => [r.shard, r.kind, r.sev])).toEqual([["app:x", "create", 4], ["app:x", "delete", 5], ["app:x", "userGone", 6]]);
+  });
+
+  it("only a target's first row has a due time: the rows behind it add no entry to the index a pass reads", () => {
+    const w = world((s) => `app:${s.id[0]}`);
+    addUser(w.h, "u1");
+    for (const id of ["x1", "x2", "y1", "x3"]) addSession(w.h, id, "u1");
+    w.convert();
+    expect(w.h.peek(`SELECT "shard", "next_at" FROM "${out.SESSION_OUTBOX}" ORDER BY "seq"`).map((r) => [r.shard, r.next_at])).toEqual([["app:x", 0], ["app:x", BEHIND], ["app:y", 0], ["app:x", BEHIND]]);
   });
 
   it("a resync comes behind what the user's journal holds, says what is there now, and leaves the other users' rows", () => {
@@ -179,6 +188,23 @@ describe("the queue", () => {
     expect(w.queue()).toHaveLength(1);
   });
 
+  it("a `to` that names a shard kind the schema does not declare converts nothing either; `global`, or a schema that declares none, is taken", () => {
+    let target = "nope:x";
+    const w = world(() => target);
+    w.src.kinds = new Set(["app"]);
+    addUser(w.h, "u1");
+    addSession(w.h, "s1", "u1");
+    expect(() => w.convert()).toThrow(`answered "nope:x", a shard kind the schema does not declare`);
+    expect([journal(w.h).length, w.queue().length]).toEqual([1, 0]);
+    target = "global:main";
+    w.convert();
+    target = "nope:x";
+    w.src.kinds = null;
+    addSession(w.h, "s2", "u1");
+    w.convert();
+    expect(w.queue().map((r) => r.shard)).toEqual(["global:main", "nope:x"]);
+  });
+
   it("a deleted user's resync is dated their deletion, not its answer: 0 for one not known here any more", () => {
     const w = world();
     addUser(w.h, "u1");
@@ -220,6 +246,8 @@ describe("the queue", () => {
   });
 
   it("forgets a deleted user after 37 days, but never the last row to a target", () => {
+    // The app shard's tombstone (30 days) is over by a week, whichever of the two clocks is late.
+    expect(out.SESSION_GONE_MS).toBeGreaterThanOrEqual(SYNC_TOMBSTONE_MS + 7 * 86_400_000);
     const w = world();
     const sev = () => w.h.peek(`SELECT "userId", "pseq" FROM "${out.SESSION_SEV_TABLE}" ORDER BY "userId"`).map((r) => r.userId);
     for (const u of ["u1", "u2"]) {
@@ -235,6 +263,116 @@ describe("the queue", () => {
     expect(sev()).toEqual(["u2"]);
     w.h.tx(() => out.pruneSessions(w.h.sql, at + 3 * out.SESSION_GONE_MS));
     expect(sev()).toEqual(["u2"]);
+  });
+});
+
+describe("one pass of the queue (`drainTargets`)", () => {
+  /** A queue with a row for each of `targets`, and a pass at `now` whose targets in `down` fail. */
+  const queueOf = () => {
+    const seen: string[] = [];
+    const h = open({ sql: (q) => (seen.push(q), q) }, out.SESSION_OUT_DDL);
+    const add = (target: string, o: { at?: number; attempts?: number; args?: string } = {}) => h.sql.exec(`INSERT INTO "${out.SESSION_OUTBOX}" (key, fn, shard, event, args, attempts, next_at, created_at) VALUES ('k', 'f', ?, 'create', ?, ?, ?, 0)`, target, o.args ?? `{"key":"k"}`, o.attempts ?? 0, o.at ?? 0);
+    const down = new Set<string>();
+    const state = { now: T0, flying: 0, most: 0, sent: [] as string[] };
+    const pace: DrainPace = { fresh: 0, retry: 0 };
+    const pass = async (batch = 50) => {
+      state.sent = [];
+      const next = await drainTargets({
+        sql: h.sql, queue: out.SESSION_QUEUE, tx: h.tx, now: () => state.now, batch, delay: () => 60_000, warnAfter: 1e9, pace,
+        send: async (t, rows) => {
+          state.sent.push(t);
+          state.most = Math.max(state.most, ++state.flying);
+          await new Promise((r) => setTimeout(r));
+          state.flying--;
+          if (down.has(t)) throw new Error("down");
+          return rows.at(-1)!.pseq;
+        },
+      });
+      return next === null ? null : next - state.now;
+    };
+    return { h, add, down, state, pass, seen, left: () => h.peek(`SELECT 1 FROM "${out.SESSION_OUTBOX}"`).length };
+  };
+  const names = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `app:${prefix}${i}`);
+
+  it("sends to a bounded number of targets, a bounded number at a time, and goes on at once while they answer", async () => {
+    const w = queueOf();
+    for (const t of names("x", 2 * DRAIN_FRESH + 1)) w.add(t);
+    for (const left of [DRAIN_FRESH + 1, 1]) {
+      expect(await w.pass()).toBeLessThanOrEqual(0);
+      expect(w.left()).toBe(left);
+    }
+    expect(w.state.most).toBe(DRAIN_IN_FLIGHT);
+    expect(await w.pass()).toBeNull();
+  });
+
+  it("holds a bounded size of events in memory, and fails when the storage refuses an outcome", async () => {
+    const w = queueOf();
+    const big = JSON.stringify({ key: "k", x: "x".repeat(DRAIN_BYTES / 4) });
+    for (const t of names("x", 9)) w.add(t, { args: big });
+    await w.pass();
+    expect([w.state.most, w.left()]).toEqual([4, 0]);
+    w.add("app:x");
+    const { tx } = w.h;
+    w.h.tx = () => { throw new Error("disk"); };
+    await expect(w.pass()).rejects.toThrow("disk");
+    w.h.tx = tx;
+    expect([w.state.flying, w.left()]).toEqual([0, 1]);
+  });
+
+  it("targets that keep failing take a bounded part of a pass, then wait; one that never failed is sent to at once, before them", async () => {
+    const w = queueOf();
+    const failing = names("down", 3 * DRAIN_RETRIES);
+    for (const t of failing) (w.add(t, { at: 1, attempts: 3 }), w.down.add(t));
+    expect(await w.pass()).toBe(DRAIN_SPACING_MS);
+    expect(w.state.sent).toHaveLength(DRAIN_RETRIES);
+    // Woken before that by another's event: only that one is sent.
+    w.state.now += 10;
+    w.add("app:up");
+    expect(await w.pass()).toBe(DRAIN_SPACING_MS - 10);
+    expect(w.state.sent).toEqual(["app:up"]);
+    w.state.now += DRAIN_SPACING_MS;
+    w.add("app:up");
+    await w.pass();
+    expect(w.state.sent).toEqual(["app:up", ...failing.slice(DRAIN_RETRIES, 2 * DRAIN_RETRIES)]);
+    // Up again: no wait between the passes.
+    w.down.clear();
+    w.state.now += 60_000;
+    while (w.left()) expect((await w.pass()) ?? 0).toBeLessThanOrEqual(0);
+  });
+
+  it("a full pass of first tries that mostly fails waits too; a short one leaves each target to its own backoff", async () => {
+    const w = queueOf();
+    for (const t of names("down", DRAIN_FRESH + 1)) (w.add(t), w.down.add(t));
+    expect(await w.pass()).toBe(DRAIN_SPACING_MS);
+    expect(await w.pass()).toBe(60_000);
+    expect(w.state.sent).toEqual([`app:down${DRAIN_FRESH}`]);
+  });
+
+  it("never scans the queue: every read goes through an index, and a target's rows after its first are not among the due ones", async () => {
+    const w = queueOf();
+    for (const t of ["app:x", "app:x", "app:y"]) w.add(t);
+    w.down.add("app:y");
+    w.seen.length = 0;
+    await w.pass(1);
+    const reads = w.seen.filter((q) => /FROM "?_ember_session_outbox/.test(q));
+    expect(reads.length).toBeGreaterThan(5);
+    for (const q of new Set(reads)) {
+      const plan = w.h.peek(`EXPLAIN QUERY PLAN ${q}`, ...Array.from({ length: q.split("?").length - 1 }, () => 1)).map((r) => String(r.detail));
+      expect(plan.filter((d) => /^SCAN (?!CONSTANT)/.test(d)), q).toEqual([]);
+      if (/"next_at" (<=|>|=) /.test(q) && /^SELECT/.test(q)) expect(plan.join("; "), q).toContain(`${out.SESSION_OUTBOX}_due`);
+    }
+  });
+
+  it("a queue an older runtime wrote (each row with its own time) keeps each target's order, one delivery at a time", async () => {
+    const w = queueOf();
+    for (let i = 0; i < 3; i++) for (const t of ["app:x", "app:y"]) w.add(t, { at: T0 - 5 + i });
+    w.down.add("app:y");
+    expect(await w.pass(1)).toBeLessThanOrEqual(0);
+    expect(w.state.sent).toEqual(["app:x", "app:y"]);
+    expect(w.h.peek(`SELECT "shard", "next_at" FROM "${out.SESSION_OUTBOX}" ORDER BY "shard", "seq"`).map((r) => [r.shard, r.next_at])).toEqual([["app:x", 0], ["app:x", BEHIND], ["app:y", T0 + 60_000], ["app:y", BEHIND], ["app:y", BEHIND]]);
+    await w.pass(1);
+    expect(await w.pass(1)).toBe(60_000);
+    expect(w.left()).toBe(3);
   });
 });
 

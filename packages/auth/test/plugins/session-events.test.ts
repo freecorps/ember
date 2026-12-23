@@ -14,14 +14,14 @@ import { SESSION_JOURNAL_TABLE } from "../../src/session-journal.ts";
 import { sessionJournalDropDDL } from "../../src/session-journal.ts";
 import { shardOf } from "../../src/routing.ts";
 import { ORIGIN, password, rnd, until } from "./helpers.ts";
-import { sessionsOne, sessionsTwo, sessionWorld } from "./session-events-world.ts";
-import { sessionsFrom, sessionWire, type SessionsHost } from "./worker.ts";
+import { SessionsOneAuth, sessionsOne, SessionsTwoAuth, sessionsTwo, sessionWorld } from "./session-events-world.ts";
+import { sessionCalls, sessionsFrom, sessionWire, type SessionsHost } from "./worker.ts";
 
 type Event = { kind: string; userId: string; session?: Record<string, unknown>; sessions?: Record<string, unknown>[]; reason?: string };
 const FIELDS = ["activeOrganizationId", "activeTeamId", "createdAt", "expiresAt", "id", "ipAddress", "userAgent", "userId"];
 const HOSTS = [
-  { name: "one Auth DO, without profile sync", key: "one", n: 1, host: sessionsOne, ns: () => env.AUTH_SESSIONS_ONE, kinds: ["create", "delete"] },
-  { name: "N = 2, with profile sync (emberAuthLazy)", key: "two", n: 2, host: sessionsTwo, ns: () => env.AUTH_SESSIONS_TWO, kinds: ["create", "update", "delete"] },
+  { name: "one Auth DO, without profile sync", key: "one", n: 1, host: sessionsOne, wrapped: SessionsOneAuth, ns: () => env.AUTH_SESSIONS_ONE, kinds: ["create", "delete"] },
+  { name: "N = 2, with profile sync (emberAuthLazy)", key: "two", n: 2, host: sessionsTwo, wrapped: SessionsTwoAuth, ns: () => env.AUTH_SESSIONS_TWO, kinds: ["create", "update", "delete"] },
 ] as const;
 type Host = (typeof HOSTS)[number];
 
@@ -125,6 +125,128 @@ describe.each(HOSTS)("$name", (h) => {
     else await got(SHARD, u.userId, 1);
   });
 
+  it("the Worker's lookup of an expired session deletes it, and the app hears of it at once", async () => {
+    const u = await signUp(h);
+    const stub = authOf(h, homeOf(h, u.userId));
+    await got(SHARD, u.userId, 1);
+    await drained(h, homeOf(h, u.userId));
+    await inDO(stub, async (_i, s) => {
+      s.storage.sql.exec(`UPDATE "session" SET "expiresAt" = ? WHERE "userId" = ?`, new Date(Date.now() - 1_000).toISOString(), u.userId);
+      s.storage.sql.exec(`DELETE FROM "${SESSION_JOURNAL_TABLE}"`); // that update's own event, where the app asks for it
+      await s.storage.deleteAlarm();
+    });
+    expect(await (stub as unknown as { lookupSession(q: { token: string }): Promise<unknown> }).lookupSession({ token: u.json.token })).toBeNull();
+    expect((await got(SHARD, u.userId, 2))[1]!.kind).toBe("delete");
+  });
+
+  it("every call of the Auth class that ends looks at the journal, those added later too: what it wrote waits for no other call", async () => {
+    /** The class under the wrap: a method the wrap must cover, unless it is named here, with the reason. */
+    const notCovered = {
+      constructor: "not a method",
+      alarm: "looks for itself, after everything it runs",
+      boot: "before the tables: the wrap's constructor looks after it",
+      migrate: "the boot's",
+      authStatus: "writes nothing",
+      names: "a helper that answers at once: the call it serves looks",
+    } as Record<string, string>;
+    const names = new Set<string>();
+    // `SessionsOneAuth` is a subclass of the wrapped class, for this file.
+    const wrap = h.n === 1 ? (Object.getPrototypeOf(h.wrapped.prototype) as object) : (h.wrapped.prototype as object);
+    for (let p = Object.getPrototypeOf(wrap) as object; p !== Object.prototype; p = Object.getPrototypeOf(p) as object) for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(p))) if (typeof d.value === "function") names.add(k);
+    const calls = [...names].filter((k) => !(k in notCovered));
+    expect(calls).toEqual(expect.arrayContaining(["fetch", "handle", "api", "importUsers", "importAuthTables", "adminRevoke", "applyCommands", "lookupSession", "credentialHash", "remote", "deliver"]));
+    const left = await inDO(authOf(h, 0), async (i, s) => {
+      s.storage.sql.exec(`INSERT INTO "${SESSION_JOURNAL_TABLE}" ("kind", "user_id", "at", "data") VALUES ('gone', 'nobody', 0, NULL)`);
+      const real = { get: s.storage.getAlarm, set: s.storage.setAlarm };
+      let armed = 0;
+      s.storage.getAlarm = async () => null;
+      s.storage.setAlarm = async () => void armed++;
+      const missing: string[] = [];
+      try {
+        for (const name of calls) {
+          armed = 0;
+          // No arguments: most refuse them. Only the end of the call matters.
+          await (async () => i[name]!())().catch(() => {});
+          if (!armed) missing.push(name);
+        }
+      } finally {
+        s.storage.getAlarm = real.get;
+        s.storage.setAlarm = real.set;
+      }
+      await s.storage.setAlarm(Date.now() + 1);
+      return missing;
+    });
+    expect(left).toEqual([]);
+    await drained(h, 0);
+  });
+
+  it("a journal longer than one alarm takes is gone on with, and so is what the Auth object's own alarm wrote", async () => {
+    const stub = authOf(h, 0);
+    await drained(h, 0);
+    const own = h.n === 1 ? Object.getPrototypeOf(Object.getPrototypeOf(h.wrapped.prototype)) : Object.getPrototypeOf(h.wrapped.prototype);
+    const run = (rows: number) =>
+      inDO(stub, async (i, s) => {
+        // Rows that become no event, so only the journal can ask for the next alarm.
+        const add = (n: number) => s.storage.sql.exec(`INSERT INTO "${SESSION_JOURNAL_TABLE}" ("kind", "user_id", "at") WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < ?) SELECT 'gone', 'nobody', 0 FROM c`, n);
+        await s.storage.deleteAlarm();
+        const spy = rows ? null : vi.spyOn(own as { alarm(): Promise<void> }, "alarm").mockImplementation(async () => void add(1));
+        if (rows) add(rows);
+        try {
+          await i.alarm!();
+        } finally {
+          spy?.mockRestore();
+        }
+        return { left: Number(s.storage.sql.exec(`SELECT COUNT(*) AS n FROM "${SESSION_JOURNAL_TABLE}"`).one().n), alarm: (await s.storage.getAlarm()) !== null };
+      });
+    expect(await run(2_050)).toEqual({ left: 50, alarm: true });
+    await drained(h, 0);
+    expect(await run(0)).toEqual({ left: 1, alarm: true });
+    await drained(h, 0);
+  });
+
+  it("a delivery carries at most 4 MB of events, and calls the subscriber by the name the app has now", async () => {
+    const u = await signUp(h);
+    const k = homeOf(h, u.userId);
+    await got(SHARD, u.userId, 1);
+    await drained(h, k);
+    const wire: Array<{ fn: string }> = [];
+    const calls: number[] = [];
+    await inDO(authOf(h, k), async (i, s) => {
+      for (let n = 0; n < 4; n++) await (i.sessionResync as unknown as (t: string, users: object[]) => Promise<void>)(SHARD, [{ userId: u.userId, reason: "gap" }]);
+      s.storage.sql.exec(`UPDATE "_ember_session_outbox" SET "fn" = 'app:renamedSince', "args" = json_set("args", '$.sessions[0].userAgent', ?)`, "x".repeat(1_500_000));
+      sessionWire.set(SHARD, wire);
+      sessionCalls.set(SHARD, calls);
+    });
+    await drained(h, k);
+    sessionWire.delete(SHARD);
+    sessionCalls.delete(SHARD);
+    expect(calls).toEqual([2, 2]);
+    expect(wire.map((r) => r.fn)).toEqual(Array.from({ length: 4 }, () => "app:onSession"));
+  });
+
+  it("app shards that fail are tried again a hundred at a time, a second apart, whatever else wakes the queue", async () => {
+    const stub = authOf(h, 0);
+    await drained(h, 0);
+    const sent = await inDO(stub, async (i, s) => {
+      const o = i as unknown as { env: Record<string, unknown>; alarm(): Promise<void> };
+      const real = o.env;
+      let calls = 0;
+      await s.storage.deleteAlarm();
+      for (let n = 0; n < 250; n++) s.storage.sql.exec(`INSERT INTO "_ember_session_outbox" (key, fn, shard, event, args, attempts, next_at, created_at) VALUES ('k', 'f', ?, 'create', '{}', 9, 1, 0)`, `sess:down${n}`);
+      o.env = { ...real, SHARD: { idFromName: (n: string) => n, get: () => ({ authSessionEvents: async () => (calls++, Promise.reject(new Error("down"))) }) } };
+      try {
+        await o.alarm();
+        const first = calls;
+        await o.alarm();
+        return { first, second: calls - first };
+      } finally {
+        o.env = real;
+        s.storage.sql.exec(`DELETE FROM "_ember_session_outbox" WHERE "shard" LIKE 'sess:down%'`);
+      }
+    });
+    expect(sent).toEqual({ first: 100, second: 0 });
+  });
+
   it("a deleted user: their sessions' deletes, then userGone, once, whatever is asked again", async () => {
     const u = await signUp(h);
     const k = homeOf(h, u.userId);
@@ -162,6 +284,10 @@ describe.each(HOSTS)("$name", (h) => {
       s.storage.sql.exec(`UPDATE _ember_replication_meta SET value = ? WHERE key = 'session_convert'`, JSON.stringify(held));
       await i.alarm!();
       const after = JSON.parse(String(s.storage.sql.exec(key).one().value)) as { failures: number };
+      // Nor does a call: it sets the alarm for the backoff's end.
+      await s.storage.deleteAlarm();
+      await (i.lookupSession as unknown as (q: { token: string }) => Promise<unknown>)({ token: "none" });
+      expect(await s.storage.getAlarm()).toBeGreaterThanOrEqual(held.retryAt);
       s.storage.sql.exec(`UPDATE _ember_replication_meta SET value = ? WHERE key = 'session_convert'`, JSON.stringify({ ...held, retryAt: 0 }));
       await s.storage.setAlarm(Date.now() + 1);
       return after.failures - held.failures;
@@ -193,7 +319,23 @@ describe.each(HOSTS)("$name", (h) => {
       const before = await until(epochs, (e) => !!e.session_epoch && !!e.outbox_epoch);
       await inDO(stub, (_i, s) => void s.storage.sql.exec(`UPDATE _ember_replication_meta SET value = json_set(value, '$.gen', '00000000-moved') WHERE key = ?`, ends));
       await evictDurableObject(stub);
-      await inDO(stub, (_i, s) => s.storage.setAlarm(Date.now() + 1));
+      // Where each keeps its epoch and what it still has to announce: never the other's.
+      const kept = await inDO(stub, async (i, s) => {
+        const q = s.storage.sql;
+        const real = q.exec;
+        const keys = new Set<string>();
+        (q as { exec: unknown }).exec = (...a: Parameters<typeof q.exec>) => {
+          if (/^INSERT INTO _ember_replication_meta/.test(a[0])) keys.add(String(a[1]));
+          return real.apply(q, a);
+        };
+        try {
+          await i.alarm!();
+        } finally {
+          (q as { exec: unknown }).exec = real;
+        }
+        return [...keys].sort();
+      });
+      expect(kept).toEqual(ends === "session_epoch" ? ["session_announce", "session_epoch"] : ["outbox_announce", "outbox_epoch"]);
       const after = await until(epochs, (e) => e[ends] !== before[ends]);
       expect(after[ends]! > before[ends]!).toBe(true);
       expect(after[stays]).toBe(before[stays]);
@@ -272,6 +414,28 @@ describe("one Auth DO", () => {
     expect(e[1]).toMatchObject({ kind: "sessionsResync", reason: "restore" });
     expect(e[1]!.sessions).toHaveLength(2);
     expect((await epoch()).epoch! > first).toBe(true);
+  });
+
+  it("an Auth class without the subscription, rolled back alone, signs in: the triggers go with their table; and one left without it is put right", async () => {
+    const u = await signUp(h);
+    await got(SHARD, u.userId, 1);
+    await drained(h, 0);
+    const journal = () => inDO(stub, (_i, s) => s.storage.sql.exec(`SELECT type, COUNT(*) AS n FROM sqlite_master WHERE name LIKE '\\_ember\\_session\\_journal%' ESCAPE '\\' GROUP BY type ORDER BY type`).toArray().map((r) => `${String(r.type)} ${Number(r.n)}`));
+    expect(await journal()).toEqual(["table 1", "trigger 3"]);
+    // Such a class leaves the triggers as they are; the runtime's wrap, which it tells nothing, drops the tables.
+    sessionWorld.off = true;
+    await evictDurableObject(stub);
+    expect(await journal()).toEqual([]);
+    await call(h, "/sign-in/email", { email: u.email, password });
+    // The triggers without their table, as a version before this one left them: the boot sees it.
+    sessionWorld.off = false;
+    await evictDurableObject(stub);
+    expect(await journal()).toEqual(["table 1", "trigger 3"]);
+    await inDO(stub, (_i, s) => void s.storage.sql.exec(`DROP TABLE "${SESSION_JOURNAL_TABLE}"`));
+    await evictDurableObject(stub);
+    expect(await journal()).toEqual(["table 1", "trigger 3"]);
+    await call(h, "/sign-in/email", { email: u.email, password });
+    await drained(h, 0);
   });
 
   it("an audit is from the mark under the queue's own epoch, and from the start under any other", async () => {
