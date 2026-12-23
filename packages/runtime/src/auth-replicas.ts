@@ -1,8 +1,8 @@
 // Better Auth organizations in each org shard (PLAN §22 L3), on top of the replication primitive (replication.ts).
 //
 // The Auth DO's SQLite triggers (`@freecorps/ember-auth` `replicaJournalDDL`) journal every write to `organization`,
-// `member`, `invitation`, `team`, `teamMember` and `user` **in the same transaction** as the write, with its route (the
-// organization id) and, for members, the user. The Auth DO's alarm turns journal rows into replication rows
+// `member`, `invitation`, `team`, `teamMember` and `user`, and to an organization's `subscription` if the app asks, **in
+// the same transaction** as the write, with its route (the organization id) and, for members, the user. The Auth DO's alarm turns journal rows into replication rows
 // (`convertAuthJournal`, one transaction: journal rows out, outbox rows in), reading the rows' *current* state:
 //
 //   organization/member/invitation/team/teamMember  →  `<kind>:<organizationId>` (`auth:<model>`)
