@@ -859,6 +859,12 @@ const USES: Record<"one" | "list" | "loop", string[]> = {
   loop: ["for await (const ok of xs()) if (!ok) NO", "const it: any = xs(); for await (const ok of it) if (!ok) NO", "if (!(await every(ctx, xs() as any))) NO", "for await (const ok of again(ctx, xs() as any)) if (!ok) NO"],
 };
 const TRIES = ["X", "X", "X", 'try { X } catch { log.push("a"); }', 'try { X } finally { log.push("b"); }'];
+/** Known to convert, each of them: a name, outside a `try`, whose every use waits for it (not `R.signedIn(ctx)`, a call through a record). */
+const KNOWN = {
+  asks: ASKS.filter((x) => !x.startsWith("R.")),
+  starts: ["const p = S;", "const p = id ? S : undefined;"],
+  uses: ["if (!(await p)) NO", "const got = await p; if (!got) NO", "if (p && !(await p)) NO", "if (!p || !(await p)) NO", "if (p) { const ok = await p; if (!ok) NO }", "const all = await Promise.all([p, S]); if (all.some((x) => !x)) NO", "const [ok] = await Promise.all([p]); if (!ok) NO"],
+};
 it("random Promises, started and awaited apart: the same answer, or a refusal", async () => {
   const random = seededRandom(SEED);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(random() * xs.length)]!;
@@ -872,13 +878,18 @@ it("random Promises, started and awaited apart: the same answer, or a refusal", 
     text += own(`export const r${i} = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const log: string[] = []; ${pick(TRIES).replace("X", () => `${code} ${use}`)} return \`secret \${log}\`; } });\n`, i);
     calls.push({ fn: `r${i}`, kind: "query" });
   }
+  for (let i = N; i < N + 24; i++) {
+    const body = `${pick(KNOWN.starts)} ${pick(KNOWN.uses)}`.replace(/\bS(?=[;\] ])/g, () => pick(KNOWN.asks)).replaceAll("NO", 'return `denied ${log}`;');
+    text += own(`export const r${i} = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const log: string[] = []; ${body} return \`secret \${log}\`; } });\n`, i);
+    calls.push({ fn: `r${i}`, kind: "query" });
+  }
   const a = await app(`started-random-${SEED}`, text);
   const out = await answered(a, calls);
   const bad = holes(out);
-  // A check that is written there may refuse a Promise that the original waited for: never the other way.
-  const refused = (x: unknown) => /AsyncHandler|given a Promise/.test(JSON.stringify(x));
-  for (const [fn, x] of Object.entries(bad)) if (x.converted.every((c, i) => refused(c) || c === REFUSED || JSON.stringify(c) === JSON.stringify(x.original[i]))) delete bad[fn];
   expect(Object.fromEntries(Object.entries(bad).map(([fn, x]) => [text.split("\n").find((l) => l.includes(` ${fn} =`)), x])), `seed ${SEED}`).toEqual({});
-  // (It is not that every one is refused.)
-  expect(calls.filter((c) => out[c.fn]!.converted.every((x) => x !== REFUSED && !refused(x))).length).toBeGreaterThan(N / 40);
+  // It is not that every one is refused, or fails at a check that is written there: some of the random ones convert, and all of the known ones.
+  const refused = (x: unknown) => /AsyncHandler|given a Promise/.test(JSON.stringify(x));
+  const converts = (c: Call) => out[c.fn]!.converted.every((x) => x !== REFUSED && !refused(x));
+  expect(calls.slice(N).filter((c) => !converts(c)).map((c) => text.split("\n").find((l) => l.includes(` ${c.fn} =`))), `seed ${SEED}`).toEqual([]);
+  expect(calls.slice(0, N).filter(converts).length).toBeGreaterThan(N / 40);
 }, 240_000);
