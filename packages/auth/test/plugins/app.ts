@@ -7,6 +7,8 @@ export const schema = defineSchema({
     // key (`<event>:<id>:recovered:<seq>` for a change the alarm recovered from the journal instead of a hook).
     profiles: defineTable({ userId: v.string(), event: v.string(), key: v.string(), fields: v.array(v.string()), user: v.any() }).index("by_user", ["userId"]),
     // Auth commands (#235, `commands.test.ts`): one row per run of `commandDone`, a command's `onComplete`.
+    // Session events (#235, `session-events.test.ts`), as the subscriber got them.
+    sessionEvents: defineTable({ userId: v.string(), event: v.any() }).index("by_user", ["userId"]),
     commandResults: defineTable({ commandId: v.string(), result: v.any() }).index("by_command", ["commandId"]),
   },
 });
@@ -22,6 +24,12 @@ export const whoami = query({
 export const profiles = query({
   args: { userId: v.string() },
   handler: (ctx, { userId }) => ctx.db.query("profiles").withIndex("by_user", (q) => q.eq("userId", userId)).collect(),
+});
+
+export { onSession } from "./session-events-world.ts";
+export const sessionEvents = query({
+  args: { userId: v.string() },
+  handler: (ctx, { userId }) => ctx.db.query("sessionEvents").withIndex("by_user", (q) => q.eq("userId", userId)).collect().map((r) => r.event),
 });
 
 /** `authOutbox()`'s default target (`internal.users.sync`). */

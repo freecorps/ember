@@ -161,6 +161,8 @@ import { authReplicaSpec } from "./codegen.ts";
 import { createRefs, REF_TABLES, refsDDL, repSpecOf, type RefAddAnswer, type RefAddMsg, type Refs, type RepState } from "./shards/refs.ts";
 import { createMirror, mirrorDDL, type Mirror } from "./shards/mirror.ts";
 import { APP_SYNC, appSyncHook, replicaFamilyHook, createAppSync, type AppSyncShard, type ReplicaFamily, type SyncRead } from "./shards/app-sync.ts";
+import { SESSION_EVENTS, sessionEventsHook, sessionSubscriptionOf, type SessionEventsHook } from "./session-events.ts";
+import { sessionJournalDDL, sessionJournalDropDDL, sessionSource, type SessionSource } from "./session-journal.ts";
 import { dirHome, DIRECTORY_TABLES_DDL, directoryEntries, directoryPending, directoryTriggersDDL, keyOf, type QueryAnswer, type ReserveAnswer, type ReserveMsg } from "./shards/directory.ts";
 import { QUEUE_DDL, queueDepth, stuckQueues, type QueuedMsg } from "./shards/queues.ts";
 import { LIST_DEPTH, tierStatus, tierUsers, WindowRate, type AuthShardStatus } from "./shards/admin.ts";
@@ -486,6 +488,8 @@ export interface EmberAuth {
   status(env?: AuthEnv): Promise<AuthKeyStatus>;
   /** `GET /api/_ember/keys/rotate-emergency`: the Auth DO's current public JWKS, read from it (`AuthRpc.getJwks`). */
   jwks(env?: AuthEnv): Promise<OrderedJwks>;
+  /** `EmberAuthHook.sessionEvents` (#235): what app shards ask about session events; absent unless the config subscribes. */
+  sessionEvents?: SessionEventsHook<AuthEnv>;
   /** `EmberAuthHook.commands` (#235): an app shard's alarm hands a pair's first rows to its Auth shard. */
   commands: {
     /** N > 1 only: the number of Auth shards, and the directory shard of a key (auth-commands.md §4.2). */
@@ -552,12 +556,16 @@ function withReset(r: Response, reset: string | null | undefined): Response {
 /**
  * Whether the journal triggers in the database are exactly the ones `ddl` creates (same SQL text) and none it drops is
  * left: then the boot has nothing to re-create. A table rebuild (it drops its triggers), a changed column list or a
- * replication switch all show as a difference.
+ * replication switch all show as a difference. So does a table `ddl` creates and the database lacks: its triggers alone
+ * would fail every write they follow.
  */
 function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
   const want = new Map<string, string>();
   const gone = new Set<string>();
+  const tables = new Set<string>();
   for (const stmt of ddl) {
+    const table = /^CREATE TABLE IF NOT EXISTS "([^"]+)"/.exec(stmt);
+    if (table) tables.add(table[1]!);
     const created = /^CREATE TRIGGER "([^"]+)"/.exec(stmt);
     if (created) {
       want.set(created[1]!, stmt);
@@ -568,6 +576,8 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
     if (dropped && !want.has(dropped[1]!)) gone.add(dropped[1]!);
   }
   const have = new Map(sql.exec(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger'`).toArray().map((r) => [String(r.name), String(r.sql)] as const));
+  for (const r of sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray()) tables.delete(String(r.name));
+  if (tables.size) return false;
   for (const [name, stmt] of want) if (have.get(name) !== stmt) return false;
   for (const name of gone) if (have.has(name)) return false;
   return true;
@@ -635,6 +645,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
   // D-94 (#217 c5b2), at N > 1 only: the replica spec's user columns (`rep`) and its fingerprint (the backfill's trigger).
   const repSpec = layout && (config as { ember?: { replicate?: { organization?: unknown } } }).ember?.replicate?.organization ? authReplicaSpec(config, { project: settings.project }) : null;
   const rep = repSpecOf(repSpec);
+  /** #235: the app's subscription to session events, or null. */
+  const sessionSub = sessionSubscriptionOf((config as { ember?: unknown }).ember, "auth");
   /** The shard of a server-side `api()` call (`apiShard`): 0 without shards. */
   const apiShardOf = (input: AuthApiInput): number => (layout ? apiShard(input, { n: layout.n, project: settings.project, apiKeyHeader }) : 0);
   /** The shard a request's API keys name (`apiKeyShardOf`, review A-1 on #374): the router answers a key's hash only there. */
@@ -731,6 +743,8 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     #directory: Directory | null = null;
     /** The adapter's router (§4.1, #217 c3a): on an Auth shard only; null at N = 1. */
     #adapterRouter: Router | null = null;
+    /** #235: the reads behind session events, when the app subscribes and this is an Auth object that holds users. */
+    readonly #sessionSource: SessionSource | undefined;
     /** The boot record (§11.1, #217 c6d), and why this object serves nothing (its boot stopped before `migrate()`). */
     #bootRecord: ShardsBootRecord | null = null;
     #stop: { why: string } | null = null;
@@ -926,6 +940,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
           : {}),
       });
       jwksTable = jwksNames(this.options);
+      if (sessionSub && this.#shard !== null) this.#sessionSource = sessionSource({ sql: this.#db.sql, options: this.options, sub: sessionSub, self: this.#shard ?? 0 });
       if (layout && typeof self === "number") {
         this.#directory = createDirectory({
           n: layout.n,
@@ -1135,6 +1150,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       return this.#appSync ?? undefined;
     }
 
+    /** The runtime's session events (#235): the app's subscription and this object's reads; undefined without one. Not an RPC. */
+    [SESSION_EVENTS](): SessionSource | undefined {
+      return this.#sessionSource;
+    }
+
     /**
      * The directory's alarm (§5.2, §5.3) on an Auth shard; nothing at N = 1. The runtime's outbox calls it from its own,
      * after its drain, with `running`: the alarm's time as the handler began, or `null` when the drain set the alarm
@@ -1264,7 +1284,11 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       }
       // sso (#408): a provider's accounts go with its row and a providerId in use is not taken again; N = 1 only.
       const sso = layout ? ssoGuardDropDDL() : ssoGuardDDL(this.options);
-      if (triggersCurrent(sql, [...user, ...replica, ...sso])) return;
+      // Session events (#235): the journal and its triggers only while the app subscribes (the runtime's outbox drops the
+      // table of a subscription that ended).
+      const session = this.#sessionSource && sessionSub ? sessionJournalDDL(this.options, sessionSub.kinds) : sessionJournalDropDDL();
+      if (triggersCurrent(sql, [...user, ...replica, ...sso, ...session])) return;
+      transaction(() => { for (const stmt of session) sql.exec(stmt); });
       if (user.length) transaction(() => { for (const stmt of user) sql.exec(stmt); });
       transaction(() => { for (const stmt of replica) sql.exec(stmt); });
       transaction(() => { for (const stmt of sso) sql.exec(stmt); });
@@ -2930,6 +2954,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * A user's row and targets come from its home (its id's tag); the audit after a restore asks each of the N shards.
      */
     ...(layout ? { appSync: { ...appSyncHook(layout.n, stubOf, ownerShard), replicas: replicaFamilyHook(layout.n, stubOf, ownerShard, layout.deadline && (() => layout.deadline!("replicas"))) } } : {}),
+    ...(sessionSub ? { sessionEvents: sessionEventsHook(layout?.n ?? 1, stubOf, ownerShard) } : {}),
     /** `EmberAuthHook.admin`: users and sessions for the dashboard (admin endpoints). */
     admin: {
       users: ((env: AuthEnv, q?: UserListQuery) => (layout ? tierUsers(layout, q ?? {}, (k, o) => stubOf(env, k).adminUsersPage(o)) : stubOf(env).adminUsers(q))) as EmberAuth["admin"]["users"],

@@ -18,7 +18,7 @@ import type { AuthTableDescriptor } from "@freecorps/ember-auth";
 import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
-import { authModeOf, dueRuntimeProblem, loadProjectCode, runtimeDueIndexes, type LoadedProject } from "../build.ts";
+import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, runtimeDueIndexes, runtimeGlobalIndexes, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
 import { aiGuidelines } from "./ai.ts";
@@ -200,6 +200,8 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   const refusing = notMigratedWarning(loaded.modules, loaded.app);
   if (refusing) warnings.push(refusing);
   if (auth) manifest.auth = auth;
+  const subscriber = auth?.mode === "local" ? await sessionSubscriberWarning(loaded, manifest.functions) : null;
+  if (subscriber) warnings.push(subscriber);
   // Triggers may watch replica tables too (their changes fire them): checked once those are known.
   const replicaNames = auth?.mode === "local" ? (auth.replicas ?? []).map((r) => r.name) : [];
   checkTriggers(loaded, { ...manifest.schema.tables, ...Object.fromEntries(replicaNames.map((n) => [n, {}])) });
@@ -321,9 +323,10 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // An `.e2ee()` table (scope other than `user`) whose triggers lack the epoch guard (`E2ee.epochTriggers`, marked with
   // Symbol.for("ember.e2ee.epochGuard")): the server then ACCEPTS a write sealed under a superseded epoch (contracts.md).
   for (const w of epochGuardWarnings(manifest.schema.tables, loaded.triggers)) warnings.push(w);
-  // `.due()` on a runtime that does not deliver due rows (#247): `ember deploy` and `ember dev` refuse it.
-  const dueProblem = dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir));
-  if (dueProblem) warnings.push(dueProblem);
+  // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: `ember deploy` and `ember dev` refuse it.
+  for (const problem of [dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir)), globalRuntimeProblem(manifest.schema, runtimeGlobalIndexes(project.dir))]) {
+    if (problem) warnings.push(problem);
+  }
   for (const o of overlaps.values()) {
     const f = o.fields.map((x) => `"${x}"`).join(", ");
     warnings.push(
@@ -510,6 +513,32 @@ function dueArgsProblem(args: ObjectShape | undefined, table: string): string | 
   if (!now || now.optional || now.shape.kind !== "number") return `its now is ${now ? `${shapeToTs(now.shape)}${now.optional ? " (optional)" : ""}` : "missing"}`;
   const extra = Object.entries(args.fields).filter(([k, f]) => k !== "ids" && k !== "now" && !f.optional && f.default === undefined);
   return extra.length ? `it also requires ${extra.map(([k]) => k).join(", ")}` : null;
+}
+
+const SESSION_EVENT_FIELDS = ["kind", "userId", "session", "sessions", "reason", "truncated"];
+/**
+ * The subscriber to session events (`ember.replicate.events.session.fn`, #235, docs/design/auth-commands.md §9): throws unless
+ * it is an internal mutation of the app that takes `authSessionEvent`. Answers a warning when its module never names
+ * `sessionsResync`: the list that replaces lost events would then be ignored, and what the app holds would stay wrong.
+ */
+async function sessionSubscriberWarning(loaded: LoadedProject, functions: readonly FunctionManifest[]): Promise<string | null> {
+  const mod = await import("@freecorps/ember-auth");
+  // An older @freecorps/ember-auth has no session events (and refuses the option).
+  const fn = "authSessionEvents" in mod && typeof mod.authSessionEvents === "function" ? mod.authSessionEvents(loaded.authConfig as Parameters<typeof mod.authSessionEvents>[0])?.fn : undefined;
+  if (fn === undefined) return null;
+  const where = "ember/auth.config.ts: ember.replicate.events.session.fn";
+  const f = functions.find((x) => x.name === fn);
+  if (!f) throw new Error(`${where} is unknown function "${fn}"`);
+  if (f.type !== "mutation" || f.visibility !== "internal") throw new Error(`${where} is ${fn} (${f.visibility} ${f.type}): a subscriber is an internalMutation`);
+  if (f.args) {
+    const fields = f.args.fields;
+    const missing = SESSION_EVENT_FIELDS.filter((k) => !fields[k]);
+    const required = Object.entries(fields).filter(([k, x]) => !x.optional && x.default === undefined && k !== "kind" && k !== "userId").map(([k]) => k);
+    if (missing.length || required.length) throw new Error(`${where} is ${fn}, which must take authSessionEvent (from @freecorps/ember-server) as its args, but ${missing.length ? `it lacks ${missing.join(", ")}` : `it requires ${required.join(", ")}`}`);
+  }
+  const file = loaded.files.modules.find((m) => m.path === fn.slice(0, fn.lastIndexOf(":")))?.file;
+  if (file === undefined || readFileSync(file, "utf8").includes("sessionsResync")) return null;
+  return `${fn} gets the session events of ember/auth.config.ts, but its module never names "sessionsResync": that event carries all of a user's sessions in place of events a restore or a long gap lost. Replace what you hold of the user with event.sessions (contracts.md "Session events")`;
 }
 
 /**

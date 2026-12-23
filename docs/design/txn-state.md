@@ -299,12 +299,14 @@ list of what is accepted, and anything else refuses.
   - The parameter that gets the `ctx` names one of Convex's members (`{ runMutation: ... }`), and neither the value's own name (`{ db, touched? }`) nor any name (an index signature).
   - All else that it is given is safe. That is told by the value, never by its type: a type is a lower bound, and a `{ name: string }` may have a callback too, through a parameter, a return type, a type parameter,
     a subclass or a cast. Safe is:
-    - a primitive, by its type;
+    - a primitive, by its type. One with more on it is only that when the rest names no function: an id is, `string & { onHit: ... }` is not;
     - a literal, with safe values in it: an object without accessors, a list, one of two (`a ? {...} : {...}`), or a function that cannot tell a `ctx` from data;
     - a `const` of such a literal, or a function of the app of that kind, that nothing else touches. Each use of it reads a primitive of it (`LIMITS.rate`), calls it when it is a function, or gives it to the same
       package. An assignment to a member, `Object.assign`, `Object.defineProperty`, another name for it, a function of the app or another package that gets it, a list or a `return` refuse;
     - what Convex generates (`components.limiter`, `internal.books.lend`), and the `ctx`;
     - what the same package made (`new Limiter(...)`, what its calls answer), when nothing of the app is put on it.
+    What a call answers may also go anywhere when it is plain data, unless it may be an object that the app gave the package (`wrap(options)`): when an argument is or holds
+    a name of the app's that is no primitive, or when what it answers has the type of something that the package was given, by any call. The app may put a function on it later.
     Everything else refuses: a call, a `let` or a parameter that is no primitive, an instance of a class, an object of another package.
   - What the call is on is the package's own: its import, or what it made, in a `const`.
   - And that is so of every call of that package in the app, in any file. A function of the package that is used as a value (`hooks.forEach(onHit)`), an instance in an object, a field or a parameter, a class
@@ -313,7 +315,8 @@ list of what is accepted, and anything else refuses.
     `ctx`: it may read members by any other name, choose, calculate, and call the language's own methods and functions of the app that do no more. The value's name, a computed key, a list of members, `this`,
     `arguments`, putting anything outside itself, or a call that is not known, and it is not safe (`packages/cli/src/migrate/blind.ts`).
   - This refuses more than it must. The item says what converts it: each thing in place, or in a constant that nothing else uses.
-- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; a function of the app that one package was given and passes to another package; and a `ctx` that the app makes up from entries and casts
+- **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; a function of the app that one package was given and passes to another package; a value that comes from `any` or `unknown` and is typed as a text, a number or
+  an enum, but is an object when it runs; and a `ctx` that the app makes up from entries and casts
   (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
 
 Three things change, and the items say them. Every mutation has the slot, also one built without this builder. A value that nothing used is not flushed, where

@@ -11,7 +11,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-builders.test.ts": 259.1,
   "test/migrate-states-held.test.ts": 208,
   "test/migrate-auth-property.test.ts": 167.1,
-  "test/migrate-states-packages.test.ts": 155,
+  "test/migrate-states-packages.test.ts": 195,
   "test/migrate-touches.test.ts": 145.6,
   "test/migrate-states.test.ts": 132,
   "test/migrate-better-auth.test.ts": 127.5,

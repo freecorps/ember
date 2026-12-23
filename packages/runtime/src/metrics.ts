@@ -34,7 +34,7 @@
 // Outbox lineages (#396, `recordLineageEvent`): a point with `blob5 = "lineage"` per lineage epoch an Auth shard's outbox
 // mints at N Auth shards, not sampled (a mint costs app shards a reconcile of the users they hold from it: how often the
 // platform's generation moves without a restore is read here, `blob6 = "generation"`):
-//   blob1..9 = project, env, "auth", "outbox", "lineage", why ("first" | "rebuilt" | "generation" | "unreadable" |
+//   blob1..9 = project, env, "auth", "outbox" (profile sync) | "sessions", "lineage", why ("first" | "rebuilt" | "generation" | "unreadable" |
 //              "self-check" | "refused"), "", the Auth shard ("auth:<k>"), the epoch
 //   double1..12 = 0   double13 = the Auth shard's number
 //
@@ -314,7 +314,7 @@ export function recordQueueEvent(env: TelemetryEnv, e: QueueEvent): boolean {
  * #396: an Auth shard's outbox minted a lineage epoch (`auth-outbox.ts`): one point, never sampled (each one makes the
  * app shards it sends to reconcile the users they hold from it). Never throws.
  */
-export function recordLineageEvent(env: TelemetryEnv, e: { source: number; why: string; epoch: string }): boolean {
+export function recordLineageEvent(env: TelemetryEnv, e: { source: number; why: string; epoch: string; queue?: "sessions" }): boolean {
   try {
     const ds = dataset(env);
     const trace = env.EMBER_TRACE === "1";
@@ -325,7 +325,7 @@ export function recordLineageEvent(env: TelemetryEnv, e: { source: number; why: 
     if (!ds) return false;
     ds.writeDataPoint({
       indexes: [`${project}/${envName}`],
-      blobs: [project, envName, "auth", "outbox", "lineage", e.why, "", `auth:${e.source}`, e.epoch],
+      blobs: [project, envName, "auth", e.queue ?? "outbox", "lineage", e.why, "", `auth:${e.source}`, e.epoch],
       doubles: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, e.source],
     });
     return true;

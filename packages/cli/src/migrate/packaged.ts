@@ -36,10 +36,23 @@ const inner = (e: ts.Expression): ts.Expression => skipOuter(ts.isSpreadElement(
 const isConst = (d: ts.Node): d is ts.VariableDeclaration => ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && !!(d.parent.flags & ts.NodeFlags.Const);
 const isWritten = (n: ts.Node): boolean => writeOf(n as ts.Expression) !== undefined || ts.isDeleteExpression(n.parent);
 
+/**
+ * Whether a type names no function: `{ __tableName: "books" }`. (Not `any`, a type parameter or a method: `Object.assign("lend", { onHit: fn })` is a
+ * `string & { onHit: … }`, and an object when it runs.)
+ */
+function hasNoFunction(a: Analysis, t: ts.Type, depth = 0): boolean {
+  if (t.flags & (PRIMITIVE | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Void | ts.TypeFlags.Never)) return true;
+  if (depth > DEEP) return false;
+  if (t.isUnionOrIntersection()) return t.types.every((x) => hasNoFunction(a, x, depth + 1));
+  if (!(t.flags & ts.TypeFlags.Object) || t.getCallSignatures().length || t.getConstructSignatures().length) return false;
+  return [...t.getProperties().map((p) => a.checker.getTypeOfSymbol(p)), ...a.checker.getIndexInfosOfType(t).map((i) => i.type)].every((x) => hasNoFunction(a, x, depth + 1));
+}
+/** Whether a type is a primitive with a brand on it. */
+const isBranded = (a: Analysis, t: ts.IntersectionType): boolean => t.types.some((x) => isPrimitive(a, x)) && t.types.every((x) => isPrimitive(a, x) || hasNoFunction(a, x));
 /** Whether a value of the type is a text, a number, a `boolean`, `null` or `undefined`. (A branded id is: `string & { __tableName: "books" }`.) */
 function isPrimitive(a: Analysis, t: ts.Type): boolean {
   if (t.isUnion()) return t.types.every((x) => isPrimitive(a, x));
-  if (t.isIntersection()) return t.types.some((x) => isPrimitive(a, x));
+  if (t.isIntersection()) return isBranded(a, t);
   if (t.flags & ts.TypeFlags.TypeParameter) {
     const of = a.checker.getBaseConstraintOfType(t);
     return !!of && of !== t && isPrimitive(a, of);
@@ -54,7 +67,7 @@ function isDataType(a: Analysis, t: ts.Type, seen: ReadonlySet<ts.Type> = new Se
   const within = new Set(seen).add(t);
   const all = (xs: readonly ts.Type[]) => xs.every((x) => isDataType(a, x, within));
   if (t.isUnion()) return all(t.types);
-  if (t.isIntersection()) return t.types.some((x) => x.flags & PRIMITIVE) || all(t.types);
+  if (t.isIntersection()) return isBranded(a, t) || all(t.types);
   if (!(t.flags & ts.TypeFlags.Object)) return false;
   if (checker.isArrayType(t) || checker.isTupleType(t)) return all(checker.getTypeArguments(t as ts.TypeReference));
   const of = t.symbol?.declarations ?? [];
@@ -64,6 +77,20 @@ function isDataType(a: Analysis, t: ts.Type, seen: ReadonlySet<ts.Type> = new Se
   const members = [...t.getProperties().map((p) => checker.getTypeOfSymbol(p)), ...checker.getIndexInfosOfType(t).map((i) => i.type)];
   // (`{}`, and a mapped type of a parameter, are of anything.)
   return !!members.length && all(members);
+}
+
+/** The types of the objects in a value: its own, and those of its members and elements. */
+function objectsIn(a: Analysis, t: ts.Type, to: Set<ts.Type> = new Set(), depth = 0): Set<ts.Type> {
+  const { checker } = a;
+  if (depth > DEEP || to.has(t)) return to;
+  const into = (x: ts.Type) => void objectsIn(a, x, to, depth + 1);
+  if (t.isUnion()) t.types.forEach(into);
+  if (t.isUnion() || isPrimitive(a, t) || t.getCallSignatures().length) return to;
+  // (`T`: it may be any.)
+  to.add(t);
+  if (checker.isArrayType(t) || checker.isTupleType(t) || t.symbol?.name === "Promise") checker.getTypeArguments(t as ts.TypeReference).forEach(into);
+  else if (!t.symbol?.declarations?.some((d) => a.program.isSourceFileDefaultLibrary(d.getSourceFile()))) [...t.getProperties().map((p) => checker.getTypeOfSymbol(p)), ...checker.getIndexInfosOfType(t).map((i) => i.type)].forEach(into);
+  return to;
 }
 
 /** The path of a `ctx` that an expression stands for, also by the name of a `{ ctx }`. */
@@ -241,42 +268,125 @@ export class Packaged {
     let x = skipOuter(e);
     while (isMember(x) || isCallOrNew(x) || ts.isAwaitExpression(x)) x = skipOuter(x.expression);
     const d = this.a.declOf(x)!;
-    return isPackaged(this.a, d) || this.isKept(d, by, true);
+    return isPackaged(this.a, d) || this.isKept(d, by);
   }
 
   private readonly keeps = new Map<string, boolean>();
   /** Whether each use of a name of the app that has a value of a package is one that `goes` lets through. */
-  private isKept(d: ts.Declaration, by: string, isStrict: boolean): boolean {
-    const key = `${d.getSourceFile().fileName}:${d.pos}|${by}|${isStrict}`;
+  private isKept(d: ts.Declaration, by: string, from?: Call): boolean {
+    const at = (n: ts.Node) => `${n.getSourceFile().fileName}:${n.pos}:${n.end}`;
+    const key = `${at(d)}|${by}|${from ? at(from) : ""}`;
     const hit = this.keeps.get(key);
     if (hit !== undefined) return hit;
     this.keeps.set(key, true);
-    const out = !this.a.references.exposed(d) && this.a.references.of(d).every((r) => this.goes(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r, by, isStrict));
+    const out = !this.a.references.exposed(d) && this.a.references.of(d).every((r) => this.goes(ts.isPropertyAccessExpression(r.parent) && r.parent.name === r ? r.parent : r, by, from));
     this.keeps.set(key, out);
     return out;
   }
   /**
    * Whether a value of a package goes only where it can be seen: a method is called on it with what is safe, a primitive is read of it, it gets a
-   * `const` name, it is given to the package itself or to Convex (`app.use(limiter)`, `defineSchema({ ...tables })`). What a call answers, declared as
-   * plain data, may go anywhere, unless it is given back to the package (`isStrict`); nothing is ever put on it. Not so: a function of the package that is used as a value
+   * `const` name, it is given to the package itself or to Convex (`app.use(limiter)`, `defineSchema({ ...tables })`). What a call answers (`from`),
+   * declared as plain data, may go anywhere, unless it is given back to the package or may be an object that the app gave (`mayGiveBack`): nothing is
+   * ever put on it. Not so: a function of the package that is used as a value
    * (`hooks.forEach(onHit)`), an instance in an object, a field, a parameter or another package, and a class that is extended.
    */
-  private goes(e: ts.Node, by: string, isStrict: boolean): boolean {
+  private goes(e: ts.Node, by: string, from?: Call): boolean {
     const x = outerOf(e) as ts.Expression;
     const p = x.parent;
     if (isWritten(x)) return false;
-    if (isMember(p) && p.expression === x) return this.goes(p, by, isStrict);
-    if (isCallOrNew(p) && p.expression === x) return this.isFedSafe(p, by) && this.goes(p, by, false);
+    if (isMember(p) && p.expression === x) return this.goes(p, by, from);
+    if (isCallOrNew(p) && p.expression === x) return this.isFedSafe(p, by) && this.goes(p, by, p);
     if (ts.isExpressionStatement(p) || ts.isVoidExpression(p) || (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) || (ts.isIfStatement(p) && p.expression === x)) return true;
     if (this.isPrimitive(x)) return true;
-    if (ts.isAwaitExpression(p)) return this.goes(p, by, isStrict);
-    if (ts.isExportAssignment(p)) return ts.isIdentifier(x) || this.isKept(p, by, isStrict);
+    if (ts.isAwaitExpression(p)) return this.goes(p, by, from);
+    if (ts.isExportAssignment(p)) return ts.isIdentifier(x) || this.isKept(p, by, from);
     if (ts.isVariableDeclaration(p) && p.initializer === x) {
       const names = (n: ts.BindingName, d: ts.Declaration): ts.Declaration[] => (ts.isIdentifier(n) ? [d] : n.elements.flatMap((y) => (ts.isOmittedExpression(y) ? [] : names(y.name, y))));
-      return isConst(p) && names(p.name, p).every((d) => this.isKept(d, by, isStrict));
+      return isConst(p) && names(p.name, p).every((d) => this.isKept(d, by, from));
     }
-    if (!isStrict && isDataType(this.a, this.a.checker.getTypeAtLocation(x))) return true;
+    if (from && isDataType(this.a, this.a.checker.getTypeAtLocation(x)) && !this.mayGiveBack(from, by)) return true;
     return this.isHandedTo(x, by);
+  }
+  /**
+   * Whether what a call answers may be an object of the app, that the app may put a function on later: `wrap(o)`, `box({ inner: o }).value`. It is
+   * when an argument has one with a name, whatever the types say. What was given in place, or by another call (`new Box(o)`, then `held.get()`),
+   * has to be given back as what the package says that it answers: a type may only say that it is one.
+   */
+  private mayGiveBack(n: Call, by: string): boolean {
+    let out = this.gives.get(n);
+    if (out === undefined) {
+      out = !!n.arguments?.some((x) => this.hasNamed(x));
+      const answers = out ? [] : [...objectsIn(this.a, this.a.checker.getTypeAtLocation(n))];
+      out ||= answers.some((to) => [...this.givenTo(by)].some((of) => this.a.checker.isTypeAssignableTo(of, to)));
+      this.gives.set(n, out);
+    }
+    return out;
+  }
+  private readonly gives = new Map<Call, boolean>();
+  /** Whether an argument is, or has at any depth, a value that the app has another name for: neither a primitive nor the `ctx`. */
+  private hasNamed(e: ts.Expression, depth = 0): boolean {
+    const x = inner(e);
+    const to = (y: ts.Expression) => this.hasNamed(y, depth + 1);
+    if (depth > DEEP) return true;
+    if (ctxPathOf(this.a, x)?.length === 1 || (!ts.isSpreadElement(e) && this.isPrimitive(e))) return false;
+    if (isFnNode(x)) return this.hasCaptured(x);
+    if (ts.isObjectLiteralExpression(x)) return x.properties.some((p) => (ts.isSpreadAssignment(p) ? to(p.expression) : ts.isPropertyAssignment(p) ? to(p.initializer) : ts.isShorthandPropertyAssignment(p) ? to(p.name) : this.hasCaptured(p)));
+    if (ts.isArrayLiteralExpression(x)) return x.elements.some((y) => !ts.isOmittedExpression(y) && to(y));
+    if (ts.isConditionalExpression(x)) return to(x.whenTrue) || to(x.whenFalse);
+    return !this.isGenerated(x);
+  }
+  /** `components.limiter`, `internal.books.lend`. */
+  private isGenerated(e: ts.Expression): boolean {
+    let root = e;
+    while (isMember(root)) root = skipOuter(root.expression);
+    const d = ts.isIdentifier(root) ? this.a.declOf(root) : undefined;
+    return !!d && isGenerated(d);
+  }
+  /** Whether a function names something from outside it that is no primitive: it may answer that. */
+  private hasCaptured(fn: ts.Node): boolean {
+    let hit = false;
+    const visit = (n: ts.Node): void => {
+      if (hit || ts.isTypeNode(n)) return;
+      if (ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) && !(ts.isPropertyAssignment(n.parent) && n.parent.name === n)) {
+        const d = this.a.declOf(n);
+        hit = !!d && isOwn(d.getSourceFile()) && !(d.getSourceFile() === fn.getSourceFile() && fn.pos <= d.pos && d.end <= fn.end) && !this.isPrimitive(n);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(fn);
+    return hit;
+  }
+  private readonly given = new Map<string, Set<ts.Type>>();
+  /** The types of the objects that the app gives to a package, in any call of it. */
+  private givenTo(by: string): ReadonlySet<ts.Type> {
+    if (!this.given.size) {
+      this.given.set("", new Set());
+      const add = (e: ts.Expression, to: Set<ts.Type>, depth = 0): void => {
+        const x = inner(e);
+        if (depth > DEEP || ctxPathOf(this.a, x) || this.isGenerated(x)) return;
+        // (A callback gives what it answers.)
+        if (isFnNode(x)) return this.a.returnsOf(x).forEach((y) => y && add(y, to, depth + 1));
+        const type = this.a.checker.getTypeAtLocation(x);
+        if (ts.isObjectLiteralExpression(x)) {
+          to.add(type);
+          for (const p of x.properties) if (!ts.isMethodDeclaration(p) && !ts.isAccessor(p)) add(ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : p.expression, to, depth + 1);
+        } else if (ts.isArrayLiteralExpression(x)) {
+          to.add(type);
+          for (const y of x.elements) if (!ts.isOmittedExpression(y)) add(y, to, depth + 1);
+        } else objectsIn(this.a, type, to);
+      };
+      const visit = (n: ts.Node): void => {
+        const of = isCallOrNew(n) && n.arguments?.length ? this.packageCalled(n) : undefined;
+        if (of) {
+          const to = this.given.get(of) ?? new Set();
+          this.given.set(of, to);
+          for (const x of (n as Call).arguments!) add(x, to);
+        }
+        ts.forEachChild(n, visit);
+      };
+      this.a.eachFile(visit, (sf) => isOwn(sf) && !isGenerated(sf) && !isTest(this.a.program, sf));
+    }
+    return this.given.get(by) ?? this.given.get("")!;
   }
   /** (Convex's own functions run none in a mutation that is built here: a definition is no value of a package.) */
   private isHandedTo(n: ts.Node, by: string): boolean {
@@ -337,13 +447,13 @@ export class Packaged {
       }
       if (ts.isIdentifier(n) && (n.parent as ts.NamedDeclaration).name !== n && !(ts.isBindingElement(n.parent) && n.parent.propertyName === n)) {
         const d = this.a.declOf(n);
-        if (d && isPackaged(this.a, d) && !this.goes(n, packageOf(d), true)) out.add(packageOf(d));
+        if (d && isPackaged(this.a, d) && !this.goes(n, packageOf(d))) out.add(packageOf(d));
         // `import * as all from "./barrel"`
         else if (d && ts.isSourceFile(d) && !(ts.isPropertyAccessExpression(outerOf(n).parent) && (outerOf(n).parent as Member).expression === outerOf(n))) whole(checker.getSymbolAtLocation(d));
       } else if (ts.isPropertyAccessExpression(n) || ts.isShorthandPropertyAssignment(n)) {
         // `all.onHit`, `{ onHit }`
         const d = this.a.declOf(n.name);
-        if (d && isPackaged(this.a, d) && isTop(d) && !this.goes(ts.isPropertyAccessExpression(n) ? n : n.name, packageOf(d), true)) out.add(packageOf(d));
+        if (d && isPackaged(this.a, d) && isTop(d) && !this.goes(ts.isPropertyAccessExpression(n) ? n : n.name, packageOf(d))) out.add(packageOf(d));
       }
       // `components.limiter.hook = fn`, `Object.assign(internal, …)`
       if (ts.isIdentifier(n)) {
