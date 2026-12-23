@@ -293,7 +293,7 @@ them set: a shard with a live subscription to a `.replicated()` table, woken by 
 hourly tick. An alarm nobody needs any more fires once, and its turn arms from the tables. A stored time in the past is left alone:
 it is firing, or the platform holds its retry, and its turn arms for the due rows too (partial-writes.md §2). A boot that finds no
 stored alarm writes none, for due rows neither: it may be the alarm turn's own boot, whose retry it would replace (#505). The shard's first
-request arms them, or the end of the alarm turn. **The arms after the boot**
+request arms them, or the end of the alarm turn. The exception is a boot that migrated: it arms at once, from every table. **The arms after the boot**
 follow the same rule for as long as a live subscription's pull time is unknown (`replicated-snapshots.md` §6.1, #482).
 
 ## 4. The turn

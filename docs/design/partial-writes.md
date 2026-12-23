@@ -540,7 +540,8 @@ synced a row, set no alarm, was killed, and was retried 6 times.
    and ends. So jobs never cause more than two kills in a row (one without a marker, one with), far from the 7 that make the platform
    drop the alarm. One more, still without a marker, when an action that ran in the shard ended earlier in the first of these turns: the alarm set before
    it ran is durable by then and stands in for the platform's retry, so the next turn sees no sign. It is one however many actions ended, and
-   the platform's count starts again with that alarm.
+   the platform's count starts again with that alarm. An alarm turn whose own boot migrates arms at once too (§2), at the same price, once: 8 starts of
+   a killer in a group instead of 7, and still 8 when an action ended as well.
 2. **The marker named several jobs:** nobody is charged. Those still pending become suspects.
 3. **Suspects run alone,** each with its own marker. Halving is not used: it needs up to 6 more kills, each of which restarts the shard, while
    50 markers cost 50 short waits, once.
