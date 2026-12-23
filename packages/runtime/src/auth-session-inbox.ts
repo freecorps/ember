@@ -324,12 +324,15 @@ export function sessionAskFailed(sql: Sql, source: number, users: readonly strin
   for (const id of users) sql.exec(`UPDATE "_ember_auth_sev" SET "asked_at" = NULL, "next_at" = MIN("next_at", ?) WHERE "userId" = ? AND "source" = ? AND "asked_at" = ?`, at, id, source, askedAt);
 }
 
-/** What the subscriber is called with for `e`; null when there is nothing to tell it: the user is gone, and it knows. */
+/**
+ * What the subscriber is called with for `e`; null when there is nothing to tell it: the user is gone, and it knows, or never
+ * heard of them (`last` 0; so too once a tombstone is over, `stateOf`).
+ */
 export function sessionEvent(e: SessionEntry): SessionEvent | null {
   const a = e.args;
   if (a.kind === "userGone") return { kind: "userGone", userId: a.userId };
   if (a.kind !== "sessionsResync") return { kind: a.kind, userId: a.userId, session: a.session };
-  if (a.deleted) return e.state.goneAt === null ? { kind: "userGone", userId: a.userId } : null;
+  if (a.deleted) return e.state.goneAt === null && e.state.last !== 0 ? { kind: "userGone", userId: a.userId } : null;
   return { kind: "sessionsResync", userId: a.userId, sessions: a.sessions, reason: a.reason, ...(a.truncated ? { truncated: true } : {}) };
 }
 

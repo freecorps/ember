@@ -324,6 +324,8 @@ shards cannot register.
   - counts the file references again. They are statements of their own, and one too low has the GC delete a file a document names;
   - forgets how far the shard's copies of other shards' tables had got, and asks each source for a fresh one. A source that had given
     up on the stopped shard sends nothing until it is asked. In `global:main` it has every shard load the replicated tables again;
+  - asks every Auth object again for every user it sent here, their profile rows and their sessions (#235): the inboxes, and what they
+    applied, may be cut too;
   - sets a new epoch, so that no client resumes;
   - records who accepted and when, with the bookmark of the stopped shard, and closes the guard last.
 
