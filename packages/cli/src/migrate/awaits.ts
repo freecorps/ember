@@ -147,7 +147,8 @@ export class Awaits {
     const f = ts.isCallExpression(x) && this.isDirect(skipOuter(x.expression)) ? a.functionOf(x.expression) : undefined;
     return !!f && a.returnsOf(f).every((r) => !!r && to(r));
   }
-  private isOwn(e: ts.Expression): boolean {
+  /** Whether what an expression starts from is a `ctx` of Ember's own, or a part of one. */
+  isOwn(e: ts.Expression): boolean {
     const s = rootOf(this.a, e);
     return !!s && this.own.has(s);
   }

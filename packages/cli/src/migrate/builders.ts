@@ -86,7 +86,7 @@ const JOBS = new Set(["scheduler.runAfter", "scheduler.runAt", "scheduler.cancel
 /** Writes: in Ember each fires the triggers of its table (`Reader.write`). */
 const WRITES = new Set(["db.insert", "db.patch", "db.replace", "db.delete"]);
 /** What Convex gives a trigger besides what a builder added to `ctx`. */
-const TRIGGER_CTX = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation"]);
+export const TRIGGER_CTX: ReadonlySet<string> = new Set(["db", "auth", "storage", "scheduler", "runQuery", "runMutation"]);
 /** What Ember's identity has as Convex's does; the other claims are in its `claims`. */
 const IDENTITY = new Set(["subject", "issuer"]);
 /** Whether what is read of an identity is the same in Ember, once it is converted. */
@@ -463,12 +463,12 @@ const triggerFns = (a: Analysis, d: ts.VariableDeclaration): FnNode[] => a.trigg
  * The members of its `ctx` a trigger reads that Convex does not give it: a builder added them (`wrapDB({ ...ctx, viewer })`),
  * and in Ember they are not there. `ctx` itself: it goes where it is not followed.
  */
-export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<string>()): string[] {
+export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<string>(), has = TRIGGER_CTX): string[] {
   const key = `${fn.getSourceFile().fileName}:${fn.pos}:${at}`;
   const own = seen.size === 0;
   const p = paramsOf(fn)[at];
   // (What the trigger itself does with `innerDb` is `innerReads`'s.)
-  const given = (name: string) => TRIGGER_CTX.has(name) || (own && name === "innerDb");
+  const given = (name: string) => has.has(name) || (own && name === "innerDb");
   if (!p || seen.has(key)) return usesArguments(fn) ? ["ctx"] : [];
   seen.add(key);
   if (p.dotDotDotToken || p.initializer || usesArguments(fn)) return ["ctx"];
@@ -492,12 +492,33 @@ export function triggerReads(a: Analysis, fn: FnNode, at = 0, seen = new Set<str
       if (ts.isVariableDeclaration(up) && ts.isObjectBindingPattern(up.name)) return pattern(up.name);
       const i = ts.isCallExpression(up) ? up.arguments.indexOf(x as ts.Expression) : -1;
       const f = i >= 0 && !(up as ts.CallExpression).arguments.slice(0, i).some(ts.isSpreadElement) ? readFn(a, (up as ts.CallExpression).expression) : undefined;
-      out.push(...(f ? triggerReads(a, f, i, seen) : ["ctx"]));
+      out.push(...(f ? triggerReads(a, f, i, seen, has) : ["ctx"]));
     }
     ts.forEachChild(n, visit);
   };
   visit(fn);
   return [...new Set(out)];
+}
+
+const NOT_WHO = new Set([...TRIGGER_CTX].filter((x) => x !== "auth"));
+/** Whether a trigger may ask who is calling: it uses `ctx.auth`, or its `ctx` goes where it is not followed. */
+export const asksWho = (a: Analysis, fn: FnNode): boolean => triggerReads(a, fn, 0, new Set(), NOT_WHO).some((x) => x === "auth" || x === "ctx");
+/**
+ * Where a `Triggers` wraps a `ctx` whose `auth` may be the app's own: its triggers get that one in Convex, and in Ember the one of who
+ * calls. (`customCtx(triggers.wrapDB)`: the `ctx` is the builder's.)
+ */
+export function wrapsOther(a: Analysis, registry: ts.Symbol): string | undefined {
+  const isOwn = (e: ts.Expression): boolean => {
+    const o = skipOuter(e);
+    if (!ts.isObjectLiteralExpression(o)) return a.isOwnCtx(o);
+    return o.properties.every((p) => (ts.isSpreadAssignment(p) ? isOwn(p.expression) : !!p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && !["auth", "__proto__"].includes(p.name.text)));
+  };
+  for (const d of registry.declarations ?? []) for (const r of a.references.of(d)) {
+    const m = outer(r).parent;
+    const call = outer(m).parent;
+    if (ts.isPropertyAccessExpression(m) && ts.isCallExpression(call) && call.expression === outer(m) && a.isWrapDB(call) && !isOwn(call.arguments[0]!)) return `\`${norm(call, 60)}\`, ${a.where(call)}`;
+  }
+  return undefined;
 }
 
 const DB_READS = new Set(["get", "query", "normalizeId", "system"]);

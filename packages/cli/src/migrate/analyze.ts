@@ -916,6 +916,11 @@ export class Analysis {
     this.planTwins();
   }
 
+  /** Whether an expression is a whole `ctx` of Ember's own, on which nothing of the app's is put (own-ctx.ts). */
+  isOwnCtx(e: ts.Expression): boolean {
+    return this.ctxPath(e)?.length === 1 && this.awaits.isOwn(e);
+  }
+
   /** The functions of convex-helpers builders: of queries and mutations (as found), and of actions. */
   private readonly middlewares: Array<{ fn: FnNode; kind: Candidate["kind"]; name: string; at?: ts.Identifier }> = [];
   private readonly actionMiddlewares = new Set<FnNode>();
