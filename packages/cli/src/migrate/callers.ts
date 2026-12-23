@@ -234,8 +234,10 @@ export class Callers {
       if (bad) return lost(bad);
       // (A field that holds no function is only data: `this.engineId`.)
       for (const m of u.members) {
-        if (!isFnNode(m) && !(ts.isPropertyDeclaration(m) && m.initializer && isFnNode(skipOuter(m.initializer)))) continue;
-        const at = m.name && textOf(m.name) === undefined ? m : this.references.of(m).find((r) => !this.isCall(r));
+        const f = isFnNode(m) ? m : ts.isPropertyDeclaration(m) && m.initializer ? skipOuter(m.initializer) : undefined;
+        if (!f || !isFnNode(f)) continue;
+        // (`rows.filter(this.isActive)` in the class above it: another of its name goes there. That tells of a ctx it is given.)
+        const at = m.name && textOf(m.name) === undefined ? m : this.references.of(m).find((r) => !this.isCall(r) && (this.references.names(r, m) || this.takesCtx(f)));
         if (at) return lost(at);
       }
       return undefined;

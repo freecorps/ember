@@ -4,7 +4,7 @@
 // written and converted (migrate-app.ts): it answers and writes the same, or it is refused.
 import { seededRandom } from "@freecorps/ember-server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { answered, app, type App, type Call, HEAD, holes, REFUSED } from "./migrate-app.ts";
+import { answered, app, type App, type Call, compare, HEAD, holes, REFUSED } from "./migrate-app.ts";
 import { answers, migrateFiles } from "./migrate-oracle.ts";
 
 /** What the cases call. Each has its own copy of what it uses: one that has to stay async would keep the others async too. */
@@ -277,6 +277,42 @@ const CASES: Record<string, Record<string, Case>> = {
     "the same, only of its own": { converts: true, pre: `const same32 = (x: { n: number }) => x;\nconst BOX32 = { n: 0 };\nasync function bump32(ctx: QueryCtx) { const mine = same32({ n: 1 }); mine.n++; ${WAIT} return mine.n; }\nasync function was32(ctx: QueryCtx) { return Number(same32(BOX32).n); }`, body: `const [m, n] = await Promise.all([bump32(ctx), was32(ctx)]); if (m !== 2 || n !== 0) ${DENIED}` },
     "functions that call each other, asked from both ends": { pre: `type Link33 = { n: number; next?: Link33 };\nconst END33: Link33 = { n: 0 };\nfunction even33(x: Link33): Link33 { return x.next ? odd33(x.next) : x; }\nfunction odd33(x: Link33): Link33 { return x.next ? even33(x.next) : END33; }\nasync function read33(ctx: QueryCtx) { const mine: Link33 = { n: 1 }; even33(mine).n++; return mine.n; }\nasync function bump33(ctx: QueryCtx) { ${WAIT} const mine: Link33 = { n: 1 }; odd33(mine).n++; return mine.n; }\nasync function was33(ctx: QueryCtx) { return Number(END33.n); }`, body: `await read33(ctx); const was = END33.n; const [, n] = await Promise.all([bump33(ctx), was33(ctx)]); if (n === was) return "late";` },
   },
+  // (Each item starts, and goes on by turns with the others: what one sees of another is not what it sees once each is done.)
+  "the items of one list take turns too": {
+    "M2: a list that each asks and adds to": { body: `const seen: string[] = []; const oks = await Promise.all(["a", "a"].map(async (k) => { const dup = seen.includes(k); ${WAIT} seen.push(k); return dup; })); if (!oks.some(Boolean)) ${DENIED}` },
+    "M1: a flag that each sets, and clears after": { body: `let busy = false; const were = await Promise.all([1, 2].map(async () => { const was = busy; busy = true; ${WAIT} busy = false; return was; })); if (were.some(Boolean)) ${DENIED}` },
+    "H1: a member that each reads and writes": { body: `const box = { n: 0 }; await Promise.all([1, 2].map(async () => { const n = box.n; ${WAIT} box.n = n + 1; })); return String(box.n);` },
+    "H5: the same, in a function": { pre: `async function add5(ctx: QueryCtx, box: { n: number }) { const n = box.n; ${WAIT} box.n = n + 1; }`, body: "const box = { n: 0 }; await Promise.all([1, 2].map((_) => add5(ctx, box))); return String(box.n);" },
+    "M7: a count, and a row that it is written in after": { kind: "mutation", body: `let n = 0; await Promise.all(["a", "b"].map(async (k) => { n++; ${WAIT} await ctx.db.insert("audit", { by: \`\${k}:\${n}\` }); })); return n;` },
+    "M4: a callback by its name": { body: `const box = { n: 0 }; const add = async (_: number) => { const n = box.n; ${WAIT} box.n = n + 1; }; await Promise.all([1, 2].map(add)); return String(box.n);` },
+    "I3: a list that has a name": { body: `const box = { n: 0 }; const all = [1, 2].map(async () => { const n = box.n; ${WAIT} box.n = n + 1; }); await Promise.all(all); return String(box.n);` },
+    "two calls for each, of which one reads what that of the other changes": { pre: `async function look9(ctx: QueryCtx, box: { n: number }) { return box.n; }\nasync function add9(ctx: QueryCtx, box: { n: number }) { ${WAIT} box.n++; return 0; }`, body: "const box = { n: 0 }; const all = await Promise.all([1, 2].flatMap((_) => [look9(ctx, box), add9(ctx, box)])); return all.join();" },
+    "the item after it, by the list that a callback is given": { body: `const all = [{ n: 0 }, { n: 0 }]; const got = await Promise.all(all.map(async (x, i, xs) => { const next = xs[i - 1]?.n; ${WAIT} x.n = 1; return next ?? 0; })); return got.join();` },
+    "variables of its own": { converts: true, body: `const got = await Promise.all(["a", "b"].map(async (k) => { const mine: string[] = []; let n = 0; ${WAIT} mine.push(k); n++; return mine.length + n; })); if (got.join() !== "2,2") ${DENIED}` },
+    "a count, and a row that it is written in at once": { converts: true, kind: "mutation", body: 'let n = 0; await Promise.all(["a", "b"].map(async (k) => { n++; await ctx.db.insert("audit", { by: `${k}:${n}` }); })); return n;' },
+    "a flag that each sets, and none asks": { converts: true, body: `let any = false; await Promise.all([1, 2].map(async () => { ${WAIT} any = true; })); if (!any) ${DENIED}` },
+  },
+  // The table of them all is in test/migrate-touches.test.ts: these change what is answered.
+  "an effect that no call names": {
+    "a getter": { pre: `class Seq1 { n = 0; get next() { return ++this.n; } }\nconst seq1 = new Seq1();\nasync function look1(ctx: QueryCtx) { return seq1.n; }\nasync function act1(ctx: QueryCtx) { ${WAIT} return seq1.next; }`, body: 'const was = seq1.n; const [, n] = await Promise.all([act1(ctx), look1(ctx)]); if (n !== was) return "late";' },
+    "a getter, by a pattern": { pre: `class Seq2 { n = 0; get next2() { return ++this.n; } }\nconst seq2 = new Seq2();\nasync function look2(ctx: QueryCtx) { return seq2.n; }\nasync function act2(ctx: QueryCtx) { ${WAIT} const { next2 } = seq2; return next2; }`, body: 'const was = seq2.n; const [, n] = await Promise.all([act2(ctx), look2(ctx)]); if (n !== was) return "late";' },
+    "a setter that inserts a row": { kind: "mutation", pre: `class Seat3 { constructor(readonly ctx: MutationCtx) {} set by3(x: string) { void this.ctx.db.insert("audit", { by: x }); } }\nasync function look3(ctx: MutationCtx) { return (await ctx.db.query("audit").first()) !== null; }\nasync function act3(ctx: MutationCtx) { ${WAIT} ${WAIT} const seat = new Seat3(ctx); seat.by3 = "x"; }`, body: 'const [, is] = await Promise.all([act3(ctx), look3(ctx)]); if (is) return "admin";' },
+    "a default in the pattern of a parameter": { pre: `let at4 = 0;\nconst of4 = ({ at = ++at4 }: { at?: number }) => at;\nasync function look4(ctx: QueryCtx) { return at4; }\nasync function act4(ctx: QueryCtx) { ${WAIT} return of4({}); }`, body: 'const was = at4; const [, n] = await Promise.all([act4(ctx), look4(ctx)]); if (n !== was) return "late";' },
+    "an overridden method": { pre: `const log5 = { n: 0 };\nclass Quiet5 { note5() {} }\nclass Loud5 extends Quiet5 { override note5() { log5.n++; } }\nconst q5: Quiet5 = new Loud5();\nasync function look5(ctx: QueryCtx) { return log5.n; }\nasync function act5(ctx: QueryCtx) { ${WAIT} q5.note5(); }`, body: 'const was = log5.n; const [, n] = await Promise.all([act5(ctx), look5(ctx)]); if (n !== was) return "late";' },
+    "an overridden method that inserts a row": { kind: "mutation", pre: `class Quiet6 { constructor(readonly ctx: MutationCtx) {} note6() {} }\nclass Loud6 extends Quiet6 { override note6() { void this.ctx.db.insert("audit", { by: "x" }); } }\nconst tell6 = (q: Quiet6) => q.note6();\nasync function look6(ctx: MutationCtx) { return (await ctx.db.query("audit").first()) !== null; }\nasync function act6(ctx: MutationCtx) { ${WAIT} ${WAIT} tell6(new Loud6(ctx)); }`, body: 'const [, is] = await Promise.all([act6(ctx), look6(ctx)]); if (is) return "admin";' },
+    "another object of the same type": { pre: `const log7 = { n: 0 };\nconst quiet7 = { note7() {} };\nconst loud7 = { note7() { log7.n++; } };\nconst tell7 = (q: typeof quiet7) => q.note7();\nasync function look7(ctx: QueryCtx) { return log7.n; }\nasync function act7(ctx: QueryCtx) { ${WAIT} tell7(loud7); }`, body: 'const was = log7.n; const [, n] = await Promise.all([act7(ctx), look7(ctx)]); if (n !== was) return "late";' },
+    "a member that is set later": { pre: `const log8 = { n: 0 };\nconst hooks8 = { note8: () => {} };\nhooks8.note8 = () => { log8.n++; };\nasync function look8(ctx: QueryCtx) { return log8.n; }\nasync function act8(ctx: QueryCtx) { ${WAIT} hooks8.note8(); }`, body: 'const was = log8.n; const [, n] = await Promise.all([act8(ctx), look8(ctx)]); if (n !== was) return "late";' },
+    "`.call()`": { pre: `const box9 = { n: 0 };\nfunction bump9(this: { n: number }) { this.n++; }\nasync function see9(ctx: QueryCtx) { return box9.n; }\nasync function act9(ctx: QueryCtx) { ${WAIT} bump9.call(box9); }`, body: 'const was = box9.n; const [, n] = await Promise.all([act9(ctx), see9(ctx)]); if (n !== was) return "late";' },
+    "`Reflect.set`": { pre: `const box10 = { n: 0 };\nasync function look10(ctx: QueryCtx) { return box10.n; }\nasync function act10(ctx: QueryCtx) { ${WAIT} Reflect.set(box10, "n", box10.n + 1); }`, body: 'const was = box10.n; const [, n] = await Promise.all([act10(ctx), look10(ctx)]); if (n !== was) return "late";' },
+    "an iterator of its own": { pre: `const log11 = { n: 0 };\nconst steps11 = { *[Symbol.iterator]() { yield ++log11.n; } };\nasync function look11(ctx: QueryCtx) { return log11.n; }\nasync function act11(ctx: QueryCtx) { ${WAIT} return [...steps11]; }`, body: 'const was = log11.n; const [, n] = await Promise.all([act11(ctx), look11(ctx)]); if (n !== was) return "late";' },
+    "a `toJSON` of its own": { pre: `const log12 = { n: 0 };\nconst row12 = { toJSON() { return ++log12.n; } };\nasync function look12(ctx: QueryCtx) { return log12.n; }\nasync function act12(ctx: QueryCtx) { ${WAIT} return JSON.stringify({ row12 }); }`, body: 'const was = log12.n; const [, n] = await Promise.all([act12(ctx), look12(ctx)]); if (n !== was) return "late";' },
+    "a member that a loop sets": { pre: `const box13 = { n: 0 };\nasync function look13(ctx: QueryCtx) { return box13.n; }\nasync function act13(ctx: QueryCtx) { ${WAIT} for (box13.n of [box13.n + 1]) void 0; }`, body: 'const was = box13.n; const [, n] = await Promise.all([act13(ctx), look13(ctx)]); if (n !== was) return "late";' },
+    "a list that is filled by another name": { pre: `const box14 = { n: 0 };\nconst xs14: { n: number }[] = [];\nlet ys14: { n: number }[] = [];\nys14 = xs14;\nys14.push(box14);\nasync function look14(ctx: QueryCtx) { return box14.n; }\nasync function act14(ctx: QueryCtx) { ${WAIT} xs14[0]!.n++; }`, body: 'const was = box14.n; const [, n] = await Promise.all([act14(ctx), look14(ctx)]); if (n !== was) return "late";' },
+    "a function that calls itself with its arguments turned round": { pre: `const box15 = { n: 0 };\nfunction pick15(a: { n: number }, b: { n: number }, k: number): { n: number } { return k > 0 ? pick15(b, a, k - 1) : a; }\nasync function look15(ctx: QueryCtx) { return box15.n; }\nasync function act15(ctx: QueryCtx) { ${WAIT} pick15({ n: 0 }, box15, 1).n++; }`, body: 'const was = box15.n; const [, n] = await Promise.all([act15(ctx), look15(ctx)]); if (n !== was) return "late";' },
+    "an object that a package has": { pre: `async function look16(ctx: QueryCtx) { return tally.get(); }\nasync function act16(ctx: QueryCtx) { ${WAIT} tally.set(tally.get() + 1); }`, body: 'const was = tally.get(); const [, n] = await Promise.all([act16(ctx), look16(ctx)]); if (n !== was) return "late";' },
+    "a variable of a module that is taken whole": { pre: `async function look17(ctx: QueryCtx) { return state.count; }\nasync function act17(ctx: QueryCtx) { ${WAIT} state.bump(); }`, body: 'const was = state.count; const [, n] = await Promise.all([act17(ctx), look17(ctx)]); if (n !== was) return "late";' },
+    "the same calls, of what has no effect": { converts: true, pre: `class Money18 { constructor(readonly cents: number) {} plus18(x: Money18) { return new Money18(this.cents + x.cents); } }\nconst RATES18 = { a: 1, b: 2 } as const;\nasync function sum18(ctx: QueryCtx) { let all = new Money18(0); for (const doc of await ctx.db.query("docs").collect()) { const { body, ...rest } = doc; all = all.plus18(new Money18(RATES18.b * body.length + Object.keys(rest).length)); } return JSON.stringify({ n: all.cents }); }`, body: `const [a, b] = await Promise.all([sum18(ctx), sum18(ctx)]); if (a !== b) ${DENIED}` },
+  },
   "a list of calls": {
     "of a `Set`": { converts: true, body: `const docs = await Promise.all([...new Set([id, id])].map((x) => ctx.db.get(x))); if (docs.length !== 1 || !(await signedIn(ctx))) ${DENIED}` },
     "of `Array.from`, a part of it": { converts: true, body: `const docs = await Promise.all(Array.from(new Set([id, id])).slice(0, 50).map((x) => ctx.db.get(x))); if (docs.length !== 1 || !(await signedIn(ctx))) ${DENIED}` },
@@ -287,6 +323,8 @@ const CASES: Record<string, Record<string, Case>> = {
     "what a receiver gives that keeps it": { body: 'const mine: any[] = []; const own: any = { map: (f: () => unknown) => { mine.push(f()); return mine; } }; const got = await Promise.all(own.map(() => signedIn(ctx))); got.push(1); if (mine.length !== 1) return "shared";' },
   },
 };
+const STATE = { "state.ts": "export let count = 0;\nexport const bump = () => { count++; };\n" };
+const cased = (code: string) => `import { tally } from "tally";\nimport * as state from "./state";\n${head}${code}`;
 const head = HEAD.replace('import { secured } from', 'import { allows, open } from "rules"; import { keep, secured } from').replace('from "./_generated/server";\nimport { action', 'from "./_generated/server";\nimport type { Doc, Id } from "./_generated/dataModel";\nimport { action');
 const fnOf = (name: string, c: Case) => own(`${c.pre ? `${c.pre}\n` : ""}export const ${name} = ${c.kind ?? "query"}({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${c.body}\nreturn "secret"; } });\n`, Number(name.slice(1)) || 0);
 /** Whether the function converts, by what was written of it. */
@@ -296,7 +334,7 @@ describe("a Promise that is not awaited where it is made", () => {
   for (const [title, cases] of Object.entries(CASES))
     it(title, async () => {
       const names = Object.keys(cases);
-      const a = await app(`started-${title.replace(/\W+/g, "-")}`, `${head}${names.map((n, i) => fnOf(`f${i}`, cases[n]!)).join("")}`);
+      const a = await app(`started-${title.replace(/\W+/g, "-")}`, cased(names.map((n, i) => fnOf(`f${i}`, cases[n]!)).join("")), STATE);
       const out = await answered(a, names.map((n, i): Call => ({ fn: `f${i}`, kind: cases[n]!.kind ?? "query" })));
       const label = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).map(([f, x]) => [names[Number(f.slice(1))], x]));
       expect(label(holes(out))).toEqual({});
@@ -313,8 +351,8 @@ describe("a Promise that is not awaited where it is made", () => {
   it.each(Object.entries(CASES))("the codemod changes nothing when it runs again on what it wrote: %s", (_, cases) => {
     const left: string[] = [];
     for (const [n, c] of Object.entries(cases)) {
-      const first = migrateFiles({ "b.ts": `${head}${fnOf("f0", c)}` });
-      const again = migrateFiles({ "b.ts": first.outputs["b.ts"]! });
+      const first = migrateFiles({ "b.ts": cased(fnOf("f0", c)), ...STATE });
+      const again = migrateFiles({ "b.ts": first.outputs["b.ts"]!, ...STATE });
       if (Object.keys(again.outputs).length) left.push(n);
     }
     // (Where nothing waits in the same function, what was async cannot be told from what never was: docs/migrate-from-convex.md.)
@@ -505,18 +543,85 @@ it("calls that add to one `Set` convert, to review", async () => {
   expect(a.r.findings.filter((f) => f.code === "parallel-writes").map((f) => [f.severity, f.message])).toEqual([["review", expect.stringMatching(/^f0: `a\(\)` and `b\(\)` add to one `Set` \(b\.ts:\d+\)/)]]);
 });
 
+it("items that only add to one list convert, to review", async () => {
+  const body = (n: string) => `const out: string[] = []; await Promise.all([1, 2].map(async (k) => { const row = k === 1 ? await ctx.db.get(id) : null; ${n}out.push(row ? "found" : "none"); })); return out.length === 2 ? "secret" : "denied";`;
+  const code = (name: string, n = "") => `export const ${name} = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { ${body(n)} } });\n`;
+  const a = await app("started-pushes", `${head}${code("f0")}${code("f1", "if (out.length > 5) return; ")}`);
+  const out = await answered(a, [{ fn: "f0", kind: "query" }, { fn: "f1", kind: "query" }]);
+  expect(holes(out)).toEqual({});
+  expect(["f0", "f1"].map((f) => isAsync(a, f))).toEqual([false, true]);
+  expect(a.r.findings.filter((f) => f.code === "parallel-writes").map((f) => [f.severity, f.message])).toEqual([["review", expect.stringMatching(/^f0: each item of `\[1, 2\]\.map\(.*` adds to one list or `Set` \(b\.ts:\d+\)/)]]);
+});
+it("items that change an object they are given convert, to review where it may be in the list twice", async () => {
+  const code = (name: string, list: string) => `export const ${name} = query({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const all = ${list}; await Promise.all(all.map(async (x) => { const row = await ctx.db.get(id); x.body = row!.body.toUpperCase(); })); return all[0]!.body; } });\n`;
+  const a = await app("started-given", `${head}${code("f0", 'await ctx.db.query("docs").collect()')}${code("f1", '[{ body: "" }]')}`);
+  expect(holes(await answered(a, [{ fn: "f0", kind: "query" }, { fn: "f1", kind: "query" }]))).toEqual({});
+  expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+  expect(a.r.findings.filter((f) => f.code === "parallel-writes").map((f) => [f.severity, f.message])).toEqual([["review", expect.stringMatching(/^f1: each item of `all\.map\(.*` changes what it is given/)]]);
+});
+
+// Of several calls that fail, the first to do so is seen in Convex, and the first of the list once they are synchronous.
+describe("which error is seen", () => {
+  const PRE = `async function row(ctx: QueryCtx) { await ctx.db.query("docs").first(); await ctx.db.query("audit").first(); throw new Error("missing"); }
+async function guard(ctx: QueryCtx) { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); return true; }
+async function one(ctx: QueryCtx, k: number) { for (let i = 0; i < k; i++) await ctx.db.query("docs").first(); throw new Error(k === 1 ? "denied" : "missing"); }
+async function fine(ctx: QueryCtx) { return (await ctx.db.query("docs").collect()).length; }
+const told = (e: Error) => (e.message === "denied" ? "denied" : "public");
+`;
+  const IS = 'return (e as Error).message === "denied" ? "denied" : "public";';
+  const REVIEW: Record<string, string> = {
+    "K5: two calls": `try { await Promise.all([row(ctx), guard(ctx)]); } catch (e) { ${IS} }`,
+    "K4: two items of a list": `try { await Promise.all([3, 1].map((k) => one(ctx, k))); } catch (e) { ${IS} }`,
+    "an error that is handed on": "try { await Promise.all([row(ctx), guard(ctx)]); } catch (e) { throw new Error((e as Error).message); }",
+    "a `.catch()`": "return await Promise.all([row(ctx), guard(ctx)]).then(() => \"public\").catch((e) => told(e));",
+    "a `.catch()` of a function by its name": 'return await Promise.all([row(ctx), guard(ctx)]).then(() => "public").catch(told);',
+  };
+  const NOTHING: Record<string, string> = {
+    "no `catch`": "await Promise.all([row(ctx), guard(ctx)]);",
+    "a `catch` that does not look at it": 'try { await Promise.all([row(ctx), guard(ctx)]); } catch { return "failed"; }',
+    "the same, that has a name for it": 'try { await Promise.all([row(ctx), guard(ctx)]); } catch (e) { return "failed"; }',
+    "a `finally`": "try { await Promise.all([row(ctx), guard(ctx)]); } finally { void 0; }",
+    "one that may fail": `try { await Promise.all([guard(ctx), fine(ctx)]); } catch (e) { ${IS} }`,
+  };
+  it("converts, and names the two where a `catch` of the function looks at it", async () => {
+    const all = { ...REVIEW, ...NOTHING };
+    const names = Object.keys(all);
+    const a = await app("started-errors", `${head}${PRE}${names.map((n, i) => `export const f${i} = query({ args: { id: v.id("docs") }, handler: async (ctx) => { ${all[n]}\nreturn "secret"; } });\n`).join("")}`);
+    expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
+    const said = a.r.findings.filter((f) => f.code === "parallel-errors");
+    for (const [i, n] of names.entries()) expect(said.filter((f) => f.message.startsWith(`f${i}: `)).map((f) => f.severity), n).toEqual(n in REVIEW ? ["review"] : []);
+    expect(said[0]!.message).toMatch(/^f0: `row\(ctx\)` and `guard\(ctx\)` may both fail, and the error is looked at \(b\.ts:\d+\)/);
+    expect(said[1]!.message).toMatch(/^f1: two items of `\[3, 1\]\.map\(\(k\) => one\(ctx, k\)\)` may both fail/);
+    // What it is about: nobody gets the first error of the list, and got that of the check.
+    const out = await compare(a, [{ fn: "f0", kind: "query" }]);
+    expect([out.f0!.original[0], out.f0!.converted[0]]).toEqual([{ value: "denied" }, { value: "public" }]);
+  });
+  it("K6: under names, in a `try`, it stays as it is", async () => {
+    const a = await app("started-errors-names", `${head}${PRE}export const f0 = query({ args: { id: v.id("docs") }, handler: async (ctx) => { try { const a = row(ctx); const b = guard(ctx); await b; await a; } catch (e) { ${IS} } return "secret"; } });\n`);
+    expect(holes(await answered(a, [{ fn: "f0", kind: "query" }]))).toEqual({});
+    expect(isAsync(a, "f0")).toBe(true);
+  });
+});
+
 // The items of `ids.map(write)` go on by turns too, and each may see what the ones before it wrote. It converts, to review.
 describe("the same write for each of a list", () => {
-  const each = (name: string, body: string) => `export const ${name} = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { if (!(await ctx.auth.getUserIdentity())) return "denied"; await Promise.all([id].map(async (x) => { ${body} })); return "secret"; } });\n`;
+  const each = (name: string, body: string) => `export const ${name} = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { if (!(await ctx.auth.getUserIdentity())) return "denied"; ${/\bl\b/.test(body) ? "const lines = [{ by: id, _id: id, n: 1 }]; " : ""}await Promise.all(${/\bl\b/.test(body) ? "lines" : "[id]"}.map(async (${/\bl\b/.test(body) ? "l" : "x"}) => { ${body} })); return "secret"; } });\n`;
   const REVIEW = {
     upsert: 'const row = await ctx.db.query("audit").first(); if (!row) await ctx.db.insert("audit", { by: "x" });',
     "a get of another row": 'const one = await ctx.db.get(id); await ctx.db.patch(x, { body: `${one!.body}!` });',
+    "a row by a member, that two may have": "const doc = await ctx.db.get(l.by); await ctx.db.patch(l.by, { body: `${doc!.body}${l.n}` });",
+    "the same, in a function": "await touch(ctx, l.by);",
+    "a row by a member, only written": 'await ctx.db.query("audit").first(); await ctx.db.patch(l.by, { body: `${l.n}` });',
     "in a function": 'await put(ctx, "x");',
     "by a trigger": 'const n = (await ctx.db.query("audit").collect()).length; await ctx.db.patch(x, { body: String(n) });',
   };
   const PLAIN = {
     "of the row itself": "const doc = await ctx.db.get(x); await ctx.db.patch(x, { body: `${doc!.body}!` });",
     "of the row itself, in a function": "await touch(ctx, x);",
+    "of the row itself, by its own `_id`": "const doc = await ctx.db.get(l._id); await ctx.db.patch(l._id, { body: `${doc!.body}!` });",
+    "of the row itself, by the `_id` that it has": "const doc = await ctx.db.get(x); await ctx.db.patch(doc!._id, { body: `${doc!.body}!` });",
+    "of a row by a member, at once": "await ctx.db.patch(l.by, { body: `${l.n}` });",
+    "of a row that it made": 'await ctx.db.query("docs").first(); const made = await ctx.db.insert("audit", { by: "x" }); await ctx.db.patch(made, { by: "y" });',
     "of two tables": 'const doc = await ctx.db.query("docs").first(); await ctx.db.insert("audit", { by: doc!.body });',
     "that only writes": 'await ctx.db.insert("audit", { by: "x" });',
   };
@@ -532,6 +637,7 @@ async function touch(ctx: MutationCtx, key: Id<"docs">) { const doc = await ctx.
     expect(a.r.findings.filter((f) => f.severity === "manual")).toEqual([]);
     const said = a.r.findings.filter((f) => f.code === "parallel-writes");
     for (const [i, n] of names.entries()) expect(said.filter((f) => f.message.startsWith(`f${i}: `)).map((f) => f.severity), n).toEqual(n in REVIEW ? ["review"] : []);
+    expect(said.find((f) => f.message.startsWith(`f${names.indexOf("a row by a member, only written")}: `))!.message).toMatch(/`ctx\.db\.patch\(l\.by, .*` changes a row of `docs` for each item of `lines\.map\(.*`, by an id that two of them may have/);
     expect(said[0]!.message).toMatch(/reads `audit`, which `\[id\]\.map\(.*` also writes for each item: in Convex the items read before any of them wrote, and now each sees what the ones before it wrote/);
   });
   const triggers = `import { Triggers } from "convex-helpers/server/triggers";
