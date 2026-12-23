@@ -8,7 +8,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { setEmberConfig } from "../src/config.ts";
 import { CUT_TEST_FLAG, cutTest } from "../src/cut-test.ts";
 import type { Shard } from "../src/index.ts";
-import { accept, codeOf, cutAt, deploy, filled, forget, fresh, inside, mutate, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, VEC } from "./cut-turns.ts";
+import { accept, codeOf, cutAt, deploy, filled, forget, fresh, inside, later, mutate, past, rowsOf, stop, storeMark, type Inst, type Turn, turns, v1, VEC } from "./cut-turns.ts";
 import { shardStub } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -161,6 +161,45 @@ describe("a turn stopped at every one of its writes", () => {
       const without = await sweep(t, true);
       expect(without.torn.length, "without the guard, some cut leaves half a transaction").toBeGreaterThan(0);
       if (t.pair) expect(without.apart.length, "without the guard, some cut parts the writes that must agree").toBeGreaterThan(0);
+    }, 120_000);
+  }
+});
+
+describe("a turn stopped in its second group", () => {
+  const two: Record<string, Turn & { first: (dump: string) => boolean; second: (dump: string) => boolean }> = {
+    "of mutations": {
+      run: (i, _s, shard) => {
+        i.cfg = { ...i.cfg, groupCommit: { maxBatch: 2 } };
+        return Promise.all([1, 2, 3, 4].map((n) => mutate(i, shard, "t:add", { room: "a", n })));
+      },
+      first: (d) => ["text 1", "text 2"].every((b) => d.includes(`"${b}"`)),
+      second: (d) => ["text 3", "text 4"].some((b) => d.includes(`"${b}"`)),
+    },
+    "of scheduled mutations, which had read too much for one": {
+      setup: async (i, s, shard) => {
+        await mutate(i, shard, "t:put", { table: "sessions", doc: { at: null, note: "x".repeat(128 * 1024) } });
+        for (const n of [1, 2]) await i.enqueueJob(shard, { fn: "t:heavy", args: { n }, runAt: Date.now() + later } as never);
+        past(s);
+      },
+      run: (i) => i.alarm(),
+      // The document is there and its job is not due again.
+      first: (d) => d.includes(`"heavy 1"`) && rowsOf(d, "_jobs").filter((r) => r.includes("pending")).length <= 1,
+      second: (d) => d.includes(`"heavy 2"`),
+    },
+  };
+  for (const [name, t] of Object.entries(two)) {
+    it(`${name}: keeps the first`, async () => {
+      let cuts = 0;
+      for (let k = 0; ; k++) {
+        const c = await cutAt(t, k);
+        if (!c.cut) break;
+        await forget(c.shard);
+        if (!c.inside || !t.second(c.during)) continue;
+        cuts++;
+        expect(t.first(c.found), `stopped at write ${k}: the first group`).toBe(true);
+        expect(t.second(c.found), `stopped at write ${k}: the second group`).toBe(false);
+      }
+      expect(cuts).toBeGreaterThan(2);
     }, 120_000);
   }
 });

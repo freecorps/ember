@@ -194,11 +194,13 @@ const MIN_ACTION_LEASE_MS = 1000;
  * NEXT_JOB_AT_SQL: a column per state, null where there is none. No such job, no row read (`MIN` over a UNION reads one per state).
  */
 const NEXT_JOB_AT_SQL = `SELECT ${["pending", "dispatched", "claimed", "running"].map((st) => `(SELECT run_at FROM _jobs WHERE state = '${st}' ORDER BY run_at LIMIT 1) AS ${st}`).join(", ")}`;
-const nextDueJobsSql = (limit: string) =>
-  `SELECT * FROM (${["pending", "dispatched", "claimed"].map((st) => `SELECT * FROM (SELECT * FROM _jobs WHERE state = '${st}' AND run_at <= ?1 ORDER BY run_at, id LIMIT ${limit})`).join(" UNION ALL ")}) ORDER BY run_at, id LIMIT ${limit}`;
+const nextDueJobsSql = (limit: string, columns = "*") =>
+  `SELECT * FROM (${["pending", "dispatched", "claimed"].map((st) => `SELECT * FROM (SELECT ${columns} FROM _jobs WHERE state = '${st}' AND run_at <= ?1 ORDER BY run_at, id LIMIT ${limit})`).join(" UNION ALL ")}) ORDER BY run_at, id LIMIT ${limit}`;
 const NEXT_DUE_JOB_SQL = nextDueJobsSql("1");
 /** The next due jobs in order (binds: now, limit): a run of mutation jobs commits together, action jobs are sent together. */
 const NEXT_DUE_JOBS_SQL = nextDueJobsSql("?2");
+/** The same jobs, with the size of their arguments in place of the arguments (`Shard.dueRun`). */
+const NEXT_DUE_JOB_SIZES_SQL = nextDueJobsSql("?2", "id, run_at, state, kind, fn, job_id, octet_length(args) AS bytes");
 /** Thrown inside `runMutationJobs`' transaction to undo a batch and commit only its first `size` jobs. */
 class BatchCut extends Error {
   constructor(readonly size: number) {
@@ -489,6 +491,12 @@ const MAX_BATCH_BYTES = 256 * 1024;
  * +29% throughput and a lower ack p50 there (docs/spikes/remote/perf-remote.md §4).
  */
 const DEFAULT_MAX_BATCH = 500;
+/**
+ * A group of mutations or of scheduled ones starts no other once those that ran have read and written this many bytes
+ * together (docs/design/partial-writes.md §6). A group holds 2 to 4 times what is counted, in an isolate of 128 MB
+ * (scripts/bench-group-memory.ts), and one more commit is cheap at this size.
+ */
+const GROUP_BYTES = 8 * 1024 * 1024;
 /** Dormant subscriptions run per turn after a wake (see `Shard.dormant`). */
 
 export interface Attachment {
@@ -976,6 +984,9 @@ function revokeOf(k: string): RevokeMatch | null {
   }
 }
 
+/** What a call of a revoked identity is told. `revoked` (#217 b4): the client retries with a fresh token rather than a refresh that may predate the revocation. */
+const revokedError = () => ({ code: "unauthenticated", message: "access revoked: sign in again", revoked: true as const });
+
 const errInfo = (e: unknown, fallback: string): WireError => errorInfo(e, fallback);
 /** A shard registers with global:main's catalog again after this long (replicated.ts). */
 const CATALOG_REREGISTER_MS = 24 * HOUR;
@@ -1120,6 +1131,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   private pending: Pending[] = [];
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When `drainTimer` fires. */
+  private drainAt = 0;
   private lastArmed: number | null | undefined = undefined;
   /**
    * The alarm storage holds, null for none or one already spent (`alarm`): read once, at boot, then kept by every write of
@@ -4767,14 +4780,25 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.openCatalogGate();
       return;
     }
-    const max = this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH;
-    if (this.pending.length >= max) {
-      this.drain();
-      return;
-    }
-    if (!this.drainTimer) this.drainTimer = setTimeout(() => this.drain(), this.cfg.groupCommit?.windowMs ?? 0);
+    const full = this.pending.length >= (this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH);
+    this.drainIn(full ? 0 : (this.cfg.groupCommit?.windowMs ?? 0));
   }
 
+  /** The next group runs in a turn of its own, `ms` from now or when one is already due, whichever comes first. */
+  private drainIn(ms: number): void {
+    const at = Date.now() + ms;
+    if (this.drainTimer) {
+      if (at >= this.drainAt) return;
+      clearTimeout(this.drainTimer);
+    }
+    this.drainAt = at;
+    this.drainTimer = setTimeout(() => this.drain(), ms);
+  }
+
+  /**
+   * Commits one group. What is left waits for a turn of its own: the platform commits a turn's writes together, so a kill
+   * in a later group would take back the ones before it (docs/design/partial-writes.md §6).
+   */
   private drain(): void {
     if (this.drainTimer) clearTimeout(this.drainTimer);
     this.drainTimer = null;
@@ -4782,8 +4806,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.openCatalogGate();
       return;
     }
-    const max = this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH;
-    while (this.pending.length) this.commitBatch(this.pending.splice(0, max));
+    if (!this.pending.length) return;
+    try {
+      this.commitBatch(this.pending.splice(0, this.cfg.groupCommit?.maxBatch ?? DEFAULT_MAX_BATCH));
+    } finally {
+      if (this.pending.length) this.drainIn(0);
+    }
   }
 
   /**
@@ -4867,6 +4895,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return v;
   }
 
+  /** One group commit. Entries it had no room for (`GROUP_BYTES`) go back to the front of `pending`, in order. */
   private commitBatch(batch: Pending[]): void {
     this.warmAll();
     const outcomes: (MutationOutcome | undefined)[] = new Array(batch.length);
@@ -4874,7 +4903,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const encoded: (string | undefined)[] = new Array(batch.length);
     const toRun: number[] = [];
     const firstByKey = new Map<string, number>();
-    const followers: Array<[number, number]> = [];
+    let followers: Array<[number, number]> = [];
 
     for (let i = 0; i < batch.length; i++) {
       const d = batch[i]!.dedup;
@@ -4899,6 +4928,17 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     let changes: RowChange[] = [];
     /** Per executed item: rows (the batch's counters split evenly: one transaction) and result size. */
     let perItem: Array<{ rowsRead: number; rowsWritten: number; bytesOut?: () => number; error: { code: string } | null; usage?: Usage | undefined }> = [];
+    /** How many of `toRun` the engine ran, and the entries left for the next group (with their followers). */
+    let ran = toRun.length;
+    const left = new Set<number>();
+    const putBack = () => {
+      if (ran === toRun.length) return;
+      this.stats.batchSizes[this.stats.batchSizes.length - 1] = ran;
+      for (const i of toRun.splice(ran)) left.add(i);
+      for (const [i, first] of followers) if (left.has(first)) left.add(i);
+      followers = followers.filter(([i]) => !left.has(i));
+      this.pending.unshift(...batch.filter((_, i) => left.has(i)));
+    };
     if (toRun.length) {
       this.stats.batches++;
       this.stats.batchSizes.push(toRun.length);
@@ -4910,7 +4950,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.beforeArmInside();
         // One transaction for the items and the commit's rows, no savepoint unless an item fails (engine.ts).
         const res = this.committing(() => this.engine.commitMutationBatch(items, (results) => {
-          if (results.length !== items.length) throw new Error("engine returned a result count different from the batch size");
+          if (!results.length || results.length > items.length) throw new Error("engine returned more results than the batch has items, or none");
+          ran = results.length;
           // Nothing written by the batch's runs (private `ctx.sql` tables included): a successful item without changes,
           // jobs or files had no effect at all.
           const wroteRows = this.driver.rowsWritten !== w0;
@@ -4970,8 +5011,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           };
           if (this.recordCommit(all, jobs, cancelled, rest, inRing) !== v) throw new Error("commit version mismatch");
           return { v, all, volatile };
-        }));
+        }, { maxBytes: GROUP_BYTES }));
         this.insideEnded(true);
+        putBack();
         this.version = res.v;
         this.applyRing();
         for (const e of res.volatile) this.keepVolatile(e);
@@ -4982,13 +5024,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.insideEnded(false);
         this.ringPending = null;
         this.maintNew = false;
+        // What did not run did not fail either.
+        putBack();
         if (toRun.length > 1 && isCapError(e)) {
           // The replicated group's cap (or the migration's pause) refused the batch's commit: each item alone, so only the
           // one past the cap (the replicated writes, under the pause) fails, with its dedup followers (they share its
           // outcome, as in the batch); a dedup hit keeps the outcome it found.
-          const ran = new Set([...toRun, ...followers.map(([i]) => i)]);
+          const done = new Set([...toRun, ...followers.map(([i]) => i), ...left]);
           for (const i of toRun) this.commitBatch([batch[i]!, ...followers.filter(([, f]) => f === i).map(([j]) => batch[j]!)]);
-          for (let i = 0; i < batch.length; i++) if (!ran.has(i)) batch[i]!.resolve(outcomes[i] ?? { ok: false, error: { code: "internal", message: "no outcome" } }, undefined);
+          for (let i = 0; i < batch.length; i++) if (!done.has(i)) batch[i]!.resolve(outcomes[i] ?? { ok: false, error: { code: "internal", message: "no outcome" } }, undefined);
           return;
         }
         const err = errInfo(e, "internal");
@@ -5033,6 +5077,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A batch that failed whole rolled its arm back too: the first one after a wake arms all the same.
     if (this.lastArmed === undefined && toRun.length) this.armAlarm();
     for (let i = 0; i < batch.length; i++) {
+      if (left.has(i)) continue;
       const o = outcomes[i];
       batch[i]!.resolve(o ?? { ok: false, error: { code: "internal", message: "no outcome" } }, o ? encoded[i] : undefined);
     }
@@ -5510,27 +5555,35 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
-  /** The due jobs from the head of the queue, in order, while `same` holds (the head always does). */
+  /**
+   * The due jobs from the head of the queue, in order, while `same` holds (the head always does), until their arguments
+   * pass `GROUP_BYTES`. The arguments of the others are not read: SQLite would hold them all to sort them.
+   */
   private dueRun(now: number, limit: number, same: (job: Record<string, unknown>) => boolean): Array<Record<string, unknown>> {
-    const out: Array<Record<string, unknown>> = [];
-    for (const j of this.driver.exec(NEXT_DUE_JOBS_SQL, now, limit).rows) {
-      if (!same(j)) break;
-      out.push(j);
+    let n = 0;
+    let bytes = 0;
+    for (const j of this.driver.exec(NEXT_DUE_JOB_SIZES_SQL, now, limit).rows) {
+      if (!same(j) || bytes >= GROUP_BYTES) break;
+      bytes += j.bytes as number;
+      n++;
     }
-    return out;
+    return this.driver.exec(NEXT_DUE_JOBS_SQL, now, n).rows;
   }
 
   /**
    * Several due mutation jobs in one transaction (`runMutationBatch`: a failing one is undone alone), one change-log
-   * row and one publish, as a group commit of socket mutations. Each job succeeds or fails on its own.
+   * row and one publish, as a group commit of socket mutations. Each job succeeds or fails on its own. The jobs it has
+   * no room for (`GROUP_BYTES`) stay pending, and the next pass reads them again. Returns how many ran.
    */
-  private runMutationJobs(jobs: Array<Record<string, unknown>>): void {
+  private runMutationJobs(jobs: Array<Record<string, unknown>>): number {
     this.warmAll();
     let committed: { v: number; changes: RowChange[] } | null = null;
     const at = Date.now();
     let points: Parameters<Shard["emitAfterCommit"]>[1] = [];
     // #235: a job wrote Auth commands. Noted once the transaction committed: a rollback takes their tables away again.
     let cmds = false;
+    /** How many of the jobs ran. */
+    let ran = 0;
     try {
       committed = this.committing(() => this.driver.transaction(() => {
         const r0 = this.driver.rowsRead;
@@ -5543,7 +5596,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const results = this.engine.runMutationBatch(
           jobs.map((job) => ({ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM })),
           {
+            maxBytes: GROUP_BYTES,
             afterEach: (r, i) => {
+              ran = i + 1;
               const job = jobs[i]!;
               if (!r.ok) return this.failJob(job, r.error);
               // A later job of this batch cancelled (it must not run), or a job scheduled to run no later than one
@@ -5559,7 +5614,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             },
           },
         );
-        if (results.length !== jobs.length) throw new Error("engine returned a result count different from the batch size");
+        if (!results.length || results.length > jobs.length) throw new Error("engine returned more results than the batch has items, or none");
         const rr = share(this.driver.rowsRead - r0, results.length);
         const ww = share(this.driver.rowsWritten - w0, results.length);
         results.forEach((r, i) => points.push({ fn: jobs[i]!.fn as string, at, error: r.ok ? null : r.error, rowsRead: rr, rowsWritten: ww, usage: r.ok ? r.usage : undefined }));
@@ -5569,14 +5624,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } catch (e) {
       this.ringPending = null;
       points = [];
-      if (e instanceof BatchCut) return e.size > 1 ? this.runMutationJobs(jobs.slice(0, e.size)) : this.runMutationJob(jobs[0]!);
+      if (ran) jobs = jobs.slice(0, ran);
+      if (e instanceof BatchCut) return this.runFirstJobs(jobs, e.size);
       // The replicated cap: the batch's first half alone (halved again while it fails, down to the one job past the cap);
       // the rest stay pending and the next pass reads them again, with their current state and order, as after a
       // `BatchCut`. Draining n jobs costs O(n) job runs wherever the one past the cap is.
-      if (jobs.length > 1 && isCapError(e)) {
-        const half = Math.ceil(jobs.length / 2);
-        return half > 1 ? this.runMutationJobs(jobs.slice(0, half)) : this.runMutationJob(jobs[0]!);
-      }
+      if (jobs.length > 1 && isCapError(e)) return this.runFirstJobs(jobs, Math.ceil(jobs.length / 2));
       this.driver.transaction(() => {
         for (const job of jobs) isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"));
       });
@@ -5591,6 +5644,14 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.publish(committed.v, committed.changes);
       if (this.touchesExternal(committed.changes)) this.kickOutbox();
     }
+    return committed ? ran : jobs.length;
+  }
+
+  /** The first `n` of a group's jobs, again. */
+  private runFirstJobs(jobs: Array<Record<string, unknown>>, n: number): number {
+    if (n > 1) return this.runMutationJobs(jobs.slice(0, n));
+    this.runMutationJob(jobs[0]!);
+    return 1;
   }
 
   private runMutationJob(job: Record<string, unknown>): void {
@@ -6311,10 +6372,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
       let actionRoute: QueueRoute | undefined;
       const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
+      /** Mutation jobs committed in this turn of the event loop. */
+      let mutated = false;
       while (ran < MAX_JOBS_PER_ALARM) {
         const now = Date.now();
         const job = this.driver.exec(NEXT_DUE_JOB_SQL, now).rows[0];
         if (!job) break;
+        if (mutated) {
+          // As between two groups of `drain`: a kill in this one takes back nothing of the one before. What is due is
+          // read again after the wait.
+          mutated = false;
+          await new Promise((next) => setTimeout(next, 0));
+          continue;
+        }
         const room = MAX_JOBS_PER_ALARM - ran;
         if (job.kind === "action") {
           const route = this.cfg.dispatchAction ? undefined : routeActions();
@@ -6336,9 +6406,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             continue;
           }
           const batch = room > 1 ? this.dueRun(now, Math.min(MUTATION_JOB_GROUP, room), (j) => j.kind !== "action") : [job];
-          ran += batch.length;
-          if (batch.length > 1) this.runMutationJobs(batch);
-          else this.runMutationJob(job);
+          ran += this.runFirstJobs(batch, batch.length);
+          mutated = true;
         }
       }
       if (this.due.active) await this.dueTurn(gateFailed);
@@ -6957,11 +7026,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       case "mut": {
         const ctx: AuthCtx = { identity: att.identity };
         const mid = msg.mid;
+        const dedup = { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) };
+        const answer = (o: MutationOutcome) => this.send(ws, o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error });
         const denied = this.checkCallable(msg.fn, "mutation") ?? (await this.checkSensitive(msg.fn, att));
-        if (denied) {
-          this.send(ws, { t: "mres", mid, ok: false, error: denied });
-          return;
-        }
+        if (denied) return answer("revoked" in denied ? this.refusal(dedup) : { ok: false, error: denied });
         // A cut socket (catalog §5, BB1): its held mutations were removed, so nothing it sent after them may commit
         // before the client resends them, whatever the gate state now. No `mres`, nothing queued.
         if (this.cut.has(ws)) return;
@@ -6969,14 +7037,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           fn: msg.fn,
           args: msg.args,
           ctx,
-          dedup: { identity: identityKey(att.identity), clientId: att.clientId ?? "", mid: qidKey(mid) },
+          dedup,
           origin: { sid: att.sid, mid },
           ...(att.ack ? { acks: true as const } : {}),
           at: Date.now(),
           // The outcome was encoded once for the dedup ring: the frame is that JSON behind `t`/`mid` (same keys, same
-          // order as the object form below), not a second encoding of the value.
-          resolve: (o, json) =>
-            this.send(ws, json !== undefined ? mresFrame(mid, json) : o.ok ? { t: "mres", mid, ok: true, value: o.value, version: o.version } : { t: "mres", mid, ok: false, error: o.error }),
+          // order as `answer`'s object form), not a second encoding of the value.
+          resolve: (o, json) => (json !== undefined ? this.send(ws, mresFrame(mid, json)) : answer(o)),
         });
         return;
       }
@@ -7032,13 +7099,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * cannot be made (the hook threw: the session store out of reach) refuses the mutation as `auth_unavailable`, not as
    * an ended session (#424): nothing runs, and the client may send it again.
    */
-  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string } | null> {
+  private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | null> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return null;
     const hook = this.cfg.auth;
     if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive: send {t:"auth"} with a fresh token` };
     let fresh: Identity | null = null;
     try {
-      fresh = (await hook.verify(att.token, { sensitive: true, waitUntil: this.waitUntil })) ?? null;
+      const verified = (async () => hook.verify(att.token!, { sensitive: true, waitUntil: this.waitUntil }))();
+      const revoked = await this.revokedWhile(att.identity, verified);
+      if (revoked) return revoked;
+      fresh = (await verified) ?? null;
     } catch (e) {
       const message = messageOf(e);
       console.error(`ember: mutation ${fn} on ${this.shardName}: auth_unavailable: ${message}`);
@@ -7438,10 +7508,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   ): Promise<MutationOutcome> {
     this.setShardName(shard);
     const pulling = this.pullGate();
-    if (pulling) await pulling;
-    const denied = this.checkCallable(fn, "mutation", internal) ?? this.checkRevoked(identity);
-    if (denied) return { ok: false, error: denied };
+    const revoked = pulling ? await this.revokedWhile(identity, pulling) : null;
     const dedup = opts.dedupKey ? { dedup: { identity: identityKey(identity), clientId: "\u0000rpc", mid: opts.dedupKey, okOnly: true } } : {};
+    const refused = this.checkCallable(fn, "mutation", internal);
+    if (!refused && revoked) return this.refusal(dedup.dedup);
+    const denied = refused ?? this.checkRevoked(identity);
+    if (denied) return { ok: false, error: denied };
     return new Promise((resolve) => this.enqueue({ fn, args, ctx: callerCtx(identity, internal && opts.system === true), resolve, at: Date.now(), ...(opts.caller ? { caller: true } : {}), ...(opts.gate ? { gate: true as const } : {}), ...dedup }));
   }
 
@@ -7453,6 +7525,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * sockets and on HTTP calls, so a client cannot come back with the same unexpired JWT; a token whose `iat` is later
    * (a new sign-in) is not affected. `{ claim: "sid", value }` reaches one session; `{ subject }` every session of a
    * user. A claim the socket's attachment had to drop (over 16 KB) is not matched. Returns the sockets reached.
+   *
+   * No mutation this shard already holds under that identity commits once this returned, whatever `forMs` and the token's
+   * `iat` (`refuseWaiting`): those queued for a group commit, and calls whose identity is known and that wait to be queued.
+   * What waits behind a `hello` or `auth` still being verified has none yet.
    */
   async revokeSockets(shard: string, match: RevokeMatch, opts: { forMs?: number; close?: boolean } = {}): Promise<{ sockets: number }> {
     this.setShardName(shard);
@@ -7473,12 +7549,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.driver.exec("DELETE FROM _ember_revoked WHERE k = ?", revokeKey(match));
     }
     this.revocations = null;
+    this.refuseWaiting(match, opts.close === true);
     let reached = 0;
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.attachmentOf(ws) as Attachment | null;
       if (!att?.sid || !att.identity || !revokeMatches(match, att.identity)) continue;
       reached++;
       if (opts.close) {
+        // Its frames still waiting (behind a session check or a pull) queue nothing: they were never answered.
+        this.cut.add(ws);
         this.closeNow(ws, 4401, "ember: access revoked");
         this.dropSocket(att.sid);
         continue;
@@ -7493,6 +7572,52 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.send(ws, { t: "authExpired", revoked: true });
     }
     return { sockets: reached };
+  }
+
+  /** Calls whose identity is good and that wait for something before they are queued: `refuseWaiting` marks those it reaches. */
+  private readonly arriving = new Set<{ identity: Identity; revoked?: true }>();
+
+  /** Waits for `p`: the refusal when `identity` was revoked meanwhile, whether or not the revocation is remembered. */
+  private async revokedWhile(identity: Identity | null, p: Promise<unknown>): Promise<ReturnType<typeof revokedError> | null> {
+    if (!identity) return p.then(() => null);
+    const call: { identity: Identity; revoked?: true } = { identity };
+    this.arriving.add(call);
+    try {
+      await p;
+    } finally {
+      this.arriving.delete(call);
+    }
+    return call.revoked ? revokedError() : null;
+  }
+
+  /** A revoked identity's answer to a mutation: the outcome of one that had run already (sent again, its answer lost), else the refusal. */
+  private refusal(d: Pending["dedup"]): MutationOutcome {
+    const saved = d ? this.dedupLookup(d.identity, d.clientId, d.mid) : null;
+    return saved !== null ? (parse(saved) as MutationOutcome) : { ok: false, error: revokedError() };
+  }
+
+  /**
+   * The mutations waiting for a group commit that `match` reaches leave the queue and are answered now (`refusal`), before
+   * their sockets are told (or closed, `close`): the backlog runs over several turns, and their identity was checked when
+   * they were queued. The same mutation sent under another identity keeps its place.
+   */
+  private refuseWaiting(match: RevokeMatch, close: boolean): void {
+    for (const call of this.arriving) if (revokeMatches(match, call.identity)) call.revoked = true;
+    const refused = (p: Pending) => p.ctx.identity !== null && revokeMatches(match, p.ctx.identity);
+    const waiting = this.pending.filter(refused);
+    if (!waiting.length) return;
+    this.pending = this.pending.filter((p) => !refused(p));
+    for (const p of waiting) {
+      const ws = close && p.origin ? this.sockets.get(p.origin.sid) : undefined;
+      const now = ws && this.attachmentOf(ws).identity;
+      // The close would drop the answer with the frame still being compressed and all that waits behind it (`closeNow`),
+      // and the client would send the mutation again.
+      if (ws && now && revokeMatches(match, now) && this.zsending.delete(ws)) {
+        this.zclosed.add(ws);
+        this.outbox.delete(ws);
+      }
+      p.resolve(this.refusal(p.dedup));
+    }
   }
 
   /** Revocations still remembered (`revokeSockets`), cached until the next one. */
@@ -7534,8 +7659,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** The refusal for a revoked identity on an RPC call (HTTP and actions pass identities the Worker verified). */
   private checkRevoked(identity: Identity | null): { code: string; message: string; revoked?: true } | null {
-    // `revoked` (#217 b4): the client retries with a fresh token rather than a refresh that may predate the revocation.
-    return this.isRevoked(identity) ? { code: "unauthenticated", message: "access revoked: sign in again", revoked: true } : null;
+    return this.isRevoked(identity) ? revokedError() : null;
   }
 
   /** `id`: the job id, or null when its dedup key / id is already taken. */
