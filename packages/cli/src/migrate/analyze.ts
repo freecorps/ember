@@ -504,8 +504,8 @@ export class Analysis {
   handlerOf(call: ts.CallExpression): FnNode | undefined {
     const a = call.arguments[0];
     if (!a) return undefined;
-    const arg = skipOuter(a);
-    if (!ts.isObjectLiteralExpression(arg)) return this.functionOf(arg);
+    const arg = this.definitionOf(call);
+    if (!arg) return this.functionOf(a);
     for (const p of arg.properties) {
       if (propName(p) !== "handler") continue;
       if (ts.isMethodDeclaration(p)) return p;
@@ -518,6 +518,40 @@ export class Analysis {
       }
     }
     return undefined;
+  }
+
+  /** What a function is made from: the object written in the call that registers it, or in a `const` that nothing else uses. */
+  private definitionOf(call: ts.CallExpression): ts.ObjectLiteralExpression | undefined {
+    const arg = call.arguments[0] && skipOuter(call.arguments[0]);
+    if (!arg || !ts.isIdentifier(arg)) return arg && ts.isObjectLiteralExpression(arg) ? arg : undefined;
+    const init = this.constInit(arg);
+    const def = init && skipOuter(init);
+    if (!def || !ts.isObjectLiteralExpression(def)) return undefined;
+    const d = this.declOf(arg)!;
+    return !this.references.exposed(d) && this.references.of(d).every((r) => r === arg) ? def : undefined;
+  }
+  /** Known, and no Promise in any of its forms. */
+  private isPlainType(t: ts.Type): boolean {
+    if (t.isUnionOrIntersection()) return t.types.every((x) => this.isPlainType(x));
+    return !(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) && !t.getProperty("then");
+  }
+  /**
+   * Says that the handler of a query or a mutation was not found: `query(def)`, `handler: store.get("x")`. It stays as it is, and
+   * one that is asynchronous fails on every call. (Not of one whose type says that it answers no Promise.)
+   */
+  private unreadHandler(call: ts.CallExpression, kind: BuilderKind): void {
+    const arg = call.arguments[0];
+    if (!arg) return;
+    const def = this.definitionOf(call);
+    const p = def?.properties.find((x) => propName(x) === "handler");
+    const at = p && ts.isPropertyAssignment(p) ? p.initializer : p && ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
+    const type = this.checker.getTypeAtLocation(at ?? arg);
+    const member = at ? undefined : type.getProperty("handler");
+    const calls = (member ? this.checker.getTypeOfSymbolAtLocation(member, arg) : type).getCallSignatures();
+    if (calls.length && calls.every((s) => this.isPlainType(s.getReturnType()))) return;
+    const name = this.nameOf(call);
+    const what = at ? `its handler is \`${norm(at, 50)}\`` : `its definition is \`${norm(arg, 50)}\``;
+    this.find(call, "manual", "unread-handler", `${kind} ${name} was not converted: ${what}, and which function that is was not followed. Ember runs queries and mutations synchronously (PLAN D6), so an async one fails on every call with "returned a Promise". Write it in place, \`${norm(call.expression, 30)}({ args: { ... }, handler: (ctx, args) => { ... } })\`, or as a function of its own that \`handler\` names, and run the codemod again`);
   }
 
   // -------------------------------------------------------------------------------------------- ctx types
@@ -1017,7 +1051,7 @@ export class Analysis {
     const kind = this.builderKind(n.expression);
     if (kind) {
       const h = this.handlerOf(n);
-      if (!h) return;
+      if (!h) return void (kind !== "action" && !this.builderKind(n) && this.unreadHandler(n, kind));
       if (kind === "action") {
         this.actionHandlers.add(h);
         return;
