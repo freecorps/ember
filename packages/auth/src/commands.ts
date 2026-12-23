@@ -53,7 +53,7 @@ import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransac
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { checkActive, checkTeam, ownRows, owns, Permanent, READ_OPS, refusal, tenantFields, visible } from "./command-authority.ts";
 import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
-import { addressWhere, asStored, onlyOne } from "./command-members.ts";
+import { addressWhere, asStored, oneRow, onlyOne } from "./command-members.ts";
 import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
 import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
@@ -586,9 +586,9 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       await countSeats(db, teams);
       return { count: typeof count === "number" ? count : 0 };
     }
-    const row = where && (await db.findOne<{ id: string } & Record<string, unknown>>({ model: c.model, where }));
+    const row = where && (await oneRow<{ id: string } & Record<string, unknown>>(db, { model: c.model, where }, now()));
     if (!row || !(await owns(a, db, c.model, row))) throw new Permanent("NotFound", noRow(c));
-    // One row, by its id: a `where` that matches several names the one read here.
+    // One row, by its id: a `where` that matches several names the one read here (`oneRow`).
     const byId: Where[] = [{ field: "id", value: row.id }];
     if (c.op === "update") {
       const set = toDb(ctx.options, c.model, c.data);
@@ -790,11 +790,11 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     const where = [...own, ...asked];
     // `owns` says whose a row is where no column does, and `ownRows` then let through one row, or one team's: the first tells for all.
     if (q.op === "count" && a.as !== "org") return db.count({ model: q.model, where });
-    // Only the columns asked for, and those `owns` reads. The factory transforms a findMany's rows without knowing which
+    // Only the columns asked for, and those `owns` and `oneRow` read. The factory transforms a findMany's rows without knowing which
     // were read, so not where the app's own `transform.output` would get a value that was not.
-    const cols = q.select && [...new Set([...q.select, "id", ...(q.model === "teamMember" ? ["teamId"] : [])])];
+    const cols = q.select && [...new Set([...q.select, "id", ...(q.model === "teamMember" ? ["teamId"] : q.model === "invitation" ? ["status", "expiresAt"] : [])])];
     const select = cols && !Object.entries(fields).some(([f, x]) => x.transform?.output && !cols.includes(f)) ? { select: cols } : {};
-    const first = q.op === "findMany" ? null : await db.findOne<Record<string, unknown>>({ model: q.model, where, ...(q.op === "findOne" ? select : {}) });
+    const first = q.op === "findMany" ? null : await oneRow<Record<string, unknown>>(db, { model: q.model, where, ...(q.op === "findOne" ? select : {}) }, now());
     if (q.op === "findOne") return first && (await owns(a, db, q.model, first)) ? fits(q, [pick(publicRow(ctx.options, a, c, first), q.select)])[0] : none;
     if (q.op === "count") return first && (await owns(a, db, q.model, first)) ? db.count({ model: q.model, where }) : none;
     const rows = await db.findMany<Record<string, unknown>>({ model: q.model, where, limit: q.limit!, ...select, ...(q.offset ? { offset: q.offset } : {}), ...(q.sortBy ? { sortBy: q.sortBy } : {}) });

@@ -265,21 +265,65 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     const auth = N === 1 ? tenantOne : tenantFour;
     const post = (path: string, body: Data, cookie = "") => auth.fetch(new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) }), env as never) as Promise<Response>;
 
+    const signedUp = async (email: string) => {
+      const up = await post("/sign-up/email", { email, password: "password-1234", name: "Synthetic" });
+      expect(up.status, await up.clone().text()).toBe(200);
+      return { user: ((await up.json()) as { user: { id: string } }).user, cookie: up.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") };
+    };
+
+    it("an update or a delete by an address with closed and expired invitations takes the open one, which is then not accepted", async () => {
+      const email = `Tenant-${rnd()}@Example.Test`;
+      const lower = email.toLowerCase();
+      const { user, cookie } = await signedUp(email);
+      const accept = async (id: string) => (await post("/organization/accept-invitation", { invitationId: id }, cookie)).status;
+      const expire = (id: string) => on(at(X.id), `UPDATE "invitation" SET "expiresAt" = ? WHERE "id" = ?`, new Date(now() - 1_000).toISOString(), id);
+      const add = async (more?: Data) => { const { id, a } = await create("invitation", invite(lower, more)); applied(a); return id; };
+      // The older row, the open one's address as stored, and what the command names besides the address.
+      const histories: Array<[string, () => Promise<string>, () => Promise<{ id: string }>, Data]> = [
+        ["canceled, then open", () => add({ status: "canceled" }), async () => ({ id: await add() }), {}],
+        ["expired, then open", async () => { const id = await add(); await expire(id); return id; }, async () => ({ id: await add() }), {}],
+        ["expired, then open, named by its status", async () => { const id = await add(); await expire(id); return id; }, async () => ({ id: await add() }), { status: "pending" }],
+        ["canceled in lower case, then open with capitals", () => add({ status: "canceled" }), () => capitals(email), {}],
+      ];
+      for (const [name, older, newer, more] of histories) {
+        for (const op of ["update", "delete"] as const) {
+          const [old, { id }] = [await older(), await newer()];
+          const where = [...by("organizationId", X.id), ...by("email", email), ...Object.entries(more).flatMap(([f, x]) => by(f, x))];
+          applied(await to(at(X.id), X.from, "invitation", op, where, op === "update" ? { status: "canceled" } : {}));
+          expect([op === "update" ? (await rowOf("invitation", id))!.status : await rowOf("invitation", id), await accept(id)], `${op}: ${name}`).toEqual([op === "update" ? "canceled" : undefined, 400]);
+          expect(await rowOf("invitation", old), `${op}: ${name}`).toBeDefined();
+          applied(await to(at(X.id), X.from, "invitation", "deleteMany", [...by("organizationId", X.id), { field: "email", operator: "in", value: [email] }]));
+        }
+      }
+      // Two open ones from before: one command cancels one. Alone, a closed one is still found.
+      const [one, two] = [await capitals(email), await capitals(`Tenant-${rnd()}@Example.Test`)];
+      await on(at(X.id), `UPDATE "invitation" SET "email" = ? WHERE "id" = ?`, email, two.id);
+      const byAddress = [...by("organizationId", X.id), ...by("email", email)];
+      for (const id of [one.id, two.id, one.id]) applied(await to(at(X.id), X.from, "invitation", "update", byAddress, { status: "canceled" }), { id });
+      expect(await count("member", "userId", user.id)).toBe(0);
+    });
+
+    it("a deleteMany by a part of an address, or by what it is not, compares what it is given: no more rows than before", async () => {
+      const [kept, tag] = [await create("invitation", invite(`tenant-${rnd()}@example.test`)), `Part${rnd()}`];
+      const low = await create("invitation", invite(`${tag}@example.test`));
+      for (const { a } of [kept, low]) applied(a);
+      const many = (operator: string, value: unknown, id: string) => to(at(X.id), X.from, "invitation", "deleteMany", [...by("organizationId", X.id), ...by("id", id), { field: "email", operator, value }]);
+      for (const [operator, value] of [["starts_with", tag], ["contains", tag], ["ends_with", `${tag}@example.test`]] as const) applied(await many(operator, value, low.id), { count: 0 });
+      applied(await many("starts_with", tag.toLowerCase(), low.id), { count: 1 });
+      applied(await many("ne", String((await rowOf("invitation", kept.id))!.email).toUpperCase(), kept.id), { count: 1 });
+    });
+
     it("an invitation stored with capitals is canceled by that address, and then not accepted", async () => {
       const byAddress = (email: string) => [...by("organizationId", X.id), ...by("email", email)];
       const cancels: Array<(email: string) => Promise<AuthCommandOut>> = [
         (email) => to(at(X.id), X.from, "invitation", "deleteMany", byAddress(email)),
-        (email) => to(at(X.id), MAIN, "invitation", "delete", byAddress(email)),
         (email) => to(at(X.id), X.from, "invitation", "update", byAddress(email), { status: "canceled" }),
+        (email) => to(at(X.id), MAIN, "invitation", "delete", byAddress(email)),
       ];
       const { email } = await capitals();
       applied(await cancels[0]!(email), { count: 1 });
-      const up = await post("/sign-up/email", { email, password: "password-1234", name: "Synthetic" });
-      expect(up.status, await up.clone().text()).toBe(200);
-      const { user } = (await up.json()) as { user: { id: string } };
-      const cookie = up.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
-      // Better Auth's own accept, after each of them (the update last: its row stays, and an address names one row); then of
-      // an invitation that nobody canceled.
+      const { user, cookie } = await signedUp(email);
+      // Better Auth's own accept, after each of them; then of an invitation that nobody canceled.
       for (const cancel of [...cancels, undefined]) {
         const { id } = await capitals(email);
         if (cancel) applied(await cancel(email));

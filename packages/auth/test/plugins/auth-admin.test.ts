@@ -214,9 +214,13 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
         const of = (operator: string, value: unknown) => [...by("organizationId", t.id), { field: "email", operator, value }] as never;
         const mine = admin(t.from).invitation;
         expect([(await mine.findOne(of("eq", email)))?.id, await mine.count(of("in", [email, "nobody@example.test"]))]).toEqual([id, 1]);
-        for (const [operator, value] of [["starts_with", email.slice(0, 8)], ["contains", "@Example"], ["ends_with", "Example.Test"]] as const) expect(ids(await mine.findMany(of(operator, value)))).toContain(id);
-        for (const [operator, value] of [["ne", email], ["not_in", [email]]] as const) expect(ids(await mine.findMany(of(operator, value)))).not.toContain(id);
       }
+      const mine = admin(Y.from).invitation;
+      // One row by an address: the open one, though a closed one was there first.
+      await on(at(Y.id), `UPDATE "invitation" SET "status" = 'canceled' WHERE "id" = ?`, y);
+      expect((await mine.findOne([...by("organizationId", Y.id), ...by("email", email)]))?.id).toBe(y);
+      const reopened = await make(Y);
+      expect(await mine.findOne([...by("organizationId", Y.id), ...by("email", email)], { select: ["id"] })).toEqual({ id: reopened });
     });
 
     it("what fails on every try is a ValidationError, not Unavailable: a statement SQLite refuses, an answer past 8 MiB", async () => {

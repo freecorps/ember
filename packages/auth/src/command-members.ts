@@ -28,17 +28,28 @@ const open = (r: Row, now: number) => (r.status ?? "pending") === "pending" && n
 export const asStored = (model: string, row: Row): Row => (model === "invitation" && typeof row.email === "string" ? { ...row, email: row.email.toLowerCase() } : row);
 
 /**
- * A command's or a read's clause on an invitation's address, for rows in lower case and rows with the capitals it names.
- * `lower` checks a value and answers it in lower case. A list and not a match without case, because at N > 1 the router
- * answers a read by the address alone from an exact clause only.
+ * A command's or a read's clause on an invitation's address. An exact one (`eq`, `in`) finds the rows in lower case and
+ * the rows with the capitals it names; `lower` checks a value and answers it in lower case. Any other operator is as given:
+ * a `deleteMany` by a part of an address never takes more rows for it. A list and not a match without case, because at
+ * N > 1 the router answers a read by the address alone from an exact clause only.
  */
 export function addressWhere(c: Where, lower: (x: unknown) => unknown): Where {
-  const op = c.operator ?? "eq";
-  if (op === "contains" || op === "starts_with" || op === "ends_with") return { ...c, value: lower(c.value) as string, mode: "insensitive" };
-  if (op !== "eq" && op !== "in" && op !== "ne" && op !== "not_in") return { ...c, value: lower(c.value) as string };
-  const all = [...new Set((Array.isArray(c.value) ? (c.value as unknown[]) : [c.value]).flatMap((x) => [x, lower(x)]))];
-  if (all.length === 1 && !Array.isArray(c.value)) return { ...c, value: all[0] as string };
-  return { ...c, operator: op === "eq" || op === "in" ? "in" : "not_in", value: all as string[] };
+  const given = Array.isArray(c.value) ? (c.value as unknown[]) : [c.value];
+  const lowered = given.map(lower);
+  if ((c.operator ?? "eq") !== "eq" && c.operator !== "in") return c;
+  const all = [...new Set([...given, ...lowered])] as string[];
+  return all.length === 1 && !Array.isArray(c.value) ? { ...c, value: all[0]! } : { ...c, operator: "in", value: all };
+}
+
+/**
+ * The one row an `update`, a `delete` or a `findOne` takes: the first that matches, but of invitations the open one, when
+ * there is one. An address may have closed and expired ones beside it (an expired one keeps the status `pending`), and a
+ * cancel that took one of those would leave the open one to be accepted.
+ */
+export async function oneRow<T extends Row>(db: Db, q: { model: string; where: Where[]; select?: string[] }, now: number): Promise<T | null> {
+  const first = await db.findOne<T>(q);
+  if (!first || q.model !== "invitation" || open(first, now)) return first;
+  return (await db.findMany<T>({ ...q, limit: ALL_ROWS })).find((r) => open(r, now)) ?? first;
 }
 
 /**
