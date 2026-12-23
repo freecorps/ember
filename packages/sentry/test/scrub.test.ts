@@ -261,4 +261,23 @@ describe("E2EE scrubbing at ingest", () => {
     // says what the value is.
     expect(scrubE2ee({ extra: { "%5Fe2ee": { body: "SECRET" } } })).toEqual({ extra: { "%5Fe2ee": "[e2ee]" } });
   });
+
+  it("routable tokens (ctx.tokens): in URLs, text and names, encoded or cut short; a name that only looks like one stays", () => {
+    // The shape of a real one: 70 bytes at least, as base64url.
+    const token = `et1_${"AbC-_9".repeat(16).slice(0, 94)}`;
+    const event = {
+      request: { url: `https://app.test/join?token=${token}&lang=pt`, query_string: [["token", token]], headers: { referer: `https://app.test/s/${token}` } },
+      message: `GET /join?next=${encodeURIComponent(`/s?t=${token}`)} failed`,
+      extra: { json: JSON.stringify(JSON.stringify({ token })), cut: `url: https://app.test/s/${token.slice(0, 80)}`, underscore: `t=${token.replace("et1_", "et1%5F")}`, [token]: 1 },
+      transaction: "/s/:token",
+    };
+    const out = scrubE2ee(event);
+    expect(JSON.stringify(out)).not.toContain(token.slice(4, 20));
+    expect(out.request.url).toBe("https://app.test/join?token=et1_[Filtered]&lang=pt");
+    expect(out.request.query_string).toEqual([["token", "et1_[Filtered]"]]);
+    expect(out.message).toContain("et1_[Filtered]");
+    expect(out.transaction).toBe("/s/:token");
+    const plain = { message: "asset1_url is missing; see et1_short and planet1_name" };
+    expect(scrubE2ee(plain)).toEqual(plain);
+  });
 });

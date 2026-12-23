@@ -1,7 +1,7 @@
 # Routing: routable tokens and global indexes (#248)
 
 > **Status:** revision 3 (2026-12-23), after the independent security review and its recheck (PR #576 lists each finding
-> with its answer). §2 (tokens) is slice 1a, in review. §3 (global indexes) is not implemented. Numbers marked *expected*
+> with its answer). §2 (tokens) is slices 1a and 1b, in review. §3 (global indexes) is not implemented. Numbers marked *expected*
 > are derived from the storage layout and are measured by the slice that §6 names.
 
 **Goal.** An HTTP request with no session has to find the tenant's shard. In a single-database app one table answers,
@@ -146,7 +146,7 @@ in the URL's fragment, from which the page sends it in a `POST`.
 - **`--prune-old-generations --yes`** (with `--tokens`) deletes every generation below the previous one, and says that
   links signed by them stop working, `"never"` ones included. Same flag and meaning as with `--auth-secret`.
 - **`--tokens --emergency --yes`**, for a leaked key: a new generation, and every other deleted. Every link already
-  sent stops working. Rarely needed, because of T1: with the key alone an attacker can make a request reach a shard,
+  sent stops working. It needs neither the admin token nor an answer from the deployment. Rarely needed, because of T1: with the key alone an attacker can make a request reach a shard,
   where no row has that hash.
 - **During a rotation** a Worker isolate still on the older version can see a token of the newer one for some seconds and
   answers `invalid`. File URLs have the same window today. It is counted apart (`generation ahead`), so it can be seen.
@@ -571,7 +571,7 @@ The Cloudflare run gets its plan, cost and pass criteria approved first, as ever
 | Criterion | Shown by |
 |---|---|
 | A forged, expired or rotated-out token is refused in the Worker without a Durable Object request | 1a, counting stubs; also wrong purpose, wrong `bind`, wrong kind, each byte flipped, and every shorter length |
-| The 6 app-minted patterns route by the token alone; the 3 provider patterns through the directory | 1b and 2d, one test per pattern |
+| The 6 app-minted patterns route by the token alone; the 3 provider patterns through the directory | 1b (`packages/testing/test/token-patterns.test.ts`; the invitation over the real Auth object in `examples/files-auth-jobs`) and 2d, one test per pattern |
 | An entry appears after an insert, moves on an update, disappears on a delete; crash and resync tests match `.replicated()` | §4, §5 |
 | One directory write per indexed write, measured | 2b (§3.10) |
 

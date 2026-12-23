@@ -323,3 +323,73 @@ describe("organizations in the org shard", () => {
     client.close();
   });
 });
+
+describe("invitation links (ctx.tokens, ember/invites.ts)", () => {
+  /** What the page does: a POST with the token of the link's fragment, and no word about the organization. */
+  const post = async (path: "look" | "accept", token: string, user?: { jwt(): Promise<string> }) => {
+    const res = await selfFetch(`${BASE}/invites/${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(user ? { authorization: `Bearer ${await user.jwt()}` } : {}) },
+      body: JSON.stringify({ token }),
+    });
+    const json = (await res.json()) as { error?: { code: string } } & Record<string, unknown>;
+    return { status: res.status, ...(json.error ? { code: json.error.code } : { value: json }) };
+  };
+  const as = async <T>(user: { jwt(): Promise<string> }, f: (c: ReturnType<typeof testClient>) => Promise<T>): Promise<T> => {
+    const client = testClient({ auth: () => user.jwt() });
+    return f(client).finally(() => client.close());
+  };
+  const link = (user: { jwt(): Promise<string> }, org: string) => as(user, (c) => c.mutation(api.invites.create, { org }));
+  const memberIds = async (org: string, user: { jwt(): Promise<string> }) => (await overview(org, user))?.members.map((m) => m.userId).sort();
+  const GONE = { status: 410, code: "InviteGone" };
+
+  it("the token alone finds the organization; looking uses nothing up; one person joins, once", async () => {
+    const [ana, bob, eva] = [await signUp("Ana"), await signUp("Bob"), await signUp("Eva")];
+    const org = await createOrg(ana, "Linked");
+    const other = await createOrg(eva, "Other");
+    await settle();
+    const { token } = await link(ana, org.id);
+    // Of the organization, the token shows nothing; the table keeps only its hash.
+    expect(token).not.toContain(org.id);
+    expect(JSON.stringify(await rows(org.id, "inviteLinks"))).not.toContain(token);
+
+    for (const user of [undefined, bob]) expect(await post("look", token, user)).toEqual({ status: 200, value: { org: org.id, name: "Linked" } });
+    expect(await post("accept", token)).toMatchObject({ status: 401 });
+    // Two people at once: one joins.
+    const both = await Promise.all([post("accept", token, bob), post("accept", token, eva)]);
+    expect(both.map((r) => r.status).sort()).toEqual([200, 410]);
+    const [joined, refused] = both[0]!.status === 200 ? [bob, eva] : [eva, bob];
+    await settle();
+    await expect.poll(() => memberIds(org.id, ana), { timeout: 5000 }).toEqual([ana.id, joined.id].sort());
+    expect(await memberIds(other.id, eva)).toEqual([eva.id]);
+
+    // Whoever joined and lost the answer asks again, and gets the same one. For anybody else the link is gone.
+    expect(await post("accept", token, joined)).toEqual({ status: 200, value: { org: org.id } });
+    expect([await post("accept", token, refused), await post("look", token)]).toEqual([GONE, GONE]);
+    await settle();
+    expect(await memberIds(org.id, ana)).toHaveLength(2);
+  });
+
+  it("only an owner or an admin makes one; a revoked, expired or made-up one is gone; a member uses none up", async () => {
+    const [ana, bob, eva] = [await signUp("Ana"), await signUp("Bob"), await signUp("Eva")];
+    const org = await createOrg(ana, "Strict");
+    await join(ana, org.id, bob);
+    await settle();
+    await expect(link(bob, org.id)).rejects.toThrow(/Only an owner or an admin/);
+    await expect(link(eva, org.id)).rejects.toThrow(/Only an owner or an admin/);
+
+    const [revoked, late, good, second] = [await link(ana, org.id), await link(ana, org.id), await link(ana, org.id), await link(ana, org.id)];
+    await expect(as(bob, (c) => c.mutation(api.invites.revoke, { org: org.id, id: revoked.id }))).rejects.toThrow(/Only an owner or an admin/);
+    await as(ana, (c) => c.mutation(api.invites.revoke, { org: org.id, id: revoked.id }));
+    await runInDurableObject(shard(org.id), (_i, state) => void state.storage.sql.exec(`UPDATE inviteLinks SET expiresAt = ? WHERE _id = ?`, Date.now() - 1, late.id));
+    for (const token of [revoked.token, late.token, `${good.token.slice(0, -1)}${good.token.endsWith("A") ? "B" : "A"}`, "", "et1_x"]) expect(await post("accept", token, eva), token).toEqual(GONE);
+
+    expect(await post("accept", good.token, bob)).toEqual({ status: 200, value: { org: org.id } });
+    // Still good for Eva. With a second link before the member row is here, she is not added twice.
+    expect(await post("accept", good.token, eva)).toEqual({ status: 200, value: { org: org.id } });
+    expect(await post("accept", second.token, eva)).toEqual({ status: 200, value: { org: org.id } });
+    await settle();
+    await expect.poll(() => memberIds(org.id, ana), { timeout: 5000 }).toEqual([ana.id, bob.id, eva.id].sort());
+    expect((await post("look", second.token)).status).toBe(200);
+  });
+});

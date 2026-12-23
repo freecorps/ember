@@ -1,0 +1,225 @@
+// The key of `ctx.tokens` (#248, docs/design/routing.md §2.4): `ember deploy` generates it once, `ember keys rotate --tokens`
+// rotates it, and no failure leaves a deployment without a key or deletes one that nobody asked to delete.
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { projectFrom, validateConfig } from "../src/config.ts";
+import { CloudflareApiError } from "../src/deploy/cf.ts";
+import { deploy, type DeployOptions } from "../src/deploy/index.ts";
+import { rotateKeys, type RotateOptions } from "../src/keys.ts";
+import { main } from "../src/main.ts";
+import { tokenGenerations } from "../src/token-keys.ts";
+import { fakeAccount } from "./fake-account.ts";
+import { cleanup, sampleProject, TMP } from "./helpers.ts";
+
+const S = "EMBER_TOKEN_SECRET";
+const refusal = (status: number) => new CloudflareApiError("the API", status, [{ code: 1, message: "no" }]);
+
+/** A Worker's secrets behind the API. `fail`: what a write or a delete of a name throws (`landed`: after doing it). */
+function account(names: string[], fail: Record<string, { status?: number; landed?: boolean }> = {}) {
+  const secrets = new Map(names.map((n) => [n, `old ${n}`]));
+  const writes: string[] = [];
+  const client = {
+    call: async (method: string, path: string, body?: { name: string; text: string }) => {
+      if (method === "GET") return [...secrets.keys()].map((name) => ({ name, type: "secret_text" }));
+      const name = body?.name ?? path.split("/").pop()!;
+      writes.push(`${method} ${name}`);
+      const f = fail[name];
+      if (!f || f.landed) {
+        if (method === "PUT") secrets.set(name, body!.text);
+        else if (!secrets.delete(name)) throw refusal(404);
+      }
+      if (f) throw f.status ? refusal(f.status) : new Error("fetch failed");
+      return null;
+    },
+  } as unknown as RotateOptions["client"];
+  const lines: string[] = [];
+  const rotate = (o: Partial<RotateOptions> = {}) =>
+    rotateKeys({ client, worker: "w", url: "", adminToken: "", kinds: ["tokens"], log: (l) => lines.push(l), fetch: (() => Promise.reject(new Error("asked the deployment"))) as typeof fetch, ...o });
+  return { secrets, writes, lines, rotate, bound: () => [...secrets.keys()].filter((n) => n.startsWith(S)).sort() };
+}
+
+describe("ember keys rotate --tokens", () => {
+  it("adds a generation and deletes none, however many times; it asks the deployment nothing", async () => {
+    const a = account(["EMBER_AUTH_SECRET", S]);
+    expect(await a.rotate()).toEqual({ tokens: { added: `${S}_R1`, removed: [] } });
+    expect(await a.rotate()).toEqual({ tokens: { added: `${S}_R2`, removed: [] } });
+    expect(a.writes).toEqual([`PUT ${S}_R1`, `PUT ${S}_R2`]);
+    expect(a.secrets.get(`${S}_R2`)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(a.secrets.get(`${S}_R1`)).not.toBe(a.secrets.get(`${S}_R2`));
+    expect(a.secrets.get(S)).toBe(`old ${S}`);
+    expect(a.lines.join("\n")).toContain(`${S}, ${S}_R1 still verify the tokens already sent`);
+    expect(a.lines.join("\n")).not.toContain(a.secrets.get(`${S}_R2`)!);
+  });
+
+  it("with none bound, the first has no suffix (the runtime refuses _R0)", async () => {
+    const a = account(["EMBER_ADMIN_TOKEN"]);
+    expect(await a.rotate()).toEqual({ tokens: { added: S, removed: [] } });
+  });
+
+  it("--prune-old-generations keeps the one that signed until now, and only with --yes", async () => {
+    const names = [S, `${S}_R9`, `${S}_R10`];
+    const a = account(names);
+    await expect(a.rotate({ pruneOldGenerations: true })).rejects.toThrow(/links they signed stop working, those minted with ttlMs: "never" included; pass --yes/);
+    await expect(a.rotate({ pruneOldGenerations: true, yes: true, kinds: ["tokens", "auth-secret"] })).rejects.toThrow(/one at a time/);
+    await expect(a.rotate({ pruneOldGenerations: true, yes: true, kinds: ["files"] })).rejects.toThrow(/goes with --auth-secret or with --tokens/);
+    expect(a.writes).toEqual([]);
+    expect(await a.rotate({ pruneOldGenerations: true, yes: true })).toEqual({ tokens: { added: `${S}_R11`, removed: [S, `${S}_R9`] } });
+    expect(a.writes[0]).toBe(`PUT ${S}_R11`);
+    expect(a.bound()).toEqual([`${S}_R10`, `${S}_R11`]);
+  });
+
+  it("--emergency deletes every other one, after the new one is written, and only with --yes", async () => {
+    const a = account([S, `${S}_R1`]);
+    await expect(a.rotate({ emergency: true })).rejects.toThrow(/every token and link already sent stops working; pass --yes/);
+    await expect(a.rotate({ emergency: true, yes: true, kinds: ["tokens", "jwt"] })).rejects.toThrow(/--emergency goes with --jwt alone/);
+    await expect(a.rotate({ emergency: true, yes: true, pruneOldGenerations: true })).rejects.toThrow(/already deletes every older generation/);
+    expect(a.writes).toEqual([]);
+    expect(await a.rotate({ emergency: true, yes: true })).toEqual({ tokens: { added: `${S}_R2`, removed: [S, `${S}_R1`] } });
+    expect(a.writes).toEqual([`PUT ${S}_R2`, `DELETE ${S}`, `DELETE ${S}_R1`]);
+    expect(a.lines.join("\n")).toMatch(/Rolling the Worker back .* brings the leaked key back/);
+  });
+
+  it("a write that fails deletes nothing, and says whether it may have landed", async () => {
+    const refused = account([S], { [`${S}_R1`]: { status: 403 } });
+    await expect(refused.rotate({ emergency: true, yes: true })).rejects.toThrow(/R1 could not be written .*nothing was changed/);
+    const lost = account([S], { [`${S}_R1`]: { landed: true } });
+    await expect(lost.rotate({ emergency: true, yes: true })).rejects.toThrow(/may have been written\. No generation was deleted: running the command again is safe/);
+    expect([refused.bound(), lost.bound()]).toEqual([[S], [S, `${S}_R1`]]);
+  });
+
+  it("a deletion that fails says what is still bound and how to finish, never to rotate again; one already gone is done", async () => {
+    const a = account([S, `${S}_R1`, `${S}_R2`], { [`${S}_R1`]: { status: 500 } });
+    const e = (await a.rotate({ emergency: true, yes: true }).catch((x: Error) => x)) as Error;
+    expect(e.message).toContain(`${S}_R3 signs, but ${S}_R1 could not be deleted`);
+    expect(e.message).toContain(`Deleted: ${S}. Still bound (${S}_R1 perhaps not): ${S}_R1, ${S}_R2. Whoever holds a leaked key can still use it`);
+    expect(e.message).toContain(`\`bunx wrangler secret delete ${S}_R1 --name w\`, \`bunx wrangler secret delete ${S}_R2 --name w\`, not with another rotation`);
+    expect(a.bound()).toEqual([`${S}_R1`, `${S}_R2`, `${S}_R3`]);
+
+    const gone = account([S, `${S}_R1`], { [S]: { status: 404, landed: true } });
+    expect(await gone.rotate({ emergency: true, yes: true })).toEqual({ tokens: { added: `${S}_R2`, removed: [S, `${S}_R1`] } });
+  });
+
+  it("a name that is no generation's, or no number left, stops it before any change", async () => {
+    for (const bad of ["_R0", "_R01", "_R65536"]) {
+      const a = account([S, `${S}${bad}`]);
+      await expect(a.rotate({ emergency: true, yes: true }), bad).rejects.toThrow(`${S}${bad} is not a valid name`);
+      expect(a.writes).toEqual([]);
+    }
+    const last = account([`${S}_R65535`]);
+    await expect(last.rotate()).rejects.toThrow(/last generation that fits in a token; nothing was changed/);
+    expect(last.writes).toEqual([]);
+    expect(tokenGenerations([`${S}_R10`, `${S}X`, S, `${S}_R9`, `${S}_R00`])).toEqual({ gens: [{ name: S, gen: 0 }, { name: `${S}_R9`, gen: 9 }, { name: `${S}_R10`, gen: 10 }], bad: [`${S}_R00`] });
+  });
+
+  it("the runtime signs with what each rotation leaves", async () => {
+    const { tokenKeysOf } = (await import(pathToFileURL(new URL("../../runtime/src/tokens.ts", import.meta.url).pathname).href)) as { tokenKeysOf(env: Record<string, unknown>): { newest: number } };
+    const a = account([]);
+    const newest = async (o: Partial<RotateOptions> = {}) => {
+      await a.rotate(o);
+      return tokenKeysOf(Object.fromEntries(a.secrets)).newest;
+    };
+    expect([await newest(), await newest(), await newest({ emergency: true, yes: true }), await newest({ pruneOldGenerations: true, yes: true })]).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe("ember keys rotate --tokens (the command)", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("needs no admin token alone, and refuses flags that do not go together", async () => {
+    await expect(main(["keys", "rotate", "--tokens", "--files", "--emergency", "--yes"])).rejects.toThrow(/--emergency goes with --jwt alone/);
+    await expect(main(["keys", "rotate", "--tokens", "--jwt", "--emergency", "--yes"])).rejects.toThrow(/--emergency goes with --jwt alone/);
+    await expect(main(["keys", "rotate", "--tokens", "--emergency", "--resume"])).rejects.toThrow(/--resume finishes an emergency rotation/);
+    await expect(main(["keys", "status", "--tokens"])).rejects.toThrow(/takes no --tokens/);
+
+    const project = sampleProject("token-keys-command");
+    const cwd = process.cwd();
+    try {
+      process.chdir(project.root);
+      vi.stubEnv("EMBER_ADMIN_TOKEN", "");
+      vi.stubEnv("CLOUDFLARE_ACCOUNT_ID", "acct");
+      vi.stubEnv("CLOUDFLARE_API_TOKEN", "token");
+      vi.spyOn(console, "log").mockImplementation(() => {});
+      const calls: string[] = [];
+      vi.stubGlobal("fetch", async (u: URL | string, init?: RequestInit) => {
+        const url = new URL(String(u));
+        calls.push(`${init?.method ?? "GET"} ${url.hostname}${url.pathname.replace(/^.*\/scripts/, "")}`);
+        return Response.json({ success: true, errors: [], result: init?.method === "PUT" ? null : [{ name: S, type: "secret_text" }] });
+      });
+      await expect(main(["keys", "rotate", "--tokens", "--files"])).rejects.toThrow(/needs the project's admin token/);
+      expect(calls).toEqual([]);
+      expect(await main(["keys", "rotate", "--tokens"])).toBe(0);
+      expect(calls.map((c) => c.split(" ")[0])).toEqual(["GET", "PUT"]);
+      expect(calls.every((c) => c.includes("api.cloudflare.com"))).toBe(true);
+    } finally {
+      process.chdir(cwd);
+      cleanup(project);
+    }
+  });
+});
+
+describe("ember deploy and the token key", () => {
+  const root = join(TMP, `token-keys-deploy-${process.pid}`);
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const CODE = "export default { fetch() { return new Response('ok') } }";
+  const prebuilt: NonNullable<DeployOptions["prebuilt"]> = {
+    build: { code: CODE, entry: "entry.mjs", outFile: "index.js", bytes: CODE.length, sha256: "f".repeat(64), auth: null },
+    hasCrons: false,
+    schemaVersion: "a".repeat(64),
+  };
+  mkdirSync(root, { recursive: true });
+  const config = validateConfig({ project: "chat", compatibilityDate: "2026-10-01", environments: { prod: {}, staging: {} } });
+  writeFileSync(join(root, "ember.json"), JSON.stringify(config));
+  const project = projectFrom(root, config);
+  const setup = () => {
+    const cf = fakeAccount({ namespaces: true, versions: true });
+    const lines: string[] = [];
+    const run = (env = "prod", o: Partial<DeployOptions> = {}) => deploy(project, { env, token: "t", accountId: "acc", fetch: cf.fetchImpl, prebuilt, registry: false, log: (l) => lines.push(l), ...o });
+    /** The token keys that the last upload carried. */
+    const sent = () => (cf.calls.findLast((c) => c.metadata)!.metadata.bindings as Array<{ type: string; name: string; text?: string }>).filter((b) => b.name.startsWith(S));
+    return { cf, lines, run, sent };
+  };
+
+  it("generates it on the first deploy, one per environment, keeps it on the next ones, and never prints it", async () => {
+    const { cf, lines, run, sent } = setup();
+    await run();
+    const [first, ...more] = sent();
+    expect(more).toEqual([]);
+    expect(first).toMatchObject({ type: "secret_text", name: S, text: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
+    await run();
+    expect(sent()).toEqual([]);
+    expect(cf.secretsOf("ember-chat-prod").get(S)).toBe(first!.text);
+    await run("staging");
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]!.text).not.toBe(first!.text);
+    expect(lines.join("\n")).not.toContain(first!.text!);
+  });
+
+  it("an environment deployed before this one gets it; any generation bound counts, one set by hand too", async () => {
+    for (const [bound, generated] of [[[], 1], [[S], 0], [[`${S}_R4`], 0]] as const) {
+      const { cf, run, sent } = setup();
+      await run();
+      const secrets = cf.secretsOf("ember-chat-prod");
+      secrets.delete(S);
+      for (const name of bound) secrets.set(name, "by hand");
+      await run();
+      expect(sent(), String(bound)).toHaveLength(generated);
+      for (const name of bound) expect(secrets.get(name)).toBe("by hand");
+    }
+  });
+
+  it("warns about a bound name that makes ctx.tokens throw, and says how to delete it", async () => {
+    const { cf, lines, run } = setup();
+    await run();
+    expect(lines.join("\n")).not.toContain("is not a valid name");
+    cf.secretsOf("ember-chat-prod").set(`${S}_R0`, "by hand");
+    await run();
+    expect(lines.join("\n")).toContain(`warning: ${S}_R0 is not a valid name`);
+    expect(lines.join("\n")).toContain(`bunx wrangler secret delete ${S}_R0 --name ember-chat-prod`);
+  });
+});

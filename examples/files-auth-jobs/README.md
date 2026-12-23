@@ -15,6 +15,7 @@ Authentication with Better Auth, file uploads to R2 with presigned URLs, and a s
 | Due index: an upload still `processing` 5 minutes after it was created wakes its own shard, which starts a new job and leases the row to it. Nothing runs while no upload is stuck | `uploads.by_status` in [`ember/schema.ts`](ember/schema.ts), `files.retry` |
 | Cron: `count-uploads` writes one row of totals per day. It belongs to no row, so it stays a cron | [`ember/crons.ts`](ember/crons.ts), `files.countUploads` |
 | Organizations (`organization` plugin with teams): `ember.replicate` replicates orgs, members, invites, teams, and each member's user row to shard `org:<id>` as read-only `auth:*` tables so role checks are local reads | [`ember/auth.config.ts`](ember/auth.config.ts), [`ember/orgs.ts`](ember/orgs.ts), [`test/orgs.test.ts`](test/orgs.test.ts) |
+| Invitation links: `ctx.tokens` mints a token in the organization's shard; two HTTP routes find that shard again from the token alone, and one mutation there uses the link up and adds the member | [`ember/invites.ts`](ember/invites.ts), [`ember/http.ts`](ember/http.ts), [`test/orgs.test.ts`](test/orgs.test.ts) |
 
 The job inspects text files (lines, words, preview) and PNGs (width and height); a corrupted PNG ends in `failed` with the error message. Each user can only view and delete their own uploads.
 
@@ -33,6 +34,18 @@ Create an account, upload a `.txt` or `.png` file, and watch the badge transitio
 - **R2.** Under `ember dev`, the bucket is local (Miniflare) and upload/download URLs are signed by the Worker itself (proxy mode). In a deployment with `resources.files` and R2 S3 credentials (`EMBER_R2_ACCESS_KEY_ID` and `EMBER_R2_SECRET_ACCESS_KEY`, or the token created by `ember deploy`), URLs switch to SigV4 presigned URLs so bytes never pass through the Worker. App code is identical in both modes.
 - **Origin.** Better Auth rejects unknown origins. `http://localhost:5173` is listed in `trustedOrigins` (`ember/auth.config.ts`); replace it with your production origin. The Worker does not send CORS headers on `/api`, so the page talks to it on the same origin (via Vite's proxy here).
 - **Session.** [`web/src/auth.ts`](web/src/auth.ts) stores the session token in `localStorage` and exchanges it for a short-lived JWT at `GET /api/auth/token`, which `EmberClient` sends. Signing in and out re-authenticates the live connection (`client.setAuth`), and all queries re-run under the new identity.
+
+## Invitation links
+
+An owner or an admin calls `invites.create({ org })` and shares `https://<your app>/#invite=<token>`. The web app here has no page for organizations, so this is the server side, with its tests:
+
+1. The page reads the token from the fragment and sends `POST /invites/look`, which answers the organization's name. Nothing is used up.
+2. A button sends `POST /invites/accept` with the user's JWT. The first person to do it joins; the link is gone for everybody else.
+
+- **Fragment and `POST`, not a query string.** Workers Logs keeps request URLs, browsers send them on in `Referer`, and mail scanners open them. If you must take the token in the URL, never let the `GET` use it up, and answer it with `Referrer-Policy: no-referrer`.
+- **The row decides, not the token.** The token only leads to the shard. The table keeps its hash, so reading the table opens no link, and deleting the row ends one.
+- **The key.** `ember deploy` generates it, and `ember dev` has its own. `ember keys rotate --tokens` changes it without ending the links already sent.
+- **After `ember restore`** to a point before a link was used, that link works again until it expires.
 
 ## Stuck uploads
 
