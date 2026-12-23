@@ -10,7 +10,7 @@
 import ts from "typescript";
 import { inType, isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
-import { ModuleState } from "./module-state.ts";
+import { ModuleState, type State } from "./module-state.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 
 type Holder = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
@@ -51,14 +51,6 @@ export interface Cache {
   fail?: Klass;
 }
 
-/** One place where a variable is reached. `via`: the parameter it came in by, in the function that `e` is in. */
-interface Reached {
-  e: ts.Expression;
-  alias: boolean;
-  inside: boolean;
-  via: ts.ParameterDeclaration | undefined;
-}
-
 const MAPS = new Set(["Map", "WeakMap", "ReadonlyMap"]);
 /** Types that have the fields of the type they are given. */
 const WHOLE = new Set(["Readonly", "Partial", "Required", "NonNullable", "Promise", "PromiseLike", "Awaited"]);
@@ -85,7 +77,6 @@ export class Caches {
   readonly all: Cache[] = [];
   private readonly a: Analysis;
   private readonly held: Held;
-  private readonly state: ModuleState;
   /** `.get(key)` calls, and `.values()` calls, by the cache they read. */
   private readonly reads = new Map<ts.Expression, Cache>();
   private readonly sets = new Map<ts.Node, ts.Expression>();
@@ -96,7 +87,6 @@ export class Caches {
   constructor(a: Analysis, held: Held) {
     this.a = a;
     this.held = held;
-    this.state = new ModuleState(a, held);
   }
 
   /** The cache a `.get(key)`, a `.values()` or a field reads. */
@@ -273,7 +263,7 @@ export class Caches {
       if (ts.isNewExpression(x)) return ts.isIdentifier(x.expression) && MAPS.has(x.expression.text) && (path.some(isField) ? path[0] === GET : this.depth(x) === path.length) ? create(x, path) : lost(x);
       if (ts.isObjectLiteralExpression(x) && isField(path[0])) return literal(x, path);
       if (ts.isAwaitExpression(x)) return from(x.expression, path);
-      if (ts.isArrayLiteralExpression(x) && isField(path[0]) && !x.elements.some(ts.isSpreadElement)) return x.elements[Number(path[0])] && from(x.elements[Number(path[0])]!, path.slice(1));
+      if (ts.isArrayLiteralExpression(x) && isField(path[0]) && !x.elements.some(ts.isSpreadElement)) return x.elements[Number(path[0])] ? from(x.elements[Number(path[0])]!, path.slice(1)) : lost(x);
       if (ts.isIdentifier(x)) {
         let d = a.declOf(x);
         for (; d && ts.isBindingElement(d); d = d.parent.parent as ts.Declaration) {
@@ -804,84 +794,21 @@ export class Caches {
 
   // ------------------------------------------------------------------------------------- module-level state
 
-  /**
-   * What lives as long as the isolate: a module-level variable, a static field, a field of an instance made at module
-   * level, a variable of a function called there whose inner functions keep it (`const getUser = memoize(...)`), and
-   * `globalThis`.
-   */
+  /** What outlives a call and is not known to stay as it is (module-state.ts): each function that names it stays as it was. */
+  readonly states: State[] = [];
   private moduleStates(sources: readonly ts.SourceFile[]): void {
-    const a = this.a;
-    const news: ts.NewExpression[] = [];
-    const extended: ts.ClassLikeDeclaration[] = [];
-    const globals = new Map<string, ts.Expression[]>();
-    const locals: ts.VariableDeclaration[] = [];
-    const ofFns = new Map<string, ts.Expression[]>();
-    const push = (to: Map<string, ts.Expression[]>, k: string, e: ts.Expression) => void to.set(k, [...(to.get(k) ?? []), e]);
-    const fields: Array<{ d: ts.PropertyDeclaration | ts.ParameterDeclaration; of: ts.ClassLikeDeclaration }> = [];
-    for (const sf of sources) {
-      this.a.at = sf;
-      const visit = (n: ts.Node): void => {
-        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && ts.isVariableDeclarationList(n.parent)) {
-          const f = fnOf(n);
-          if (!f) this.moduleState(n, n.name.text, a.varRefs(n));
-          else if (!a.candidates.has(f)) locals.push(n);
-        } else if (ts.isPropertyDeclaration(n) && ts.isIdentifier(n.name)) {
-          if (ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) this.moduleState(n, n.name.text, a.memberRefs(n));
-          else fields.push({ d: n, of: n.parent });
-        } else if (ts.isParameter(n) && ts.isConstructorDeclaration(n.parent) && ts.isIdentifier(n.name) && ts.getModifiers(n)?.length) fields.push({ d: n, of: n.parent.parent });
-        else if (ts.isNewExpression(n) && ts.isIdentifier(skipOuter(n.expression))) news.push(n);
-        else if (ts.isClassLike(n) && n.heritageClauses?.length) extended.push(n);
-        // (`make(Log)`: who gets the class may make one.)
-        if (ts.isClassDeclaration(n) && n.name && a.named(n).some((x) => isGiven(x, n.name!))) this.made.add(n);
-        if (ts.isIdentifier(n) && n.text === "globalThis") {
-          const p = outer(n).parent;
-          for (const g of ts.isVariableDeclaration(p) && ts.isIdentifier(p.name) ? a.varRefs(p) : [n]) {
-            const x = outer(g).parent;
-            const name = ts.isPropertyAccessExpression(x) ? x.name.text : ts.isElementAccessExpression(x) && ts.isStringLiteralLike(x.argumentExpression) ? x.argumentExpression.text : undefined;
-            if (name !== undefined) push(globals, name, x as ts.Expression);
-          }
-        } else if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && writeOf(outer(n)) !== undefined) {
-          // (`isOpen.done = true`, of a function.)
-          const d = a.declOf(n.expression);
-          if (d && ts.isFunctionDeclaration(d) && d.name && !fnOf(d)) push(ofFns, `${d.getSourceFile().fileName} ${d.pos} ${n.name.text}`, n);
-        }
-        ts.forEachChild(n, visit);
-      };
-      visit(sf);
-    }
-    // (An instance made at module level may make others there, in its methods: until there are no more.)
-    for (let was = -1; was !== this.made.size; ) {
-      was = this.made.size;
-      this.once.clear();
-      this.unseen.clear();
-      for (const n of news) {
-        const d = !this.isMade(a.declOf(skipOuter(n.expression))) && this.atModule(n) ? a.declOf(skipOuter(n.expression)) : undefined;
-        if (d) this.made.add(d);
+    for (const s of new ModuleState(this.a).find(sources)) {
+      if (this.all.some((c) => (c.at === s.at || c.top === s.at) && c.problem)) continue;
+      const root = { kind: "promise-cache", at: s.at } as const;
+      const [where, use] = [this.a.where(s.at), `\`${norm(s.use, 50)}\` (${this.a.where(s.use)})`];
+      if (s.refs.length && this.isWeak(s.refs[0]!) && s.refs.every((r) => this.keyedByCtx(r))) {
+        const trigger = s.refs.map((r) => this.inTrigger(fnOf(r))).find(Boolean);
+        if (trigger) this.keep(s.refs, { k: "promise", why: `\`${s.name}\` (${where}), ${this.triggerWhy(trigger)}`, root });
+        continue;
       }
-      // (What a class made there extends runs on the same instance.)
-      for (const c of extended) {
-        const base = c.heritageClauses!.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
-        const d = this.isMade(c) && base ? a.declOf(skipOuter(base)) : undefined;
-        if (d) this.made.add(d);
-      }
+      this.states.push(s);
+      this.keep([...s.refs, ...(ts.isExpression(s.use) ? [s.use] : [])], { k: "promise", why: `\`${s.name}\` (${where}), which outlives a call, and ${use} may change it: ${MODULE_WHY}`, root });
     }
-    for (const { d, of } of fields) if (this.isMade(of)) this.moduleState(d, (d.name as ts.Identifier).text, a.memberRefs(d));
-    for (const d of locals) {
-      const refs = a.refsOf(d);
-      if (refs.some((r) => fnOf(r) !== fnOf(d)) && refs.some((r) => this.state.writes(r).length) && this.atModule(d)) this.moduleState(d, d.name.getText(), refs);
-    }
-    for (const [name, refs] of globals) this.moduleState(refs[0]!, `globalThis.${name}`, refs);
-    for (const [w] of ofFns.values()) {
-      const { expression, name } = w as ts.PropertyAccessExpression;
-      const all = (a.refsTo(a.declOf(expression) as FnNode) ?? [expression as ts.Identifier]).map((r) => outer(r).parent);
-      const refs = all.filter((x): x is ts.PropertyAccessExpression => ts.isPropertyAccessExpression(x) && x.name.text === name.text);
-      this.moduleState(w!, `${expression.getText()}.${name.text}`, refs.length ? refs : [w!]);
-    }
-  }
-  /** The classes an instance of which is made when the module loads (`const LOG = new Log()`), or may be. */
-  private readonly made = new Set<ts.Node>();
-  private isMade(c: ts.Node | undefined): boolean {
-    return !!c && (this.made.has(c) || (ts.isClassExpression(c) && ts.isVariableDeclaration(c.parent) && this.made.has(c.parent)));
   }
   private readonly once = new Map<FnNode, boolean>();
   /** The functions `atModule` answers for only because some use of them is out of sight. */
@@ -895,8 +822,8 @@ export class Caches {
     this.once.set(f, false);
     if (this.a.candidates.has(f) || this.a.actionHandlers.has(f)) return false;
     const uses = this.a.usesOf(f);
-    // (A method of an instance runs there only when there is one.)
-    if (ts.isClassLike(f.parent) && !ts.isConstructorDeclaration(f) && !ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword) && !this.isMade(f.parent)) return false;
+    // (A method of an instance runs there only when there is one: what that leaves is looked at in module-state.ts.)
+    if (ts.isClassLike(f.parent) && !ts.isConstructorDeclaration(f) && !ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) return false;
     // (Not every use is seen, `export default function memoize`: it may be.)
     const at = uses ? uses.some((u) => ts.isCallExpression(u.parent) && u.parent.expression === u && this.atModule(u)) : !isAsync(f);
     if (!uses && at) this.unseen.add(f);
@@ -904,147 +831,38 @@ export class Caches {
     this.once.set(f, at);
     return at;
   }
-  private readonly calls = new Map<FnNode, { all: ReadonlySet<ts.CallExpression>; spread: readonly ts.CallExpression[] }>();
-  /** Every call of `f`, and those that give a list in the place of arguments. */
-  private callsTo(f: FnNode): { all: ReadonlySet<ts.CallExpression>; spread: readonly ts.CallExpression[] } {
-    let hit = this.calls.get(f);
-    if (!hit) {
-      const all = this.a.callsOf(f) ?? [];
-      this.calls.set(f, (hit = { all: new Set(all), spread: all.filter((c) => c.arguments.some(ts.isSpreadElement)) }));
-    }
-    return hit;
-  }
   /**
-   * Where a variable is reached, from where it is named (`first`): under other names too (`const m = cache`,
-   * `put(cache, id, doc)`), what is inside it (`const list = cache.get(id)`), and what a function gives (`given`:
-   * `const state = () => kept; state().ok = true`).
-   *
-   * What came in by a parameter (`via`) goes back only to the calls that gave it there: `const same = (x) => x` gives the
-   * variable at `same(kept)`, and nothing of it at the other thousand calls. So the walk stays near the variable: one that
-   * follows each constant to every call of a helper that all the app uses grows with the square of the app.
+   * What touches `refs` stays as it was, for the reason of `klass`: each function around one, up to one that is async, and
+   * what uses a function, or an instance of a class, that is not.
    */
-  private reached(first: readonly ts.Expression[]): { refs: Reached[]; given: Reached[] } {
+  private keep(refs: readonly ts.Expression[], klass: Klass): void {
     const a = this.a;
-    const refs: Reached[] = first.map((e) => ({ e, alias: false, inside: false, via: undefined }));
-    const given: Reached[] = [];
-    const seen = new Map<ts.Node, Set<ts.ParameterDeclaration | undefined>>();
-    const isNew = (n: ts.Node, via: ts.ParameterDeclaration | undefined): boolean => {
-      const by = seen.get(n) ?? new Set();
-      if (by.has(via)) return false;
-      seen.set(n, by.add(via));
-      return true;
+    const done = new Set<ts.Node>();
+    const uses = (d: ts.Node): void => {
+      for (const u of a.references.of(d)) if (!inType(u)) block(u);
     };
-    const give = (call: ts.CallExpression, r: Reached): void => {
-      if (isNew(call, r.via)) given.push({ ...r, e: call, alias: true });
+    const made = (d: ts.VariableDeclaration | ts.BindingElement): void => {
+      if (ts.isIdentifier(d.name)) uses(d);
+      else for (const el of d.name.elements) if (ts.isBindingElement(el)) made(el);
     };
-    // The calls that something of it was given to, and the parameters whose value comes back.
-    const passed = new Map<ts.CallExpression, Array<{ i: number; r: Reached }>>();
-    const back = new Map<ts.ParameterDeclaration, { f: FnNode; i: number; inside: boolean }>();
-    const step = (r: Reached, all: Reached[]): void => {
-      const x = outer(r.e);
-      for (let n: ts.Node = x; n.parent; n = n.parent) {
-        const call = n.parent;
-        const i = ts.isCallExpression(call) ? call.arguments.indexOf(n as ts.Expression) : -1;
-        if (i < 0) continue;
-        passed.set(call as ts.CallExpression, [...(passed.get(call as ts.CallExpression) ?? []), { i, r }]);
-        for (const b of back.values()) if (b.i === i && this.callsTo(b.f).all.has(call as ts.CallExpression)) give(call as ts.CallExpression, { ...r, inside: b.inside });
+    const block = (node: ts.Node): void => {
+      let f = node.parent;
+      while (f && !ts.isFunctionLike(f) && !ts.isPropertyDeclaration(f) && !(ts.isVariableDeclaration(f) && this.atModule(f))) f = f.parent;
+      if (!f || done.has(f)) return;
+      done.add(f);
+      // What the module makes with it as it loads: `const next = counter(state)`.
+      if (ts.isVariableDeclaration(f)) return made(f);
+      if (isFnNode(f) && a.candidates.has(f)) {
+        this.kept.set(f, [...(this.kept.get(f) ?? []), { node, klass }]);
+        if (isAsync(f)) return;
       }
-      const p = x.parent;
-      const f = ts.isReturnStatement(p) ? fnOf(p) : ts.isArrowFunction(p) && p.body === x ? p : undefined;
-      if (f && r.via?.parent === f) {
-        if (!back.has(r.via)) {
-          const b = { f, i: paramsOf(f).indexOf(r.via), inside: r.inside };
-          back.set(r.via, b);
-          const { all: calls, spread } = this.callsTo(f);
-          for (const [call, by] of passed) if (calls.has(call)) for (const y of by) if (y.i === b.i) give(call, { ...y.r, inside: b.inside });
-          for (const call of spread) give(call, { ...r, via: undefined });
-        }
-      } else if (f && isNew(f, r.via)) for (const call of this.callsTo(f).all) give(call, r);
-      for (const { to, inside } of this.namesFor(r.e)) {
-        let d: ts.Node = to;
-        while (ts.isBindingElement(d)) d = d.parent.parent;
-        // (By a call: `f(kept)`. A default, `(x = kept) => x`, is what every call without one has.)
-        const via = ts.isParameter(d) ? (d.initializer && r.e.pos >= d.pos && r.e.end <= d.end ? undefined : d) : r.via && isInside(d, r.via.parent) ? r.via : undefined;
-        if (isNew(to, via)) all.push(...a.refsOf(to).map((e) => ({ e, alias: true, inside: r.inside || inside, via })));
-      }
+      const v = outer(f as unknown as ts.Expression).parent;
+      uses(ts.isConstructorDeclaration(f) ? f.parent : ts.isVariableDeclaration(v) || ts.isPropertyAssignment(v) ? v : f);
+      // (A field's initial value runs with the constructor.)
+      if (ts.isPropertyDeclaration(f)) uses(f.parent);
+      block(f);
     };
-    for (let [m, n] = [0, 0]; m < refs.length || n < given.length; ) {
-      if (m < refs.length) step(refs[m++]!, refs);
-      else step(given[n++]!, given);
-    }
-    return { refs, given };
-  }
-  /** A variable that outlives the call and keeps what the database answered: what touches it stays as it was. */
-  private moduleState(at: ts.Node, name: string, first: readonly ts.Expression[]): void {
-    const a = this.a;
-    a.at = at;
-    // (A builder of convex-helpers holds no row, and the type of one made from a thousand others is too deep for the checker.)
-    const init = ts.isVariableDeclaration(at) && at.initializer ? skipOuter(at.initializer) : undefined;
-    if (init && ts.isCallExpression(init) && CUSTOM_BUILDERS.has(a.importOf(init.expression)?.name ?? "")) return;
-    const { refs, given } = this.reached(first);
-    const whole = refs.filter((r) => !r.inside).map((r) => r.e);
-    if (this.all.some((c) => (c.at === at || c.top === at) && c.problem)) return;
-    if (whole.length && this.isWeak(whole[0]!) && whole.every((r) => this.keyedByCtx(r))) {
-      const trigger = whole.map((r) => this.inTrigger(fnOf(r))).find(Boolean);
-      if (!trigger) return;
-      return this.keep(at, whole, { k: "promise", why: `\`${name}\` (${a.where(at)}), ${this.triggerWhy(trigger)}`, root: { kind: "promise-cache", at } });
-    }
-    const stores = [...refs, ...given].flatMap((r) => this.state.writes(r.e, r.alias));
-    const by = this.state.taint(whole, refs.filter((r) => r.inside).map((r) => r.e), stores);
-    if (!by) return;
-    const what = `\`${norm(by.by, 40)}\` (${a.where(by.by)})`;
-    const lives = ts.isVariableDeclaration(at) && !fnOf(at) ? "a module-level variable that" : this.unseen.has(fnOf(at)!) ? `which may live as long as the isolate (not every call of \`${a.nameOf(fnOf(at)!)}\` can be followed) and` : "which lives as long as the isolate and";
-    const klass: Klass = { k: "promise", why: `\`${name}\` (${a.where(at)}), ${lives} ${by.how === "value" ? `keeps what ${what} read` : by.how === "tells" ? `an earlier call writes and ${what} reads` : `is written where ${what} decides`}: ${MODULE_WHY}`, root: { kind: "promise-cache", at } };
-    this.keep(at, [...whole, ...stores.map((v) => v.at)], klass);
-  }
-  /** What touches `refs` stays as it was, for the reason of `klass`. */
-  private keep(at: ts.Node, refs: readonly ts.Expression[], klass: Klass): void {
-    const a = this.a;
-    const blocked = new Set<FnNode>();
-    const block = (f: FnNode | undefined, node: ts.Node): void => {
-      if (!f || blocked.has(f)) return;
-      blocked.add(f);
-      if (a.candidates.has(f)) this.kept.set(f, [...(this.kept.get(f) ?? []), { node, klass }]);
-      // A plain function (`remember(id, doc)`), a method: what uses it.
-      else for (const u of a.usesOf(f) ?? a.refsTo(f) ?? (f.name ? a.memberRefs(f as ts.MethodDeclaration) : [])) block(fnOf(u), u);
-    };
-    for (const r of refs) block(fnOf(r), r);
-  }
-  /**
-   * The variables that name the same object as `r`, or one inside it (`inside`). A string or a number has no other name:
-   * assigning to a variable that started as one (`let left = LIMIT; left -= n`) changes nothing else.
-   */
-  private namesFor(r: ts.Expression): Array<{ to: Holder | ts.BindingElement; inside: boolean }> {
-    let x = outer(r);
-    let inside = false;
-    for (;;) {
-      const p = x.parent;
-      if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === x) {
-        const call = p.parent;
-        const called = ts.isCallExpression(call) && call.expression === p;
-        if (called && !(ts.isPropertyAccessExpression(p) && ["get", "at"].includes(p.name.text))) return [];
-        inside = true;
-        x = outer(called ? call : p);
-      } else if ((ts.isBinaryExpression(p) && LOGICAL.has(p.operatorToken.kind)) || (ts.isConditionalExpression(p) && p.condition !== x)) x = outer(p);
-      else break;
-    }
-    const p = x.parent;
-    const parts = this.parts(this.a.checker.getTypeAtLocation(x));
-    if (parts.every((t) => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined))) return [];
-    const named = (n: ts.BindingName, to: Holder | ts.BindingElement, deep: boolean): Array<{ to: Holder | ts.BindingElement; inside: boolean }> =>
-      ts.isIdentifier(n) ? [{ to, inside: deep }] : n.elements.flatMap((el) => (ts.isBindingElement(el) ? named(el.name, el, true) : []));
-    if ((ts.isVariableDeclaration(p) || ts.isParameter(p)) && p.initializer === x) return named(p.name, p, inside);
-    if (ts.isForOfStatement(p) && p.expression === x && ts.isVariableDeclarationList(p.initializer)) return p.initializer.declarations.flatMap((d) => named(d.name, d, true));
-    if (ts.isBinaryExpression(p) && p.right === x && p.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(skipOuter(p.left))) {
-      const d = this.a.declOf(skipOuter(p.left));
-      return d && ts.isVariableDeclaration(d) && fnOf(d) ? [{ to: d, inside }] : [];
-    }
-    if (ts.isCallExpression(p) && p.expression !== x) {
-      const f = this.a.functionOf(p.expression);
-      const q = f && paramsOf(f)[p.arguments.indexOf(x)];
-      return q && !q.dotDotDotToken ? named(q.name, q, inside) : [];
-    }
-    return [];
+    refs.forEach(block);
   }
   /**
    * The trigger that runs `f`, if one does. Each change has a ctx of its own in Convex (convex-helpers makes it), and
@@ -1083,18 +901,10 @@ export function repeatable(a: Analysis, e: ts.Expression): boolean {
   const x = skipOuter(e);
   const to = (y: ts.Expression): boolean => repeatable(a, y);
   if (ts.isIdentifier(x) || ts.isLiteralExpression(x) || x.kind === ts.SyntaxKind.ThisKeyword) return true;
-  if (ts.isPropertyAccessExpression(x)) return !((a.checker.getSymbolAtLocation(x.name)?.flags ?? 0) & ts.SymbolFlags.Accessor) && to(x.expression);
+  if (ts.isPropertyAccessExpression(x)) return !a.references.isGetter(x) && to(x.expression);
   if (ts.isTemplateExpression(x)) return x.templateSpans.every((s) => to(s.expression));
   if (ts.isBinaryExpression(x)) return x.operatorToken.kind === ts.SyntaxKind.PlusToken && to(x.left) && to(x.right);
-  if (ts.isElementAccessExpression(x)) return to(x.expression) && to(x.argumentExpression);
+  if (ts.isElementAccessExpression(x)) return !a.references.isGetter(x) && to(x.expression) && to(x.argumentExpression);
   return false;
 }
 const isInside = (n: ts.Node, of: ts.Node): boolean => n.getSourceFile() === of.getSourceFile() && n.pos >= of.pos && n.end <= of.end;
-/** Whether the name `x` of a class (declared as `own`) hands the class itself to something, which may make an instance of it. */
-function isGiven(x: ts.Identifier, own: ts.Identifier): boolean {
-  const e = outer(x);
-  const p = e.parent;
-  if (x === own || inType(x) || ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isExportSpecifier(p) || ts.isExpressionWithTypeArguments(p)) return false;
-  if (ts.isNewExpression(p) || ts.isPropertyAccessExpression(p)) return p.expression !== e;
-  return !(ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword);
-}

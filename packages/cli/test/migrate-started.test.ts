@@ -355,9 +355,16 @@ describe("a Promise that is not awaited where it is made", () => {
       const again = migrateFiles({ "b.ts": first.outputs["b.ts"]!, ...STATE });
       if (Object.keys(again.outputs).length) left.push(n);
     }
-    // (Where nothing waits in the same function, what was async cannot be told from what never was: docs/migrate-from-convex.md.)
-    expect(left).toEqual("in a function that is not async" in cases ? ["in a function that is not async"] : []);
+    expect(left).toEqual([]);
   }, 240_000);
+
+  it("a handler that is not async becomes one when it stays, so that Ember refuses it", async () => {
+    const a = await app("started-plain-handler", cased(own(`export const f0 = query({ args: { id: v.id("docs") }, handler: (ctx, { id }): string => { const p = signedIn(ctx); if (p) return "in"; return ctx.db.get(id) ? "there" : "none"; } });\n`, 0)), STATE);
+    const out = await answered(a, [{ fn: "f0", kind: "query" }]);
+    expect(out.f0!.original).toEqual([{ value: "in" }, { value: "in" }]);
+    expect(out.f0!.converted).toContain(REFUSED);
+    expect(a.r.findings.some((f) => f.severity === "manual" && f.message.includes(" f0 stays async"))).toBe(true);
+  });
 
   it("a parameter that is tested and awaited has an item, whoever calls it", async () => {
     const { r } = await app("started-params", `${head}
@@ -694,7 +701,7 @@ export const f0 = written({ args: { id: v.id("docs") }, handler: async (ctx, { i
   ])("has an item: %s", async (name, on, list, more) => {
     const { items } = await beside(name.length.toString(), on, list, more);
     // (What `fired` keeps is refused before the two are held to each other: in the trigger, and where it is read.)
-    if (on.includes("fired")) expect(items.split("\n")).toEqual([expect.stringMatching(/^trigger docs stays async because it uses `fired`/), expect.stringContaining("was not converted, and refuses every call"), expect.stringMatching(/ f0 stays async because it uses `fired`/)]);
+    if (on.includes("fired")) expect(items.split("\n")).toEqual([expect.stringMatching(/^trigger docs stays async because it uses `fired`/), expect.stringContaining("was not converted, and refuses every call"), expect.stringMatching(/^`fired` outlives a call.*`fired\.n\+\+` \(b\.ts:11\)/), expect.stringMatching(/ f0 stays async because it uses `fired`/)]);
     else expect(items).toMatch(/calls `.*` beside `/);
   });
   it("knows what a trigger reads by `innerDb`", async () => {

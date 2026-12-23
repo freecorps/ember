@@ -1053,12 +1053,12 @@ export class Held {
     const x = ts.isExpression(n) ? skipOuter(n) : n;
     const parts = (ys: readonly ts.Node[]): ts.Node | undefined => ys.map((y) => this.unsafe(y)).find((y) => y);
     if (ts.isIdentifier(x) || ts.isLiteralExpression(x) || x.kind === ts.SyntaxKind.ThisKeyword || x.kind === ts.SyntaxKind.NullKeyword || x.kind === ts.SyntaxKind.TrueKeyword || x.kind === ts.SyntaxKind.FalseKeyword || ts.isOmittedExpression(x) || isFnNode(x)) return undefined;
-    if (ts.isPropertyAccessExpression(x)) return this.unsafe(x.expression) ?? (x.questionDotToken || this.isThere(x.expression) ? undefined : x);
-    if (ts.isElementAccessExpression(x)) return this.unsafe(x.expression) ?? this.unsafe(x.argumentExpression) ?? (x.questionDotToken || this.isThere(x.expression) ? undefined : x);
+    if (ts.isPropertyAccessExpression(x)) return this.unsafe(x.expression) ?? (!this.a.references.isGetter(x) && (x.questionDotToken || this.isThere(x.expression)) ? undefined : x);
+    if (ts.isElementAccessExpression(x)) return this.unsafe(x.expression) ?? this.unsafe(x.argumentExpression) ?? (!this.a.references.isGetter(x) && (x.questionDotToken || this.isThere(x.expression)) ? undefined : x);
     if (ts.isObjectLiteralExpression(x)) return parts(x.properties);
     if (ts.isPropertyAssignment(x)) return (ts.isComputedPropertyName(x.name) ? this.unsafe(x.name.expression) : undefined) ?? this.unsafe(x.initializer);
     if (ts.isShorthandPropertyAssignment(x)) return undefined;
-    if (ts.isSpreadAssignment(x)) return this.unsafe(x.expression);
+    if (ts.isSpreadAssignment(x)) return this.unsafe(x.expression) ?? (this.a.checker.getTypeAtLocation(x.expression).getProperties().some((p) => p.flags & ts.SymbolFlags.Accessor) ? x : undefined);
     if (ts.isSpreadElement(x)) return this.unsafe(x.expression) ?? (this.a.checker.isArrayType(this.a.checker.getTypeAtLocation(x.expression)) ? undefined : x);
     if (ts.isArrayLiteralExpression(x)) return parts(x.elements);
     if (ts.isConditionalExpression(x)) return parts([x.condition, x.whenTrue, x.whenFalse]);

@@ -132,6 +132,17 @@ describe("asyncMap of convex-helpers", () => {
     expect(s.out("a.ts")).toContain("  Array.from(rows, (r) => ctx.db.get(r.ownerId));\n  return Array.from(new Set(ids), (id) => item(ctx, id));");
   });
 
+  it.each([
+    ["a local of the same name, given by its name alone", "export function pack(asyncMap: number) { return { asyncMap }; }\n", false],
+    ["what another module exports by that name", 'export { asyncMap } from "./other";\n', false],
+    ["itself, exported", "export { asyncMap };\n", true],
+    ["itself, given by its name alone", "export const helpers = { asyncMap };\n", true],
+  ])("its import goes with its last use: beside %s", (_, more, stays) => {
+    const s = snippet({ "a.ts": `import { asyncMap } from "convex-helpers";\n${HEAD}${handler("query", "  return await asyncMap(ids, (id) => item(ctx, id));")}${more}`, "other.ts": "export const asyncMap = 1;\n" });
+    expect(s.out("a.ts").includes("convex-helpers")).toBe(stays);
+    expect(s.out("a.ts")).toContain("  return Array.from(ids, (id) => item(ctx, id));");
+  });
+
   it("→ runAll over Array.from, where a failure of its writes is caught", () => {
     const s = snippet({ "a.ts": `import { asyncMap } from "convex-helpers";\n${HEAD}${handler("mutation", "  try {\n    await asyncMap(ids, (id) => ctx.db.delete(id));\n  } catch {}")}` });
     expect(s.manual).toEqual([]);

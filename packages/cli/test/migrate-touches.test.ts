@@ -3,7 +3,8 @@
 // synchronous: what one changes and the other reads makes that show. The reader knows the forms that have no effect, and
 // takes the rest for one, so the first table is what must never convert in silence, and the second what must convert with
 // nothing to say. Both only look at the conversion; what changes an answer runs in test/migrate-started.test.ts.
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ModuleState } from "../src/migrate/module-state.ts";
 import { type Files, migrateFiles } from "./migrate-oracle.ts";
 
 const HEAD = 'import { mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";\n';
@@ -382,6 +383,10 @@ export const helper = mutation({ args: {}, handler: async (ctx) => {
 } });
 `;
 describe("an effect never converts in silence", () => {
+  // (Most of them change a value of the module, which is refused before any two calls are held to each other: not here.)
+  const { find } = ModuleState.prototype;
+  beforeAll(() => void (ModuleState.prototype.find = function* () {}));
+  afterAll(() => void (ModuleState.prototype.find = find));
   it.each(Object.entries(EFFECTS))("%s", (_, x) => {
     const r = migrateFiles({ "a.ts": code(x), ...x.more });
     for (const name of ["element", "callback", "helper"]) {

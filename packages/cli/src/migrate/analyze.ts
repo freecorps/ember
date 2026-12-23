@@ -23,7 +23,7 @@ import { fnOf, Held, outer, type RunAll, type SlotPlan } from "./held.ts";
 import { BUILDERS, CTX_TYPES, CUSTOM_BUILDERS, EMBER_SERVER, isSyncCtxCall, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { Edits, skipSpace } from "./edits.ts";
 import { ownCtx } from "./own-ctx.ts";
-import { StartedCalls } from "./started.ts";
+import { StartedCalls, STAYS } from "./started.ts";
 import { References } from "./references.ts";
 import { Wrapped } from "./wrapped.ts";
 
@@ -2615,10 +2615,11 @@ export class Analysis {
       }
     }
     this.cacheEdits(sf, target, count);
+    for (const at of new Set(this.started.unmarked(sf))) main.insert(at, `${STAYS}\n${/[ \t]*$/.exec(sf.text.slice(0, at))![0]}`);
     for (const c of own) {
       const fn = c.node;
-      // A handler that is not `async` and keeps rows of the database at module level must still be refused.
-      if (c.role === "handler" && !isAsync(fn) && !this.sync.has(fn) && this.caches.touchesModule(fn)) main.insert(fn.getStart(sf), "async ");
+      // A handler that is not `async` and stays for what it keeps at module level, or for a Promise that it does not wait for, must still be refused.
+      if (c.role === "handler" && !isAsync(fn) && !this.sync.has(fn) && (this.caches.touchesModule(fn) || this.started.of(fn).length)) main.insert(fn.getStart(sf), "async ");
       if (!this.sync.has(fn)) continue;
       const e = target(fn);
       if (!e) continue;
@@ -2924,6 +2925,7 @@ export class Analysis {
       const name = (skipOuter(take.expression) as ts.PropertyAccessExpression).name;
       return `${sf.text.slice(take.getStart(sf), name.getStart(sf))}has${sf.text.slice(name.end, take.end)}`;
     };
+    for (const s of this.caches.states) if (s.at.getSourceFile() === sf) this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
     for (const c of this.caches.all) {
       if (c.fail) continue;
       if (c.at.getSourceFile() === sf) count("cache of Promises → cache of values");

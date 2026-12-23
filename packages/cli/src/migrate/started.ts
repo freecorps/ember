@@ -86,6 +86,18 @@ function asks(p: ts.Node, x: ts.Node): boolean {
   return op !== K.CommaToken && op !== K.EqualsToken && !(p.left === x && op >= K.FirstAssignment && op <= K.LastAssignment && ![K.QuestionQuestionEqualsToken, K.BarBarEqualsToken, K.AmpersandAmpersandEqualsToken].includes(op));
 }
 
+/** What a second run reads: of a function that is not `async`, and was left as it was for a Promise that it does not wait for. */
+export const STAYS = "// TODO(ember-migrate): stays as it was, for what it does with a Promise (see the migration report).";
+/** The statement, the property or the member that `f` is written in. */
+function markedAt(f: ts.Node): ts.Node {
+  while (!ts.isStatement(f) && !ts.isObjectLiteralElementLike(f) && !ts.isClassElement(f)) f = f.parent;
+  return f;
+}
+const isMarked = (f: FnNode): boolean => {
+  const at = markedAt(f);
+  return at.getSourceFile().text.slice(at.pos, at.getStart()).includes(STAYS);
+};
+
 export class StartedCalls {
   private readonly a: Analysis;
   private readonly db: Database;
@@ -211,8 +223,12 @@ export class StartedCalls {
   private get isAgain(): boolean {
     return (this.again ??= this.a.program.getSourceFiles().some((sf) => this.a.files.has(sf.fileName) && sf.statements.some((s) => ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === EMBER_SERVER)));
   }
+  /** Where to say in `sf` that a helper stays, that was never `async`: nothing else in it tells that it waits. */
+  *unmarked(sf: ts.SourceFile): Generator<number> {
+    for (const f of this.found.keys()) if (f.getSourceFile() === sf && this.a.candidates.get(f)?.role !== "handler" && !isAsync(f) && !promiseReturn(f) && !isMarked(f)) yield markedAt(f).getStart(sf);
+  }
   private mayWait(c: Candidate): boolean {
-    for (let x: Candidate | undefined = c; x; x = x.parent) if (isAsync(x.node) || promiseReturn(x.node)) return true;
+    for (let x: Candidate | undefined = c; x; x = x.parent) if (isAsync(x.node) || promiseReturn(x.node) || isMarked(x.node)) return true;
     return !this.isAgain;
   }
   /** Whether what `x` calls, or `ids.map(f)` does, is a function that is synchronous as it is written, and may have been changed to be. */

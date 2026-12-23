@@ -569,20 +569,20 @@ describe("what a module-level variable keeps of the database", () => {
     ["Promises by id", `const cache = new Map<ItemId, Promise<Item | null>>();\n${q("  if (!cache.has(id)) cache.set(id, item(ctx, id));\n  return await cache.get(id)!;")}`, /the cache `cache` \(a\.ts:24\), which stays one of Promises: it is at module level/],
     ["one Promise", `let pending: Promise<Item | null> | undefined;\n${q("  return await (pending ??= item(ctx, id));")}`, /`pending` \(a\.ts:24\), a Promise kept at module level/],
     ["a WeakMap keyed by something else", `const cache = new WeakMap<object, Promise<Item | null>>();\n${q("  const d = await sure(ctx, id);\n  cache.set(d, item(ctx, id));\n  return await cache.get(d)!;")}`, /`cache\.set\(d, item\(ctx, id\)\)` keys it by something other than `ctx`/],
-    ["documents by id", `const cache = new Map<ItemId, Item | null>();\n${q("  const hit = cache.get(id);\n  if (hit) return hit;\n  const d = await item(ctx, id);\n  cache.set(id, d);\n  return d;")}`, /uses `cache` \(a\.ts:24\), a module-level variable that keeps what `d` \(a\.ts:29\) read/],
-    ["documents in an object", `const byId: Record<string, Item> = {};\n${q("  return (byId[id] ??= await sure(ctx, id));")}`, /`byId` \(a\.ts:24\), a module-level variable/],
-    ["a field of a row", `let title: string | undefined;\n${q("  if (title === undefined) {\n    const d = await sure(ctx, id);\n    title = d.name;\n  }\n  return title;")}`, /`title` \(a\.ts:24\), a module-level variable/],
-    ["rows, through another name of it", `const names: string[] = [];\n${q("  const list = names;\n  list.push((await sure(ctx, id)).name);\n  return list.length;")}`, /`names` \(a\.ts:24\), a module-level variable/],
-    ["rows, in an array it holds", `const byName = new Map<string, string[]>();\n${q("  const d = await sure(ctx, id);\n  const list = byName.get(d.name) ?? [];\n  list.push(d._id);\n  return list.length;")}`, /`byName` \(a\.ts:24\), a module-level variable/],
-    ["rows, in a field taken out of it", `const state = { names: [] as string[] };\n${q("  const { names } = state;\n  names.push((await sure(ctx, id)).name);\n  return names.length;")}`, /`state` \(a\.ts:24\), a module-level variable/],
-    ["who is signed in", `let me: unknown;\n${q("  me ??= await ctx.auth.getUserIdentity();\n  return me;")}`, /`me` \(a\.ts:24\), a module-level variable/],
-    ["rows, through a plain helper", `const seen: string[] = [];\nfunction keep(names: string[]) { seen.push(...names); }\n${q('  const all = await ctx.db.query("items").collect();\n  keep(all.map((d: Item) => d.name));\n  return all.length;')}`, /`seen` \(a\.ts:24\), a module-level variable/],
-    ["rows, in a cache handed to a helper", `const cache = new Map<string, string>();\nfunction put(to: Map<string, string>, key: string, d: Item) { to.set(key, d.name); }\n${q("  put(cache, id, await sure(ctx, id));\n  return cache.get(id);")}`, /`cache` \(a\.ts:24\), a module-level variable/],
-    ["rows, in a static field", `class Names { static all: string[] = []; }\n${q("  Names.all.push((await sure(ctx, id)).name);\n  return Names.all;")}`, /`all` \(a\.ts:24\), which lives as long as the isolate and keeps/],
-    ["rows, in an instance made at module level", `class Names {\n  private byId = new Map<string, string>();\n  put(key: string, name: string) { this.byId.set(key, name); }\n  of(key: string) { return this.byId.get(key); }\n}\nconst names = new Names();\n${q("  names.put(id, (await sure(ctx, id)).name);\n  return names.of(id);")}`, /`byId` \(a\.ts:25\), which lives as long as the isolate/],
+    ["documents by id", `const cache = new Map<ItemId, Item | null>();\n${q("  const hit = cache.get(id);\n  if (hit) return hit;\n  const d = await item(ctx, id);\n  cache.set(id, d);\n  return d;")}`, /`cache` \(a\.ts:24\), which outlives a call, and `cache\.set\(id, d\)` \(a\.ts:29\) may change it/],
+    ["documents in an object", `const byId: Record<string, Item> = {};\n${q("  return (byId[id] ??= await sure(ctx, id));")}`, /`byId` \(a\.ts:24\), which outlives a call, and `byId\[id\] \?\?= await sure\(ctx, id\)` \(a\.ts:26\) may change it/],
+    ["a field of a row", `let title: string | undefined;\n${q("  if (title === undefined) {\n    const d = await sure(ctx, id);\n    title = d.name;\n  }\n  return title;")}`, /`title` \(a\.ts:24\), which outlives a call, and `title = d\.name` \(a\.ts:28\) may change it/],
+    ["rows, through another name of it", `const names: string[] = [];\n${q("  const list = names;\n  list.push((await sure(ctx, id)).name);\n  return list.length;")}`, /`names` \(a\.ts:24\), which outlives a call, and `list\.push\(\(await sure\(ctx, id\)\)\.name\)` \(a\.ts:27\) may change it/],
+    ["rows, in an array it holds", `const byName = new Map<string, string[]>();\n${q("  const d = await sure(ctx, id);\n  const list = byName.get(d.name) ?? [];\n  list.push(d._id);\n  return list.length;")}`, /`byName` \(a\.ts:24\), which outlives a call, and `list\.push\(d\._id\)` \(a\.ts:28\) may change it/],
+    ["rows, in a field taken out of it", `const state = { names: [] as string[] };\n${q("  const { names } = state;\n  names.push((await sure(ctx, id)).name);\n  return names.length;")}`, /`state` \(a\.ts:24\), which outlives a call, and `names\.push\(\(await sure\(ctx, id\)\)\.name\)` \(a\.ts:27\) may change it/],
+    ["who is signed in", `let me: unknown;\n${q("  me ??= await ctx.auth.getUserIdentity();\n  return me;")}`, /`me` \(a\.ts:24\), which outlives a call, and `me \?\?= await ctx\.auth\.getUserIdentity\(\)` \(a\.ts:26\) may change it/],
+    ["rows, through a plain helper", `const seen: string[] = [];\nfunction keep(names: string[]) { seen.push(...names); }\n${q('  const all = await ctx.db.query("items").collect();\n  keep(all.map((d: Item) => d.name));\n  return all.length;')}`, /`seen` \(a\.ts:24\), which outlives a call, and `seen\.push\(\.\.\.names\)` \(a\.ts:25\) may change it/],
+    ["rows, in a cache handed to a helper", `const cache = new Map<string, string>();\nfunction put(to: Map<string, string>, key: string, d: Item) { to.set(key, d.name); }\n${q("  put(cache, id, await sure(ctx, id));\n  return cache.get(id);")}`, /`cache` \(a\.ts:24\), which outlives a call, and `to\.set\(key, d\.name\)` \(a\.ts:25\) may change it/],
+    ["rows, in a static field", `class Names { static all: string[] = []; }\n${q("  Names.all.push((await sure(ctx, id)).name);\n  return Names.all;")}`, /`all` \(a\.ts:24\), which outlives a call, and `Names\.all\.push\(\(await sure\(ctx, id\)\)\.name\)` \(a\.ts:26\) may change it/],
+    ["rows, in an instance made at module level", `class Names {\n  private byId = new Map<string, string>();\n  put(key: string, name: string) { this.byId.set(key, name); }\n  of(key: string) { return this.byId.get(key); }\n}\nconst names = new Names();\n${q("  names.put(id, (await sure(ctx, id)).name);\n  return names.of(id);")}`, /`names` \(a\.ts:29\), which outlives a call, and `this\.byId\.set\(key, name\)` \(a\.ts:26\) may change it/],
     ["rows, on globalThis", q("  (globalThis as any).last = await sure(ctx, id);\n  return (globalThis as any).last;"), /`globalThis\.last` \(a\.ts:25\)/],
     ["a loader made at module level", `function memoize(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>) {\n  const cache = new Map<ItemId, Promise<Item | null>>();\n  return (ctx: QueryCtx, id: ItemId) => {\n    if (!cache.has(id)) cache.set(id, load(ctx, id));\n    return cache.get(id)!;\n  };\n}\nconst cached = memoize(item);\n${q("  return await cached(ctx, id);")}`, /the cache `cache` \(a\.ts:25\), which stays one of Promises: it lives as long as the isolate/],
-    ["the same, of documents", `function memoize(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>) {\n  const cache = new Map<ItemId, Item | null>();\n  return async (ctx: QueryCtx, id: ItemId) => {\n    if (!cache.has(id)) cache.set(id, await load(ctx, id));\n    return cache.get(id)!;\n  };\n}\nconst cached = memoize(item);\n${q("  return await cached(ctx, id);")}`, /`cache` \(a\.ts:25\), which lives as long as the isolate and keeps/],
+    ["the same, of documents", `function memoize(load: (ctx: QueryCtx, id: ItemId) => Promise<Item | null>) {\n  const cache = new Map<ItemId, Item | null>();\n  return async (ctx: QueryCtx, id: ItemId) => {\n    if (!cache.has(id)) cache.set(id, await load(ctx, id));\n    return cache.get(id)!;\n  };\n}\nconst cached = memoize(item);\n${q("  return await cached(ctx, id);")}`, /`cache` \(a\.ts:25\), which outlives a call, and `cache\.set\(id, await load\(ctx, id\)\)` \(a\.ts:27\) may change it/],
   ])("%s: the function stays async, so Ember refuses it", (_, source, why) => {
     const r = run(source);
     expect(r.out).toBe(source);
@@ -606,16 +606,24 @@ export const f = query({ handler: (ctx) => {
   });
 
   it.each<[string, string]>([
-    ["what is computed from its key alone", `const cache = new Map<string, RegExp>();\nfunction re(source: string) {\n  let r = cache.get(source);\n  if (!r) cache.set(source, (r = new RegExp(source)));\n  return r;\n}\n${q("  return re((await sure(ctx, id)).name).test(id);")}`],
-    ["what never comes from the database", `let calls = 0;\n${q("  calls++;\n  return await item(ctx, id);")}`],
     ["a constant that a local starts from", `const LIMIT = 500;\nexport const NAMES = ["a", "b"];\n${q("  let left = LIMIT;\n  let all = NAMES;\n  const rows = await ctx.db.query(\"items\").collect();\n  left -= rows.length;\n  all = rows.map((d: Item) => d.name);\n  return [left, all, (await item(ctx, id))?.name];")}`],
     ["a constant given to a parameter that is changed", `const PAGE = 10;\nfunction pages(size = PAGE, n: number) { size += n; return size; }\n${q("  const d = await sure(ctx, id);\n  return pages(PAGE, d.name.length);")}`],
     ["a component's client", `import { Counter } from "counter-client";\nconst counter = new Counter({} as never);\n${m('  const d = await sure(ctx, id);\n  counter.add(ctx, d.name, 1);\n  return d.name;')}`],
-    ["what only actions use", `const tokens = new Map<string, string>();\nexport const g = action({ handler: async (ctx) => {\n  tokens.set("a", await ctx.runQuery("a:f" as never, {}));\n} });\n${q("  return await item(ctx, id);")}`],
   ])("%s is left alone", (_, source) => {
     const r = run(source);
     expect(r.why).toBe("");
     expect(r.out).toMatch(/export const f = (query|mutation)\(\{ handler: \(ctx/);
+  });
+
+  // (What it keeps does not matter, nor who uses it: nothing here shows that it is no tenant's.)
+  it.each<[string, string, string, string]>([
+    ["what is computed from its key alone", `const cache = new Map<string, RegExp>();\nfunction re(source: string) {\n  let r = cache.get(source);\n  if (!r) cache.set(source, (r = new RegExp(source)));\n  return r;\n}\n${q("  return re((await sure(ctx, id)).name).test(id);")}`, "cache", "async"],
+    ["what never comes from the database", `let calls = 0;\n${q("  calls++;\n  return await item(ctx, id);")}`, "calls", "async"],
+    ["what only actions use", `const tokens = new Map<string, string>();\nexport const g = action({ handler: async (ctx) => {\n  tokens.set("a", await ctx.runQuery("a:f" as never, {}));\n} });\n${q("  return await item(ctx, id);")}`, "tokens", ""],
+  ])("%s: an item where it is declared", (_, source, name, keeps) => {
+    const r = run(source);
+    expect(r.manual.filter((x) => x.code === "module-state").map((x) => x.message)).toEqual([expect.stringMatching(new RegExp(`^.${name}. outlives a call`))]);
+    expect(r.out.includes("export const f = query({ handler: async (ctx")).toBe(!!keeps);
   });
 
   it("a builder is no cache: a thousand of them, each made from the one before, are not too deep for TypeScript", () => {
@@ -625,7 +633,7 @@ export const f = query({ handler: (ctx) => {
     const cache = "const names = new Map<string, Item | null>();\n";
     const r = run(`import { customCtx, customAction } from "convex-helpers/server/customFunctions";\n${many}${cache}export const g = m${N}({ args: {}, handler: async () => 1 } as any);\n${q("  const d = await item(ctx, id);\n  names.set(id, d);\n  return names.get(id);")}`);
     // What is a cache of the module's, beside them, is still seen.
-    expect(r.manual.filter((x) => x.code === "async-handler").map((x) => x.message)).toEqual([expect.stringMatching(/^query f stays async because .*`names`.*a module-level variable/)]);
+    expect(r.manual.filter((x) => x.code === "async-handler").map((x) => x.message)).toEqual([expect.stringMatching(/^query f stays async because .*`names`.*, which outlives a call, and `names\.set\(id, d\)`/)]);
   });
 
   it("the same factory called inside the function stays as it was for a reason of its own", () => {

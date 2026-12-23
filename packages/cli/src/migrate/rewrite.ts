@@ -700,7 +700,7 @@ export class FileRewriter {
     let hit = false;
     const visit = (n: ts.Node) => {
       if (hit) return;
-      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) {
+      if (ts.isIdentifier(n) && !ts.isImportSpecifier(n.parent) && n !== (s.declarations?.[0] as ts.NamedDeclaration | undefined)?.name && this.names(n, s)) {
         const inside = except && n.getStart(this.sf) >= except.getStart(this.sf) && n.end <= except.end;
         if (!inside && !this.e.consumed(n.getStart(this.sf), n.end)) hit = true;
       }
@@ -710,6 +710,13 @@ export class FileRewriter {
     return hit;
   }
 
+  /** Whether `n` is a use of `s`: `{ asyncMap }` and `export { asyncMap }` have a symbol of their own beside that of the name. */
+  private names(n: ts.Identifier, s: ts.Symbol | undefined): boolean {
+    const p = n.parent;
+    if (ts.isExportSpecifier(p)) return !p.parent.parent.moduleSpecifier && n === (p.propertyName ?? p.name) && this.a.checker.getExportSpecifierLocalTargetSymbol(p) === s;
+    return (this.a.symbolOf(n) === s && !!s) || (ts.isShorthandPropertyAssignment(p) && this.a.symbolOf(p) === s);
+  }
+
   /** Whether an imported name had uses and every one is in code an edit replaced. */
   private emptied(name: ts.Identifier): boolean {
     const s = this.a.symbolOf(name);
@@ -717,7 +724,7 @@ export class FileRewriter {
     let uses = 0;
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n)) return;
-      if (ts.isIdentifier(n) && n.text === name.text && (this.a.symbolOf(n) === s || (ts.isShorthandPropertyAssignment(n.parent) && this.a.symbolOf(n.parent) === s))) uses++;
+      if (ts.isIdentifier(n) && n.text === name.text && this.names(n, s)) uses++;
       ts.forEachChild(n, visit);
     };
     visit(this.sf);
@@ -730,7 +737,7 @@ export class FileRewriter {
     const uses: ts.Identifier[] = [];
     const visit = (n: ts.Node): void => {
       if (ts.isImportDeclaration(n)) return;
-      if (ts.isIdentifier(n) && n.text === spec.name.text && (this.a.symbolOf(n) === s || ts.isShorthandPropertyAssignment(n.parent) || ts.isExportSpecifier(n.parent))) uses.push(n);
+      if (ts.isIdentifier(n) && n.text === spec.name.text && this.names(n, s)) uses.push(n);
       ts.forEachChild(n, visit);
     };
     visit(this.sf);

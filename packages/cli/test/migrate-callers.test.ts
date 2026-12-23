@@ -188,6 +188,11 @@ const DROPPED: Record<string, [string, string, string?, string?]> = {
   storedKey: ["const mapF = new Map<any, number>();", "for (const f of mapF.keys()) await f(ctx);", "mapF.set(F, 1);"],
   storedSet: ["const setF = new Set<any>();", "for (const f of setF) await f(ctx);", "setF.add(F);"],
   storedMember: ["const keptF: any = {};", "await keptF.r.one(ctx);", "keptF.r = { one: F };"],
+  // (The same, by a package: a query may not write to a variable of the module at all, migrate-module-state.test.ts.)
+  handed: ["", "await F(ctx);", "keep(F);"],
+  handedKey: ["", "await F(ctx);", "keep(new Map<any, number>([[F, 1]]));"],
+  handedSet: ["", "await F(ctx);", "keep(new Set<any>([F]));"],
+  handedMember: ["", "await F(ctx);", "keep({ r: { one: F } });"],
   ownName: ["const keptF: any = {}; const goF = async function me(c: any): Promise<void> { keptF.f = me; await F(c); };", "await keptF.f(ctx);", "await goF(ctx);"],
   ownMap: ["const keptF: any = {}; const listF = { map(f: any) { keptF.f = f; } }; listF.map(F);", "await keptF.f(ctx);"],
   ownThen: ["const keptF: any = {}; const laterF = { then(f: any) { keptF.f = f; } }; laterF.then(F);", "await keptF.f(ctx);"],
@@ -266,7 +271,8 @@ describe("ember migrate convex: who may call a function", () => {
     const a = await app("callers-dropped", `${HEAD}import { keep } from "guards";\n${text}`, files);
     const names = Object.keys(DROPPED);
     const out = await answered(a, names.flatMap((n): Call[] => [{ fn: `${n}_q`, kind: "query" }, { fn: `${n}_a`, kind: "action" }]));
-    for (const n of ["stored", "storedKey", "storedSet", "storedMember"]) expect(a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`hands F_${n} on`)), n).toHaveLength(1);
+    for (const n of ["stored", "storedKey", "storedSet", "storedMember"]) expect(a.r.findings.filter((f) => f.severity === "manual" && new RegExp(`query ${n}_q stays async because it uses \`(kept|map|set)F_${n}\` .*, which outlives a call, and`).test(f.message)), n).toHaveLength(1);
+    for (const n of ["handed", "handedKey", "handedSet", "handedMember"]) expect(a.r.findings.filter((f) => f.severity === "manual" && f.message.includes(`hands F_${n} on`)), n).toHaveLength(1);
     expect(Object.fromEntries(names.filter((n) => JSON.stringify(out[`${n}_a`]!.converted) !== JSON.stringify(RIGHT)).map((n) => [n, out[`${n}_a`]]))).toEqual({});
     expect(holes(out)).toEqual({});
   }, 120_000);

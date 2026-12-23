@@ -171,7 +171,16 @@ describe("c. a write between the call and the await", () => {
 });
 
 describe("d. a Promise.all of writes whose failure is caught", () => {
-  const WIPE = 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  await Promise.all(ids.map((x) => ctx.db.delete(x)));\n}\n';
+  const ONCE = `class Once {
+  reads = 0;
+  constructor(readonly id: Id<"items">) {}
+  get v() {
+    if (this.reads++) throw new Error("read twice");
+    return this.id;
+  }
+}
+`;
+const WIPE = 'async function wipe(ctx: MutationCtx, ids: Id<"items">[]) {\n  await Promise.all(ids.map((x) => ctx.db.delete(x)));\n}\n';
   it.each([
     ["not caught", "    await Promise.all(ids.map((x) => ctx.db.delete(x)));", ""],
     ["elements that only read", "    try {\n      await Promise.all(ids.map((x) => ctx.db.get(x)));\n    } catch {\n      return 0;\n    }", ""],
@@ -225,6 +234,9 @@ describe("d. a Promise.all of writes whose failure is caught", () => {
     ["elements that list what they did", '    const done: string[] = [];\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        done.push(x);\n      }));\n    } catch {}\n    return done;', /an element changes `done\.push`/],
     ["elements that count what they did in a function", "    let n = 0;\n    const bump = () => {\n      n++;\n    };\n    try {\n      await Promise.all(ids.map(async (x) => {\n        await ctx.db.delete(x);\n        bump();\n      }));\n    } catch {}\n    return n;", /an element changes `n\+\+`/],
     ["an element that throws before it is a Promise", '    try {\n      await Promise.all(ids.map((x) => {\n        if (x === id) throw new Error("mine");\n        return ctx.db.delete(x);\n      }));\n    } catch {}', /an element may throw before it is a Promise \(`if \(x === id\) throw new Error\("mine"\);`, a\.ts:\d+\)/],
+    ["a getter that throws the second time", "    const once = new Once(id);\n    try {\n      await Promise.all([ctx.db.delete(ids[0]!), ctx.db.delete(once.v)]);\n    } catch {}", /an element changes `once\.v`/, ONCE],
+    ["the same, behind a type that only names it", "    const once: { v: Id<\"items\"> } = new Once(id);\n    try {\n      await Promise.all([ctx.db.delete(ids[0]!), ctx.db.delete(once.v)]);\n    } catch {}", /an element changes `once\.v`/, ONCE],
+    ["the same, by its key", "    const once = new Once(id);\n    try {\n      await Promise.all([ctx.db.delete(ids[0]!), ctx.db.delete(once[\"v\"])]);\n    } catch {}", /an element changes `once\["v"\]`/, ONCE],
     ["a callback that takes the list", "    const drop = (x: Id<\"items\">, i: number, all: Id<\"items\">[]) => ctx.db.delete(all[all.length - 1 - i]!);\n    try {\n      await Promise.all(ids.map(drop));\n    } catch {}", /its callback `drop` takes the list/],
     ["an array filled before, under another name", "    const ps: Promise<void>[] = [];\n    for (const x of ids) ps.push(ctx.db.delete(x));\n    const all = ps;\n    try {\n      await Promise.all(all);\n    } catch {}", /`all` is not made there\. Make the list inside the `Promise\.all`/],
     ["one that started before", '    try {\n      const p = ctx.db.delete(id);\n      await Promise.all([p, ctx.db.insert("logs", {})]);\n    } catch {}', /`p` started before it/],

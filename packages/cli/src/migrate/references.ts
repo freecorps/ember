@@ -36,6 +36,8 @@ export class References {
   private readonly resolved = new Map<ts.Identifier, readonly ts.Declaration[]>();
   private readonly writes = new Map<ts.Node, boolean>();
   private readonly found = new Map<ts.Node, readonly ts.Identifier[]>();
+  /** The names of the app's getters; "" for one whose name is made as it runs. */
+  private readonly getters = new Set<string>();
 
   constructor(a: Analysis) {
     this.a = a;
@@ -81,6 +83,18 @@ export class References {
     return this.exposures.get(d);
   }
 
+  /**
+   * Whether to read `m` (`x.name`, `x["name"]`) may run a getter of the app: that of its type, or, where the type only says
+   * that there is a member, of that name. A field of a row, or of an object that is written out, is none.
+   */
+  isGetter(m: ts.PropertyAccessExpression | ts.ElementAccessExpression): boolean {
+    const key = ts.isPropertyAccessExpression(m) ? m.name : skipOuter(m.argumentExpression);
+    const s = this.checker.getSymbolAtLocation(key) ?? (ts.isStringLiteralLike(key) ? this.checker.getTypeAtLocation(m.expression).getProperty(key.text) : undefined);
+    if (s && s.flags & ts.SymbolFlags.Accessor) return true;
+    if (!this.getters.size || this.checker.isArrayLikeType(this.checker.getTypeAtLocation(m.expression))) return false;
+    return (this.getters.has("") || this.getters.has(textOf(key) ?? "") || textOf(key) === undefined) && !(s?.declarations?.length && s.declarations.every((d) => ts.isPropertyAssignment(d) || ts.isShorthandPropertyAssignment(d)));
+  }
+
   private walk(sf: ts.SourceFile): void {
     const visit = (n: ts.Node): void => {
       if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return;
@@ -93,6 +107,7 @@ export class References {
       if (ts.isExportAssignment(n) && ts.isIdentifier(skipOuter(n.expression))) this.rename(skipOuter(n.expression) as ts.Identifier, "default");
       if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require"))) this.open(n.arguments[0], n);
       if (ts.isIdentifier(n)) this.use(n);
+      if (ts.isGetAccessor(n)) this.getters.add(textOf(n.name) ?? "");
       ts.forEachChild(n, visit);
     };
     visit(sf);
