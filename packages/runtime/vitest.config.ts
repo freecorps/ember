@@ -13,6 +13,9 @@ const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replica
 // The due turn's test seams (#247, src/due.ts `dueTest`: skipping step 2's `sync()`, a batch that kills the isolate): a
 // build-time constant of the `due` project only, inert unless a test sets one.
 const DUE_FLAG_ON = ["test/due-indexes.test.ts"];
+// The transaction guard's test hook (#493, src/cut-test.ts): stops a turn at a write, as a kill by the memory limit does.
+// A build-time constant of the `cut` project only, inert unless a test sets a target.
+const CUT_FLAG_ON = ["test/turn-guard.test.ts"];
 // In both projects (#218 slice 8, D-87): the singleton guard runs the `global` layout with pushed replicas in
 // `runtime` (an environment created before slice 8) and a new environment in `replicas` (born bucketed, #218 slice 8,
 // and in the pull layout, #220 slice 3), each with its own exact expectations.
@@ -31,6 +34,7 @@ const RUNTIME_WEIGHTS: Record<string, number> = {
   "test/due-indexes.test.ts": 22,
   "test/rows-written.test.ts": 18,
   "test/replicated-pull-shard.test.ts": 16,
+  "test/turn-guard.test.ts": 12,
   "test/catalog-gate-buckets.test.ts": 8,
   "test/directory-reader.test.ts": 6,
   "test/scheduler.test.ts": 6,
@@ -68,8 +72,9 @@ export default defineConfig({
     fileParallelism: false,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 1.5) },
     projects: [
-      { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON] } },
+      { extends: true, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
       { extends: true, define: { __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },
+      { extends: true, define: { __EMBER_CUT_TEST__: "true", __EMBER_DUE_TEST__: "true" }, test: { name: "cut", include: CUT_FLAG_ON } },
       { extends: true, define: { __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },
       { extends: true, define: { __EMBER_REPLICAS_TEST__: "true", __EMBER_DIR_TEST__: "true" }, test: { name: "replicas", include: [...REPLICAS_FLAG_ON, GUARD_BOTH] } },
     ],

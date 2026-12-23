@@ -236,6 +236,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   auth.leftOut = (n) => routes.has(n);
   auth.plan();
   for (const what of routes.closes) auth.config?.close(what);
+  auth.config?.written(program.getSourceFiles().filter((sf) => !sf.isDeclarationFile && !sf.fileName.includes("/node_modules/")));
   if (auth.active) reportReservedTables(a, auth.optionsNode);
 
   const errorsModule = free("errors");

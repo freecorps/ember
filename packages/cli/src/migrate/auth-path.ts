@@ -86,7 +86,7 @@ interface Call {
 type Shape = "primitive" | "flat" | "list" | ts.ObjectLiteralExpression | ts.ArrayLiteralExpression | undefined;
 
 /** An expression through the parentheses, the casts and the `!` around it. */
-function outer(x: ts.Node): ts.Node {
+export function outer(x: ts.Node): ts.Node {
   while (ts.isParenthesizedExpression(x.parent) || ts.isAsExpression(x.parent) || ts.isNonNullExpression(x.parent) || ts.isSatisfiesExpression(x.parent) || ts.isTypeAssertionExpression(x.parent)) x = x.parent;
   return x;
 }
@@ -96,9 +96,9 @@ const whole = (id: ts.Identifier): ts.Node => (ts.isPropertyAccessExpression(id.
 const partOf = (x: ts.Node): ts.PropertyAccessExpression | ts.ElementAccessExpression | undefined => ((ts.isPropertyAccessExpression(x.parent) || ts.isElementAccessExpression(x.parent)) && x.parent.expression === x ? x.parent : undefined);
 const keyIn = (p: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | undefined => (ts.isPropertyAccessExpression(p) ? p.name.text : ts.isStringLiteralLike(p.argumentExpression) || ts.isNumericLiteral(p.argumentExpression) ? p.argumentExpression.text : undefined);
 /** `process.env`, by any way of writing it. */
-const isEnv = (x: ts.Expression): boolean => (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && keyIn(x) === "env" && skipOuter(x.expression).getText() === "process";
+export const isEnv = (x: ts.Node): boolean => (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) && keyIn(x) === "env" && skipOuter(x.expression).getText() === "process";
 /** The code that writes the place `x` is: `x = …`, `delete x`, `x++`, `[x] = …`. */
-function writeOf(x: ts.Node): ts.Node | undefined {
+export function writeOf(x: ts.Node): ts.Node | undefined {
   const p = x.parent;
   if (ts.isBinaryExpression(p) && p.left === x && assigns(p.operatorToken.kind)) return p;
   if (ts.isDeleteExpression(p) || ((ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) && (p.operator === K.PlusPlusToken || p.operator === K.MinusMinusToken))) return p;
@@ -106,6 +106,29 @@ function writeOf(x: ts.Node): ts.Node | undefined {
   let n: ts.Node = x;
   while (ts.isArrayLiteralExpression(n.parent) || ts.isSpreadElement(n.parent) || ts.isObjectLiteralExpression(n.parent) || ts.isSpreadAssignment(n.parent) || ts.isParenthesizedExpression(n.parent) || ((ts.isPropertyAssignment(n.parent) || ts.isShorthandPropertyAssignment(n.parent)) && n.parent.name !== n)) n = n.parent;
   return n !== x && ts.isBinaryExpression(n.parent) && n.parent.left === n && n.parent.operatorToken.kind === K.EqualsToken ? n.parent : undefined;
+}
+
+/** The code of a file that writes the environment, with the variable it writes (undefined: not known here). */
+export function envWrites(a: Analysis, sf: ts.SourceFile): Array<{ node: ts.Node; name: string | undefined }> {
+  const out: Array<{ node: ts.Node; name: string | undefined }> = [];
+  const isAll = (x: ts.Node, depth = 0): boolean => {
+    if (isEnv(x)) return true;
+    if (!ts.isIdentifier(x) || depth > 8 || (ts.isPropertyAccessExpression(x.parent) && x.parent.name === x)) return false;
+    const init = a.constInit(x);
+    return init ? isAll(skipOuter(init), depth + 1) : /^(node:)?process$/.test(a.importOf(x)?.module ?? "") && a.importOf(x)?.name === "env";
+  };
+  const visit = (n: ts.Node): void => {
+    if (isAll(n)) {
+      const x = outer(n);
+      const part = partOf(x);
+      const call = ts.isCallExpression(x.parent) && x.parent.arguments[0] === x ? x.parent : undefined;
+      const node = writeOf(x) ?? (part ? writeOf(outer(part)) : call && /^(Object\.(assign|definePropert(y|ies))|Reflect\.(set|defineProperty|deleteProperty))$/.test(skipOuter(call.expression).getText()) ? call : undefined);
+      if (node) out.push({ node, name: part && keyIn(part) });
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return out;
 }
 
 /** A declaration of a value, but a parameter (or a part of one). */

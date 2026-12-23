@@ -5,7 +5,9 @@
 // patterns.ts) holds the positive cases end to end: golden output, codegen, tsc and emberTest.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import * as emberServer from "@freecorps/ember-server";
 import { Edits } from "../src/migrate/edits.ts";
 import { migrateConvex, rootsJson, type MigrateResult } from "../src/migrate/index.ts";
 import { TMP } from "./helpers.ts";
@@ -28,6 +30,24 @@ function snippet(files: Record<string, string>): MigrateResult {
 
 const HEAD = 'import { query, mutation, action, type QueryCtx, type MutationCtx, type ActionCtx } from "./_generated/server";\nimport { v } from "convex/values";\n';
 const manual = (r: MigrateResult) => r.findings.filter((f) => f.severity === "manual").map((f) => `${f.line}:${f.code}`);
+
+describe("the parentheses of `(await x).y`", () => {
+  it("only the await's own go, also around a call of a function written in place", () => {
+    const forms = {
+      "(await (() => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "(await (async () => ctx.db.get(id))())!._id": "(() => ctx.db.get(id))()!._id",
+      "((await (async () => (await ctx.db.get(id))!)()))._id": "((() => ctx.db.get(id)!)())._id",
+      "(await ctx.db.get((await (async () => id)())))!._id": "ctx.db.get((() => id)())!._id",
+      "(await (one)(ctx, id)).length": "(one)(ctx, id).length",
+    };
+    for (const [from, to] of Object.entries(forms)) {
+      const r = snippet({ "a.ts": `${HEAD}const one = async (ctx: QueryCtx, id: string) => (await ctx.db.query("t").collect());\nexport const q = query({ args: { id: v.string() }, handler: async (ctx, { id }: any) => {\n  return ${from};\n} });\n` });
+      const text = r.outputs["a.ts"]!;
+      expect(ts.transpileModule(text, { reportDiagnostics: true }).diagnostics?.map((d) => d.messageText), text).toEqual([]);
+      expect(text, from).toContain(`return ${to};`);
+    }
+  });
+});
 
 describe("item 3: indexed-access ctx types", () => {
   it("QueryCtx[\"db\"], Parameters<typeof fn>[0] (typed or a handler's ctx), aliases of either: synchronous", () => {
@@ -726,7 +746,7 @@ export const m = mutation(async (ctx) => {
     expect(a).toContain('import { sha256 as emberSha256, hmacSha256 } from "@freecorps/ember-server";');
     expect(a).toContain('function hex(text: string) {\n  const d = emberSha256(new TextEncoder().encode(text));');
     expect(a).toContain("return new Uint8Array(emberSha256(bytes)).byteLength;");
-    expect(a).toContain("const key = secret;\n  const sig = hmacSha256(key, body);");
+    expect(a).toContain('const key = secret;\n  if (!key.length) throw new DOMException("Zero-length key is not supported", "DataError");\n  const sig = hmacSha256(key, body);');
     expect(a).toContain("function both(text: string) {\n  return [hex(text), size(new Uint8Array(1))];");
     expect(a).toContain("export const m = mutation((ctx) => {");
     expect(manual(r)).toEqual([]);
@@ -760,6 +780,99 @@ export const direct = mutation(async (ctx) => new Uint8Array(await crypto.subtle
     const handlers = r.findings.filter((f) => f.code === "async-handler").map((f) => f.message);
     expect(handlers[0]).toContain("`sha1` (a.ts:3), an async function that is not a database helper");
     expect(handlers[1]).toContain('awaits `crypto.subtle.digest("SHA-512", …)` (WebCrypto is asynchronous: `sha256` and `hmacSha256` replace only an awaited SHA-256 digest');
+  });
+
+  describe("what WebCrypto refuses, the converted code refuses with the same error", () => {
+    const IMPORT = '{ name: "HMAC", hash: "SHA-256" }, false';
+    const MAC = `export async function raw(secret: Uint8Array, text: string) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)));
+}
+export async function encoded(secret: string, text: string) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["sign", "verify"]), body = enc.encode(text);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, body));
+}
+export async function wiped(secret: Uint8Array, text: string) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, ["sign"]);
+  secret.fill(0);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(text)));
+}
+export async function check(secret: string, sig: Uint8Array, text: string) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["verify"]);
+  return await crypto.subtle.verify("HMAC", key, sig, enc.encode(text));
+}
+export async function both(secret: string, sig: Uint8Array, text: string) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), ${IMPORT}, ["sign", "verify"]);
+  const mine = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(text)));
+  return mine.length === sig.length && (await crypto.subtle.verify("HMAC", key, sig, enc.encode(text)));
+}
+export async function unusable(secret: Uint8Array) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, []);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, secret));
+}
+export async function verifyOnly(secret: Uint8Array) {
+  const key = await crypto.subtle.importKey("raw", secret, ${IMPORT}, ["verify"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, secret));
+}
+`;
+    const NAMES = ["raw", "encoded", "wiped", "check", "both", "unusable", "verifyOnly"];
+    const r = snippet({ "a.ts": `${HEAD}${MAC}export const m = mutation(async () => [${NAMES.map((n) => `await ${n}(...([] as never))`).join(", ")}]);\n` });
+    type Fn = (...args: unknown[]) => unknown;
+    const load = (source: string): Record<string, Fn> => {
+      const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+      const exports: Record<string, Fn> = {};
+      const builders = { mutation: (f: unknown) => f };
+      new Function("exports", "require", js)(exports, (id: string) => (id === "@freecorps/ember-server" ? emberServer : builders));
+      return exports;
+    };
+    const was = load(HEAD + MAC);
+    const is = load(r.outputs["a.ts"]!);
+    /** What a call gives: its value, or the error. */
+    const outcome = async (f: Fn, args: unknown[]) => {
+      try {
+        return { value: await f(...args) };
+      } catch (e) {
+        return { name: (e as Error).name, message: (e as Error).message };
+      }
+    };
+    const empty = { name: "DataError", message: "Zero-length key is not supported" };
+
+    it("sign, with the key as raw bytes and as text through TextEncoder", async () => {
+      expect(r.outputs["a.ts"]).toContain("export function raw(secret: Uint8Array, text: string) {");
+      expect(r.outputs["a.ts"]).toContain('  const key = enc.encode(secret), body = enc.encode(text);\n  if (!key.length) throw new DOMException("Zero-length key is not supported", "DataError");');
+      for (const [name, none, some] of [["raw", new Uint8Array(0), new Uint8Array([1])], ["encoded", "", "k"]] as const) {
+        expect(await outcome(was[name]!, [none, "body"])).toEqual(empty);
+        expect(() => is[name]!(none, "body")).toThrow(expect.objectContaining(empty));
+        expect(is[name]!(some, "body")).toEqual(await was[name]!(some, "body"));
+        expect(is[name]!(some, "body")).toHaveLength(32);
+      }
+    });
+
+    it("the key is a copy of the bytes, as WebCrypto's, when they may be written after it", async () => {
+      expect(r.outputs["a.ts"]).toContain("  const key = new Uint8Array(secret);\n  if (!key.length)");
+      const mac = await was.wiped!(new Uint8Array([1, 2, 3]), "body");
+      expect(is.wiped!(new Uint8Array([1, 2, 3]), "body")).toEqual(mac);
+      expect(is.raw!(new Uint8Array([1, 2, 3]), "body")).toEqual(mac);
+    });
+
+    it("verify is not converted, so WebCrypto itself refuses the key", async () => {
+      for (const name of ["check", "both"]) {
+        expect(r.outputs["a.ts"]).toContain(`export async function ${name}(`);
+        expect(await outcome(was[name]!, ["", new Uint8Array(32), "body"])).toEqual(empty);
+        expect(await outcome(is[name]!, ["", new Uint8Array(32), "body"])).toEqual(empty);
+      }
+    });
+
+    it("a key that may not sign is not converted", async () => {
+      for (const [name, error] of [["unusable", "SyntaxError"], ["verifyOnly", "InvalidAccessError"]] as const) {
+        const refused = await outcome(was[name]!, [new Uint8Array(1)]);
+        expect(refused).toMatchObject({ name: error });
+        expect(await outcome(is[name]!, [new Uint8Array(1)])).toEqual(refused);
+      }
+    });
   });
 
   it("negative: a helper some caller does not await (.then) stays async", () => {

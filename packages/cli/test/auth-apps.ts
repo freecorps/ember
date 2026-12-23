@@ -21,7 +21,8 @@ type Options = Record<string, unknown>;
 type Hook = (user: { email: string }) => unknown;
 
 /** Runs modules (paths from the project's root) with stand-ins for the packages; `given`: what `betterAuth()` was last given. */
-function runner(files: Files, env: Record<string, string>) {
+function runner(files: Files, given: Record<string, string>) {
+  const env = { ...given }; // (what one app writes in it is its own)
   const cache = new Map<string, { exports: Record<string, unknown> }>();
   const at: { given?: Options; routes: Array<(http: unknown) => void> } = { routes: [] };
   const rules: Array<(email: string) => void> = [];
@@ -32,7 +33,7 @@ function runner(files: Files, env: Record<string, string>) {
   const lib: Record<string, unknown> = {
     createClient: () => ({ adapter: () => ({}), registerRoutes: (http: { routes: unknown[] }, create: () => unknown) => void http.routes.push(create) }),
     betterAuth: (o: Options) => ((at.given = o), { api: {}, options: o, handler: () => null }),
-    convex: plugin("convex"), organization: plugin("organization"),
+    convex: plugin("convex"), organization: plugin("organization"), jwt: plugin("jwt"),
     httpRouter: () => {
       const routes: unknown[] = [];
       return { routes, route: (r: { handler: unknown }) => void routes.push(r.handler) };
@@ -381,5 +382,13 @@ export async function both(app: Pick<App, "files" | "says">, env: Record<string,
   }
   // (One inside a callback: the deploy refuses it too, test/auth-todo.test.ts.)
   if (/\btodo\(/.test(r.outputs["auth.config.ts"] ?? "")) converted = "closed";
-  return { original: await meaning(original), converted: converted === "closed" ? converted : await meaning(converted), manual, config: r.outputs["auth.config.ts"] ?? "" };
+  // A Worker from before compatibility date 2025-04-01: `defineAuth` is given the variables, and a module reads none.
+  const starved = async () => {
+    try {
+      return await meaning(resolveAuthConfig(runner(out, {}).load("ember/auth.config.ts").default as never, { ...env, EMBER_PROJECT: "app" }) as unknown as Options);
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+  return { original: await meaning(original), converted: converted === "closed" ? converted : await meaning(converted), starved, manual, config: r.outputs["auth.config.ts"] ?? "" };
 }

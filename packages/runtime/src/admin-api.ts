@@ -21,6 +21,7 @@ import { deriveRevokeTargets, eachLimited, fromAuthKinds, knownClaims, REVOKE_IN
 import type { CopyAnswer, CopyArgs, LegacyCatalog, LegacyStatus, OpenAnswer, StartAnswer, VerifyAnswer } from "./directory-legacy.ts";
 import { singletonScopesAvailable } from "./singletons.ts";
 import { readLimited, readLimitedText } from "./body.ts";
+import { READ_ONLY_CODES } from "./turn-guard.ts";
 import { parse } from "./wire.ts";
 import { validate, withDefaults } from "@freecorps/ember-values";
 
@@ -449,8 +450,8 @@ function actAs(raw: unknown): Identity | null | { error: string } {
   return { subject: r.subject, issuer: DASHBOARD_ISSUER, iat: now, exp: now + 60, ...(r.claims ? { claims: r.claims as Record<string, unknown> } : {}) };
 }
 
-/** The codes a refused shard answers with (`MigrationRefused`, a failing migration DDL, `StorageFormatTooNew`, `RuntimeSchemaTooNew`). */
-export const REFUSED_CODES: readonly string[] = ["MigrationRefused", "MigrationFailed", "StorageFormatTooNew", "RuntimeSchemaTooNew"];
+/** The codes a refused shard answers with (`MigrationRefused`, a failing migration DDL, `StorageFormatTooNew`, or a read-only stop at boot). */
+export const REFUSED_CODES: readonly string[] = ["MigrationRefused", "MigrationFailed", "StorageFormatTooNew", ...READ_ONLY_CODES];
 
 /** `import/files` checks its rows' objects this many at a time. */
 const IMPORT_HEAD_CONCURRENCY = 16;

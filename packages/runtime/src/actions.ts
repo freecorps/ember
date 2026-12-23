@@ -3,6 +3,7 @@
 // Durable Object (its own transaction). Internal functions are callable from actions; clients only reach public ones.
 
 import {
+  actionRun,
   authAdminCtx,
   checkAccess,
   checkedEnv,
@@ -46,6 +47,7 @@ import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
 import type { RpcBudget } from "./directory-merge.ts";
 import { invocationBudget, readCatalogPage, readerLimits } from "./directory-reader.ts";
+import { refusedCommit } from "./turn-guard.ts";
 
 /** What an action needs from a shard: the Shard DO's RPC surface (a stub, or the DO itself). */
 export interface ShardApi extends FileRpc, ExternalIndexRpc {
@@ -149,6 +151,9 @@ export function actionDispatch(config: EmberConfig, fn: string): { dispatch?: "s
  */
 const errInfo = (e: unknown): WireError => {
   const w = errorInfo(e, "Error");
+  const refused = refusedCommit(w.message);
+  // The reset fails every pending call of the shard, one whose transaction was saved in an earlier turn included.
+  if (refused) w.message = `the shard ${refused}; the call may have run if it had finished before`;
   if (e instanceof ActionCallError && e.kind !== "app" && e.code === "Unavailable" && e.data !== undefined && w.data === undefined) w.data = e.data as WireData;
   return w;
 };
@@ -291,7 +296,8 @@ export class ActionRunner {
     try {
       const system = !!opts.system && identity === null;
       checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
-      const value = await f.handler({ ...this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() })), fail: failApi(f) }, args);
+      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }));
+      const value = await actionRun((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");
         if (r) return r;
@@ -357,7 +363,8 @@ export class ActionRunner {
     try {
       shard = typeof route.shard === "function" ? route.shard(request) : (route.shard ?? "global:main");
       if (!isValidShardName(shard)) throw new ActionCallError("bad_shard", `Invalid shard ${JSON.stringify(shard)} for ${label}`);
-      const res = await route.handler.handler(this.ctx(shard, identity, scope), request);
+      const ctx = this.ctx(shard, identity, scope);
+      const res = await actionRun((own) => route.handler.handler(own(ctx), request));
       if (!(res instanceof Response)) throw new Error(`${label} did not return a Response`);
       status = res.status;
       return res;

@@ -13,7 +13,7 @@ import { posix } from "node:path";
 import ts from "typescript";
 import type { AuthTodoAdds } from "@freecorps/ember-auth";
 import { isAsync, isFnNode, isTypeOnly, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
-import { loadedBy, quiet, type OptionsPath, type Problem, sharedPackage } from "./auth-path.ts";
+import { envWrites, loadedBy, outer, quiet, type OptionsPath, type Problem, sharedPackage, writeOf } from "./auth-path.ts";
 import { Edits, reindent } from "./edits.ts";
 
 export const BETTER_AUTH_PKG = /^@convex-dev\/better-auth(\/|$)/;
@@ -56,6 +56,8 @@ export interface AuthConfigResult {
   carried: (st: ts.Statement) => boolean;
   /** Makes the file throw when it loads, until `what` is ported. */
   close: (what: string, adds?: AuthTodoAdds) => void;
+  /** Refuses, and reports, the variables the options read that code of these files writes. */
+  written: (files: Iterable<ts.SourceFile>) => void;
 }
 
 /** Options no one's access depends on: one that cannot move is left out (and reported) instead of closing the app. */
@@ -115,15 +117,20 @@ const OF_MODULE = /^(require|module|exports|__dirname|__filename)$/;
 const GENERATED = /(^|\/)_generated(\/|$)/;
 const GENERATED_SERVER = /^\.{1,2}\/(.*\/)?_generated\/server(\.js|\.ts)?$/;
 
-/** The name `x.NAME`, `x!.NAME` or `(x as any)["NAME"]` reads; undefined when it is computed, or `x` is used in any other way. */
+/** The name `x.NAME`, `x!.NAME` or `(x as any)["NAME"]` reads; undefined when it is computed or written (`x.NAME++`), or `x` is used in any other way. */
 function readOf(x: ts.Node): { name: string; node: ts.Expression } | undefined {
-  while (ts.isParenthesizedExpression(x.parent) || ts.isAsExpression(x.parent) || ts.isNonNullExpression(x.parent) || ts.isSatisfiesExpression(x.parent) || ts.isTypeAssertionExpression(x.parent)) x = x.parent;
+  x = outer(x);
   const p = x.parent;
   const name = ts.isPropertyAccessExpression(p) && p.expression === x ? p.name.text : ts.isElementAccessExpression(p) && p.expression === x && ts.isStringLiteralLike(p.argumentExpression) ? p.argumentExpression.text : undefined;
-  if (name === undefined) return undefined;
-  const by = p.parent;
-  const written = (ts.isBinaryExpression(by) && by.left === p && by.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && by.operatorToken.kind <= ts.SyntaxKind.LastAssignment) || ts.isDeleteExpression(by);
-  return written ? undefined : { name, node: p as ts.Expression };
+  return name === undefined || writeOf(outer(p)) ? undefined : { name, node: p as ts.Expression };
+}
+
+/** The names that `const { A, B } = process.env` reads; undefined when `x` is used in any other way. */
+function namesIn(x: ts.Node): string[] | undefined {
+  const d = outer(x).parent;
+  if (!ts.isVariableDeclaration(d) || !ts.isObjectBindingPattern(d.name)) return undefined;
+  const names = d.name.elements.map((e) => (e.dotDotDotToken ? undefined : keyOf(e.propertyName ?? e.name)));
+  return names.every((n) => n !== undefined) ? names : undefined;
 }
 
 /** The local name of the module-level `env` an import of `_generated/server` brings, when that is all it brings. */
@@ -280,6 +287,15 @@ export function returned(fn: FnNode): ts.Expression[] {
   return out;
 }
 
+/** An object literal's text with a comma after its last property: after the property itself, not after a comment that follows it. */
+function withLastComma(text: string): string {
+  const st = ts.createSourceFile("options.ts", `(${text})`, ts.ScriptTarget.Latest).statements[0];
+  const o = st && ts.isExpressionStatement(st) ? skipOuter(st.expression) : undefined;
+  if (!o || !ts.isObjectLiteralExpression(o) || !o.properties.length || o.properties.hasTrailingComma) return text;
+  const end = o.properties[o.properties.length - 1]!.end - 1;
+  return `${text.slice(0, end)},${text.slice(end)}`;
+}
+
 export class AuthConfigWriter {
   private readonly a: Analysis;
   private readonly sf: ts.SourceFile;
@@ -310,6 +326,8 @@ export class AuthConfigWriter {
   private readonly lists = new Set<ts.ArrayLiteralExpression>();
   private readonly plugins: Plugins = { organization: false, unknown: [], teams: false, roles: false, calls: new Map() };
   private usesEnv = false;
+  /** The variables the options read here; undefined: not all are in sight. */
+  private envNames: Set<string> | undefined = new Set();
   /** The variables the modules it imports read by themselves, by file. */
   private readonly moduleEnv = new Map<string, Set<string>>();
   private readonly envSeen = new Set<ts.Node>();
@@ -358,6 +376,7 @@ export class AuthConfigWriter {
       replaced: (n) => this.within(n),
       closes: (n) => this.within(n) && !this.within(n, this.open),
       carried: (st) => this.need.decls.has(st),
+      written: (files) => this.written(files),
       close: (what, adds) => void this.closed.push({ what, ...(adds ? { adds } : {}) }),
       text: (organization, indexes) => this.render(options, organization, indexes),
     };
@@ -987,6 +1006,23 @@ export class AuthConfigWriter {
     };
     visit(n);
   }
+  /**
+   * A variable that the options read and the app writes, wherever it does: `defineAuth` is given the variables as they were
+   * deployed, and the Auth Durable Object does not run what the app does as it loads.
+   */
+  private written(files: Iterable<ts.SourceFile>): void {
+    const own = this.need.imports.has("./_generated/server") ? undefined : this.envNames;
+    const names = own && new Set([...own, ...[...this.moduleEnv.values()].flatMap((x) => [...x])]);
+    if (names && !names.size) return;
+    for (const sf of files) {
+      for (const { node, name } of envWrites(this.a, sf)) {
+        if (names && name !== undefined && !names.has(name)) continue;
+        const what = name === undefined ? "variables of the environment" : `\`${name}\``;
+        this.closed.push({ what: `${what.replaceAll("`", "")}, which ${this.a.where(node)} writes`, adds: "tables" });
+        this.a.find(node, "manual", "auth-config", `\`${quiet(node)}\` writes ${what}, and Better Auth's options read ${name === undefined ? "the environment" : "it"}: they run in the Auth Durable Object, which is given the variables as they are deployed and never runs this. Write the value the options had in ember/auth.config.ts, or set the variable to it (\`ember env set\`). A \`todo(…)\` there makes \`ember deploy\` refuse until you do`);
+      }
+    }
+  }
   /** `process.env` → `vars`, one typed object, so a test of it narrows it as it did (`vars.X ? { id: vars.X } : {}`). */
   private envReads(n: ts.Node): void {
     const visit = (x: ts.Node): void => {
@@ -1003,6 +1039,9 @@ export class AuthConfigWriter {
           return;
         }
         this.usesEnv = true;
+        const names = name !== undefined ? [name] : namesIn(x);
+        if (names) for (const v of names) this.envNames?.add(v);
+        else this.envNames = undefined;
         this.e.replace(x.getStart(this.sf), x.end, this.vars);
         if (name === undefined) this.dropped.push({ node: x, message: `\`${this.short(p)}\`: the variables are read from the \`env\` of \`defineAuth((env) => …)\` now; set each one it reads (\`ember env set\`), since their names are not all in sight` });
         return;
@@ -1035,8 +1074,7 @@ export class AuthConfigWriter {
     const settings = [...(organization ? [`replicate: { ${this.replicate(indexes)} }`] : []), ...this.ember];
     const note = organization ? "  // Better Auth's organization tables, copied read-only into each organization's shard (`auth:member`, …).\n" : "";
     const extra = settings.length ? `${note}  ember: { ${settings.join(", ")} },\n` : "";
-    const inner = body.slice(1, -1).trimEnd();
-    body = `{${inner}${inner.trim() && !/,$|\*\/$/.test(inner) ? "," : ""}\n${extra}}`;
+    body = `${withLastComma(body).slice(0, -1).trimEnd()}\n${extra}}`;
     if (!factory) out.push(`export default defineAuth(${body});`);
     else {
       const env = [...decls, body].some((t) => /(^|[^.\w$])env(?![\w$:])/.test(t)) ? "authEnv" : "env";

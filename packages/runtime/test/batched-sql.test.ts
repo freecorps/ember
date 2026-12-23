@@ -90,13 +90,15 @@ describe("batched SQL on DO SQLite", () => {
     annotate(`DO SQLite, 500 rows — claim: ${JSON.stringify(now.claim)} (per row: ${JSON.stringify(before.claim)}); ack: ${JSON.stringify(now.ack)} (per row: ${JSON.stringify(before.ack)}); release of 102: ${JSON.stringify(now.release)}`);
     expect(now.left).toEqual(before.left);
     expect(now.left).toHaveLength(102);
-    expect(now.claim.statements).toBe(2 + Math.ceil(500 / 86)); // sqlite_master (first call on this driver), rows, UPDATEs (the token is made in JS)
-    expect(before.claim.statements).toBe(503);
+    // sqlite_master (first call on this driver), rows, UPDATEs (the token is made in JS), and the transaction guard
+    // (turn-guard.ts): its tables (this driver's first write), its opening and its closing.
+    expect(now.claim.statements).toBe(2 + Math.ceil(500 / 86) + 3);
+    expect(before.claim.statements).toBe(503 + 3);
     expect(now.claim.rowsWritten).toBe(before.claim.rowsWritten);
     expect(now.ack.value).toBe(OUTBOX_PENDING_CAP); // 102 pending, counted up to the cap
     expect(before.ack.value).toBe(102);
     expect(now.ack.rowsWritten).toBe(before.ack.rowsWritten);
-    expect(now.ack.statements).toBe(Math.ceil(501 / 43) + 2 + 2 + 1 + 1); // DELETEs, leftovers read, re-pended, enqueued, count
+    expect(now.ack.statements).toBe(Math.ceil(501 / 43) + 2 + 2 + 1 + 1 + 2); // DELETEs, leftovers read, re-pended, enqueued, count; the guard's opening and closing
     expect(before.ack.statements).toBeGreaterThan(600);
     expect(now.release!.statements).toBe(Math.ceil(102 / 88));
   });

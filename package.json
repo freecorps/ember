@@ -22,7 +22,8 @@
     "release:stage": "bun scripts/release.ts stage",
     "release:publish": "bun scripts/release.ts publish",
     "lint:any": "bun scripts/check-any.ts",
-    "lint:singletons": "bun scripts/check-singletons.ts"
+    "lint:singletons": "bun scripts/check-singletons.ts",
+    "lint:turn-guard": "bun scripts/check-turn-guard.ts"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
