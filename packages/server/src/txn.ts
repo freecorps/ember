@@ -9,7 +9,7 @@
 //
 // The first `get` of a mutation creates the value; the engine flushes every used slot after the handler, its `onSuccess`
 // hooks and the `returns` check, in the same transaction. The rules (order, savepoints, a slot already flushed) are here;
-// the engine calls `begin` / `rollback` / `flush` / `close`.
+// the engine calls `nested` (a mutation it runs), `alone`, `rollback`, `flush` and `close`.
 
 import { EmberError } from "./errors.ts";
 import type { AnyDataModel, GenericDataModel } from "./schema.ts";
