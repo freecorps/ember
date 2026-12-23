@@ -6084,6 +6084,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** RPC (`ember auth events skip --kind profile`): a stuck user's newest row skipped and recorded, or `notStuck`. */
   async authInboxSkip(shard: string, userId: string, force = false): Promise<SkipAnswer> {
     this.setShardName(shard);
+    if (this.readOnlyStop) throw new Error("authInboxSkip: the shard refuses to run: nothing was skipped");
     if (!this.hasInbox()) return { notStuck: true };
     const r = this.driver.transaction(() => inboxSkip(this.driver, userId, Date.now(), force));
     this.nextInboxAt = undefined;
@@ -6314,6 +6315,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** RPC (`ember auth events skip --kind session`): the event a stuck user fails on, skipped and recorded, or `notStuck`. */
   async authSessionSkip(shard: string, userId: string, force = false): Promise<SessionSkipAnswer> {
     this.setShardName(shard);
+    if (this.readOnlyStop) throw new Error("authSessionSkip: the shard refuses to run: nothing was skipped");
     if (!this.hasSessions()) return { notStuck: true };
     const r = this.driver.transaction(() => sessionSkip(this.driver, userId, Date.now(), force));
     this.nextSessionAt = undefined;

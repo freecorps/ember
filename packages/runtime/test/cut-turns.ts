@@ -41,7 +41,7 @@ const WORDS = "text busy second never job x";
 export const later = 3_600_000;
 export const realNow = Date.now;
 export const INBOX = [1, 2].map((n) => ({ pseq: n, fn: "t:nothing", args: { event: "create", user: { id: `u${n}` }, key: `create:u${n}:1`, uver: 1, at: 1 } }));
-const SESSIONS = [1, 2].map((n) => ({ pseq: n, fn: "t:nothing", args: { kind: "userGone", userId: `u${n}`, key: `k${n}`, sev: 1, at: 1 } }));
+export const SESSIONS = [1, 2].map((n) => ({ pseq: n, fn: "t:nothing", args: { kind: "userGone", userId: `u${n}`, key: `k${n}`, sev: 1, at: 1 } }));
 export const functions = {
   t: {
     add: mutation({ args: { room: v.string(), n: v.number() }, handler: (ctx, a) => app(ctx).db.insert("docs", { body: `text ${a.n}`, ...a }) }),
@@ -187,7 +187,7 @@ let deployed: EmberConfig | undefined;
 // ------------------------------------------------------------------ driving a shard
 
 /** What the turns call: the shard's RPCs and its private boot. */
-export type Inst = Pick<Shard, "alarm" | "authInbox" | "authSessionEvents" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
+export type Inst = Pick<Shard, "alarm" | "authInbox" | "authInboxSkip" | "authSessionEvents" | "authSessionSkip" | "cancelJob" | "enqueueJob" | "fileGenerateUpload" | "importBatch" | "importBegin" | "importExport" | "importFinish" | "inspect" | "mutation" | "query" | "registerShard" | "restoreFinish" | "settleActionJobs" | "status"> & { boot(): Promise<void>; env: Record<string, unknown>; cfg: EmberConfig; recordBookmark(reason: string): Promise<unknown>; registerInCatalog(resync: boolean): Promise<void> };
 export const inside = <T>(shard: string, f: (i: Inst, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(shard), (i, s) => f(i as unknown as Inst, s));
 export const idOf = (shard: string) => env.SHARD.idFromName(shard).toString();
 export const mutate = (i: Inst, shard: string, fn: string, args: unknown = {}) => i.mutation(shard, fn, args, null, true);
