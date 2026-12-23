@@ -215,6 +215,23 @@ export class GidxSource {
     this.exists = true;
   }
 
+  /** Whether the state is of this schema's indexes: if not, `migrated` has not run for it here. Read at every boot. */
+  get current(): boolean {
+    const states = this.states();
+    return states.size === this.byId.size && [...this.byId.keys()].every((i) => states.has(i));
+  }
+
+  /** The tables were rewritten (another storage format), and a row's number may be another one: a resend in progress starts over. */
+  rewind(): void {
+    if (this.job()?.index) this.exec("UPDATE _ember_gidx_job SET cursor = NULL");
+    this.reset();
+  }
+
+  /** A transaction or savepoint of the caller rolled back: it may have made the tables. */
+  rolledBack(): void {
+    this.exists = undefined;
+  }
+
   /** Forgets what is in memory: after a migration, a restore or an aborted transaction. */
   reset(): void {
     this.exists = undefined;
@@ -427,6 +444,12 @@ export class GidxSource {
     return out;
   }
 
+  /** Whether `answer` will be one statement at most, which needs no transaction around it: the usual batch. */
+  answersInOne(call: GidxCall, reply: GidxReply): boolean {
+    const lane = this.lane(call.index, call.b);
+    return reply.ok && call.kind === "batch" && !!lane && lane.more === call.more && !lane.attempts && !this.inFlight.get(laneKey(call.index, call.b))?.page;
+  }
+
   /** The bucket's answer to `call`. `epoch`: the engine's, for a bucket that says this shard went back. */
   answer(call: GidxCall, reply: Exclude<GidxReply, { why: "old" }>, epoch: string): void {
     const { index, b } = call;
@@ -469,15 +492,19 @@ export class GidxSource {
     }
   }
 
-  /** `call` got no answer: the lane, alone, waits until `nextAt`. `error` must not hold a key (§3.9). */
-  failed(call: GidxCall, error: string, nextAt: number): void {
+  /**
+   * `call` got no answer: the lane, alone, waits until `nextAt` (of its failures in a row). One statement. `error` must not
+   * hold a key (§3.9).
+   */
+  failed(call: GidxCall, error: string, nextAt: (attempts: number) => number): void {
     const k = laneKey(call.index, call.b);
     if (this.inFlight.get(k)?.call !== call) return;
     this.inFlight.delete(k);
+    const at = nextAt((this.lane(call.index, call.b)?.attempts ?? 0) + 1);
     this.exec(
       `INSERT INTO _ember_gidx_lanes (index_id, b, ep, nonce, attempts, next_at, last_error) VALUES (?, ?, 0, '', 1, ?, ?)
        ON CONFLICT (index_id, b) DO UPDATE SET attempts = attempts + 1, next_at = excluded.next_at, last_error = excluded.last_error`,
-      call.index, call.b, nextAt, error,
+      call.index, call.b, at, error,
     );
   }
 
@@ -572,11 +599,44 @@ export class GidxSource {
       }
       return this.job();
     }
-    const lane = this.exec("SELECT index_id, b FROM _ember_gidx_lanes WHERE owed = 1 ORDER BY index_id, b LIMIT 1")[0];
+    const lane = this.owedLane();
     if (!lane) return undefined;
     this.exec("INSERT INTO _ember_gidx_job (one, index_id, b, build) VALUES (1, ?, ?, 0)", lane.index_id as string, Number(lane.b));
     this.exec("UPDATE _ember_gidx_lanes SET owed = 0 WHERE index_id = ? AND b = ?", lane.index_id as string, Number(lane.b));
     return this.job();
+  }
+
+  /** A lane that is owed a resend, of an index that is not held back: that one's waits for a version that sends it. */
+  private owedLane(): SqlRow | undefined {
+    for (const { id } of this.indexes) {
+      const r = this.target(id) ? this.exec("SELECT index_id, b FROM _ember_gidx_lanes WHERE index_id = ? AND owed = 1 ORDER BY b LIMIT 1", id)[0] : undefined;
+      if (r) return r;
+    }
+    return undefined;
+  }
+
+  /** Whether `reopen` or `resend` has something to do now, not only once a lane is answered. */
+  owesStep(): boolean {
+    if (!this.hasTables() || this.page) return false;
+    const states = this.states();
+    return !!this.job() || this.indexes.some((i) => (states.get(i.id)?.build ?? 0) < this.target(i.id)) || !!this.owedLane();
+  }
+
+  /** Whether a bucket is still to hear that this shard's history broke, or that a resend began (§3.6). */
+  unopened(): boolean {
+    return !!this.job()?.open || this.indexes.some(({ id }) => this.target(id) > 0 && this.closed(id));
+  }
+
+  private closed(index: string): boolean {
+    return this.hasTables() && this.exec("SELECT 1 AS x FROM _ember_gidx_lanes WHERE index_id = ? AND ep = 0 LIMIT 1", index).length > 0;
+  }
+
+  /** For `inspect()`: the pairs that wait and since when, and the lanes whose last call failed. */
+  lag(index: string): { waiting: number; since: number | null; failing: number; lastError: string | null } {
+    if (!this.hasTables()) return { waiting: 0, since: null, failing: 0, lastError: null };
+    const out = this.exec("SELECT COUNT(*) AS n, MIN(at) AS at FROM _ember_gidx_out WHERE index_id = ?", index)[0]!;
+    const bad = this.exec("SELECT COUNT(*) AS n, MAX(last_error) AS e FROM _ember_gidx_lanes WHERE index_id = ? AND attempts > 0", index)[0]!;
+    return { waiting: Number(out.n), since: out.at === null ? null : Number(out.at), failing: Number(bad.n), lastError: bad.e as string | null };
   }
 
   /** Once every lane has the page: the cursor moves, or the resend ends (its lanes then say `more: false`, `work`). */
@@ -601,8 +661,7 @@ export class GidxSource {
   builds(): Map<string, number> {
     const states = this.states();
     const reopening = !!this.job()?.open;
-    const closed = (index: string) => reopening || (this.hasTables() && this.exec("SELECT 1 AS x FROM _ember_gidx_lanes WHERE index_id = ? AND ep = 0 LIMIT 1", index).length > 0);
-    return new Map(this.indexes.map((i) => [i.id, closed(i.id) ? 0 : (states.get(i.id)?.build ?? 0)]));
+    return new Map(this.indexes.map((i) => [i.id, reopening || this.closed(i.id) ? 0 : (states.get(i.id)?.build ?? 0)]));
   }
 }
 

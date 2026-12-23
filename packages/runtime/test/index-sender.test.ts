@@ -1,0 +1,422 @@
+// A shard's changes on their way to the index buckets (docs/design/routing.md §3.3, §3.6, §3.7, #248): when a batch leaves,
+// what a bucket that does not answer costs, what survives a crash, and the events that make a shard send everything
+// again. The protocol itself is tested in packages/server/test/gidx.test.ts and checked by the model.
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defineSchema, defineTable, DIR_PROTOCOL, gidxBucketOf, gidxDigests, gidxKeyOf, globalIndexesOf, internalMutation, makeId, mutation, unsafeRef, v, type GlobalIndexClaimant } from "@freecorps/ember-server";
+import { setEmberConfig } from "../src/config.ts";
+import { dirTest } from "../src/directory.ts";
+import type { EmberConfig } from "../src/index.ts";
+import { INDEX_SENDER } from "../src/index-sender.ts";
+import { Shard } from "../src/shard.ts";
+import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
+import { gidxStub } from "../src/stubs.ts";
+import { shardStub, sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
+
+const N = 32;
+const L = { p: DIR_PROTOCOL, n: N, incarnation: "inc-1" };
+const SECRET = "directory-secret-of-the-tests";
+const vars = env as unknown as { EMBER_GIDX: string | undefined; EMBER_DIRECTORY_SECRET: string | undefined };
+
+const boxes = () => defineTable({ address: v.optional(v.string()), note: v.optional(v.string()) });
+const schema = defineSchema({ tables: { boxes: boxes().index("by_address", ["address"], { global: true }) } });
+const plain = defineSchema({ tables: { boxes: boxes().index("by_address", ["address"]) } });
+const { id: IX } = globalIndexesOf(schema.manifest)[0]!;
+
+type Db = { insert(t: string, d: unknown): string; patch(id: string, f: unknown): void; delete(id: string): void };
+type Ctx = { db: Db; scheduler: { runAfter(ms: number, fn: unknown, args: unknown): string } };
+const app = (ctx: unknown) => ctx as Ctx;
+const functions = {
+  boxes: {
+    put: mutation({ args: { addresses: v.array(v.string()) }, handler: (ctx, a) => a.addresses.map((address) => app(ctx).db.insert("boxes", { address })) }),
+    bare: mutation({ args: { n: v.number() }, handler: (ctx, a) => void Array.from({ length: a.n }, () => app(ctx).db.insert("boxes", {})) }),
+    patch: mutation({ args: { id: v.string(), f: v.any() }, handler: (ctx, a) => void app(ctx).db.patch(a.id, a.f) }),
+    del: mutation({ args: { id: v.string() }, handler: (ctx, a) => void app(ctx).db.delete(a.id) }),
+    later: mutation({ args: { address: v.string() }, handler: (ctx, a) => void app(ctx).scheduler.runAfter(0, unsafeRef<"mutation">("boxes:fromJob"), a) }),
+    fromJob: internalMutation({ args: { address: v.string() }, handler: (ctx, a) => void app(ctx).db.insert("boxes", { address: a.address }) }),
+  },
+};
+/** Every shard that boots from now on runs this version. */
+const deploy = (o: { build?: number; global?: boolean } = {}) => {
+  setEmberConfig({ ...config, schema: o.global === false ? plain : schema, functions, triggers: undefined, app: undefined } as unknown as EmberConfig);
+  vars.EMBER_GIDX = o.build ? JSON.stringify({ [IX]: o.build }) : undefined;
+};
+
+type Inner = { version: number; epoch: string; lastArmed: number | null | undefined; storedAlarm: number | null; armAlarm(): void; getMeta(k: string): string | null };
+const inside = <T>(name: string, fn: (i: Inner, s: DurableObjectState) => T | Promise<T>): Promise<T> => runInDurableObject(shardStub(name), (i: Shard, s) => fn(i as unknown as Inner, s));
+const sql = (name: string, q: string) => inside(name, (_i, s) => s.storage.sql.exec(q).toArray());
+const waiting = async (name: string) => Number((await sql(name, "SELECT COUNT(*) AS n FROM _ember_gidx_out"))[0]!.n);
+const run = async (name: string, fn: string, args: unknown): Promise<unknown> => {
+  const r = await shardStub(name).mutation(name, `boxes:${fn}`, args, null);
+  if (!r.ok) throw new Error(`${r.error.code}: ${r.error.message}`);
+  return r.value;
+};
+const fresh = (kind = "org") => `${kind}:${crypto.randomUUID().slice(0, 12)}`;
+/** An address no other test uses. */
+const addr = (x: string) => `${x}-${crypto.randomUUID().slice(0, 8)}@example.test`;
+const bucketOf = (address: string) => gidxBucketOf(IX, gidxKeyOf([address]), N);
+
+const lookup = async (address: string, build = 1): Promise<{ claimants: GlobalIndexClaimant[]; complete: boolean }> => {
+  const d = await gidxDigests(SECRET);
+  const r = await gidxStub(env as never, bucketOf(address)).gidxLookup({ ...L, b: bucketOf(address), index: IX, dk: await d.of(IX, gidxKeyOf([address])), build, check: d.check });
+  if (!r.ok) throw new Error(r.message);
+  return r;
+};
+const claims = async (address: string) => (await lookup(address)).claimants.map((c) => c.shard);
+const until = <T>(fn: () => T | Promise<T>, timeout = 15_000): Promise<T> => vi.waitFor(fn, { timeout, interval: 25 });
+const delivered = (name: string) => until(async () => expect(await waiting(name)).toBe(0));
+/** What the walk of a build does with one shard: until it is done. */
+const walked = (name: string, build: number) => until(async () => expect(await shardStub(name).gidxArm(name)).toEqual({ done: { [IX]: build }, refused: null }));
+
+type Receive = Shard["gidxReceive"];
+/** Every request to a bucket, seen or answered by the test instead. */
+function network(on: (a: Parameters<Receive>[0], pass: () => ReturnType<Receive>) => ReturnType<Receive>) {
+  const real = Shard.prototype.gidxReceive;
+  return vi.spyOn(Shard.prototype, "gidxReceive").mockImplementation(function (this: Shard, a) {
+    return on(a, () => real.call(this, a));
+  });
+}
+
+beforeEach(() => {
+  dirTest.layout = `buckets:${N}:${L.incarnation}`;
+  vars.EMBER_DIRECTORY_SECRET = SECRET;
+  deploy({ build: 1 });
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  dirTest.layout = undefined;
+  vars.EMBER_DIRECTORY_SECRET = undefined;
+  vars.EMBER_GIDX = undefined;
+  setEmberConfig(config);
+});
+
+describe("from a commit to the bucket", () => {
+  it("an insert, a key that moves, an edit that leaves it, a delete; also from a scheduled job", async () => {
+    const [org, a, b, c] = [fresh(), addr("a"), addr("b"), addr("c")];
+    const [id] = (await run(org, "put", { addresses: [a] })) as [string];
+    await until(async () => expect(await claims(a)).toEqual([org]));
+    await run(org, "patch", { id, f: { address: b } });
+    await until(async () => expect([await claims(a), await claims(b)]).toEqual([[], [org]]));
+    await run(org, "patch", { id, f: { note: "x" } });
+    expect(await waiting(org)).toBe(0);
+    await run(org, "del", { id });
+    await until(async () => expect(await claims(b)).toEqual([]));
+    await run(org, "later", { address: c });
+    await until(async () => expect(await claims(c)).toEqual([org]));
+    // No commit wrote after its change record, which would have opened the transaction's guard again.
+    expect((await shardStub(org).inspect()).stats).toMatchObject({ guardReopened: 0 });
+  });
+
+  it("two shards that claim one key are both there, and no delivery reaches a singleton", async () => {
+    const [x, y, a] = [fresh(), fresh(), addr("a")];
+    await run(x, "put", { addresses: [a] });
+    await run(y, "put", { addresses: [a] });
+    await until(async () => expect((await claims(a)).sort()).toEqual([x, y].sort()));
+    const before = singletonTotals();
+    await run(x, "put", { addresses: [addr("b")] });
+    await delivered(x);
+    expect(singletonCallsBetween(before, singletonTotals())).toEqual([]);
+  });
+
+  it("a burst of commits of one bucket is a few batches, one at a time, and at most one alarm", async () => {
+    const org = fresh();
+    let under = 0;
+    let most = 0;
+    const seen: number[] = [];
+    network(async (a, pass) => {
+      most = Math.max(most, ++under);
+      seen.push(a.calls.reduce((n, c) => n + c.pairs.length, 0));
+      try {
+        return await pass();
+      } finally {
+        under--;
+      }
+    });
+    const [first] = (await run(org, "put", { addresses: [addr("x")] })) as [string];
+    await delivered(org);
+    const same = Array.from({ length: 4000 }, (_, i) => `n${i}@example.test`).filter((x) => bucketOf(x) === 3).slice(0, 40);
+    expect(same).toHaveLength(40);
+    seen.length = 0;
+    const alarm = await inside(org, (i) => i.storedAlarm);
+    for (const address of same) await run(org, "patch", { id: first, f: { address } });
+    await delivered(org);
+    // 40 commits, 40 keys that came and 39 that went, in batches 200 ms apart.
+    expect([seen.length < 20, most]).toEqual([true, 1]);
+    expect(await claims(same[39]!)).toEqual([org]);
+    expect(await inside(org, (i) => i.storedAlarm)).toBe(alarm);
+  });
+});
+
+describe("a bucket that does not answer", () => {
+  it("its lane waits, longer after each failure; the others go on; and the shard's `inspect` says so", async () => {
+    const org = fresh();
+    const a = addr("a");
+    const down = bucketOf(a);
+    let b = addr("b");
+    while (bucketOf(b) === down) b = addr("b");
+    let tries = 0;
+    let up = false;
+    network(async (x, pass) => {
+      if (x.b !== down || up) return pass();
+      tries++;
+      throw new Error("the bucket is down");
+    });
+    await run(org, "put", { addresses: [a, b] });
+    await until(async () => expect(await claims(b)).toEqual([org]));
+    const at = await inside(org, (i) => i.storedAlarm!);
+    // The alarm of the first retry, and no request before it.
+    expect(at - Date.now()).toBeLessThanOrEqual(1100);
+    await until(() => expect(tries).toBeGreaterThan(2));
+    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", build: 0, target: 1, waiting: 1, since: expect.any(Number), failing: 1, lastError: "Unavailable: the bucket is down" }]);
+    up = true;
+    await until(async () => expect(await claims(a)).toEqual([org]));
+    expect((await shardStub(org).inspect()).globalIndexes).toEqual([{ index: "boxes.by_address", build: 1, target: 1, waiting: 0, since: null, failing: 0, lastError: null }]);
+  });
+
+  it("a crash with a delivery under way: the alarm of the commit's own turn sends it again", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    let hang = true;
+    network((_a, pass) => (hang ? new Promise(() => {}) : pass()));
+    await run(org, "put", { addresses: [a] });
+    const at = await inside(org, (_i, s) => s.storage.getAlarm());
+    expect(at! - Date.now()).toBeLessThanOrEqual(INDEX_SENDER.fallbackMs);
+    hang = false;
+    // The next instance does not wait for it: something is owed, and nobody is sending it.
+    await inside(org, (_i, s) => s.abort("test: a crash")).catch(() => undefined);
+    await shardStub(org).inspect();
+    await until(async () => expect(await claims(a)).toEqual([org]), 5000);
+  });
+
+  it("a shard that is reset while the isolate imports the key does not stop the others", async () => {
+    const [gone, org, a] = [fresh(), fresh(), addr("a")];
+    for (const name of [gone, org]) await run(name, "bare", { n: 1 });
+    vars.EMBER_DIRECTORY_SECRET = `${SECRET}-2`;
+    const importKey = crypto.subtle.importKey.bind(crypto.subtle);
+    let asked = 0;
+    const spy = vi.spyOn(crypto.subtle, "importKey").mockImplementation((async (...x: Parameters<typeof importKey>) => {
+      // The first one's key never comes: its shard is reset.
+      if (!asked++) await new Promise(() => {});
+      return importKey(...x);
+    }) as never);
+    for (const name of [gone, org]) await evictDurableObject(shardStub(name));
+    await run(gone, "put", { addresses: [addr("x")] });
+    await until(() => expect(asked).toBe(1));
+    await inside(gone, (_i, s) => s.abort("test: a crash")).catch(() => undefined);
+    await run(org, "put", { addresses: [a] });
+    await delivered(org);
+    spy.mockRestore();
+  });
+
+  it("while a delivery is under way the alarm behind it stays where it is, whatever else arms", async () => {
+    const org = fresh();
+    network(() => new Promise(() => {}));
+    await run(org, "put", { addresses: [addr("a")] });
+    const at = await inside(org, (i) => i.storedAlarm!);
+    await sleep(50);
+    await inside(org, (i) => i.armAlarm());
+    expect(await inside(org, (i) => i.storedAlarm)).toBe(at);
+  });
+
+  it("a shed delivery waits as long as the bucket says", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    network(async () => ({ ok: false, code: "DirectoryBusy", reason: "deliveries", message: "busy", retryAfterMs: 45_000 }) as unknown as Awaited<ReturnType<Receive>>);
+    await run(org, "put", { addresses: [a] });
+    await until(async () => expect((await shardStub(org).inspect()).globalIndexes[0]).toMatchObject({ failing: 1, lastError: "DirectoryBusy: busy" }));
+    const [lane] = await sql(org, "SELECT next_at FROM _ember_gidx_lanes");
+    expect(Number(lane!.next_at) - Date.now()).toBeGreaterThan(40_000);
+  });
+});
+
+describe("held back", () => {
+  it("no build is named: the pairs wait, nothing is sent and no alarm runs for them; the version that names one sends them", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    deploy();
+    const sent = network((_a, pass) => pass());
+    await run(org, "put", { addresses: [a] });
+    await sleep(300);
+    expect([sent.mock.calls.length, await waiting(org), await inside(org, (i) => (i as unknown as { gidx: { nextAt(n: number): number | null } }).gidx.nextAt(Date.now() + INDEX_SENDER.fallbackMs))]).toEqual([0, 1, null]);
+    deploy({ build: 1 });
+    await evictDurableObject(shardStub(org));
+    await walked(org, 1);
+    expect(await claims(a)).toEqual([org]);
+  });
+
+  it("without the secret a mutation does not fail, and the shard says it once", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    vars.EMBER_DIRECTORY_SECRET = undefined;
+    const said = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await run(org, "put", { addresses: [a] });
+    await run(org, "put", { addresses: [addr("b")] });
+    await sleep(50);
+    expect(said.mock.calls.filter(([m]) => String(m).includes("EMBER_DIRECTORY_SECRET"))).toHaveLength(1);
+    expect([await waiting(org), (await shardStub(org).gidxArm(org)).done]).toEqual([2, { [IX]: 0 }]);
+    vars.EMBER_DIRECTORY_SECRET = SECRET;
+    await evictDurableObject(shardStub(org));
+    await walked(org, 1);
+    expect(await claims(a)).toEqual([org]);
+  });
+
+  it("an environment without index buckets keeps nothing and sends nothing", async () => {
+    dirTest.layout = undefined;
+    const org = fresh();
+    await run(org, "put", { addresses: [addr("a")] });
+    expect(await sql(org, "SELECT name FROM sqlite_master WHERE name LIKE '\\_ember\\_gidx%' ESCAPE '\\'")).toEqual([]);
+  });
+});
+
+describe("everything again", () => {
+  it("a deploy that adds the index: a shard with 1,200 rows sends them, and is done with the build only then", async () => {
+    const org = fresh();
+    const some = Array.from({ length: 1200 }, (_, i) => `${org}-${i}@example.test`);
+    deploy({ global: false });
+    await run(org, "put", { addresses: some.slice(0, 600) });
+    await run(org, "put", { addresses: some.slice(600) });
+    deploy({ build: 7 });
+    await evictDurableObject(shardStub(org));
+    expect((await shardStub(org).gidxArm(org)).done).toEqual({ [IX]: 0 });
+    // Mutations go on meanwhile.
+    const late = addr("late");
+    await run(org, "put", { addresses: [late] });
+    await walked(org, 7);
+    await delivered(org);
+    for (const a of [some[0]!, some[599]!, some[1199]!, late]) expect((await lookup(a, 7)).claimants.map((c) => c.shard)).toEqual([org]);
+  });
+
+  it("a deploy that removes the index leaves nothing of it in the shard", async () => {
+    const org = fresh();
+    await run(org, "put", { addresses: [addr("a")] });
+    await delivered(org);
+    deploy({ global: false });
+    await evictDurableObject(shardStub(org));
+    await run(org, "put", { addresses: [addr("b")] });
+    for (const t of ["out", "lanes", "state", "job"]) expect(await sql(org, `SELECT * FROM _ember_gidx_${t}`)).toEqual([]);
+  });
+
+  it("a restore: every bucket hears of it before `restoreFinish` answers, and a row it undid is no claimant any more", async () => {
+    const [org, kept, undone] = [fresh(), addr("kept"), addr("undone")];
+    await run(org, "put", { addresses: [kept] });
+    await delivered(org);
+    const [id] = (await run(org, "put", { addresses: [undone] })) as [string];
+    await until(async () => expect(await claims(undone)).toEqual([org]));
+    await inside(org, (_i, s) => void ((s.storage as { onNextSessionRestoreBookmark: (b: string) => Promise<string> }).onNextSessionRestoreBookmark = async () => "undo"));
+    const mark = (await shardStub(org).bookmarks(org))[0]!.bookmark;
+    const p = await shardStub(org).restorePrepare(org, mark, "t");
+    // What a restore to before `undone` leaves.
+    await inside(org, (_i, s) => {
+      s.storage.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'restore_pending'");
+      s.storage.sql.exec("DELETE FROM boxes WHERE _id = ?", id);
+    });
+    await evictDurableObject(shardStub(org));
+    const opened = new Set<number>();
+    network(async (a, pass) => {
+      const r = await pass();
+      if (r.ok && a.calls.some((c, i) => c.kind === "open" && r.replies[i]!.ok)) opened.add(a.b);
+      return r;
+    });
+    await shardStub(org).restoreFinish(org, { nonce: p.nonce, instance: p.instance, rows: p.rows, undo: p.undo, bookmark: mark, label: "t" });
+    expect(opened.size).toBe(N);
+    await walked(org, 1);
+    await until(async () => expect([await claims(kept), await claims(undone)]).toEqual([[org], []]));
+  });
+
+  it("another epoch than the one the shard's state names (a restore by an older runtime): the same", async () => {
+    const [org, a] = [fresh(), addr("a")];
+    await run(org, "put", { addresses: [a] });
+    await delivered(org);
+    await inside(org, (_i, s) => void s.storage.sql.exec("UPDATE _ember_rt_meta SET v = 'another' WHERE k = 'epoch'"));
+    await evictDurableObject(shardStub(org));
+    const opened = new Set<number>();
+    network((x, pass) => {
+      if (x.calls.some((c) => c.kind === "open")) opened.add(x.b);
+      return pass();
+    });
+    await walked(org, 1);
+    expect([opened.size, await claims(a)]).toEqual([N, [org]]);
+  });
+
+  it("a bucket that lost its data: the shard's next batch there sends all of that bucket's keys again", async () => {
+    const org = fresh();
+    const same = Array.from({ length: 4000 }, (_, i) => `${org}-${i}@example.test`).filter((x) => bucketOf(x) === 9).slice(0, 3);
+    await run(org, "put", { addresses: same.slice(0, 2) });
+    await delivered(org);
+    await runInDurableObject(gidxStub(env as never, 9), (_i: Shard, s) => {
+      for (const t of ["", "_sources", "_indexes"]) s.storage.sql.exec(`DELETE FROM _ember_gidx${t}`);
+    });
+    await run(org, "put", { addresses: same.slice(2) });
+    await until(async () => expect((await Promise.all(same.map(claims))).flat()).toEqual([org, org, org]));
+  });
+});
+
+describe("an import", () => {
+  it("writes its pairs with its rows and takes a version, which a restart keeps; no resend", async () => {
+    const [org, before, a, b] = [fresh(), addr("before"), addr("a"), addr("b")];
+    await run(org, "put", { addresses: [before] });
+    await delivered(org);
+    const epoch = await inside(org, (i) => i.epoch);
+    const v0 = await inside(org, (i) => i.version);
+    expect(await shardStub(org).importBegin(org, { tables: ["boxes"] })).toMatchObject({ ok: true });
+    const ids = [makeId("boxes", 5, Math.random), makeId("boxes", 6, Math.random)];
+    const r = await shardStub(org).importBatch(org, { table: "boxes", docs: [{ _id: ids[0], _creationTime: 5, address: a }, { _id: ids[1], _creationTime: 6, address: b }] });
+    expect(r).toMatchObject({ ok: true, value: { written: 2, invalid: [] } });
+    await until(async () => expect([await claims(a), await claims(b)]).toEqual([[org], [org]]));
+    expect(await shardStub(org).importBatch(org, { table: "boxes", deletes: [ids[0]!] })).toMatchObject({ ok: true });
+    await until(async () => expect(await claims(a)).toEqual([]));
+    expect(await shardStub(org).importFinish(org)).toMatchObject({ ok: true });
+    // Two steps had pairs. The state goes with the new epoch: nothing is owed.
+    expect(await inside(org, (i) => [i.epoch === epoch, i.version])).toEqual([false, v0 + 2]);
+    const calls = network((_a, pass) => pass());
+    await evictDurableObject(shardStub(org));
+    expect(await inside(org, (i) => i.version)).toBe(v0 + 2);
+    expect((await shardStub(org).gidxArm(org)).done).toEqual({ [IX]: 1 });
+    await sleep(300);
+    expect([calls.mock.calls.length, await claims(before)]).toEqual([0, [org]]);
+    // The next commit is above it.
+    await run(org, "put", { addresses: [a] });
+    await until(async () => expect(await claims(a)).toEqual([org]));
+  });
+});
+
+describe("the cost", () => {
+  it("rows written in the shard and in the bucket for one row with one global index (§3.10)", async () => {
+    const cost = async (global: boolean) => {
+      deploy({ global, build: 1 });
+      const org = fresh();
+      const [a, b, c] = Array.from({ length: 6000 }, (_, i) => `${org}-${i}@example.test`).filter((x) => bucketOf(x) === 11) as [string, string, string];
+      const [id] = (await run(org, "put", { addresses: [a] })) as [string];
+      const settled = async () => (global ? delivered(org) : undefined);
+      await settled();
+      let written = 0;
+      if (global)
+        await runInDurableObject(gidxStub(env as never, 11), (i: Shard) => {
+          // Its calls alone: other tests' shards may still write to this bucket.
+          const { gidx } = (i as unknown as { dir: { gidx: { receive(m: { shard: string }): unknown; driver: { exec(...a: unknown[]): { rowsWritten: number } } } } }).dir;
+          const [receive, exec] = [gidx.receive.bind(gidx), gidx.driver.exec];
+          let mine = false;
+          gidx.driver.exec = (...x) => {
+            const r = exec(...x);
+            if (mine) written += r.rowsWritten;
+            return r;
+          };
+          gidx.receive = (m) => {
+            mine = m.shard === org;
+            const r = receive(m);
+            mine = false;
+            return r;
+          };
+        });
+      const out: Array<[shard: number, bucket: number]> = [];
+      for (const step of [() => run(org, "patch", { id, f: { note: "y" } }), () => run(org, "patch", { id, f: { address: b } }), () => run(org, "put", { addresses: [c] }), () => run(org, "del", { id })]) {
+        const w0 = (await shardStub(org).inspect()).rows.written;
+        written = 0;
+        await step();
+        await settled();
+        out.push([(await shardStub(org).inspect()).rows.written - w0, written]);
+      }
+      return out;
+    };
+    const [without, withIndex] = [await cost(false), await cost(true)];
+    // An edit that leaves the key, a key that moves, an insert, a delete. In the bucket the entries, and the batch's mark.
+    expect(withIndex.map(([shard, bucket], i) => [shard - without[i]![0], bucket])).toEqual([[0, 0], [4, 3], [2, 2], [2, 2]]);
+  });
+});

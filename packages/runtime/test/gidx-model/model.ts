@@ -39,6 +39,7 @@ export const BUGS = {
   "old-calls-count": "a bucket takes a call that names a build from before the index was removed",
   "lookup-ignores-since": "a lookup of a version from before the index was removed can be complete",
   "held-back-drops-owed": "a version that holds the index back ends a lane's resend, and nothing owes it any more",
+  "held-back-resent": "a lane of an index that is held back is resent, and given up again, without end",
   "epochs-start-at-one": "every new source starts at epoch 1, as one that was forgotten did",
   "resend-keeps-epochs": "a resend for a new build does not open the lanes anew",
   "job-widened-keeps-cursor": "a resend that ends takes the shard's build of now, not the one it began with",
@@ -238,11 +239,6 @@ export class GidxModel implements Model<State> {
     this.crash(x);
     if (this.has("boot-drops-job")) x.job = null;
     for (let i = 0; i < this.j.indexes; i++) {
-      // Held back: the resend in progress is over, and a lane's is owed again.
-      if (x.on[i] && !x.env[i] && x.job?.i === i) {
-        if (x.job.b !== -1 && !this.has("held-back-drops-owed")) x.lanes[this.lane(i, x.job.b)]!.owed = 1;
-        x.job = null;
-      }
       if (x.has[i] === x.on[i]) continue;
       x.has[i] = x.on[i]!;
       const empty = !x.row.some((k) => k);
@@ -333,11 +329,24 @@ export class GidxModel implements Model<State> {
   }
   private startable(x: Source): Resend | null {
     if (x.job) return x.job.i >= 0 && x.env[x.job.i] ? x.job : null;
+    return this.nextJob(x);
+  }
+  private nextJob(x: Source): Resend | null {
     for (let i = 0; i < this.j.indexes; i++) if (x.on[i] && x.st[i]! < x.env[i]!) return { i, b: -1, build: x.env[i]!, cur: 0, open: 0 };
-    const l = x.lanes.findIndex((y) => y?.owed === 1);
+    const l = x.lanes.findIndex((y, at) => y?.owed === 1 && (x.env[Math.floor(at / this.j.buckets)]! > 0 || this.has("held-back-resent")));
     return l < 0 ? null : { i: Math.floor(l / this.j.buckets), b: l % this.j.buckets, build: 0, cur: 0, open: 0 };
   }
+  /** A resend of an index that this version holds back: the next step ends it, and a lane's is owed again. */
+  private heldBack(x: Source): boolean {
+    return x.job !== null && x.job.i >= 0 && !x.env[x.job.i];
+  }
   private resend(x: Source) {
+    if (this.heldBack(x)) {
+      if (x.job!.b !== -1 && !this.has("held-back-drops-owed")) x.lanes[this.lane(x.job!.i, x.job!.b)]!.owed = 1;
+      // In the code the next one starts at once. Apart, so that the checker, which skips a step that changes nothing, sees a loop.
+      x.job = null;
+      return;
+    }
     const job = this.startable(x)!;
     if (!x.job) {
       x.job = { ...job };
@@ -490,7 +499,7 @@ export class GidxModel implements Model<State> {
               y.job!.open &= ~(1 << b);
               if (!y.job!.open) y.job = null;
             });
-      if (!x.page && this.startable(x)) step("progress", `s${s} reads a page`, (n) => this.resend(n.src[s]!));
+      if (!x.page && (this.startable(x) || this.heldBack(x))) step("progress", `s${s} reads a page`, (n) => this.resend(n.src[s]!));
       for (let i = 0; i < indexes; i++)
         for (let b = 0; b < buckets; b++) {
           const l = this.lane(i, b);

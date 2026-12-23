@@ -94,6 +94,7 @@ const SEEDS: Record<Bug, [job: string, breaks: RegExp]> = {
   "old-calls-count": ["remove, late", /^[279]:/],
   "lookup-ignores-since": ["remove, rollback", /^4:/],
   "held-back-drops-owed": ["forget, two rows, rollback", /^[24]:/],
+  "held-back-resent": ["forget, two rows, rollback", LIVELOCK],
   "epochs-start-at-one": ["forget, two rows, late", /^[24]:/],
   "resend-keeps-epochs": ["lost writes, two rows, build", /^2:/],
   "job-widened-keeps-cursor": ["first build, two pages, wipe, build", /^4:/],

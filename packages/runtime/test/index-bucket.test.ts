@@ -323,4 +323,23 @@ describe("what is void is deleted by the alarm", () => {
     await idle(b);
     expect(await rows(b, "SELECT COUNT(*) FROM _ember_gidx_sources")).toEqual([[0]]);
   });
+
+  it("a turn that fails and cannot arm the next one either fails as a whole, so that the platform repeats it", async () => {
+    const b = 20;
+    quiet();
+    await receive(b, opening("org:a", 1, ["a"]));
+    const ended = await onStorage(stub(b), async (s, i) => {
+      const { dir } = i as unknown as { dir: IndexBucket };
+      vi.spyOn(dir, "work").mockImplementation(() => {
+        throw new Error("no work");
+      });
+      const armed = vi.spyOn(s, "setAlarm").mockImplementation(async () => {
+        await Promise.resolve();
+        throw new Error("no alarm");
+      });
+      const how = await i.alarm().then(() => "ended", (e: unknown) => (e as Error).message);
+      return [how, armed.mock.calls.length];
+    });
+    expect(ended).toEqual(["no alarm", 1]);
+  });
 });
