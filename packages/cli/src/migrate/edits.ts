@@ -45,9 +45,9 @@ export class Edits {
     for (const p of parts) if (typeof p !== "string" && (p[0] < start || p[1] > end || p[0] > p[1])) throw new Error(`rearrange part ${p[0]}..${p[1]} outside ${start}..${end}`);
     this.list.push({ start, end, text: "", seq: seq++, parts });
   }
-  /** Whether [start, end) lies inside a range some edit replaces (the code there is gone). */
+  /** Whether [start, end) lies inside a range some edit replaces, or outside the parts a rearrange keeps (the code there is gone). */
   consumed(start: number, end: number): boolean {
-    return this.list.some((e) => !e.parts && e.end > e.start && e.start <= start && end <= e.end);
+    return this.list.some((e) => e.end > e.start && e.start <= start && end <= e.end && !e.parts?.some((p) => typeof p !== "string" && p[0] <= start && end <= p[1]));
   }
   get size(): number {
     return this.list.length;

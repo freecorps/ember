@@ -417,7 +417,7 @@ export function runLocalMutation(fn: AnyRegisteredFunction, args: unknown, o: Lo
   // The server's transaction budget: a replica has none.
   const meta = { getTransactionMetrics: call("ctx.meta.getTransactionMetrics") };
   // `ctx.authCommands` (#235, docs/design/auth-commands.md §2): a local run records nothing; the server's run writes the command.
-  const ctx = { db, auth: authApi(identity), fail: failApi(fn), now, random, scheduler, storage, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta, authCommands: localAuthCommands(), txn: localTxn() };
+  const ctx = { db, auth: authApi(identity, undefined, call("ctx.auth.user")), fail: failApi(fn), now, random, scheduler, storage, runQuery: call("ctx.runQuery"), runMutation: call("ctx.runMutation"), meta, authCommands: localAuthCommands(), txn: localTxn() };
   const value = syncRun("mutation", "(local)", () => fn.handler(ctx, a));
   if (value && typeof (value as PromiseLike<unknown>).then === "function") {
     Promise.resolve(value).catch(() => {});
