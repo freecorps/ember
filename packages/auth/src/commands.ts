@@ -53,6 +53,7 @@ import { getCurrentAdapter, getCurrentDBAdapterAsyncLocalStorage, runWithTransac
 import type { DBAdapter, Where } from "@better-auth/core/db/adapter";
 import { checkActive, checkTeam, ownRows, owns, Permanent, READ_OPS, refusal, tenantFields, visible } from "./command-authority.ts";
 import { commandAuthority, type CommandAuthority } from "./command-classes.ts";
+import { addressWhere, asStored, oneRow, onlyOne } from "./command-members.ts";
 import { countSeats, createTeamMember, teamsOf } from "./command-teams.ts";
 import { usesNumericIds } from "./ddl.ts";
 import { hiddenFieldsOf } from "./hidden.ts";
@@ -451,8 +452,8 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     return fields[name]!;
   };
   /**
-   * One value of a command's JSON as the adapter takes it: a `date` from ms or an ISO string, a user's email in lower
-   * case (as Better Auth writes and looks it up). A value the field cannot hold is a permanent `ValidationError`:
+   * One value of a command's JSON as the adapter takes it: a `date` from ms or an ISO string, a user's or an invitation's
+   * email in lower case (as Better Auth writes and looks it up). A value the field cannot hold is a permanent `ValidationError`:
    * sent on to SQLite it would throw on every try and hold its pair for ever.
    */
   const valueToDb = (model: string, name: string, field: Fields[string] | null, x: unknown): unknown => {
@@ -472,7 +473,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     // An enum field's type is the list of its values.
     if (typeof x !== (type === "number" || type === "boolean" ? type : "string")) throw bad();
     if (Array.isArray(type) && !(type as readonly string[]).includes(x as string)) throw new Permanent("ValidationError", `${model}.${name} is one of ${type.join(", ")}`);
-    return model === "user" && name === "email" ? (x as string).toLowerCase() : x;
+    return (model === "user" || model === "invitation") && name === "email" ? (x as string).toLowerCase() : x;
   };
   const toDb = (options: BetterAuthOptions, model: string, data: Record<string, unknown>): Record<string, unknown> => {
     const fields = fieldsOf(options, model);
@@ -507,6 +508,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const one = (x: unknown) => valueToDb(model, c.field, field, x);
       const list = c.operator === "in" || c.operator === "not_in";
       if (list && !Array.isArray(c.value)) throw new Permanent("ValidationError", `${model}.${c.field}: ${c.operator} takes a list`);
+      if (model === "invitation" && c.field === "email") return addressWhere(c, one);
       return { ...c, value: (list ? (c.value as unknown[]).map(one) : one(c.value)) as Where["value"] };
     });
   };
@@ -558,7 +560,15 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       const data = toDb(ctx.options, c.model, c.data);
       await checkTeam(a, db, c);
       const created: object | null = await userKnown(ctx, db, c, t, () =>
-        c.model === "teamMember" ? hooks.createWithHooks(data, model, { fn: (d) => createTeamMember(db, d as Record<string, unknown>) }) : hooks.createWithHooks(data, model),
+        hooks.createWithHooks(data, model, {
+          // After the hooks, which may change the row: what the table must not hold twice is looked up on what is written.
+          fn: async (d) => {
+            const next = asStored(c.model, d as Record<string, unknown>);
+            if (c.model === "teamMember") return createTeamMember(db, next);
+            await onlyOne(db, c.model, next, now());
+            return db.create({ model: c.model, data: next, forceAllowId: true });
+          },
+        }),
       );
       if (!created) throw refusedBy("create");
       return written(data, created);
@@ -576,14 +586,22 @@ export function createCommandApplier(deps: CommandApplierDeps) {
       await countSeats(db, teams);
       return { count: typeof count === "number" ? count : 0 };
     }
-    const row = where && (await db.findOne<{ id: string } & Record<string, unknown>>({ model: c.model, where }));
+    const row = where && (await oneRow<{ id: string } & Record<string, unknown>>(db, { model: c.model, where }, now()));
     if (!row || !(await owns(a, db, c.model, row))) throw new Permanent("NotFound", noRow(c));
-    // One row, by its id: a `where` that matches several names the one read here.
+    // One row, by its id: a `where` that matches several names the one read here (`oneRow`).
     const byId: Where[] = [{ field: "id", value: row.id }];
     if (c.op === "update") {
       const set = toDb(ctx.options, c.model, c.data);
       const data = c.model === "session" ? await checkActive(a, db, row, set) : set;
-      const updated: object | null = await userKnown(ctx, db, c, t, () => hooks.updateWithHooks(data, byId, model));
+      const updated: object | null = await userKnown(ctx, db, c, t, () =>
+        hooks.updateWithHooks(data, byId, model, {
+          fn: async (d) => {
+            const update = asStored(c.model, d as Record<string, unknown>);
+            await onlyOne(db, c.model, { ...row, ...update }, now(), row);
+            return db.update({ model: c.model, where: byId, update });
+          },
+        }),
+      );
       if (!updated) throw refusedBy("update");
       return written({ ...row, ...data }, updated);
     }
@@ -772,11 +790,11 @@ export function createCommandApplier(deps: CommandApplierDeps) {
     const where = [...own, ...asked];
     // `owns` says whose a row is where no column does, and `ownRows` then let through one row, or one team's: the first tells for all.
     if (q.op === "count" && a.as !== "org") return db.count({ model: q.model, where });
-    // Only the columns asked for, and those `owns` reads. The factory transforms a findMany's rows without knowing which
+    // Only the columns asked for, and those `owns` and `oneRow` read. The factory transforms a findMany's rows without knowing which
     // were read, so not where the app's own `transform.output` would get a value that was not.
-    const cols = q.select && [...new Set([...q.select, "id", ...(q.model === "teamMember" ? ["teamId"] : [])])];
+    const cols = q.select && [...new Set([...q.select, "id", ...(q.model === "teamMember" ? ["teamId"] : q.model === "invitation" ? ["status", "expiresAt"] : [])])];
     const select = cols && !Object.entries(fields).some(([f, x]) => x.transform?.output && !cols.includes(f)) ? { select: cols } : {};
-    const first = q.op === "findMany" ? null : await db.findOne<Record<string, unknown>>({ model: q.model, where, ...(q.op === "findOne" ? select : {}) });
+    const first = q.op === "findMany" ? null : await oneRow<Record<string, unknown>>(db, { model: q.model, where, ...(q.op === "findOne" ? select : {}) }, now());
     if (q.op === "findOne") return first && (await owns(a, db, q.model, first)) ? fits(q, [pick(publicRow(ctx.options, a, c, first), q.select)])[0] : none;
     if (q.op === "count") return first && (await owns(a, db, q.model, first)) ? db.count({ model: q.model, where }) : none;
     const rows = await db.findMany<Record<string, unknown>>({ model: q.model, where, limit: q.limit!, ...select, ...(q.offset ? { offset: q.offset } : {}), ...(q.sortBy ? { sortBy: q.sortBy } : {}) });

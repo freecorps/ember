@@ -120,6 +120,8 @@ export type Sent = { shard: Shard; call: GidxCall; msg: GidxMessage; breaks: num
 
 export class World {
   nonces = 0;
+  /** The buckets' clock. */
+  now = 0;
   /** The build of each index in the env, and the number of its last removal, as the registry has them. */
   readonly builds = new Map<string, number>(INDEXES.map((i) => [i.id, 1]));
   readonly removed = new Map<string, number>();
@@ -140,17 +142,22 @@ export class World {
     this.buckets[b]?.driver.close();
     const driver = createNodeSqliteDriver();
     for (const s of GIDX_BUCKET_DDL) driver.exec(s);
-    this.buckets[b] = { driver, bucket: new GidxBucket(driver, () => `i${this.nonces++}`) };
+    this.buckets[b] = { driver, bucket: new GidxBucket(driver, () => `i${this.nonces++}`, undefined, () => this.now) };
   }
   /** Runs `step` until it says false. */
   static until(step: () => unknown, most = 100): number {
     for (let n = 0; n < most; n++) if (!step()) return n;
     throw new Error(`still not over after ${most} steps`);
   }
-  /** A whole pass of bucket `b`'s sweep, `limit` entries a turn. Returns the turns. */
+  /** All that bucket `b` owes, also what waits, `limit` rows a turn. Returns the turns. */
   sweep(b: number, limit: number): number {
-    let c: string | null = null;
-    return World.until(() => (c = this.bucket(b).sweep(c, limit))) + 1;
+    return World.until(() => {
+      const at = this.bucket(b).nextAt();
+      if (at === null) return false;
+      this.now = Math.max(this.now, at);
+      this.bucket(b).work(limit);
+      return true;
+    });
   }
   bucket(b: number): GidxBucket {
     return this.buckets[b]!.bucket;

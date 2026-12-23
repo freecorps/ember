@@ -3,7 +3,7 @@
 // packages/runtime/test/gidx-model.
 import { encodeKey } from "@freecorps/ember-values";
 import { afterEach, describe, expect, test } from "vitest";
-import { GIDX_BATCH, GIDX_BYTES, gidxBucketOf, gidxDigests, gidxKey, gidxKeyOf, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
+import { GIDX_BATCH, GIDX_BYTES, GIDX_SWEEP_MS, GidxBucket, gidxBucketOf, gidxDigests, gidxKey, gidxKeyOf, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
 import { BY_K, BY_N_K, digest, INDEXES, World, type Sent, type Snapshot } from "./gidx-world.ts";
 
 let world: World | undefined;
@@ -152,6 +152,35 @@ describe("from a commit to the bucket", () => {
       expect(calls.every((c) => bytes(c) < 3 * GIDX_BYTES)).toBe(true);
       for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
     }
+  });
+
+  test("a call ends at 1 MiB of rows read: short keys of rows that have long ones now, from the outbox and from a resend's page", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    const ids = s.insert(...Array.from({ length: 12 }, (_, i) => ({ k: `k${i}`, n: 1 })));
+    const grow = (to: string, some = ids) => {
+      for (const id of some) s.run("patch", { id, f: { k: `z${id}${to}`.padEnd(300_000, "x") } });
+    };
+    grow("a");
+    const first = w.send(s, BY_K, 0)!;
+    // By key, so the short ones first: 4 pairs of 4 rows, which have 300 kB each now.
+    expect([first.call.pairs.length, first.call.more]).toEqual([4, true]);
+    w.answer(first, w.receive(first));
+    w.drain();
+    expect(w.valid(BY_K)).toEqual(w.truth(BY_K));
+    for (const id of ids) s.run("patch", { id, f: { k: id } });
+    w.drain();
+    w.start(BY_K);
+    expect(s.source.resend()).toBe(true);
+    // Only the rows of the first pairs: those of the rest are in no outbox, so the page alone brings them.
+    grow("b", ids.slice(0, 4));
+    const page = w.send(s, BY_K, 0)!;
+    expect(page.call.pairs.map((p) => p.present)).toEqual([false, false, false, false]);
+    w.answer(page, w.receive(page));
+    // The rest of the page is still to be sent, and the resend is not over before.
+    expect([s.source.resend(), s.source.builds().get(BY_K)]).toEqual([false, 1]);
+    w.drain();
+    expect([w.valid(BY_K), s.source.builds().get(BY_K)]).toEqual([w.truth(BY_K), 2]);
   });
 
   test("a resend of one bucket ends its page at 1 MiB of keys read, those of other buckets included", () => {
@@ -413,6 +442,151 @@ describe("builds, removal and erasure", () => {
     expect([w.valid(BY_N_K), look(w, BY_N_K, [1, "k0"]).complete]).toEqual([w.truth(BY_N_K), true]);
   });
 
+  test("`work` does what is owed and says when it is over: a removal, then a sweep, which starts again at once if a shard was forgotten behind it", () => {
+    const w = open(1, 2);
+    const [s, other] = w.shards as [World["shards"][0], World["shards"][0]];
+    for (const x of w.shards) x.insert(...Array.from({ length: 4 }, (_, i) => ({ k: `k${i}`, n: 1 })));
+    w.drain();
+    w.build();
+    const { driver } = w.buckets[0]!;
+    let owed = 0;
+    const bucket = new GidxBucket(driver, () => `w${w.nonces++}`, () => owed++);
+    const count = (t: string) => Number(driver.exec(`SELECT count(*) AS n FROM ${t}`).rows[0]!.n);
+    w.sweep(0, 100);
+    expect([bucket.nextAt(), bucket.work(3), count("_ember_gidx")]).toEqual([null, null, 16]);
+    bucket.forget(s.name);
+    expect([owed, bucket.nextAt(), bucket.work(3)]).toEqual([1, 0, 0]);
+    // Behind the pass, which has begun: another one follows, and `owed` is not called for it.
+    bucket.forget(other.name);
+    bucket.remove(BY_N_K, 9);
+    const turns = World.until(() => bucket.work(3) === 0);
+    expect([owed, turns < 20, count("_ember_gidx"), count("_ember_gidx_sources"), count("_ember_gidx_indexes")]).toEqual([2, true, 0, 0, 2]);
+    expect([bucket.nextAt(), bucket.erasing(), count("_ember_gidx_sweep")]).toEqual([null, false, 0]);
+  });
+
+  /** A bucket and `n` shards with 5 entries each, which open their lane anew with `reopen`, as after a new build. */
+  function crowd(n: number) {
+    const w = open(1, 0);
+    const { driver } = w.buckets[0]!;
+    let read = 0;
+    const counting = { exec: (sql: string, ...p: never[]) => (/FROM _ember_gidx e/.test(sql) ? ((r) => ((read += r.rows.length), r))(driver.exec(sql, ...p)) : driver.exec(sql, ...p)), transaction: driver.transaction.bind(driver) } as typeof driver;
+    const bucket: GidxBucket = new GidxBucket(counting, () => `i${w.nonces++}`, undefined, () => w.now);
+    const call = (i: number, epoch: number) =>
+      bucket.receive({ kind: "open", shard: `o:${i}`, index: BY_K, build: epoch, was: epoch > 1 ? `x${i}/${epoch - 1}` : null, nonce: `x${i}/${epoch}`, v: 1, more: false, pairs: Array.from({ length: 5 }, (_, x) => ({ dk: digest(BY_K, gidxKeyOf([`${i}/${x}`])), id: `r${i}/${x}/${epoch}`, present: true })) });
+    for (let i = 0; i < n; i++) expect(call(i, 1)).toMatchObject({ ok: true });
+    const count = (t = "", where = "1") => Number(driver.exec(`SELECT count(*) AS n FROM _ember_gidx${t} WHERE ${where}`).rows[0]!.n);
+    return { w, bucket, call, count, read: () => read, alarm: () => ((at) => at !== null && at <= w.now && bucket.work(100) !== null)(bucket.nextAt()) };
+  }
+
+  test("shards that open their lanes anew one after another share a pass per wait: not one each", () => {
+    const n = 400;
+    const { w, bucket, call, count, read, alarm } = crowd(n);
+    expect(bucket.nextAt()).toBeNull();
+    // One a second, and as many turns of the alarm as are due in it.
+    for (let i = 0; i < n; i++) {
+      call(i, 2);
+      w.now += 1000;
+      World.until(alarm);
+    }
+    const arrivals = n * 1000;
+    w.now += GIDX_SWEEP_MS;
+    World.until(alarm);
+    w.now += GIDX_SWEEP_MS;
+    World.until(alarm);
+    // Each pass reads what is there: at most the entries of both builds.
+    expect(read() / (n * 10)).toBeLessThanOrEqual(Math.ceil(arrivals / GIDX_SWEEP_MS) + 1);
+    expect([count(), count("", "id LIKE '%/1'"), bucket.nextAt()]).toEqual([n * 5, 0, null]);
+  });
+
+  test("a pass that waits: later deliveries do not postpone it, a restart keeps it, and what an operator asks brings it forward", () => {
+    const { w, bucket, call, count } = crowd(4);
+    call(0, 2);
+    expect([bucket.nextAt(), bucket.work(100), count()]).toEqual([GIDX_SWEEP_MS, GIDX_SWEEP_MS, 25]);
+    w.now = 1000;
+    call(1, 2);
+    // The object starts again: the time is stored.
+    const after = new GidxBucket(w.buckets[0]!.driver, () => "z", undefined, () => w.now);
+    expect([after.nextAt(), after.erasing()]).toEqual([GIDX_SWEEP_MS, false]);
+    after.forget("o:3");
+    expect([after.nextAt(), after.erasing(), after.work(100), after.erasing(), count()]).toEqual([0, true, null, false, 15]);
+    // `ready`, for what the shards that did not come left (here `o:2`), and a removal: the same.
+    call(0, 3);
+    expect(after.nextAt()).toBe(1000 + GIDX_SWEEP_MS);
+    after.ready(BY_K, 2, after.announce(BY_K, 2).inc, "secret");
+    expect([after.nextAt(), after.work(100), count()]).toEqual([0, null, 10]);
+    call(1, 3);
+    after.remove(BY_K, 3);
+    expect([after.nextAt(), World.until(() => after.work(100) === 0), after.nextAt(), count()]).toEqual([0, 2, 1000 + GIDX_SWEEP_MS, 0]);
+  });
+
+  test("what comes behind a running pass: a delivery's waits after it, and a forgotten shard's is at once", () => {
+    const { w, bucket, call, count } = crowd(4);
+    bucket.forget("o:0");
+    expect(bucket.work(4)).toBe(0);
+    call(1, 2);
+    expect([World.until(() => bucket.work(4) === 0) > 1, bucket.nextAt(), count("_sources")]).toEqual([true, GIDX_SWEEP_MS, 3]);
+    w.now = GIDX_SWEEP_MS;
+    expect(bucket.work(4)).toBe(0);
+    call(2, 2);
+    bucket.forget("o:3");
+    call(1, 3);
+    World.until(() => bucket.work(4) === 0);
+    expect([bucket.nextAt(), bucket.erasing(), count("_sources"), count()]).toEqual([null, false, 2, 10]);
+  });
+
+  test("shards forgotten by the thousand: their number is not in what each turn stores, and a turn deletes at most its limit of names", () => {
+    const n = 1500;
+    const { bucket, count } = crowd(n);
+    for (let i = 0; i < n; i++) bucket.forget(`o:${i}`);
+    const longest: number[] = [];
+    const names = [n];
+    World.until(() => {
+      const at = bucket.work(100);
+      longest.push(count("_sweep") && Number(count("_sweep", "length(cursor) > 200")));
+      names.push(count("_sources"));
+      return at === 0;
+    }, 200);
+    expect([Math.max(...longest), Math.max(...names.slice(1).map((x, i) => names[i]! - x)), names.at(-1), count()]).toEqual([0, 100, 0, 0]);
+  });
+
+  test("a shard forgotten behind the pass keeps its name until the next one has seen all its entries", () => {
+    const { bucket, count } = crowd(6);
+    bucket.forget("o:5");
+    // The pass is at its last entries when the others are forgotten.
+    for (let i = 0; i < 6; i++) bucket.work(4);
+    for (let i = 0; i < 5; i++) bucket.forget(`o:${i}`);
+    const orphans = () => count("", "src NOT IN (SELECT src FROM _ember_gidx_sources)");
+    const seen: number[] = [];
+    World.until(() => (bucket.work(4), seen.push(orphans()), bucket.nextAt() === 0));
+    expect([Math.max(...seen), count(), count("_sources"), bucket.erasing()]).toEqual([0, 0, 0, false]);
+  });
+
+  test("a sweep is owed when an epoch ends that left entries, and when a build leaves a source behind", () => {
+    const w = open(1, 2);
+    const [s, idle] = w.shards as [World["shards"][0], World["shards"][0]];
+    for (const x of w.shards) x.insert({ k: "a", n: 1 });
+    w.drain();
+    const left = (x: World["shards"][0]) => Number(w.buckets[0]!.driver.exec("SELECT count(*) AS n FROM _ember_gidx e JOIN _ember_gidx_sources s ON s.src = e.src WHERE s.shard = ?", x.name).rows[0]!.n);
+    const sweep = () => {
+      const waits = w.bucket(0).nextAt();
+      w.sweep(0, 100);
+      return waits === null ? null : waits - w.now;
+    };
+    expect(sweep()).toBeNull();
+    const before = s.snapshot();
+    s.insert({ k: "b", n: 1 });
+    w.drain();
+    s.restore(before);
+    w.drain();
+    expect([left(s), sweep(), left(s)]).toEqual([4, 0, 2]);
+    // `idle` said nothing in this build, and the CLI was told it is done.
+    const { inc } = w.bucket(0).announce(BY_K, 2);
+    s.insert({ k: "c", n: 1 });
+    w.drain([s]);
+    w.bucket(0).ready(BY_K, 2, inc, "secret");
+    expect([left(idle), sweep(), left(idle)]).toEqual([2, -w.now, 1]);
+  });
+
   test("two deploys at once: a build that is numbered before a removal is not `ready` after it, and one numbered later stays", () => {
     const w = open(1, 1);
     const [s] = w.shards as [World["shards"][0]];
@@ -568,11 +742,10 @@ describe("builds, removal and erasure", () => {
     w.drain();
     w.build();
     w.bucket(0).forget(s.name);
-    const cursor = w.bucket(0).sweep(null, 1);
+    w.bucket(0).work(1);
     s.insert({ k: "again", n: 1 });
     w.drain();
-    let c = cursor;
-    World.until(() => (c = w.bucket(0).sweep(c, 1)));
+    w.sweep(0, 1);
     for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
     expect(look(w, BY_K, ["again"])).toMatchObject({ claimants: [{ shard: s.name }], complete: true });
   });
@@ -717,10 +890,9 @@ describe("random histories", () => {
         walk = undefined;
       }],
       [1, () => {
-        let cursor: string | null = null;
         const b = pick([0, 1]);
-        do cursor = w.bucket(b).sweep(cursor, 2);
-        while (cursor && rnd() < 0.8);
+        if (rnd() < 0.5) w.now += GIDX_SWEEP_MS;
+        while (w.bucket(b).work(2) === 0 && rnd() < 0.8);
       }],
     ];
     const total = ops.reduce((n, [weight]) => n + weight, 0);
@@ -752,6 +924,14 @@ describe("random histories", () => {
     for (const i of INDEXES) {
       expect(w.valid(i.id), `seed ${seed}`).toEqual(w.truth(i.id));
       expect(look(w, i.id, i.id === BY_K ? ["a"] : [1, "a"]).complete, `seed ${seed}`).toBe(true);
+    }
+    // Nothing void is left once the passes that are owed have run, nor a name that was to go.
+    for (let b = 0; b < w.n; b++) {
+      w.sweep(b, 5);
+      const count = (sql: string) => Number(w.buckets[b]!.driver.exec(sql).rows[0]!.n);
+      const stored = count("SELECT count(*) AS n FROM _ember_gidx");
+      const valid = count("SELECT count(*) AS n FROM _ember_gidx e JOIN _ember_gidx_sources s ON s.src = e.src JOIN _ember_gidx_indexes i ON i.ix = e.ix WHERE e.ep >= s.floor AND s.build >= i.ready");
+      expect([w.bucket(b).erasing(), stored - valid], `seed ${seed}`).toEqual([false, 0]);
     }
     w.close();
     world = undefined;
