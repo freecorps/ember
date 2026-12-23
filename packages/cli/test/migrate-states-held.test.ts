@@ -139,6 +139,12 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["calls a function that does", "(doc: any) => bodyOf(doc)", true],
         ["is a function that does", "bodyOf", true],
         ["has a type", "(doc: { body: string }) => doc.body.length", true],
+        ["ranks them by a constant", "(doc: any) => RANK[doc.kind] ?? 0", true],
+        ["ranks them by a list", "(doc: any) => ORDER[doc._creationTime] ?? \"z\"", true],
+        ["finds a function by a computed key", "(doc: any) => { (OWN as any)[\"p\" + \"ut\"](doc); return 1; }"],
+        ["keeps it in each of a list outside", "(doc: any) => { lists.forEach((s) => { s.last = doc; }); return 1; }"],
+        ["keeps it in a member of what is outside", "(doc: any) => { const s: any = store.inner; s.kept = doc; return 1; }"],
+        ["keeps it in a member, by its text", "(doc: any) => { const s: any = store[\"inner\"]; s.kept = doc; return 1; }"],
         ["reads the key", "(doc: any) => { doc.touched?.add(\"p\"); return 1; }"],
         ["reads it deeper", "(doc: any) => { doc.a?.b?.touched?.add(\"p\"); return 1; }"],
         ["takes it out", "({ touched }: any) => { touched?.add(\"p\"); return 1; }"],
@@ -156,7 +162,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       ] as Array<[string, string, true?]>
     ).map(([name, fn, same]) => [
       name,
-      [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = {};\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
+      [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = { inner: {} };\nconst lists: any[] = [store];\nconst RANK: Record<string, number> = { a: 1, b: 2 };\nconst ORDER = [\"x\", \"y\"] as const;\nconst OWN = { put };\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
     ]),
   ),
   "something made from it": {

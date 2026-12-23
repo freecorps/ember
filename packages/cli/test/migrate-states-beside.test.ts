@@ -12,7 +12,7 @@ const named = async (more: string, pre = "", from = "", files: Record<string, st
   expect(a.r.findings.filter((f) => f.code === "custom-builder" && f.message.startsWith("lend ("))).toEqual([]);
   const items = a.r.findings.filter((f) => f.code === "txn-state" && f.severity === "manual");
   expect(items.length).toBeLessThan(2);
-  return items[0] && /keeps what it puts there|is flushed/.test(items[0].message) ? items[0].message.replace(/^.*?(?:keeps what it puts there|is flushed): /s, "").replace(/ \(b\.ts:\d+\)/g, "").replace(/\. (?:A query|Decide).*$/s, "") : items[0]?.message;
+  return items[0] && /keeps what it puts there|is flushed/.test(items[0].message) ? items[0].message.replace(/^.*?(?:keeps what it puts there|is flushed): /s, "").replace(/ \(b\.ts:\d+(: look for what calls it)?\)/g, "").replace(/\. (?:A query|Decide).*$/s, "") : items[0]?.message;
 };
 const plain = (use: string) => `export const plainFn = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => { ${use} return 1; } });`;
 const COMES = "`plainFn`";
@@ -88,9 +88,19 @@ describe("a builder that is not called by its name", () => {
     // (`one of two` is a use of each.)
     expect([...new Set(said!.split(/, (?=what is|`)/))].join(", ")).toContain(names);
   }, 60_000);
+  it("is named once, with where to look", async () => {
+    const said = async (more: string, from = "") => {
+      const a = await app(`beside-${++n}`, `${HEAD}${from ? boxes(from) : ""}${PRE}${lend(input(), `${TRIGGER}\n${INDEX}\n${PUT}`, "put(ctx);")}${more}\n`, from ? BOXES : {}, true);
+      return a.r.findings.find((f) => f.code === "txn-state" && f.severity === "manual")!.message;
+    };
+    expect(await said(`const B = { m: mutation };\nexport const plainFn = B.m(${FN});`)).toMatch(/: what is defined through `m: mutation` \(b\.ts:\d+: look for what calls it\)\. /);
+    const once = await said(`export const plainFn = define(mutation, ${FN});`, "define");
+    expect(once).toMatch(/: what is defined through `define\(mutation, [^`]*` \(b\.ts:\d+\)\. /);
+    expect(once).not.toContain("a function given to");
+  }, 60_000);
   it("the item about the triggers names it too", async () => {
     const a = await app(`beside-${++n}`, `${HEAD}${PRE}${TRIGGER.replace("ctx.touched.add(change.newDoc!.body)", `await ctx.db.insert("audit", { by: "t" })`)}\nexport const wrapped = customMutation(mutation, customCtx(triggers.wrapDB));\nconst B = { m: mutation };\nexport const plainFn = B.m({ args: {}, handler: async (ctx: any) => { await ctx.db.insert("docs", { body: "b" }); return 1; } });\n`, {}, true);
-    expect(a.r.findings.filter((f) => f.code === "trigger-builder" && f.severity === "manual").map((f) => f.message)).toEqual([expect.stringContaining("what is defined through `m: mutation` (b.ts:")]);
+    expect(a.r.findings.filter((f) => f.code === "trigger-builder" && f.severity === "manual").map((f) => f.message)).toEqual([expect.stringMatching(/^(?=.*This may write to a table)(?=.*what is defined through `m: mutation` \(b\.ts:\d+: look for what calls it\))/)]);
   }, 60_000);
   it("says nothing of one that leads to definitions only", async () => {
     const more = `const base = mutation;\nconst withRole = (role: string) => customMutation(base, customCtx(async () => ({ role })));\nexport const plainFn = withRole("a")({ args: {}, handler: async (ctx) => { await ctx.db.insert("audit", { by: ctx.role }); return 1; } });`;

@@ -771,7 +771,8 @@ function follow(a: Analysis, watch: Watch): void {
   };
   /** Any package may run what it is given in a mutation of its own: `new Pool(components.pool, { onComplete: async (ctx, job) => … })`. */
   const handed = (n: ts.CallExpression | ts.NewExpression): void => {
-    if (runsWhat(n.expression)) for (const x of n.arguments ?? []) given(x, n);
+    // (`define(mutation, { handler })` is named as a use of `mutation`.)
+    if (runsWhat(n.expression) && !n.arguments?.some((x) => a.builderKind(x))) for (const x of n.arguments ?? []) given(x, n);
   };
   /** The functions of the app in it, each that may take a `ctx`. */
   const given = (e: ts.Expression, at: ts.CallExpression | ts.NewExpression, depth = 0): void => {
@@ -815,7 +816,10 @@ function follow(a: Analysis, watch: Watch): void {
     for (const u of otherUses(a)) {
       if (!watch.from.has(u.kind)) continue;
       const { refuses, fires } = u.builder && u.kind === "mutation" ? runsWith(a, u.builder) : { refuses: false, fires: false };
-      if (!refuses) watch.other(`what is defined through \`${norm(ts.isVariableDeclaration(u.at.parent) || ts.isSourceFile(u.at.parent.parent) ? u.at : u.at.parent, 60)}\` (${a.where(u.at)})`, u.kind, fires);
+      // (A record, or another name: the functions are where it is called.)
+      const p = u.at.parent;
+      const isMade = ts.isCallExpression(p) && (p.expression === u.at || p.arguments.length > 1);
+      if (!refuses) watch.other(`what is defined through \`${norm(ts.isVariableDeclaration(u.at.parent) || ts.isSourceFile(u.at.parent.parent) ? u.at : u.at.parent, 60)}\` (${a.where(u.at)}${isMade ? "" : ": look for what calls it"})`, u.kind, fires);
     }
   if (watch.from.has("host") && !watch.of) {
     const { states, flushes } = appStates(a);
@@ -970,7 +974,7 @@ export function triggersItem(a: Analysis): void {
   const writes = unwrappedWrites(a, new Set(tables.keys()));
   const twice = [...tables].filter(([, by]) => by.size > 1).map(([t]) => `\`${t}\``);
   const parts = ["`triggers.wrapDB(ctx)` became `ctx`: Ember fires triggers on the writes of every mutation, also of those built without it, and not on a write that changes nothing (`ctx.db.patch(id, {})`). Check that no trigger is there to refuse one of these"];
-  if (writes.length) parts.push(`${writes.length === 1 ? "This function writes" : `These ${writes.length} functions write`}, or may write, to a table with a trigger (${[...tables.keys()].map((t) => `\`${t}\``).join(", ")}) without \`wrapDB\`. In Convex that ran no trigger, and in Ember it does: ${list(writes)}. Decide whether the trigger may run there`);
+  if (writes.length) parts.push(`${writes.length === 1 ? "This may write" : `These ${writes.length} may write`} to a table with a trigger (${[...tables.keys()].map((t) => `\`${t}\``).join(", ")}) without \`wrapDB\`. In Convex that ran no trigger, and in Ember it does: ${list(writes)}. Decide whether the trigger may run there`);
   if (twice.length) parts.push(`${twice.join(", ")}: more than one \`Triggers\` has a trigger on it. In Convex a write runs those of the one it is wrapped with, and in Ember all of them`);
   a.find(at, writes.length || twice.length ? "manual" : "review", "trigger-builder", parts.join(". "));
 }

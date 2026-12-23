@@ -1,8 +1,8 @@
 // A function of the app that a package may run (`ember migrate convex`, packaged.ts): `sortKey: (book) => book._creationTime`.
 //
 // What a package gives it is not known: a document, or the `ctx`. So it is followed as if each of its parameters were, or held at any
-// depth, a `ctx` with what a builder kept. It is `blind` when it cannot come to it: it names no state's key and no computed one, asks
-// for no list of members, uses no `this` nor `arguments`, puts nothing outside itself, and all it calls is of the language, by a name
+// depth, a `ctx` with what a builder kept. It is `blind` when it cannot come to it: it names no state's key and no computed one (but of a constant with plain
+// values, `RANK[book.kind]`), asks for no list of members, uses no `this` nor `arguments`, puts nothing outside itself, and all it calls is of the language, by a name
 // that is known, or a function of the app that is blind too. What is not listed here is not blind.
 
 import ts from "typescript";
@@ -60,16 +60,34 @@ export class Blind {
       const on = skipOuter(by.expression);
       if (ts.isIdentifier(on) && !isInside(a.symbolOf(on)?.declarations?.[0]) && isLanguage(a.declOf(on))) return /^(Math|Number|String|Date|Array)$/.test(on.text);
       // (`stores.get("a")` of outside, that something may be put in.)
-      return METHODS.has(by.name.text) && (isLocal(on) || (!PUTS.has(by.name.text) && isPlain(a.checker.getTypeAtLocation(n))));
+      // (Nor `stores.forEach((s) => { s.last = book; })`: what a function gets of it is outside too.)
+      return METHODS.has(by.name.text) && (isLocal(on) || (!PUTS.has(by.name.text) && isPlain(a.checker.getTypeAtLocation(n)) && !n.arguments?.some((x) => !isValue(x))));
     };
     /** A value of the app from outside: a blind function, or nothing that has members. (`const s = store; s.kept = book;`) */
     const mayHold = (e: ts.Expression): boolean => {
       const d = ts.isIdentifier(e) ? a.declOf(e) : ts.isPropertyAccessExpression(e) ? a.declOf(e.name) : undefined;
-      if (!d || !a.inProject(d) || isInside(d)) return true;
+      // (`const s: any = store.inner;`: a member of outside that nothing declares.)
+      if (!d) return ts.isIdentifier(e) || isLocal(e) || isPlain(a.checker.getTypeAtLocation(e));
+      if (!a.inProject(d) || isInside(d)) return true;
       if (ts.isClassLike(d)) return false;
       const f = ts.isIdentifier(e) ? a.functionOf(e) : undefined;
       if (f) return this.is(f);
       return isPlain(a.checker.getTypeAtLocation(e));
+    };
+    /** Whether an argument is no function, nor a name that may be of one. */
+    const isValue = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      return !isFnNode(x) && !ts.isSpreadElement(x) && !(ts.isIdentifier(x) && a.functionOf(x)) && !a.checker.getTypeAtLocation(x).getCallSignatures().length;
+    };
+    /** A constant of the app with plain values only, written there: `RANK[book.kind]`. No key of it gives a `ctx`. */
+    const isTable = (e: ts.Expression): boolean => {
+      const x = skipOuter(e);
+      const init = ts.isIdentifier(x) ? a.constInit(x) : undefined;
+      const o = init && skipOuter(init);
+      const isPlainValue = (v: ts.Expression) => !ts.isSpreadElement(v) && isPlain(a.checker.getTypeAtLocation(v));
+      if (!o || isInside(o)) return false;
+      if (ts.isArrayLiteralExpression(o)) return o.elements.every(isPlainValue);
+      return ts.isObjectLiteralExpression(o) && o.properties.every((p) => ts.isPropertyAssignment(p) && keyOf(p.name) !== undefined && isPlainValue(p.initializer));
     };
     const visit = (n: ts.Node): boolean => {
       if (ts.isTypeNode(n) && !ts.isExpressionWithTypeArguments(n)) return true;
@@ -81,14 +99,14 @@ export class Blind {
         if (isName) return true;
         if (n.text === "arguments" || n.text === "eval" || n.text === "globalThis") return false;
         // (What is asked for a member is judged there.)
-        return (ts.isPropertyAccessExpression(p) && p.expression === n) || (ts.isCallExpression(p) && p.expression === n) || mayHold(n);
+        return ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) && p.expression === n) || (ts.isCallExpression(p) && p.expression === n) || mayHold(n);
       }
       if (ts.isPropertyAccessExpression(n)) {
         if (isKey(n.name.text)) return false;
         if (!(ts.isCallExpression(n.parent) && n.parent.expression === n) && !mayHold(n)) return false;
       } else if (ts.isElementAccessExpression(n)) {
         const i = skipOuter(n.argumentExpression);
-        if (!(ts.isStringLiteralLike(i) || ts.isNumericLiteral(i)) || isKey(i.text)) return false;
+        if (ts.isStringLiteralLike(i) || ts.isNumericLiteral(i) ? isKey(i.text) || !mayHold(n) : !isTable(n.expression)) return false;
       } else if (ts.isBindingElement(n) && ts.isObjectBindingPattern(n.parent)) {
         if (!n.dotDotDotToken && isKey(keyOf(n.propertyName ?? n.name))) return false;
       } else if (ts.isBinaryExpression(n)) {
