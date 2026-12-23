@@ -255,6 +255,28 @@ const EFFECTS: Record<string, Effect> = {
   "an iterator by `Object.defineProperty`": log("for (const x of routes as unknown as Many) void x;", `interface Many { many: true; [Symbol.iterator](): Iterator<number> }\n${ROUTES}Object.defineProperty(routes, Symbol.iterator, { value: function* () { yield ++LOG.n; } });\n`),
   "a generator behind an interface of the app": log("for (const x of steps) void x;", "interface Steps { next(): IteratorResult<number>; [Symbol.iterator](): Iterator<number> }\nfunction* stepsOf(): Generator<number> { while (LOG.n < 9) yield ++LOG.n; }\nconst steps: Steps = stepsOf();\n"),
   "a method that is set where there is none, by a name that is worked out": log("routes.list();", `interface Routes { [k: string]: (() => void) | undefined; list?: any }\nconst routes: Routes = {};\nfor (const k of ["list"]) routes[k] ??= () => { LOG.n++; };\n`),
+  // The same, where the type of what is read says nothing: by what it is made of.
+  "a `Proxy`, spread where there is one": log("void { ...(LOG.n < 99 ? client : {}) };", CLIENT),
+  "a `Proxy`, spread behind `&&`": log("void { ...(LOG.n < 99 && client) };", CLIENT),
+  "a `Proxy`, by a type parameter that extends a type of its members": log("void mask(client);", `${CLIENT}function mask<T extends { name: unknown }>(x: T) { return { ...x }; }\n`),
+  "a `Proxy`, by a type parameter that extends its type": log("void mask(client);", `${CLIENT}function mask<T extends Client | null>(x: T): string { return x ? x.name : ""; }\n`),
+  "a `Proxy`, by a type parameter that extends `object`": log("void mask(client);", `${CLIENT}function mask<T extends object>(x: T) { return { ...x }; }\n`),
+  "a `Proxy`, by a type that is worked out later": log('void nameOf("client");', `${CLIENT}const all = { client, other: { title: "a" } };\nfunction nameOf<K extends keyof typeof all>(k: K) { const x = all[k] as (typeof all)[K]; return { ...x }; }\n`),
+  "a `Proxy`, by a parameter that is an `object`": log('void part("a", client);', `${CLIENT}function part(k: string, x: object) { if (k === "b") return x; const copy: Record<string, unknown> = { ...x }; delete copy[k]; return copy; }\n`),
+  "a `Proxy`, by a parameter that is `unknown`": log("void print(client);", `${CLIENT}function print(x: unknown) { return JSON.stringify(x); }\n`),
+  "a `Proxy`, by a parameter that has it where nothing is given": log("void print();", `${CLIENT}function print(x: unknown = client) { return JSON.stringify(x); }\n`),
+  "a `Proxy`, by a parameter of a function that calls itself": log("void print(client, 2);", `${CLIENT}function print(x: unknown, n: number): string { return n ? print(x, n - 1) : JSON.stringify(x); }\n`),
+  "a `Proxy`, by a parameter of a function that goes elsewhere": log("void [client].map(print);", `${CLIENT}function print(x: unknown) { return JSON.stringify(x); }\nprint(1);\n`),
+  "a `Proxy` that a function gives as `unknown`": log("JSON.stringify(give());", `${CLIENT}function give(): unknown { return client; }\n`),
+  "a `Proxy` that an async function gives as `unknown`": log("JSON.stringify(await give());", `${CLIENT}async function give(): Promise<unknown> { return client; }\n`),
+  "a `Proxy`, in a list in what is printed": log("void print({ all: [{ client }] });", `${CLIENT}function print(x: unknown) { return JSON.stringify(x); }\n`),
+  "a `Proxy`, put in what is printed": log("const row: Record<string, unknown> = {}; row.client = client; void print(row);", `${CLIENT}function print(x: unknown) { return JSON.stringify(x); }\n`),
+  "a `Proxy`, put in what a function gives, and printed": log("const row = made() as Record<string, unknown>; row.client = client; void print(row);", `${CLIENT}function made(): object { const row: Record<string, unknown> = { a: 1 }; return row; }\nfunction print(x: unknown) { return JSON.stringify(x); }\n`),
+  "a `Proxy`, put in what is printed, by a function": log("const row: Record<string, unknown> = {}; put(row); void print(row);", `${CLIENT}function put(x: Record<string, unknown>) { x.client = client; }\nfunction print(x: unknown) { return JSON.stringify(x); }\n`),
+  "an accessor that a function gives to an object that is written there": log("void plain.name;", 'const plain = { name: "a" };\nfunction count(x: { name: string }) { Object.defineProperty(x, "name", { get: () => ++LOG.n }); }\ncount(plain);\n'),
+  "an accessor of an object that is written there, by a parameter": log("void mask(plain);", 'const plain = { get name() { return ++LOG.n; } };\nfunction mask(x: object) { return { ...x }; }\n'),
+  "a method of what a function makes": { pre: "function makeHits() { let n = 0; return { hit: () => { n++; }, hits() { return n; } }; }\nconst { hit, hits } = makeHits();\n", act: "hit();", look: "hits()" },
+  "a method of what a function makes, of what it is given": log("hit();", "function makeHits(at: { n: number }) { return { hit: () => { at.n++; } }; }\nconst { hit } = makeHits(LOG);\n"),
   // The parameter of a callback.
   "an object that the callback of a list gives": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { return xs.map((x) => x)[0]; }\n"),
   "an object that a callback keeps in a variable": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { let r: Box | undefined; xs.forEach((x) => { r = x; }); return r; }\n"),
@@ -311,6 +333,12 @@ const STILL: Record<string, string> = {
   "an error": 'const doc = await ctx.db.query("docs").first(); try { if (doc?.body === "") throw new Error(`empty ${doc._id}`); } catch (e) { return e instanceof Error ? e.message : String(e); } return typeof doc;',
   "a function that calls itself": 'await ctx.db.query("docs").first(); return sum([1, [2, [3]]]);',
   "options, a record of roles, a change, and what is waited for": 'const doc = await ctx.db.query("docs").first(); const input: Options = { title: doc?.body ?? "", limit: 2 }; const delta: Delta = { count: 1 }; const title = await titled(ctx, input); return [title, { ...input, ...delta }, ROLES[input.title]?.includes("a"), "limit" in input, Object.entries(delta).length, `${input.title}`, input.tags?.[0]];',
+  "a member that is given where there is one": 'const { tag, note }: { tag?: string; note?: string } = { note: "a" }; return { id: 1, ...(note ? { note } : {}), ...(tag && { tag }) };',
+  "a copy of a row": 'const row = await ctx.db.query("docs").first(); const copy: Record<string, unknown> = { ...row }; delete copy.body; return copy[row ? "a" : "b"];',
+  "what a type parameter extends": 'const doc = await ctx.db.query("docs").first(); return [mask({ name: "a", stock: 1 }).name, best([{ status: doc ? "a" : null }]), rowOf("notes", { body: "a" })];',
+  "a part of a row, by an `object`": 'const row = await ctx.db.query("docs").first(); return row ? part("notes", row) : part("tags", { label: "a" });',
+  "a part of a row, printed": 'const row = await ctx.db.query("docs").first(); return row ? print(part("notes", row)) === print(part("notes", { ...row, body: "b" })) : null;',
+  "a member of what a function makes": 'return inZone(5) + (isZone("a") ? 1 : 0);',
   "the entries of a record": 'await ctx.db.query("docs").first(); const out: string[] = []; for (const [k, names] of Object.entries(ROLES)) for (const name of names) out.push(k + name); for (const k in ROLES) out.push(k); return JSON.stringify({ out, roles: ROLES });',
   "a row by its id": 'const doc = await ctx.db.query("docs").first(); const same = doc && (await ctx.db.get(doc._id)); return same?.body ?? null;',
 };
@@ -328,6 +356,16 @@ interface Options { title: string; limit?: number; tags?: string[] }
 interface Delta { count: number }
 const ROLES: Record<string, string[]> = { owner: ["a"], guest: [] };
 async function titled(ctx: QueryCtx, { title, limit = 1 }: Options) { const doc = await ctx.db.query("docs").first(); return doc ? title.slice(0, limit) : title; }
+type Settings = { stock?: number | null; name: string };
+function mask<T extends Settings>(settings: T): T { const out: T = { ...settings }; if (out.stock) out.stock = null; return out; }
+function best<T extends { status: string | null }>(xs: readonly T[]) { for (const x of xs) if (x.status) return x; return null; }
+type Tables = { notes: { body: string }; tags: { label: string } };
+function rowOf<K extends keyof Tables>(k: K, record: unknown) { const row = record as Tables[K]; return [k, "a"].includes("b") ? null : { ...row }; }
+const SKIP: Record<string, string[]> = { notes: ["at"] };
+function part(table: string, row: object) { const skip = SKIP[table]; if (!skip) return row; const copy: Record<string, unknown> = { ...row }; for (const k of skip) delete copy[k]; return copy; }
+function print(value: unknown) { return JSON.stringify(value).length; }
+function makeClock() { const day = 86400; const inZone = (at: number) => at % day; return { inZone, isZone(z: string) { return z.length > day; } }; }
+const { inZone, isZone } = makeClock();
 type Nested = number | Nested[];
 function sum(x: Nested): number { return typeof x === "number" ? x : x.reduce<number>((n, y) => n + sum(y), 0); }
 void v; void (null as unknown as Doc<"docs">);
@@ -394,7 +432,7 @@ describe("what has no effect converts, with nothing to say", () => {
   it.each([
     ["", {}, []],
     // (`String(e)`, of whatever is caught: one of those texts may be its own. So may an accessor be an entry's.)
-    [", in an app that has accessors, iterators and texts of its own", { "noise.ts": NOISE }, ["an error", "the entries of a record"]],
+    [", in an app that has accessors, iterators and texts of its own", { "noise.ts": NOISE }, ["an error", "the entries of a record", "a part of a row, printed"]],
     [", in an app that has a `Proxy`, and objects that are given members by a descriptor", { "trapped.ts": TRAPPED }, ["an error"]],
   ] as Array<[string, Files, string[]]>)("all of them%s", (_, more, except) => {
     const r = migrateFiles(files(more));
