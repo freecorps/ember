@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "../../../runtime/test/cut-objects.ts";
 import type { DeferredAuthClass } from "../../src/worker.ts";
 import { importPlaceKey, place } from "../../src/routing.ts";
+import { mergeStatus, type AuthShardStatus } from "../../src/shards/admin.ts";
 import { auth, refreshAuth, shardsAuth, SHARDS_PLACE_KEY } from "../worker.ts";
 
 const box = () => freshOf(env.SQLBOX as never);
@@ -74,6 +75,24 @@ it("a transaction of the Auth object saved halfway: it goes on, and its status s
     });
   }
   expect(quiet.mock.calls.filter((c) => /a transaction of the Auth object was saved halfway/.test(String(c[0])))).toHaveLength(2);
+  quiet.mockRestore();
+});
+
+it("an Auth shard that serves nothing (its boot was refused) says too that a transaction was saved halfway (#493)", async () => {
+  const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const stub = box();
+  const run = <T>(fn: (s: DurableObjectState) => T | Promise<T>) => runInDurableObject(stub(), (_i, s) => fn(s));
+  await run(async (s) => {
+    await booted(shardOn(s));
+    s.storage.sql.exec(`UPDATE "_ember_auth_meta" SET "value" = json_set("value", '$.n', 8) WHERE "key" = 'shards'`); // first booted with another N
+    expect(await (await booted(shardOn(s))).authStatus()).not.toHaveProperty("savedHalfway");
+    s.storage.sql.exec(GUARD_OPEN);
+    s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF");
+  });
+  await evictDurableObject(stub());
+  const status = await run(async (s) => (await booted(shardOn(s))).authStatus());
+  expect(status).toMatchObject({ shardsChanged: expect.stringContaining("shard 1 of 8"), savedHalfway: { times: 1 } });
+  expect(mergeStatus([{ shard: 1, ok: true, value: status as AuthShardStatus }]).missingShards).toEqual([expect.objectContaining({ shard: 1, savedHalfway: status.savedHalfway })]);
   quiet.mockRestore();
 });
 

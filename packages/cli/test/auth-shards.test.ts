@@ -96,5 +96,8 @@ describe("ember auth shards status", () => {
     // A transaction of a shard saved halfway (#493).
     const half: AuthShardsStatus = { ...base, shards: [{ ...base.shards[0]!, savedHalfway: { first: Date.UTC(2026, 0, 1), last: Date.UTC(2026, 0, 1), times: 1 } }] };
     expect(formatAuthShards(half)).toContain(`\nHALF SAVED  a transaction of Auth shard ${half.shards[0]!.shard} was saved halfway (found 2026-01-01T00:00:00.000Z): its data may be inconsistent`);
+    // Also of one that serves nothing.
+    const stopped: AuthShardsStatus = { ...base, missingShards: [{ shard: 3, error: "AuthShardsChanged: why", savedHalfway: half.shards[0]!.savedHalfway! }] };
+    expect(formatAuthShards(stopped)).toContain("SERVES NOTHING shard 3 (AuthShardsChanged): why\nHALF SAVED  a transaction of Auth shard 3 was saved halfway");
   });
 });

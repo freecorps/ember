@@ -1580,14 +1580,15 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
      * shard (N > 1) an `AuthShardStatus`: the key status and this shard's own lines (§9, #217 c6).
      */
     async authStatus(): Promise<AuthKeyStatus> {
-      // A refused shard (§11.1) answers why, and its record's N and fingerprint, nothing else (its boot read nothing more).
+      const half: Pick<AuthKeyStatus, "savedHalfway"> = this.#db.savedHalfway ? { savedHalfway: this.#db.savedHalfway } : {};
+      // A refused shard (§11.1) answers why, its record's N and fingerprint, and a transaction found saved halfway (the
+      // constructor looked), nothing else (its boot read nothing more).
       if (this.#stop) {
         if (typeof this.#shard !== "number") throw shardsChanged(this.#stop.why);
         const r = this.#bootRecord;
-        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}) } as AuthKeyStatus;
+        return { grantKey: "unreadable", wrappedUnder: null, shard: this.#shard, shardsChanged: this.#stop.why, ...(r ? bootLines(r) : {}), ...half } as AuthKeyStatus;
       }
-      const { savedHalfway } = this.#db;
-      const status = { ...(await this.#keyStatus()), ...(savedHalfway ? { savedHalfway } : {}) };
+      const status = { ...(await this.#keyStatus()), ...half };
       if (typeof this.#shard !== "number") return status;
       const sql = this.#db.sql;
       const now = Date.now();

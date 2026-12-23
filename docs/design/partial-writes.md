@@ -261,7 +261,7 @@ It is reported as `savedHalfway: { first, last, times }` where a status was alre
 
 | Object | Where |
 |---|---|
-| Auth object, each Auth shard | `GET auth/status`; `ember keys status`, `ember auth shards status` |
+| Auth object, each Auth shard (also one that serves nothing) | `GET auth/status`; `ember keys status`, `ember auth shards status` |
 | Catalog root | `GET shards/migration`; `ember shards directory status` |
 | Catalog bucket | `GET shards/buckets` (no command prints it) |
 | System | the log only: its one read is the list of crons, with no place for a field about the object |

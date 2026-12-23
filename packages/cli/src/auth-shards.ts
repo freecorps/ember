@@ -39,7 +39,7 @@ export interface AuthShardsStatus {
   wrappedUnder: number | null;
   shards: AuthShardLine[];
   /** A shard that serves nothing (`AuthShardsChanged: <why>`, #217 c6d) is missing, with its boot record's N and fingerprint. */
-  missingShards?: Array<{ shard: number; error: string; bootShards?: number; placeKeyFp?: string }>;
+  missingShards?: Array<{ shard: number; error: string; bootShards?: number; placeKeyFp?: string; savedHalfway?: SavedHalfway }>;
   authInbox?: {
     stuck: number;
     stuckProfileSync: Array<{ shard: string; userId: string; attempts: number; error: string | null }>;
@@ -76,7 +76,10 @@ export function formatAuthShards(s: AuthShardsStatus): string {
     if (l.beyondSupportedScale) out.push(`shard ${l.shard}: reconfirmation rate beyond the supported scale (D-b22)`);
     for (const q of l.stuckQueues) out.push(`shard ${l.shard}: queue to shard ${q.target} failing since ${new Date(q.since).toISOString()} (${q.attempts} attempts): ${q.error ?? "no error recorded"}`);
   }
-  for (const m of s.missingShards ?? []) out.push(m.error.startsWith(CHANGED) ? `SERVES NOTHING shard ${m.shard} (AuthShardsChanged): ${m.error.slice(CHANGED.length)}` : `MISSING shard ${m.shard}: ${m.error}`);
+  for (const m of s.missingShards ?? []) {
+    out.push(m.error.startsWith(CHANGED) ? `SERVES NOTHING shard ${m.shard} (AuthShardsChanged): ${m.error.slice(CHANGED.length)}` : `MISSING shard ${m.shard}: ${m.error}`);
+    if (m.savedHalfway) out.push(halfwayLine(`Auth shard ${m.shard}`, m.savedHalfway));
+  }
   const inbox = s.authInbox;
   if (inbox) {
     const causes: Record<string, string> = {
