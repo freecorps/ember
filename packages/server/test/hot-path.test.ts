@@ -225,7 +225,7 @@ describe("queries", () => {
       {},
     ) as { value: unknown }).value;
     expect(out).toEqual({
-      keys: ["db", "auth", "now", "random", "scheduler", "storage", "runQuery", "runMutation", "sql", "meta", "authCommands", "txn", "fail"],
+      keys: ["db", "auth", "now", "random", "scheduler", "storage", "runQuery", "runMutation", "sql", "meta", "shard", "authCommands", "txn", "fail"],
       refused: "FunctionNotFound",
       upload: "function",
       sameSql: true,

@@ -47,3 +47,28 @@ export const greet = action({
     return `Hello ${user.name}, from ${org?.name ?? "nowhere"}`;
   },
 });
+
+export const renameOrganization = mutation({
+  args: { organizationId: v.string(), name: v.string() },
+  handler: async (ctx, args) => {
+    const { member } = await requireMember(ctx, args.organizationId);
+    if (member.role !== "owner") throw new Error("Only owners rename an organization");
+    await ctx.runMutation(components.betterAuth.adapter.updateOne, {
+      input: { model: "organization", where: [{ field: "_id", value: args.organizationId }], update: { name: args.name } },
+    });
+    await ctx.runMutation(components.betterAuth.adapter.create, {
+      input: { model: "team", data: { name: `${args.name}: everyone`, organizationId: args.organizationId, createdAt: Date.now() } },
+    });
+  },
+});
+
+export const revokeInvitation = action({
+  args: { invitationId: v.string() },
+  handler: async (ctx, args) => {
+    await currentUser(ctx);
+    const revoked = await ctx.runMutation(components.betterAuth.adapter.updateOne, {
+      input: { model: "invitation", where: [{ field: "_id", value: args.invitationId }], update: { status: "canceled" } },
+    });
+    return revoked?.email ?? null;
+  },
+});

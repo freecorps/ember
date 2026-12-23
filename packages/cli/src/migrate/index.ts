@@ -11,6 +11,7 @@ import { Analysis, keyOf, type Finding } from "./analyze.ts";
 import { compatFile, NOT_CONVERTED_FILE } from "./auth-compat.ts";
 import { BETTER_AUTH_PKG } from "./auth-config.ts";
 import { BetterAuth, promotedFiles } from "./better-auth.ts";
+import { updateOneThrew } from "./component-version.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
@@ -183,6 +184,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   auth.placeholderModule = free("notConverted");
   if (auth.active) {
     a.auth = auth;
+    auth.updateThrew = updateOneThrew(src);
     auth.prepare();
   }
   a.run();
@@ -229,7 +231,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     if (from && others) a.findings.push({ file: from, line: 1, severity: "manual", code: "auth-config", message: "Convex's auth providers besides Better Auth's have no counterpart in the generated ember/auth.config.ts (Better Auth's options): a caller signs in through Better Auth, so move what another provider did there (a social provider, `genericOAuth`, the `sso` plugin)" });
     generated("auth.config.ts", auth.config.text(auth.copies, auth.indexes), { "auth options": 1, ...(auth.indexes.size ? { indexes: [...auth.indexes.values()].reduce((n, x) => n + x.size, 0) } : {}) });
   }
-  if (auth.parts.size) generated(`${auth.compatModule}.ts`, compatFile(auth.parts, auth.copies, errorsModule), { functions: auth.parts.size });
+  if (auth.parts.size) generated(`${auth.compatModule}.ts`, compatFile(auth.parts, { copies: auth.copies, updateThrew: auth.updateThrew, writes: auth.writable() }, errorsModule), { functions: auth.parts.size });
   if (auth.placeholders) generated(`${auth.placeholderModule}.ts`, NOT_CONVERTED_FILE);
   if (options.inPlace && existsSync(join(src, "_generated"))) {
     a.findings.push({ file: "_generated", line: 1, severity: "review", code: "generated-dir", message: "the Convex _generated/ folder is still here: delete it before `ember codegen` (Ember writes its own)" });
