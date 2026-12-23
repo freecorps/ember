@@ -161,8 +161,8 @@ export interface CommandApplierDeps {
   context: () => Promise<CommandContext>;
   /** Better Auth's database hooks (`plugin-hooks.ts`), whole once `context()` resolved. */
   hooks: CapturedHooks;
-  /** `ctx.storage.transactionSync`: a permanent failure's own transaction (§4.4 step 4). */
-  transactionSync: <T>(fn: () => T) => T;
+  /** The object's synchronous transaction: a permanent failure's own transaction (§4.4 step 4). */
+  transaction: <T>(fn: () => T) => T;
   /** `ember.hiddenUserFields`: with `hidden.ts`'s rule, the fields no result carries (§6.1). */
   hiddenUserFields: readonly string[];
   /** The config's `ember` block: `ember.commands` and the organizations' shard kind (§7.1). */
@@ -313,7 +313,7 @@ function watchAdapter<A extends object>(adapter: A, t: Try): A {
 }
 
 export function createCommandApplier(deps: CommandApplierDeps) {
-  const { sql, transactionSync, shards } = deps;
+  const { sql, transaction, shards } = deps;
   const now = deps.now ?? Date.now;
   let ready = false;
   const ensure = () => {
@@ -361,7 +361,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
 
   /** §4.4 step 4: a permanent result, in its own transaction, after `seen` again (and the cutoff: §5.2). */
   const permanent = (source: string, c: Command, code: string, message: string): Stored =>
-    transactionSync(() => answered(source, c) ?? fail(source, c, code, message));
+    transaction(() => answered(source, c) ?? fail(source, c, code, message));
   /** In the caller's transaction, which found nothing in `seen`. */
   const fail = (source: string, c: Command, code: string, message: string): Stored => {
     const r: Stored = expired(c) ? expiredResult(c) : { id: c.id, ok: false, error: { code, message } };
@@ -378,7 +378,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
    * the binding the command's last holder gave up: its release is on its way).
    */
   const resolve = (source: string, c: Command): AuthCommandOut =>
-    transactionSync(() => {
+    transaction(() => {
       const again = answered(source, c);
       if (again) return again;
       if (expired(c)) return fail(source, c, "CommandExpired", "");
@@ -402,7 +402,7 @@ export function createCommandApplier(deps: CommandApplierDeps) {
    * Auth DO's: a restored app shard sends the command again and goes on from it, a restored Auth DO goes back with `seen`.
    */
   const hookFailed = (source: string, c: Command, by: string, message: string): AuthCommandOut =>
-    transactionSync(() => {
+    transaction(() => {
       const again = answered(source, c);
       if (again) return again;
       const at = now();

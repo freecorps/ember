@@ -7,6 +7,6 @@
     "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types", "node"]
   },
   "include": ["src", "test", "bench", "vitest.config.ts"],
-  "exclude": ["test/directory-model", "test/move-model", "test/app-sync"],
-  "references": [{ "path": "./test/directory-model" }, { "path": "./test/move-model" }, { "path": "./test/app-sync" }]
+  "exclude": ["test/directory-model", "test/move-model", "test/app-sync", "test/cut"],
+  "references": [{ "path": "./test/directory-model" }, { "path": "./test/move-model" }, { "path": "./test/app-sync" }, { "path": "./test/cut" }]
 }

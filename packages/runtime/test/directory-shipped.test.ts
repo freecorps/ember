@@ -7,6 +7,7 @@
 import { env, evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { action, bucketOf, DIR_PROTOCOL, query, unsafeRef, v, type ActionCtx } from "@freecorps/ember-server";
+import { GUARD_DDL, GUARD_OPEN } from "@freecorps/ember-server/turn-guard";
 import { ADMIN_API_LEVEL, handleAdminApi, type AdminDeps } from "../src/admin-api.ts";
 import { DIR_TEST_FLAG, dirGenOf, dirLayoutOf, dirTest } from "../src/directory.ts";
 import { ActionRunner, type EmberConfig, type Shard, type ShardApi } from "../src/index.ts";
@@ -53,10 +54,10 @@ describe("the build that ships: the secret, not the test flag, turns the layout 
     expect(dirGenOf({ EMBER_DIR_LAYOUT: SECRET, EMBER_DIR_GEN: JSON.stringify({ all: [2, 600] }) })?.all).toEqual([2, 600]);
   });
 
-  it("capabilities: level 40, every catalog feature, and the bucket-support marker (protocol) with or without the secret", async () => {
+  it("capabilities: level 41, every catalog feature, and the bucket-support marker (protocol) with or without the secret", async () => {
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[]; directory: Record<string, unknown> };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(ADMIN_API_LEVEL).toBe(40);
+    expect(ADMIN_API_LEVEL).toBe(41);
     expect(caps.features).toEqual(expect.arrayContaining(["shards-migration", "shards-migration-start", "shards-migration-copy", "shards-migrate", "shards-losses", "shards-buckets", "shards-occupancy-cross-check", "shards-report", "auth-revoke-derived", "capabilities-directory"]));
     // Never the name the 4b2′–6a′ guards read as "checked" without running the check (Opus review A on #379, M2): a CLI
     // that knows only that name finds it absent here, keeps its "cannot cross-check" gap and fails closed.
@@ -238,5 +239,26 @@ describe("`migrate` is served by the build that ships (slice 6b′: `migrate` be
     expect(await root().dirStartCheck({ p: DIR_PROTOCOL })).toMatchObject({ ok: true });
     const m = (await (await call("/api/_ember/shards/migration")).json()) as Record<string, unknown>;
     expect(m).toMatchObject({ ok: true, layout: "buckets", state: "closed", incarnation: "inc-shipped" });
+  });
+
+  it("a transaction of the root or of a bucket saved halfway: they go on, and the admin reads say so (#493)", async () => {
+    const objects = [root(), byName("_dir:5")];
+    const read = async () => ({
+      root: (await (await call("/api/_ember/shards/migration")).json()) as Record<string, unknown>,
+      buckets: ((await (await call("/api/_ember/shards/buckets?from=4&limit=2")).json()) as { buckets: Array<Record<string, unknown>> }).buckets,
+    });
+    const before = await read();
+    expect([before.root, ...before.buckets].filter((x) => "savedHalfway" in x || "error" in x)).toEqual([]);
+    for (const o of objects) {
+      await runInDurableObject(o, (_i: Shard, s) => {
+        s.storage.sql.exec(GUARD_DDL);
+        s.storage.sql.exec(GUARD_OPEN);
+        s.storage.sql.exec("PRAGMA defer_foreign_keys = OFF"); // forgets the violation, as nothing should
+      });
+      await evictDurableObject(o);
+    }
+    const savedHalfway = { first: expect.any(Number), last: expect.any(Number), times: 1 };
+    const after = await read();
+    expect(after).toEqual({ root: { ...before.root, savedHalfway }, buckets: [before.buckets[0], { ...before.buckets[1], savedHalfway, bytes: expect.any(Number) }] });
   });
 });

@@ -4,6 +4,7 @@
 // the answer is partial (a shard or app shard that did not answer or has no inbox, a sum that did not ask every app
 // shard), so a script never reads a partial answer as a complete one.
 
+import { halfwayLine, type SavedHalfway } from "./halfway.ts";
 import { adminRequest, type AdminTarget } from "./shards.ts";
 
 /** The admin feature this command needs (level 36). */
@@ -29,6 +30,8 @@ export interface AuthShardLine {
   /** #217 c6d: the N and the fingerprint of the place key this shard first booted with. */
   bootShards?: number;
   placeKeyFp?: string;
+  /** Transactions of the shard found saved halfway (#493). */
+  savedHalfway?: SavedHalfway;
 }
 
 export interface AuthShardsStatus {
@@ -36,7 +39,7 @@ export interface AuthShardsStatus {
   wrappedUnder: number | null;
   shards: AuthShardLine[];
   /** A shard that serves nothing (`AuthShardsChanged: <why>`, #217 c6d) is missing, with its boot record's N and fingerprint. */
-  missingShards?: Array<{ shard: number; error: string; bootShards?: number; placeKeyFp?: string }>;
+  missingShards?: Array<{ shard: number; error: string; bootShards?: number; placeKeyFp?: string; savedHalfway?: SavedHalfway }>;
   authInbox?: {
     stuck: number;
     stuckProfileSync: Array<{ shard: string; userId: string; attempts: number; error: string | null }>;
@@ -69,10 +72,14 @@ export function formatAuthShards(s: AuthShardsStatus): string {
   const out = [head, ...rows].map((r) => r.map((c, i) => c.padStart(width[i]!)).join("  "));
   out.push(`grant key ${s.grantKey}; key material wrapped under generation ${s.wrappedUnder ?? "unknown (a shard is missing or has none)"}`);
   for (const l of s.shards) {
+    if (l.savedHalfway) out.push(halfwayLine(`Auth shard ${l.shard}`, l.savedHalfway));
     if (l.beyondSupportedScale) out.push(`shard ${l.shard}: reconfirmation rate beyond the supported scale (D-b22)`);
     for (const q of l.stuckQueues) out.push(`shard ${l.shard}: queue to shard ${q.target} failing since ${new Date(q.since).toISOString()} (${q.attempts} attempts): ${q.error ?? "no error recorded"}`);
   }
-  for (const m of s.missingShards ?? []) out.push(m.error.startsWith(CHANGED) ? `SERVES NOTHING shard ${m.shard} (AuthShardsChanged): ${m.error.slice(CHANGED.length)}` : `MISSING shard ${m.shard}: ${m.error}`);
+  for (const m of s.missingShards ?? []) {
+    out.push(m.error.startsWith(CHANGED) ? `SERVES NOTHING shard ${m.shard} (AuthShardsChanged): ${m.error.slice(CHANGED.length)}` : `MISSING shard ${m.shard}: ${m.error}`);
+    if (m.savedHalfway) out.push(halfwayLine(`Auth shard ${m.shard}`, m.savedHalfway));
+  }
   const inbox = s.authInbox;
   if (inbox) {
     const causes: Record<string, string> = {

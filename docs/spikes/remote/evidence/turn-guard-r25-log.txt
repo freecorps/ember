@@ -1,0 +1,102 @@
+[2026-12-22T11:40:15.774Z] inventory, before anything is created: Workers ["ember-bench-tg-108120-on-run","ember-bench-tg-108120-off-run","ember-bench-tg-108120-late-run","ember-bench-tg-108120-early-run"] with their namespaces, D1 ember-bench-tg-108120-registry
+[2026-12-22T11:40:15.781Z] the heavy lock is held; waiting
+[2026-12-22T11:40:25.785Z] the heavy lock is held; waiting
+[2026-12-22T11:40:35.788Z] the heavy lock is held; waiting
+[2026-12-22T11:40:45.795Z] the heavy lock is held; waiting
+[2026-12-22T11:40:55.803Z] the heavy lock is held; waiting
+[2026-12-22T11:41:05.808Z] the heavy lock is held; waiting
+[2026-12-22T11:41:15.817Z] the heavy lock is held; waiting
+[2026-12-22T11:41:25.831Z] the heavy lock is held; waiting
+[2026-12-22T11:41:35.840Z] the heavy lock is held; waiting
+[2026-12-22T11:41:45.845Z] the heavy lock is held; waiting
+[2026-12-22T11:41:55.848Z] the heavy lock is held; waiting
+[2026-12-22T11:42:05.852Z] the heavy lock is held; waiting
+[2026-12-22T11:42:15.856Z] the heavy lock is held; waiting
+[2026-12-22T11:42:29.219Z]   on:   registry: created D1 database ember-bench-tg-108120-registry
+[2026-12-22T11:42:38.165Z]   on: deploy ember-bench-tg-108120-on-run: create (new DO classes: Shard, System)
+[2026-12-22T11:42:38.165Z]   on:   bundle 810.6 KiB (main module 40.6 KiB + 15 chunks) sha256 feb68df9a0bb
+[2026-12-22T11:42:38.165Z]   on:   worker settings: limits.cpu_ms 2000
+[2026-12-22T11:42:38.952Z]   on:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T11:42:39.440Z]   on:   directory: a new environment, born bucketed (N = 32, incarnation i6dda34d8d83dc249089b)
+[2026-12-22T11:42:39.676Z]   on:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i6dda34d8d83dc249089b:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T11:42:42.874Z]   on:   uploaded ember-bench-tg-108120-on-run (created Shard, System)
+[2026-12-22T11:42:43.707Z]   on:   deployed 60e4bcd9@100%
+[2026-12-22T11:42:44.631Z]   on:   cron triggers: none
+[2026-12-22T11:42:47.371Z]   on:   registry: recorded bench-tg-108120-on/run
+[2026-12-22T11:42:51.127Z]   on: 
+ember-bench-tg-108120-on-run → <url>
+[2026-12-22T11:42:51.380Z]   on: waiting for shards to migrate (schema 2ea1f4e187f5)...
+[2026-12-22T11:42:52.362Z]   on:   status endpoint answered HTTP 500; retrying
+[2026-12-22T11:43:01.625Z]   on:   shards ready: global:main
+[2026-12-22T11:43:06.903Z]   off: deploy ember-bench-tg-108120-off-run: create (new DO classes: Shard, System)
+[2026-12-22T11:43:06.903Z]   off:   bundle 810.6 KiB (main module 40.6 KiB + 15 chunks) sha256 12f1d1427463
+[2026-12-22T11:43:06.903Z]   off:   worker settings: limits.cpu_ms 2000
+[2026-12-22T11:43:07.633Z]   off:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T11:43:08.140Z]   off:   directory: a new environment, born bucketed (N = 32, incarnation if1600f8f3c0d4c4ac4dc)
+[2026-12-22T11:43:08.397Z]   off:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:if1600f8f3c0d4c4ac4dc:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T11:43:11.929Z]   off:   uploaded ember-bench-tg-108120-off-run (created Shard, System)
+[2026-12-22T11:43:13.108Z]   off:   deployed 196e25ee@100%
+[2026-12-22T11:43:14.280Z]   off:   cron triggers: none
+[2026-12-22T11:43:16.855Z]   off:   registry: recorded bench-tg-108120-off/run
+[2026-12-22T11:43:20.133Z]   off: 
+ember-bench-tg-108120-off-run → <url>
+[2026-12-22T11:43:20.343Z]   off: waiting for shards to migrate (schema 2ea1f4e187f5)...
+[2026-12-22T11:43:20.653Z]   off:   status endpoint answered HTTP 500; retrying
+[2026-12-22T11:43:34.268Z]   off:   shards ready: global:main
+[2026-12-22T11:43:39.653Z]   late: deploy ember-bench-tg-108120-late-run: create (new DO classes: Shard, System)
+[2026-12-22T11:43:39.653Z]   late:   bundle 810.6 KiB (main module 40.6 KiB + 15 chunks) sha256 feb68df9a0bb
+[2026-12-22T11:43:39.653Z]   late:   worker settings: limits.cpu_ms 2000
+[2026-12-22T11:43:40.303Z]   late:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T11:43:40.725Z]   late:   directory: a new environment, born bucketed (N = 32, incarnation ic172f6dccf972bc03281)
+[2026-12-22T11:43:40.961Z]   late:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:ic172f6dccf972bc03281:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T11:43:43.904Z]   late:   uploaded ember-bench-tg-108120-late-run (created Shard, System)
+[2026-12-22T11:43:44.728Z]   late:   deployed 3ab9aa01@100%
+[2026-12-22T11:43:45.748Z]   late:   cron triggers: none
+[2026-12-22T11:43:48.527Z]   late:   registry: recorded bench-tg-108120-late/run
+[2026-12-22T11:43:51.745Z]   late:   warning: post-deploy verification: version <uuid cd9c4a>: its directory could not be read (getaddrinfo ENOTFOUND ember-bench-tg-108120-late-run.<subdomain>.workers.dev); it was not verified
+[2026-12-22T11:43:51.745Z]   late: 
+ember-bench-tg-108120-late-run → <url>
+[2026-12-22T11:43:51.961Z]   late: waiting for shards to migrate (schema 2ea1f4e187f5)...
+[2026-12-22T11:43:52.004Z]   late:   status endpoint unreachable (getaddrinfo ENOTFOUND ember-bench-tg-108120-late-run.<subdomain>.workers.dev); retrying
+[2026-12-22T11:44:17.474Z]   late:   shards ready: global:main
+[2026-12-22T11:44:21.922Z]   early: deploy ember-bench-tg-108120-early-run: create (new DO classes: Shard, System)
+[2026-12-22T11:44:21.922Z]   early:   bundle 810.6 KiB (main module 40.6 KiB + 15 chunks) sha256 feb68df9a0bb
+[2026-12-22T11:44:21.922Z]   early:   worker settings: limits.cpu_ms 2000
+[2026-12-22T11:44:22.587Z]   early:   instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-22T11:44:23.114Z]   early:   directory: a new environment, born bucketed (N = 32, incarnation i16738635af212c7d7409)
+[2026-12-22T11:44:23.332Z]   early:   directory: re-sending EMBER_DIR_LAYOUT (buckets:32:i16738635af212c7d7409:born), EMBER_INSTANCE_ID from the registry
+[2026-12-22T11:44:26.658Z]   early:   uploaded ember-bench-tg-108120-early-run (created Shard, System)
+[2026-12-22T11:44:27.511Z]   early:   deployed 09dc82d3@100%
+[2026-12-22T11:44:28.434Z]   early:   cron triggers: none
+[2026-12-22T11:44:30.819Z]   early:   registry: recorded bench-tg-108120-early/run
+[2026-12-22T11:44:33.915Z]   early: 
+ember-bench-tg-108120-early-run → <url>
+[2026-12-22T11:44:34.124Z]   early: waiting for shards to migrate (schema 2ea1f4e187f5)...
+[2026-12-22T11:44:34.977Z]   early:   shards ready: global:main
+[2026-12-22T11:44:38.929Z] inventory after the deploys, before any load: {"workers":["ember-bench-tg-108120-early-run","ember-bench-tg-108120-late-run","ember-bench-tg-108120-off-run","ember-bench-tg-108120-on-run"],"queues":[],"buckets":[],"d1":["ember-bench-tg-108120-registry"],"namespaces":["ember-bench-tg-108120-on-run/System","ember-bench-tg-108120-on-run/Shard","ember-bench-tg-108120-off-run/Shard","ember-bench-tg-108120-off-run/System","ember-bench-tg-108120-late-run/Shard","ember-bench-tg-108120-late-run/System","ember-bench-tg-108120-early-run/Shard","ember-bench-tg-108120-early-run/System"]}
+[2026-12-22T11:44:51.948Z] writes: {"due":["UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","UPDATE \"wakes\" SET \"at\" = ?, \"deliveries\" = ?, \"_k_by_at\" = ? WHERE \"_rowid\" = ?","INSERT INTO \"notes\" (\"_rowid\", \"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by","DELETE FROM _ember_rt_meta WHERE k = ?","INSERT INTO _ember_changes(slot, version, at, changes, dedup, acks) VALUES (?, ?, ?, ?, ?,"],"import":["INSERT INTO \"notes\" (\"_id\", \"_creationTime\", \"tag\", \"n\", \"body\", \"_json\", \"_k_by_creation_","INSERT INTO \"_ember_meta\" (\"key\", \"value\") VALUES (?, ?) ON CONFLICT (\"key\") DO UPDATE SET","DELETE FROM \"notes\" WHERE \"_id\" IN (SELECT value FROM json_each(?)) RETURNING \"_id\"","INSERT INTO _ember_rt_meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v"]}
+[2026-12-22T11:45:42.262Z] on: 10 of 97
+[2026-12-22T11:45:46.933Z] off: 10 of 11
+[2026-12-22T11:46:29.904Z] on: 20 of 97
+[2026-12-22T11:47:11.127Z] on: 30 of 97
+[2026-12-22T11:48:20.228Z] on: 40 of 97
+[2026-12-22T11:49:43.658Z] on: 50 of 97
+[2026-12-22T11:50:26.689Z] stuck early early 0: {"build":"early","kind":"early","shard":"stuck-early-0","tries":[0,4795,13248,25600,47000,87940,165753],"outcomes":["exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory"],"askedMs":266243,"quietMs":100490,"isolates":["6cd6c357","bf302173","fa99cffa","808c2eb8","3c61771f","67909fed","a91ddd9d","a2b70349"],"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":198,"jobAfter":["success"],"alarmAfter":3592862}
+[2026-12-22T11:51:07.538Z] on: 60 of 97
+[2026-12-22T11:52:31.018Z] on: 70 of 97
+[2026-12-22T11:53:54.848Z] on: 80 of 97
+[2026-12-22T11:54:14.741Z] stuck late late 0: {"build":"late","kind":"late","shard":"stuck-late-0","tries":[1,5001,11996,25043,46662,84555,162052],"outcomes":["exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory"],"askedMs":494037,"quietMs":331985,"isolates":["bd541080","a43e8840","f5588c5a","3de351bc","7a296c73","5b6c899c","7c75fa9d","6f7cda68"],"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":243,"jobAfter":["success"],"alarmAfter":3592598}
+[2026-12-22T11:55:17.483Z] on: 90 of 97
+[2026-12-22T11:56:01.517Z] stuck early early 1: {"build":"early","kind":"early","shard":"stuck-early-1","tries":[0,6684,18152,33037,56786,96013,165765],"outcomes":["exceededMemory","exceededCpu","exceededCpu","exceededCpu","exceededMemory","exceededMemory","exceededCpu"],"askedMs":266117,"quietMs":100352,"isolates":["c11c7cbb","7b9a0f00","3c19812a","c90b777e","00eb025b","3d0d3192","e40b7a4d","905bdc14"],"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":247,"jobAfter":["success"],"alarmAfter":3592573}
+[2026-12-22T12:01:26.287Z] stuck early early 2: {"build":"early","kind":"early","shard":"stuck-early-2","tries":[0,4741,12691,25489,45765,86318,156173],"outcomes":["exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory"],"askedMs":256241,"quietMs":100068,"isolates":["76a5d2ba","87a361c7","6375b768","43445171","df361c88","8a9cebed","a0919fdd","3c45870e"],"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":220,"jobAfter":["success"],"alarmAfter":3592736}
+[2026-12-22T12:03:31.627Z] stuck late late 1: {"build":"late","kind":"late","shard":"stuck-late-1","tries":[0,4846,11027,24709,45623,84934,157852],"outcomes":["exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory","exceededMemory"],"askedMs":488301,"quietMs":330449,"isolates":["45d286cf","812fe674","4bf0a7b8","ff02427c","96977664","8832a4b2","1df1c25d","ea6b68c2"],"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":280,"jobAfter":["success"],"alarmAfter":3592711}
+[2026-12-22T12:12:59.131Z] stuck late late 2: {"build":"late","kind":"late","shard":"stuck-late-2","tries":[0,6283,16681,30657,54984,96986,167932],"outcomes":["exceededMemory","exceededCpu","exceededCpu","exceededMemory","exceededCpu","exceededCpu","exceededCpu"],"askedMs":498883,"quietMs":330951,"isolates":["64c88d1b","ab7cb67c","c47f15f4","59141ddf","4fba0560","92043389","f11e6b93","36e0f0b2"],"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":244,"jobAfter":["success"],"alarmAfter":3592751}
+[2026-12-22T12:14:13.778Z] rows, as Cloudflare counts them (they lag by minutes): {"on":{"exceededCpuErrors":8,"exceededMemoryErrors":8,"rowsRead":232766,"rowsWritten":18188},"off":{"exceededCpuErrors":0,"exceededMemoryErrors":9,"rowsRead":31190,"rowsWritten":2599},"late":{"exceededCpuErrors":4,"exceededMemoryErrors":0,"rowsRead":17590,"rowsWritten":609},"early":{"exceededCpuErrors":4,"exceededMemoryErrors":0,"rowsRead":17934,"rowsWritten":609}}
+[2026-12-22T12:14:13.784Z] PASS 1: import: a killed batch is wholly absent or wholly there, and the batch sent again is whole {"counted":"35/37","found":{"absent":29,"whole":8},"logged":{"between 1 of 2":27,"at the kill":8,"no line":2},"outcomes":{"exception":22,"exceededMemory":8,"no line":2,"exceededCpu":5},"isolates":{"new":35,"not known":2},"fails":[],"withoutTheGuard":"9/9 half-written"}
+[2026-12-22T12:14:13.786Z] PASS 1b: import: the caller gets 503, Retry-After, `unavailable` and the reset text {"right":"24/24","others":{}}
+[2026-12-22T12:14:13.792Z] PASS 2: due batch, killed by CPU: no boot finds a half-written state, and every row is delivered once {"counted":"60/60","found":{"absent":60},"logged":{"between 2 of 2":60},"outcomes":{"exceededCpu":60},"isolates":{"new":52,"the same":8},"fails":[]}
+[2026-12-22T12:14:13.792Z] PASS 3: a job killed on every try, one request 5.5 minutes after the last: it runs once within 60 s [{"tries":7,"lastTryMs":162052,"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":243},{"tries":7,"lastTryMs":157852,"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":280},{"tries":7,"lastTryMs":167932,"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":244}]
+[2026-12-22T12:14:13.793Z] PASS 3: a job killed on every try, one request 100 s after the last: it runs once within 60 s [{"tries":7,"lastTryMs":165753,"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":198},{"tries":7,"lastTryMs":165765,"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":247},{"tries":7,"lastTryMs":156173,"bootAlarm":null,"ranBefore":0,"ranAfter":1,"ranMs":220}]
+[2026-12-22T12:14:13.793Z] rules: 5 passed, 0 failed, 0 not shown; 0 invalid conditions; 0 of 108 repeats invalid
+[2026-12-22T12:14:22.039Z] teardown: before {"workers":["ember-bench-tg-108120-early-run","ember-bench-tg-108120-late-run","ember-bench-tg-108120-off-run","ember-bench-tg-108120-on-run"],"queues":[],"buckets":[],"d1":["ember-bench-tg-108120-registry"],"namespaces":["ember-bench-tg-108120-on-run/System","ember-bench-tg-108120-on-run/Shard","ember-bench-tg-108120-off-run/Shard","ember-bench-tg-108120-off-run/System","ember-bench-tg-108120-late-run/Shard","ember-bench-tg-108120-late-run/System","ember-bench-tg-108120-early-run/Shard","ember-bench-tg-108120-early-run/System"]}
+[2026-12-22T12:15:22.052Z] TEARDOWN FAILED: No Cloudflare token: set CLOUDFLARE_API_TOKEN or log in with `npx wrangler login`.

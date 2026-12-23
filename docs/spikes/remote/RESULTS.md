@@ -26,6 +26,8 @@ Run on 2026-11-04, between 16:35 and 17:20 UTC, against account `<ACCOUNT_ID>`, 
 | R21 | (2026-12-22, #247) Due indexes as shipped, deployed with the CLI. **10,000 rows due at once: each delivered once, 100 turns, 19.8 s** (199 ms per turn). Parking, a CPU kill, a job-tied lease and the deploy's arm walk did what the design says. **A memory kill did not: two healthy rows of the killed batch were never delivered.** Explained by R22, not reproduced inside Ember. | `due-shipped-r21.md`, `evidence/due-shipped-r21*` | Due indexes stand for everything but a memory kill. R22 shows that the platform keeps a killed turn's first writes (#493). |
 | R22 | (2026-12-22, #247) **`transactionSync` is not atomic under a kill by the memory limit: the writes made before the kill stay, without the rest, in 300 of 300.** Under a kill by the CPU limit nothing stays: 0 of 150. The same for one level, nested and no `transactionSync`, in an alarm and in a request, with and without `sync()`. No Ember code. | `memory-kill-r22.md`, `evidence/memory-kill-r22*` | A mutation that runs out of memory can leave some of its writes with no version or change record (#493). It fits the state R21 found after its two lost rows. |
 | R23 | (2026-12-22, #493) **A turn can be made to refuse its own half-written commit.** After a memory kill in `transactionSync`, the first write and all rows are there and the last is not: 75 of 75. With a deferred foreign key violated before the first write and satisfied after the last, nothing is left in 120 of 120, which end as `exception` and so miss the plan's counting rule. The asynchronous `storage.transaction()` leaves nothing either: 90 of 90. A bookmark read before the turn restores exactly the state before it: 45 of 45, 0.7 s. No Ember code. | `partial-writes-r23.md`, `evidence/partial-writes-r23*` | Prevent rather than repair: `docs/design/partial-writes.md`, with its cost per operation. |
+| R24 | (2026-12-22, #493) Ember's transaction guard, deployed with the CLI. **176 memory kills inside a guarded transaction left no half-written state; without the guard 52 of 60 did.** By the plan's rule four of eight cases are not passed: the driver flagged 9 repeats, of which 8 are whole states when read and one CPU kill is unexplained. The alarm is rolled back with the transaction (24 of 24). An always killed job in Ember and an import with documents were not measured. | `turn-guard-r24.md`, `evidence/turn-guard-r24*` | The guard holds where it was measured. The admin routes answer a refused commit with 500 instead of 503. |
+| R25 | (2026-12-22, #493) What R24 did not measure, with a judge that reads the stored rows. **5 of 5 rules passed.** An import with documents: 24 of 24 memory kills left nothing (9 of 9 half-written without the guard), and its caller gets a 503. A due batch: 60 of 60 CPU kills left nothing. A job killed on all 7 tries runs once within 0.3 s of the next request (6 of 6). | `turn-guard-r25.md`, `evidence/turn-guard-r25*` | An isolate can outlive a CPU kill (8 of 60), so a shard could boot "cached" without an alarm and not look for its work (fixed since, #522). R24's unexplained CPU state did not show again. |
 
 ---
 
@@ -271,6 +273,29 @@ Full plan and results: [`partial-writes-r23.md`](partial-writes-r23.md). One Wor
 - **`storage.transaction(async)`** left nothing in 90 of 90.
 - **A bookmark** read before the turn gave back exactly that state in 45 of 45, in 0.7 s at the median.
 
+## R24: Ember's transaction guard under real memory kills (#493)
+
+Full plan and results: [`turn-guard-r24.md`](turn-guard-r24.md). An Ember app deployed with the CLI, with the guard and without:
+
+- **Inside a guarded transaction, 176 memory kills left no half-written state.** Without the guard, 52 of 60 did. The driver flagged 9 repeats in
+  four cases, so by the plan's rule those cases are not passed. Read from their stored databases, 8 are whole states and one, a CPU kill, is
+  unexplained.
+- **The alarm goes back with a killed transaction:** 24 of 24. After its 7th try the platform leaves no alarm (`null`), and a new one fires.
+- **Not measured:** a job in Ember that is always killed, and an import with documents. Both are faults of the harness.
+- **Found:** a refused commit on the admin routes is answered 500 `internal` instead of 503.
+- **Cost:** 3 rows for an insert instead of 2, by Cloudflare's own count.
+
+## R25: what R24 did not measure (#493)
+
+Full plan and results: [`turn-guard-r25.md`](turn-guard-r25.md). R24's verdict is unchanged.
+
+- **An import with documents is all or nothing:** nothing was left by 24 of 24 memory kills inside it, all by 8 of 8 after it. Without the guard 9 of 9 were half-written.
+  The caller gets a 503 that says so.
+- **A due batch killed by CPU leaves nothing:** 60 of 60. R24's one unexplained state did not show again, and stays unexplained.
+- **A job that is always killed:** the platform gives up after 7 tries and leaves no alarm. The next request makes Ember set one, and the job ran once (6 of 6).
+- **Found:** after 8 of 60 CPU kills the object booted in the same isolate. There Ember did not look for work without an alarm. No repeat
+  lost a job to it on Cloudflare; the first local pass did. Fixed since (#522).
+
 ## Implications to fold into PLAN.md
 
 1. **Deploy (§11, §18 R1/R2).**
@@ -305,7 +330,9 @@ Full plan and results: [`partial-writes-r23.md`](partial-writes-r23.md). One Wor
 (For the 2026-11-04 run. Later runs list their own: R20's in [`due-alarm-r20.md`](due-alarm-r20.md), one Worker and its
 DO namespace; R21's in [`due-shipped-r21.md`](due-shipped-r21.md), one Worker, its two DO namespaces, a queue and a D1
 database; R22's in [`memory-kill-r22.md`](memory-kill-r22.md) and R23's in
-[`partial-writes-r23.md`](partial-writes-r23.md), one Worker and its DO namespace each; all deleted and verified.)
+[`partial-writes-r23.md`](partial-writes-r23.md), one Worker and its DO namespace each; R24's in
+[`turn-guard-r24.md`](turn-guard-r24.md), four Workers, seven DO namespaces and a D1 database; R25's in
+[`turn-guard-r25.md`](turn-guard-r25.md), four Workers, eight DO namespaces and a D1 database; all deleted and verified.)
 
 The cleanup script `scripts/cleanup.mjs` wrote its log to `evidence/cleanup.txt`.
 

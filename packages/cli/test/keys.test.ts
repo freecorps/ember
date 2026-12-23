@@ -837,6 +837,10 @@ describe("key rotation by secret generation", () => {
     const { client: _client, ...noClient } = base;
     expect(await keysStatus({ ...noClient, fetch: answer({ ok: true, grantKey: "absent", wrappedUnder: null }) })).toEqual({ grantKey: "absent", wrappedUnder: null });
     expect(lines[0]).toMatch(/none yet/);
+    lines.length = 0;
+    const savedHalfway = { first: Date.UTC(2026, 0, 1), last: Date.UTC(2026, 0, 1), times: 1 };
+    expect(await keysStatus({ ...noClient, fetch: answer({ ok: true, grantKey: "ok", wrappedUnder: 0, savedHalfway }) })).toEqual({ grantKey: "ok", wrappedUnder: 0, savedHalfway });
+    expect(lines[0]).toMatch(/HALF SAVED  a transaction of the Auth object was saved halfway \(found 2026-01-01T00:00:00.000Z\)/);
     // A Cloudflare listing that fails only drops the comparison.
     const failing = { call: async () => Promise.reject(new Error("no account")) } as any;
     expect(await keysStatus({ ...base, client: failing, fetch: answer({ ok: true, grantKey: "ok", wrappedUnder: 2 }) })).toEqual({ grantKey: "ok", wrappedUnder: 2 });
