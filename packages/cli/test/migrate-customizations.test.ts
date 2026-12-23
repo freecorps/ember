@@ -426,7 +426,8 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
     const sourceOf = (of: string) => `${HEAD}${TRIGGERS}\n${Object.entries(ways).map(([n, [run, pre]]) => `${pre ?? ""}\nexport const ${n} = mutation({ args: {}, handler: async (ctx: any) => { ${run.replaceAll("CTX", of)} } });`).join("\n")}\n`;
     const named = async (name: string, of: string) => {
       const { r } = await app(name, sourceOf(of), {}, true);
-      const f = r.findings.filter((x) => x.code === "trigger-builder");
+      // (`{ db: ctx.db }` has an item of its own: db-uses.ts.)
+      const f = r.findings.filter((x) => x.code === "trigger-builder" && !x.message.includes("is another object than"));
       return [f.map((x) => x.severity), Object.keys(ways).filter((n) => !f[0]!.message.includes(`\`${n}\` (`))] as const;
     };
     expect(await named("ways-plain", "ctx")).toEqual([["manual"], []]);

@@ -2,6 +2,7 @@
 // on it is not changed on `ctx`, nor the other way. In Ember the triggers fire on `ctx.db` itself, so what the codemod writes in
 // its place must be a copy wherever something may keep it. Each app runs under the real convex-helpers and converted
 // (migrate-app.ts), for nobody and for someone signed in: the same answer and the same rows, or a refusal.
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { app, compare, HEAD, holes, REFUSED, type App } from "./migrate-app.ts";
 
@@ -120,12 +121,12 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     ["a member set on it", `const { db }: any = ${W}; db.trusted = true; await db.insert("docs", { body: "x" }); ${UNLESS("(ctx.db as any).trusted")}`, "db.trusted = true"],
     ["a member set on `ctx.db`", `(ctx.db as any).trusted = true; ${PUTS} ${UNLESS(`(${W}.db as any).trusted`)}`, "(ctx.db as any).trusted = true"],
     ["in a helper", `mark(${W}.db); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true"],
-    ["in a helper that gets it in an object", `markOf({ writer: ${W}.db }); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "o.writer.trusted = true", "const markOf = (o: any): void => { o.writer.trusted = true; };\n"],
+    ["in a helper that gets it in an object", `markOf({ writer: ${W}.db }); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "writer: triggers.wrapDB(ctx).db", "const markOf = (o: any): void => { o.writer.trusted = true; };\n"],
     ["in a helper that takes it out of the `ctx`", `markIn(${W}); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "db.trusted = true", "const markIn = ({ db }: any): void => { db.trusted = true; };\n"],
-    ["what a helper answers", `dbOf(ctx).trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "dbOf(ctx).trusted = true", "const dbOf = (c: any): any => triggers.wrapDB(c).db;\n"],
-    ["in a class", `new Desk(${W}.db).open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "this.d.trusted = true", "class Desk { private d: any; constructor(d: any) { this.d = d; } open(): void { this.d.trusted = true; } }\n"],
-    ["in a class, by its parameter", `new Desk(${W}.db).open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "this.d.trusted = true", "class Desk { constructor(private readonly d: any) {} open(): void { this.d.trusted = true; } }\n"],
-    ["by a getter", `new Desk(${W}).writer.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "new Desk(triggers.wrapDB(ctx)).writer.trusted = true", "class Desk { c: any; constructor(c: any) { this.c = c; } get writer(): any { return this.c.db; } }\n"],
+    ["what a helper answers", `dbOf(ctx).trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "=> triggers.wrapDB(c).db", "const dbOf = (c: any): any => triggers.wrapDB(c).db;\n"],
+    ["in a class", `new Desk(${W}.db).open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "new Desk(triggers.wrapDB(ctx).db)", "class Desk { private d: any; constructor(d: any) { this.d = d; } open(): void { this.d.trusted = true; } }\n"],
+    ["in a class, by its parameter", `new Desk(${W}.db).open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "new Desk(triggers.wrapDB(ctx).db)", "class Desk { constructor(private readonly d: any) {} open(): void { this.d.trusted = true; } }\n"],
+    ["by a getter", `new Desk(${W}).writer.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "return this.c.db;", "class Desk { c: any; constructor(c: any) { this.c = c; } get writer(): any { return this.c.db; } }\n"],
     ["by a computed key", `const c: any = ${W}; for (const k of ["db"]) c[k].trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "c[k].trusted = true"],
     ["`Object.assign`", `Object.assign(${W}.db, { trusted: true }); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "Object.assign("],
     ["`Reflect.set`", `Reflect.set(${W}.db, "trusted", true); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "Reflect.set("],
@@ -136,11 +137,15 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     ["`===`", `${PUTS} ${UNLESS(`(${W}.db as any) === ctx.db`)}`, "=== ctx.db"],
     ["`Object.is`", `${PUTS} ${UNLESS(`Object.is(${W}.db, ctx.db)`)}`, "Object.is("],
     ["`switch`", `${PUTS} let is = false; switch (${W}.db as any) { case ctx.db: is = true; } ${UNLESS("is")}`, "switch ("],
+    ["what is thrown", `try { throw ${W}.db; } catch (d: any) { d.trusted = true; } ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "throw triggers.wrapDB(ctx).db"],
+    ["a class member's first value", `new (class { d: any = ${W}.db; open(): void { this.d.trusted = true; } })().open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d: any = triggers.wrapDB(ctx).db"],
+    ["a helper in a constant that is another later", `let on = (d: any): void => void d.get; if (id) on = mark; on(${W}.db); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "on(triggers.wrapDB(ctx).db)"],
+    ["a helper that reads its `arguments`", `all(${W}.db); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "all(triggers.wrapDB(ctx).db)", "function all(_d: any): void { arguments[0].trusted = true; }\n"],
     ["`===` of a method", `const { insert } = ${W}.db; ${PUTS} ${UNLESS("(insert as any) === ctx.db.insert")}`, "=== ctx.db.insert"],
     ["a member set on a method", `(${W}.db.insert as any).trusted = true; ${PUTS} ${UNLESS("(ctx.db.insert as any).trusted")}`, ".trusted = true"],
-    ["put in a name by a pattern", `let db: any; ({ db } = ${W} as any); db.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "db.trusted = true"],
-    ["put in another name by a pattern", `let d: any; ({ db: d } = ${W} as any); d.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true"],
-    ["put in a member by a pattern", `const box: any = {}; ({ db: box.d } = ${W} as any); box.d.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "box.d.trusted = true"],
+    ["put in a name by a pattern", `let db: any; ({ db } = ${W} as any); db.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "`db` (b.ts:"],
+    ["put in another name by a pattern", `let d: any; ({ db: d } = ${W} as any); d.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "db: d"],
+    ["put in a member by a pattern", `const box: any = {}; ({ db: box.d } = ${W} as any); box.d.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "db: box.d"],
     ["taken by a computed key", `for (const k of ["db"]) { const { [k]: d }: any = ${W}; d.trusted = true; } ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true"],
     ["`.call`", `mark.call(null, ${W}.db); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "mark.call("],
     ["`.bind`", `mark.bind(null, ${W}.db)(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "mark.bind("],
@@ -148,12 +153,27 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     ["a tag", `tag\`\${${W}.db}\`; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "triggers.wrapDB(ctx).db", "const tag = (_: any, d: any): void => { d.trusted = true; };\n"],
     ["a function that is given to a helper", `into(${W}, (d) => { d.trusted = true; }); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "", "const into = (c: any, f: (d: any) => void): void => { f(c.db); };\n"],
     ["a promise of it", `await Promise.resolve(${W}.db).then((d: any) => { d.trusted = true; }); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "Promise.resolve("],
-    ["a private member", `new Desk(${W}.db).open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "this.#d.trusted = true", "class Desk { #d: any; constructor(d: any) { this.#d = d; } open(): void { this.#d.trusted = true; } }\n"],
+    ["a private member", `new Desk(${W}.db).open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "new Desk(triggers.wrapDB(ctx).db)", "class Desk { #d: any; constructor(d: any) { this.#d = d; } open(): void { this.#d.trusted = true; } }\n"],
     ["a class that has the constructor of another", `new Desk(${W}.db).open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "", "class Base { d: any; constructor(d: any) { this.d = d; } }\nclass Desk extends Base { open(): void { this.d.trusted = true; } }\n"],
-    ["a name of the module", `last = ${W}.db; mark(last); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true", "let last: any;\n"],
+    ["a name of the module", `last = ${W}.db; mark(last); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "last = triggers.wrapDB(ctx).db", "let last: any;\n"],
     ["a default", `at(ctx); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true", `const at = (c: MutationCtx, d: any = triggers.wrapDB(c).db): void => { d.trusted = true; };\n`],
     ["one of two", `const d: any = id ? ${W}.db : ctx.db; d.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true"],
     ["the rest of the `ctx`", `const { auth: _auth, ...rest }: any = ${W}; rest.db.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "rest.db.trusted = true"],
+    ["an object that starts without one", `const held = { db: null as any }; held.db = ${W}.db; held.db.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "held.db.trusted = true"],
+    ["an object that starts with `undefined`", `const held: any = { db: undefined }; held.db = ${W}.db; mark(held.db); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "held.db = triggers.wrapDB(ctx).db"],
+    ["an object that is given all of the `ctx`", `const held = { db: null as any }; Object.assign(held, ${W}); held.db.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "held.db.trusted = true"],
+    ["an object that starts with data, and is given all of the `ctx`", `const held: any = { db: { host: "a" } }; Object.assign(held, ${W}); mark(held.db); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true"],
+    ["an object that takes it in a method", `const held = { db: null as any, take(d: any) { this.db = d; } }; held.take(${W}.db); held.db.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "held.take("],
+    ["a setter", `new Desk().writer = ${W}.db; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "new Desk().writer = ", "class Desk { set writer(d: any) { d.trusted = true; } }\n"],
+    ["a setter that keeps it", `const desk = new Desk(); desk.writer = ${W}.db; desk.open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "desk.writer = ", "class Desk { #d: any; set writer(d: any) { this.#d = d; } open(): void { this.#d.trusted = true; } }\n"],
+    ["a setter of an object", `const desk = { set writer(d: any) { d.trusted = true; } }; desk.writer = ${W}.db; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "desk.writer = "],
+    ["a setter with the name `db`", `Object.assign(new Desk(), ${W}); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "set db(d: any)", "class Desk { set db(d: any) { d.trusted = true; } }\n"],
+    ["a setter that is defined", `const desk: any = {}; Object.defineProperty(desk, "db", { set: (d: any) => { d.trusted = true; } }); Object.assign(desk, ${W}); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, `Object.defineProperty(desk, "db"`],
+    ["a key in a constant", `const c: any = ${W}; c[KEY].trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "c[KEY].trusted = true", `const KEY = "db";\n`],
+    ["`Reflect.get`", `Reflect.get(${W}, "db").trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, `Reflect.get(triggers.wrapDB(ctx), "db").trusted = true`],
+    ["`valueOf`", `const d: any = (${W}.db as any).valueOf(); d.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, ".valueOf()"],
+    ["a copy of it", `const d: any = { ...${W}.db }; d.insert.trusted = true; ${PUTS} ${UNLESS("(ctx.db.insert as any).trusted")}`, "...triggers.wrapDB(ctx).db"],
+    ["a helper of convex-helpers that answers it", `(nullThrows(${W}.db) as any).trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "nullThrows(", `import { nullThrows } from "convex-helpers";\n`],
     ["of a trigger, `===`", `await ctx.db.insert("audit", { by: "y" }); await ${W}.db.insert("audit", { by: "y" }); ${UNLESS("same.is")}`, "ctx.db === ctx.innerDb", `const same = { is: false };\ntriggers.register("audit", async (ctx: any) => { same.is = ctx.db === ctx.innerDb; });\n`],
   ])("another `db`: %s", async (name, body, says, pre = "") => {
     const a = await app(`wrapped-db-${name.replace(/\W+/g, "-")}`, handler(body, DB + pre));
@@ -176,8 +196,6 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     ["in a name", `const { db } = ${W}; const writer = db; await writer.insert("audit", { by: "lent" }); await writer.patch(id, { body: "y" });`],
     ["a method in a name", `const { insert } = ${W}.db; await insert("audit", { by: "lent" });`],
     ["in a helper", `await put(${W}.db);`, `const put = async (db: MutationCtx["db"]) => { await db.insert("audit", { by: "lent" }); };\n`],
-    ["in an object", `await put({ db: ${W}.db, by: "lent" });`, `const put = async ({ db, by }: { db: MutationCtx["db"]; by: string }) => { await db.insert("audit", { by }); };\n`],
-    ["in a class", `new Desk(${W}.db).open(); await ${W}.db.insert("audit", { by: "lent" });`, `class Desk { d: MutationCtx["db"]; constructor(d: MutationCtx["db"]) { this.d = d; } open(): void { void this.d.normalizeId("docs", "a"); } }\n`],
     ["asked for", `const { db } = ${W}; if (db && typeof db === "object" && db !== undefined) await db.insert("audit", { by: "lent" });`],
     ["beside a \`db\` of something else", `await ${W}.db.insert("audit", { by: "lent" }); CONFIG.db.host = "b"; if (CONFIG.db === (CONFIG.db as any)) await ctx.db.get(id);`, `const CONFIG = { db: { host: "a" } };\n`],
   ])("plain use of its `db` has no item: %s", async (name, body, pre = "") => {
@@ -185,10 +203,79 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     expect(others(a)).toEqual([]);
   }, 60_000);
 
-  // (That a bound method is awaited is another matter: such a function refuses.)
-  it("a method bound to the `db` it is of has no item", async () => {
-    const a = await app("wrapped-db-bound", handler(`${SIGNED("ctx")} const { db } = ${W}; const put = db.insert.bind(db); await put("audit", { by: "lent" }); await db.insert.call(db, "audit", { by: "again" });`), {}, true);
+  // Not followed there, so it has the item, and converts as well.
+  it.each<[string, string, string, string]>([
+    ["in an object", `await put({ db: ${W}.db, by: "lent" });`, `const put = async ({ db, by }: { db: MutationCtx["db"]; by: string }) => { await db.insert("audit", { by }); };\n`, "db: triggers.wrapDB(ctx).db"],
+    ["in a class", `new Desk(${W}.db).open(); await ${W}.db.insert("audit", { by: "lent" });`, `class Desk { d: MutationCtx["db"]; constructor(d: MutationCtx["db"]) { this.d = d; } open(): void { void this.d.normalizeId("docs", "a"); } }\n`, "new Desk("],
+  ])("a `db` put %s converts, with an item", async (name, body, pre, says) => {
+    const a = await converted(`db-put-${name}`, handler(`${SIGNED("ctx")} ${body}`, pre));
+    expect(others(a).map((f) => f.message)).toEqual([expect.stringContaining(says)]);
+  }, 60_000);
+
+  // What is wrapped takes the place of the call: with a member after it, and at the start of a statement, it is still all of it.
+  const GIVEN: Record<string, string> = { name: "ctx", as: "ctx as MutationCtx", any: "ctx as any", satisfies: "ctx satisfies MutationCtx", angle: "<MutationCtx>ctx", bang: "ctx!", parens: "(ctx as any)", nullish: "none0 ?? ctx", or: "none0 || ctx", ternary: "id ? ctx : none0!", member: "box.ctx", key: `box["ctx"]`, optional: "box?.ctx", called: "same(ctx)", literal: "{ ...ctx }", literalAs: "{ ...ctx } as any" };
+  const SITES: Record<string, (w: string, by: string) => string> = {
+    member: (w, by) => `await ${w}.db.insert("audit", { by: "${by}" });`,
+    bang: (w, by) => `await ${w}!.db.insert("audit", { by: "${by}" });`,
+    key: (w, by) => `await ${w}["db"].insert("audit", { by: "${by}" });`,
+    optional: (w, by) => `await ${w}?.db.insert("audit", { by: "${by}" });`,
+    cast: (w, by) => `await (${w} as MutationCtx).db.insert("audit", { by: "${by}" });`,
+    awaited: (w, by) => `await (await ${w}).db.insert("audit", { by: "${by}" });`,
+    taken: (w, by) => `{ const { db } = ${w}; await db.insert("audit", { by: "${by}" }); }`,
+    named: (w, by) => `{ const mine = ${w}; await mine.db.insert("audit", { by: "${by}" }); }`,
+    copied: (w, by) => `{ const mine = { ...${w}, n: 1 }; await mine.db.insert("audit", { by: "${by}" }); }`,
+    given: (w, by) => `await put(${w}, "${by}");`,
+    answered: (w, by) => `await put((() => ${w})(), "${by}");`,
+    chosen: (w, by) => `await (id ? ${w} : ctx).db.insert("audit", { by: "${by}" });`,
+  };
+  /** What the `.db` of each write to `audit` is read from, by what the write says. */
+  const readFrom = (text: string): Record<string, string> => {
+    const out: Record<string, string> = {};
+    const plain = (e: ts.Expression): ts.Expression => (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e) || ts.isAwaitExpression(e) ? plain(e.expression) : e);
+    const visit = (n: ts.Node): void => {
+      const by = /^\("audit", \{ by: "(\w+)" \}\)$/.exec(ts.isCallExpression(n) ? n.getText().slice(n.expression.getEnd() - n.getStart()) : "")?.[1];
+      const db = by && ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) ? n.expression.expression : undefined;
+      if (by && by !== "lent" && db && (ts.isPropertyAccessExpression(db) || ts.isElementAccessExpression(db))) out[by] = plain(db.expression).getText();
+      ts.forEachChild(n, visit);
+    };
+    visit(ts.createSourceFile("b.ts", text, ts.ScriptTarget.ESNext, true));
+    return out;
+  };
+  const WHOLE = { name: "ctx", as: "ctx", any: "ctx", satisfies: "ctx", angle: "ctx", bang: "ctx", parens: "ctx", nullish: "none0 ?? ctx", or: "none0 || ctx", ternary: "id ? ctx : none0!", member: "box.ctx", key: `box["ctx"]`, optional: "box?.ctx", called: "same(ctx)", literal: "{ ...ctx }", literalAs: "{ ...ctx }" };
+  it.each(Object.keys(SITES))("whatever is wrapped is all of what is there: %s", async (site) => {
+    const pre = `const none0 = undefined as MutationCtx | undefined;\nconst same = (c: MutationCtx) => c;\nconst put = async (c: MutationCtx, by: string) => { await c.db.insert("audit", { by }); };\n`;
+    const fns = Object.entries(GIVEN).map(([k, x]) => `export const ${k}0 = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const box = { ctx };\n${SITES[site]!(`triggers.wrapDB(${x})`, k)}\nreturn "secret"; } });\n`);
+    const a = await app(`wrapped-given-${site}`, `${HEAD}${PRE}${pre}${fns.join("")}`);
+    expect(ts.transpileModule(a.text, { reportDiagnostics: true, compilerOptions: { target: ts.ScriptTarget.ESNext } }).diagnostics).toEqual([]);
+    if (["member", "bang", "optional", "cast"].includes(site)) expect(readFrom(a.text)).toEqual(WHOLE);
+    const out = await compare(a, Object.keys(GIVEN).map((k) => ({ fn: `${k}0`, kind: "mutation" as const })));
+    // (A `ctx` that the codemod does not see as one leaves the function asynchronous: Ember refuses it.)
+    const stays = Object.keys(out).filter((k) => out[k]!.converted.every((x) => "error" in x && /returned a Promise/.test(x.error)));
+    expect(Object.values(out).map((x) => x.original)).toEqual(Object.keys(GIVEN).map(() => [RIGHT[1], RIGHT[1]]));
+    expect(holes(Object.fromEntries(Object.entries(out).filter(([k]) => !stays.includes(k)))), a.text).toEqual({});
+    expect(Object.keys(GIVEN).filter((k) => !stays.includes(`${k}0`))).toEqual(["given", "answered"].includes(site) ? Object.keys(GIVEN) : ["key", "awaited", "copied", "chosen"].includes(site) ? [] : ["name", "as", "any", "satisfies", "angle", "bang", "parens"]);
+  }, 60_000);
+  it("whatever is wrapped is all of what is there: `?.` ends with it", async () => {
+    const a = await app("wrapped-given-nothing", handler(`const box = undefined as { ctx: any } | undefined; await triggers.wrapDB(box?.ctx).db.insert("audit", { by: "lent" });`), {}, true);
+    expect(a.r.outputs["b.ts"]).toContain("(box?.ctx).db.insert(");
+  }, 60_000);
+
+  // (Such a function refuses for another reason: a bound method that is awaited, a helper of convex-helpers.)
+  it.each<[string, string, string?]>([
+    ["a method bound to the `db` it is of", `const { db } = ${W}; const put = db.insert.bind(db); await put("audit", { by: "lent" }); await db.insert.call(db, "audit", { by: "again" });`],
+    ["a helper that only reads through it", `if (!(await validate(v.id("docs"), id, { db: ${W}.db }))) throw new Error("missing"); await getAll(${W}.db, [id]);`, `import { validate } from "convex-helpers/validators";\nimport { getAll } from "convex-helpers/server/relationships";\n`],
+    ["a setting with that name", `await ${W}.db.insert("audit", { by: CONFIG.db.host });`, `const CONFIG = { db: { host: "a" } };\n`],
+  ])("%s has no item", async (name, body, pre = "") => {
+    const a = await app(`wrapped-db-none-${name.replace(/\W+/g, "-")}`, handler(`${SIGNED("ctx")} ${body}`, pre), {}, true);
     expect(others(a)).toEqual([]);
+  }, 60_000);
+
+  it.each<[string, string, string?]>([
+    ["out of the registry", `const { wrapDB } = triggers; const { db }: any = wrapDB(ctx); db.trusted = true;`],
+    ["of a registry that a helper is given", `const { db }: any = wrap(triggers, ctx); db.trusted = true;`, `const wrap = (t: any, c: any) => t.wrapDB(c);\n`],
+  ])("`wrapDB` %s has the item too", async (name, body, pre = "") => {
+    const a = await app(`wrapped-db-by-${name.replace(/\W+/g, "-")}`, handler(body, pre), {}, true);
+    expect(others(a).map((f) => f.message)).toEqual([expect.stringContaining("db.trusted = true")]);
   }, 60_000);
 
   // `cache.db = …` is no write to a `ctx`: the triggers that ask who is calling convert. One that may be is named in their item.

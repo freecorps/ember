@@ -64,14 +64,15 @@ const isReadOnce = (n: ts.Expression): boolean => {
   if (ts.isPropertyAccessExpression(p)) return TRIGGER_CTX.has(p.name.text) && !isWritten(outerOf(p));
   return ts.isSpreadAssignment(p) || (ts.isVariableDeclaration(p) && ts.isObjectBindingPattern(p.name));
 };
-/** Whether the body of an arrow function, or a statement, starts with it: a `{` there opens a block. */
-const startsBody = (n: ts.Node): boolean => {
-  for (let x = n; x.parent.getStart() === n.getStart() || ts.isArrowFunction(x.parent); x = x.parent) if (ts.isArrowFunction(x.parent) ? x.parent.body === x : ts.isExpressionStatement(x.parent)) return true;
-  return false;
+/** Whether it stands alone, so that what is written there needs no parentheses: nothing follows it, and no statement starts with it. */
+const isAlone = (n: ts.Node): boolean => {
+  const p = n.parent;
+  return ts.isSpreadAssignment(p) || ts.isVariableDeclaration(p) || ts.isPropertyAssignment(p) || ts.isReturnStatement(p) || ts.isArrayLiteralExpression(p) || ts.isParenthesizedExpression(p) || (ts.isCallExpression(p) && p.expression !== n);
 };
 
-/** Whether `.use(...)` can follow an expression as it is written. */
-const isPlain = (e: ts.Expression): boolean => ts.isIdentifier(e) || ts.isPropertyAccessExpression(e) || ts.isCallExpression(e) || ts.isParenthesizedExpression(e);
+/** Whether a member can follow an expression as it is written (after `a?.b`, it would be left out with `b`). */
+const isPlain = (e: ts.Expression): boolean =>
+  ts.isIdentifier(e) || e.kind === ts.SyntaxKind.ThisKeyword || ts.isParenthesizedExpression(e) || ((ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e) || ts.isCallExpression(e)) && !ts.isOptionalChain(e));
 
 export class FileRewriter {
   readonly e: Edits;
@@ -652,7 +653,9 @@ export class FileRewriter {
     if (!arg) return;
     const isHeld = name === "customCtx" ? isHeldCtx(this.a, n) : name === "customCtxAndArgs" && ts.isObjectLiteralExpression(skipOuter(arg)) && isHeldObject(this.a, skipOuter(arg) as ts.ObjectLiteralExpression);
     if (!isHeld && !this.a.isWrapDB(n)) return;
-    const [open, close] = isHeld ? ["", ""] : ts.isObjectLiteralExpression(skipOuter(arg)) ? ["(", ")"] : isReadOnce(n) ? ["", ""] : startsBody(n) ? ["({ ...", " })"] : ["{ ...", " }"];
+    const isBare = isHeld || (isReadOnce(n) ? isPlain(arg) || (isAlone(n) && !ts.isObjectLiteralExpression(skipOuter(arg))) : false);
+    const isCopy = !isHeld && !isReadOnce(n) && !ts.isObjectLiteralExpression(skipOuter(arg));
+    const [open, close] = isBare ? ["", ""] : !isCopy ? ["(", ")"] : isAlone(n) ? ["{ ...", " }"] : ["({ ...", " })"];
     this.e.replace(n.getStart(this.sf), arg.getStart(this.sf), open);
     this.e.replace(arg.end, n.end, close);
     if (!isHeld) return this.count("triggers.wrapDB(ctx) → ctx (triggers are native)");
