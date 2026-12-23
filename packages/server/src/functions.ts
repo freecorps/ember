@@ -691,6 +691,31 @@ export function markTokenRead(track: IdentityTrack | undefined): void {
   for (let t = track; t && !t.token; t = t.parent) t.token = true;
 }
 
+/** A deep copy of what a function could change in place. Anything else, such as an instance of an app's class, is shared. */
+function copyOf<T>(x: T): T {
+  if (typeof x !== "object" || x === null) return x;
+  if (Array.isArray(x)) return x.map(copyOf) as T;
+  if (x instanceof Date) return new Date(x.getTime()) as T;
+  if (x instanceof Uint8Array) return Uint8Array.prototype.slice.call(x) as T; // a Node Buffer's own `slice` shares its memory
+  if (x instanceof Map) return new Map(Array.from(x, copyOf)) as T;
+  if (x instanceof Set) return new Set(Array.from(x, copyOf)) as T;
+  const proto = Object.getPrototypeOf(x) as object | null;
+  if (proto !== null && proto !== Object.prototype) return x;
+  const out = Object.create(proto) as Record<string, unknown>;
+  for (const [k, value] of Object.entries(x)) {
+    if (k === "__proto__") Object.defineProperty(out, k, { value: copyOf(value), writable: true, enumerable: true, configurable: true });
+    else out[k] = copyOf(value);
+  }
+  return out as T;
+}
+
+/**
+ * The identity as app code gets it: a copy of its own. The runtime decides by the original (who shares a result, whether
+ * a check passes) for as long as a socket lives, so a function that changed it would change the caller. Every way an
+ * identity leaves the runtime goes through here: `authApi`, an action's `ctx.auth`, a channel's `authorize`.
+ */
+export const ownIdentity = (identity: Identity): Identity => copyOf(identity);
+
 /** A copy of `o` whose token fields are accessors that call `mark` (`o` itself when it has none). */
 function watched<T extends object>(o: T, mark: () => void): T {
   const props = Object.getOwnPropertyDescriptors(o) as Record<string, PropertyDescriptor>;
@@ -727,32 +752,23 @@ function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {
  * `userOf`: the row `user()` answers for a caller.
  */
 export function authApi(identity: Identity | null, track: IdentityTrack | undefined, userOf: (identity: Identity) => Doc | null): Auth {
-  if (track) {
-    let seen: Identity | undefined;
-    const see = (who: Identity) => (seen ??= watchedIdentity(who, track));
-    return {
-      getUserIdentity: () => {
-        track.read = true;
-        return identity && see(identity);
-      },
-      require: () => {
-        track.read = true;
-        if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
-        return see(identity);
-      },
-      user: () => {
-        track.read = true;
-        return identity && userOf(identity);
-      },
-    };
-  }
+  let seen: Identity | undefined;
+  /** The same object for the whole run. */
+  const see = (who: Identity) => (seen ??= track ? watchedIdentity(ownIdentity(who), track) : ownIdentity(who));
   return {
-    getUserIdentity: () => identity,
-    require: () => {
-      if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
-      return identity;
+    getUserIdentity: () => {
+      if (track) track.read = true;
+      return identity && see(identity);
     },
-    user: () => identity && userOf(identity),
+    require: () => {
+      if (track) track.read = true;
+      if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
+      return see(identity);
+    },
+    user: () => {
+      if (track) track.read = true;
+      return identity && userOf(identity);
+    },
   };
 }
 

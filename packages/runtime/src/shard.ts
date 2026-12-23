@@ -16,6 +16,7 @@ import {
   shardKindOf,
   type ReplicaApplyResult,
   newQueryProfile,
+  ownIdentity,
   type IdentityTrack,
   type QueryProfile,
   externalIndexes,
@@ -300,7 +301,10 @@ const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number
  * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
  * structured clone keeps it, JSON leaves it out).
  */
-const kept = (identity: Identity): Identity => ({ ...identity, claims: identity.claims }) as Identity;
+const kept = (identity: Identity): Identity => {
+  const own = ownIdentity(identity); // the app's `verify` may keep, and change, the one it gave
+  return { ...own, claims: own.claims } as Identity;
+};
 /**
  * An attachment whose identity lacks that key: written by a runtime that cut claims off to make room (#541), or that did
  * not say there were none. Nothing may run under it, expired or not: its client signs in again.
@@ -4004,8 +4008,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   // ------------------------------------------------------------------ query cache
   //
-  // An entry is one (fn, args) result, keyed by a scope: `*` (shared) when its runs never read the identity, so the
-  // value is every caller's, or `i:<identity>` (own) when its last run read it. A shared entry whose re-run reads the
+  // An entry is one (fn, args) result, keyed by a scope (`Who`): `*` (shared) when its runs never read the identity, so
+  // the value is every caller's; own when its last run read it, `i:<caller>`, or `t:<token>` when that run also read one
+  // of the token's fields (its subscribers then hold that very token). A shared entry whose re-run reads the
   // identity (a data-dependent branch) is split back into own entries before anything is sent; an own entry whose
   // re-run no longer reads it becomes the shared one. Queries declared with `authorize` also have a gate per
   // (fn, args, identity): the check's outcome, with its own read set. A subscriber receives the entry's value only
@@ -4055,12 +4060,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** The cached value for this caller, or undefined: own entry, else the shared one; either behind a passing check. */
   private cachedValue(fn: string, args: unknown, ctx: AuthCtx): { value: unknown; readSet: ReadSet | null; entry: QueryEntry } | undefined {
     const base = this.entryBase(fn, args);
-    const own = this.ownOf(this.queries, base, fn, ctx.identity);
+    // A run the server started is not a signed-out caller, though neither has an identity: `fromAuth` checks no claim.
+    const own = ctx.system ? undefined : this.ownOf(this.queries, base, fn, ctx.identity);
     const shared = this.queries.get(`${base}*`);
     const hit = own && !own.error ? own : shared && !shared.error ? shared : undefined;
     if (!hit) return undefined;
     if (this.hasAuthorize(fn)) {
-      const gate = this.ownOf(this.gates, `\u0002${base}`, fn, ctx.identity);
+      const gate = ctx.system ? undefined : this.ownOf(this.gates, `\u0002${base}`, fn, ctx.identity);
       // No live gate for this caller: run the check now (throws when it refuses).
       if (!gate || gate.error) this.engine.runQuery(fn, args, ctx, { phase: "authorize" });
     }
@@ -4120,11 +4126,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private readonly prefetched = new Map<string, Prefetched>();
 
   /**
-   * The whole verified identity (subject, issuer, claims, `exp`/`iat`): a run is handed only to
-   * a `sub` under the very same token's identity, never to another session or claim set of the same subject.
+   * With the id of the whole verified identity (`exp`/`iat` included): a run is handed only to a `sub` under the very
+   * same token's identity, never to another session or claim set of the same subject.
    */
   private prefetchKey(fn: string, args: unknown, identity: Identity | null): string {
-    return `${this.entryBase(fn, args)}${stableStringify(identity ?? null)}`;
+    return this.entryBase(fn, args) + tokenId(identity);
   }
 
   /**
@@ -4474,7 +4480,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.rx.ran(own, differs);
       if (differs) changed++;
       done.add(own);
-      if (ownBefore) this.deliverChanged(out, own, ownBefore);
+      // Not to those of an entry that had this value already: it may have run, and told them, in this same pass.
+      if (ownBefore && differs) this.deliverChanged(out, own, ownBefore);
       for (const h of held) {
         for (const [s, sub] of h.subs) {
           sub.key = own.key;
@@ -7463,7 +7470,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       case "sub":
         this.warmDormant(Infinity, att.sid);
-        this.subscribe(ws, att, msg);
+        if (this.cut.has(ws)) return;
+        // Waking them may have marked the attachment (`tok`).
+        this.subscribe(ws, this.attachmentOf(ws), msg);
         if (this.pullerMemo) this.armAlarm();
         return;
       case "unsub":

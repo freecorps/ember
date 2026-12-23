@@ -2,11 +2,12 @@
 // identities. A run that never read the identity answers the same for everyone; `authorize` is the per-caller check
 // in front of a handler that has no `ctx.auth`.
 import { describe, expect, expectTypeOf, test } from "vitest";
-import { defineErrors, makeFunctionReference, mutationGeneric, NestedQueryMemo, newQueryProfile, queryGeneric, runLocalQuery, v, type IdentityTrack, type QueryCtx } from "../src/index.ts";
+import { authorizeChannel, defineErrors, fromAuth, makeFunctionReference, mutationGeneric, NestedQueryMemo, newQueryProfile, queryGeneric, runLocalQuery, v, type IdentityTrack, type QueryCtx } from "../src/index.ts";
 import { fresh, schema, withUser } from "./fixtures.ts";
 
 const errors = defineErrors({ Forbidden: {} });
 const query = queryGeneric;
+const mutation = mutationGeneric;
 
 describe("identity tracking", () => {
   const ada = { subject: "ada" };
@@ -81,6 +82,58 @@ describe("identity tracking", () => {
     const { value } = fresh().engine.runQuery(write as never, {}, { identity: caller }, { identity: { read: false } });
     expect(value).toEqual([10, "mine", true]);
     expect(caller).toEqual({ subject: "ada", exp: 9, claims: { jti: "j1" } });
+  });
+
+  test("the claim check of a nested `fromAuth` query is a read of the identity, allowed or refused (#570)", () => {
+    const orgs = query({ shard: { org: fromAuth("org") }, handler: () => "of the org" } as never);
+    const byToken = query({ shard: { org: fromAuth("jti") }, handler: () => "of the token" } as never);
+    const outer = (fn: string) => query({ handler: (ctx: QueryCtx) => ctx.runQuery(makeFunctionReference<"query">(fn)) });
+    const { engine } = fresh({ functions: { "m:orgs": orgs, "m:byToken": byToken, "m:outer": outer("m:orgs"), "m:outerToken": outer("m:byToken") }, shardName: () => "org:a" });
+    const read = (fn: string, claims: Record<string, unknown> | null, nested?: NestedQueryMemo) => {
+      const track: IdentityTrack = { read: false };
+      let got: unknown;
+      try {
+        got = engine.runQuery(fn as never, {}, { identity: claims && { subject: "ada", claims } }, { identity: track, ...(nested ? { nested } : {}) }).value;
+      } catch (e) {
+        got = (e as { code: string }).code;
+      }
+      return [got, track.read, track.token === true];
+    };
+    for (const nested of [undefined, new NestedQueryMemo()]) {
+      expect(read("m:outer", { org: "a" }, nested)).toEqual(["of the org", true, false]);
+      expect(read("m:outer", { org: "b" }, nested)).toEqual(["WrongShard", true, false]);
+      expect(read("m:outer", null, nested)).toEqual(["Unauthenticated", true, false]);
+      expect(read("m:outerToken", { jti: "a" }, nested)).toEqual(["of the token", true, true]);
+    }
+  });
+
+  test("so is everything in it, without a token field too, in a query or a mutation (#570)", () => {
+    const at = new Date(5);
+    const claims = JSON.parse('{"banned":true,"org":{"role":"guest"},"teams":[{"id":1}],"__proto__":{"x":1}}') as Record<string, unknown>;
+    const caller = { subject: "ada", claims: { ...claims, at, set: new Map([["k", { n: 1 }]]), raw: new Uint8Array([1]) } as Record<string, unknown> };
+    Object.defineProperty(caller.claims, "__proto__", { value: { x: 1 }, enumerable: true, configurable: true, writable: true });
+    const before = structuredClone(caller);
+    const edit = (ctx: { auth: { getUserIdentity(): unknown } }) => {
+      const me = ctx.auth.getUserIdentity() as { subject: string; claims: any };
+      expect(me).toEqual(before);
+      expect(Object.keys(me.claims)).toEqual(Object.keys(caller.claims));
+      delete me.claims.banned;
+      me.subject = "root";
+      me.claims.org.role = "admin";
+      me.claims.teams[0].id = 2;
+      me.claims.teams.push(1);
+      me.claims.at.setTime(6);
+      me.claims.set.get("k").n = 2;
+      me.claims.raw[0] = 2;
+      expect(ctx.auth.getUserIdentity()).toBe(me);
+      return null;
+    };
+    const { engine } = fresh();
+    for (const track of [undefined, { read: false }]) engine.runQuery(query({ handler: edit }) as never, {}, { identity: caller as never }, track && { identity: track });
+    engine.runMutation(mutation({ handler: edit }) as never, {}, { identity: caller as never });
+    expect(authorizeChannel({ authorize: (me) => edit({ auth: { getUserIdentity: () => me } }) === null }, caller as never, { name: "c", param: "", shard: "s:1" })).toBe(true);
+    expect(caller).toEqual(before);
+    expect(at.getTime()).toBe(5);
   });
 
   test("a data-dependent branch reads the identity only when it runs", () => {

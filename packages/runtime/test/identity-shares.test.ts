@@ -1,10 +1,11 @@
 // #570: a query result that depends on the caller is shared only by callers with the same whole identity, and one that
 // depends on the token (`exp`, `iat`, `nbf`, `jti`) only by the holders of that very token. Every socket must hold what a
 // run made for its own identity answers, however the results are shared.
-import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createEngine, defineApp, defineSchema, defineTable, mutation, query, v } from "@freecorps/ember-server";
+import { action, createEngine, defineApp, defineSchema, defineTable, fromAuth, httpAction, mutation, query, v } from "@freecorps/ember-server";
 import { applyRowDiff, type RowDiff } from "@freecorps/ember-values";
+import { ActionRunner } from "../src/actions.ts";
 import { getEmberConfig, setEmberConfig } from "../src/config.ts";
 import type { Identity } from "../src/engine-types.ts";
 import { callerId, sameIdentityClaims, tokenId } from "../src/identity.ts";
@@ -31,6 +32,15 @@ const notDenied = (ctx: Ctx) => {
 };
 const q = (handler: (ctx: Ctx) => unknown, authorize?: (ctx: Ctx) => unknown) =>
   query({ args: {}, handler: (ctx) => handler(ctx as unknown as Ctx), ...(authorize ? { authorize: (ctx: unknown) => void authorize(ctx as Ctx) } : {}) });
+/** Changes everything it can in the identity it was given; what was there. */
+const edit = (me: Identity | null) => {
+  const c = me?.claims as { banned?: boolean; deep?: { role: string } } | undefined;
+  const was = `${c?.banned ? "banned" : "ok"} ${c?.deep?.role ?? "-"}`;
+  delete c?.banned;
+  if (c?.deep) c.deep.role = "admin";
+  if (me) me.subject = "root";
+  return was;
+};
 const app = {
   /** Never asks who the caller is. */
   open: q((ctx) => val(ctx)),
@@ -51,9 +61,30 @@ const app = {
   whole: q((ctx) => ({ me: me(ctx), val: val(ctx) })),
   wholeNested: q((ctx) => ctx.runQuery("app:whole", {})),
   names: q((ctx) => Object.keys(me(ctx)?.claims ?? {}).sort()),
+  /** Its claim check is all that looks at the caller; called by queries that do not either. */
+  org: query({ args: {}, shard: { shares: fromAuth("org") }, handler: (ctx: unknown) => `org secret ${val(ctx as Ctx)}` } as never),
+  outer: q((ctx) => ctx.runQuery("app:org", {})),
+  caught: q((ctx) => {
+    try {
+      return ctx.runQuery("app:org", {});
+    } catch {
+      return `closed ${val(ctx)}`;
+    }
+  }),
+  /** Changes the identity it was given. */
+  page: q((ctx) => `${edit(me(ctx))} ${val(ctx)}`),
+  since: q((ctx) => `since ${String((me(ctx)?.claims?.since as Date | undefined)?.getTime())}`),
+  edit: mutation({ args: {}, handler: (ctx) => edit(me(ctx as unknown as Ctx)) }),
+  editAction: action({
+    args: {},
+    handler: async (ctx) => {
+      const c = ctx as unknown as { auth: { getUserIdentity(): Promise<Identity | null> }; runQuery(fn: string, args: object): Promise<unknown> };
+      return [edit(await c.auth.getUserIdentity()), await c.runQuery("app:page", {})];
+    },
+  }),
   put: mutation({ args: { kind: v.string(), val: v.string() }, handler: (ctx, a) => void (ctx as unknown as Ctx).db.insert("rows", a) }),
 };
-const QUERIES = Object.keys(app).filter((k) => k !== "put");
+const QUERIES = Object.keys(app).filter((k) => !["put", "edit", "editAction"].includes(k));
 
 const known = new Map<string, Identity>();
 const tokenOf = (identity: Identity) => {
@@ -88,7 +119,7 @@ async function open(shard: string, token?: string, features = ["ident", "query",
   const clientId = crypto.randomUUID();
   const ready = await hello(c, clientId, token, features);
   const held = new Map<string, Held>();
-  const counts = { snap: 0, patch: 0, unchanged: 0 };
+  const counts = { snap: 0, patch: 0, unchanged: 0, repeated: 0 };
   const iks = new Map<string, string | undefined>();
   let version = 0;
   const apply = (m: ServerMessage) => {
@@ -100,6 +131,7 @@ async function open(shard: string, token?: string, features = ["ident", "query",
       held.set(String(m.qid), { value: (m as { value: unknown }).value });
     } else if (m.t === "patch") {
       counts.patch++;
+      if (new Set(m.changes.map((ch) => ch.qid)).size < m.changes.length) counts.repeated++;
       version = m.version;
       for (const ch of m.changes) {
         const cur = held.get(String(ch.qid));
@@ -161,7 +193,7 @@ const inspect = (shard: string) => shardStub(shard).inspect();
 const truth = (shard: string, token: string | undefined, fn: string): Promise<Held> =>
   runInDurableObject(shardStub(shard), (_i, state) => {
     const cfg = getEmberConfig();
-    const engine = createEngine({ schema: cfg.schema, functions: cfg.functions, driver: new DoSqlDriver(state.storage) });
+    const engine = createEngine({ schema: cfg.schema, functions: cfg.functions, driver: new DoSqlDriver(state.storage), shardName: () => shard });
     try {
       return { value: plain(engine.runQuery(`app:${fn}`, {}, { identity: token ? known.get(token)! : null }).value) };
     } catch (e) {
@@ -171,6 +203,7 @@ const truth = (shard: string, token: string | undefined, fn: string): Promise<He
 async function expectTruth(shard: string, socks: Sock[], note = "") {
   for (const s of socks) await s.settle();
   for (const s of socks) {
+    expect(s.counts.repeated, `${note} the same change twice in one patch`).toBe(0);
     for (const [fn, h] of s.held) expect("value" in h ? { value: plain(h.value) } : h, `${note} ${s.token ?? "anon"} ${fn}`).toEqual(await truth(shard, s.token, fn));
   }
 }
@@ -271,6 +304,87 @@ describe("other claims of the same user (#570)", () => {
   });
 });
 
+describe("a nested query's claim check (#570)", () => {
+  it("each caller gets its own answer, on a first run, over HTTP, and at every commit", async () => {
+    const shard = "shares:mine";
+    await put(shard, "val", "0");
+    const tokens = [tokenOf({ subject: "a", claims: { org: "mine" } }), tokenOf({ subject: "b", claims: { org: "other" } }), undefined];
+    const socks: Sock[] = [];
+    for (const token of tokens) {
+      const s = await open(shard, token);
+      socks.push(s);
+      for (const fn of ["outer", "caught", "org"]) {
+        await s.sub(fn);
+        expect(plain(await shardStub(shard).query(shard, `app:${fn}`, {}, token ? known.get(token)! : null))).toMatchObject(token === tokens[0] ? { ok: true, value: "org secret 0" } : fn === "caught" ? { ok: true, value: "closed 0" } : { ok: false });
+      }
+    }
+    await expectTruth(shard, socks);
+    expect(socks.map((s) => Object.keys(s.held.get("outer")!))).toEqual([["value"], ["error"], ["error"]]);
+    await put(shard, "val", "1");
+    await expectTruth(shard, socks);
+    expect(socks[0]!.held.get("outer")).toEqual({ value: "org secret 1" });
+    // A run the server started has no identity either, and may read it: it is not a signed-out caller.
+    expect(await shardStub(shard).query(shard, "app:caught", {}, null, true, { system: true })).toMatchObject({ ok: true, value: "org secret 1" });
+    expect(await shardStub(shard).query(shard, "app:caught", {}, null, true)).toMatchObject({ ok: true, value: "closed 1" });
+    for (const s of socks) s.c.close();
+  });
+});
+
+describe("a function that changes the identity it was given (#570)", () => {
+  // As Ember's own tokens: no field of the token inside `claims`.
+  const ember = (claims: Record<string, unknown>) => tokenOf({ subject: "eve", issuer: "https://idp.test", iat: 1, exp: 4_000_000_000, claims });
+  const banned = () => ember({ banned: true, deep: { role: "guest" } });
+
+  it("a query: its value stays that caller's, whose other checks still refuse", async () => {
+    const shard = "shares:edited";
+    await put(shard, "val", "0");
+    const a = await open(shard, banned());
+    for (const fn of ["page", "secret", "gated"]) await a.sub(fn);
+    const b = await open(shard, ember({ deep: { role: "guest" } }));
+    const root = await open(shard, ember({ deep: { role: "admin" } }));
+    for (const s of [b, root]) await s.sub("page");
+    expect([a, b, root].map((s) => s.held.get("page"))).toEqual([{ value: "banned guest 0" }, { value: "ok guest 0" }, { value: "ok admin 0" }]);
+    await put(shard, "val", "1");
+    await expectTruth(shard, [a, b, root]);
+    expect(["secret", "gated"].map((fn) => a.held.get(fn))).toEqual([{ error: "banned" }, { error: "banned" }]);
+    expect(await a.q("page")).toEqual({ value: "banned guest 1" });
+    for (const s of [a, b, root]) s.c.close();
+  });
+
+  it("a mutation: the socket stays the caller it was", async () => {
+    const shard = "shares:edited-mut";
+    const a = await open(shard, banned());
+    for (const mid of ["m1", "m2"]) {
+      a.c.send({ t: "mut", mid, fn: "app:edit", args: {} });
+      expect(await a.c.waitFor((m) => m.t === "mres" && m.mid === mid)).toMatchObject({ ok: true, value: "banned guest" });
+    }
+    expect(await a.sub("secret")).toEqual({ error: "banned" });
+    expect(await a.sub("mine")).toEqual({ value: "eve none" });
+    a.c.close();
+  });
+
+  it("the app's `verify` changes the identity that it gave: the socket keeps the one it was opened with", async () => {
+    const shard = "shares:edited-hook";
+    const token = banned();
+    const a = await open(shard, token);
+    edit(known.get(token)!);
+    expect(await a.sub("page")).toEqual({ value: "banned guest none" });
+    expect(await a.sub("secret")).toEqual({ error: "banned" });
+    a.c.close();
+  });
+
+  it("an action and an HTTP action: what they call runs as the caller, and so does the next request of an app that keeps identities", async () => {
+    const shard = "shares:edited-act";
+    const identity = known.get(banned())!;
+    const before = structuredClone(identity);
+    const runner = new ActionRunner(getEmberConfig(), env as never, (s) => shardStub(s) as never);
+    for (let i = 0; i < 2; i++) expect(await runner.run("app:editAction", {}, shard, identity)).toMatchObject({ ok: true, value: ["banned guest", "banned guest none"] });
+    const handler = httpAction(async (ctx) => new Response(edit((await ctx.auth.getUserIdentity()) as Identity | null)));
+    for (let i = 0; i < 2; i++) expect(await (await runner.runHttp({ path: "/x", method: "GET", handler, scope: [] } as never, new Request("http://ember/x"), identity)).text()).toBe("banned guest");
+    expect(identity).toEqual(before);
+  });
+});
+
 describe("the token's own fields (#570)", () => {
   it("tabs of one caller with their own tokens share what does not read them; a deny list of tokens does not leak", async () => {
     const shard = "tokens:tabs";
@@ -368,6 +482,61 @@ describe("the token's own fields (#570)", () => {
     expect(other.held.get("names")).toEqual({ value: [] });
     reader.c.close();
     other.c.close();
+  });
+
+  it("a socket whose attachment lacks the mark keeps the one that waking its subscriptions sets", async () => {
+    const shard = "tokens:mark";
+    await put(shard, "val", "0");
+    const s = await open(shard, issue("eve"));
+    await s.sub("whole");
+    // As an attachment that an older runtime wrote.
+    await runInDurableObject(shardStub(shard), (_i, state) => {
+      for (const ws of state.getWebSockets()) {
+        const { tok: _tok, ...att } = ws.deserializeAttachment() as Record<string, unknown>;
+        ws.serializeAttachment(att);
+      }
+    });
+    await evictDurableObject(shardStub(shard));
+    await s.sub("open");
+    await evictDurableObject(shardStub(shard));
+    await s.auth(issue("eve"));
+    await expectTruth(shard, [s]);
+    s.c.close();
+  });
+
+  it("entries of two tokens that ran before the split of the same commit: one change each", async () => {
+    const shard = "tokens:twice";
+    await put(shard, "val", "0");
+    const tokens = [issue("eve"), issue("eve")];
+    const socks: Sock[] = [];
+    const tabs = async () => {
+      for (const token of tokens) {
+        const s = await open(shard, token);
+        await s.sub("later");
+        socks.push(s);
+      }
+    };
+    await tabs();
+    for (const on of ["on", "off"]) await put(shard, "strict", on);
+    await tabs();
+    await put(shard, "strict", "on");
+    await expectTruth(shard, socks);
+    for (const s of socks) s.c.close();
+  });
+
+  it("an HTTP run kept for the `sub` that follows goes to that identity only, whatever its claims are", async () => {
+    const shard = "tokens:warm";
+    await put(shard, "val", "0");
+    const at = (ms: number) => tokenOf({ subject: "eve", claims: { since: new Date(ms) } });
+    expect(await shardStub(shard).query(shard, "app:since", {}, known.get(at(1))!, false, { warm: true })).toMatchObject({ ok: true, value: "since 1" });
+    const two = await open(shard, at(2));
+    expect(await two.sub("since")).toEqual({ value: "since 2" });
+    const one = await open(shard, at(1));
+    const hits = async () => (await inspect(shard)).stats as unknown as { prefetchHits: number };
+    const { prefetchHits } = await hits();
+    expect(await one.sub("since")).toEqual({ value: "since 1" });
+    expect((await hits()).prefetchHits).toBe(prefetchHits + 1);
+    for (const s of [one, two]) s.c.close();
   });
 
   it("the first subscriber's token is gone: the entry runs with one that a subscriber has", async () => {
@@ -496,11 +665,11 @@ describe("whatever happens, each socket holds what its own identity gets", () =>
       };
       const shard = `shares:fuzz-${seed}`;
       const users = ["eve", "bob"];
-      const claims = [{}, { banned: true }, { plan: "b" }];
-      const fresh = () => issue(users[rnd(2)]!, claims[rnd(3)]);
+      const claims = [{}, { banned: true, deep: { role: "guest" } }, { plan: "b" }, { org: `fuzz-${seed}` }];
+      const fresh = () => issue(users[rnd(2)]!, claims[rnd(4)]);
       const who = new Map<Sock, [string, Record<string, unknown>]>();
       const join = async () => {
-        const as: [string, Record<string, unknown>] = [users[rnd(2)]!, claims[rnd(3)]!];
+        const as: [string, Record<string, unknown>] = [users[rnd(2)]!, claims[rnd(4)]!];
         const s = await open(shard, rnd(6) ? issue(...as) : undefined);
         who.set(s, as);
         return s;

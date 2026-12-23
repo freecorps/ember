@@ -1920,7 +1920,11 @@ class EngineImpl implements Engine {
     args = withDefaults(fn.args, args ?? {});
     this.checkArgs(fnName, fn.args, args);
     // The claim of a `fromAuth` shard is the caller's: checked with `authorize`, not in the shared handler phase.
-    if (phase !== "handler" && fn.shard?.fromClaim !== undefined && TOKEN_FIELDS.has(fn.shard.fromClaim)) markTokenRead(st.track);
+    // It is a read of the identity like the function's own: a query that calls this one answers for this caller only.
+    if (phase !== "handler" && fn.shard?.fromClaim !== undefined && st.track) {
+      st.track.read = true;
+      if (TOKEN_FIELDS.has(fn.shard.fromClaim)) markTokenRead(st.track);
+    }
     checkShard(fnName, fn.shard, this.shardName(), args, st.auth, { claims: phase !== "handler" });
     if (phase === "authorize" && !fn.authorize) return undefined;
     const scope = this.scopeOf(fnName);
