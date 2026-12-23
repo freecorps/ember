@@ -292,6 +292,8 @@ export interface AuthHooks {
   classify(e: ts.CallExpression): Klass | undefined;
   /** The handlers of `createClient({ triggers })`, which run in the mutation that writes, and the call each is given to. */
   readonly triggerCalls: ReadonlyMap<FnNode, ts.CallExpression>;
+  /** The component's calls that other code replaces (`authCompat.ts`'s, which fails by itself in an action). */
+  readonly converted: ReadonlySet<ts.Node>;
 }
 
 const OTHERS = "not only queries and mutations may call it";
@@ -1837,7 +1839,7 @@ export class Analysis {
         } else if (ts.isCallExpression(n)) {
           const callee = skipOuter(n.expression);
           const ps = promiseStatic(n);
-          if (this.isPromiseInActions(n) && !this.callers.isOwnCtx(n)) {
+          if (this.isPromiseInActions(n) && !this.callers.isOwnCtx(n) && !this.auth?.converted.has(n)) {
             e.insert(n.getStart(sf), `${imp(EMBER_SERVER, "syncValue")}(`);
             e.insert(n.end, ")");
             count("calls on ctx that refuse to run in an action (syncValue)");
