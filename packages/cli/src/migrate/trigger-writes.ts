@@ -237,10 +237,10 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
     seen.set(key, undefined);
     depth++;
     const names: Names = new Map(around);
-    const any = exact ? undefined : worst(args);
+    const every = exact ? undefined : worst(args);
     paramsOf(fn).forEach((p, i) => {
       const rest = p.dotDotDotToken ? args.slice(exact ? i : 0) : undefined;
-      const h = rest ? (rest.some((y) => y) ? ({ is: "object", list: exact ? "exact" : "loose", has: new Map(rest.flatMap((y, j): Array<[string, Held]> => (y ? [[String(j), y]] : []))) } as const) : undefined) : exact ? args[i] : any;
+      const h = rest ? (rest.some((y) => y) ? ({ is: "object", list: exact ? "exact" : "loose", has: new Map(rest.flatMap((y, j): Array<[string, Held]> => (y ? [[String(j), y]] : []))) } as const) : undefined) : exact ? args[i] : every;
       bind(p.name, h ?? (p.initializer && held(p.initializer, names)), names);
     });
     // What each name may be, first: a function written above an assignment reads it too.
@@ -304,7 +304,7 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
       const x = skipOuter(e);
       if (ts.isObjectLiteralExpression(x)) {
         for (const p of x.properties) {
-          const key = p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : undefined;
+          const key = keyOf(p.name);
           const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
           if (key !== undefined && value) find(value, i, [...path, key], x);
           else if (key !== undefined && ts.isMethodDeclaration(p) && componentRuns(a, n, i, [...path, key], (y) => a.builderKind(y))) start(p, n, false);
@@ -315,7 +315,7 @@ export function unwrappedWrites(a: Analysis, tables: ReadonlySet<string>): strin
       if (!fn || !componentRuns(a, n, i, path, (y) => a.builderKind(y))) return;
       start(fn, n, false);
       // (What it returns is patched into the row.)
-      const table = path[0] === "migrateOne" ? o?.properties.find((p) => p.name?.getText() === "table") : undefined;
+      const table = path[0] === "migrateOne" ? o?.properties.find((p) => keyOf(p.name) === "table") : undefined;
       const of = table && ts.isPropertyAssignment(table) ? skipOuter(table.initializer) : undefined;
       if (of && ts.isStringLiteralLike(of) && tables.has(of.text) && a.returnsOf(fn).some((r) => r)) out.add(name);
     };

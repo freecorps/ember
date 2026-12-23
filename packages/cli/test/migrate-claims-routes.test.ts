@@ -109,6 +109,8 @@ const LOST: Record<string, Route> = {
   assignedMember: (r) => said(`const box: any = {}; box.who = ${ID}; return ${r("box.who")};`),
   assignedList: (r) => said(`let who: any; [who] = [${ID}]; return ${r("who")};`),
   taken: (r) => said(`const { getUserIdentity } = ctx.auth; const who: any = await getUserIdentity(); return ${r("who")};`),
+  takenQuoted: (r) => said(`const { "getUserIdentity": ask } = ctx.auth; const who: any = await ask(); return ${r("who")};`),
+  takenComputed: (r) => said(`const { ["getUserIdentity"]: ask } = ctx.auth; const who: any = await ask(); return ${r("who")};`),
   takenDeep: (r) => said(`const { auth: { getUserIdentity: ask } } = ctx; const who: any = await ask(); return ${r("who")};`),
   takenMember: (r) => said(`const ask = ctx.auth.getUserIdentity; const who: any = await ask(); return ${r("who")};`),
   takenCalled: (r) => said(`const who: any = await ctx.auth.getUserIdentity.call(ctx.auth); return ${r("who")};`),

@@ -245,7 +245,7 @@ function readCustom(a: Analysis, e: ts.Expression, name?: ts.Expression): { ctx:
     return ts.isObjectLiteralExpression(skipOuter(arg)) ? readCustom(a, arg, name) : { why: HOW.named };
   }
   if (!ts.isObjectLiteralExpression(x)) return { why: HOW.named };
-  const prop = (key: string) => x.properties.find((p) => !!p.name && keyOf(p.name) === key);
+  const prop = (key: string) => x.properties.find((p) => keyOf(p.name) === key);
   const [input, args] = [prop("input"), prop("args")];
   if (!input || !(ts.isPropertyAssignment(input) || ts.isShorthandPropertyAssignment(input) || ts.isMethodDeclaration(input)) || x.properties.length !== (args ? 2 : 1)) return { why: HOW.named };
   const value = args && (ts.isPropertyAssignment(args) ? args.initializer : ts.isShorthandPropertyAssignment(args) ? args.name : undefined);
@@ -637,7 +637,7 @@ class Reader {
     const x = skipOuter(e);
     if (ts.isPropertyAccessExpression(x)) return x.name.text === "db" && !x.questionDotToken ? this.wrapCall(x.expression) : undefined;
     const d = ts.isIdentifier(x) ? onlyDecl(this.a, x) : undefined;
-    const of = d && ts.isBindingElement(d) && !d.dotDotDotToken && !d.initializer && (d.propertyName ?? d.name).getText() === "db" ? d.parent.parent : undefined;
+    const of = d && ts.isBindingElement(d) && !d.dotDotDotToken && !d.initializer && keyOf(d.propertyName ?? d.name) === "db" ? d.parent.parent : undefined;
     return of && ts.isVariableDeclaration(of) && of.initializer && of.parent.flags & ts.NodeFlags.Const ? this.wrapCall(of.initializer) : undefined;
   }
   /** Whether the `ctx.db` of each thing it returns fires triggers. */
@@ -672,7 +672,7 @@ class Reader {
       return;
     }
     for (const p of o.properties) {
-      const name = p.name && ts.isIdentifier(p.name) ? p.name.text : undefined;
+      const name = keyOf(p.name);
       const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined;
       if (name === "ctx" && value) this.keys([value], true);
       else if (name === "args") {
@@ -691,8 +691,8 @@ class Reader {
     if (!got) return;
     if (!ts.isObjectBindingPattern(got.name)) return void this.reasons.add(HOW.onSuccess);
     for (const x of got.name.elements) {
-      const name = (x.propertyName ?? x.name).getText();
-      if (x.dotDotDotToken || x.initializer || !["ctx", "args", "result"].includes(name)) this.reasons.add(HOW.onSuccess);
+      const name = keyOf(x.propertyName ?? x.name);
+      if (x.dotDotDotToken || x.initializer || !["ctx", "args", "result"].includes(name ?? "")) this.reasons.add(HOW.onSuccess);
       if (name === "ctx" && !ts.isIdentifier(x.name)) this.reasons.add(HOW.onSuccess);
       if (name === "args") this.hookArgs.set(fn, x.name);
     }
@@ -787,7 +787,7 @@ class Reader {
       const got = isFnNode(n) && this.hooks.has(n) ? paramsOf(n)[0]?.name : undefined;
       if (got && ts.isObjectBindingPattern(got)) {
         for (const x of got.elements) {
-          const s = (x.propertyName ?? x.name).getText() === "ctx" ? this.a.checker.getSymbolAtLocation(x.name) : undefined;
+          const s = keyOf(x.propertyName ?? x.name) === "ctx" ? this.a.checker.getSymbolAtLocation(x.name) : undefined;
           if (s) ctx.set(s, ["ctx"]);
         }
       }
@@ -893,7 +893,7 @@ class Reader {
     const p = outer(n).parent;
     if (ts.isCallExpression(p) && p.expression === outer(n)) return;
     const f = readFn(this.a, n);
-    if (f && this.hooks.has(f) && ((ts.isPropertyAssignment(p) && p.name.getText() === "onSuccess") || (ts.isShorthandPropertyAssignment(p) && n.text === "onSuccess"))) return;
+    if (f && this.hooks.has(f) && ((ts.isPropertyAssignment(p) && keyOf(p.name) === "onSuccess") || (ts.isShorthandPropertyAssignment(p) && n.text === "onSuccess"))) return;
     if (f && (this.isAction ? this.a.becomesSync(f) : isAsync(f) || this.a.sync.has(f))) this.reasons.add(HOW.calls(n.text));
   }
 
@@ -1042,7 +1042,7 @@ function checkHandlers(a: Analysis, builder: ts.CallExpression, names: string[] 
     if (!own) reasons.add(HOW.handlers(where(at)));
     else if (both!.length) reasons.add(HOW.twice(both!.map((x) => `\`${x}\``).join(", "), where(at)));
   };
-  const propOf = (o: ts.ObjectLiteralExpression, name: string) => o.properties.find((p) => p.name && ts.isIdentifier(p.name) && p.name.text === name);
+  const propOf = (o: ts.ObjectLiteralExpression, name: string) => o.properties.find((p) => keyOf(p.name) === name);
   const definition = (call: ts.CallExpression): void => {
     const def = call.arguments.length === 1 ? skipOuter(call.arguments[0]!) : undefined;
     let handler: FnNode | undefined;

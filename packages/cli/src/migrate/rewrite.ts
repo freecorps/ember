@@ -174,7 +174,7 @@ export class FileRewriter {
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
       else if (isFnNode(n)) this.hookType(n);
-      else if (ts.isObjectLiteralExpression(n) && isHeldObject(this.a, n)) for (const p of n.properties) if (ts.isPropertyAssignment(p) && p.name.getText(this.sf) === "args") this.writeOutArgs(p.initializer);
+      else if (ts.isObjectLiteralExpression(n) && isHeldObject(this.a, n)) for (const p of n.properties) if (ts.isPropertyAssignment(p) && keyOf(p.name) === "args") this.writeOutArgs(p.initializer);
       this.identity(n);
       ts.forEachChild(n, visit);
     };
@@ -625,7 +625,7 @@ export class FileRewriter {
     if (!isHeld) return this.count("triggers.wrapDB(ctx) → ctx (triggers are native)");
     // (Its parameters had their types from the call: they are written out, as loose as convex-helpers' own.)
     const x = skipOuter(arg);
-    const input = ts.isObjectLiteralExpression(x) ? x.properties.find((p) => p.name?.getText(this.sf) === "input") : x;
+    const input = ts.isObjectLiteralExpression(x) ? x.properties.find((p) => keyOf(p.name) === "input") : x;
     const fn = input && (ts.isPropertyAssignment(input) ? skipOuter(input.initializer) : input);
     if (fn && isFnNode(fn)) paramsOf(fn).forEach((p, i) => void (p.type || p.initializer || this.typed(p, i ? "any" : "Record<string, any>")));
   }

@@ -3,7 +3,7 @@
 // `undefined`, and a check that denies on a claim (`if (identity.banned) throw`) lets everyone in, in silence.
 
 import ts from "typescript";
-import { isFnNode, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
+import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { classesOf } from "./classes.ts";
 import { isOwn, isTest } from "./references.ts";
 import { argumentAt, isAssigned, isRealAuth, isWritten } from "./real-ctx.ts";
@@ -181,7 +181,7 @@ export function movesClaim(a: Analysis, u: IdentityUse): boolean {
   if (!identitiesOf(a).named.has(n) || tellsNull(a, n)) return false;
   if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) return isIdentity(a, n.expression);
   if (!ts.isBindingElement(n) || (n.initializer && (acts(n.initializer) || isFnNode(skipOuter(n.initializer))))) return false;
-  return ts.isObjectBindingPattern(n.parent) && !n.parent.elements.some((x) => (x.propertyName ?? x.name).getText() === "claims") && whatIsNamed(a, n.parent.parent) !== undefined;
+  return ts.isObjectBindingPattern(n.parent) && !n.parent.elements.some((x) => keyOf(x.propertyName ?? x.name) === "claims") && whatIsNamed(a, n.parent.parent) !== undefined;
 }
 
 /** The item about the claims that moved, one for the app. */
@@ -235,7 +235,7 @@ const isWhoAsks = (n: ts.Node): n is WhoAsks => (ts.isPropertyAccessExpression(n
 export const isIdentityCall = (n: ts.Node): n is ts.CallExpression => ts.isCallExpression(n) && isWhoAsks(skipOuter(n.expression));
 /** `getUserIdentity` itself, taken and not called: `const { getUserIdentity } = ctx.auth`. */
 function isTaken(n: ts.Node): boolean {
-  if (ts.isBindingElement(n)) return (n.propertyName ?? n.name).getText() === "getUserIdentity" && ts.isObjectBindingPattern(n.parent);
+  if (ts.isBindingElement(n)) return keyOf(n.propertyName ?? n.name) === "getUserIdentity" && ts.isObjectBindingPattern(n.parent);
   if (!isWhoAsks(n)) return false;
   const x = outerOf(n);
   return !isWritten(x) && !isPresence(x.parent, x) && !(ts.isCallExpression(x.parent) && x.parent.expression === x);

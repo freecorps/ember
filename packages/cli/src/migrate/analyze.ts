@@ -851,7 +851,7 @@ export class Analysis {
       for (const hook of this.hooksOf(fn)) {
         if (this.callers.unseen(hook)) continue;
         const got = paramsOf(hook)[0]?.name;
-        if (got && ts.isObjectBindingPattern(got)) for (const x of got.elements) if (!x.dotDotDotToken && (x.propertyName ?? x.name).getText() === "ctx") this.bind(x.name, ["ctx"]);
+        if (got && ts.isObjectBindingPattern(got)) for (const x of got.elements) if (!x.dotDotDotToken && keyOf(x.propertyName ?? x.name) === "ctx") this.bind(x.name, ["ctx"]);
         if (!isInside(hook, fn)) this.add(hook, kind, "middleware", `${name}'s onSuccess`);
       }
     }
@@ -1062,7 +1062,7 @@ export class Analysis {
       const init = depth < 8 ? this.constInit(e) : undefined;
       return init ? this.middlewareName(init, depth + 1) : {};
     }
-    const p = ts.isObjectLiteralExpression(e) ? e.properties.find((x) => x.name?.getText() === "input") : undefined;
+    const p = ts.isObjectLiteralExpression(e) ? e.properties.find((x) => keyOf(x.name) === "input") : undefined;
     return p && ts.isPropertyAssignment(p) ? name(p.initializer) : p && ts.isShorthandPropertyAssignment(p) ? { at: p.name } : {};
   }
   /** Whether every query and mutation builder made with `fn` takes its synchronous copy. */
@@ -1085,7 +1085,7 @@ export class Analysis {
   }
   /** The function an object literal has as `name`: a method, a value, or a shorthand. */
   private memberFn(o: ts.ObjectLiteralExpression, name: string): FnNode | undefined {
-    const p = o.properties.find((x) => x.name && ts.isIdentifier(x.name) && x.name.text === name);
+    const p = o.properties.find((x) => keyOf(x.name) === name);
     if (!p || ts.isMethodDeclaration(p)) return p;
     if (ts.isPropertyAssignment(p)) return this.functionOf(p.initializer);
     return ts.isShorthandPropertyAssignment(p) ? this.fnOfDecl(this.checker.getShorthandAssignmentValueSymbol(p)?.declarations?.map((d) => (ts.isImportSpecifier(d) ? this.declOf(d.name) : d))[0]) : undefined;
