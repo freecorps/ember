@@ -1,0 +1,749 @@
+{
+ "mode": "local",
+ "run": "4f1145",
+ "startedAt": "2026-12-23T12:16:55.408Z",
+ "checks": [
+  {
+   "q": "1, CPU",
+   "rule": "every killer fails with JobKilled after 5 counted attempts, started at most 7 times (eight: 42, acted: 8)",
+   "ok": true,
+   "got": [
+    {
+     "shard": "cpu-0",
+     "starts": 7,
+     "outcomes": {}
+    },
+    {
+     "shard": "eight",
+     "starts": 42,
+     "outcomes": {}
+    },
+    {
+     "shard": "acted",
+     "starts": 8,
+     "outcomes": {}
+    }
+   ]
+  },
+  {
+   "q": "1, memory",
+   "rule": "the same, and the memory limit ended at least one of these turns",
+   "ok": null,
+   "got": [
+    {
+     "shard": "mem-0",
+     "starts": 7,
+     "outcomes": {}
+    }
+   ]
+  },
+  {
+   "q": "1, action",
+   "rule": "an action that kills before its first I/O fails with JobKilled after its 2 counted attempts, started at most 3 times",
+   "ok": true,
+   "got": [
+    {
+     "shard": "act",
+     "starts": 3,
+     "outcomes": {}
+    }
+   ]
+  },
+  {
+   "q": "2, CPU",
+   "rule": "every other job ran once with no attempt charged, and every due row was delivered once",
+   "ok": true,
+   "got": [
+    {
+     "shard": "cpu-0",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 1,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "eight",
+     "wrong": [],
+     "due": {
+      "rows": 0,
+      "far": 0,
+      "wrong": 0
+     }
+    },
+    {
+     "shard": "acted",
+     "wrong": [],
+     "due": {
+      "rows": 0,
+      "far": 0,
+      "wrong": 0
+     }
+    }
+   ]
+  },
+  {
+   "q": "2, memory",
+   "rule": "the same",
+   "ok": null,
+   "got": [
+    {
+     "shard": "mem-0",
+     "wrong": [],
+     "due": {
+      "rows": 5,
+      "far": 1,
+      "wrong": 0
+     }
+    }
+   ]
+  },
+  {
+   "q": "2, action",
+   "rule": "the same",
+   "ok": true,
+   "got": [
+    {
+     "shard": "act",
+     "wrong": [],
+     "due": {
+      "rows": 0,
+      "far": 0,
+      "wrong": 0
+     }
+    }
+   ]
+  },
+  {
+   "q": "3",
+   "rule": "each shard ended by itself, with no request",
+   "ok": null,
+   "got": [
+    {
+     "shard": "cpu-0",
+     "overMs": 32997,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "eight",
+     "overMs": 95066,
+     "open": 0,
+     "woken": 0,
+     "kills": 42,
+     "worst": 2
+    },
+    {
+     "shard": "acted",
+     "overMs": 32964,
+     "open": 0,
+     "woken": 0,
+     "kills": 8,
+     "worst": 3
+    },
+    {
+     "shard": "mem-0",
+     "overMs": 33492,
+     "open": 0,
+     "woken": 0,
+     "kills": 7,
+     "worst": 2
+    },
+    {
+     "shard": "act",
+     "overMs": 4376,
+     "open": 0,
+     "woken": 0,
+     "kills": 0,
+     "worst": 0
+    },
+    {
+     "shard": "together",
+     "overMs": 5039,
+     "open": 0,
+     "woken": 0,
+     "kills": 0,
+     "worst": 0
+    },
+    {
+     "shard": "timed",
+     "overMs": 24758,
+     "open": 0,
+     "woken": 0,
+     "kills": 0,
+     "worst": 0
+    }
+   ]
+  },
+  {
+   "q": "6",
+   "rule": "an action that ended before a killer in the same turn started once",
+   "ok": true,
+   "got": [
+    {
+     "shard": "acted",
+     "quick": {
+      "state": "success",
+      "attempts": 1,
+      "starts": 1
+     }
+    }
+   ]
+  },
+  {
+   "q": "4",
+   "rule": "50 jobs that are over the limit only together: all succeed",
+   "ok": null,
+   "got": {
+    "notSucceeded": 0,
+    "kills": 0,
+    "charged": []
+   }
+  }
+ ],
+ "invalid": [],
+ "shards": {
+  "cpu-0": {
+   "shard": "cpu-0",
+   "quietMs": 1798028254518,
+   "overMs": 32997,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {},
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 1,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    6,
+    2160,
+    6957,
+    6965,
+    9018,
+    9023,
+    10022,
+    12206,
+    14207,
+    14211,
+    16388,
+    20391,
+    20395,
+    22746,
+    30749,
+    30754,
+    32994
+   ]
+  },
+  "mem-0": {
+   "shard": "mem-0",
+   "quietMs": 1798028294670,
+   "overMs": 33492,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    }
+   ],
+   "starts": 7,
+   "outcomes": {},
+   "good": 69,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 5,
+    "far": 1,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 7,
+   "tries": [
+    5,
+    2090,
+    6832,
+    6849,
+    9286,
+    9296,
+    10292,
+    12699,
+    14702,
+    14710,
+    17046,
+    21050,
+    21056,
+    23090,
+    31093,
+    31099,
+    33489
+   ]
+  },
+  "acted": {
+   "shard": "acted",
+   "quietMs": 1798028332835,
+   "overMs": 32964,
+   "killers": [
+    {
+     "n": 1,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 8
+    }
+   ],
+   "starts": 8,
+   "outcomes": {},
+   "quick": {
+    "state": "success",
+    "attempts": 1,
+    "starts": 1
+   },
+   "good": 20,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 3,
+   "kills": 8,
+   "tries": [
+    5,
+    17,
+    28,
+    2165,
+    6738,
+    6746,
+    8916,
+    8920,
+    9919,
+    12168,
+    13176,
+    14170,
+    16610,
+    17619,
+    18625,
+    19631,
+    20613,
+    22812,
+    23821,
+    24824,
+    25830,
+    26834,
+    27838,
+    28843,
+    29848,
+    30815,
+    32959
+   ]
+  },
+  "act": {
+   "shard": "act",
+   "quietMs": 1798028342883,
+   "overMs": 4376,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 2,
+     "starts": 3
+    }
+   ],
+   "starts": 3,
+   "outcomes": {},
+   "good": 20,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 0,
+   "kills": 0,
+   "tries": [
+    5,
+    2345,
+    2357,
+    3361,
+    4373
+   ]
+  },
+  "eight": {
+   "shard": "eight",
+   "quietMs": 1798028443389,
+   "overMs": 95066,
+   "killers": [
+    {
+     "n": 0,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 7
+    },
+    {
+     "n": 1,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 2,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 3,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 4,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 5,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 6,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    },
+    {
+     "n": 7,
+     "state": "failed",
+     "error": "JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)",
+     "attempts": 5,
+     "starts": 5
+    }
+   ],
+   "starts": 42,
+   "outcomes": {},
+   "good": 42,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 2,
+   "kills": 42,
+   "tries": [
+    5,
+    2122,
+    6214,
+    6222,
+    8597,
+    8606,
+    10809,
+    10818,
+    12833,
+    12843,
+    14861,
+    14869,
+    17064,
+    17072,
+    19303,
+    19311,
+    21331,
+    21339,
+    23831,
+    23839,
+    23845,
+    23874,
+    25948,
+    25954,
+    25958,
+    28263,
+    28272,
+    28277,
+    30348,
+    30356,
+    30360,
+    32588,
+    32597,
+    32603,
+    34800,
+    34808,
+    34813,
+    37228,
+    37233,
+    37237,
+    39452,
+    39460,
+    39465,
+    41705,
+    41713,
+    41719,
+    43899,
+    43907,
+    43912,
+    45988,
+    45995,
+    45999,
+    48313,
+    48318,
+    48322,
+    50425,
+    50433,
+    50438,
+    52693,
+    52701,
+    52706,
+    55175,
+    55182,
+    55187,
+    57227,
+    57234,
+    57238,
+    59377,
+    59383,
+    59388,
+    61646,
+    61654,
+    61660,
+    63982,
+    63990,
+    63995,
+    66147,
+    66155,
+    66161,
+    68658,
+    68665,
+    68669,
+    71134,
+    71142,
+    71148,
+    73218,
+    73227,
+    73231,
+    75606,
+    75613,
+    75618,
+    77943,
+    77951,
+    77958,
+    80038,
+    80045,
+    80050,
+    82065,
+    82074,
+    82079,
+    84166,
+    84175,
+    84180,
+    86377,
+    86383,
+    86387,
+    88484,
+    88492,
+    88498,
+    90670,
+    90677,
+    90681,
+    93032,
+    93040,
+    93045,
+    95062
+   ]
+  },
+  "together": {
+   "shard": "together",
+   "quietMs": 1798028455002,
+   "overMs": 5039,
+   "killers": [],
+   "starts": 0,
+   "outcomes": {},
+   "good": 50,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 0,
+   "kills": 0,
+   "tries": [
+    3
+   ]
+  },
+  "timed": {
+   "shard": "timed",
+   "quietMs": 1798028487084,
+   "overMs": 24758,
+   "killers": [],
+   "starts": 0,
+   "outcomes": {},
+   "good": 100,
+   "notSucceeded": 0,
+   "open": 0,
+   "woken": 0,
+   "goodWrong": [],
+   "due": {
+    "rows": 0,
+    "far": 0,
+    "wrong": 0
+   },
+   "worst": 0,
+   "kills": 0,
+   "tries": [
+    2,
+    253,
+    503,
+    754,
+    1004,
+    1254,
+    1504,
+    1754,
+    2004,
+    2254,
+    2504,
+    2752,
+    3004,
+    3253,
+    3504,
+    3754,
+    4003,
+    4252,
+    4502,
+    4753,
+    5006,
+    5254,
+    5504,
+    5754,
+    6002,
+    6253,
+    6504,
+    6754,
+    7003,
+    7253,
+    7503,
+    7754,
+    8003,
+    8251,
+    8504,
+    8753,
+    9003,
+    9255,
+    9503,
+    9754,
+    10004,
+    10254,
+    10505,
+    10753,
+    11004,
+    11254,
+    11503,
+    11754,
+    12004,
+    12254,
+    12504,
+    12754,
+    13004,
+    13254,
+    13504,
+    13754,
+    14003,
+    14253,
+    14504,
+    14754,
+    15004,
+    15254,
+    15503,
+    15753,
+    16003,
+    16253,
+    16504,
+    16754,
+    17004,
+    17254,
+    17504,
+    17754,
+    18003,
+    18253,
+    18504,
+    18753,
+    19003,
+    19253,
+    19504,
+    19753,
+    20002,
+    20254,
+    20504,
+    20754,
+    21003,
+    21254,
+    21504,
+    21754,
+    22004,
+    22253,
+    22503,
+    22753,
+    23003,
+    23252,
+    23503,
+    23753,
+    24002,
+    24253,
+    24503,
+    24753
+   ]
+  }
+ },
+ "rounds": 67174120,
+ "sync": {
+  "samples": 100,
+  "p50": 1,
+  "p95": 2,
+  "max": 2
+ },
+ "endedAt": "2026-12-23T12:21:27.107Z"
+}
