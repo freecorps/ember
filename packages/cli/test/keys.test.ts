@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CfClient, CloudflareApiError } from "../src/deploy/cf.ts";
 import { EMBER_AUTH_JWKS_BUDGET, embeddedJwks, embeddedJwksNote } from "../src/auth-jwks.ts";
-import { generations, keysStatus, keysStatusExitCode, planRotation, PRUNE_LOSS, rotateKeys } from "../src/keys.ts";
+import { generations, keysStatus, keysStatusExitCode, planRotation, PRUNE_LOSS, rotateKeys, type RotateKind } from "../src/keys.ts";
 import { main } from "../src/main.ts";
 import { cleanup, sampleProject } from "./helpers.ts";
 
@@ -473,7 +473,7 @@ describe("key rotation by secret generation", () => {
     expect(d.names()).not.toContain("EMBER_AUTH_SECRET_R1");
   });
 
-  /** The real `CfClient` over the deployment's secrets: `failing` answers these statuses, in order, whether or not the call was applied by the first. */
+  /** The real `CfClient` over the deployment's secrets: `failing` answers these statuses (0: no answer), in order, whether or not the call was applied by the first. */
   function throughCfClient(d: ReturnType<typeof deployment>, failing: { call: string; statuses: number[]; landed: boolean; listFails?: boolean }) {
     const answered: number[] = [];
     const api = async (u: URL | string, init?: RequestInit) => {
@@ -485,12 +485,13 @@ describe("key rotation by secret generation", () => {
       if (`${method} ${body?.name ?? path.split("/").pop()}` !== failing.call) return answer(200, await d.client.call(method, path, body));
       if (failing.landed && !answered.length) await d.client.call(method, path, body);
       answered.push(failing.statuses[answered.length]!);
+      if (answered.at(-1) === 0) throw new TypeError("fetch failed");
       return answer(answered.at(-1)!);
     };
     const client = new CfClient({ accountId: "acct", token: "token", fetch: api as typeof fetch, sleep: async () => {} });
     const lines: string[] = [];
-    const rotate = (kind: "auth-secret" | "files", prune = false) =>
-      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: [kind], yes: true, pruneOldGenerations: prune, fetch: d.fetchImpl, log: (l) => void lines.push(l), sleep: async () => {} });
+    const rotate = (kinds: RotateKind | RotateKind[], prune = false, commandFlags?: string) =>
+      rotateKeys({ client, worker: "w", url: "https://w.example", adminToken: "a", kinds: [kinds].flat(), yes: true, pruneOldGenerations: prune, ...(commandFlags ? { commandFlags } : {}), fetch: d.fetchImpl, log: (l) => void lines.push(l), sleep: async () => {} });
     return { rotate, answered, lines };
   }
 
@@ -523,11 +524,104 @@ describe("key rotation by secret generation", () => {
       const d = deployment({ names: R123 });
       const e = (await throughCfClient(d, failing).rotate("auth-secret", true).catch((x: Error) => x)) as Error;
       expect(e.message).toContain("it may have been written: check with `ember keys status` before anything else. If EMBER_AUTH_SECRET_R3 is bound, it signs and everyone was signed out: finish with `ember keys rotate --jwt`, not with another --auth-secret");
+      expect(e.message).toContain("If it is not, wait a minute and look again; only then run `ember keys rotate --auth-secret --prune-old-generations --yes`.");
       expect(e.message).not.toMatch(/was not changed|nobody was signed out/);
       expect(d.log.filter((l) => l.startsWith("DELETE") || l === "rotate")).toEqual([]);
     }
     const files = throughCfClient(deployment({ names: ["EMBER_STORAGE_SECRET", "EMBER_STORAGE_SECRET_R1"] }), { call: "PUT EMBER_STORAGE_SECRET_R2", statuses: [502, 403], landed: true, listFails: true });
-    await expect(files.rotate("files")).rejects.toThrow(/EMBER_STORAGE_SECRET_R2 could not be written .*it may have been written: .*another run would delete the generation that signed the download URLs already out/);
+    await expect(files.rotate("files")).rejects.toThrow(/EMBER_STORAGE_SECRET_R2 could not be written .*it may have been written: .*another run would delete the generation that signed the download URLs already out\. If it is not, wait a minute and look again; only then run `ember keys rotate --files`$/);
+    // Every attempt but the last may have landed, and the list does not show it (yet): not a refusal.
+    for (const [kind, name, statuses] of [["auth-secret", "EMBER_AUTH_SECRET_R3", [502, 429, 429, 429]], ["files", "EMBER_STORAGE_SECRET_R0", [500, 403]], ["files", "EMBER_STORAGE_SECRET_R0", [0, 403]]] as const) {
+      const c = throughCfClient(deployment({ names: R123 }), { call: `PUT ${name}`, statuses: [...statuses], landed: false });
+      const e = (await c.rotate(kind).catch((x: Error) => x)) as Error;
+      expect(c.answered).toEqual(statuses);
+      expect(e.message).toContain(`${name} could not be written`);
+      expect(e.message).toContain("it may have been written");
+      expect(e.message).not.toContain("was not changed");
+    }
+    // A 429 is a refusal: nothing was applied by any attempt.
+    const limited = throughCfClient(deployment({ names: R123 }), { call: "PUT EMBER_STORAGE_SECRET_R0", statuses: [429, 429, 429, 429], landed: false });
+    await expect(limited.rotate("files")).rejects.toThrow(/; EMBER_STORAGE_SECRET was not changed\. Once the cause is fixed, run `ember keys rotate --files`$/);
+  });
+
+  // The second kind of a run fails after the first finished: running the whole command again would rotate the first twice
+  // (and, with a prune, delete the key that signed until the first run).
+  const BOUND = [...R123, "EMBER_STORAGE_SECRET", "EMBER_STORAGE_SECRET_R1", "EMBER_TOKEN_SECRET", "EMBER_TOKEN_SECRET_R1"];
+  const FINISHED = { tokens: "--tokens (EMBER_TOKEN_SECRET_R2 signs)", files: "--files (EMBER_STORAGE_SECRET_R2 signs)" };
+  it.each([
+    // The kinds, whether to prune, the call that is refused, the secret named as unchanged, the command for what is left.
+    { kinds: ["tokens", "files"], prune: true, put: "EMBER_STORAGE_SECRET_R2", unchanged: "EMBER_STORAGE_SECRET was not changed", rest: "ember keys rotate --files --env prod" },
+    { kinds: ["tokens", "files"], prune: false, put: "EMBER_STORAGE_SECRET_R2", unchanged: "EMBER_STORAGE_SECRET was not changed", rest: "ember keys rotate --files --env prod" },
+    { kinds: ["files", "auth-secret"], prune: true, put: "EMBER_AUTH_SECRET_R3", unchanged: "the auth secret was not changed", rest: "ember keys rotate --auth-secret --prune-old-generations --yes --env prod" },
+    { kinds: ["files", "auth-secret"], prune: false, put: "EMBER_AUTH_SECRET_R3", unchanged: "the auth secret was not changed", rest: "ember keys rotate --auth-secret --yes --env prod" },
+    { kinds: ["tokens", "auth-secret"], prune: false, put: "EMBER_AUTH_SECRET_R3", unchanged: "the auth secret was not changed", rest: "ember keys rotate --auth-secret --yes --env prod" },
+  ] as Array<{ kinds: ["tokens" | "files", RotateKind]; prune: boolean; put: string; unchanged: string; rest: string }>)("$kinds, prune $prune: the second is refused; the error names what finished and only the command for the rest", async ({ kinds, prune, put, unchanged, rest }) => {
+    const d = deployment({ names: BOUND });
+    const e = (await throughCfClient(d, { call: `PUT ${put}`, statuses: [403], landed: false }).rotate(kinds, prune, "--env prod").catch((x: Error) => x)) as Error;
+    expect(e.message).toContain(unchanged);
+    expect(e.message).toContain(`run \`${rest}\``);
+    expect(e.message).toContain(`. Finished in this run, not to be repeated: ${FINISHED[kinds[0]]}`);
+    expect(e.message).not.toMatch(/nothing was changed|this command again|run it again|Not started/);
+    // The first kind rotated once, and its key is bound.
+    const first = kinds[0] === "tokens" ? "EMBER_TOKEN_SECRET" : "EMBER_STORAGE_SECRET";
+    expect(d.log.filter((l) => l.startsWith(`PUT ${first}`))).toEqual([`PUT ${first}_R2`]);
+    expect(d.names()).toEqual(expect.arrayContaining([`${first}_R1`, `${first}_R2`]));
+    // The command it gives does the rest, and touches the first kind no more.
+    d.log.length = 0;
+    await throughCfClient(d, { call: "none", statuses: [], landed: false }).rotate(kinds[1], rest.includes("--prune"));
+    expect(d.log.filter((l) => l.includes(first))).toEqual([]);
+    expect(d.names()).toContain(put);
+  });
+
+  it.each(["tokens", "files"] as const)("%s and jwt, prune where it applies: the key that cannot be minted leaves the first finished", async (first) => {
+    const d = deployment({ names: BOUND, answers: ["400"] });
+    const e = (await throughCfClient(d, { call: "none", statuses: [], landed: false }).rotate(["jwt", first], first === "tokens").catch((x: Error) => x)) as Error;
+    expect(e.message).toMatch(/^keys rotate: bad_request: /);
+    expect(e.message).toContain(`. Finished in this run, not to be repeated: ${FINISHED[first]}`);
+    // A shard that does not answer is found before anything is changed.
+    const missing = deployment({ names: BOUND, shards: { missing: [1] } });
+    await expect(throughCfClient(missing, { call: "none", statuses: [], landed: false }).rotate([first, "jwt"])).rejects.toThrow(/Auth shard 1 did not answer auth\/status.*nothing was changed/);
+    expect(missing.log.filter((l) => /^(PUT|DELETE)/.test(l))).toEqual([]);
+  });
+
+  it("a kind that fails first names the ones that did not start, and an unknown write its own command", async () => {
+    const d = deployment({ names: BOUND });
+    const e = (await throughCfClient(d, { call: "PUT EMBER_TOKEN_SECRET_R2", statuses: [502, 403], landed: false }).rotate(["tokens", "files", "auth-secret"], false, "--env prod").catch((x: Error) => x)) as Error;
+    expect(e.message).toContain("only then run `ember keys rotate --tokens --env prod`. Not started in this run: --files, --auth-secret. Once --tokens is settled, run `ember keys rotate --files --auth-secret --yes --env prod`");
+    expect(e.message).not.toContain("Finished in this run");
+    expect(d.names().sort()).toEqual([...BOUND, "EMBER_AUTH_JWKS"].sort());
+  });
+
+  it("--files: a deletion that fails says which key signs, what may still be bound, and not to rotate again", async () => {
+    const d = deployment({ names: ["EMBER_STORAGE_SECRET", "EMBER_STORAGE_SECRET_R1", "EMBER_STORAGE_SECRET_R2", "EMBER_STORAGE_SECRET_R3"] });
+    const c = throughCfClient(d, { call: "DELETE EMBER_STORAGE_SECRET_R1", statuses: [500, 500, 500, 500], landed: false });
+    const e = (await c.rotate("files").catch((x: Error) => x)) as Error;
+    expect(c.lines).toEqual(["  files: EMBER_STORAGE_SECRET_R4 signs from now on (the previous generation keeps verifying until the next rotation)"]);
+    expect(e.message).toMatch(/^keys rotate --files: EMBER_STORAGE_SECRET_R4 signs, but EMBER_STORAGE_SECRET_R1 could not be deleted \(.*500.*\)\. Deleted: EMBER_STORAGE_SECRET\. Still bound \(EMBER_STORAGE_SECRET_R1 perhaps not\): EMBER_STORAGE_SECRET_R1, EMBER_STORAGE_SECRET_R2\. Finish with `bunx wrangler secret delete EMBER_STORAGE_SECRET_R1 --name w`, `bunx wrangler secret delete EMBER_STORAGE_SECRET_R2 --name w`, not with another rotation, which would also delete the generation that signed until now/);
+    expect(d.names()).toEqual(expect.arrayContaining(["EMBER_STORAGE_SECRET_R3", "EMBER_STORAGE_SECRET_R4"]));
+  });
+
+  it("--files lists the secrets again right before its write: a generation another run just added is not overwritten", async () => {
+    const d = deployment({ names: ["EMBER_STORAGE_SECRET", "EMBER_STORAGE_SECRET_R1"], racer: "EMBER_STORAGE_SECRET_R2" });
+    await expect(throughCfClient(d, { call: "none", statuses: [], landed: false }).rotate("files")).rejects.toThrow(/EMBER_STORAGE_SECRET_R2 appeared meanwhile.*EMBER_STORAGE_SECRET was not changed$/);
+    expect(d.log).toEqual([]);
+  });
+
+  it.each(["files", "auth-secret"] as const)("--%s: no listing after the last change can fail a finished rotation", async (kind) => {
+    const d = deployment({ names: BOUND });
+    const last = kind === "files" ? "DELETE EMBER_STORAGE_SECRET" : "DELETE EMBER_AUTH_SECRET_R1";
+    // The deletion is applied, and every listing after it is refused.
+    const c = throughCfClient(d, { call: last, statuses: [200], landed: true, listFails: true });
+    const r = await c.rotate(kind, kind === "auth-secret");
+    expect(c.answered).toEqual([200]);
+    expect(kind === "files" ? r.files?.removed : r.authSecret?.removed).toEqual([last.slice("DELETE ".length)]);
+  });
+
+  it("the secrets that cannot be listed again before the second write: the first is finished, the second not changed", async () => {
+    const d = deployment({ names: BOUND });
+    const c = throughCfClient(d, { call: "DELETE EMBER_TOKEN_SECRET", statuses: [200], landed: true, listFails: true });
+    const e = (await c.rotate(["tokens", "files"], true).catch((x: Error) => x)) as Error;
+    expect(e.message).toMatch(/^keys rotate --files: the Worker's secrets could not be listed \(.*403.*\); EMBER_STORAGE_SECRET was not changed\. Run `ember keys rotate --files`\. Finished in this run, not to be repeated: --tokens \(EMBER_TOKEN_SECRET_R2 signs\)$/);
   });
 
   it("#586: a deletion that landed with a 502 and whose retry got a 404 is done", async () => {

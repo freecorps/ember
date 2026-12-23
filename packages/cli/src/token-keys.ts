@@ -14,7 +14,7 @@
 import { randomBytes } from "node:crypto";
 import { MAX_TOKEN_GENERATION } from "@freecorps/ember-server";
 import type { CfClient } from "./deploy/cf.ts";
-import { deleteSecret, putNewSecret, secretNames } from "./worker-secrets.ts";
+import { deleteCommands, deleteSecret, putNewSecret, secretNames } from "./worker-secrets.ts";
 
 export const TOKEN_SECRET = "EMBER_TOKEN_SECRET";
 const NAME = /^EMBER_TOKEN_SECRET(?:_R(\d+))?$/;
@@ -37,8 +37,6 @@ export function tokenGenerations(secretNames: string[]): { gens: Array<{ name: s
 
 export const newTokenSecret = (): string => randomBytes(32).toString("base64url");
 
-const deleteCommands = (names: string[], worker: string) => names.map((n) => `\`bunx wrangler secret delete ${n} --name ${worker}\``).join(", ");
-
 /** Why the runtime refuses these names: with one bound, `mint` and `verify` throw (`TokenSecretMissing`). */
 export const notTokenNames = (bad: string[]): string =>
   `${bad.join(", ")} ${bad.length === 1 ? "is not a valid name" : "are not valid names"}: the first generation is ${TOKEN_SECRET}, the next ones are _R1 to _R${MAX_TOKEN_GENERATION}, with no zero in front`;
@@ -52,6 +50,8 @@ export interface RotateTokensOptions {
   emergency?: boolean;
   pruneOldGenerations?: boolean;
   log: (line: string) => void;
+  /** The command that repeats this rotation, and no other kind of the same run. */
+  command: string;
 }
 
 /** Refuses a run that would delete keys without `--yes`. Before any change, of this kind or of another in the same run. */
@@ -83,7 +83,7 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
     // `--prune-old-generations` would delete the one that did.
     throw new Error(
       `${failed}, and it is not known whether it was. No generation was deleted. Before anything else, look for ${next} in \`bunx wrangler secret list --name ${worker}\`. ` +
-        `If it is there, it signs${remove.length ? `: finish with ${deleteCommands(remove, worker)}, not with another rotation` : " and the rotation is done"}. If it is not, wait a minute and look again; only then run this command again`,
+        `If it is there, it signs${remove.length ? `: finish with ${deleteCommands(remove, worker)}, not with another rotation` : " and the rotation is done"}. If it is not, wait a minute and look again; only then run \`${o.command}\``,
     );
   }
   if (put.error) log(`  tokens: the write of ${next} failed (${put.error}), but ${next} is there`);

@@ -130,7 +130,7 @@ describe("ember keys rotate --tokens", () => {
     ] as const) {
       const a = account([S, `${S}_R1`], { [`${S}_R2`]: { ...fail } });
       const e = (await a.rotate(o).catch((x: Error) => x)) as Error;
-      expect(e.message).toContain(`No generation was deleted. Before anything else, look for ${S}_R2 in \`bunx wrangler secret list --name w\`. If it is there, ${finish}. If it is not, wait a minute and look again; only then run this command again`);
+      expect(e.message).toContain(`No generation was deleted. Before anything else, look for ${S}_R2 in \`bunx wrangler secret list --name w\`. If it is there, ${finish}. If it is not, wait a minute and look again; only then run \`ember keys rotate --tokens${"yes" in o ? " --prune-old-generations --yes" : ""}\``);
       expect(e.message).not.toContain("safe");
       expect(a.writes).toEqual([`PUT ${S}_R2`]);
       expect(a.bound()).toEqual("landed" in fail ? [S, `${S}_R1`, `${S}_R2`] : [S, `${S}_R1`]);

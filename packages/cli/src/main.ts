@@ -1881,6 +1881,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         ...(values.emergency ? { emergency: true } : {}),
         ...(values.resume ? { resume: true } : {}),
         ...(values["prune-old-generations"] ? { pruneOldGenerations: true } : {}),
+        commandFlags: `--env ${env.name}${values.url ? ` --url ${values.url}` : ""}`,
       });
       return 0;
     }

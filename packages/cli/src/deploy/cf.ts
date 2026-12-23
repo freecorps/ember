@@ -13,6 +13,8 @@ export interface CfResponse<T = any> {
   messages?: unknown[];
   /** Pagination of list endpoints (`page`, `per_page`, `count`, `total_count`, `total_pages`), when the API sends it. */
   resultInfo?: { page?: number; per_page?: number; count?: number; total_count?: number; total_pages?: number };
+  /** An earlier attempt of this call got a 5xx or no answer: it may have been applied, whatever this answer says. */
+  earlierUnknown?: boolean;
 }
 
 export class CloudflareApiError extends Error {
@@ -20,11 +22,14 @@ export class CloudflareApiError extends Error {
   readonly status: number;
   readonly errors: Array<{ code: number; message: string }>;
   readonly request: string;
-  constructor(request: string, status: number, errors: Array<{ code: number; message: string }>) {
+  /** `CfResponse.earlierUnknown`: this refusal does not prove that nothing was changed. */
+  readonly earlierUnknown: boolean;
+  constructor(request: string, status: number, errors: Array<{ code: number; message: string }>, earlierUnknown = false) {
     super(`${request} → ${status}: ${errors.map((e) => `[${e.code}] ${e.message}`).join("; ") || "request failed"}${hint(errors)}`);
     this.request = request;
     this.status = status;
     this.errors = errors;
+    this.earlierUnknown = earlierUnknown;
   }
   has(code: number): boolean {
     return this.errors.some((e) => e.code === code);
@@ -69,6 +74,7 @@ export class CfClient {
   async request<T = any>(method: string, path: string, body?: unknown): Promise<CfResponse<T>> {
     const url = `${CF_API}${/^\/(zones|user)\b/.test(path) ? "" : `/accounts/${this.accountId}`}${path}`;
     const label = `${method} ${path}`;
+    let earlierUnknown = false;
     for (let attempt = 0; ; attempt++) {
       const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
       let payload: BodyInit | undefined;
@@ -82,12 +88,14 @@ export class CfClient {
         res = await this.fetchImpl(url, { method, headers, ...(payload === undefined ? {} : { body: payload }) });
       } catch (e) {
         if (attempt < this.retries) {
+          earlierUnknown = true;
           await this.sleep(backoff(attempt));
           continue;
         }
         throw new Error(`${label}: ${(e as Error).message}`);
       }
       if ((res.status === 429 || res.status >= 500) && attempt < this.retries) {
+        if (res.status >= 500) earlierUnknown = true;
         const retryAfter = Number(res.headers.get("retry-after"));
         await this.sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
         continue;
@@ -99,14 +107,14 @@ export class CfClient {
       } catch {
         json = { success: false, errors: [{ code: 0, message: text.slice(0, 500) }] };
       }
-      return { status: res.status, success: !!json.success && res.ok, result: json.result, errors: json.errors ?? [], messages: json.messages, ...(json.result_info ? { resultInfo: json.result_info } : {}) };
+      return { status: res.status, success: !!json.success && res.ok, result: json.result, errors: json.errors ?? [], messages: json.messages, ...(json.result_info ? { resultInfo: json.result_info } : {}), ...(earlierUnknown ? { earlierUnknown } : {}) };
     }
   }
 
   /** Like `request`, but throws CloudflareApiError when the call failed. */
   async call<T = any>(method: string, path: string, body?: unknown): Promise<T> {
     const r = await this.request<T>(method, path, body);
-    if (!r.success) throw new CloudflareApiError(`${method} ${path}`, r.status, r.errors);
+    if (!r.success) throw new CloudflareApiError(`${method} ${path}`, r.status, r.errors, r.earlierUnknown);
     return r.result;
   }
 }
