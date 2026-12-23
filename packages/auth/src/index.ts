@@ -19,8 +19,8 @@ export {
   resolveAuthOptions,
 } from "./options.ts";
 export type { PasswordHooks, ResolveOptions, UserChangeEvent, UserChangeHook } from "./options.ts";
+export { AUTH_TABLE_PREFIX, RESERVED_AUTH_TABLES } from "./reserved-tables.ts";
 export {
-  AUTH_TABLE_PREFIX,
   assertNoReservedTables,
   authSchemaSQL,
   authReplicaSpec,
@@ -29,7 +29,6 @@ export {
   authReplicaTables,
   authTablesManifest,
   codegenOptions,
-  RESERVED_AUTH_TABLES,
 } from "./codegen.ts";
 export type { AuthFieldDescriptor, AuthFieldType, AuthRefreshDeployOptions, AuthReplicaSpec, AuthReplicaTable, AuthTableDescriptor, ManifestOptions, ReplicaFieldSpec } from "./codegen.ts";
 export {
