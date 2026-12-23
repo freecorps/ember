@@ -240,6 +240,31 @@ describe("mergeStreams", () => {
         }
   });
 
+  // (An empty page tells whether there is more, and loses nothing: of one query, and of several.)
+  test("a page of no rows passes none, whatever ends it", () => {
+    const s = setup();
+    for (let i = 0; i < 12; i++) s.add(TABLES[i % 2]!, i);
+    const one = (order: Order, cheap: boolean) => (ctx: Ctx) => {
+      const q = ctx.db.query("fines").withIndex("by_reader", (x) => x.eq("reader", "ana")).order(order);
+      return cheap ? q.filter((x) => x.lt(x.field("cents"), 5)) : q;
+    };
+    for (const opts of [{}, { maximumRowsRead: 1 }, { maximumRowsRead: 2 }, { maximumRowsRead: 5 }, { maximumBytesRead: 1 }])
+      for (const order of ["asc", "desc"] as const)
+        for (const cheap of [false, true])
+          for (const [read, want] of [[one(order, cheap), s.oracle(order, cheap).filter((d) => d.table === "fines")], [s.merged(order, cheap), s.oracle(order, cheap)]] as const) {
+            const got: string[] = [];
+            let cursor: string | null = null;
+            for (let i = 0; ; i++) {
+              expect(i).toBeLessThan(60);
+              const p = s.run((ctx) => read(ctx).paginate({ numItems: i % 2, cursor, ...opts })).value as Page;
+              got.push(...ids(p.page));
+              if (p.isDone) break;
+              cursor = p.continueCursor;
+            }
+            expect(got).toEqual(ids(want));
+          }
+  });
+
   test("in a mutation it sees what the mutation wrote", () => {
     const s = setup();
     s.add("loans", 1);

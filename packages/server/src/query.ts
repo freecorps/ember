@@ -428,7 +428,9 @@ export class QueryImpl {
     // Scan one past the page (peek) to know whether there is more.
     const { docs, keyAt, cut } = this.run(opts.numItems + 1, after, undefined, budget);
     if (docs.length > opts.numItems) {
-      return { page: docs.slice(0, opts.numItems), isDone: false, continueCursor: encodeCursor(keyAt(opts.numItems - 1) ?? keyAt(0)!) };
+      // (An empty page has no last row to go on after: it starts over from its cursor.)
+      if (!opts.numItems) return { page: [], isDone: false, continueCursor: opts.cursor ?? "" };
+      return { page: docs.slice(0, opts.numItems), isDone: false, continueCursor: encodeCursor(keyAt(opts.numItems - 1)!) };
     }
     if (cut) return { page: docs, isDone: false, continueCursor: encodeCursor(cut) };
     return { page: docs, isDone: true, continueCursor: END_CURSOR };
