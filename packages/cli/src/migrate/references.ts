@@ -54,6 +54,8 @@ export class References {
   /** Every other name something is imported or exported under, in any file. */
   private readonly renamed = new Map<string, Set<string>>();
   private readonly exposures = new Map<ts.Node, ts.Node>();
+  /** Every module that is taken whole, each time. */
+  private readonly wholes: Array<{ m: ts.Symbol; at: ts.Node }> = [];
   /** Imports that do not resolve: by the name they ask for, and of a whole module, by the last part of its path. */
   private readonly lost = { names: new Map<string, ts.Node>(), modules: new Map<string, ts.Node>() };
   private readonly walked = new Set<ts.Symbol>();
@@ -150,6 +152,15 @@ export class References {
   exposed(d: ts.Node): ts.Node | undefined {
     return this.exposures.get(d);
   }
+  /** Every place where a module that exports `d` is taken whole. */
+  exposedAt(d: ts.Node): ts.Node[] {
+    const has = (m: ts.Symbol, depth: number): boolean =>
+      this.checker.getExportsOfModule(m).some((e) => {
+        const s = this.target(e);
+        return !!s.declarations?.includes(d as ts.Declaration) || (depth < 8 && !!(s.flags & ts.SymbolFlags.Module) && has(s, depth + 1));
+      });
+    return this.exposed(d) ? this.wholes.filter((w) => has(w.m, 0)).map((w) => w.at) : [];
+  }
 
   /**
    * Whether to read `m` (`x.name`, `x["name"]`) may run a getter of the app: that of its type, or, where the type only says
@@ -245,6 +256,7 @@ export class References {
   }
   private expose(m: ts.Symbol, at: ts.Node): void {
     const sf = m.valueDeclaration?.getSourceFile();
+    this.wholes.push({ m, at });
     if (this.walked.has(m) || !sf || sf.isDeclarationFile) return;
     this.walked.add(m);
     // (`export = f`: what `require` and `import()` answer.)

@@ -161,6 +161,28 @@ const REFUSED: Record<string, string> = {
   "in a copy by Object.assign": `type S = { ok: boolean };\nconst all = { one: { ok: false } as S, n: 1 };\n${q('const mine = Object.assign({}, all); const s = mine.one; if (s.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) s.ok = true; return "no";')}`,
   "what reduce picks": `type S = { ok: boolean };\nconst all: S[] = [{ ok: false }];\n${q('const s = all.reduce((a, b) => (a.ok ? a : b)); if (s.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) s.ok = true; return "no";')}`,
   "through a promise of it": `type S = { ok: boolean };\nconst ready: Promise<S> = Promise.resolve({ ok: false });\n${q('const s = await ready; if (s.ok) return "yes"; const d = await item(ctx, id); if (d?.n === 0) s.ok = true; return "no";')}`,
+  "in a field of an instance, taken apart": `const all: any = { n: 0 };\nclass Keep { s = all; }\n${q('const { s } = new Keep(); s.n++; return [all.n, await item(ctx, id)];')}`,
+  "in a field of an instance, by a name in quotes": `const all: any = { n: 0 };\nclass Keep { s = all; }\n${q('(new Keep() as any)["s"].n++; return [all.n, await item(ctx, id)];')}`,
+  "in a field of an instance, by Object.values": `const all: any = { n: 0 };\nclass Keep { s = all; }\n${q('for (const v of Object.values(new Keep())) (v as any).n++; return [all.n, await item(ctx, id)];')}`,
+  "in a field of an instance, taken from `this`": `const all: any = { n: 0 };\nclass Keep { s = all; go() { const { s } = this; s.n++; } }\n${q('new Keep().go(); return [all.n, await item(ctx, id)];')}`,
+  "in a field that a constructor declares": `const all: any = { n: 0 };\nclass Keep { constructor(readonly s: any) {} go() { const { s } = this; s.n++; } }\n${q('new Keep(all).go(); return [all.n, await item(ctx, id)];')}`,
+  "in a field of an instance that is given to a function": `const all: any = { n: 0 };\nclass Keep { s = all; }\nfunction count(k: any) { k.s.n++; }\n${q('count(new Keep()); return [all.n, await item(ctx, id)];')}`,
+  "a static field, taken apart": `class Keep { static all: number[] = []; }\n${q('const { all } = Keep; all.push(1); return [Keep.all.length, await item(ctx, id)];')}`,
+  "a static field, by a name in quotes": `class Keep { static all: number[] = []; }\n${q('Keep["all"].push(1); return [Keep.all.length, await item(ctx, id)];')}`,
+  "a static field, of a class that is given to a function": `class Keep { static all: number[] = []; }\nfunction count(k: any) { k["all"].push(1); }\n${q('count(Keep); return [Keep.all.length, await item(ctx, id)];')}`,
+  "a static field, taken from `this`": `class Keep { static all: number[] = []; static go() { const { all } = this; all.push(1); } }\n${q('Keep.go(); return [Keep.all.length, await item(ctx, id)];')}`,
+  "a static field, by a class that extends it": `class Keep { static all: number[] = []; }\nclass More extends Keep {}\n${q('const { all } = More; all.push(1); return [Keep.all.length, await item(ctx, id)];')}`,
+  "by a method of the object that holds it": `const all: any = { n: 0 };\n${q('const o = { a: all, go() { this.a.n++; } }; o.go(); return [all.n, await item(ctx, id)];')}`,
+  "by a method that is put in the object that holds it": `const all: any = { n: 0 };\n${q('const o: any = {}; o.a = all; o.go = function () { this.a.n++; }; o.go(); return [all.n, await item(ctx, id)];')}`,
+  "by another name of what it is put in": `const all: any = { n: 0 };\n${q('const o: any = {}; const p = o; p.a = all; o.a.n++; return [all.n, await item(ctx, id)];')}`,
+  "by what holds what it is put in": `const all: any = { n: 0 };\n${q('const o: any = {}; const l = [o]; l[0].a = all; o.a.n++; return [all.n, await item(ctx, id)];')}`,
+  "by a setter": `const all: any = { n: 0 };\n${q('const o: any = { set a(v: any) { v.n++; } }; o.a = all; return [all.n, await item(ctx, id)];')}`,
+  "by Object.assign to what has another name": `const all: any = { n: 0 };\n${q('const o: any = {}; const p = o; Object.assign(p, { a: all }); o.a.n++; return [all.n, await item(ctx, id)];')}`,
+  "in Object.entries of what holds it": `const all: any = { n: 0 };\n${q('Object.entries({ a: all }).forEach(([, x]) => x.n++); return [all.n, await item(ctx, id)];')}`,
+  "in Array.of what holds it": `const all: any = { n: 0 };\n${q('Array.of({ a: all }).forEach((x) => x.a.n++); return [all.n, await item(ctx, id)];')}`,
+  "by a method that another replaced": `const all = { n: 0, go() {} };\nall.go = function (this: any) { this.n++; };\n${q('all.go(); return [all.n, await item(ctx, id)];')}`,
+  "by a method that is put there by another name": `const all: any = { n: 0, go() {} };\nconst same = all;\nsame.go = function () { this.n++; };\n${q('all.go(); return [all.n, await item(ctx, id)];')}`,
+  "by a function in a list, whose `this` is the list": `const all: any[] = [];\nall.push(function () { this.n = (this.n ?? 0) + 1; });\n${q('all[0](); return [all.n, await item(ctx, id)];')}`,
   "a value of the arguments": `let last = "";\n${q('const was = last; last = id; return [was, await item(ctx, id)];')}`,
 };
 const LEFT: Record<string, string> = {
@@ -194,6 +216,10 @@ const LEFT: Record<string, string> = {
   "what a record is filled with, by reduce": `const KINDS: Array<{ kind: string; tags: string[] }> = [{ kind: "a", tags: [] }];\n${q('const d = await item(ctx, id); const mine = KINDS.reduce((all, k) => { all[k.kind] = d!.n; return all; }, {} as Record<string, number>); mine.b = d!.n; return mine;')}`,
   "a map made of a list": `const KINDS: Array<{ kind: string; tags: string[] }> = [{ kind: "a", tags: [] }];\n${q('const d = await item(ctx, id); const mine = new Map(KINDS.map((k) => [k.kind, k])); mine.set(id, { kind: d!.name, tags: [] }); mine.delete("a"); return [...mine.keys()];')}`,
   "a method that reads by `this`": `const box = { names: ["a", "b"], has(k: string) { return this.names.includes(k); } };\n${q('const d = await item(ctx, id); return box.has(d!.name);')}`,
+  "a list of functions that is filled as the module loads": `const checks: any[] = [];\nchecks.push((k: string) => k !== "z");\n${q('const d = await item(ctx, id); return [checks[0](d!.name), d!.n];')}`,
+  "a record of functions that is filled as the module loads": `const checks: Record<string, any> = {};\nchecks.name = (k: string) => k !== "z";\n${q('const d = await item(ctx, id); return [checks["name"](d!.name), d!.n];')}`,
+  "an object with a function, given back by the function that takes it": `const tool = (x: any) => x;\nconst one: any = tool({ run: (k: string) => k + "!" });\n${q('const d = await item(ctx, id); return one.run(d!.name);')}`,
+  "put in what the call makes": `const KINDS = ["a", "b"];\n${q('const d = await item(ctx, id); const mine: { kinds?: string[]; n: number } = { n: 0 }; mine.kinds = KINDS; mine.n = d!.n; return [mine.kinds.length, mine.n];')}`,
   "a client of a component, given an action's ctx": `import { Index } from "some-index";\nconst index = new Index();\nexport const g = action({ args: {}, handler: async (ctx, { id }: any) => { await index.add(ctx, { id }); } });\n${q("const all = index.of(id); return [all, await item(ctx, id)];")}`,
 };
 
@@ -214,6 +240,12 @@ const FILES: Record<string, Record<string, string>> = {
 
 const fileOf = (kind: string, i: number) => `${kind}${i}.ts`;
 const ITEM = /`.+` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's\. `[^]+` \([\w./]+:\d+\) is the first use that is not known to leave it as it is\./;
+/** A package, or the app, that adds a method to the language's own. */
+const ADDED: Record<string, string> = {
+  "globals.d.ts": "declare namespace WebAssembly { interface Module { more: 1 } }\ninterface Array<T> { second(): T; put(x: T): void }\n",
+  "read.ts": `${HEAD}const NAMES = ["a", "b"];\nconst bytes = new Uint8Array(3);\n${q("const d = await item(ctx, id); void WebAssembly.instantiate(bytes, { a: { b: (n: number) => n } }); return NAMES.map((n) => n + d!.name);")}`,
+  "own.ts": `${HEAD}const NAMES = ["a", "b"];\n${q("const d = await item(ctx, id); NAMES.put(d!.name); return NAMES.length;")}`,
+};
 const STAYS = /query f stays async because .*which outlives a call, and `.*` \(.*\) may change it: one isolate serves several shards, so one tenant's rows could answer another's call/;
 let r: MigrateResult;
 beforeAll(() => {
@@ -263,6 +295,12 @@ describe("a value that outlives the call", () => {
     expect(ofState(all)[0]!.message).toContain("`ok` outlives a call");
     expect(ofState(all)[0]!.message).toContain("`ok.add(k)` (a.ts:5) is the first use");
     expect(all.findings.find((x) => x.message.includes("query f stays async"))!.message).toContain("uses `ok` (a.ts:4), which outlives a call, and `ok.add(k)` (a.ts:5) may change it");
+  });
+
+  it("a method that was added to the language's own is not one of it; the rest are", () => {
+    const all = migrateFiles(ADDED);
+    expect(ofState(all).map((x) => [x.file, x.message.slice(0, 7)])).toEqual([["own.ts", "`NAMES`"]]);
+    expect(all.outputs["read.ts"]).toContain("export const f = query({ args: {}, handler: (ctx");
   });
 
   it("what only an action has: the item, and the queries convert", () => {

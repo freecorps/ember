@@ -807,7 +807,7 @@ export class Caches {
         continue;
       }
       this.states.push(s);
-      this.keep([...s.refs, ...(ts.isExpression(s.use) ? [s.use] : [])], { k: "promise", why: `\`${s.name}\` (${where}), which outlives a call, and ${use} may change it: ${MODULE_WHY}`, root });
+      this.keep([...s.refs, ...(s.whole ?? []), s.use], { k: "promise", why: `\`${s.name}\` (${where}), which outlives a call, and ${use} may change it: ${MODULE_WHY}`, root });
     }
   }
   private readonly once = new Map<FnNode, boolean>();
@@ -835,7 +835,7 @@ export class Caches {
    * What touches `refs` stays as it was, for the reason of `klass`: each function around one, up to one that is async, and
    * what uses a function, or an instance of a class, that is not.
    */
-  private keep(refs: readonly ts.Expression[], klass: Klass): void {
+  private keep(refs: readonly ts.Node[], klass: Klass): void {
     const a = this.a;
     const done = new Set<ts.Node>();
     const uses = (d: ts.Node): void => {
