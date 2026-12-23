@@ -88,9 +88,9 @@ describe("union table: schema and manifest", () => {
     expect(merged.fields.e).toEqual({ shape: { kind: "string" }, optional: false });
   });
 
-  test("refused: one field with two types, a non-object member, an optional union, .e2ee()", () => {
-    expect(() => defineSchema({ tables: { t: defineTable(v.union(v.object({ a: v.string() }), v.object({ a: v.number() }))) } })).toThrow(
-      /Table t: field a has one type in variant 0 and another in variant 1/,
+  test("refused: a file where another variant has text, a non-object member, an optional union, .e2ee()", () => {
+    expect(() => defineSchema({ tables: { t: defineTable(v.union(v.object({ a: v.string() }), v.object({ a: v.file() }))) } })).toThrow(
+      /Table t: a is a v\.file\(\) in variant 1 and text in variant 0/,
     );
     expect(() => defineTable(v.union(v.object({ a: v.string() }), v.string()) as any)).toThrow(/members must be v.object\(\) \(got string\)/);
     expect(() => defineTable(v.optional(v.union(click, view)) as any)).toThrow(/a union table is required/);
@@ -243,7 +243,7 @@ describe("union table: migrations", () => {
 });
 
 describe("union table: what the planner checks in place, and what it does not", () => {
-  // Every type change of a union table's field other than a literal set narrowing is planned as on an object table:
+  // Every type change of a union table's field other than a widening or a narrowing is planned as on an object table:
   // refused while the table has data (the row check validates shapes, it is not a type migration).
   const users = defineTable({ name: v.string() });
   const posts = defineTable({ title: v.string() });
@@ -271,7 +271,6 @@ describe("union table: what the planner checks in place, and what it does not", 
     ["a string becoming an id", v.string(), v.id("users"), () => "hello"],
     ["an id of another table", v.id("users"), v.id("posts"), ({ user }) => user],
     ["a string becoming a file", v.string(), v.file(), () => "hello"],
-    ["a union of ids narrowed", v.union(v.id("users"), v.id("posts")), v.id("users"), ({ post }) => post],
     ["an id inside a _json field", v.optional(v.array(v.id("users"))), v.optional(v.array(v.id("posts"))), ({ user }) => [user]],
   ];
   for (const [name, from, to, ref] of cases) {
@@ -284,6 +283,14 @@ describe("union table: what the planner checks in place, and what it does not", 
       expect(union.slice(object.length)).toMatch(/^(\n {2}events: the table's variants change but 1 document\(s\) match none of the new ones .*)?$/);
     });
   }
+
+  test("a union of ids narrowed: refused on an object table, by the documents on a union table", () => {
+    const [from, to] = [v.union(v.id("users"), v.id("posts")), v.id("users")];
+    expect(run(false, from, to, ({ user }) => user)).toMatch(/field ref changes type; the table has data/);
+    // A removed variant narrows its fields the same way: the row check decides, ids resolved to their table.
+    expect(run(true, from, to, ({ user }) => user)).toBe("ok");
+    expect(run(true, from, to, ({ post }) => post)).toMatch(/^MigrationRefused: .*1 document\(s\) match none of the new ones/s);
+  });
 
   test("a variant added without a nullable field the others require: refused with the variant hint, applied once it declares it", () => {
     const deletedAt = v.nullable(v.number());

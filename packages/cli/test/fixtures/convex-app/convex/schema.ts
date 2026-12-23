@@ -27,5 +27,15 @@ export default defineSchema({
   })
     .index("by_team", ["teamId"])
     .searchIndex("search_body", { searchField: "body", filterFields: ["teamId"] }),
+  // One field name, another type in each variant, and an index on it.
+  events: defineTable(
+    v.union(
+      v.object({ kind: v.literal("comment"), subject: v.id("notes"), value: v.string() }),
+      v.object({ kind: v.literal("score"), subject: v.id("teams"), value: v.number() }),
+      v.object({ kind: v.literal("count"), subject: v.id("teams"), value: v.bigint() }),
+    ),
+  )
+    .index("by_subject", ["subject"])
+    .index("by_value", ["value"]),
   audit: defineTable({ table: v.string(), op: v.string(), at: v.number() }),
 });

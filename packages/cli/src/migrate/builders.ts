@@ -22,7 +22,7 @@
 // - It is not made from itself.
 
 import ts from "typescript";
-import { isAsync, isFnNode, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { BUILDERS, CUSTOM_BUILDERS, QUERY_TERMINALS, type BuilderKind } from "./apis.ts";
 import { claimAdvice, identityUses, isIdentityCall, movesClaim, type IdentityUse } from "./identity.ts";
 
@@ -235,7 +235,7 @@ function readCustom(a: Analysis, e: ts.Expression, name?: ts.Expression): { ctx:
     return ts.isObjectLiteralExpression(skipOuter(arg)) ? readCustom(a, arg, name) : { why: HOW.named };
   }
   if (!ts.isObjectLiteralExpression(x)) return { why: HOW.named };
-  const prop = (key: string) => x.properties.find((p) => p.name && ts.isIdentifier(p.name) && p.name.text === key);
+  const prop = (key: string) => x.properties.find((p) => !!p.name && keyOf(p.name) === key);
   const [input, args] = [prop("input"), prop("args")];
   if (!input || !(ts.isPropertyAssignment(input) || ts.isShorthandPropertyAssignment(input) || ts.isMethodDeclaration(input)) || x.properties.length !== (args ? 2 : 1)) return { why: HOW.named };
   const value = args && (ts.isPropertyAssignment(args) ? args.initializer : ts.isShorthandPropertyAssignment(args) ? args.name : undefined);

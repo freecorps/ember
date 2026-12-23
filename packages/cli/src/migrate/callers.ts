@@ -48,6 +48,7 @@ export class Callers {
     this.references = a.references;
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(a.program, sf));
     for (const sf of app) this.register(sf, guarded);
+    for (const [fn, call] of a.auth?.triggerCalls ?? []) this.registered.set(fn, new Set([call]));
     // (What an `input` returns as `onSuccess` runs where it does.)
     const isHook = (fn: FnNode, at: ts.Node, path: readonly unknown[]) => path.length === 1 && path[0] === "onSuccess" && this.inputs.has(fn) && this.registers(at, fn);
     this.records = new Records(a, this.references, (call, i, path) => this.runs(call, i, path), isHook);

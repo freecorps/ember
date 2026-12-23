@@ -1,6 +1,8 @@
 import { EmberError } from "@freecorps/ember-server";
 import type { SqlRawResult } from "@freecorps/ember-server";
 import type { SqlDriver, SqlExecResult, SqlValue } from "./engine-types.ts";
+import { CUT_TEST_FLAG, cutBegin, cutCheck, CutSignal, isCut } from "./cut-test.ts";
+import { TurnGuard } from "./turn-guard.ts";
 
 function isThenable(v: unknown): v is PromiseLike<unknown> {
   return (typeof v === "object" || typeof v === "function") && v !== null && typeof (v as { then?: unknown }).then === "function";
@@ -45,12 +47,16 @@ function isSingleSelect(sql: string): boolean {
   return semi < 0 || sql.slice(semi + 1).trim() === "";
 }
 
+/** Reads only: a single `SELECT`, or a `WITH` whose text names no write (a doubt counts as a write). */
+const isRead = (sql: string): boolean => isSingleSelect(sql) || (/^\s*WITH\b/i.test(sql) && !/\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql));
+
 /**
  * SqlDriver over `ctx.storage.sql` + `transactionSync`.
  * - BLOBs come back from DO SQLite as ArrayBuffer; they are normalized to Uint8Array.
  * - Nested `transaction` calls are savepoints (DO nests transactionSync natively).
  * - A callback that returns a Promise is rejected and its writes rolled back:
  *   transactionSync would otherwise commit before the async work runs.
+ * - A transaction that writes is guarded (turn-guard.ts): opened before its first write, closed as its last statement.
  */
 export class DoSqlDriver implements SqlDriver {
   depth = 0;
@@ -64,7 +70,7 @@ export class DoSqlDriver implements SqlDriver {
   readonly counters: SqlCounters = newSqlCounters();
 
   /**
-   * Set while the shard must not write (`RuntimeSchemaTooNew`: its runtime tables belong to a newer runtime): any
+   * Set while the shard must not write (its runtime tables belong to a newer runtime, or a transaction was saved halfway): any
    * statement but a single `SELECT` throws this error instead of running. Null (always, outside that state) costs one
    * comparison per statement.
    */
@@ -72,6 +78,14 @@ export class DoSqlDriver implements SqlDriver {
 
   /** Called after a `transaction()` (or savepoint) rolled back, before its error propagates: in-memory copies are stale. */
   onRollback: (() => void) | null = null;
+
+  /** Against a transaction saved halfway (turn-guard.ts). */
+  readonly guard = new TurnGuard((sql) => {
+    if (CUT_TEST_FLAG) cutCheck(this.storage, true, this.depth);
+    this.count(sql, this.storage.sql.exec(sql), this.guardRows);
+  });
+  /** The rows the guard read and wrote. Apart from `rowsRead` / `rowsWritten`, which functions are measured by; billed all the same. */
+  readonly guardRows = { rowsRead: 0, rowsWritten: 0 };
 
   constructor(private readonly storage: DurableObjectStorage) {}
 
@@ -123,15 +137,17 @@ export class DoSqlDriver implements SqlDriver {
         throw new TypeError(`SqlDriver: unsupported bind value of type ${t}; convert it in the engine`);
       }
     }
+    if (CUT_TEST_FLAG) cutCheck(this.storage, !isRead(sql), this.depth);
+    if (this.depth > 0 && !this.guard.isOpen && !isRead(sql)) this.guard.beforeWrite(this.depth);
     return this.storage.sql.exec(sql, ...(params as (string | number | null | ArrayBuffer | ArrayBufferView)[]));
   }
 
   /** Read after the rows were: the cursor's counters are final once it is consumed. */
-  private count(sql: string, cursor: SqlStorageCursor<Record<string, SqlStorageValue>>): { r: number; w: number } {
+  private count(sql: string, cursor: SqlStorageCursor<Record<string, SqlStorageValue>>, total: { rowsRead: number; rowsWritten: number } = this): { r: number; w: number } {
     const r = cursor.rowsRead;
     const w = cursor.rowsWritten;
-    this.rowsRead += r;
-    this.rowsWritten += w;
+    total.rowsRead += r;
+    total.rowsWritten += w;
     const c = this.counters[statementKind(sql)];
     c[0]++;
     c[1] += r;
@@ -141,8 +157,10 @@ export class DoSqlDriver implements SqlDriver {
 
   transaction<T>(fn: () => T): T {
     this.counters.transactions++;
+    if (CUT_TEST_FLAG && this.depth === 0) cutBegin(this.storage);
+    let cut: CutSignal | null = null;
     try {
-      return this.storage.transactionSync(() => {
+      const out = this.storage.transactionSync(() => {
         this.depth++;
         try {
           const r = fn();
@@ -151,12 +169,22 @@ export class DoSqlDriver implements SqlDriver {
             Promise.resolve(r).catch(() => {});
             throw new TypeError("SqlDriver.transaction: callback returned a Promise; mutations must be synchronous");
           }
+          if (this.depth === 1) this.guard.beforeCommit();
           return r;
+        } catch (e) {
+          // A killed isolate rolls nothing back: the transaction ends as if it had succeeded.
+          if (CUT_TEST_FLAG && isCut(this.storage)) return (cut = new CutSignal("test: the isolate was killed")) as never;
+          throw e;
         } finally {
           this.depth--;
         }
       });
+      if (CUT_TEST_FLAG && cut) throw cut;
+      if (this.depth === 0) this.guard.committed();
+      else this.guard.released(this.depth + 1);
+      return out;
     } catch (e) {
+      this.guard.rolledBack(this.depth + 1);
       this.onRollback?.();
       throw e;
     }

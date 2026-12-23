@@ -99,6 +99,8 @@ export type ErrorCode =
   | "MigrationRefused"
   | "StorageFormatTooNew"
   | "RuntimeSchemaTooNew"
+  | "PartialWrite"
+  | "TransactionGuardOff"
   | "IndexNotReady"
   | "FunctionNotFound"
   | "InvalidFunction"

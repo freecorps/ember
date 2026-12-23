@@ -13,10 +13,10 @@
     "codegen": "failed"
   },
   "better-auth-react": {
-    "manual": 12,
-    "roots": 12,
-    "tsc": null,
-    "codegen": "failed"
+    "manual": 6,
+    "roots": 6,
+    "tsc": 2,
+    "codegen": "ok"
   },
   "chef": {
     "manual": 13,
