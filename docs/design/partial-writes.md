@@ -515,6 +515,9 @@ request, 78 ms with an alarm in the same flush (R20). **(b) A marker only after 
 | A marker, or a job on the list of suspects | Rows that were synced before the kill survive it | R20, CPU and memory |
 | `alarmInfo.retryCount > 0` | The platform retries a kill that left no alarm | R20 (CPU), R25 (memory) |
 | The first due job is more than 5 s late | Nothing | The job's own row |
+| The job's last attempt was a kill, or a job of this turn ran after a sign | Nothing | The job's own row; the turn itself |
+
+One predicate decides (`careful` in `alarm`), for mutation and action jobs.
 
 **The third sign is why no kill escapes for ever.** A kill leaves the job's row as it was: `pending`, with the same `run_at`. So the job only gets
 later, and past 5 s every turn that reaches it writes the marker first. The other signs only make it sooner. They are not enough alone: a commit
@@ -522,8 +525,10 @@ between two tries, or an action job in the same turn, sets the alarm again, and 
 from `run_at` or from the last write of the row, whichever is later: `runAt` may name a time long past.
 
 **The marker** is one row in `_ember_rt_meta` (`jobs_inflight`: the jobs a turn is about to run, and the suspects), then `await sync()`, before each
-group. The transaction that commits the group removes it. One more `sync()` follows the last group, so a kill in a later task cannot bring
-the marker back. After each `sync()` the jobs are read again, since a request may have cancelled one. No alarm is written: R20's `cpu-none`
+group. The transaction that commits the group removes it. **Once one job of a turn ran under a marker, every later one gets its own trace
+too:** a kill in unmarked work would undo the outcome and leave the marker, and the finished job would be charged. For the same reason one
+more `sync()` follows the last group, and one the last suspect, before the turn's other tasks. After each `sync()` the jobs are read again,
+since a request may have cancelled one. No alarm is written: R20's `cpu-none`
 synced a row, set no alarm, was killed, and was retried 6 times.
 
 ### 11.2 Finding the guilty job
@@ -535,7 +540,9 @@ synced a row, set no alarm, was killed, and was retried 6 times.
 3. **Suspects run alone,** each with its own marker. Halving is not used: it needs up to 6 more kills, each of which restarts the shard, while
    50 markers cost 50 short waits, once.
 4. **The marker named one job:** `attempts + 1`, the usual backoff, or `failed` at the maximum. The job stays a suspect.
-5. A suspect leaves the list when it commits, throws, is cancelled or fails for good.
+5. A suspect leaves the list when it commits, throws or fails for good. A turn that reads the list first drops what is no longer pending:
+   cancelled, collected, or run by an older runtime. SQLite gives the row number of a deleted last row to the next job, which would
+   otherwise be skipped for ever as that suspect.
 
 **Whose limit was it?** The CPU limit is counted over the whole alarm turn, and memory adds up over it. A suspect that runs last pays for all
 that ran before it: 50 innocent jobs of 1 s each kill a 30 s turn, and so would 30 of them run one after the other. So:
@@ -562,15 +569,25 @@ platform's 6 s before each retry it takes about 1 minute, plus the time each try
 
 **An innocent job** of the group was rolled back with it, so it left nothing. It then runs alone, once, with its attempts unchanged.
 
-**Action jobs that run in the shard** had the same fault: a row still `running` after 5 minutes was given back uncounted, for ever. That
-row is already a durable marker, so giving it back now counts an attempt, unless this same instance is still running it. The first loss is
-never the last here either. No extra cost.
+**Action jobs that run in the shard** had the same fault: a row still `running` after 5 minutes was given back uncounted, for ever. Giving it
+back now counts an attempt, unless this same instance is still running it. The first loss is never the last here either.
+
+- **That row is a durable marker only after the action's first I/O,** which waits for it. An action that kills before that takes the row and
+  the alarm with it. So after a sign (11.1) the turn makes both durable with `sync()` before the action runs, and reads the row again. A healthy
+  shard waits for nothing, at the price of one more kill: 1 without a trace, then `maxAttempts`.
+- **Each counted kill leaves an alarm of its own** (R20: an alarm that was synced survives the kill), so the platform's tries do not run out.
+  Several such actions due together kill the shard one after the other, twice each at most, before the rest of the turn's work gets its turn.
+- **An action that ended is committed before anything else runs** (one turn of the event loop, no write and no `sync()`). Undone by a later kill,
+  its `running` row would come back and be charged.
 
 ### 11.3 The rest of the turn
 
 Suspects go last in a normal turn, so other jobs, due indexes, maintenance and file GC run first, and the suspect's `sync()` makes their work
 durable before it starts. If a retry finds suspects and no marker, something else killed the last turn, and one suspect goes first that time: a
 task that always dies must not hold them back.
+
+**Due rows** had the fault of 11.1 too: a task that died right after a due batch brought its marker back, and the rows were charged. The due turn
+now ends with one turn of the event loop, so its batches are committed first.
 
 ### 11.4 After the platform dropped the alarm
 
@@ -596,6 +613,7 @@ fails a job schedules.
 | Healthy | 0 more | 0; the first alarm turn of an instance reads 1 row more |
 | After a sign, per group of up to 50 | 2 | 1 `sync()`, about 15 ms (from a request; not measured in an alarm), and one more at the end |
 | A suspect, per try | 2 | the same |
+| After a sign, an action that runs in the shard | 0 more | 1 `sync()` |
 
 A backlog more than 5 s late pays the second line: at most 10 groups a turn, so about 20 rows and 0.2 s per 500 jobs. No change of `RUNTIME_SCHEMA`: an older runtime ignores the row.
 
@@ -605,13 +623,15 @@ A backlog more than 5 s late pays the second line: at most 10 groups a turn, so 
 
 `packages/runtime/test/killed-jobs.test.ts` kills the isolate for real, on the platform's own alarms: a job that always kills, alone, first and last
 of 60, two in one group, 8 in a row; next to a due row that always kills; an alarm set again between tries; 50 jobs that only together pass the limit;
-`maxAttempts: 1`; a late backlog with no kill; a task that dies in the same turn; lost action jobs; a cron. The sweep of §8 has five more turns: a group under its marker, the record of a kill (several jobs, and one job's last), a suspect in
-its own turn, a lost action job.
+`maxAttempts: 1`; a late backlog with no kill; a task that dies in the same turn; a cron. An action that kills before its first I/O, also after its
+queue lease ran out; next to a late job, and after an action that ended. A suspect that is gone, its row number taken by a new job. Due rows before
+a task that dies. The sweep of §8 has seven more turns: a group under its marker, the record of a kill (several jobs, and one job's last), a
+suspect in its own turn, a suspect that is gone, a lost action job, an action after a sign.
 
 **R26, once, after the review and before the merge.** Not measured yet: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an
-alarm, that an alarm turn has a CPU limit of its own, and the whole case. The plan and the rules are in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md). One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 25 minutes, under 20,000 rows written, no new kind of paid resource.
+alarm, that an alarm turn has a CPU limit of its own, and the whole case. The plan and the rules are in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md). One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 40 minutes, under 20,000 rows written (the run stops there), no new kind of paid resource.
 
-- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind the group and 5 due rows; 1 shard with 8 killers in one group;
+- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind the group and 5 due rows; 1 shard with 8 killers in one group; 1 with an action that kills before its first I/O, 20 jobs behind it;
   1 shard with 50 jobs that are each well under the limit and together over it; 100 turns under a marker without a kill, timed.
-- **Passes if** every killer ends `failed` with `JobKilled` after 5 counted attempts and at most 7 kills (the shard with 8: at most 42); every other job runs exactly
+- **Passes if** every killer ends `failed` with `JobKilled` after 5 counted attempts and at most 7 kills (the shard with 8: at most 42; the action: 2 attempts, 3 kills); every other job runs exactly
   once and none of the killers' neighbours is charged; the 50 all succeed and none fails; the due rows are delivered; no shard is left with work and no alarm. The `sync()` time is reported, with no limit.

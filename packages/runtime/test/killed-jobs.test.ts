@@ -34,10 +34,17 @@ const functions = {
     }),
     putDue: mutation({ args: { bad: v.boolean() }, handler: (ctx, a) => db(ctx).insert("due", { at: Date.now() + 1_000, bad: a.bad }) }),
     act: action({ args: {}, handler: async () => null }),
+    /** Killed before its first I/O, always. */
+    actDie: action({ args, handler: async () => null }),
+    /** Waits, so its `running` row is durable by itself. */
+    actWaits: action({ args, handler: async () => void (await sleep(50)) }),
+    /** Its row goes when it ends. */
+    gone: internalMutation({ args, retainMs: 0, handler: (ctx, a) => ran(ctx, a) }),
     due: internalMutation({ args: dueArgs("due"), handler: (ctx, a) => ([...a.ids] as string[]).forEach((id) => db(ctx).patch(id, { at: null })) as never }),
   },
 };
-const { crons: _c, triggers: _t, ...base } = config;
+// No `dispatchAction`: the action jobs run in the shard.
+const { crons: _c, triggers: _t, dispatchAction: _d, ...base } = config;
 const app = {
   ...base,
   app: defineApp({}),
@@ -66,9 +73,15 @@ const spent = new Map<string, number>();
 const taskDies = new Map<string, (kind: JobTurn) => boolean>();
 const duringSync = new Map<string, () => Promise<void> | void>();
 const badDue = new Set<string>();
+/** How often a due row was delivered, by a turn that may have been killed later. */
+const delivered = new Map<string, number>();
+const maintDies = new Set<string>();
 /** Shards whose alarm is never told that it is a retry: something set it again after each kill. */
 const noRetries = new Set<string>();
 
+type Inner = { shardName?: string; ctx: DurableObjectState; maintenance(): Promise<void>; runningHere: Set<number>; gcJobs(now: number): void };
+const P = Shard.prototype as unknown as Inner;
+const realMaintenance = P.maintenance;
 const realAlarm = Shard.prototype.alarm;
 beforeAll(() => {
   Shard.prototype.alarm = async function (this: Shard, info?: AlarmInvocationInfo) {
@@ -86,7 +99,7 @@ beforeAll(() => {
   jobKillTest.kill = (fn, json) => {
     const { s, n } = JSON.parse(json) as Args;
     calls.set(s, [...(calls.get(s) ?? []), n]);
-    if (fn === "t:die") return true;
+    if (fn === "t:die" || fn === "t:actDie") return true;
     if (fn === "t:costly") return spent.set(s, (spent.get(s) ?? 0) + 1).get(s)! > 30;
     if (fn !== "t:unlucky" || !killsLeft.get(s)) return false;
     killsLeft.set(s, killsLeft.get(s)! - 1);
@@ -97,10 +110,18 @@ beforeAll(() => {
     markers.set(shard, (markers.get(shard) ?? 0) + 1);
     return duringSync.get(shard)?.();
   };
-  dueTest.kill = (_b, ids) => ids.some((id) => badDue.has(id));
+  dueTest.kill = (_b, ids) => {
+    for (const row of ids) delivered.set(row, (delivered.get(row) ?? 0) + 1);
+    return ids.some((row) => badDue.has(row));
+  };
+  P.maintenance = async function (this: Inner) {
+    if (maintDies.delete(this.shardName ?? "")) this.ctx.abort("test: the isolate died in the maintenance");
+    return realMaintenance.call(this);
+  };
 });
 afterAll(() => {
   Shard.prototype.alarm = realAlarm;
+  P.maintenance = realMaintenance;
   for (const k of Object.keys(jobKillTest)) delete jobKillTest[k as keyof typeof jobKillTest];
   delete dueTest.kill;
   setEmberConfig(config);
@@ -132,11 +153,12 @@ const ranRows = (s: DurableObjectState): number[] => s.storage.sql.exec("SELECT 
 
 const id = (n: number) => `j${n}`;
 /** Schedules, all due together at one moment: `[function, job number]`, in order. */
-async function schedule(shard: string, jobs: Array<[fn: string, n: number, more?: Record<string, unknown>]>): Promise<void> {
+async function schedule(shard: string, jobs: Array<[fn: string, n: number, more?: Record<string, unknown>]>, before?: (s: DurableObjectState) => void): Promise<void> {
   await inside(shard, async (i, s) => {
     (i as unknown as { setMeta(k: string, v: string): void }).setMeta("catalog_registered", String(Date.now()));
     for (const [fn, n, more] of jobs) await i.enqueueJob(shard, { fn: `t:${fn}`, args: { s: shard, n }, runAt: Date.now() + 3_600_000, jobId: id(n), ...more } as never);
     s.storage.sql.exec("UPDATE _jobs SET run_at = ?", Date.now());
+    before?.(s);
     await s.storage.setAlarm(Date.now());
   });
 }
@@ -480,5 +502,116 @@ describe.concurrent("an action job that ran in the shard and was lost with it", 
       return st.storage.sql.exec("SELECT state, attempts, last_error FROM _jobs").one();
     });
     expect(r).toMatchObject({ state: "pending", attempts: 0, last_error: null });
+  });
+});
+
+/** Brings the action jobs a dead instance left `running` back now, instead of 5 minutes after they started. */
+const giveBack = (shard: string) =>
+  inside(shard, async (i, st) => {
+    if ((i as unknown as Inner).runningHere.size) return;
+    if (st.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE state = 'running' AND run_at > 1 RETURNING id").toArray().length) await st.storage.setAlarm(Date.now());
+  }).catch(() => undefined);
+const untilGivenBack = async (shard: string, what: string, f: (x: Seen) => boolean) => {
+  const timer = setInterval(() => void giveBack(shard), 300);
+  try {
+    return await until(shard, what, f, 30_000);
+  } finally {
+    clearInterval(timer);
+  }
+};
+const late = (st: DurableObjectState, n: number) => st.storage.sql.exec("UPDATE _jobs SET run_at = ?, updated_at = ? WHERE job_id = ?", Date.now() - 60_000, Date.now() - 60_000, id(n));
+
+describe.concurrent("an action that kills the shard before its first I/O", { timeout: 90_000 }, () => {
+  for (const lease of [false, true])
+    it(`${lease ? "after its queue lease ran out" : "run in the shard"}: every loss but the first is counted, it fails, and the job behind it runs once`, async () => {
+      const s = `kill:act-die-${lease}`;
+      await schedule(s, [["actDie", 1, { kind: "action", maxAttempts: 3 }], ["fine", 2]], (st) => void (lease && st.storage.sql.exec("UPDATE _jobs SET state = 'dispatched' WHERE job_id = ?", id(1))));
+      const x = await untilGivenBack(s, "all over", over);
+      expect(x.jobs[id(1)]).toMatchObject({ state: "failed", attempts: 3, last_error: KILLED });
+      once(x, [2]);
+      // One with no sign, then each one counted.
+      expect(timesCalled(s, 1)).toBe(4);
+      expect(kills(s)).toBe(4);
+      expect(worst(s)).toBeLessThanOrEqual(2);
+    });
+
+  it("a late job that ran before it in the turn is not charged, nor run again", async () => {
+    const s = "kill:act-after-late";
+    await schedule(s, [["fine", 1], ["actDie", 2, { kind: "action", maxAttempts: 2 }]], (st) => void late(st, 1));
+    const x = await untilGivenBack(s, "all over", over);
+    once(x, [1]);
+    expect(timesCalled(s, 1)).toBe(1);
+    expect(x.jobs[id(2)]).toMatchObject({ state: "failed", attempts: 2, last_error: KILLED });
+    expect(kinds(s)).not.toContain("record");
+  });
+
+  for (const isLate of [false, true])
+    it(`an action that ended before a ${isLate ? "late" : "healthy"} turn's killer is not counted as lost, nor run again`, async () => {
+      const s = `kill:act-before-${isLate}`;
+      await schedule(s, [["actWaits", 1, { kind: "action", maxAttempts: 2 }], ["die", 2, { maxAttempts: 2 }]], (st) => void (isLate && late(st, 1)));
+      const x = await untilGivenBack(s, "all over", over);
+      expect(x.jobs[id(1)]).toMatchObject({ state: "success", attempts: 1, last_error: null });
+      expect(timesCalled(s, 1)).toBe(1);
+      expect(x.jobs[id(2)]).toMatchObject({ state: "failed", attempts: 2, last_error: KILLED });
+    });
+});
+
+it("due rows delivered before a task that dies are not charged, nor delivered again", { timeout: 60_000 }, async () => {
+  const s = "kill:due-task";
+  await schedule(s, []);
+  const row = await inside(s, async (i) => ((await i.mutation(s, "t:putDue", { bad: false }, null, true)) as unknown as { value: string }).value);
+  await inside(s, (_i, st) => void st.storage.sql.exec("INSERT INTO _ember_rt_meta(k, v) VALUES ('next_maint', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v"));
+  maintDies.add(s);
+  await until(s, "the turn after the dead one", () => delivered.has(row) && !maintDies.has(s) && turnsOf(s).at(-1)?.ended === true);
+  expect(delivered.get(row)).toBe(1);
+  expect((await look(s)).due).toEqual([]);
+});
+
+describe.concurrent("a suspect that is gone", { timeout: 60_000 }, () => {
+  /** A suspect in its backoff, as a counted kill leaves it. Returns its row number. */
+  const suspect = async (s: string, i: Shard, st: DurableObjectState, fn: string): Promise<number> => {
+    await i.enqueueJob(s, { fn: `t:${fn}`, args: { s, n: 1 }, runAt: Date.now() + 3_600_000, jobId: id(1) } as never);
+    const row = Number(st.storage.sql.exec("UPDATE _jobs SET last_error = 'JobKilled: x', attempts = 1 RETURNING id").one().id);
+    (i as unknown as { setMeta(k: string, v: string): void }).setMeta("jobs_inflight", JSON.stringify({ suspects: [[row, id(1)]] }));
+    return row;
+  };
+  const GONE: Record<string, (s: string, i: Shard, st: DurableObjectState) => unknown> = {
+    "cancelled, its row deleted at once": (s, i) => i.cancelJob(s, id(1)),
+    "cancelled, its row collected later": async (s, i, st) => {
+      await i.cancelJob(s, id(1));
+      expect(st.storage.sql.exec("SELECT state FROM _jobs").one().state).toBe("canceled");
+      st.storage.sql.exec("UPDATE _jobs SET run_at = 1");
+      (i as unknown as Inner).gcJobs(Date.now());
+    },
+    "run by an older runtime, which leaves the list as it is": (_s, _i, st) => st.storage.sql.exec("DELETE FROM _jobs WHERE job_id = ?", id(1)),
+  };
+  for (const [at, [how, go]] of Object.entries(GONE).entries()) {
+    it(`${how}: a new job with its row number runs at once`, async () => {
+      const s = `kill:gone-${at}`;
+      await schedule(s, []);
+      await inside(s, async (i, st) => {
+        const row = await suspect(s, i, st, how.includes("at once") ? "gone" : "fine");
+        await go(s, i, st);
+        await i.enqueueJob(s, { fn: "t:fine", args: { s, n: 2 }, runAt: Date.now() + 3_600_000, jobId: id(2) } as never);
+        expect(Number(st.storage.sql.exec("SELECT id FROM _jobs").one().id)).toBe(row);
+        st.storage.sql.exec("UPDATE _jobs SET run_at = ?", Date.now());
+        await st.storage.setAlarm(Date.now());
+      });
+      once(await until(s, "the new job", over, 10_000), [2]);
+      expect(turnsOf(s).length).toBeLessThan(5);
+    });
+  }
+  it("jobs on time after it pay no marker", async () => {
+    const s = "kill:gone-free";
+    await schedule(s, []);
+    await inside(s, async (i, st) => {
+      await suspect(s, i, st, "fine");
+      await i.cancelJob(s, id(1));
+    });
+    await schedule(s, range(2, 62).map((n) => ["fine", n]));
+    const x = await until(s, "all over", (y) => range(2, 62).every((n) => y.jobs[id(n)]?.state === "success"));
+    once(x, range(2, 62));
+    expect(x.marker).toBeNull();
+    expect(markers.get(s)).toBeUndefined();
   });
 });

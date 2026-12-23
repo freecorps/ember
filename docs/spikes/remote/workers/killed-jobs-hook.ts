@@ -22,6 +22,12 @@ D.transaction = function (this: any, fn: () => unknown) {
   g.current = this;
   return transaction.call(this, fn);
 };
+/** Any statement tells whose turn it is: `nameOf` reads the shard's own storage just before `watch` and the rest use it. */
+const exec = D.exec;
+D.exec = function (this: any, ...a: unknown[]) {
+  g.current = this;
+  return exec.apply(this, a);
+};
 const armed = new WeakSet<object>();
 /** Whether an instance is between the start of an alarm turn and the alarm it sets at the end. */
 const turning = new WeakMap<object, boolean>();
@@ -34,6 +40,7 @@ const watch = (kills: any, shard: string) => {
     storage[m] = (...a: unknown[]) => {
       turning.set(kills, false);
       if (!dead()) say("arm", shard, { target: a[0] ?? null });
+      if (LOCAL && m === "setAlarm" && shard.startsWith("org:act")) a[0] = Math.min(Number(a[0]), Date.now() + 1_000);
       return real(...a);
     };
   }
@@ -53,6 +60,11 @@ K.read = function (this: any) {
   watch(this, shard);
   if (!turning.get(this)) {
     turning.set(this, true);
+    // The action's 2 attempts instead of 5: each is found lost 5 minutes after it began. Locally at once: no action runs as a turn begins.
+    if (shard.startsWith("org:act")) {
+      g.current.storage.sql.exec("UPDATE _jobs SET max_attempts = 2 WHERE kind = 'action' AND max_attempts <> 2");
+      if (LOCAL) g.current.storage.sql.exec("UPDATE _jobs SET run_at = 1 WHERE state = 'running'");
+    }
     say("turn", shard, { found: st?.run ? (st.run.alone ? "alone" : st.run.jobs.length) : null, suspects: st?.suspects.length ?? 0 });
   }
   return st ?? (shard.startsWith("org:timed") ? { suspects: [[0, "none"]] } : null);

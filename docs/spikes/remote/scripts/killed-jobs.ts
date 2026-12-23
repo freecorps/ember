@@ -3,6 +3,7 @@
 //
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/killed-jobs.ts local [shard]     # `ember dev`
 //   bun --conditions=@freecorps/ember-source run docs/spikes/remote/scripts/killed-jobs.ts remote    # FreeCorps account
+//   ... killed-jobs.ts selftest            # the rules and the end of a run, over made-up results: no build, no network
 //   ... killed-jobs.ts destroy <run id>    # the teardown alone (idempotent)
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -14,9 +15,14 @@ import { destroy } from "../../../../packages/cli/src/destroy.ts";
 import { dev, type DevSession } from "../../../../packages/cli/src/dev.ts";
 import { init } from "../../../../packages/cli/src/init.ts";
 import { streamLogs, type TailEvent } from "../../../../packages/cli/src/logs.ts";
+import { guarded, judge, selftest, type Check, type Result } from "./killed-jobs-rules.ts";
 
 const MODE = process.argv[2] ?? "";
-if (!["local", "remote", "destroy"].includes(MODE)) throw new Error("usage: killed-jobs.ts local|remote|destroy <run id>");
+if (!["local", "remote", "destroy", "selftest"].includes(MODE)) throw new Error("usage: killed-jobs.ts selftest|local|remote|destroy <run id>");
+if (MODE === "selftest") {
+  console.log(`selftest: ${await selftest()} cases judged as the plan says`);
+  process.exit(0);
+}
 const LOCAL = MODE === "local";
 /** Local: this shard alone, to check the harness. It writes no evidence. */
 const ONLY = LOCAL ? process.argv[3] : undefined;
@@ -35,7 +41,10 @@ const EVIDENCE = join(HERE, "../evidence");
 const FILE = `killed-jobs-r26${LOCAL ? "-local" : ""}`;
 const RUNTIME = join(HERE, "../../../../packages/runtime/src");
 const TOKEN = randomBytes(24).toString("base64url"); // memory only
-const MAX_MS = 45 * 60_000;
+/** What stops a run (the plan's caps): the time from the first shard on, the alarm turns of one shard, and all rows written as Cloudflare counts them. */
+const MAX_MS = 60 * 60_000;
+const MAX_TURNS = 500;
+const MAX_ROWS = 20_000;
 const began = Date.now();
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, Math.max(0, ms)));
 
@@ -57,13 +66,7 @@ const say = (...xs: unknown[]) => {
   log.push(line);
   console.log(line);
 };
-type Check = { q: string; rule: string; ok: boolean | null; got: unknown };
 const ev: Record<string, any> = { mode: MODE, run: RUN, startedAt: new Date().toISOString(), checks: [] as Check[], invalid: [] as string[] };
-/** A pass rule of the plan. `null`: not shown or not measured. Never retried. */
-const check = (q: string, rule: string, ok: boolean | null, got: unknown) => {
-  (ev.checks as Check[]).push({ q, rule, ok, got });
-  say(`${ok === null ? "NOT SHOWN" : ok ? "PASS" : "FAIL"} ${q}: ${rule}`, got);
-};
 const invalid = (why: string) => {
   (ev.invalid as string[]).push(why);
   say("INVALID:", why);
@@ -90,19 +93,20 @@ export default defineSchema({
 `;
 const APP = `import { v } from "@freecorps/ember-server";
 import { internal } from "./_generated/api";
-import { dueArgs, internalMutation, internalQuery } from "./_generated/server";
+import { dueArgs, internalAction, internalMutation, internalQuery } from "./_generated/server";
 import { burn, die, kept, started } from "./hook";
 
 const args = { s: v.string(), n: v.number() };
 export const cpu = internalMutation({ args, handler: (ctx, { s, n }) => { started(s, "cpu", n); ctx.db.insert("ran", { n }); die("cpu"); } });
 export const mem = internalMutation({ args, handler: (ctx, { s, n }) => { started(s, "mem", n); ctx.db.insert("ran", { n }); die("mem"); } });
+export const act = internalAction({ args, handler: async (_ctx, { s, n }) => { started(s, "act", n); die("cpu"); return null; } });
 export const good = internalMutation({ args, handler: (ctx, { s, n }) => { started(s, "good", n); ctx.db.insert("ran", { n }); } });
 export const costly = internalMutation({ args: { ...args, rounds: v.number() }, handler: (ctx, { s, n, rounds }) => { started(s, "costly", n); if (burn(rounds) !== 0.5) ctx.db.insert("ran", { n }); } });
 export const wake = internalMutation({ args: dueArgs("wakes"), handler: (ctx, { ids }) => { for (const id of ids) ctx.db.patch(id, { at: null, deliveries: ctx.db.get(id)!.deliveries + 1 }); } });
 export const load = internalMutation({ args: { s: v.string(), jobs: v.array(v.object({ fn: v.string(), n: v.number(), at: v.number() })), rounds: v.number(), wakes: v.number(), at: v.number() }, handler: (ctx, a) => {
   for (const { fn, n, at } of a.jobs) {
     if (fn === "costly") ctx.scheduler.runAt(at, internal.bench.costly, { s: a.s, n, rounds: a.rounds });
-    else ctx.scheduler.runAt(at, fn === "cpu" ? internal.bench.cpu : fn === "mem" ? internal.bench.mem : internal.bench.good, { s: a.s, n });
+    else ctx.scheduler.runAt(at, fn === "cpu" ? internal.bench.cpu : fn === "mem" ? internal.bench.mem : fn === "act" ? internal.bench.act : internal.bench.good, { s: a.s, n });
   }
   for (let i = 0; i < a.wakes; i++) ctx.db.insert("wakes", { at: a.at, deliveries: 0 });
 } });
@@ -150,7 +154,8 @@ type Line = { kind: "turn" | "try" | "arm"; shard: string; at: number; fn?: stri
 /** By its text: two tails listen, and a line counts once. */
 const lines = new Map<string, Line>();
 const lastHeard = new Map<string, number>();
-const outcomes: Record<string, number> = {};
+/** How each shard's alarm turns ended, as the tail tells it. */
+const outcomes = new Map<string, Record<string, number>>();
 function heard(ls: string[], outcome: string) {
   for (const l of ls) {
     const [, kind, rest] = /^r26 (turn|try|arm) (\{.*?\})/.exec(l) ?? [];
@@ -159,7 +164,9 @@ function heard(ls: string[], outcome: string) {
     const x = { kind, ...JSON.parse(rest!) } as Line;
     lines.set(l, x);
     lastHeard.set(x.shard, Date.now());
-    if (outcome) outcomes[outcome] = (outcomes[outcome] ?? 0) + (kind === "turn" ? 1 : 0);
+    if (!outcome || kind !== "turn") continue;
+    const of = outcomes.get(x.shard) ?? {};
+    outcomes.set(x.shard, { ...of, [outcome]: (of[outcome] ?? 0) + 1 });
   }
 }
 const of = (shard: string) => [...lines.values()].filter((l) => l.shard === shard).sort((a, b) => a.at - b.at);
@@ -176,24 +183,38 @@ const tail = () =>
 
 type Job = { fn: string; n: number; at: number };
 type Look = { kept: string[]; jobs: Array<{ fn: string; n: number; state: { kind: string; error?: string }; attempts: number }>; ran: number[]; wakes: Array<{ due: boolean; deliveries: number }> };
-type Result = { shard: string; quietMs?: number; overMs?: number; killers?: unknown[]; starts?: number; good?: number; goodWrong?: unknown[]; notSucceeded?: number; open?: number; woken?: number; due?: unknown; kills?: number; worst?: number; tries?: number[]; error?: string };
 const results: Record<string, Result> = (ev.shards = {});
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
-/** Runs one shard to its end without a request to it: only the tail says when it is quiet. */
-async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }>, o: { wakes?: number; rounds?: number; limitMs?: number } = {}): Promise<Look | null> {
-  if (ONLY && name !== ONLY) return null;
+/** Why the run stops here: no other shard starts. */
+let stopped: string | null = null;
+let measuring = 0;
+let rowsAsked = 0;
+async function caps(shard: string) {
+  const turns = of(shard).filter((l) => l.kind === "turn").length;
+  if (Date.now() - measuring > MAX_MS) stopped = "over the plan's time limit";
+  else if (turns > MAX_TURNS) stopped = `over ${MAX_TURNS} alarm turns of one shard`;
+  else if (!LOCAL && Date.now() - rowsAsked > 60_000) {
+    rowsAsked = Date.now();
+    const rows = (await billed().catch(() => null))?.rowsWritten ?? 0;
+    if (rows > MAX_ROWS) stopped = `over ${MAX_ROWS} rows written (${rows})`;
+  }
+  if (stopped) throw new Error(stopped);
+}
+/** Runs one shard to its end without a request to it: only the tail says when it is quiet. `atLeastMs`: it is quiet for minutes on the way. */
+async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }>, o: { wakes?: number; rounds?: number; limitMs?: number; atLeastMs?: number } = {}): Promise<Look | null> {
+  if ((ONLY && name !== ONLY) || stopped) return null;
   const shard = `org:${name}-${RUN}`;
   const r: Result = (results[name] = { shard: name });
-  if (Date.now() - began > MAX_MS) throw new Error("over the plan's time limit");
   try {
+    await caps(shard);
     const at = Date.now() + 5_000;
     await run(shard, "load", { s: shard, jobs: jobs.map((j, n): Job => ({ fn: j.fn, n, at: at + (j.after ?? 0) })), rounds: o.rounds ?? 0, wakes: o.wakes ?? 0, at });
-    const latest = at + Math.max(...jobs.map((j) => j.after ?? 0));
+    const latest = at + Math.max(LOCAL ? 0 : (o.atLeastMs ?? 0), ...jobs.map((j) => j.after ?? 0));
     const quiet = 60_000;
     // Locally there is no tail: the lines come with a read, which is a request (rule 3 is not shown there).
     const over = async () => (await run(shard, "look", { s: shard, nonce: Math.random() }).catch(() => null) as Look | null)?.jobs.every((j) => j.state.kind === "success" || j.state.kind === "failed") ?? false;
-    if (LOCAL) while (Date.now() < latest + 2_000 || (!(await over()) && Date.now() - at < 180_000)) await sleep(2_000);
-    else while (Date.now() < latest + 20_000 || (Date.now() - (lastHeard.get(shard) ?? 0) < quiet && Date.now() - at < (o.limitMs ?? 8 * 60_000))) await sleep(1_000);
+    if (LOCAL) while (Date.now() < latest + 2_000 || (!(await over()) && Date.now() - at < 180_000)) await caps(shard), await sleep(2_000);
+    else while (Date.now() < latest + 20_000 || (Date.now() - (lastHeard.get(shard) ?? 0) < quiet && Date.now() - at < (o.limitMs ?? 8 * 60_000))) await caps(shard), await sleep(1_000);
     r.quietMs = Date.now() - (lastHeard.get(shard) ?? 0);
     const asked = Date.now();
     const seen = (await run(shard, "look", { s: shard, nonce: Math.random() })) as Look;
@@ -201,9 +222,10 @@ async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }
     const ls = of(shard);
     const ends = ls.filter((l) => l.kind === "arm");
     r.overMs = (ends.at(-1)?.at ?? NaN) - at;
-    const killer = (fn: string) => /:(cpu|mem)$/.test(fn);
-    r.killers = seen.jobs.filter((j) => killer(j.fn)).map((j) => ({ n: j.n, state: j.state.kind, error: j.state.error, attempts: j.attempts, starts: ls.filter((l) => l.kind === "try" && l.n === j.n).length }));
-    r.starts = ls.filter((l) => l.kind === "try" && (l.fn === "cpu" || l.fn === "mem")).length;
+    const killer = (fn: string) => /:(cpu|mem|act)$/.test(fn);
+    r.killers = seen.jobs.filter((j) => killer(j.fn)).map((j) => ({ n: j.n, state: j.state.kind, ...(j.state.error ? { error: j.state.error } : {}), attempts: j.attempts, starts: ls.filter((l) => l.kind === "try" && l.n === j.n).length }));
+    r.starts = ls.filter((l) => l.kind === "try" && (l.fn === "cpu" || l.fn === "mem" || l.fn === "act")).length;
+    r.outcomes = outcomes.get(shard) ?? {};
     const good = seen.jobs.filter((j) => !killer(j.fn));
     r.good = good.length;
     r.notSucceeded = good.filter((j) => j.state.kind !== "success").length;
@@ -238,10 +260,14 @@ async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }
 const q = (xs: number[], p: number) => xs.sort((a, b) => a - b)[Math.max(0, Math.ceil(xs.length * p) - 1)] ?? null;
 
 async function measure() {
+  measuring = Date.now();
   const n = LOCAL ? 1 : 4;
   const bad = [...range(n).map((i) => ["cpu", i] as const), ...range(n).map((i) => ["mem", i] as const)];
   for (const [how, i] of bad) await shardRun(`${how}-${i}`, [{ fn: how }, ...range(69).map(() => ({ fn: "good" }))], { wakes: 5 });
+  // Its turn is found 5 minutes after it was lost, twice.
+  await shardRun("act", [{ fn: "act" }, ...range(20).map(() => ({ fn: "good" }))], { atLeastMs: 11 * 60_000, limitMs: 15 * 60_000 });
   await shardRun("eight", [...range(8).map(() => ({ fn: "cpu" })), ...range(42).map(() => ({ fn: "good" }))], { limitMs: 12 * 60_000 });
+  if (stopped) throw new Error(`stopped: ${stopped}`);
   // 100 ms of CPU, measured from outside: the difference between a long and a short call, over warm ones.
   await run(`org:burn-${RUN}`, "burned", { rounds: 1 });
   const took = async (rounds: number) => {
@@ -258,23 +284,16 @@ async function measure() {
   ev.rounds = rounds;
   await shardRun("together", range(50).map(() => ({ fn: "costly" })), { rounds });
   await shardRun("timed", range(100).map((i) => ({ fn: "good", after: i * 250 })));
+  if (stopped) throw new Error(`stopped: ${stopped}`);
 }
 function rules() {
-  const all = Object.entries(results);
-  const bad = all.filter(([k]) => /^(cpu|mem|eight)/.test(k)).map(([, r]) => r);
-  const want = LOCAL ? 3 : 9;
-  // A shard whose run threw, or that was not read to its end, fails its rules: only one that never ran leaves them not shown.
-  const ok = (rs: Result[], n: number, f: (r: Result) => boolean) => (rs.some((r) => r.error || r.woken === undefined || r.worst === undefined || !f(r)) ? false : rs.length < n ? null : true);
-  const killers = (r: Result) => r.killers as Array<{ state: string; error?: string; attempts: number }>;
-  check("1", "every killer fails with JobKilled after 5 counted attempts, started at most 7 times (eight: 42)", ok(bad, want, (r) => killers(r).length === (r.shard === "eight" ? 8 : 1) && killers(r).every((k) => k.state === "failed" && k.attempts === 5 && /^JobKilled: /.test(k.error ?? "")) && r.starts! <= (r.shard === "eight" ? 42 : 7)), bad.map((r) => ({ shard: r.shard, starts: r.starts })));
-  check("2", "every other job ran once with no attempt charged, and every due row was delivered once", ok(bad, want, (r) => r.good === (r.shard === "eight" ? 42 : 69) && r.goodWrong!.length === 0 && (r.due as { rows: number; wrong: number }).wrong === 0), bad.map((r) => ({ shard: r.shard, wrong: r.goodWrong, due: r.due })));
-  check("3", "each shard ended by itself, with no request", LOCAL ? null : ok(all.map(([, r]) => r), want + 2, (r) => Number.isFinite(r.overMs) && r.open === 0 && r.woken === 0 && (r.shard === "together" || r.goodWrong!.length + killers(r).filter((k) => k.state !== "failed").length === 0)), all.map(([k, r]) => ({ shard: k, overMs: r.overMs, open: r.open, woken: r.woken, kills: r.kills, worst: r.worst, error: r.error })));
-  const t = results.together;
-  check("4", "50 jobs that are over the limit only together: all succeed", LOCAL || !t ? null : ok([t], 1, (r) => r.good === 50 && r.notSucceeded === 0 && r.kills! > 0), t && { error: t.error, notSucceeded: t.notSucceeded, kills: t.kills, charged: t.goodWrong });
+  for (const c of judge(results, LOCAL)) {
+    (ev.checks as Check[]).push(c);
+    say(`${c.ok === null ? "NOT SHOWN" : c.ok ? "PASS" : "FAIL"} ${c.q}: ${c.rule}`, c.got);
+  }
   const waits = of(`org:timed-${RUN}`).filter((l) => l.kind === "try" && typeof l.wait === "number").map((l) => l.wait!);
   ev.sync = { samples: waits.length, p50: q(waits, 0.5), p95: q(waits, 0.95), max: q(waits, 1) };
   say("5, reported: a marker's sync() inside an alarm (ms):", ev.sync);
-  ev.outcomes = outcomes;
 }
 
 // ------------------------------------------------------------------ Cloudflare
@@ -326,12 +345,12 @@ async function locked<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 let nsId = "";
-async function written() {
-  const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: `Bearer ${resolveToken()}`, "content-type": "application/json" }, body: JSON.stringify({ query: "query($a:String!,$s:Time!,$e:Time!,$n:String!){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:9000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId:$n}){sum{rowsWritten rowsRead exceededMemoryErrors exceededCpuErrors}}}}}", variables: { a: account, n: nsId, s: new Date(began - 60_000).toISOString(), e: new Date().toISOString() } }) });
+/** What Cloudflare counted for the run's namespace so far. It lags by minutes. */
+async function billed(): Promise<Record<string, number>> {
+  const r = await fetch("https://api.cloudflare.com/client/v4/graphql", { method: "POST", headers: { authorization: `Bearer ${resolveToken()}`, "content-type": "application/json" }, body: JSON.stringify({ query: "query($a:String!,$s:Time!,$e:Time!,$n:String!){viewer{accounts(filter:{accountTag:$a}){durableObjectsPeriodicGroups(limit:9000,filter:{datetimeMinute_geq:$s,datetimeMinute_leq:$e,namespaceId:$n}){sum{rowsWritten rowsRead exceededMemoryErrors exceededCpuErrors}}}}}", variables: { a: account, n: nsId, s: new Date(began - 60_000).toISOString(), e: new Date().toISOString() } }), signal: AbortSignal.timeout(20_000) });
   const j = (await r.json()) as any;
-  if (j.errors?.length) return say("rows written:", j.errors);
-  ev.billed = (j.data.viewer.accounts[0].durableObjectsPeriodicGroups as Array<{ sum: Record<string, number> }>).reduce<Record<string, number>>((a, g) => (Object.entries(g.sum).forEach(([k, v]) => (a[k] = (a[k] ?? 0) + v)), a), {});
-  say("rows, as Cloudflare counts them (they lag by minutes):", ev.billed);
+  if (j.errors?.length) throw new Error(JSON.stringify(j.errors));
+  return (j.data.viewer.accounts[0].durableObjectsPeriodicGroups as Array<{ sum: Record<string, number> }>).reduce<Record<string, number>>((a, g) => (Object.entries(g.sum).forEach(([k, v]) => (a[k] = (a[k] ?? 0) + v)), a), {});
 }
 let torn: Promise<boolean> | null = null;
 const teardown = () =>
@@ -394,7 +413,7 @@ const onSignal = () => {
 process.once("SIGINT", onSignal);
 process.once("SIGTERM", onSignal);
 let mineToDelete = false;
-try {
+await guarded(async () => {
   await connect();
   const found = names(await listed(PREFIX));
   if (Object.values(found).flat().length) throw new Error(`${PREFIX}* resources already exist, and this run did not create them: ${JSON.stringify(found)}`);
@@ -417,13 +436,13 @@ try {
   await measure();
   if (!lines.size) invalid("the tail heard nothing");
   await sleep(60_000);
-  await written();
-} catch (e) {
-  invalid(`${(e as Error).stack ?? e}`);
-} finally {
+  ev.billed = await billed().catch((e: Error) => `not read: ${e.message}`);
+  say("rows, as Cloudflare counts them (they lag by minutes):", ev.billed);
+}, () => {
   for (const stop of stopTails) stop();
   finish();
+}, async () => {
   if (mineToDelete) await teardown().catch((e: Error) => say("TEARDOWN FAILED:", e.message));
   flush();
-}
+}, (e) => invalid(`${(e as Error)?.stack ?? e}`));
 process.exit(ev.teardown?.gone ? 0 : 1);

@@ -7,11 +7,11 @@ import { DUE_TEST_FLAG } from "./due.ts";
 
 /** @internal Tests only, read only under `DUE_TEST_FLAG` (the `due` and `cut` Vitest projects). */
 export const jobKillTest: {
-  /** True: the isolate dies in this job's transaction, after its handler ran (`ctx.abort()`), as a CPU kill does. */
+  /** True: the isolate dies in this job's transaction, after its handler ran (`ctx.abort()`), as a CPU kill does; an action's, before it runs. */
   kill?: ((fn: string, args: string) => boolean) | undefined;
   /** Each alarm turn as it begins: its kind, and whether the platform says it is a retry. */
   onTurn?: ((shard: string, kind: JobTurn, retry: boolean) => void) | undefined;
-  /** Awaited with a marker's `sync()`: what a test interleaves there. */
+  /** Awaited with the `sync()` before a job: what a test interleaves there. */
   duringSync?: ((shard: string) => Promise<void> | void) | undefined;
   /** True: the isolate dies after the turn's jobs, before its other tasks. */
   afterJobs?: ((shard: string, kind: JobTurn) => boolean) | undefined;

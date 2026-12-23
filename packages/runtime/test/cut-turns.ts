@@ -380,6 +380,23 @@ export const turns: Record<string, Turn> = {
     run: (i) => i.alarm(),
     single: true,
   },
+  "an action job after a sign of a kill": {
+    setup: async (i, s, shard) => {
+      await i.enqueueJob(shard, { fn: "t:act", args: {}, kind: "action", runAt: Date.now() + later } as never);
+      s.storage.sql.exec("UPDATE _jobs SET run_at = 1, updated_at = 1");
+    },
+    run: (i) => i.alarm(),
+    single: true,
+  },
+  "a suspect that is gone leaves the list": {
+    setup: async (i, s, shard) => {
+      meta(s, "jobs_inflight", JSON.stringify({ suspects: [[999, "gone"], ...(await jobsIn(i, s, shard, [1]))] }));
+      s.storage.sql.exec("UPDATE _jobs SET run_at = ?", Date.now() + later);
+    },
+    run: (i) => i.alarm(),
+    single: true,
+    keeps: true,
+  },
   "a cancelled job that leased a due row": {
     setup: (i, s, shard) => leasedBy(i, s, shard, "leaser", { fn: "t:job", args: { n: 1 } }),
     run: (i, _s, shard) => i.cancelJob(shard, "leaser"),

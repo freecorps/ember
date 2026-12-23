@@ -212,8 +212,12 @@ const nextSuspectSql = (and = "") =>
   `SELECT j.* FROM json_each(?2) s CROSS JOIN _jobs j ON j.id = s.value ->> 0 AND j.job_id IS s.value ->> 1 WHERE j.state = 'pending' AND j.run_at <= ?1${and} ORDER BY j.run_at, j.id LIMIT 1`;
 const NEXT_SUSPECT_SQL = nextSuspectSql();
 const NEXT_UNCHARGED_SUSPECT_SQL = nextSuspectSql(` AND NOT ${KILLED_SQL}`);
-/** Jobs about to run, read again after a wait (binds: now, their rows as JSON). */
-const DUE_JOBS_OF_SQL = "SELECT * FROM _jobs WHERE id IN (SELECT value FROM json_each(?2)) AND state = 'pending' AND run_at <= ?1 ORDER BY run_at, id";
+/** Jobs by their keys (`JobKey`, bind ?1 as JSON): a row number alone may be a newer job's. */
+const jobsOfSql = (columns: string) => `SELECT ${columns} FROM json_each(?1) s CROSS JOIN _jobs j ON j.id = s.value ->> 0 AND j.job_id IS s.value ->> 1`;
+/** Jobs about to run, read again after a wait (binds: their keys, now). */
+const DUE_JOBS_OF_SQL = `${jobsOfSql("j.*")} WHERE j.state = 'pending' AND j.run_at <= ?2 ORDER BY j.run_at, j.id`;
+/** The keys of those that are still pending (bind: the keys). */
+const PENDING_KEYS_SQL = `${jobsOfSql("s.value AS k")} WHERE j.state = 'pending' ORDER BY s.key`;
 /** Thrown inside `runMutationJobs`' transaction to undo a batch and commit only its first `size` jobs. */
 class BatchCut extends Error {
   constructor(readonly size: number) {
@@ -5621,9 +5625,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       await this.ctx.storage.sync();
       return "record";
     }
+    // A suspect cancelled since, collected, or run by an older runtime: SQLite may give its row number to a new job.
+    const suspects = this.stillPending(st.suspects);
+    if (suspects.length < st.suspects.length) this.jobKills.save({ suspects });
+    if (!suspects.length) return "normal";
     // A retry, and no job was running: something else killed the last turn. One suspect goes first, or it might never run.
     if (retry && this.suspectNext === undefined) this.suspectNext = true;
     return this.suspectNext === true && !this.gatedOnCatalog() && this.nextSuspect(true) ? "suspect" : "normal";
+  }
+
+  private stillPending(keys: readonly JobKey[]): JobKey[] {
+    return this.driver.exec(PENDING_KEYS_SQL, JSON.stringify(keys)).rows.map((r) => JSON.parse(r.k as string) as JobKey);
+  }
+
+  /** What a job is about to be run under, durable before it runs: a kill then leaves a trace (§11.1). */
+  private async syncBeforeJobs(): Promise<void> {
+    const synced = this.ctx.storage.sync();
+    if (JOB_TEST_FLAG && jobKillTest.duringSync) await jobKillTest.duringSync(this.shardName ?? "");
+    await synced;
   }
 
   /**
@@ -5643,7 +5662,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         this.failJob(charged, JOB_KILLED, undefined, alone && wasKilled(charged));
       }
       // Cancelled, failed for good, or run by an older runtime meanwhile.
-      const kept = [...suspects.values()].filter(([row, jobId]) => this.driver.exec("SELECT 1 AS x FROM _jobs WHERE id = ? AND job_id IS ? AND state = 'pending'", row, jobId).rows.length > 0);
+      const kept = this.stillPending([...suspects.values()]);
       // Nobody charged: this is the only write, so a stop here has nothing to cut in half.
       if (!charged) this.driver.guard.loneWrite();
       this.jobKills.save({ suspects: kept });
@@ -5671,10 +5690,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async runMarkedJobs(marked: ReadonlyArray<Record<string, unknown>>, alone: boolean): Promise<number> {
     this.jobKills.mark(marked.map(jobKey), alone);
-    const synced = this.ctx.storage.sync();
-    if (JOB_TEST_FLAG && jobKillTest.duringSync) await jobKillTest.duringSync(this.shardName ?? "");
-    await synced;
-    const jobs = this.driver.exec(DUE_JOBS_OF_SQL, Date.now(), JSON.stringify(marked.map((j) => j.id))).rows;
+    await this.syncBeforeJobs();
+    const jobs = this.driver.exec(DUE_JOBS_OF_SQL, JSON.stringify(marked.map(jobKey)), Date.now()).rows;
     if (jobs.length) return this.runFirstJobs(jobs, jobs.length);
     this.jobKills.done([]);
     return 0;
@@ -6211,7 +6228,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const shard = this.shardName ?? "";
     const queue = route.producer as ActionQueue | undefined;
     if (this.cfg.dispatchAction || !queue || typeof queue.sendBatch !== "function") {
-      for (const job of jobs) await this.runActionJob(job, route);
+      for (const job of jobs) await this.runActionJob(job, route, false); // sent, never run here
       return;
     }
     this.warmAll();
@@ -6261,8 +6278,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
-  /** `route`: the shard's action route for this alarm turn (computed once per turn, `routeQueue`). */
-  private async runActionJob(job: Record<string, unknown>, route: QueueRoute | undefined): Promise<void> {
+  /**
+   * `route`: the shard's action route for this alarm turn (computed once per turn, `routeQueue`). `careful`: after a sign
+   * of a kill, its `running` row is made durable before it runs in the shard (#505). Returns whether it ran here.
+   */
+  private async runActionJob(job: Record<string, unknown>, route: QueueRoute | undefined, careful: boolean): Promise<boolean> {
     const fn = job.fn as string;
     const msg: ActionJobMessage = {
       shard: this.shardName ?? "",
@@ -6297,12 +6317,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       if (!failure) {
         this.dispatchOk();
-        return;
+        return false;
       }
       const error = errInfo(failure.error, "dispatch_failed");
       // Over the per-message limit: charged, as in `dispatchActionJobs`; any other failed dispatch is not.
       this.driver.transaction(() => (sendBytes(job) > SEND_MESSAGE_BYTES ? this.failJob(job, error, now) : this.deferDispatch([job], error, now)));
-      return;
+      return false;
     }
     if (leaseOver) console.warn(`ember: action job ${msg.jobId} (${fn}) not finished by the queue within its lease; running it in the shard`);
     this.runningHere.add(job.id as number);
@@ -6312,8 +6332,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const started = Date.now();
       this.driver.exec("UPDATE _jobs SET state = 'running', run_at = ?, updated_at = ? WHERE id = ?", started + RUNNING_RECOVERY_MS, started, job.id as number);
       this.jobChanged(job.job_id as string | null);
-      // Durably, before awaiting the action: if the object dies mid-run, this alarm brings the job back.
+      // If the object dies mid-run, this alarm brings the job back. Both are durable at the action's first I/O, which
+      // waits for them; an action that kills before that takes them with it, so after a sign of a kill they are first.
       this.armAlarm();
+      if (careful) {
+        await this.syncBeforeJobs();
+        // Deleted meanwhile (its row number may be another job's).
+        if (!this.driver.exec("SELECT 1 AS x FROM _jobs WHERE id = ? AND job_id IS ? AND state = 'running'", job.id as number, job.job_id as string | null).rows.length) return true;
+      }
+      if (JOB_TEST_FLAG && jobKillTest.kill?.(fn, job.args as string)) this.ctx.abort("test: the isolate died in an action");
       const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true, ...(job.job_id === null ? {} : { job: msg.jobId }) });
       if (!out.ok) throw Object.assign(new Error(out.error.message), { code: out.error.code });
       this.succeedJob(job);
@@ -6322,6 +6349,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     } finally {
       this.runningHere.delete(job.id as number);
     }
+    // Its outcome is committed before anything else runs: undone by a later kill, the job would be counted as lost.
+    await new Promise((next) => setTimeout(next, 0));
+    return true;
   }
 
   /**
@@ -6525,7 +6555,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       /** A turn before was killed: mutation jobs run under a marker. The suspects are left for the end. */
       const suspects = this.jobKills.read()?.suspects;
       const but = suspects?.length ? JSON.stringify(suspects.map(([row]) => row)) : null;
+      /** A job ran after a sign of a kill. Its row or marker is durable, its outcome only at the next `sync()`: so each job after it waits for one too, or a kill there is charged to it. */
       let marked = false;
+      /** The one rule of when a job, mutation or action, gets its trace first (§11.1). */
+      const careful = (job: Record<string, unknown>, now: number) =>
+        // Late, by its time or by the last write of its row (`runAt` may name a time long past).
+        retry || but !== null || marked || wasKilled(job) || now - Math.max(job.run_at as number, job.updated_at as number) > LATE_JOB_MS;
       while (kind === "normal" && ran < MAX_JOBS_PER_ALARM) {
         const now = Date.now();
         const job = this.dueJobs(now, 1, but)[0];
@@ -6544,7 +6579,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j), but) : [job];
           ran += batch.length;
           if (batch.length > 1) await this.dispatchActionJobs(batch, route!);
-          else await this.runActionJob(job, route);
+          else {
+            const traced = careful(job, now);
+            if ((await this.runActionJob(job, route, traced)) && traced) marked = true;
+          }
         } else {
           // #207: a scheduled mutation commits through the catalog barrier too (a job enqueued by RPC, `enqueueJob`,
           // reaches a new `.e2ee()` shard without a client mutation): registered first, else every due mutation job
@@ -6559,9 +6597,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
           }
           const limit = Math.min(MUTATION_JOB_GROUP, room);
           const mutation = (j: Record<string, unknown>) => j.kind !== "action";
-          // Late, by its time or by the last write of its row (`runAt` may name a time long past).
-          const late = now - Math.max(job.run_at as number, job.updated_at as number) > LATE_JOB_MS;
-          if (retry || but !== null || late) {
+          if (careful(job, now)) {
             marked = true;
             ran += await this.runMarkedJobs(this.dueHead(now, limit, mutation, but), false);
             continue;
@@ -6597,11 +6633,15 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (this.catalogMoved && this.isReplicatedSource) this.legacyDeleteDue = this.legacy.deleteBatch();
       // The suspects no kill was charged to, one after the other, last: a kill takes back nothing of the above.
       if (kind === "normal" && but !== null && this.gatedOnCatalog() && this.nextSuspect(true) && (gateFailed || !(await this.catalogReadyForJobs()))) this.deferMutationJobs(Date.now());
+      let tried = false;
       while (kind === "normal" && but !== null && ran < MAX_JOBS_PER_ALARM && Date.now() - started < SUSPECTS_TURN_MS) {
         const job = this.nextSuspect(false);
         if (!job) break;
         ran += await this.runMarkedJobs([job], false);
+        tried = true;
       }
+      // The Auth commands and the alarm are still to come.
+      if (tried) await this.ctx.storage.sync();
     } catch (e) {
       console.error("ember: alarm failed", e);
     }
@@ -6653,6 +6693,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const item of items) this.runDueBatch(item, points);
     // Once per turn: with metrics on, the points wait for a sync of their own.
     this.emitAfterCommit("job", points);
+    // Committed before the turn's next task: a kill there would bring the marker back and charge these rows.
+    await new Promise((next) => setTimeout(next, 0));
   }
 
   /**
