@@ -15,54 +15,7 @@ import { refreshOptionsOf } from "./refresh/options.ts";
 import { authBasePath } from "./types.ts";
 import { refreshSettingsOf } from "./refresh/test-flag.ts";
 import { REPLICA_JOURNAL_TABLE, REPLICATED_MODELS, schemaDDL, tableSpecs } from "./ddl.ts";
-
-export const AUTH_TABLE_PREFIX = "auth:";
-
-/**
- * Model names used by Better Auth core and its first-party plugins (1.7.x). User tables may not
- * use them (nor the `auth:` prefix), whether or not the plugin is enabled today, so enabling a
- * plugin later never collides with app data. Extend user records via `user.additionalFields`.
- */
-export const RESERVED_AUTH_TABLES = [
-  "user",
-  "session",
-  "account",
-  "verification",
-  "rateLimit",
-  "jwks",
-  "organization",
-  "member",
-  "invitation",
-  "team",
-  "teamMember",
-  "organizationRole",
-  "twoFactor",
-  "passkey",
-  "apikey",
-  "ssoProvider",
-  "scimProvider",
-  "scimConnectionBinding",
-  "scimSubject",
-  "scimUser",
-  "scimGroup",
-  "scimGroupMember",
-  "scimProjectionGrant",
-  "scimIdentityTombstone",
-  "scimManagedConnection",
-  "scimManagedCredential",
-  "scimManagedConnectionEvent",
-  "oauthApplication",
-  "oauthClient",
-  "oauthAccessToken",
-  "oauthRefreshToken",
-  "oauthConsent",
-  "oauthResource",
-  "oauthClientResource",
-  "oauthClientAssertion",
-  "deviceCode",
-  "walletAddress",
-  "subscription",
-] as const;
+import { AUTH_TABLE_PREFIX, isReservedAuthTable } from "./reserved-tables.ts";
 
 export type AuthFieldType = "string" | "number" | "boolean" | "date" | "json" | "string[]" | "number[]" | { enum: string[] };
 
@@ -204,7 +157,7 @@ export function authTablesManifest(config: EmberAuthConfig | EmberAuthFactory | 
  * `auth:` prefix, or a model/physical name produced by this auth config (custom `modelName`s).
  */
 export function assertNoReservedTables(userTables: Iterable<string>, config?: EmberAuthConfig | EmberAuthFactory | BetterAuthOptions) {
-  const reserved = new Set<string>(RESERVED_AUTH_TABLES);
+  const reserved = new Set<string>();
   if (config) {
     for (const t of authTablesManifest(config)) {
       reserved.add(t.model);
@@ -213,7 +166,7 @@ export function assertNoReservedTables(userTables: Iterable<string>, config?: Em
   }
   const bad: string[] = [];
   for (const name of userTables) {
-    if (name.startsWith(AUTH_TABLE_PREFIX) || reserved.has(name)) bad.push(name);
+    if (isReservedAuthTable(name) || reserved.has(name)) bad.push(name);
   }
   if (bad.length) {
     throw new Error(
