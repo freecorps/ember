@@ -889,7 +889,7 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           return out;
         },
       };
-      const r = engineOf(shard).runMutation(inline as never, {}, auth);
+      const r = engineOf(shard).runMutation(inline as never, {}, auth, { lateCtx: () => pending !== undefined });
       record(r.usage);
       // After its first await the callback's statements still add to the engine's usage object: count only what
       // they added, once it settles.
