@@ -100,7 +100,9 @@ Run the codemod again on the Convex source, not on what it wrote: a call that is
 
 - a ctx that is changed through another name: a package that is given `ctx` and puts its own `db` on it, `box.ctx["db"] = guarded`, `Object.assign` on another name of it, a class that keeps the ctx and changes it later. The calls on that `ctx` are taken for Ember's own, and lose their `await` without a check;
 - an object that becomes a Promise later: `const a = new Ask(); a.then = ...`;
-- an action that swallows the refusal of a query or a mutation it calls, or of a helper: `try { if (!(await check(ctx, remote(id)))) return "denied"; } catch {}` goes on when `check`, synchronous now, refuses the Promise it is given. Let the error out of the `catch`, or `await` what you give it.
+- an action that swallows the refusal of a query or a mutation it calls, or of a helper: `try { if (!(await check(ctx, remote(id)))) return "denied"; } catch {}` goes on when `check`, synchronous now, refuses the Promise it is given. Let the error out of the `catch`, or `await` what you give it;
+- state that a package keeps, between two calls that ran side by side: with `import { setUnit, unit } from "some-units"`, `Promise.all([label(ctx), report(ctx)])` where `report` calls `setUnit("mi")` and `label` calls `unit()` after an `await`. Convex took turns, and Ember runs one after the other, so `label` may answer in the other unit. The same goes for `day.locale("fr")` beside `day()`, and for a getter that the package's types call a field. `await` them in the order that is meant;
+- between two such calls, code of the app that runs where nothing names it: a `toString` run by a key (`counts[row]`, `{ [row]: 1 }`) or by `encodeURIComponent(row)`, a getter behind `as unknown as`, and `Atomics` on a shared buffer.
 
 A callback passed by name (`ids.map(load)`) counts as synchronous only when its returns are: a function that is not async but returns `fetch(...)` keeps the `Promise.all`, and its function, async.
 

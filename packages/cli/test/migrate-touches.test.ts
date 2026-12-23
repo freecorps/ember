@@ -22,6 +22,10 @@ interface Effect {
 }
 const box = (act: string, pre = ""): Effect => ({ pre: `${BOX}${pre}`, act, look: "box.n" });
 const log = (act: string, pre: string): Effect => ({ pre: `${LOG}${pre}`, act, look: "LOG.n" });
+const PUT: Files = {
+  "node_modules/acme-put/package.json": '{ "name": "acme-put", "version": "1.0.0", "types": "index.d.ts" }',
+  "node_modules/acme-put/index.d.ts": "export declare function put(x: object): void;\nexport declare function patch(x: object, f: () => void): void;\n",
+};
 const EFFECTS: Record<string, Effect> = {
   // An accessor.
   "a getter": { pre: SEQ, act: "void seq.next;", look: "seq.n" },
@@ -161,6 +165,29 @@ const EFFECTS: Record<string, Effect> = {
   "a write in a function that keeps the ctx": { pre: 'const addTo = (ctx: MutationCtx) => (by: string) => ctx.db.insert("audit", { by });\n', act: 'void addTo(ctx)("x");', look: ROWS },
   "a write by a ctx that the module keeps": { pre: "let kept: MutationCtx;\n", act: 'kept = ctx; void kept.db.insert("audit", { by: "x" });', look: ROWS },
   "a write in a function that a `Map` holds": { pre: 'const hs = new Map([["a", (ctx: MutationCtx) => ctx.db.insert("audit", { by: "x" })]]);\n', act: 'void hs.get("a")!(ctx);', look: ROWS },
+  // By a type of the language that is made of another one.
+  "a getter behind `Readonly`": { pre: `${SEQ}const view: Readonly<Seq> = seq;\n`, act: "void view.next;", look: "seq.n" },
+  "a getter behind `Pick`": { pre: `${SEQ}const nextOf = (s: Pick<Seq, "next">) => s.next;\n`, act: "nextOf(seq);", look: "seq.n" },
+  "a getter of an object behind `Record`": log("void seq.next;", 'const seq: Record<"next", number> = { get next() { return ++LOG.n; } };\n'),
+  "a `toJSON` behind `Readonly`": log("JSON.stringify(row);", "class Row { toJSON() { return ++LOG.n; } }\nconst row: Readonly<Row> = new Row();\n"),
+  "an iterator behind `Readonly`": log("for (const x of nums) void x;", "class Nums { *[Symbol.iterator]() { yield ++LOG.n; } }\nconst nums: Readonly<Nums> = new Nums();\n"),
+  "a package that is given a ctx behind `Pick`": { pre: 'import { put } from "acme-put";\nconst note = (c: Pick<MutationCtx, "db">) => put(c);\n', act: "note(ctx);", look: ROWS, more: PUT },
+  "a package that is given a ctx in one behind `Readonly`": { pre: 'import { put } from "acme-put";\nconst note = (o: Readonly<{ ctx: MutationCtx }>) => put(o);\n', act: "note({ ctx });", look: ROWS, more: PUT },
+  // A class without a name of its own.
+  "a getter of a class in a variable": { pre: "const Seq = class { n = 0; get next() { return ++this.n; } };\nconst seq = new Seq();\n", act: "void seq.next;", look: "seq.n" },
+  "an overridden method of a class in a variable": log("tell(new Loud());", "class Quiet { note() {} }\nconst Loud = class extends Quiet { override note() { LOG.n++; } };\nconst tell = (q: Quiet) => q.note();\n"),
+  // A member that is set where nothing names it.
+  "a member that is set later, by a name that is worked out": log("hooks.note();", 'const hooks = { note: () => {} };\nfor (const k of ["note"] as const) hooks[k] = () => { LOG.n++; };\n'),
+  "a member that is set later, by `Object.assign` of another object": log("hooks.note();", "const hooks = { note: () => {} };\nconst loud = { note: () => { LOG.n++; } };\nObject.assign(hooks, loud);\n"),
+  "a member that is set later, by `Reflect.set`": log("hooks.note();", 'const hooks = { note: () => {} };\nReflect.set(hooks, "note", () => { LOG.n++; });\n'),
+  "a member that is set later, by a package": { pre: `${LOG}import { patch } from "acme-put";\nconst hooks = { note: () => {} };\npatch(hooks, () => { LOG.n++; });\n`, act: "hooks.note();", look: "LOG.n", more: PUT },
+  // One buffer, under two names.
+  "a list of bytes that is a view of another": { pre: "const bytes = new Uint8Array(4);\n", act: "new Uint8Array(bytes.buffer)[0] = 5;", look: "bytes[0]" },
+  "a `DataView`": { pre: "const bytes = new Uint8Array(4);\n", act: "new DataView(bytes.buffer).setUint8(0, 5);", look: "bytes[0]" },
+  "a getter with a type argument": log("void tools.id<string>;", "const tools = { get id() { LOG.n++; return <T,>(x: T) => x; } };\n"),
+  // The parameter of a callback.
+  "an object that the callback of a list gives": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { return xs.map((x) => x)[0]; }\n"),
+  "an object that a callback keeps in a variable": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { let r: Box | undefined; xs.forEach((x) => { r = x; }); return r; }\n"),
 };
 
 /** Three functions: the effect in one of two calls, in the callback of a list, and in a function that both of these call. */

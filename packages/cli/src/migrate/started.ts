@@ -627,6 +627,7 @@ export class StartedCalls {
     const isHere = isIn(at, root.node);
     return [isHere ? at : n, at === n || (isHere && this.a.line(at) === this.a.line(n)) ? "" : ` (${isHere ? `line ${this.a.line(at)}` : this.a.where(at)})`];
   }
+  /** Once all is settled: the lists that converted, of which the items read what the others write. */
   report(): void {
     for (const [set, { root, n, x }] of this.adds)
       if (this.a.sync.has(root.node)) this.a.find(n, "review", "parallel-writes", `${root.name}: \`${norm(n, 60)}\` and \`${norm(x, 60)}\` add to one \`Set\` (${this.a.where(set)}): in Convex they go on by turns, and now all that the first adds comes before what the second adds. It holds the same; check that nothing depends on its order`);
