@@ -9,6 +9,7 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
+import { alarmTime } from "../src/alarm-time.ts";
 import { AGG_DELAY_MS, dirTest, type DirBucket, type DirBucketStats, type SentinelSink } from "../src/directory.ts";
 import { REFENCE_BACKOFF_MIN_MS, REFENCE_REFUSED_MS, REPORT_RETRY_MS, REPORT_SIZE_FLOOR, ShardReports, type ReportHost } from "../src/directory-report.ts";
 import { setMetricsSink } from "../src/metrics.ts";
@@ -530,7 +531,7 @@ describe("II2: the post-restore fence's answer during a later reservation", () =
       const during = inner(i).getMeta("dir_refence");
       const outcome = await prepare;
       // restorePrepare's `finally` re-armed for the debt (review A n2): due now, not at a later maintenance tick.
-      return { during, outcome, after: inner(i).getMeta("dir_refence"), epoch: inner(i).getMeta("dir_report_epoch"), alarmDue: ((await state.storage.getAlarm()) ?? Infinity) <= Date.now() };
+      return { during, outcome, after: inner(i).getMeta("dir_refence"), epoch: inner(i).getMeta("dir_report_epoch"), alarmDue: ((await state.storage.getAlarm()) ?? Infinity) <= alarmTime(Date.now()) };
     });
     // Both fences committed at the bucket (1, then the failed prepare's 2); the shard adopted neither.
     expect(out).toMatchObject({ during: "an-earlier-restore", outcome: expect.stringContaining("the platform refused the restore"), after: "an-earlier-restore", epoch: null, alarmDue: true });

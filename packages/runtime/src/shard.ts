@@ -20,6 +20,7 @@ import {
   externalIndexes,
   FILES_DDL,
   FileStore,
+  jobFailedNotice,
   makeId,
   matchesFilter,
   outboxAck,
@@ -67,6 +68,7 @@ import {
   type E2eeAllow,
 } from "@freecorps/ember-server";
 import type { DueArmAnswer, ShardPreflight } from "./admin-api.ts";
+import { alarmTime } from "./alarm-time.ts";
 import { runReadOnlySql, type SqlQueryInput, type SqlQueryOutcome } from "./admin-sql.ts";
 import {
   deliverIndexBatch,
@@ -142,7 +144,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
-import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
+import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -272,6 +274,8 @@ function sendBytes(job: Record<string, unknown>, sent: { argsJson?: string } = q
 }
 /** Job states a job ends in: kept `scheduler.retainMs` (7 days by default) for `ctx.scheduler.get`, then deleted. */
 const TERMINAL_STATES = "('success', 'failed', 'canceled')";
+/** The most of a job's error its row keeps. */
+const JOB_ERROR_MAX = 8_192;
 export const JOB_RETENTION_MS = 7 * DAY;
 /** Finished jobs deleted per maintenance turn, in chunks of `JOB_GC_CHUNK`. */
 const JOB_GC_CHUNK = 1000;
@@ -282,6 +286,23 @@ const JOB_GC_MAX = 20_000;
  */
 const RUNNING_RECOVERY_MS = 5 * 60_000;
 const MAX_ATTACHMENT_BYTES = 16_000;
+/** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
+const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity does not fit in this WebSocket: its claims and the channels the socket is in share 16 KB. Make the claims smaller, leave channels, or call over HTTP" };
+/**
+ * `a` with the two fields that must fit at any later time, whatever else is there: `hold` (`gateSettled`) and an `exp`
+ * (`revokeSockets`). What an attachment is measured by, so writing either never makes one too large.
+ */
+const reserved = (a: Attachment): Attachment => ({ ...a, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
+/**
+ * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
+ * structured clone keeps it, JSON leaves it out).
+ */
+const kept = (identity: Identity): Identity => ({ ...identity, claims: identity.claims }) as Identity;
+/**
+ * An attachment whose identity lacks that key: written by a runtime that cut claims off to make room (#541), or that did
+ * not say there were none. Nothing may run under it, expired or not: its client signs in again.
+ */
+const claimsCut = (att: Attachment | null): boolean => !!att?.identity && !("claims" in att.identity);
 export const DEFAULT_SEARCH_DEBOUNCE_MS = 2_000;
 /** External-index outbox: re-send unacknowledged rows after this long (queue / in-process delivery). */
 const OUTBOX_RESEND_QUEUE_MS = 10 * 60_000;
@@ -1099,9 +1120,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const att = this.attachmentOf(ws);
       const next: Attachment = { ...att, eph };
       // A channel never writes a row: a larger `eph` that would push the subscriptions out to `_ember_subs` (or drop the
-      // identity's claims or token) is refused instead. Smaller (a leave) always fits.
-      if (JSON.stringify(eph).length > JSON.stringify(att.eph ?? null).length && JSON.stringify(next).length > MAX_ATTACHMENT_BYTES) return false;
-      this.saveAttachment(ws, next);
+      // token) is refused instead.
+      if (JSON.stringify(eph).length > JSON.stringify(att.eph ?? null).length) {
+        if (!this.putAttachment(ws, next)) return false;
+        this.attachments.set(next.sid, next);
+        return true;
+      }
+      if (!this.saveAttachment(ws, next)) this.closeSignedOut(ws, next);
       return true;
     },
     send: (ws, frame) => this.send(ws, frame),
@@ -1347,7 +1372,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async armDirAlarm(at: number | null): Promise<void> {
     if (at === null) return;
     const cur = await this.ctx.storage.getAlarm();
-    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(alarmTime(at));
   }
 
   /**
@@ -1658,7 +1683,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (!candidates.length) return;
     const target = Math.min(Math.max(Math.min(...candidates), now), now + MAX_ALARM_AHEAD_MS);
     // `lastArmed` stays unknown: the first arm after the boot sets its own target.
-    if (stored === null || stored > target) this.writeAlarm(target);
+    if (stored === null || stored > alarmTime(target)) this.writeAlarm(target);
   }
 
   /**
@@ -1740,7 +1765,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // subscriptions are not rebuilt: that reads `_ember_subs`, a table of the newer runtime.
     for (const ws of this.ctx.getWebSockets()) {
       try {
-        this.send(ws, { t: "err", code: err.code, message: err.message });
+        const att = ws.deserializeAttachment() as Attachment | null;
+        if (claimsCut(att)) this.closeSignedOut(ws, att!);
+        else this.send(ws, { t: "err", code: err.code, message: err.message });
       } catch {
         // a closing socket
       }
@@ -1781,7 +1808,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const live = new Map<string, { ws: WebSocket; att: Attachment }>();
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as Attachment | null;
-      if (att?.sid) live.set(att.sid, { ws, att });
+      if (!att?.sid) continue;
+      if (claimsCut(att)) this.closeSignedOut(ws, att);
+      else live.set(att.sid, { ws, att });
     }
     for (const [sid, { ws, att }] of live) {
       this.sockets.set(sid, ws);
@@ -2067,12 +2096,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const left = att.acks.filter((mid) => this.pendingAcks.has(outcomeKey(identity, att.clientId ?? "", mid)));
         if (left.length === att.acks.length) continue;
         const { acks: _done, ...rest } = att;
-        try {
-          this.saveAttachment(ws, left.length ? { ...rest, acks: left } : rest);
-          if (!left.length) this.ackedSockets.delete(sid);
-        } catch {
-          // Kept in the set: retried on the next ring row.
-        }
+        // One that could not be written stays in the set: retried on the next ring row.
+        if (this.saveAttachment(ws, left.length ? { ...rest, acks: left } : rest) && !left.length) this.ackedSockets.delete(sid);
       }
     }
   }
@@ -3016,7 +3041,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const ws = this.sockets.get(p.origin!.sid);
         if (!ws || this.holders.has(ws)) continue;
         this.holders.set(ws, "held");
-        this.saveAttachment(ws, { ...this.attachmentOf(ws), hold: o.until });
+        // No room to say that it holds mutations (an older runtime's attachment): they are not held.
+        if (!this.saveAttachment(ws, { ...this.attachmentOf(ws), hold: o.until })) this.closeHolder(ws);
       }
     }
     this.armAlarm();
@@ -3560,7 +3586,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     // A call that came in while this turn waited (a kind's first contact, a loss) armed the alarm for its own work: kept.
     const armed = root.takeArmed();
-    if (next !== null) await this.ctx.storage.setAlarm(armed === null ? next : Math.min(next, armed));
+    if (next !== null) await this.ctx.storage.setAlarm(alarmTime(armed === null ? next : Math.min(next, armed)));
   }
 
   /**
@@ -3586,7 +3612,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       console.error(`ember: bucket ${bucket.b}'s aggregates write failed`, e);
       at(Date.now() + 60_000);
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    if (next !== null) await this.ctx.storage.setAlarm(alarmTime(next));
   }
 
   /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
@@ -5227,6 +5253,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         : state === "claimed" || state === "running" ? { kind: "inProgress" }
         : { kind: "pending" },
       attempts: r.attempts as number,
+      ...(terminal || r.last_error === null ? {} : { lastError: r.last_error as string }),
     };
   }
 
@@ -5416,15 +5443,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private armFirst(at: number): void {
     const target = Math.min(at, Date.now() + MAX_ALARM_AHEAD_MS);
-    if (this.storedAlarm !== null && this.storedAlarm <= target) return;
+    if (this.storedAlarm !== null && this.storedAlarm <= alarmTime(target)) return;
     this.lastArmed = target;
     this.writeAlarm(target);
   }
 
   /** Every write of the app shard's alarm (null: none). Issued in program order: the last call reflects the latest table state. */
   private writeAlarm(at: number | null): void {
-    this.storedAlarm = at;
-    void (at === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(at));
+    const time = at === null ? null : alarmTime(at);
+    this.storedAlarm = time;
+    void (time === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(time));
   }
 
   /** `armAlarm`'s candidates: each subsystem's next time, of those that are known (see `armEarlier`). */
@@ -5539,14 +5567,49 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const attempts = forGood ? (job.attempts as number) + 1 : Math.min((job.attempts as number) + 1, (job.max_attempts as number) - 1);
     const now = Date.now();
     const final = attempts >= (job.max_attempts as number);
-    const args = [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), `${error.code}: ${error.message}`, now, job.id as number] as const;
-    const r =
+    const text = `${error.code}: ${error.message}`.slice(0, JOB_ERROR_MAX);
+    const values = (lastError: string | null) => [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), lastError, now, job.id as number] as const;
+    const write = (args: ReturnType<typeof values>) =>
       dispatchedAt === undefined
         ? this.driver.exec("UPDATE _jobs SET attempts = ?, state = ?, run_at = ?, last_error = ?, updated_at = ? WHERE id = ?", ...args)
         : this.driver.exec("UPDATE _jobs SET attempts = ?, state = ?, run_at = ?, last_error = ?, updated_at = ? WHERE id = ? AND state = 'dispatched' AND updated_at = ? RETURNING id", ...args, dispatchedAt);
+    let r: ReturnType<typeof write>;
+    try {
+      r = write(values(text));
+    } catch (e) {
+      // Arguments so close to a row's size that their error does not fit: the failure commits without it. Of a kill, a
+      // mark stays: the next one asks for it.
+      console.error(`ember: ${this.shardName ?? "?"}: the error of job ${String(job.job_id)} (${String(job.fn)}) is not kept (${(e as Error).message}): ${text.slice(0, 500)}`);
+      r = write(values(error === JOB_KILLED ? KILLED_NO_ROOM : null));
+    }
     if (dispatchedAt === undefined || r.rows.length) {
       this.jobChanged(job.job_id as string | null);
-      if (final) this.due.jobEnded(job.job_id as string | null, now);
+      if (final) {
+        this.due.jobEnded(job.job_id as string | null, now);
+        this.tellJobFailed(job.id as number, text);
+      }
+    }
+  }
+
+  /**
+   * The component a failed job belongs to is told, in the transaction that failed it (`defineComponent({ jobFailed })`,
+   * #549). A notice that cannot be written, whatever the cause (arguments that do not parse, a row over SQLite's limit),
+   * goes without them: the job's failure commits all the same, or the job would come back for ever.
+   */
+  private tellJobFailed(row: number, error: string): void {
+    if (!this.cfg.jobFailed?.size) return;
+    const job = this.driver.exec("SELECT job_id, fn FROM _jobs WHERE id = ?", row).rows[0]!;
+    const jobId = (job.job_id as string | null) ?? `#${row}`;
+    const tell = (error: string, args: () => unknown) =>
+      this.driver.transaction(() => {
+        const notice = jobFailedNotice(this.cfg.jobFailed, { jobId, fn: job.fn as string, error }, args);
+        if (notice) this.insertJob(notice);
+      });
+    try {
+      tell(error, () => parse(this.driver.exec("SELECT args FROM _jobs WHERE id = ?", row).rows[0]!.args as string));
+    } catch (e) {
+      console.error(`ember: ${this.shardName ?? "?"}: the notice of failed job ${jobId} (${String(job.fn)}) goes without its arguments: ${(e as Error).message}`);
+      tell(error.slice(0, 500), () => null);
     }
   }
 
@@ -6295,11 +6358,19 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    */
   private async runActionJob(job: Record<string, unknown>, route: QueueRoute | undefined, careful: boolean): Promise<boolean> {
     const fn = job.fn as string;
+    let args: unknown;
+    try {
+      args = parse(job.args as string);
+    } catch (e) {
+      // Thrown from here, it would end the turn, and every turn after it.
+      this.driver.transaction(() => this.failJob(job, errInfo(e, "internal")));
+      return false;
+    }
     const msg: ActionJobMessage = {
       shard: this.shardName ?? "",
       jobId: (job.job_id as string | null) ?? `#${job.id as number}`,
       fn,
-      args: parse(job.args as string),
+      args,
       attempt: (job.attempts as number) + 1,
     };
     const leaseOver = job.state === "dispatched" || job.state === "claimed";
@@ -7039,26 +7110,39 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // A new socket begins a due pull check; its first messages wait for it (§6.1).
     this.pullGate();
     const idHeader = request.headers.get("x-ember-identity");
-    const identity = idHeader ? (JSON.parse(idHeader) as Identity) : null;
+    const identity = idHeader ? kept(JSON.parse(idHeader) as Identity) : null;
     // The Worker verified the token, but this shard was told its session ended (`revokeSockets`).
     if (this.isRevoked(identity)) return new Response("access revoked: sign in again", { status: 401 });
     const token = identity ? (request.headers.get("x-ember-token") ?? undefined) : undefined;
     const pair = new WebSocketPair();
     const server = pair[1];
     const sid = crypto.randomUUID();
+    if (!this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}) })) return new Response(IDENTITY_TOO_LARGE.message, { status: 401 });
     this.ctx.acceptWebSocket(server, [`sid:${sid}`]);
-    this.saveAttachment(server, { sid, identity, clientId: null, hello: false, ...(token ? { token } : {}) });
     this.sockets.set(sid, server);
     if (this.refused) this.send(server, { t: "err", code: this.refused.code, message: this.refused.message });
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
-  /** The attachment last written to each socket (every `serializeAttachment` goes through `serialize`). */
+  /** The attachment last written to each socket (`putAttachment`), or about to be (`persistSub`). */
   private readonly wsAttachment = new WeakMap<WebSocket, Attachment>();
 
-  private serialize(ws: WebSocket, att: Attachment): void {
-    ws.serializeAttachment(att);
+  /**
+   * Writes `att` if it fits, else writes nothing and answers false: the only measure of an attachment, and the only
+   * caller of `serializeAttachment` (scripts/attachment-writer.test.ts). JSON is counted first; the platform's own size is
+   * another (text outside Latin-1 takes twice its length, a fraction 9 bytes) and has the last word. Never throws.
+   */
+  private putAttachment(ws: WebSocket, att: Attachment, size = JSON.stringify(reserved(att)).length): boolean {
+    if (size > MAX_ATTACHMENT_BYTES) return false;
+    try {
+      // No JSON text this short takes more than the platform's 16,384 bytes.
+      if (size > MAX_ATTACHMENT_BYTES / 4) ws.serializeAttachment(reserved(att));
+      ws.serializeAttachment(att);
+    } catch {
+      return false;
+    }
     this.wsAttachment.set(ws, att);
+    return true;
   }
 
   /** The socket's attachment: from memory, or deserialized once after a wake (no structured clone per message). */
@@ -7074,38 +7158,43 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /** `JSON.stringify(subs).length` per subs array (they are replaced, never mutated: see `persistSub`). */
   private readonly subsSize = new WeakMap<object, number>();
 
-  private saveAttachment(ws: WebSocket, att: Attachment): void {
+  /**
+   * Stores a socket's attachment. What does not fit is left out, the least needed first: its subscriptions (they go to
+   * `_ember_subs`), its acknowledged mids (a hibernation then forgets them, which only keeps those outcomes longer), its
+   * token (`sensitive` mutations are refused: `checkSensitive`). Never a part of its identity: a check that denies on a
+   * claim would pass without it (#541). When the rest does not fit either, nothing is stored and the answer is false: the
+   * caller refuses the identity, or closes the socket.
+   */
+  private saveAttachment(ws: WebSocket, att: Attachment): boolean {
     const { subs, ...base } = att;
     let a: Attachment = base;
-    // The size of the attachment without `subs`: encoded once, again only when a field is dropped.
-    let size = JSON.stringify(a).length;
-    if (size > MAX_ATTACHMENT_BYTES && a.identity) {
-      const { claims: _drop, ...rest } = a.identity;
-      a = { ...a, identity: rest };
-      size = JSON.stringify(a).length;
+    const size = JSON.stringify(reserved(a)).length;
+    let whole = false;
+    if (subs?.length) {
+      let subsSize = this.subsSize.get(subs);
+      if (subsSize === undefined) this.subsSize.set(subs, (subsSize = JSON.stringify(subs).length));
+      const withSubs: Attachment = { ...a, subs };
+      whole = this.putAttachment(ws, withSubs, size + ',"subs":'.length + subsSize);
+      if (whole) a = withSubs;
     }
-    if (size > MAX_ATTACHMENT_BYTES && a.token) {
-      // Sensitive mutations on this socket will be refused (`reauth_required`) instead.
-      const { token: _drop, ...rest } = a;
-      a = rest;
-      size = JSON.stringify(a).length;
+    if (!whole) {
+      let stored = this.putAttachment(ws, a, size);
+      for (const k of ["acks", "token"] as const) {
+        if (stored || !a[k]) continue;
+        const { [k]: _drop, ...rest } = a;
+        a = rest;
+        stored = this.putAttachment(ws, a);
+      }
+      if (!stored) return false;
     }
     if (a.acks?.length) this.ackedSockets.add(a.sid);
     const pending = this.unflushed.get(ws);
     this.unflushed.delete(ws);
-    if (subs?.length) {
-      const withSubs: Attachment = { ...a, subs };
-      let subsSize = this.subsSize.get(subs);
-      if (subsSize === undefined) this.subsSize.set(subs, (subsSize = JSON.stringify(subs).length));
-      // `{…a,"subs":[…]}`: `a` always has `sid`, and `subs` is its last key.
-      if (size + ',"subs":'.length + subsSize <= MAX_ATTACHMENT_BYTES) {
-        a = withSubs;
-        // Subscriptions recorded in this frame that sat in the table: now in the attachment only.
-        for (const qk of pending ?? []) this.deleteTableSub(a.sid, qk);
-      } else for (const [qk, fn, args] of subs) this.writeTableSub(a.sid, qk, fn, args);
-    }
-    this.serialize(ws, a);
+    // Subscriptions recorded in this frame that sat in the table: now in the attachment only.
+    if (whole) for (const qk of pending ?? []) this.deleteTableSub(a.sid, qk);
+    else for (const [qk, fn, args] of subs ?? []) this.writeTableSub(a.sid, qk, fn, args);
     this.attachments.set(a.sid, a);
+    return true;
   }
 
   override async webSocketMessage(ws: WebSocket, data: string | ArrayBuffer): Promise<void> {
@@ -7199,7 +7288,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const rum = msg.features?.includes("rum") === true;
         const ephemeral = msg.features?.includes("ephemeral") === true;
         att = { ...prevAtt, ...(rum ? { rum: true as const } : {}), identity, clientId: msg.clientId, hello: true, ...(identity && token ? { token } : {}), ...(rowdiff ? { rowdiff: true as const } : {}), ...(vdiff ? { vdiff: true as const } : {}), ...(ident ? { ident: true as const } : {}), ...(batch ? { batch: true as const } : {}), ...(acks ? { ack: true as const } : {}), ...(zframe ? { zframe: true as const } : {}), ...(ephemeral ? { eph: prevAtt.eph ?? { m: memberId(), ch: [] } } : {}) };
-        this.saveAttachment(ws, att);
+        if (!this.saveAttachment(ws, att)) {
+          // Refused as an invalid token is (the client knows that it runs signed out), never cut to what fits (#541).
+          this.identityRefused(ws, att);
+          const { token: _drop, ...rest } = att;
+          att = { ...rest, identity: null };
+          this.saveAttachment(ws, att);
+        }
         const features = [...(rowdiff ? ["rowdiff" as const] : []), ...(vdiff ? ["vdiff" as const] : []), ...(ident ? ["ident" as const] : []), ...(msg.features?.includes("query") ? ["query" as const] : []), ...(acks ? ["ack" as const] : []), ...(batch ? ["batch" as const] : []), ...(msg.features?.includes("qbatch") ? ["qbatch" as const] : []), ...(zframe ? ["zframe" as const] : []), ...(ephemeral ? ["ephemeral" as const] : []), ...(rum ? ["rum" as const] : [])];
         const colo = rum ? this.coloFor() : null;
         this.send(ws, { t: "ready", shard: this.shardName ?? "", version: this.version, epoch: this.epoch, ...(features.length ? { features } : {}), ...(colo ? { colo } : {}) });
@@ -7299,7 +7394,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         // current and every entry and gate it reads stays the same, so only the token changes (no re-run, no snaps).
         const renewal = sameIdentityClaims(prevAtt.identity, identity) && !this.expiredNotified.has(att.sid) && !isExpired(prevAtt.identity) && !this.isRevoked(prevAtt.identity);
         att = { ...prevAtt, identity, ...(msg.token !== null ? { token: msg.token } : {}) };
-        this.saveAttachment(ws, att);
+        if (!this.saveAttachment(ws, att)) {
+          // The client already takes this socket for the new identity's: neither the one before nor an anonymous one may
+          // run its frames. Its next socket sends the token in `hello`, whose refusal tells it that it runs signed out.
+          this.identityRefused(ws, att);
+          this.closeSignedOut(ws, prevAtt);
+          return;
+        }
         this.expiredNotified.delete(att.sid);
         if (renewal) {
           // Dormant subscriptions stay dormant: their values are as current as the live ones'.
@@ -7325,6 +7426,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
+  /** Tells the client, and the operator's log, that an identity does not fit in its socket. */
+  private identityRefused(ws: WebSocket, att: Attachment): void {
+    console.error(`ember: ${this.shardName ?? "?"}: a socket's identity is refused: ${JSON.stringify(att.identity).length} characters do not fit in its attachment${att.eph?.ch.length ? `, beside the ${JSON.stringify(att.eph).length} of its channels` : ""}`);
+    this.send(ws, { t: "err", ...IDENTITY_TOO_LARGE });
+  }
+
+  /** Closes a socket whose identity may not be used any more. Nothing that it still sent runs. */
+  private closeSignedOut(ws: WebSocket, att: Attachment): void {
+    this.cut.add(ws);
+    // Stored, not only in `cut`: the object may be evicted before the close is done. No `hello`: no frame runs at all.
+    this.putAttachment(ws, { sid: att.sid, identity: null, clientId: att.clientId, hello: false });
+    this.closeNow(ws, 4401, "ember: sign in again");
+    this.dropSocket(att.sid);
+  }
+
   /**
    * `sensitive` mutations over a socket: the identity must still have a live session in the Auth DO (sign-out and
    * revocation are immediate, not after the JWT's 5 minutes). Anonymous sockets run them anonymously. A check that
@@ -7334,7 +7450,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private async checkSensitive(fn: string, att: Attachment): Promise<{ code: string; message: string; revoked?: true } | null> {
     if (!att.identity || !this.engine.functionInfo(fn)?.sensitive) return null;
     const hook = this.cfg.auth;
-    if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive: send {t:"auth"} with a fresh token` };
+    if (!att.token || !hook) return { code: "reauth_required", message: `${fn} is sensitive, and the claims of the identity leave this socket no room for its token (16 KB): call it over HTTP, or make the claims smaller` };
     let fresh: Identity | null = null;
     try {
       const verified = (async () => hook.verify(att.token!, { sensitive: true, waitUntil: this.waitUntil }))();
@@ -7365,7 +7481,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const identity = (await hook.verify(token, { waitUntil: this.waitUntil })) ?? null;
       if (isExpired(identity)) return { identity: null, revoked: false };
       if (this.isRevoked(identity)) return { identity: null, revoked: true };
-      return { identity, revoked: false };
+      return { identity: identity && kept(identity), revoked: false };
     } catch {
       return { identity: null, revoked: false };
     }
@@ -7447,27 +7563,27 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     this.unflushed.delete(ws);
     const att = this.wsAttachment.get(ws);
     if (!att) return;
-    if (JSON.stringify(att).length <= MAX_ATTACHMENT_BYTES) {
-      this.serialize(ws, att);
+    if (this.putAttachment(ws, att)) {
       for (const qk of pending) this.deleteTableSub(att.sid, qk); // it was in the table (overflow, older runtime)
       return;
     }
     const subs = att.subs ?? [];
-    const kept = subs.filter((x) => !pending.has(x[0]));
-    let size = JSON.stringify({ ...att, subs: kept }).length;
-    const accepted: Array<[string, string, string]> = [];
+    const next: Attachment = { ...att, subs: subs.filter((x) => !pending.has(x[0])) };
+    let size = JSON.stringify(reserved(next)).length;
+    const spilled: Array<[string, string, string]> = [];
     for (const x of subs) {
       if (!pending.has(x[0])) continue;
       const add = JSON.stringify(x).length + 1;
       if (size + add <= MAX_ATTACHMENT_BYTES) {
         size += add;
-        accepted.push(x);
-        this.deleteTableSub(att.sid, x[0]);
-      } else this.writeTableSub(att.sid, x[0], x[1], x[2]);
+        next.subs!.push(x);
+      } else spilled.push(x);
     }
-    const next: Attachment = { ...att, subs: [...kept, ...accepted] };
-    this.serialize(ws, next);
-    this.attachments.set(att.sid, next);
+    if (this.putAttachment(ws, next, size)) {
+      this.attachments.set(att.sid, next);
+      for (const [qk] of next.subs!) if (pending.has(qk)) this.deleteTableSub(att.sid, qk);
+      for (const [qk, fn, args] of spilled) this.writeTableSub(att.sid, qk, fn, args);
+    } else if (!this.saveAttachment(ws, att)) this.closeSignedOut(ws, att); // else: every one is in the table
   }
 
   private tableSubsOf(sid: string): Set<string> {
@@ -7758,7 +7874,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * `forMs` (default 10 minutes, at most 24 hours) a token for that identity issued before now is refused here, on
    * sockets and on HTTP calls, so a client cannot come back with the same unexpired JWT; a token whose `iat` is later
    * (a new sign-in) is not affected. `{ claim: "sid", value }` reaches one session; `{ subject }` every session of a
-   * user. A claim the socket's attachment had to drop (over 16 KB) is not matched. Returns the sockets reached.
+   * user. An identity is whole or its socket has none (`saveAttachment`), so every claim is matched. Returns the sockets reached.
    *
    * No mutation this shard already holds under that identity commits once this returned, whatever `forMs` and the token's
    * `iat` (`refuseWaiting`): those queued for a group commit, and calls whose identity is known and that wait to be queued.
@@ -7801,7 +7917,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (this.zsending.has(ws)) this.zcut.set(ws, (this.zcut.get(ws) ?? 0) + 1);
       const { token: _drop, ...rest } = att;
       const expired: Attachment = { ...rest, identity: { ...att.identity, exp: 0 } };
-      this.saveAttachment(ws, expired);
+      // A mark that cannot be kept (an older runtime's attachment with no room for it): the socket goes, not the revocation.
+      if (!this.saveAttachment(ws, expired)) {
+        this.closeSignedOut(ws, att);
+        continue;
+      }
       this.expiredNotified.add(att.sid);
       this.send(ws, { t: "authExpired", revoked: true });
     }

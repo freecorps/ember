@@ -121,6 +121,7 @@ export class Caches {
   find(sources: readonly ts.SourceFile[]): void {
     const seen = new Set<ts.Node>();
     for (const sf of sources) {
+      this.a.at = sf;
       if (sf.text.includes("Map") || /\?\s*:\s*Promise\b|\bPromise\b.*\|/.test(sf.text)) {
         const visit = (n: ts.Node): void => {
           if (ts.isNewExpression(n) && !seen.has(n)) {
@@ -747,6 +748,7 @@ export class Caches {
     let changed = false;
     for (const c of this.all) {
       if (c.fail) continue;
+      this.a.at = c.at;
       if (c.problem) this.drop(c, c.problem);
       else {
         const bad = this.blockedBy(c);
@@ -782,6 +784,7 @@ export class Caches {
     let changed = false;
     for (const c of this.all) {
       if (c.fail) continue;
+      this.a.at = c.at;
       const why = this.held.ofCache(c);
       if (why) {
         this.drop(c, why);
@@ -808,6 +811,7 @@ export class Caches {
     const push = (to: Map<string, ts.Expression[]>, k: string, e: ts.Expression) => void to.set(k, [...(to.get(k) ?? []), e]);
     const fields: Array<{ d: ts.PropertyDeclaration | ts.ParameterDeclaration; of: ts.ClassLikeDeclaration }> = [];
     for (const sf of sources) {
+      this.a.at = sf;
       const visit = (n: ts.Node): void => {
         if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && ts.isVariableDeclarationList(n.parent)) {
           const f = fnOf(n);
@@ -895,6 +899,7 @@ export class Caches {
   /** A variable that outlives the call and keeps what the database answered: what touches it stays as it was. */
   private moduleState(at: ts.Node, name: string, first: readonly ts.Expression[]): void {
     const a = this.a;
+    a.at = at;
     // (A builder of convex-helpers holds no row, and the type of one made from a thousand others is too deep for the checker.)
     const init = ts.isVariableDeclaration(at) && at.initializer ? skipOuter(at.initializer) : undefined;
     if (init && ts.isCallExpression(init) && CUSTOM_BUILDERS.has(a.importOf(init.expression)?.name ?? "")) return;

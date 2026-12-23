@@ -28,9 +28,11 @@ export const LATE_JOB_MS = 5_000;
 /** A turn starts no further suspect once it has taken this long: the CPU limit is counted over the whole turn (§11.2). */
 export const SUSPECTS_TURN_MS = 5_000;
 
+/** The stored error of a kill whose text does not fit in its job's row: an empty text takes the room of a null. */
+export const KILLED_NO_ROOM = "";
 /** The job's last attempt was a kill (in SQL and here): only the second in a row may fail it for good. */
-export const KILLED_SQL = `COALESCE(last_error, '') LIKE '${JOB_KILLED.code}:%'`;
-export const wasKilled = (job: Record<string, unknown>): boolean => String(job.last_error ?? "").startsWith(`${JOB_KILLED.code}:`);
+export const KILLED_SQL = `COALESCE(last_error = '${KILLED_NO_ROOM}' OR last_error LIKE '${JOB_KILLED.code}:%', FALSE)`;
+export const wasKilled = (job: Record<string, unknown>): boolean => job.last_error === KILLED_NO_ROOM || String(job.last_error ?? "").startsWith(`${JOB_KILLED.code}:`);
 
 /** A job: its row, and its id, since SQLite gives the row number of a deleted last row to the next one. */
 export type JobKey = [row: number, jobId: string | null];

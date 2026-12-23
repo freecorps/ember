@@ -12,7 +12,7 @@
 // sees its scope's tables (by their logical names), references resolve relative to the caller's scope, and the
 // parent may only call the public functions of its direct children. Clients never reach component functions.
 
-import { toJSONValue, validate, type GenericValidator, type Infer, type ObjectShape, type ObjectType, type PropertyValidators, type Shape } from "@freecorps/ember-values";
+import { toJSONValue, v, validate, type GenericValidator, type Infer, type ObjectShape, type ObjectType, type PropertyValidators, type Shape } from "@freecorps/ember-values";
 import { EmberError, type FunctionErrorHandler } from "./errors.ts";
 import { checkLimits, type Limits } from "./limits.ts";
 import { idPrefix } from "./ids.ts";
@@ -153,6 +153,8 @@ export interface ComponentDefinition<
   readonly email: ComponentEmailDef<Config> | undefined;
   /** Indexes of `schema` an install leaves out for its config (`DefineComponentOptions.omitIndexes`). */
   readonly omitIndexes: ((config: Config, installName: string) => string[]) | undefined;
+  /** Its internal mutation that hears of its failed jobs (`DefineComponentOptions.jobFailed`), by its local name. */
+  readonly jobFailed: string | undefined;
   /** Its dashboard screens (`DefineComponentOptions.dashboard`), checked, with function names local to it. */
   readonly dashboard: DashboardSpec | undefined;
   /** The shard a `scope: "global"` screen runs on for an install config (`DefineComponentOptions.dashboardShard`). */
@@ -194,6 +196,13 @@ export interface DefineComponentOptions<Name extends string, Modules extends Rec
    * change like any other (a staged backfill).
    */
   omitIndexes?: (config: CV extends GenericValidator ? Infer<CV> : undefined, installName: string) => string[];
+  /**
+   * An internal mutation of this component (`"lib:jobFailed"`, args `jobFailedArgs`) told when a scheduled job of one of
+   * the component's own functions fails for good: its attempts are used up, by errors or by kills (`JobKilled`). The
+   * transaction that fails the job schedules it, so it is never lost, and it runs at least once, as a job of its own. When
+   * that job fails too, nobody is told. Nothing is written for a job that ends well.
+   */
+  jobFailed?: string;
   /**
    * Screens the Ember Dashboard shows for each install (contracts.md "Declarative screens"): plain data naming this
    * component's own functions by reference (`functions.lib.stats`). Checked here: refs that exist, the right kind of
@@ -246,6 +255,10 @@ export function defineComponent<const Name extends string, Modules extends Recor
     if (d.binding !== undefined && !BINDING_NAME.test(d.binding)) throw new Error(`Component ${def.name}: queue ${q}: invalid binding name ${d.binding}`);
   }
   if (def.email && typeof def.email.handler !== "function") throw new Error(`Component ${def.name}: email needs a handler`);
+  if (def.jobFailed !== undefined) {
+    const f = flattenFunctions(def.functions ?? {}).get(def.jobFailed);
+    if (f?.type !== "mutation" || f.visibility !== "internal") throw new Error(`Component ${def.name}: jobFailed must name one of its internal mutations (got ${JSON.stringify(def.jobFailed)})`);
+  }
   const dashboard = def.dashboard === undefined ? undefined : resolveDashboard(def.dashboard, flattenFunctions(def.functions ?? {}), `Component ${def.name}`, "component", def.http?.routes ?? []);
   if (def.dashboardShard !== undefined && dashboard?.scope !== "global") throw new Error(`Component ${def.name}: dashboardShard needs a dashboard with scope "global"`);
   return makeComponent({
@@ -259,6 +272,7 @@ export function defineComponent<const Name extends string, Modules extends Recor
     queues: def.queues as AnyComponentDefinition["queues"],
     email: def.email as AnyComponentDefinition["email"],
     omitIndexes: def.omitIndexes as AnyComponentDefinition["omitIndexes"],
+    jobFailed: def.jobFailed,
     dashboard,
     dashboardShard: def.dashboardShard as AnyComponentDefinition["dashboardShard"],
     children: [],
@@ -682,6 +696,31 @@ export interface ComposedApp {
   email: ComposedEmailHook[];
   /** Dashboard screens: the app's first (key ""), then each install's, with absolute function names. */
   dashboards: DashboardManifest[];
+  /** The function that hears of an install's failed jobs, by the prefix of the install's functions (absolute names). */
+  jobFailed: JobFailedHandlers;
+}
+
+/** `ComposedApp.jobFailed`. */
+export type JobFailedHandlers = ReadonlyMap<string, string>;
+
+/** The arguments of a component's `jobFailed` mutation. */
+export const jobFailedArgs = {
+  jobId: v.string(),
+  /** The job's function, as the component names it (`lib:run`). */
+  fn: v.string(),
+  args: v.any(),
+  /** `<code>: <message>`, as `ctx.scheduler.get` shows it. */
+  error: v.string(),
+};
+
+/** The job that tells a component that its job failed for good; null when nobody is to be told. */
+export function jobFailedNotice(handlers: JobFailedHandlers | undefined, job: { jobId: string; fn: string; error: string }, args: () => unknown): { fn: string; args: Record<string, unknown> } | null {
+  if (!handlers?.size) return null;
+  const prefix = scopePrefix(splitFunctionName(job.fn).path);
+  const fn = handlers.get(prefix);
+  // The notice's own failure tells nobody: no loop.
+  if (fn === undefined || fn === job.fn) return null;
+  return { fn, args: { jobId: job.jobId, fn: job.fn.slice(prefix.length), args: args(), error: job.error } };
 }
 
 export interface ComposedQueue extends ComponentQueueManifest {
@@ -731,9 +770,10 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
   const queues: ComposedQueue[] = [];
   const email: ComposedEmailHook[] = [];
   const dashboards: DashboardManifest[] = [];
+  const jobFailed = new Map<string, string>();
   if (input.app?.dashboard !== undefined) dashboards.push({ key: "", component: null, ...mountDashboard(resolveDashboard(input.app.dashboard, appFns, "defineApp", "app", input.http?.routes ?? []), "/") });
   const installed = input.app?.components ?? [];
-  if (!installed.length) return { schema: input.schema, functions, routes, configs, crons, queues, email, dashboards };
+  if (!installed.length) return { schema: input.schema, functions, routes, configs, crons, queues, email, dashboards, jobFailed };
 
   const base = input.schema.manifest;
   const tables: Record<string, TableManifest> = { ...base.tables };
@@ -804,6 +844,7 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
         if (typeof shard !== "string" || !/^[A-Za-z][A-Za-z0-9_]*:.+$/.test(shard)) throw new Error(`Component ${key}: dashboardShard must be "<kind>:<key>" (got ${JSON.stringify(shard)})`);
         dashboards.push({ key, component: c.name, ...mountDashboard(prefixDashboard(c.dashboard, scopePrefix(p)), prefix), ...(shard !== "global:main" ? { shard } : {}) });
       }
+      if (c.jobFailed !== undefined) jobFailed.set(scopePrefix(p), scopePrefix(p) + c.jobFailed);
       const ownFns = flattenFunctions(c.functions);
       for (const [name, f] of ownFns) {
         if (name.startsWith("@") || name.startsWith("&")) throw new Error(`Component ${key}: function name ${name} is reserved`);
@@ -855,7 +896,7 @@ export function composeApp(input: { schema: SchemaDefinition<any, any>; function
     // The app's own private SQL tables stay with the composed schema (components declare none).
     ...(input.schema.privateSql ? { privateSql: input.schema.privateSql } : {}),
   });
-  return { schema, functions, routes, configs, crons, queues, email, dashboards };
+  return { schema, functions, routes, configs, crons, queues, email, dashboards, jobFailed };
 }
 
 function mountRoute(r: HttpRoute, prefix: string): Pick<HttpRoute, "path" | "pathPrefix"> {

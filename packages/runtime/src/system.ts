@@ -4,6 +4,7 @@ import { getEmberConfig, resolvedCrons, type EmberEnv, type ResolvedCron } from 
 import { CRON_CATCH_UP_MINUTES, cronMatches, parseCron, type CronExpr } from "./cron.ts";
 import { NOT_APPLIED, NOT_SCHEDULED, type BookmarkRow, type RestoreFinishInfo } from "./restore.ts";
 import type { JobInput } from "./shard.ts";
+import { alarmTime } from "./alarm-time.ts";
 import { shardStub } from "./stubs.ts";
 
 const MINUTE = 60_000;
@@ -123,7 +124,7 @@ export class System extends DurableObject<EmberEnv> {
     const retry = this.cronRetryPending() ? Date.now() + CRON_RETRY_MS : null;
     const next = restore === null ? retry : retry === null ? restore : Math.min(restore, retry);
     if (next === null) return cur === null ? undefined : this.ctx.storage.deleteAlarm();
-    return cur === null || cur > next ? this.ctx.storage.setAlarm(next) : undefined;
+    return cur === null || cur > next ? this.ctx.storage.setAlarm(alarmTime(next)) : undefined;
   }
 
   /**
