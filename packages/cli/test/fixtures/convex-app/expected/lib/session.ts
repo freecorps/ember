@@ -14,7 +14,7 @@ export async function callerToken(ctx: AnyCtx): Promise<string | null> {
 /** `callerToken` for queries and mutations (synchronous): added by `ember migrate convex`, actions keep the original. Keep the two in step. */
 export function callerTokenSync(ctx: Exclude<AnyCtx, { runAction: unknown }>): string | null {
   const identity = syncValue(ctx.auth.getUserIdentity());
-  return identity ? identity.subject : null;
+  return syncValue(identity ? identity.subject : null);
 }
 
 /** The caller's token identifier, or UNAUTHENTICATED: an inline union, calling another mixed helper. */
@@ -44,5 +44,5 @@ export function signBody(secret: string, body: string): string {
   const key = enc.encode(secret);
   if (!key.length) throw new DOMException("Zero-length key is not supported", "DataError");
   const mac = hmacSha256(key, enc.encode(body));
-  return btoa(String.fromCharCode(...new Uint8Array(mac)));
+  return syncValue(btoa(String.fromCharCode(...new Uint8Array(mac))));
 }

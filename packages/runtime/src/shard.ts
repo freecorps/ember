@@ -120,7 +120,7 @@ import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
 import { directoryRoleAtBoot, dirRoleName, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
-import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
   broadcastStatus,
@@ -6505,7 +6505,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** Actions run from this shard: calls to this shard skip the RPC hop, so they are not counted against the cap. */
   private actionRunner(): ActionRunner {
-    const self: ShardApi = this;
+    // Called directly, so in the scope of the action: what a query or a mutation refuses here is not the action's.
+    const self = new Proxy<ShardApi>(this, {
+      get: (shard, name) => {
+        const f = Reflect.get(shard, name) as unknown;
+        return typeof f === "function" ? (...args: unknown[]) => outsideAction(() => Reflect.apply(f, shard, args) as unknown) : f;
+      },
+    });
     const raw = (shard: string) => (shard === this.shardName ? self : (shardStub(this.env, this.cfg.schema.manifest, shard) as unknown as ShardApi));
     return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName, misnamed: !isShardId(this.env, this.ctx.id, this.shardName) } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
   }

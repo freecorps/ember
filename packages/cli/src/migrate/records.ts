@@ -54,7 +54,7 @@ export class Records {
   private readonly ended = new Map<FnNode, End[]>();
   private readonly intactly = new Map<ts.Declaration, boolean>();
   private readonly ids = new Map<ts.Node, number>();
-  private written: ReadonlySet<string> | undefined;
+  private written: ReadonlyMap<string, ts.Node[]> | undefined;
 
   /** Whether what `fn` returns at a path goes, by its use at `at`, to what runs it in a query or a mutation: `onSuccess`. */
   readonly isHook: (fn: FnNode, at: ts.Node, path: readonly unknown[]) => boolean;
@@ -110,18 +110,44 @@ export class Records {
     if (!ts.isPropertyAccessExpression(callee) || !CALLS_BACK.has(callee.name.text) || i > (callee.name.text === "then" ? 1 : 0)) return false;
     const ds = this.a.symbolOf(callee.name as ts.Identifier)?.declarations;
     // (Of what has no type, unless the app has a member of that name: `const list: any = { map(f) { kept.f = f; } }`.)
-    if (!ds?.length) return !this.ownMembers().has(callee.name.text);
+    if (!ds?.length) return !this.methodNamed(callee.name.text);
     return ds.every((d) => this.a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
   }
 
+  /** The members of that name that the app writes, on any object or class. */
+  membersOf(name: string): readonly ts.Node[] {
+    return this.ownMembers().get(name) ?? [];
+  }
+  /**
+   * The first of them that an array's `map` may be taken for: a method, or what holds a function or may, that takes a
+   * function first. Not `{ text, map: number[] }`, nor `{ map: (cell: string) => cell.trim() }`: neither is given a callback.
+   */
+  methodNamed(name: string): ts.Node | undefined {
+    const { checker } = this.a;
+    const parts = (t: ts.Type): readonly ts.Type[] => (t.isUnionOrIntersection() ? t.types.flatMap(parts) : [t]);
+    const isOpen = (t: ts.Type): boolean => !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) || checker.typeToString(t) === "{}";
+    const takes = (s: ts.Signature, at: ts.Node): boolean => {
+      const p = s.parameters[0];
+      if (!p) return false;
+      const t = checker.getTypeOfSymbolAtLocation(p, at);
+      const d = p.valueDeclaration;
+      const first = d && ts.isParameter(d) && d.dotDotDotToken && checker.isArrayType(t) ? checker.getTypeArguments(t as ts.TypeReference) : [t];
+      return first.flatMap(parts).some((x) => isOpen(x) || x.getCallSignatures().length > 0 || x.symbol?.name === "Function");
+    };
+    return this.membersOf(name).find((n) => {
+      const e = ts.isPropertyAssignment(n) ? n.initializer : ts.isPropertyAccessExpression(n) ? n : ((n as ts.NamedDeclaration).name ?? n);
+      return parts(checker.getTypeAtLocation(e)).some((t) => isOpen(t) || t.symbol?.name === "Function" || t.getCallSignatures().some((s) => takes(s, e)));
+    });
+  }
   /** The members of objects and classes that the app writes. */
-  private ownMembers(): ReadonlySet<string> {
+  private ownMembers(): ReadonlyMap<string, ts.Node[]> {
     if (this.written) return this.written;
-    const out = new Set<string>();
+    const out = new Map<string, ts.Node[]>();
     this.written = out;
     const visit = (n: ts.Node): void => {
       const name = ts.isObjectLiteralElement(n) || ts.isClassElement(n) ? n.name : ts.isPropertyAccessExpression(n) && writeOf(n) !== undefined ? n.name : undefined;
-      if (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name))) out.add(name.text);
+      const text = name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined);
+      if (text !== undefined) out.get(text)?.push(n) ?? out.set(text, [n]);
       ts.forEachChild(n, visit);
     };
     for (const sf of this.a.program.getSourceFiles()) if (this.a.files.has(sf.fileName)) visit(sf);
@@ -186,7 +212,7 @@ export class Records {
           const i = d && ts.isParameter(d) && ts.isIdentifier(d.name) && !d.dotDotDotToken && !d.initializer ? paramsOf(f).indexOf(d) : -1;
           if (i < 0) return to(r, path);
           const given = x.arguments[i];
-          return !given || x.arguments.slice(0, i + 1).some(ts.isSpreadElement) || this.isWritten(d!) || usesArguments(f) || (path.length && !this.intact(d!)) ? undefined : to(given, path);
+          return !given || x.arguments.slice(0, i + 1).some(ts.isSpreadElement) || this.references.isWritten(d!) || usesArguments(f) || (path.length && !this.intact(d!)) ? undefined : to(given, path);
         };
         return fns?.length ? all(fns.flatMap((f) => (isAsyncFn(f) || f.asteriskToken ? [undefined] : this.a.returnsOf(f).map((r) => (r ? back(f, r) : []))))) : undefined;
       }
@@ -205,7 +231,7 @@ export class Records {
     if (!ds.length || !this.a.inProject(ds[0]!)) return undefined;
     if (ds.every(ts.isFunctionDeclaration)) {
       const own = ds.filter((d) => d.body);
-      return own.length === 1 && !path.length && !this.isWritten(own[0]!) ? own : undefined;
+      return own.length === 1 && !path.length && !this.references.isWritten(own[0]!) ? own : undefined;
     }
     const d = ds.length === 1 ? ds[0]! : undefined;
     if (!d) return undefined;
@@ -218,14 +244,11 @@ export class Records {
       keys.unshift(key);
       v = v.parent.parent;
     }
-    if (!ts.isVariableDeclaration(v) || !ts.isVariableDeclarationList(v.parent) || this.isWritten(d)) return undefined;
+    if (!ts.isVariableDeclaration(v) || !ts.isVariableDeclarationList(v.parent) || this.references.isWritten(d)) return undefined;
     const from = ts.isForOfStatement(v.parent.parent) ? v.parent.parent.expression : v.initializer;
     if (!from) return undefined;
     const p: Key[] = [...(ts.isForOfStatement(v.parent.parent) ? [ITEM as Key] : []), ...keys, ...path];
     return p.length && !this.intact(d) ? undefined : to(from, p);
-  }
-  private isWritten(d: ts.Declaration): boolean {
-    return this.references.of(d).some((r) => writeOf(r) !== undefined);
   }
   /** Whether every use of what a constant holds is seen, and none changes it. */
   private intact(d: ts.Declaration): boolean {

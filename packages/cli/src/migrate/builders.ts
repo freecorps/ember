@@ -598,7 +598,7 @@ function readsClaims(a: Analysis, fn: FnNode, seen = new Set<FnNode>()): boolean
 /** Whether every trigger of a `Triggers` is one the codemod converts (rewrite.ts `triggerRegistrations`). */
 function triggersConverted(a: Analysis, e: ts.Expression): boolean {
   const id = skipOuter(e);
-  const d = a.triggersOf(id);
+  const d = a.registryOf(id);
   if (!d || !ts.isIdentifier(id) || constantOf(a, id) !== d.initializer || !a.registrationsMove(d)) return false;
   return triggerFns(a, d).every((f) => (!isAsync(f) || a.becomesSync(f)) && innerUses(a, f) !== undefined && !nesting(a).mixed.has(f) && !readsClaims(a, f));
 }
@@ -741,7 +741,7 @@ function triggeredTables(a: Analysis): Set<string> | undefined {
     const visit = (n: ts.Node): void => {
       if (ts.isNewExpression(n) && (a.exportOf(n.expression)?.name ?? n.expression.getText()) === "Triggers") {
         const d = outer(n).parent;
-        all &&= ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && a.triggersOf(d.name) === d && a.registrationsMove(d);
+        all &&= ts.isVariableDeclaration(d) && ts.isIdentifier(d.name) && a.registryOf(d.name) === d && a.registrationsMove(d);
       }
       ts.forEachChild(n, visit);
     };
@@ -831,7 +831,7 @@ class Reader {
   /** The `Triggers` whose `wrapDB` it uses: each trigger must be one that Ember fires as well. */
   triggers(of: ts.Expression): void {
     if (this.kind !== "mutation" || !triggersConverted(this.a, of)) return void this.reasons.add(HOW.triggers);
-    const reads = [...new Set(triggerFns(this.a, this.a.triggersOf(of)!).flatMap((f) => triggerReads(this.a, f)))].filter((x) => !this.states?.states.some((s) => s.key === x));
+    const reads = [...new Set(triggerFns(this.a, this.a.registryOf(of)!).flatMap((f) => triggerReads(this.a, f)))].filter((x) => !this.states?.states.some((s) => s.key === x));
     if (reads.length) this.reasons.add(HOW.triggerReads(reads.map((x) => (x === "ctx" ? "what is not known" : `\`ctx.${x}\``)).join(", ")));
   }
   /** `triggers.wrapDB(…)`, there or in a constant. */

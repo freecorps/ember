@@ -657,7 +657,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   if (!ts.isCallExpression(wrapped) || !a.isWrapDB(wrapped)) return undefined;
   const given = skipOuter(wrapped.arguments[0]!);
   if (!ts.isObjectLiteralExpression(given)) return undefined;
-  const registry = a.triggersOf((skipOuter(wrapped.expression) as ts.PropertyAccessExpression).expression);
+  const registry = a.registryOf((skipOuter(wrapped.expression) as ts.PropertyAccessExpression).expression);
   const reads = new Set(registry ? triggerFns(a, registry).flatMap((f) => triggerReads(a, f)).filter((x) => x !== "ctx" && x !== "innerDb") : []);
   if (!reads.size) return undefined;
 

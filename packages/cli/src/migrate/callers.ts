@@ -202,7 +202,7 @@ export class Callers {
   /** `triggers.register(table, fn)` of convex-helpers, wherever it is written: `fn` runs in the mutation that writes. */
   private registersTrigger(call: ts.CallExpression): boolean {
     const callee = skipOuter(call.expression);
-    return ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && !!this.a.triggersOf(callee.expression);
+    return ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && !!this.a.registryOf(callee.expression);
   }
   /** Whether what is at `path` in an argument is a function that `call` runs in a query or a mutation. */
   private runs(call: ts.CallExpression, i: number, path: readonly unknown[]): boolean {
@@ -243,11 +243,13 @@ export class Callers {
       if (bad) return lost(bad);
       // (A field that holds no function is only data: `this.engineId`.)
       for (const m of u.members) {
-        if (!isFnNode(m) && !(ts.isPropertyDeclaration(m) && m.initializer && isFnNode(skipOuter(m.initializer)))) continue;
-        // (One that has no ctx, of a parameter or of the object, only reads data: who calls it by another class says nothing.)
-        const fn = isFnNode(m) ? m : (skipOuter((m as ts.PropertyDeclaration).initializer!) as FnNode);
-        const kin = this.hasCtx(fn) ? this.references.ofKin(m) : [];
-        const at = m.name && textOf(m.name) === undefined ? m : [...this.references.of(m), ...kin].find((r) => !this.isCall(r));
+        const f = isFnNode(m) ? m : ts.isPropertyDeclaration(m) && m.initializer ? skipOuter(m.initializer) : undefined;
+        if (!f || !isFnNode(f)) continue;
+        // (One that has no ctx, of a parameter or of the object, only reads data: who calls it by another class says nothing.
+        // `rows.filter(this.isActive)` in the class above it: another of its name goes there.)
+        const has = this.takesCtx(f) || this.hasCtx(f);
+        const uses = [...this.references.of(m).filter((r) => has || this.references.names(r, m)), ...(has ? this.references.ofKin(m) : [])];
+        const at = m.name && textOf(m.name) === undefined ? m : uses.find((r) => !this.isCall(r));
         if (at) return lost(at);
       }
       return undefined;
