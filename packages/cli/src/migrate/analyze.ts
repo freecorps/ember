@@ -493,7 +493,11 @@ export class Analysis {
     if (d && ts.isImportSpecifier(d)) return { module: (d.parent.parent.parent.moduleSpecifier as ts.StringLiteral).text, name: (d.propertyName ?? d.name).text };
     return undefined;
   }
-  /** The function a callee or handler expression names (in the project): the first, when it may be another (`declaredAs`). */
+  /**
+   * The function a callee or handler expression names (in the project): the first, when it may be another (`declaredAs`).
+   * No answer means "not known": that it is given another value (`reassigned`), that the shared one stays where its copy does
+   * not reach. Never "not the app's", nor "there is nothing to look at": what is decided by it must refuse, or have an item.
+   */
   functionOf(e: ts.Expression): FnNode | undefined {
     e = skipOuter(e);
     if (isFnNode(e)) return e;

@@ -9,6 +9,7 @@
 // several shards, so one tenant's rows could answer another's call: every function that touches it stays as it was.
 import ts from "typescript";
 import { isAsync, promiseText, isFnNode, keyOf, LOGICAL, norm, paramsOf, promiseStatic, skipOuter, writeOf, type Analysis, type FnNode, type Klass } from "./analyze.ts";
+import { CUSTOM_BUILDERS } from "./apis.ts";
 import { either, fnOf, isNull, isUndefined, OR, outer, testOf, triesAround, type Answer, type Held } from "./held.ts";
 
 type Holder = ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement;
@@ -849,6 +850,9 @@ export class Caches {
   /** A variable that outlives the call and keeps what the database answered: what touches it stays as it was. */
   private moduleState(at: ts.Node, name: string, first: readonly ts.Expression[]): void {
     const a = this.a;
+    // (A builder of convex-helpers holds no row, and the type of one made from a thousand others is too deep for the checker.)
+    const init = ts.isVariableDeclaration(at) && at.initializer ? skipOuter(at.initializer) : undefined;
+    if (init && ts.isCallExpression(init) && CUSTOM_BUILDERS.has(a.importOf(init.expression)?.name ?? "")) return;
     // Under other names too: `const m = cache`, `put(cache, id, doc)`, and what is inside it (`const list = cache.get(id)`).
     const refs = first.map((e) => ({ e, alias: false, inside: false }));
     const seen = new Set<ts.Node>();

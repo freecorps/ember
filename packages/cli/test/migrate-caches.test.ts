@@ -622,6 +622,16 @@ export const f = query({ handler: (ctx) => {
     expect(r.out).toMatch(/export const f = (query|mutation)\(\{ handler: \(ctx/);
   });
 
+  it("a builder is no cache: a thousand of them, each made from the one before, are not too deep for TypeScript", () => {
+    const N = 1200;
+    // (From the last to the first, so that the type of each asks for all those under it.)
+    const many = Array.from({ length: N }, (_, i) => `const m${N - i} = customAction(${i === N - 1 ? "action" : `m${N - i - 1}`}, customCtx(async () => ({ k: 1 })));\n`).join("");
+    const cache = "const names = new Map<string, Item | null>();\n";
+    const r = run(`import { customCtx, customAction } from "convex-helpers/server/customFunctions";\n${many}${cache}export const g = m${N}({ args: {}, handler: async () => 1 } as any);\n${q("  const d = await item(ctx, id);\n  names.set(id, d);\n  return names.get(id);")}`);
+    // What is a cache of the module's, beside them, is still seen.
+    expect(r.manual.filter((x) => x.code === "async-handler").map((x) => x.message)).toEqual([expect.stringMatching(/^query f stays async because .*`names`.*a module-level variable/)]);
+  });
+
   it("the same factory called inside the function stays as it was for a reason of its own", () => {
     const source = `function memoize(load: (id: ItemId) => Promise<Item | null>) {
   const cache = new Map<ItemId, Promise<Item | null>>();
