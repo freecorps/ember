@@ -86,6 +86,7 @@ export const emit = (ctx) => { for (const fn of kept) fn(ctx); };
 const hits = [];
 export const onHit = (o) => { hits.push(o); };
 export const hit = (c, by) => { for (const o of hits) o.onHit?.(c); };
+export const onNamed = (name, fn) => { void name; void fn; };
 export const names = (x) => Object.keys(x);
 export const has = (x, k) => k in x;
 export const callPut = (c) => { c.put?.(c); };
@@ -99,6 +100,9 @@ export class Tree { constructor(c, o) { this.o = o; } insert(ctx, doc) { this.o.
 export class Pool { constructor(c, o) { this.o = o; } }
 export class Limiter { constructor(c, o = {}) { this.o = o; this.hooks = []; } on(fn) { this.hooks.push(fn); } limit(ctx, name) { this.o.onLimit?.(ctx); for (const fn of this.hooks) fn(ctx); return { ok: !!ctx.db }; } self(ctx) { return { ok: true, held: ctx }; } }
 `,
+  "../node_modules/meters/package.json": JSON.stringify({ name: "meters", version: "0.0.0", type: "module", main: "index.js", types: "index.d.ts" }),
+  "../node_modules/meters/index.js": "export class Meter { limit(c, n) { return { ok: !!c.db && !!n }; } }",
+  "../node_modules/meters/index.d.ts": "export declare class Meter { limit(c: { db: unknown }, name: string): { ok: boolean } }",
   "../node_modules/boxes/index.d.ts": `export interface AnyCtx { db: unknown }
 export declare function box<T>(value: T): { value: T };
 export declare class Box<T> { constructor(x: T); get(): T; }
@@ -112,6 +116,7 @@ export interface HookOptions { name?: string; onHit?: (c: any) => void }
 export declare function onHit(o: HookOptions): void;
 export declare function hit(ctx: AnyCtx, by: string): void;
 export interface PoolOptions { onComplete: (ctx: any, job: { id: string }) => any }
+export declare function onNamed(name: string, fn: (c: any) => void): void;
 export declare function names(x: AnyCtx | object): string[];
 export declare function has(x: any, k: string): boolean;
 export declare function callPut(c: AnyCtx): void;

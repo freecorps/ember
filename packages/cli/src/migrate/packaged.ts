@@ -266,7 +266,8 @@ export class Packaged {
         let x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
         while (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x)) x = skipOuter(x.expression);
         const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
-        if (d && ts.isVariableDeclaration(d)) names.add(d);
+        // (Data has none, whatever it was given with: `onEvent(name, fn)`.)
+        if (d && ts.isVariableDeclaration(d) && !isDataType(this.a, this.a.checker.getTypeAtLocation(d.name))) names.add(d);
       }
     };
     const visit = (n: ts.Node): void => {
