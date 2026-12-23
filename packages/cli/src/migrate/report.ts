@@ -11,6 +11,9 @@ const esc = (s: string) => s.replace(/\|/g, "\\|");
 export const TOP_ROOTS = 50;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** The functions behind the builders that refuse, each once. */
+export const behind = (refused: MigrateResult["refused"]): number => new Set(refused.flatMap((b) => b.functions)).size;
+
 /** The "Crons" section: a count per class, then what replaces each cron (crons.ts, docs/design/due-indexes.md §11). */
 function cronSection(crons: CronReport[]): string[] {
   if (!crons.length) return [];
@@ -54,6 +57,7 @@ export function renderReport(r: Omit<MigrateResult, "report">, options: MigrateO
   out.push(`| Stay async | ${r.sync.blocked} (listed below) |`);
   for (const [k, n] of [...totals].sort((x, y) => y[1] - x[1])) out.push(`| ${esc(k)} | ${n} |`);
   out.push(`| **Needs a decision** | **${manual.length}** manual, ${review.length} to review, ${useNode.length} "use node" files |`);
+  if (r.refused.length) out.push(`| **Refuse every call** | ${plural(r.refused.length, "function builder")} not converted, ${plural(behind(r.refused), "function")} built with them |`);
   out.push(`| Root items | ${r.roots.rootItems} (manual items with a root blocker of their own) |`);
   out.push(`| Root causes | ${r.roots.rootCauses} |`, "");
 

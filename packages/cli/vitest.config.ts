@@ -6,7 +6,7 @@ import { sourceResolve, weightedShardSequencer } from "../../vitest.shared.mjs";
 const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-builders.test.ts": 194.9,
   "test/migrate-auth-property.test.ts": 152.7,
-  "test/migrate-started.test.ts": 121.7,
+  "test/migrate-started.test.ts": 145,
   "test/migrate-better-auth.test.ts": 108.9,
   "test/migrate-better-auth-writes.test.ts": 102.3,
   "test/migrate-auth-path.test.ts": 100,
@@ -27,6 +27,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-outside-closed.test.ts": 37.4,
   "test/migrate-held.test.ts": 36.8,
   "test/eval-gc.test.ts": 34.6,
+  "test/migrate-touches.test.ts": 32,
   "test/mcp.test.ts": 34.2,
   "test/codegen-claims.test.ts": 31.4,
   "test/codegen-incremental.test.ts": 23.4,

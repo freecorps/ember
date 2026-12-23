@@ -62,6 +62,8 @@
     "@freecorps/ember-expo-updates": "workspace:*",
     "@freecorps/ember-migrations": "workspace:*",
     "@freecorps/ember-testing": "workspace:*",
+    "convex": "1.52.0",
+    "convex-helpers": "0.1.140",
     "wrangler": "^4.157.0"
   },
   "peerDependencies": {
