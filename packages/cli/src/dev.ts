@@ -4,7 +4,7 @@
 
 import { mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, type WorkerBuild } from "./build.ts";
+import { buildWorker, createWorkerBuildContext, dueRuntimeProblem, globalRuntimeProblem, type WorkerBuild } from "./build.ts";
 import { codegen } from "./codegen/index.ts";
 import { authTodosLeftWarning } from "./auth-todo.ts";
 import { TypeOracle } from "./codegen/returnTypes.ts";
@@ -69,9 +69,10 @@ export async function dev(project: Project, opts: DevOptions = {}): Promise<DevS
     const build = await buildWorker(p, { outDir, loaded: gen.loaded, context: buildContext });
     // (With one codegen did reach, its warnings already say that nothing deploys.)
     if (build.authTodosLeft && !build.authTodos) log(`warning: ${authTodosLeftWarning(build.authTodosLeft)}`);
-    // `.due()` on a runtime that does not deliver due rows (#247): refused, like the deploy.
-    const dueProblem = dueRuntimeProblem(gen.manifest.schema as { tables?: Record<string, unknown> }, build.dueIndexes);
-    if (dueProblem) throw new Error(dueProblem);
+    // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: refused, like the deploy.
+    const schema = gen.manifest.schema as { tables?: Record<string, unknown> };
+    const problem = dueRuntimeProblem(schema, build.dueIndexes) ?? globalRuntimeProblem(schema, build.globalIndexes);
+    if (problem) throw new Error(problem);
     log(`built in ${Date.now() - t} ms (${gen.manifest.functions.length} functions, ${(build.bytes / 1024).toFixed(0)} KiB)`);
     return {
       build,

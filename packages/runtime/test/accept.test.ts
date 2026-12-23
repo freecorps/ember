@@ -29,6 +29,7 @@ const acceptThen = async (shard: string, f: (s: DurableObjectState) => void) => 
   await shardStub(shard).restoreAbort().catch(() => undefined);
   await until(() => shardStub(shard).status(shard).then(() => true, () => false)).toBe(true);
 };
+const EPOCH = "0".repeat(31) + "1";
 /** Stopped as before the acceptance: nothing runs, and each way out is there. */
 const stoppedAgain = async (shard: string, why: RegExp) => {
   const { migrationError, accepted } = (await shardStub(shard).status(shard)) as unknown as { migrationError: { code: string; message: string }; accepted: unknown[] };
@@ -70,6 +71,21 @@ describe("the first start with accepted data", () => {
     await restore(shard, (sql) => void INBOX_DDL.forEach((s) => sql.exec(s)));
     expect(await codeOf(shard)).toBeNull();
     expect(await docsOf(shard)).toBe(1);
+  });
+
+  it("asks each Auth object for every user again, in both inboxes: what they hold or applied may be cut too", async () => {
+    const asked: unknown[] = [];
+    const audit = (lane: string) => async (_e: unknown, k: number, _t: string, mark: number, _c: unknown, epoch?: string | null) => (asked.push([lane, k, mark, epoch]), { sent: 0, next: null });
+    const c = { ...v1, auth: { ...v1.auth!, appSync: { ...v1.auth!.appSync!, audit: audit("profile") }, sessionEvents: { ...v1.auth!.sessionEvents!, audit: audit("session") } } } as EmberConfig;
+    deploy(c);
+    const shard = await made("inboxes");
+    await inside(shard, (i) => i.authSessionEvents(shard, 0, SESSIONS as never, { epoch: EPOCH, why: "first", fn: "t:nothing" }));
+    await stop(shard);
+    await acceptThen(shard, () => undefined);
+    await until(() => asked.length).toBe(3);
+    expect(asked.sort()).toEqual([["profile", 0, 0, null], ["profile", 1, 0, null], ["session", 0, 0, null]]);
+    // Its mark is of no epoch: the answers restart it, and so every user held from there.
+    expect(await inside(shard, (_i, s) => s.storage.sql.exec(`SELECT "pseq", "epoch" FROM "_ember_auth_session_hw"`).toArray())).toEqual([{ pseq: 0, epoch: "" }]);
   });
 
   it("has every table of a queue it got a delivery of, one a cut left out included, and none of the other's", async () => {

@@ -127,7 +127,8 @@ import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type 
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
-import { directoryRoleAtBoot, dirRoleName, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs } from "./index-bucket.ts";
+import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
@@ -1178,7 +1179,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * engine then); `dirDeferred`: no `ctx.id.name` and empty storage, so the first call says which role this is.
    * `notApp` is either, read on every entry point (`static` block below).
    */
-  private dir: DirBucket | DirRoot | null = null;
+  private dir: DirBucket | DirRoot | IndexBucket | null = null;
   private dirDeferred = false;
   /** This boot's re-assertion (a bucket only; tests await it through `runInDurableObject`). */
   reasserting: Promise<void> | null = null;
@@ -1348,7 +1349,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const stored = allStoredMeta(this.ctx.storage.sql, this.driver);
     // The shard catalog's directory roles (catalog §2.1), before anything else: a bucket or the root never runs the app
     // boot (no runtime DDL, bookmark, migration or engine, I9).
-    const dir = directoryRoleAtBoot(stored, this.ctx.id.name);
+    const dir = await this.indexBucketFirst(directoryRoleAtBoot(stored, this.ctx.id.name));
     if (dir !== null) {
       this.notApp = true;
       if (dir === "deferred") this.dirDeferred = true;
@@ -1362,10 +1363,30 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
+   * An index bucket is emptied before it takes its role when its data cannot be trusted, or when an older runtime, which
+   * does not know the name, booted the empty object as an app shard (docs/design/routing.md §3.2). Its shards send it all
+   * again. One that holds an app shard's data is left alone: null, and it refuses every directory call.
+   */
+  private async indexBucketFirst(dir: ReturnType<typeof directoryRoleAtBoot>): Promise<ReturnType<typeof directoryRoleAtBoot>> {
+    if (dir === null || dir === "deferred" || dir.role.kind !== "gidx") return dir;
+    const state = indexBucketState(this.driver, dir.persisted);
+    if (state === "ok") return dir;
+    if (state === "app") {
+      console.error(`ember: ${dirRoleName(dir.role)} holds the data of an app shard: it is left as it is, and refuses every call of a global index`);
+      return null;
+    }
+    console.error(`ember: ${dirRoleText(dir.role)} starts empty, and its shards send its entries again: ${state === "halfway" ? "a transaction of it was saved halfway" : "it had tables and no role, as a runtime without global indexes leaves it"}`);
+    await this.ctx.storage.deleteAll();
+    this.writeAlarm(null);
+    return { ...dir, persisted: false };
+  }
+
+  /**
    * A bucket's boot (slice 6a′, DD1): the generation its secret carries starts or restarts the availability watch, and
    * a running watch keeps its alarm. Nothing on a root, nor before a bump.
    */
   private async bucketBooted(): Promise<void> {
+    if (this.dir instanceof IndexBucket) await this.armDirAlarm(this.dir.nextAt());
     if (!(this.dir instanceof DirBucket)) return;
     const bucket = this.dir;
     if (DIR_TEST_FLAG && dirTest.bucketBoots) {
@@ -1410,7 +1431,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * re-assertion), and the root reads the secret, the registry, `global:main` (its refinement only, off every
    * first-write path) and the buckets through `host` (catalog §4.5).
    */
-  private openDir(role: DirRole, persisted: boolean): DirBucket | DirRoot {
+  private openDir(role: DirRole, persisted: boolean): DirBucket | DirRoot | IndexBucket {
+    if (role.kind === "gidx") return new IndexBucket(this.ctx.storage, role, persisted);
     const raw = this.env as unknown as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === "string" && v ? v : "unknown");
     return openDirectory(this.ctx.storage, role, persisted, (a) => (rootStub(this.env) as unknown as Shard).dirOccupy(a), {
@@ -3289,9 +3311,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * a bucket RPC never runs on the root or an app shard, and the reverse.
    */
   private dirFor(want: { kind: "bucket"; b: number }): DirBucket | DirRefusal;
+  private dirFor(want: { kind: "gidx"; b: number }): IndexBucket | DirRefusal;
   private dirFor(want: { kind: "root" }): DirRoot | DirRefusal;
-  private dirFor(want: DirRole): DirBucket | DirRoot | DirRefusal {
-    if (want.kind === "bucket" && !isBucketNumber(want.b)) return refuse("DirectoryRole", "bucket", `not a bucket: ${String(want.b)}`);
+  private dirFor(want: DirRole): DirBucket | DirRoot | IndexBucket | DirRefusal {
+    if (want.kind !== "root" && !isBucketNumber(want.b)) return refuse("DirectoryRole", "bucket", `not a bucket: ${String(want.b)}`);
     if (this.dirDeferred && !this.appBooting && isDirectoryId(this.env, this.ctx.id, want)) {
       this.dirDeferred = false;
       this.dir = this.openDir(want, false);
@@ -3299,8 +3322,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     const d = this.dir;
     if (!d) return refuse("DirectoryRole", "app", "a directory call reached an app shard");
-    if (!sameRole(d.role, want)) return refuse("DirectoryRole", "role", `a ${want.kind} call reached ${d.role.kind === "root" ? "the directory root" : `bucket ${d.role.b}`}`);
+    if (!sameRole(d.role, want)) return refuse("DirectoryRole", "role", `a ${want.kind} call reached ${dirRoleText(d.role)}`);
     return d;
+  }
+
+  /** Index bucket RPC (docs/design/routing.md §3.3): what a shard has for it, of every index. */
+  async gidxReceive(a: GidxReceiveArgs): Promise<ReturnType<IndexBucket["receive"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.receive(a) : d;
+  }
+
+  /** Index bucket RPC (docs/design/routing.md §3.5): the shards that claim a key. */
+  async gidxLookup(a: GidxLookupArgs): Promise<ReturnType<IndexBucket["lookup"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.lookup(a) : d;
+  }
+
+  /** Index bucket RPC (docs/design/routing.md §3.7, §3.8): builds, removals and `forget`. */
+  async gidxManage(a: GidxManageArgs): Promise<ReturnType<IndexBucket["manage"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.manage(a) : d;
   }
 
   /** Bucket RPC `dirRegister` (catalog §5): registers `shard` (its group occupied in the root first, §4.5). */
@@ -3648,6 +3689,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (next !== null) await this.ctx.storage.setAlarm(alarmTime(next));
   }
 
+  /** Never throws: the platform drops an alarm that failed often enough. */
+  private async indexBucketAlarm(bucket: IndexBucket): Promise<void> {
+    try {
+      bucket.work();
+    } catch (e) {
+      console.error(`ember: ${dirRoleText(bucket.role)} could not delete void entries`, e);
+      this.writeAlarm(Date.now() + 60_000);
+    }
+  }
+
   /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
   private async enterApp(name: string): Promise<boolean> {
     if (this.dir) {
@@ -3657,6 +3708,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const t0 = performance.now();
         try {
           if (this.dir instanceof DirRoot) await this.rootAlarm(this.dir);
+          else if (this.dir instanceof IndexBucket) await this.indexBucketAlarm(this.dir);
           else await this.bucketAlarm(this.dir);
         } catch (e) {
           // An alarm that throws is an error point, as a directory RPC's is (review A n3).
@@ -3666,7 +3718,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (metricsEnabled(this.env)) this.recordDirectory("alarm", t0, null);
         return false;
       }
-      throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached the shard catalog's ${this.dir.role.kind === "root" ? "directory root" : `bucket ${this.dir.role.b}`}`);
+      throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached ${this.dir.title}`);
     }
     this.appBooting ??= this.ctx.blockConcurrencyWhile(async () => {
       this.dirDeferred = false;
@@ -6253,7 +6305,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const had = this.hasInbox();
     const answer = this.driver.transaction(() => {
       if (!had) for (const q of INBOX_DDL) this.driver.exec(q);
-      return lineage ? inboxRecord(this.driver, source, rows, lineage) : inboxRecord(this.driver, source, rows);
+      return lineage ? inboxRecord(this.driver, source, rows, lineage, Date.now()) : inboxRecord(this.driver, source, rows, undefined, Date.now());
     });
     this.inboxTables = true;
     this.nextInboxAt = undefined;
@@ -6285,11 +6337,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
-   * In a restore's applied transaction: the audit is owed to every Auth shard, from the marks recorded with the bookmark
+   * In a restore's applied transaction (or an acceptance's: from 0): the audit is owed to every Auth shard, from the marks recorded with the bookmark
    * restored (never the marks held now: a delivery since the restart may have raised them, B2), merged with an audit
    * the restored state still owes (m1).
    */
-  private oweInboxAudit(info: RestoreFinishInfo): void {
+  private oweInboxAudit(info: Pick<RestoreFinishInfo, "rows" | "bookmark">): void {
     const n = this.cfg.auth?.appSync?.shards;
     if (n) this.setMeta(PROFILE_AUDIT, JSON.stringify(inboxAuditOwed(n, info.rows, info.bookmark, this.auditOwed(PROFILE_AUDIT), crypto.randomUUID())));
     const m = this.cfg.auth?.sessionEvents?.shards;
@@ -6311,7 +6363,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const sync = this.cfg.auth!.appSync!;
       // #396: a page of a lineage sweep (the users held from an Auth shard whose outbox has a newer epoch), each its own
       // transaction; the rows it writes are reconciled below with the other due users.
-      if (inboxSweeping(this.driver)) this.driver.transaction(() => inboxSweep(this.driver, SWEEP_PAGE, sync.home));
+      if (inboxSweeping(this.driver)) this.driver.transaction(() => inboxSweep(this.driver, SWEEP_PAGE, sync.home, Date.now()));
       const due = inboxDueUsers(this.driver, Date.now(), MAX_JOBS_PER_ALARM);
       if (!due.length) return;
       if (this.gatedOnCatalog() && !(await this.catalogReadyForJobs())) {
@@ -6327,7 +6379,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // older than 7 days (or one recorded to be reconciled) is reconciled through the user's home (its id's tag), never
       // applied blindly: their homes are read together after (#396: `rows`, one call per home), then each is picked again.
       const late: InboxRow[] = [];
+      const from = Date.now();
       for (const userId of due) {
+        if (this.inboxCut(from)) break;
         const row = await this.applyInboxUser(userId);
         if (row) late.push(row);
       }
@@ -6421,8 +6475,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       const p = this.driver.transaction(() => (before?.(), inboxPick(this.driver, userId, Date.now())));
       if (!p) return null;
       if (p.late) return p.row;
-      const { key, at } = p.row.args;
-      if (key === marked || !this.inboxCareful(Math.max(p.row.nextAt, at), p.row.error)) return this.applyInboxRow(p.row), null;
+      const { key } = p.row.args;
+      if (key === marked || !this.inboxCareful(p.row.nextAt, p.row.error)) return this.applyInboxRow(p.row), null;
       marked = key;
       await this.markSubscriber({ lane: "profile", userId, source: p.row.source, key });
     }
@@ -6443,8 +6497,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * The turn that finds a marker (`recordSubscriberKill`) runs no subscriber: the shard's other work gets that turn whole.
    * Nothing is written while there is no sign.
    */
-  private async authEventsTurn(retry: boolean): Promise<void> {
+  private async authEventsTurn(retry: boolean, started = Date.now()): Promise<void> {
     this.inboxMarking = retry || this.inboxSuspect;
+    this.inboxTurnAt = started;
     const marks = this.inboxMarks;
     if (this.cfg.auth?.appSync) await this.authInboxTurn();
     if (this.cfg.auth?.sessionEvents) await this.authSessionsTurn();
@@ -6457,10 +6512,24 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
   /** Markers written by this instance. */
   private inboxMarks = 0;
+  /** When this alarm turn began. */
+  private inboxTurnAt = 0;
 
-  /** Whether an entry due since `since` runs under a marker: a sign of a kill, its own lateness or last failure included. */
+  /**
+   * Whether an entry due since `since` runs under a marker: a sign of a kill, its own lateness or last failure included. Late
+   * is counted to the turn's start: what this turn waited for (an audit's call, the entries before) is no sign.
+   */
   private inboxCareful(since: number, error: string | null): boolean {
-    return this.inboxMarking || Date.now() - since > LATE_JOB_MS || subscriberKilled(error);
+    return this.inboxMarking || this.inboxTurnAt - since > LATE_JOB_MS || subscriberKilled(error);
+  }
+
+  /**
+   * Whether an inbox that began at `from` starts no further entry: each under a marker is there because one may be close to
+   * the shard's limits, and many slow ones would reach them together, with the last one blamed (as a job suspect's turn).
+   * What it leaves is late in the next turn, and so runs under markers too.
+   */
+  private inboxCut(from: number): boolean {
+    return this.inboxMarking && Date.now() - from > SUSPECTS_TURN_MS;
   }
 
   private async markSubscriber(m: SubscriberMark): Promise<void> {
@@ -6627,13 +6696,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       this.stuckWarned = 0;
       const asks = new Map<number, Array<{ userId: string; reason: ResyncReason }>>();
       let room = MAX_JOBS_PER_ALARM;
+      const from = Date.now();
       for (const { userId, source, at } of due) {
+        if (this.inboxCut(from)) break;
         // A user's events in a row while they apply; one that fails has backed off, and what is left past `room` is still due.
         for (let marked: string | null = null; room > 0; ) {
           const t = this.driver.transaction(() => sessionPick(this.driver, userId, source, now));
           if (t && "ask" in t) asks.set(source, [...(asks.get(source) ?? []), { userId, reason: t.ask }]);
           if (!t || "ask" in t) break;
           const { key } = t.apply.args;
+          if (key !== marked && this.inboxCut(from)) break;
           if (key !== marked && this.inboxCareful(at, t.apply.state.error)) {
             // Picked again after the wait: a delivery, or a skip, may have changed what comes next.
             marked = key;
@@ -7146,7 +7218,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (marked) await this.ctx.storage.sync();
       if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       if (this.due.active) await this.dueTurn(gateFailed);
-      if (kind === "normal") await this.authEventsTurn(retry);
+      if (kind === "normal") await this.authEventsTurn(retry, started);
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
       // neither maintenance nor the outbox nor publishing. It never rejects, and records in its own transactions.
       if (this.hasAuthCommands()) commands = this.authCommandsTurn();
@@ -8938,6 +9010,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
                 if (kindReceivesReplicated(this.cfg.schema.manifest, shardKindOf(shard))) this.setMeta(BCAST_PENDING, "resync");
                 if (this.otherSources().length) this.setMeta(COPIES_OWED, "1");
               }
+              // So is what Better Auth's inboxes hold and applied (#235): every user is asked for, their sessions in full.
+              if (this.driver.exec("SELECT 1 AS x FROM pragma_table_info('_ember_auth_sev') LIMIT 1").rows.length) sessionForget(this.driver);
+              this.oweInboxAudit({ rows: [], bookmark: "" });
               this.writeAlarm(Date.now() + 1_000);
             },
           },
@@ -9459,6 +9534,9 @@ export const SHARD_ENTRY_POINTS = [
   "dirLosses",
   "restorePrepared",
   "dirCheckOccupancy",
+  "gidxReceive",
+  "gidxLookup",
+  "gidxManage",
   "dirRootEvidence",
   "registerShard",
   "dirStart",
@@ -9563,7 +9641,7 @@ const isCapError = (e: unknown): boolean => e instanceof EmberError && (e.code =
 /** `ember replicas migrate`'s pause refused the commit (`refuseIfPaused`): nothing ran, a job waits uncharged (A-M1). */
 const isPauseError = (e: unknown): e is EmberError => e instanceof EmberError && e.code === "Unavailable" && (e.data as UnavailableData | undefined)?.reason === "maintenance";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirReport", "dirReportFence", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirReport", "dirReportFence", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy", "gidxReceive", "gidxLookup", "gidxManage"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 Shard.recordDirectoryEntryPoints(DIR_ENTRY_POINTS);

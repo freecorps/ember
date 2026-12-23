@@ -3,7 +3,7 @@ import { getEmberConfig, type EmberEnv } from "./config.ts";
 import type { SchemaManifest } from "./engine-types.ts";
 import type { Shard } from "./shard.ts";
 import { countedStub } from "./singletons.ts";
-import { DIR_ROOT, dirName, type DirRole } from "./directory.ts";
+import { DIR_ROOT, dirName, dirRoleName, type DirRole } from "./directory.ts";
 import type { System } from "./system.ts";
 
 /**
@@ -109,6 +109,11 @@ export function dirStub(env: EmberEnv, b: number): DurableObjectStub<Shard> {
   return env.SHARD.get(env.SHARD.idFromName(dirName(b))) as unknown as DurableObjectStub<Shard>;
 }
 
+/** An index bucket, `_dir:gidx:<b>` (docs/design/routing.md §3.2): as `dirStub`, no singleton and no location hint. */
+export function gidxStub(env: EmberEnv, b: number): DurableObjectStub<Shard> {
+  return env.SHARD.get(env.SHARD.idFromName(dirRoleName({ kind: "gidx", b }))) as unknown as DurableObjectStub<Shard>;
+}
+
 /** The shard catalog's directory root, `_dir:root` (catalog C1): a singleton, every RPC counted under `root`. */
 export function rootStub(env: EmberEnv): DurableObjectStub<Shard> {
   return singletonStub(env, "root");
@@ -119,7 +124,7 @@ export function rootStub(env: EmberEnv): DurableObjectStub<Shard> {
  * `ctx.id.name`, empty storage) takes a role only from a call whose target passes `idFromName(<name>).equals(id)`.
  */
 export function isDirectoryId(env: EmberEnv, id: DurableObjectId, role: DirRole): boolean {
-  return env.SHARD.idFromName(role.kind === "root" ? DIR_ROOT : dirName(role.b)).equals(id);
+  return env.SHARD.idFromName(dirRoleName(role)).equals(id);
 }
 
 /** Whether `id` is the Durable Object of the shard named `shard` (local: no stub, no RPC). */

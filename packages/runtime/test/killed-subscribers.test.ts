@@ -151,7 +151,7 @@ describe.concurrent("a subscriber that kills its shard", { timeout: 60_000 }, ()
 });
 
 describe("the marker", () => {
-  type Inner = { authEventsTurn(retry: boolean): Promise<void>; recordSubscriberKill(): Promise<boolean>; driver: { rowsWritten: number; transactions?: number }; getMeta(k: string): string | null; setMeta(k: string, v: string): void };
+  type Inner = { authEventsTurn(retry: boolean, started?: number): Promise<void>; recordSubscriberKill(): Promise<boolean>; driver: { rowsWritten: number; transactions?: number }; getMeta(k: string): string | null; setMeta(k: string, v: string): void };
   /** `sessions` delivered, and `f` run before any alarm of the shard can. */
   const held = <R>(shard: string, sessions: SessionDelivery[], f: (i: Inner, s: DurableObjectState) => Promise<R>) =>
     inDO(shardStub(shard), (i, s) =>
@@ -182,6 +182,56 @@ describe("the marker", () => {
     // Four rows per event: the app's own, the change log's, the user's, and the entry's delete. After a sign of a kill the
     // marker's too, and its delete at the turn's end.
     expect(cost).toMatchObject({ normal: { rows: 40, marks: 0 }, careful: { marks: 10 }, again: { rows: 40, marks: 0 }, left: null, applied: 40 });
+  });
+
+  const marking = async <R>(i: Inner, f: () => Promise<R>) => {
+    const set = vi.spyOn(i, "setMeta");
+    try {
+      await f();
+      return set.mock.calls.filter(([key]) => key === "auth_inflight").length;
+    } finally {
+      set.mockRestore();
+    }
+  };
+  const ran = (s: DurableObjectState) => Number(s.storage.sql.exec(`SELECT COUNT(*) AS n FROM "runs"`).one().n);
+
+  it("is not for rows that waited elsewhere: committed long ago on their Auth shard, or due since this turn began", async () => {
+    const shard = "org:kill-backlog";
+    const out = await held(shard, ten(), async (i, s) => {
+      const old = [1, 2, 3, 4, 5].map((n) => profile(n, `p${n}`)).map((r) => ({ ...r, args: { ...r.args, at: Date.now() - 60_000 } }));
+      await (i as unknown as Shard).authInbox(shard, 0, old as never, lineage("killers:sync"));
+      s.storage.sql.exec(`UPDATE "_ember_auth_sev" SET "next_at" = "next_at" - 20000`);
+      const waited = await marking(i, () => i.authEventsTurn(false, Date.now() - 20_000)); // an audit's calls, slow jobs
+      const all = ran(s);
+      // The same lateness as the turn begins is a sign, of a profile row as of an event.
+      await (i as unknown as Shard).authInbox(shard, 0, [profile(6, "p6"), profile(7, "p7")] as never, lineage("killers:sync"));
+      s.storage.sql.exec(`UPDATE "_ember_auth_inbox" SET "next_at" = "next_at" - 20000`);
+      return { waited, all, late: await marking(i, () => i.authEventsTurn(false)) };
+    });
+    expect(out).toEqual({ waited: 0, all: 15, late: 2 });
+  });
+
+  it("goes with a limit: past 5 s an inbox starts no further entry, and the next turn goes on, under markers too", async () => {
+    const shard = "org:kill-limit";
+    const real = Date.now.bind(Date);
+    let clock = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => real() + clock);
+    const out = await held(shard, ten(), async (i, s) => {
+      await (i as unknown as Shard).authInbox(shard, 0, Array.from({ length: 10 }, (_, n) => profile(n + 1, `p${n}`)) as never, lineage("killers:sync"));
+      const mark = i.setMeta.bind(i);
+      i.setMeta = (k, v) => (k === "auth_inflight" && (clock += 2_000), mark(k, v)); // each entry takes 2 s
+      const turns: number[] = [];
+      for (let left = 20; left > 0 && turns.length < 20; left = 20 - ran(s)) {
+        const before = ran(s);
+        const marks = await marking(i, () => i.authEventsTurn(turns.length === 0));
+        expect(marks).toBe(ran(s) - before);
+        turns.push(marks);
+      }
+      i.setMeta = mark;
+      return { turns, marked: await marking(i, () => i.authEventsTurn(false)) };
+    }).finally(() => now.mockRestore());
+    // Three of each inbox (0 s, 2 s, 4 s) in a turn, and none is left out.
+    expect(out).toEqual({ turns: [6, 6, 6, 2], marked: 0 });
   });
 
   it("charges only the entry it names, and only while that is still there", async () => {

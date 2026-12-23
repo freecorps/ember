@@ -199,10 +199,10 @@ function checkedRow(source: number, r: InboxDelivery): { userId: string; uver: n
  * Without `lineage`: ordered by the mark as before, answered the mark alone, until the source has an epoch here; then
  * refused by throwing (its rows cannot be ordered against that epoch's numbering; that sender retries them).
  */
-export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[]): number;
-export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage: InboxLineage): InboxAnswer;
-export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage?: InboxLineage): number | InboxAnswer {
-  const a = record(sql, source, rows, lineage);
+export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage?: undefined, now?: number): number;
+export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage: InboxLineage, now?: number): InboxAnswer;
+export function inboxRecord(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage?: InboxLineage, now = 0): number | InboxAnswer {
+  const a = record(sql, source, rows, lineage, now);
   if (lineage) return a;
   if ("refused" in a) throw new Error(`authInbox: Auth shard ${source} sent rows without a lineage epoch, and this shard holds its epoch ${a.epoch} (#396): refused, never recorded (an Auth shard's runtime older than this one's?)`);
   return a.mark;
@@ -228,7 +228,8 @@ export function deliveryRewound(rows: ReadonlyArray<{ pseq: number; args: { key?
   return typeof tip === "number" && tip < mark;
 }
 
-function record(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage?: InboxLineage): InboxAnswer {
+/** `now`: when the rows are due, which says later how late one is (a sign that its turn was killed). */
+function record(sql: Sql, source: number, rows: readonly InboxDelivery[], lineage: InboxLineage | undefined, now: number): InboxAnswer {
   const hw = sql.exec(`SELECT "pseq", "epoch", "gen", "key" FROM "_ember_auth_inbox_hw" WHERE "source" = ?`, source).rows[0];
   const stored = typeof hw?.epoch === "string" ? hw.epoch : null;
   const unknown = stored === UNKNOWN_LINEAGE;
@@ -263,8 +264,8 @@ function record(sql: Sql, source: number, rows: readonly InboxDelivery[], lineag
     // A row of a user backing off waits with the user's other rows: deliveries never pace a failing subscriber.
     // Replaced, not refused: a half-written delivery the operator accepted (#493) may hold it without its mark.
     sql.exec(
-      `INSERT OR REPLACE INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args", "next_at") VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX("next_at") FROM "_ember_auth_inbox" WHERE "userId" = ?), 0))`,
-      source, r.pseq, c.userId, c.uver, c.fn, c.json, c.userId,
+      `INSERT OR REPLACE INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args", "next_at") VALUES (?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX("next_at") FROM "_ember_auth_inbox" WHERE "userId" = ?), ?))`,
+      source, r.pseq, c.userId, c.uver, c.fn, c.json, c.userId, now,
     );
   }
   // Read in this transaction: the mark only rises in one epoch, and restarts with a newer one.
@@ -325,7 +326,7 @@ export const SWEEP_PAGE = 500;
  * than the one it was applied under (0); without `home` (an older hook) it is reconciled at every source's switch.
  * Answers whether a sweep is left to run.
  */
-export function inboxSweep(sql: Sql, limit = SWEEP_PAGE, home?: (userId: string) => number): boolean {
+export function inboxSweep(sql: Sql, limit = SWEEP_PAGE, home?: (userId: string) => number, now = 0): boolean {
   const hw = sql.exec(`SELECT "source", "gen", "sweep" FROM "_ember_auth_inbox_hw" WHERE "sweep" IS NOT NULL ORDER BY "source" LIMIT 1`).rows[0];
   if (!hw) return false;
   const source = Number(hw.source);
@@ -357,8 +358,8 @@ export function inboxSweep(sql: Sql, limit = SWEEP_PAGE, home?: (userId: string)
       `INSERT INTO "_ember_auth_inbox" ("source", "pseq", "userId", "uver", "fn", "args", "next_at")
        VALUES (?1, (SELECT MIN(0, COALESCE(MIN("pseq"), 0)) - 1 FROM "_ember_auth_inbox" WHERE "source" = ?1), ?2, ?3, ?4,
          json_object('event', 'update', 'user', json_object('id', ?2), 'key', ?5, 'uver', ?3, 'at', 0, 'gen', ?6),
-         COALESCE((SELECT MAX("next_at") FROM "_ember_auth_inbox" WHERE "userId" = ?2), 0))`,
-      from, id, RECONCILE_UVER, sw.fn, key + id, gen,
+         COALESCE((SELECT MAX("next_at") FROM "_ember_auth_inbox" WHERE "userId" = ?2), ?7))`,
+      from, id, RECONCILE_UVER, sw.fn, key + id, gen, now,
     );
   }
   const last = page.length ? String(page.at(-1)!.userId) : sw.after;

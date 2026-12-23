@@ -4,7 +4,7 @@ import { weightedShardSequencer, workerdSourceResolve } from "../../vitest.share
 
 // The bucketed catalog's slice-2 test flag (catalog §13, W24) is a build-time constant of the `catalog` project only:
 // every other runtime test runs the build that ships (the flag off), never a Worker var or secret.
-const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-reports.test.ts", "test/directory-reader.test.ts", "test/catalog-gate-buckets.test.ts", "test/catalog-replica-targets.test.ts", "test/directory-migrate.test.ts", "test/directory-born.test.ts", "test/directory-migrate-bench.test.ts", "test/directory-losses.test.ts", "test/directory-recovery.test.ts", "test/directory-admission-bench.test.ts", "test/directory-root-loss.test.ts", "test/directory-upsert-switch.test.ts", "test/directory-acceptance.test.ts", "test/directory-acceptance-boots.test.ts", "test/directory-acceptance-list.test.ts"];
+const CATALOG_FLAG_ON = ["test/index-bucket.test.ts", "test/directory-legacy.test.ts", "test/directory-reports.test.ts", "test/directory-reader.test.ts", "test/catalog-gate-buckets.test.ts", "test/catalog-replica-targets.test.ts", "test/directory-migrate.test.ts", "test/directory-born.test.ts", "test/directory-migrate-bench.test.ts", "test/directory-losses.test.ts", "test/directory-recovery.test.ts", "test/directory-admission-bench.test.ts", "test/directory-root-loss.test.ts", "test/directory-upsert-switch.test.ts", "test/directory-acceptance.test.ts", "test/directory-acceptance-boots.test.ts", "test/directory-acceptance-list.test.ts"];
 // The replicated tables' test flag (#220, docs/design/replicated-snapshots.md D-r15; since slice 3 its test knobs and the
 // default layout only, D-73): the same kind of
 // build-time constant, of the `replicas` project only. That project carries the directory's test knobs too (knobs
@@ -93,14 +93,14 @@ export default defineConfig({
       },
     }),
   ],
-  // test/directory-model and test/replicated-model are the Node model checks (vitest.model.config.ts).
+  // test/directory-model, test/replicated-model and test/gidx-model are the Node model checks (vitest.model.config.ts).
   test: {
     testTimeout: 20_000,
     hookTimeout: 20_000,
     fileParallelism: false,
     sequence: { sequencer: weightedShardSequencer(RUNTIME_WEIGHTS, 5) },
     projects: [
-      { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
+      { extends: true, define: STRICT, test: { name: "runtime", exclude: [...configDefaults.exclude, "test/directory-model/**", "test/replicated-model/**", "test/gidx-model/**", ...CATALOG_FLAG_ON, ...REPLICAS_FLAG_ON, ...DUE_FLAG_ON, ...CUT_FLAG_ON] } },
       { extends: true, define: { ...STRICT, __EMBER_DUE_TEST__: "true" }, test: { name: "due", include: DUE_FLAG_ON } },
       { extends: true, define: { ...STRICT, __EMBER_CUT_TEST__: "true", __EMBER_DUE_TEST__: "true" }, test: { name: "cut", include: CUT_FLAG_ON } },
       { extends: true, define: { ...STRICT, __EMBER_DIR_TEST__: "true" }, test: { name: "catalog", include: CATALOG_FLAG_ON } },

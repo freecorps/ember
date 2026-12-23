@@ -17,6 +17,7 @@ import * as app from "./app.ts";
 import { shapes } from "./shapes.ts";
 
 export { System } from "@freecorps/ember-runtime";
+export { SessionsOneAuth, SessionsTwoAuth } from "./session-events-world.ts";
 export { OrgStripeFourAuth, OrgStripeOneAuth } from "./org-stripe.ts";
 export { InitWritesFourAuth, InitWritesOneAuth } from "./init-writes.ts";
 export { OrgFrozenFourAuth, OrgFrozenOneAuth, OrgGetterFourAuth, OrgGetterOneAuth, OrgInstanceFourAuth, OrgInstanceOneAuth } from "./org-options.ts";
@@ -178,19 +179,21 @@ export class ShardsCommandsAuth extends shardsCommands.Auth {
  * `tenantHooks.on` is the app's `before` hooks (its answer included), `down` an Auth shard no other can read.
  */
 export const tenantCommands: { system?: string[]; userShard?: string; orgMemberUsers?: boolean } = {};
-export const tenantHooks: { on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
+export const tenantHooks: { /** Better Auth's own hooks around a member's removal. */ removing?: ((when: "before" | "after") => void) | undefined; on?: ((model: string, op: string, row: Record<string, unknown>) => unknown) | undefined; down?: number | undefined; /** Each `applyCommands` call goes through it: `abort` resets the Auth shard it reached, its storage kept. */ apply?: ((call: { run(): Promise<AuthCommandOut[]>; abort(): void }) => Promise<AuthCommandOut[]>) | undefined } = {};
 const tenantHooksOf = (model: string) => Object.fromEntries(["create", "update", "delete"].map((op) => [op, { before: async (row: Record<string, unknown>) => tenantHooks.on?.(model, op, row) }]));
 const tenantOptions = {
   emailAndPassword: { enabled: true },
   baseURL: ORIGIN,
   trustedOrigins: [ORIGIN],
-  databaseHooks: Object.fromEntries(["user", "session", "member", "teamMember", "organization"].map((m) => [m, tenantHooksOf(m)])),
+  databaseHooks: Object.fromEntries(["user", "session", "member", "teamMember", "organization", "invitation"].map((m) => [m, tenantHooksOf(m)])),
+  session: { cookieCache: { enabled: true } },
   user: { additionalFields: { locale: { type: "string", required: false }, tier: { type: "string", required: false, input: false }, vault: { type: "string", required: false, returned: false } } },
   plugins: [
     organization({
       teams: { enabled: true },
       ac: createAccessControl({ project: ["read"] }),
       dynamicAccessControl: { enabled: true },
+      organizationHooks: { beforeRemoveMember: async () => tenantHooks.removing?.("before"), afterRemoveMember: async () => tenantHooks.removing?.("after") },
       // `stripeCustomerId` as the stripe plugin's organization mode declares it.
       schema: { member: { additionalFields: { seat: { type: "number", required: false, input: false } } }, organization: { additionalFields: { stripeCustomerId: { type: "string", required: false, input: false } } } },
     }),
@@ -249,7 +252,14 @@ export class TenantFourAuth extends tenantFour.Auth {
  * kept by any other shard that happened to boot meanwhile (`global:main`, called to register a new shard).
  */
 export type CommandsHost = { commands: typeof auth.commands };
+export type SessionsHost = Pick<typeof auth, "sessionEvents">;
 export const commandsTo = new Map<string, CommandsHost>();
+/** #235 slice 5b: whose session events an app shard gets, by its id, the same way (`session-events.test.ts`). */
+export const sessionsFrom = new Map<string, SessionsHost>();
+/** The rows of session events each app shard named here is sent, as they arrive. */
+export const sessionWire = new Map<string, unknown[]>();
+/** How many of them each delivery to it carried. */
+export const sessionCalls = new Map<string, number[]>();
 export class Shard extends EmberShard {
   constructor(ctx: DurableObjectState, e: ConstructorParameters<typeof EmberShard>[1]) {
     super(ctx, e);
@@ -257,6 +267,13 @@ export class Shard extends EmberShard {
     // The instance's configuration, which it reads from here on: its boot makes the engine after an `await`.
     const own = this as unknown as { cfg: { auth: object } };
     if (to) own.cfg = { ...own.cfg, auth: { ...own.cfg.auth, commands: to.commands } };
+    const events = sessionsFrom.get(ctx.id.toString())?.sessionEvents;
+    if (events) own.cfg = { ...own.cfg, auth: { ...own.cfg.auth, sessionEvents: events } };
+  }
+  override authSessionEvents(...a: Parameters<EmberShard["authSessionEvents"]>): ReturnType<EmberShard["authSessionEvents"]> {
+    sessionWire.get(a[0])?.push(...a[2]);
+    sessionCalls.get(a[0])?.push(a[2].length);
+    return super.authSessionEvents(...a);
   }
 }
 
