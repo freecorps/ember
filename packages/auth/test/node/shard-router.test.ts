@@ -166,6 +166,12 @@ describe("AuthNotRoutable for each clause no rule answers (§4.1)", async () => 
 
   it("invitation where email is §4.4's listed scatter (#217 c5b3), a findMany only; with its organization, O's", () => {
     expect(refusal("findMany", "invitation", [eq("email", "a@b.c")])).toMatchObject({ t: "scatter" });
+    // What an address is not names no shard, in either form (#585).
+    for (const [operator, value] of [["ne", "A@b.c"], ["not_in", ["A@b.c", "a@b.c"]]] as const) {
+      const not = { field: "email", operator, value } as never;
+      expect(refusal("findMany", "invitation", [not])).toMatchObject({ t: "refused" });
+      expect(refusal("deleteMany", "invitation", [not, eq("organizationId", taggedRandom(1))])).toMatchObject({ t: "shard", shard: 1 });
+    }
     // The spellings of one address (#585); never without case, which every shard would scan for.
     expect(refusal("findMany", "invitation", [{ ...eq("email", ["A@b.c", "a@b.c"]), operator: "in" } as never])).toMatchObject({ t: "scatter" });
     expect(refusal("findMany", "invitation", [{ ...eq("email", "a@b.c"), mode: "insensitive" } as never])).toMatchObject({ t: "refused" });

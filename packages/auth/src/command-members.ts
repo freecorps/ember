@@ -28,17 +28,21 @@ const open = (r: Row, now: number) => (r.status ?? "pending") === "pending" && n
 export const asStored = (model: string, row: Row): Row => (model === "invitation" && typeof row.email === "string" ? { ...row, email: row.email.toLowerCase() } : row);
 
 /**
- * A command's or a read's clause on an invitation's address. An exact one (`eq`, `in`) finds the rows in lower case and
- * the rows with the capitals it names; `lower` checks a value and answers it in lower case. Any other operator is as given:
- * a `deleteMany` by a part of an address never takes more rows for it. A list and not a match without case, because at
+ * A command's or a read's clause on an invitation's address. One that names whole addresses means both spellings, the
+ * lower case and the capitals it is given: `eq` and `in` find the rows of either, `ne` and `not_in` spare them (a
+ * `deleteMany` of everyone but one address must not take its row, which a command wrote in lower case). `lower` checks a
+ * value and answers it in lower case. Any other operator is as given: a `deleteMany` by a part of an address never takes
+ * more rows for it. A list and not a match without case, because at
  * N > 1 the router answers a read by the address alone from an exact clause only.
  */
 export function addressWhere(c: Where, lower: (x: unknown) => unknown): Where {
   const given = Array.isArray(c.value) ? (c.value as unknown[]) : [c.value];
   const lowered = given.map(lower);
-  if ((c.operator ?? "eq") !== "eq" && c.operator !== "in") return c;
+  const op = c.operator ?? "eq";
+  const not = op === "ne" || op === "not_in";
+  if (op !== "eq" && op !== "in" && !not) return c;
   const all = [...new Set([...given, ...lowered])] as string[];
-  return all.length === 1 && !Array.isArray(c.value) ? { ...c, value: all[0]! } : { ...c, operator: "in", value: all };
+  return all.length === 1 && !Array.isArray(c.value) ? { ...c, value: all[0]! } : { ...c, operator: not ? "not_in" : "in", value: all };
 }
 
 /**

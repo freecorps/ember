@@ -303,14 +303,20 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
       expect(await count("member", "userId", user.id)).toBe(0);
     });
 
-    it("a deleteMany by a part of an address, or by what it is not, compares what it is given: no more rows than before", async () => {
+    it("a deleteMany by a part of an address compares what it is given; one by what it is not spares both spellings", async () => {
       const [kept, tag] = [await create("invitation", invite(`tenant-${rnd()}@example.test`)), `Part${rnd()}`];
       const low = await create("invitation", invite(`${tag}@example.test`));
       for (const { a } of [kept, low]) applied(a);
       const many = (operator: string, value: unknown, id: string) => to(at(X.id), X.from, "invitation", "deleteMany", [...by("organizationId", X.id), ...by("id", id), { field: "email", operator, value }]);
       for (const [operator, value] of [["starts_with", tag], ["contains", tag], ["ends_with", `${tag}@example.test`]] as const) applied(await many(operator, value, low.id), { count: 0 });
       applied(await many("starts_with", tag.toLowerCase(), low.id), { count: 1 });
-      applied(await many("ne", String((await rowOf("invitation", kept.id))!.email).toUpperCase(), kept.id), { count: 1 });
+      // Everyone but an address, written with capitals: the row a command wrote, in lower case, and one stored so.
+      const { id: big, email } = await capitals();
+      const [spared, other] = [String((await rowOf("invitation", kept.id))!.email).toUpperCase(), await create("invitation", invite(`tenant-${rnd()}@example.test`))];
+      applied(other.a);
+      for (const [operator, value] of [["ne", spared], ["not_in", [spared]]] as const) applied(await many(operator, value, kept.id), { count: 0 });
+      for (const [operator, value] of [["ne", email], ["not_in", [spared, email]]] as const) applied(await many(operator, value, big), { count: 0 });
+      applied(await many("not_in", [spared, email], other.id), { count: 1 });
     });
 
     it("an invitation stored with capitals is canceled by that address, and then not accepted", async () => {
