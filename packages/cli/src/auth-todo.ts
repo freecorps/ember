@@ -61,16 +61,24 @@ class AuthTodoError extends Error {
 }
 
 const UNREACHED = "in a callback (a hook, `sendVerificationEmail`), where a throw may leave open what it stands for, or behind a condition";
+const lines = (places: readonly string[]): string => places.map((p) => `\n  - ${p}`).join("");
+const NAMESPACE = '(With no call left, look for `import * as auth from "@freecorps/ember-auth"` read by a computed name, `auth[name]`: it keeps todo() in the Worker. Import by name.)';
 /** `ember dev`'s warning for a `todo()` only the build shows. */
 export const authTodosLeftWarning = (places: readonly string[]): string =>
-  `a todo() that codegen did not reach is left in ember/auth.config.ts or what it imports, ${UNREACHED}: port it (see the migration report). Until then nothing deploys: ${places.join(", ")}`;
+  `a todo() that codegen did not reach is left in ember/auth.config.ts or what it imports, ${UNREACHED}: port it (see the migration report). Until then nothing deploys: ${places.join(", ")}. ${NAMESPACE}`;
 
 /** Before any upload: a Worker without them would refuse every request of its auth, or be open where they closed it. */
 export function refuseAuthTodos(todos: readonly AuthTodo[] | undefined, left?: readonly string[]): void {
-  if (todos?.length) throw new AuthTodoError(`nothing was deployed: ember/auth.config.ts is missing ${todos.length === 1 ? "an option" : `${todos.length} options`}. Port each one, then remove its todo():${list(todos)}`);
+  if (todos?.length) {
+    // A build knows every line; right after codegen, before one, only what ran is known.
+    const more = left
+      ? `\nThe lines that may call todo(), one that codegen did not reach (${UNREACHED}) too:${lines(left)}`
+      : "\n(One in a callback or behind a condition is not in this list: the deploy names it once these are gone.)";
+    throw new AuthTodoError(`nothing was deployed: ember/auth.config.ts is missing ${todos.length === 1 ? "an option" : `${todos.length} options`}. Port each one, then remove its todo():${list(todos)}${more}`);
+  }
   if (left) {
     throw new AuthTodoError(
-      `nothing was deployed: the built Worker still has a todo() of ember/auth.config.ts or what it imports. Codegen did not reach it, so it is ${UNREACHED}. Port what it stands for, then remove it:${left.map((p) => `\n  - ${p}`).join("")}\n(With no call left, look for \`import * as auth from "@freecorps/ember-auth"\` read by a computed name, \`auth[name]\`: it keeps todo() in the Worker. Import by name.)`,
+      `nothing was deployed: the built Worker still has a todo() of ember/auth.config.ts or what it imports. Codegen did not reach it: it is ${UNREACHED}. Port what it stands for, then remove it:${lines(left)}\n${NAMESPACE}`,
     );
   }
 }

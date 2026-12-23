@@ -1,6 +1,6 @@
 # Half-written turns after a memory kill (#493)
 
-Status: **accepted; slice 1 implemented** (`packages/runtime/src/turn-guard.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
+Status: **accepted; slices 1 and 2 implemented** (`packages/runtime/src/turn-guard.ts`). Evidence: R22 ([`memory-kill-r22.md`](../spikes/remote/memory-kill-r22.md)) and R23
 ([`partial-writes-r23.md`](../spikes/remote/partial-writes-r23.md)), both on Cloudflare without Ember, and trials in Ember with
 patches that are not in the repository.
 
@@ -18,9 +18,9 @@ after a CPU kill. If a half turn is found at boot all the same, the shard **stop
 `exception`, not `exceededMemory`, so the evidence file calls them "too few". That nothing was left is what their state shows; that
 the guard is why is read from the constraint error they ended with.
 
-**The cost**, in rows written. "Now" and both guard forms were measured in Ember on Miniflare, the guard forms with trial patches:
+**The cost,** measured in Ember on Miniflare. Rows written:
 
-| Operation | Now | Slice 1 (guard row) | Slice 2 (target) |
+| Operation | Before | Slice 1 (guard row) | Slice 2 |
 |---|---|---|---|
 | Insert, no index, client acks | 2 | 4 | **3** |
 | The same, client without acks | 3 | 5 | **4** |
@@ -28,11 +28,26 @@ the guard is why is read from the constraint error they ended with.
 | The same, client without acks | 1 | 3 | **1** |
 | Mutation that only schedules a job | 4 | 6 | 6 |
 | Schedule a job and run it (inserts a row) | 8.13 | 12.13 | **11.13** |
-| Write to a replicated table, in `global:main` | 12 | 20 | to measure |
+| Write to a replicated table, in `global:main` | 12 | 20 | **19** |
 
-Statements per small mutation: 2.17 now, 4.17 in slice 1, about 3.2 in slice 2. One row is $1 per million. Slice 1 also reads
-4 rows more per transaction that writes. Every boot runs 2 more statements and reads 3 more rows. A savepoint that rolls back
-with the guard's opening in it (§4) adds a row, a statement and 2 rows read, since the next write opens it again.
+Rows written / rows read / statements of one turn, in the steady state, for a table without indexes:
+
+| Turn | Before | Slice 1 | Slice 2 |
+|---|---|---|---|
+| Mutation that inserts a row | 2 / 2 / 2 | 4 / 6 / 4 | 3 / 5 / 3 |
+| The same, with an outcome kept in the dedup table | 3 / 2 / 4 | 5 / 6 / 6 | 4 / 5 / 5 |
+| Mutation that writes nothing | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| The same, with an outcome kept | 1 / 0 / 2 | 3 / 4 / 4 | 1 / 0 / 2 |
+| Inserts a row, then a nested mutation inserts one and rolls back | 3 / 3 / 3 | 5 / 7 / 5 | 4 / 6 / 4 |
+| A nested mutation inserts a row and rolls back, then it inserts one | 3 / 3 / 3 | 6 / 9 / 6 | 5 / 8 / 5 |
+| Only the nested mutation that rolls back | 1 / 1 / 1 | 2 / 3 / 2 | 2 / 3 / 2 |
+| Alarm turn that runs one job (inserts a row) | 4 / 41 / 14 | 6 / 45 / 16 | 5 / 44 / 15 |
+| Alarm turn with nothing due | 0 / 25 / 9 | 0 / 25 / 9 | 0 / 25 / 9 |
+| Boot, cached | 0 / 36 / 5 | 0 / 39 / 7 | 0 / 39 / 7 |
+| Boot, not cached | 0 / 38 / 7 | 0 / 41 / 9 | 0 / 41 / 9 |
+
+A row written is $1 per million. A savepoint that rolls back with the guard's opening in it (§4) adds a row, a statement and 2 rows
+read, since the next write opens it again.
 
 No change to the wire protocol, nor to what an acknowledged mutation means.
 
@@ -76,13 +91,25 @@ nothing more. Not measured on Cloudflare: if a cut turn kept its alarm there, an
 the later one of a cut cancellation would delay the job that stays. Slice 3 checks it. The file RPCs do the same. `enqueueJob` is one
 statement of its own, so it arms first.
 
+**The arm can write,** so it is not a read at the end of a transaction. Everything `alarmCandidates` reaches in
+`packages/runtime` and `packages/server` was read, and the writes made while arming were logged over the whole runtime suite. These
+are all of them:
+
+| Write | When | Where it happens |
+|---|---|---|
+| `pull_fns` in `_ember_rt_meta` (`pullLive`) | a live query began to read a replicated table and is not noted yet | inside the transaction, under its guard |
+| The broadcast log's tables (`readyBroadcast`; also `layoutCommitted`, on the first use of `publisher`) | the first arm of an instance of `global:main` | before the transaction (`beforeArmInside`), so a rollback cannot take the tables from an instance that counts on them |
+
+If the transaction rolls back, `insideEnded` forgets what the arm noted: the stored alarm, the noted functions, the Auth command
+tables and every cached time.
+
 **A past alarm is left alone at boot.** The platform is firing it or holds its retry, and that turn arms from every table. The boot
 used to move it to the next due row's time, up to 30 days away, while a job was overdue. It does not write `now` either. On
 workerd, `setAlarm` restarts the platform's count of 6 retries and its backoff, and since the alarm's own boot sees the past time
 too, an alarm that always kills the object fired again every 4 ms or so, without end. Only an alarm older than 5 minutes, which no
 retry can explain, is set to `now` (§9).
 
-**A boot that finds no alarm** looks for work once, at its first request, if the isolate has not verified this shard before. It
+**A boot that finds no alarm** looks for work once, at its first request or socket message, if the isolate has not verified this shard before. It
 covers rows left by a runtime from before this design, and an alarm the platform dropped after its last retry. A cached boot reads
 nothing for it. Not at the boot itself: an alarm's own boot may see no alarm, and setting one there restarts its retries.
 
@@ -153,25 +180,31 @@ CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY,
 **Slice 1, in the driver.** Open before the first write of an outermost transaction; close as its last statement. A nested
 savepoint that rolls back takes the guard's opening with it, so the driver's flag goes back too. So does its "tables created" flag.
 A savepoint that ends well hands both to its parent: one that kept them as its own let a later sibling's rollback mark an open guard
-as closed, and the commit was refused. That is also the true bound of the cost: 2 rows and 2 statements, plus one of each per
-savepoint that rolled back with the opening in it. A mutation that writes first and then calls 3 failing ones pays 2; one that calls
-them before its first write pays 5.
+as closed, and the commit was refused. That is also the true bound of the cost: one row and one statement more per savepoint that
+rolled back with the opening in it. A mutation that writes first and then calls 3 failing ones pays none; one that calls them before
+its first write pays 3.
 The tables are created on first use, without a new `rt_schema`, which would lock older runtimes out. Committed data never has an
 open guard, so rollbacks of the deploy and restores need nothing.
 
-**Slice 2, 1 + 1 on the commit path.** The same column on `_ember_changes`: mark the next version's slot, and let the change
-record's upsert clear it.
+**On the commit path (slice 2), 1 row.** The same column on `_ember_changes`: the commit marks the slot its version will take, and
+its change record, which is written there anyway, clears the mark.
 
 - The mark is an upsert, since an `UPDATE` of a slot that does not exist opens nothing. A new slot gets `version = 0`, or a
   transaction without changes would raise `MAX(version)`.
-- The change record's upsert clears the column in its conflict branch as well.
-- Without changes there is no change record, so a transaction with only jobs or a dedup row closes the guard itself.
+- The column is added by the first commit, inside its transaction, with no new `rt_schema`. Older runtimes name the columns they
+  write, so they leave it NULL.
+- Without changes there is no change record, so the driver clears the mark itself, at 2 rows: a transaction with only jobs, for one.
 - Every write goes before the change record: dedup spills, job inserts and cancellations, `succeedJob`, `inboxApplied`,
-  `next_maint`, the due operator's updates. **The driver enforces the order:** a write after the close opens the guard again, which
-  is safe but costs 2 rows, and is counted. The suite fails if a commit ever does it.
-- **Skipping the guard** is sound for a transaction that writes nothing, and for one that is a single statement, since a kill does
-  not split a statement. The caller declares it, and the driver throws at a second write, before running it. Nothing else is
-  skipped. This is what keeps a failed mutation at 1 row.
+  `next_maint`, the due operator's updates, and the commit's alarm. A write after the record opens the guard again, which is safe but
+  costs 2 rows; `inspect().stats.guardReopened` counts it, and in the runtime's own suite it throws.
+- **No guard** for a transaction that is a single write, since a kill does not split a statement. The commit declares it
+  (`loneWrite`) when all it has is one outcome to keep, after its arm, which may write. This keeps a failed mutation at 1 row. A
+  second write after the declaration opens the guard late, at 2 rows, and is counted and thrown like the one above. That is safe: a
+  cut before it leaves the first write whole, which is what the declaration accepts, and a cut after it is refused. A missed case
+  costs 2 rows in production, never a failed mutation.
+- The boot reads the change log's newest version and an open mark in one query, so it reads no more than in slice 1.
+- Marking rewrites the slot's old row. With 256 KB in it the turn took the same time as with the guard's own row (0.08 ms), with
+  1 MB 0.33 ms against 0.27.
 
 Trials: the full runtime suite passed with the guard row but for 6 tests that assert row or statement counts. Creating, copying,
 dropping and renaming tables, FTS5, cascades and nested rollbacks work under an open guard.
@@ -256,8 +289,8 @@ out; the counters of §1; no reopened guard on the commit path.
 1. **The guard, safe to ship alone.** The helper and the driver at 2 + 2, every pair of §2, the boot check with the read-only stop
    and the restore route, `verifiedInIsolate`, the past alarm below, the error text, the hook with its tests, the lint. It closes
    the hole for app data in shards.
-2. **The cost.** 1 + 1 on the commit path, the order enforced, the single-statement rule, the table of §1 as tests. Released
-   together with slice 1 if possible.
+2. **The cost.** 1 row on the commit path, the order enforced, the single-statement rule, the tables of §1. Released together with
+   slice 1.
 3. **Cloudflare.** Real memory kills in an Ember mutation, a nested one, a scheduled job, a due batch (R21's failed case) and an
    import. The change-record form was never killed in an alarm or nested in R23, so both are here. Then the public text.
 4. **Accept the data,** with the CLI for both ways out.

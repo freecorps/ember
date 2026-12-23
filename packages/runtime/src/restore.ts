@@ -41,7 +41,7 @@
 
 import type { InboxMarks } from "./auth-inbox.ts";
 import { stringify } from "./wire.ts";
-import { READ_ONLY_CODES } from "./turn-guard.ts";
+import { READ_ONLY_CODES, refusedCommit } from "./turn-guard.ts";
 
 /** Durable Object PITR history (Cloudflare): bookmarks older than this cannot be restored. */
 export const PITR_RETENTION_MS = 30 * 24 * 3_600_000;
@@ -223,6 +223,9 @@ export async function handleRestoreRequest(
     const code = (e as { code?: unknown } | null)?.code;
     if (typeof code === "string" && READ_ONLY_CODES.includes(code)) return fail(409, code, msg);
     if (/point-in-time recovery/i.test(msg)) return fail(501, "pitr_unavailable", `${msg} (local workerd has no PITR; restore works on Cloudflare)`);
+    // Another transaction of the shard may have been the refused one, and the reset applies a restore already scheduled.
+    const refused = refusedCommit(msg);
+    if (refused) return fail(503, "unavailable", `${shard} ${refused}; the restore may have been scheduled before: look at GET /api/_ember/status before asking again`);
     return fail(500, "restore_failed", msg);
   }
   // The restore applies when the object restarts: abort it (the call itself fails by design, so its error says

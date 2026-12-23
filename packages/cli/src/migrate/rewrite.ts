@@ -9,6 +9,7 @@ import type { BetterAuth } from "./better-auth.ts";
 import { claimAdvice, claimRead, isTested, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, freshName, functionsBehind, helperArgs, isBuilder, planBuilder } from "./builders.ts";
 import { Edits, skipSpace } from "./edits.ts";
+import type { Routes } from "./routes.ts";
 
 export interface ErrorSite {
   code: string;
@@ -34,6 +35,8 @@ export interface MigrationState {
   refused: RefusedBuilder[];
   /** The app's own wrappers of builders that have their item. */
   wrappers: Set<ts.Node>;
+  /** The routes on paths Ember serves itself. */
+  routes?: Routes;
 }
 
 export interface RefusedBuilder {
@@ -160,6 +163,7 @@ export class FileRewriter {
     this.st.auth?.apply(this);
     const visit = (n: ts.Node) => {
       if (this.st.auth?.owns(n)) return; // its text went to auth.config.ts
+      if (this.st.routes?.has(n)) return;
       if (this.dropped.has(n)) {
         const kept = this.dropped.get(n);
         if (kept) visit(kept);
@@ -173,6 +177,8 @@ export class FileRewriter {
       ts.forEachChild(n, visit);
     };
     visit(this.sf);
+    const routes = this.st.routes?.apply(this.sf, this.e, (n) => this.deleteLine(n));
+    if (routes) this.count("routes on Ember's own paths left out", routes);
     this.triggerRegistrations();
     this.twins();
     this.imports();
@@ -359,7 +365,7 @@ export class FileRewriter {
     const final = code?.code ?? "AppError";
     const site = this.st.errors.get(final) ?? { code: final, raw: new Set<string>(), sites: [] };
     if (code) site.raw.add(code.raw);
-    site.sites.push(`${this.rel}:${this.a.line(n)}`);
+    site.sites.push(`${this.a.name(this.sf.fileName)}:${this.a.line(n)}`);
     this.st.errors.set(final, site);
     this.addImport(`${this.prefix}${this.st.errorsModule}`, "errors", false, this.errorsLocal);
     if (arg) this.e.replace(n.getStart(sf), arg.getStart(sf), `${this.errorsLocal}.${final}(`);

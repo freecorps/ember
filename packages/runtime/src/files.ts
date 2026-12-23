@@ -13,6 +13,7 @@
 import type { FileId } from "@freecorps/ember-values";
 import { readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
+import { isRefusedCommit } from "./turn-guard.ts";
 import {
   EMPTY_SHA256,
   ORPHAN_CLAIM_MS,
@@ -496,6 +497,7 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
           return fail(400, "bad_request", "op must be create | parts | complete | abort");
       }
     } catch (e) {
+      if (isRefusedCommit(e)) throw e; // the shard's, not R2's: the Worker's `failed` answers it (503, retry)
       return fail(502, "multipart_failed", (e as Error).message);
     }
   }
