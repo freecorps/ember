@@ -387,9 +387,42 @@ describe("invitation links (ctx.tokens, ember/invites.ts)", () => {
     expect(await post("accept", good.token, bob)).toEqual({ status: 200, value: { org: org.id } });
     // Still good for Eva. With a second link before the member row is here, she is not added twice.
     expect(await post("accept", good.token, eva)).toEqual({ status: 200, value: { org: org.id } });
-    expect(await post("accept", second.token, eva)).toEqual({ status: 200, value: { org: org.id } });
+    expect(await post("accept", second.token, eva)).toEqual({ status: 409, code: "StillJoining" });
     await settle();
     await expect.poll(() => memberIds(org.id, ana), { timeout: 5000 }).toEqual([ana.id, bob.id, eva.id].sort());
+    expect(await post("accept", second.token, eva)).toEqual({ status: 200, value: { org: org.id } });
     expect((await post("look", second.token)).status).toBe(200);
+  });
+
+  it("a link ends with its maker's role and with the organization; who was removed does not come back with an old one", async () => {
+    const [ana, bob, eva] = [await signUp("Ana"), await signUp("Bob"), await signUp("Eva")];
+    const org = await createOrg(ana, "Ends");
+    await join(ana, org.id, bob, "admin");
+    await settle();
+    const [bobs, evas, fresh] = [await link(bob, org.id), await link(ana, org.id), await link(ana, org.id)];
+    expect(await post("accept", evas.token, eva)).toEqual({ status: 200, value: { org: org.id } });
+    await settle();
+    await expect.poll(() => memberIds(org.id, ana), { timeout: 5000 }).toHaveLength(3);
+
+    for (const user of [bob, eva]) await call("/organization/remove-member", { token: ana.token, body: { memberIdOrEmail: user.email, organizationId: org.id } });
+    await settle();
+    await expect.poll(() => memberIds(org.id, ana), { timeout: 5000 }).toEqual([ana.id]);
+    expect([await post("look", bobs.token), await post("accept", bobs.token, bob), await post("accept", bobs.token, eva)]).toEqual([GONE, GONE, GONE]);
+    // Eva was removed within a minute of joining: a fresh link says to wait, never that she is in.
+    expect(await post("accept", fresh.token, eva)).toEqual({ status: 409, code: "StillJoining" });
+    await runInDurableObject(shard(org.id), (_i, state) => void state.storage.sql.exec(`UPDATE inviteLinks SET usedAt = ? WHERE _id = ?`, Date.now() - 61_000, evas.id));
+    expect(await post("accept", evas.token, eva)).toEqual(GONE);
+    expect(await memberIds(org.id, ana)).toEqual([ana.id]);
+
+    await call("/organization/delete", { token: ana.token, body: { organizationId: org.id } });
+    await settle();
+    await expect.poll(() => rows(org.id, "auth:organization"), { timeout: 5000 }).toEqual([]);
+    expect([await post("look", fresh.token), await post("accept", fresh.token, eva)]).toEqual([GONE, GONE]);
+    // The organization's row counts by itself: its members' rows may go later than it.
+    const half = await createOrg(ana, "Half");
+    await settle();
+    const { token } = await link(ana, half.id);
+    await runInDurableObject(shard(half.id), (_i, state) => void state.storage.sql.exec(`DELETE FROM "auth:organization"`));
+    expect([await post("look", token), await post("accept", token, bob)]).toEqual([GONE, GONE]);
   });
 });

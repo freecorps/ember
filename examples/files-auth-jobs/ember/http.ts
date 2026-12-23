@@ -30,7 +30,7 @@ http.route({
   path: "/invites/accept",
   method: "POST",
   body,
-  errors: [errors.InviteGone],
+  errors: [errors.InviteGone, errors.StillJoining],
   handler: async (ctx, { body }) => {
     await ctx.auth.require();
     const { shard, hash } = await linkOf(ctx, body.token);

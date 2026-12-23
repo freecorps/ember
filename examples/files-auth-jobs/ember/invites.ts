@@ -17,10 +17,14 @@ const JOINING_MS = 60_000;
 
 const memberOf = (ctx: QueryCtx, userId: string) => ctx.db.query("auth:member").withIndex("by_userId", (q) => q.eq("userId", userId)).first();
 
+const isAdmin = (ctx: QueryCtx, userId: string) => {
+  const role = memberOf(ctx, userId)?.role;
+  return role === "owner" || role === "admin";
+};
+
 function requireAdmin(ctx: MutationCtx): string {
   const me = ctx.auth.require().subject;
-  const role = memberOf(ctx, me)?.role;
-  if (role !== "owner" && role !== "admin") throw errors.NotAnAdmin();
+  if (!isAdmin(ctx, me)) throw errors.NotAnAdmin();
   return me;
 }
 
@@ -48,11 +52,16 @@ export const revoke = mutation({
   },
 });
 
-/** The row of a link that still works, or `InviteGone`. The expiry again: a request may arrive long after `verify`. */
-function openLink(ctx: QueryCtx, tokenHash: string, usedBy: string | null = null): Doc<"inviteLinks"> {
-  const link = ctx.db.query("inviteLinks").withIndex("by_token_hash", (q) => q.eq("tokenHash", tokenHash)).unique();
-  if (!link || (link.usedBy !== null && link.usedBy !== usedBy) || (link.expiresAt !== null && link.expiresAt <= ctx.now)) throw errors.InviteGone();
-  return link;
+const linkOf = (ctx: QueryCtx, tokenHash: string) => ctx.db.query("inviteLinks").withIndex("by_token_hash", (q) => q.eq("tokenHash", tokenHash)).unique();
+
+/**
+ * The organization a link opens, or `InviteGone`. The expiry again: a request may arrive long after `verify`. A link
+ * lasts no longer than its maker's role (somebody removed could come back with it) or than the organization.
+ */
+function openLink(ctx: QueryCtx, link: Doc<"inviteLinks"> | null) {
+  const organization = ctx.db.query("auth:organization").first();
+  if (!link || link.usedBy !== null || (link.expiresAt !== null && link.expiresAt <= ctx.now) || !organization || !isAdmin(ctx, link.createdBy)) throw errors.InviteGone();
+  return { link, organization };
 }
 
 /** What the page shows before the button: the organization's name. Uses nothing up. */
@@ -60,8 +69,8 @@ export const look = internalQuery({
   shard: "org",
   args: { tokenHash: v.string() },
   handler: (ctx, { tokenHash }) => {
-    const { org } = openLink(ctx, tokenHash);
-    return { org, name: ctx.db.query("auth:organization").first()?.name ?? null };
+    const { link, organization } = openLink(ctx, linkOf(ctx, tokenHash));
+    return { org: link.org, name: organization.name };
   },
 });
 
@@ -74,14 +83,18 @@ export const accept = internalMutation({
   args: { tokenHash: v.string() },
   handler: (ctx, { tokenHash }) => {
     const me = ctx.auth.require().subject;
-    const link = openLink(ctx, tokenHash, me);
-    // The caller's own earlier request, whose answer was lost: the same answer. A member already, or joining through
-    // another link right now: the link stays good for somebody else.
-    const joining = ctx.db.query("inviteLinks").withIndex("by_used_by", (q) => q.eq("usedBy", me).gt("usedAt", ctx.now - JOINING_MS)).first();
-    if (link.usedBy === null && !joining && !memberOf(ctx, me)) {
-      ctx.db.patch(link._id, { usedBy: me, usedAt: ctx.now });
-      ctx.authCommands.member.create({ organizationId: link.org, userId: me, role: "member", createdAt: ctx.now });
-    }
+    const mine = linkOf(ctx, tokenHash);
+    const member = memberOf(ctx, me) !== null;
+    // The caller's own earlier request, whose answer was lost: the same answer, if it did make them a member or is
+    // still doing so. Somebody removed since then gets `InviteGone`.
+    if (mine?.usedBy === me && (member || (mine.usedAt ?? 0) > ctx.now - JOINING_MS)) return { org: mine.org };
+    const { link } = openLink(ctx, mine);
+    // A member already: the link stays good for somebody else.
+    if (member) return { org: link.org };
+    // Joining through another link right now, or removed right after joining: the row that would tell is not here yet.
+    if (ctx.db.query("inviteLinks").withIndex("by_used_by", (q) => q.eq("usedBy", me).gt("usedAt", ctx.now - JOINING_MS)).first()) throw errors.StillJoining();
+    ctx.db.patch(link._id, { usedBy: me, usedAt: ctx.now });
+    ctx.authCommands.member.create({ organizationId: link.org, userId: me, role: "member", createdAt: ctx.now });
     return { org: link.org };
   },
 });

@@ -10,5 +10,6 @@ export const errors = defineErrors({
   NotAnAdmin: { message: "Only an owner or an admin of the organization can do this", status: 403 },
   // One answer for a link that is unknown, used, revoked or expired: a stranger learns nothing from it.
   InviteGone: { message: "This invitation link no longer works", status: 410 },
+  StillJoining: { message: "You have just joined with another link: try again in a minute", status: 409 },
   RateNotReplicated: { data: v.object({ rateId: v.string() }), message: (d: { rateId: string }) => `rate ${d.rateId} has not reached this shard yet` },
 });

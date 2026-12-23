@@ -151,7 +151,13 @@ in the URL's fragment, from which the page sends it in a `POST`.
 - **During a rotation** a Worker isolate still on the older version can see a token of the newer one for some seconds and
   answers `invalid`. File URLs have the same window today. It is counted apart (`generation ahead`), so it can be seen.
 - **A Worker rollback after `--emergency` brings the leaked key back**, since secrets belong to versions. The command and
-  the docs say so: rotate again after such a rollback.
+  the docs say so: after such a rollback run `ember deploy`, then the rotation again.
+- **Nothing else may run meanwhile.** Two rotations at once can delete each other's work. A version that a deploy uploads
+  before an `--emergency` deletes the leaked key, and starts after it, brings that key back. Two *first* deploys of an
+  environment at once can each generate the first key: the last one wins, and the links minted in between end.
+- **A write without an answer** is looked up in the Worker's secrets, and the rotation goes on if it landed. If that is not
+  known, nothing is deleted and the error says what to check: a second run could take the new generation for the one that
+  signed until now, and prune the one that did.
 - **At least 32 bytes.** A token lets its holder guess the secret offline, so a shorter one, set by hand, is refused
   like a missing one. The deploy generates 32 random bytes.
 - **No secret bound:** `mint` and `verify` throw `TokenSecretMissing`. Only under `ember dev` (`EMBER_LOCAL_DEV=1`)

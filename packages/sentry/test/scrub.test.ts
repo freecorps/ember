@@ -277,6 +277,7 @@ describe("E2EE scrubbing at ingest", () => {
     expect(out.request.query_string).toEqual([["token", "et1_[Filtered]"]]);
     expect(out.message).toContain("et1_[Filtered]");
     expect(out.transaction).toBe("/s/:token");
+    expect(scrubE2ee({ message: `${token} replaced ${token.toLowerCase()}` })).toEqual({ message: "et1_[Filtered] replaced et1_[Filtered]" });
     const plain = { message: "asset1_url is missing; see et1_short and planet1_name" };
     expect(scrubE2ee(plain)).toEqual(plain);
   });

@@ -44,6 +44,7 @@ An owner or an admin calls `invites.create({ org })` and shares `https://<your a
 
 - **Fragment and `POST`, not a query string.** Workers Logs keeps request URLs, browsers send them on in `Referer`, and mail scanners open them. If you must take the token in the URL, never let the `GET` use it up, and answer it with `Referrer-Policy: no-referrer`.
 - **The row decides, not the token.** The token only leads to the shard. The table keeps its hash, so reading the table opens no link, and deleting the row ends one.
+- **A link ends with its maker's role**, and with the organization. Otherwise an admin who was removed could come back with a link made earlier.
 - **The key.** `ember deploy` generates it, and `ember dev` has its own. `ember keys rotate --tokens` changes it without ending the links already sent.
 - **After `ember restore`** to a point before a link was used, that link works again until it expires.
 

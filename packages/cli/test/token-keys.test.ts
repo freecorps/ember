@@ -16,16 +16,20 @@ import { cleanup, sampleProject, TMP } from "./helpers.ts";
 const S = "EMBER_TOKEN_SECRET";
 const refusal = (status: number) => new CloudflareApiError("the API", status, [{ code: 1, message: "no" }]);
 
-/** A Worker's secrets behind the API. `fail`: what a write or a delete of a name throws (`landed`: after doing it). */
-function account(names: string[], fail: Record<string, { status?: number; landed?: boolean }> = {}) {
+/** A Worker's secrets behind the API. `fail`: what a write or a delete of a name throws, once (`landed`: after doing it; `list`: and the list of secrets fails from then on). */
+function account(names: string[], fail: Record<string, { status?: number; landed?: boolean; list?: boolean }> = {}) {
   const secrets = new Map(names.map((n) => [n, `old ${n}`]));
   const writes: string[] = [];
+  let unlisted = false;
   const client = {
     call: async (method: string, path: string, body?: { name: string; text: string }) => {
+      if (method === "GET" && unlisted) throw new Error("fetch failed");
       if (method === "GET") return [...secrets.keys()].map((name) => ({ name, type: "secret_text" }));
       const name = body?.name ?? path.split("/").pop()!;
       writes.push(`${method} ${name}`);
       const f = fail[name];
+      delete fail[name];
+      unlisted = f?.list === true;
       if (!f || f.landed) {
         if (method === "PUT") secrets.set(name, body!.text);
         else if (!secrets.delete(name)) throw refusal(404);
@@ -78,15 +82,41 @@ describe("ember keys rotate --tokens", () => {
     expect(a.writes).toEqual([]);
     expect(await a.rotate({ emergency: true, yes: true })).toEqual({ tokens: { added: `${S}_R2`, removed: [S, `${S}_R1`] } });
     expect(a.writes).toEqual([`PUT ${S}_R2`, `DELETE ${S}`, `DELETE ${S}_R1`]);
-    expect(a.lines.join("\n")).toMatch(/Rolling the Worker back .* brings the leaked key back/);
+    expect(a.lines[0]).toMatch(/let no deploy run until this ends/);
+    expect(a.lines.join("\n")).toMatch(/Rolling the Worker back .* brings the leaked key back: after such a rollback run `ember deploy`, then this command again/);
   });
 
-  it("a write that fails deletes nothing, and says whether it may have landed", async () => {
+  it("a refused write changes nothing; one without an answer that landed is the rotation's, which goes on", async () => {
     const refused = account([S], { [`${S}_R1`]: { status: 403 } });
     await expect(refused.rotate({ emergency: true, yes: true })).rejects.toThrow(/R1 could not be written .*nothing was changed/);
-    const lost = account([S], { [`${S}_R1`]: { landed: true } });
-    await expect(lost.rotate({ emergency: true, yes: true })).rejects.toThrow(/may have been written\. No generation was deleted: running the command again is safe/);
-    expect([refused.bound(), lost.bound()]).toEqual([[S], [S, `${S}_R1`]]);
+    expect(refused.bound()).toEqual([S]);
+
+    // The generation that signed until now (_R1) stays, also when the operator runs the command once more by mistake.
+    for (const answer of [{}, { status: 502 }]) {
+      const prune = { pruneOldGenerations: true, yes: true };
+      const lost = account([S, `${S}_R1`], { [`${S}_R2`]: { landed: true, ...answer } });
+      expect(await lost.rotate(prune)).toEqual({ tokens: { added: `${S}_R2`, removed: [S] } });
+      expect(lost.bound()).toEqual([`${S}_R1`, `${S}_R2`]);
+      expect(lost.lines.join("\n")).toContain(`the write of ${S}_R2 got no answer, but ${S}_R2 is there`);
+    }
+    const leaked = account([S], { [`${S}_R1`]: { landed: true } });
+    expect(await leaked.rotate({ emergency: true, yes: true })).toEqual({ tokens: { added: `${S}_R1`, removed: [S] } });
+  });
+
+  it("a write whose fate is unknown deletes nothing, never says that a rerun is safe, and names what to check", async () => {
+    // It landed and the list fails too; it did not land; and nothing was to be deleted.
+    for (const [fail, o, finish] of [
+      [{ landed: true, list: true }, { pruneOldGenerations: true, yes: true }, `it signs: finish with \`bunx wrangler secret delete ${S} --name w\`, not with another rotation`],
+      [{}, { pruneOldGenerations: true, yes: true }, `it signs: finish with \`bunx wrangler secret delete ${S} --name w\`, not with another rotation`],
+      [{ landed: true, list: true }, {}, "it signs and the rotation is done"],
+    ] as const) {
+      const a = account([S, `${S}_R1`], { [`${S}_R2`]: { ...fail } });
+      const e = (await a.rotate(o).catch((x: Error) => x)) as Error;
+      expect(e.message).toContain(`No generation was deleted. Before anything else, look for ${S}_R2 in \`bunx wrangler secret list --name w\`. If it is there, ${finish}. If it is not, run this command again`);
+      expect(e.message).not.toContain("safe");
+      expect(a.writes).toEqual([`PUT ${S}_R2`]);
+      expect(a.bound()).toEqual("landed" in fail ? [S, `${S}_R1`, `${S}_R2`] : [S, `${S}_R1`]);
+    }
   });
 
   it("a deletion that fails says what is still bound and how to finish, never to rotate again; one already gone is done", async () => {

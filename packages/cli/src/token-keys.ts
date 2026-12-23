@@ -8,7 +8,8 @@
 //
 // The new generation is written before any deletion, so tokens can be minted all along. A deletion that fails is an error
 // that names what is still bound and the command that deletes it: running the rotation again would delete more than that
-// (the generation that signed until now, or the one just added).
+// (the generation that signed until now, or the one just added). So would a second run after a write without an answer,
+// so that write is looked up in the Worker's secrets before anything else.
 
 import { randomBytes } from "node:crypto";
 import { MAX_TOKEN_GENERATION } from "@freecorps/ember-server";
@@ -64,7 +65,8 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
   checkRotateTokens(o);
   const { client, worker, log } = o;
   const secrets = `/workers/scripts/${worker}/secrets`;
-  const { gens, bad } = tokenGenerations(((await client.call<Array<{ name: string }>>("GET", secrets)) ?? []).map((s) => s.name));
+  const list = async () => ((await client.call<Array<{ name: string }>>("GET", secrets)) ?? []).map((s) => s.name);
+  const { gens, bad } = tokenGenerations(await list());
   if (bad.length) throw new Error(`keys rotate --tokens: ${badTokenNames(bad, worker)}. Nothing was changed`);
   const current = gens.at(-1);
   // The first one has no suffix: the runtime refuses `_R0`.
@@ -72,14 +74,22 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
   if (current && current.gen >= MAX_TOKEN_GENERATION) throw new Error(`keys rotate --tokens: ${current.name} is the last generation that fits in a token; nothing was changed`);
   const remove = gens.filter((g) => o.emergency || (o.pruneOldGenerations && g !== current)).map((g) => g.name);
 
+  if (o.emergency) log(`  let no deploy run until this ends: a version uploaded before the deletion and started after it brings the leaked key back`);
   // The list is read right before this write. Two rotations at once still race: they must not run together.
   try {
     await client.call("PUT", secrets, { name: next, text: newTokenSecret(), type: "secret_text" });
   } catch (e) {
-    throw new Error(
-      `keys rotate --tokens: ${next} could not be written (${(e as Error).message}); ` +
-        (refused(e) ? "nothing was changed" : `it may have been written. No generation was deleted: running the command again is safe`),
-    );
+    const failed = `keys rotate --tokens: ${next} could not be written (${(e as Error).message})`;
+    if (refused(e)) throw new Error(`${failed}; nothing was changed`);
+    // No answer: it may have landed. Another run would then take it for the generation that signed until now, and
+    // `--prune-old-generations` would delete the one that did.
+    if (!(await list().catch((): string[] => [])).includes(next)) {
+      throw new Error(
+        `${failed}, and it is not known whether it was. No generation was deleted. Before anything else, look for ${next} in \`bunx wrangler secret list --name ${worker}\`. ` +
+          `If it is there, it signs${remove.length ? `: finish with ${deleteCommands(remove, worker)}, not with another rotation` : " and the rotation is done"}. If it is not, run this command again`,
+      );
+    }
+    log(`  tokens: the write of ${next} got no answer, but ${next} is there`);
   }
   log(`  tokens: ${next} signs from now on`);
 
@@ -104,7 +114,7 @@ export async function rotateTokens(o: RotateTokensOptions): Promise<{ added: str
   const kept = gens.filter((g) => !remove.includes(g.name)).map((g) => g.name);
   if (removed.length) log(`  tokens: deleted ${removed.join(", ")}: the tokens and links signed by ${removed.length === 1 ? "it" : "them"} no longer work`);
   if (kept.length) log(`  tokens: ${kept.join(", ")} still verif${kept.length === 1 ? "ies" : "y"} the tokens already sent`);
-  if (o.emergency) log(`  warning: secrets belong to Worker versions. Rolling the Worker back to a version from before now brings the leaked key back: run this command again after such a rollback`);
+  if (o.emergency) log(`  warning: secrets belong to Worker versions. Rolling the Worker back to a version from before now brings the leaked key back: after such a rollback run \`ember deploy\`, then this command again`);
   return { added: next, removed };
 }
 
