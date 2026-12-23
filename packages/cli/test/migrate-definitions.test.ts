@@ -1,7 +1,7 @@
 // `ember migrate convex`: a function whose definition, or handler, is not written in the call that registers it. One in a
 // constant that nothing else uses converts; of any other an item says that it was not found, and it stays as it was.
 import { describe, expect, it } from "vitest";
-import { app, compare, HEAD } from "./migrate-app.ts";
+import { app, compare, HEAD, REFUSED } from "./migrate-app.ts";
 
 const ARGS = `args: { id: v.id("docs") }`;
 const RUN = `async (ctx: any) => { if (!(await ctx.auth.getUserIdentity())) throw new Error("denied"); return "secret"; }`;
@@ -55,5 +55,27 @@ export const act = action({ ${ARGS}, handler: held.run });\n`,
       act: { original: RIGHT, converted: RIGHT },
     });
     expect(said(a.r)).toEqual([]);
+  }, 60_000);
+});
+
+describe("ember migrate convex: `SessionIdArg` of convex-helpers, whose validators are Convex's", () => {
+  const own = (args: string, more = "") => `const own = customQuery(query, { args: ${args}, input: async (ctx, { sessionId }: any) => { ${more} return { ctx: { s: sessionId }, args: {} }; } });\nexport const read = own({ args: {}, handler: async (ctx: any) => ctx.s });`;
+  it.each<[string, string, written: string, refuses?: true]>([
+    ["spread by a builder", own("{ ...SessionIdArg }"), "args: { sessionId: v.string() }"],
+    ["spread by a builder, beside another", own("{ n: v.optional(v.number()), ...SessionIdArg }"), "args: { n: v.optional(v.number()), sessionId: v.string() }"],
+    ["the whole of a builder's", own("SessionIdArg"), "args: { sessionId: v.string() }"],
+    ["spread by a builder that is refused", own("{ ...SessionIdArg }", "for (const x of [ctx]) void x;"), "args: { sessionId: v.string() }", true],
+    ["spread by a function", `export const read = query({ args: { ...SessionIdArg }, handler: async (_ctx, a) => a.sessionId });`, "args: { sessionId: v.string() }"],
+    ["the whole of a function's", `export const read = query({ args: SessionIdArg, handler: async (_ctx, a) => a.sessionId });`, "args: { sessionId: v.string() }"],
+    ["in a constant", `const base = { ...SessionIdArg };\nexport const read = query({ args: base, handler: async (_ctx, a) => a.sessionId });`, "const base = { sessionId: v.string() };"],
+  ])("%s", async (name, source, written, refuses) => {
+    const a = await app(`session-${name.replace(/\W+/g, "-")}`, `${HEAD}${source}\n`);
+    const code = a.text.replace(/^\/\/.*$/gm, "");
+    expect(code).toContain(written);
+    expect(code).not.toContain("convex-helpers");
+    expect(a.r.findings.filter((f) => f.severity === "manual" && f.message.includes("SessionIdArg"))).toEqual([]);
+    const { read } = await compare(a, [{ fn: "read", kind: "query", args: { sessionId: "s", id: undefined } }]);
+    expect(read!.original).toEqual([{ value: "s" }, { value: "s" }]);
+    expect(read!.converted).toEqual(refuses ? [REFUSED, REFUSED] : read!.original);
   }, 60_000);
 });

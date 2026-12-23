@@ -5,7 +5,7 @@
 import { posix } from "node:path";
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, keyOf, norm, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, appStates, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, triggerReads, type BuilderPlan } from "./builders.ts";
@@ -177,7 +177,7 @@ export class FileRewriter {
       else if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword) this.instanceOf(n);
       else if (ts.isTypeReferenceNode(n)) this.typeRef(n);
       else if (isFnNode(n)) this.hookType(n);
-      else if (ts.isObjectLiteralExpression(n) && isHeldObject(this.a, n)) for (const p of n.properties) if (ts.isPropertyAssignment(p) && keyOf(p.name) === "args") this.writeOutArgs(p.initializer);
+      else if (ts.isIdentifier(n)) this.helperArgs(n);
       this.identity(n);
       ts.forEachChild(n, visit);
     };
@@ -573,7 +573,6 @@ export class FileRewriter {
       this.e.replace(base.end, held.getStart(sf), `${close}.use({ ${custom.args ? `args: ${name}.args, ` : ""}${start}`);
       this.e.replace(held.end, n.end, `.input${end} })`);
     } else {
-      if (custom.args) this.writeOutArgs(custom.args);
       this.e.replace(base.end, m.getStart(sf), `${close}.use(`);
       if (ts.isCallExpression(skipOuter(n.arguments[1]!))) this.e.replace(m.end, n.end, ")");
       if (ts.isPropertyAssignment(input)) {
@@ -837,7 +836,6 @@ export class FileRewriter {
     const mod = !isWrapped && n.arguments[1] ? skipOuter(n.arguments[1]) : undefined;
     const inline = mod && ts.isObjectLiteralExpression(mod) ? mod.properties.find((p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && keyOf(p.name) === "args") : undefined;
     const args = inline && !(ts.isObjectLiteralExpression(skipOuter(inline.initializer)) && !(skipOuter(inline.initializer) as ts.ObjectLiteralExpression).properties.length) ? inline.initializer : undefined;
-    if (args) this.writeOutArgs(args);
     const added = isWrapped ? undefined : addedCtxType(this.a, n);
     const refuse = this.serverName("notMigrated");
     for (const t of ["Doc", "Id"]) {
@@ -863,10 +861,14 @@ export class FileRewriter {
     this.e.insert(start, `// TODO(ember-migrate): ${builder} refuses every call until it is ported: ${why}. It was:\n${original}\n${indent}`);
     return [builder, behind];
   }
-  /** `args: SessionIdArg` of convex-helpers → `args: { sessionId: v.string() }`. */
-  private writeOutArgs(e: ts.Expression): void {
-    const text = helperArgs(this.a, e);
-    if (!text) return;
+  /** `args: SessionIdArg` of convex-helpers → `args: { sessionId: v.string() }`, and `{ ...SessionIdArg, id }` → `{ sessionId: v.string(), id }`. */
+  private helperArgs(n: ts.Identifier): void {
+    const e = outerOf(n);
+    const p = e.parent;
+    const isSpread = ts.isSpreadAssignment(p);
+    if (!isSpread && !((ts.isPropertyAssignment(p) || ts.isVariableDeclaration(p)) && p.initializer === e) && !(ts.isCallExpression(p) && p.expression !== e)) return;
+    const helper = helperArgs(this.a, n);
+    if (!helper) return;
     let v: string | undefined;
     for (const s of this.sf.statements) {
       const names = ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "convex/values" ? s.importClause?.namedBindings : undefined;
@@ -874,7 +876,11 @@ export class FileRewriter {
     }
     // (A name of the code around it may hide the import: `(v: string) => customQuery(…)`.)
     const seen = v && this.a.checker.resolveName(v, e, ts.SymbolFlags.Value | ts.SymbolFlags.Alias, false)?.declarations?.some(ts.isImportSpecifier);
-    this.e.replace(e.getStart(this.sf), e.end, text(v && seen ? v : this.serverName("v")));
+    // (Nothing else may use it.)
+    if (v && seen) this.addImport(EMBER_SERVER, "v", false, v);
+    const text = helper.text(v && seen ? v : this.serverName("v"));
+    const at = isSpread ? p : e;
+    this.e.replace(at.getStart(this.sf), at.end, isSpread ? text : `{ ${text} }`);
   }
   /** The customizations of refused builders, now in a comment: nothing in them is rewritten but the arguments kept. */
   readonly dropped = new Map<ts.Node, ts.Node | undefined>();

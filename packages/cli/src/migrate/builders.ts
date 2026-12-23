@@ -101,12 +101,12 @@ const QUERY_METHODS = new Set(["withIndex", "withSearchIndex", "fullTableScan", 
 const KIND: Record<string, BuilderKind> = { customQuery: "query", customMutation: "mutation", customAction: "action" };
 /** The argument constants of convex-helpers, written out: their validators are Convex's, which Ember does not take. */
 const HELPER_ARGS: Record<string, { names: string[]; text: (v: string) => string }> = {
-  SessionIdArg: { names: ["sessionId"], text: (v) => `{ sessionId: ${v}.string() }` },
+  SessionIdArg: { names: ["sessionId"], text: (v) => `sessionId: ${v}.string()` },
 };
-/** What to write for an `args` that is one of those constants, given the local name of `v`. */
-export function helperArgs(a: Analysis, e: ts.Expression): ((v: string) => string) | undefined {
+/** The members of one of those constants: their names, and what to write for them, given the local name of `v`. */
+export function helperArgs(a: Analysis, e: ts.Expression): (typeof HELPER_ARGS)[string] | undefined {
   const r = a.exportOf(e);
-  return r?.module.startsWith("convex-helpers/") && Object.hasOwn(HELPER_ARGS, r.name) ? HELPER_ARGS[r.name]!.text : undefined;
+  return r?.module.startsWith("convex-helpers/") && Object.hasOwn(HELPER_ARGS, r.name) ? HELPER_ARGS[r.name] : undefined;
 }
 
 const HOW = {
@@ -1210,24 +1210,24 @@ export function isTopLevel(d: ts.Node): boolean {
 
 // ------------------------------------------------------------------------------------------------ the arguments
 
-/** The names in an object literal of validators, all written out. */
-function literalNames(e: ts.Expression): string[] | undefined {
+/** The names in an object literal of validators, all written out, or of a constant of convex-helpers. */
+function literalNames(a: Analysis, e: ts.Expression): string[] | undefined {
   const o = skipOuter(e);
   if (!ts.isObjectLiteralExpression(o)) return undefined;
-  const names = o.properties.map((p) => ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : undefined));
+  const names = o.properties.flatMap<string | undefined>((p) => (ts.isSpreadAssignment(p) ? helperArgs(a, skipOuter(p.expression))?.names : undefined) ?? ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : undefined));
   return names.every((x) => x !== undefined) ? names : undefined;
 }
 /** What an `args` declares: its names when they are written out, and the constant that holds it. */
 function declaredArgs(a: Analysis, e: ts.Expression | undefined): { names: string[] | undefined; constant?: string } | undefined {
   if (!e) return { names: [] };
-  const names = literalNames(e);
+  const names = literalNames(a, e);
   if (names) return { names };
   const x = skipOuter(e);
   if (!ts.isIdentifier(x)) return undefined;
-  const helper = a.exportOf(x);
-  if (helper?.module.startsWith("convex-helpers/") && Object.hasOwn(HELPER_ARGS, helper.name)) return { names: HELPER_ARGS[helper.name]!.names };
+  const helper = helperArgs(a, x);
+  if (helper) return { names: helper.names };
   const init = constantOf(a, x);
-  const own = init && usesOf(a, x)?.every((u) => isRead(u)) ? literalNames(init) : undefined;
+  const own = init && usesOf(a, x)?.every((u) => isRead(u)) ? literalNames(a, init) : undefined;
   return own ? { names: own, constant: x.text } : undefined;
 }
 /** A constant used as an `args`, spread, or read by name: never changed. */
