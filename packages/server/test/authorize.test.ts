@@ -2,7 +2,7 @@
 // identities. A run that never read the identity answers the same for everyone; `authorize` is the per-caller check
 // in front of a handler that has no `ctx.auth`.
 import { describe, expect, expectTypeOf, test } from "vitest";
-import { defineErrors, makeFunctionReference, mutationGeneric, newQueryProfile, queryGeneric, runLocalQuery, v, type QueryCtx } from "../src/index.ts";
+import { defineErrors, makeFunctionReference, mutationGeneric, NestedQueryMemo, newQueryProfile, queryGeneric, runLocalQuery, v, type IdentityTrack, type QueryCtx } from "../src/index.ts";
 import { fresh, schema, withUser } from "./fixtures.ts";
 
 const errors = defineErrors({ Forbidden: {} });
@@ -32,6 +32,55 @@ describe("identity tracking", () => {
     expect(run(env, must, {}, null)).toMatchObject({ error: "Unauthenticated", read: true });
     expect(run(env, withMe)).toMatchObject({ value: 1, read: true });
     expect(run(env, "m:nested")).toMatchObject({ value: "ada", read: true });
+  });
+
+  test("a read of a token's own field is told apart from the rest of the identity, however it is made (#570)", () => {
+    const caller = { subject: "ada", issuer: "i", exp: 9, iat: 1, claims: { role: "admin", jti: "j1", nested: { exp: 1 } } };
+    const tokenRead = (handler: (ctx: QueryCtx) => unknown, identity: object = caller, before?: (track: IdentityTrack) => void) => {
+      const env = fresh({ functions: { "m:jti": query({ handler: (ctx: QueryCtx) => ctx.auth.getUserIdentity()?.claims?.jti ?? null }) } });
+      const track: IdentityTrack = { read: false };
+      const { value } = env.engine.runQuery(query({ handler }) as never, {}, { identity: identity as typeof caller }, { identity: track, nested: new NestedQueryMemo() });
+      before?.(track);
+      expect(value === undefined ? null : JSON.parse(JSON.stringify(value))).toEqual(JSON.parse(JSON.stringify(handler({ auth: { getUserIdentity: () => identity }, runQuery: () => "j1" } as never) ?? null)));
+      expect(track.read).toBe(true);
+      return track.token === true;
+    };
+    const me = (ctx: QueryCtx) => ctx.auth.getUserIdentity()!;
+    for (const handler of [
+      (ctx: QueryCtx) => [me(ctx).subject, me(ctx).issuer, me(ctx).claims?.role, me(ctx).claims?.nested],
+      (ctx: QueryCtx) => Object.keys(me(ctx).claims!).sort(),
+      (ctx: QueryCtx) => "jti" in me(ctx).claims!,
+    ])
+      expect(tokenRead(handler)).toBe(false);
+    for (const handler of [
+      (ctx: QueryCtx) => me(ctx).exp,
+      (ctx: QueryCtx) => me(ctx).claims?.jti,
+      (ctx: QueryCtx) => ({ ...me(ctx).claims }),
+      (ctx: QueryCtx) => Object.entries(me(ctx).claims!),
+      (ctx: QueryCtx) => structuredClone(me(ctx)),
+      (ctx: QueryCtx) => JSON.stringify(me(ctx)).length,
+      (ctx: QueryCtx) => ctx.runQuery(makeFunctionReference<"query">("m:jti")),
+    ])
+      expect(tokenRead(handler)).toBe(true);
+    // The identity in the value is read when the value is encoded, not before.
+    expect(tokenRead(me, caller, (track) => expect(track.token).toBeUndefined())).toBe(true);
+    // Without such a field there is nothing to read, and the identity is handed over as it is.
+    expect(tokenRead(me, { subject: "ada", claims: { role: "admin" } })).toBe(false);
+  });
+
+  test("the copy a query receives is its own: writable, and the caller's identity stays as it was", () => {
+    const caller = { subject: "ada", exp: 9, claims: { jti: "j1" } };
+    const write = query({
+      handler: (ctx: QueryCtx) => {
+        const me = ctx.auth.getUserIdentity()!;
+        me.exp = 10;
+        me.claims!.jti = "mine";
+        return [me.exp, me.claims!.jti, ctx.auth.getUserIdentity() === me];
+      },
+    });
+    const { value } = fresh().engine.runQuery(write as never, {}, { identity: caller }, { identity: { read: false } });
+    expect(value).toEqual([10, "mine", true]);
+    expect(caller).toEqual({ subject: "ada", exp: 9, claims: { jti: "j1" } });
   });
 
   test("a data-dependent branch reads the identity only when it runs", () => {

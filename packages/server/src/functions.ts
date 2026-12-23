@@ -694,10 +694,10 @@ export function markTokenRead(track: IdentityTrack | undefined): void {
 /** A copy of `o` whose token fields are accessors that call `mark` (`o` itself when it has none). */
 function watched<T extends object>(o: T, mark: () => void): T {
   const props = Object.getOwnPropertyDescriptors(o) as Record<string, PropertyDescriptor>;
-  let any = false;
+  let found = false;
   for (const k of TOKEN_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
-    any = true;
+    found = true;
     const value = (o as Record<string, unknown>)[k];
     props[k] = {
       enumerable: props[k]!.enumerable ?? true,
@@ -712,7 +712,7 @@ function watched<T extends object>(o: T, mark: () => void): T {
       },
     };
   }
-  return any ? (Object.create(Object.getPrototypeOf(o) as object | null, props) as T) : o;
+  return found ? (Object.create(Object.getPrototypeOf(o) as object | null, props) as T) : o;
 }
 
 function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {

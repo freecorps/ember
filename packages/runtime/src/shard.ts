@@ -291,10 +291,11 @@ const MAX_ATTACHMENT_BYTES = 16_000;
 /** A client is told that its identity does not fit in its socket (`Shard.saveAttachment`): never run with a part of it (#541). */
 const IDENTITY_TOO_LARGE = { code: "unauthenticated", message: "the identity does not fit in this WebSocket: its claims and the channels the socket is in share 16 KB. Make the claims smaller, leave channels, or call over HTTP" };
 /**
- * `a` with the two fields that must fit at any later time, whatever else is there: `hold` (`gateSettled`) and an `exp`
- * (`revokeSockets`). What an attachment is measured by, so writing either never makes one too large.
+ * `a` with the fields that must fit at any later time, whatever else is there: `hold` (`gateSettled`), `tok`
+ * (`markTokenSids`) and an `exp` (`revokeSockets`). What an attachment is measured by, so writing one never makes one too
+ * large.
  */
-const reserved = (a: Attachment): Attachment => ({ ...a, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
+const reserved = (a: Attachment): Attachment => ({ ...a, tok: true, hold: Number.MAX_SAFE_INTEGER, identity: a.identity && { ...a.identity, exp: Number.MAX_SAFE_INTEGER } });
 /**
  * An identity as a socket keeps it: it always has the key `claims`, `undefined` when the app's hook gave none (a
  * structured clone keeps it, JSON leaves it out).
@@ -4045,7 +4046,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const sid of this.tokenSids) {
       const ws = this.sockets.get(sid);
       const att = ws && this.attachmentOf(ws);
-      if (ws && att && !att.tok) this.saveAttachment(ws, { ...att, tok: true });
+      // No room for it (an older runtime's attachment): a later renewal could not tell which values are the old token's.
+      if (ws && att && !att.tok && !this.saveAttachment(ws, { ...att, tok: true })) this.closeSignedOut(ws, att);
     }
     this.tokenSids.clear();
   }
@@ -7585,7 +7587,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private renewed(ws: WebSocket, prev: Attachment): void {
     const { sid, identity } = this.attachmentOf(ws);
     const cold = new Set<string>();
-    if (prev.tok || callerId(prev.identity) !== callerId(identity)) {
+    // One token has a field that the other lacks: a function may have seen its name (`callerId`).
+    const other = callerId(prev.identity) !== callerId(identity);
+    if (prev.tok || other) {
       for (const d of this.dormant.values()) if (d.sid === sid) cold.add(qidKey(d.qid));
       this.warmDormant(Infinity, sid);
     }
@@ -7595,7 +7599,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       let gate = sub.gate ? this.gates.get(sub.gate) : undefined;
       if (cold.has(sub.qk)) {
         // Run under the new token just now: what the client holds may be of the one before.
-        if (byToken(entry.who) || (gate && byToken(gate.who))) this.sendSnap(ws, this.attachmentOf(ws), sub.qid, entry, gate);
+        if (other || byToken(entry.who) || (gate && byToken(gate.who))) this.sendSnap(ws, this.attachmentOf(ws), sub.qid, entry, gate);
         continue;
       }
       if (reads(entry.who, identity) && (!gate || reads(gate.who, identity))) continue;
@@ -7791,6 +7795,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const { entry, gate } = this.bind(att.sid, msg.qid, msg.fn, msg.args, att.identity);
     if (this.tokenSids.size) {
       this.markTokenSids();
+      if (this.cut.has(ws)) return;
       att = this.attachmentOf(ws);
     }
     att = this.persistSub(ws, att, qidKey(msg.qid), msg.fn, stringify(msg.args));

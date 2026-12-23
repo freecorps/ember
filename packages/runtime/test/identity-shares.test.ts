@@ -360,6 +360,12 @@ describe("the token's own fields (#570)", () => {
     await evictDurableObject(shardStub(shard));
     await other.auth(issue("eve"));
     await expectTruth(shard, [reader, other]);
+    // A token without a field that the one before had: its name is seen without reading it.
+    await other.sub("names");
+    await evictDurableObject(shardStub(shard));
+    await other.auth(tokenOf({ subject: "eve", issuer: "https://idp.test", claims: {} }));
+    await expectTruth(shard, [other]);
+    expect(other.held.get("names")).toEqual({ value: [] });
     reader.c.close();
     other.c.close();
   });
