@@ -142,6 +142,7 @@ import { REPLICA_APPLY_FN } from "./replication.ts";
 import { forgetLineage, GROUP_MAX_BYTES, GROUP_MAX_ROWS, layoutCommitted, PAUSE_RETRY_MS, Publisher, readPause, readVerified, REPLICAS_TEST_FLAG, replicasTest, replicatedTableSizes, sameTl, writePause, writeVerified, type RepPause } from "./replicated-publish.ts";
 import { cacheApiLayer, headSourceFor, Puller, type HeadCacheLayer } from "./replicated-pull.ts";
 import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, type DueItem, type DueListed, type DueParkedPage } from "./due.ts";
+import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_SQL, LATE_JOB_MS, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
@@ -194,13 +195,29 @@ const MIN_ACTION_LEASE_MS = 1000;
  * NEXT_JOB_AT_SQL: a column per state, null where there is none. No such job, no row read (`MIN` over a UNION reads one per state).
  */
 const NEXT_JOB_AT_SQL = `SELECT ${["pending", "dispatched", "claimed", "running"].map((st) => `(SELECT run_at FROM _jobs WHERE state = '${st}' ORDER BY run_at LIMIT 1) AS ${st}`).join(", ")}`;
-const nextDueJobsSql = (limit: string, columns = "*") =>
-  `SELECT * FROM (${["pending", "dispatched", "claimed"].map((st) => `SELECT * FROM (SELECT ${columns} FROM _jobs WHERE state = '${st}' AND run_at <= ?1 ORDER BY run_at, id LIMIT ${limit})`).join(" UNION ALL ")}) ORDER BY run_at, id LIMIT ${limit}`;
+const nextDueJobsSql = (limit: string, columns = "*", but = "") =>
+  `SELECT * FROM (${["pending", "dispatched", "claimed"].map((st) => `SELECT * FROM (SELECT ${columns} FROM _jobs WHERE state = '${st}' AND run_at <= ?1${but} ORDER BY run_at, id LIMIT ${limit})`).join(" UNION ALL ")}) ORDER BY run_at, id LIMIT ${limit}`;
 const NEXT_DUE_JOB_SQL = nextDueJobsSql("1");
 /** The next due jobs in order (binds: now, limit): a run of mutation jobs commits together, action jobs are sent together. */
 const NEXT_DUE_JOBS_SQL = nextDueJobsSql("?2");
 /** The same jobs, with the size of their arguments in place of the arguments (`Shard.dueRun`). */
-const NEXT_DUE_JOB_SIZES_SQL = nextDueJobsSql("?2", "id, run_at, state, kind, fn, job_id, octet_length(args) AS bytes");
+const JOB_SIZES = "id, run_at, state, kind, fn, job_id, octet_length(args) AS bytes";
+const NEXT_DUE_JOB_SIZES_SQL = nextDueJobsSql("?2", JOB_SIZES);
+/** The same two without the suspects of a kill (killed-jobs.ts), which run alone (bind ?3: their rows, as JSON). */
+const BUT_SUSPECTS = " AND id NOT IN (SELECT value FROM json_each(?3))";
+const NEXT_DUE_JOBS_BUT_SQL = nextDueJobsSql("?2", "*", BUT_SUSPECTS);
+const NEXT_DUE_JOB_SIZES_BUT_SQL = nextDueJobsSql("?2", JOB_SIZES, BUT_SUSPECTS);
+/** The first suspect that is due (binds: now, the suspects as JSON). */
+const nextSuspectSql = (and = "") =>
+  `SELECT j.* FROM json_each(?2) s CROSS JOIN _jobs j ON j.id = s.value ->> 0 AND j.job_id IS s.value ->> 1 WHERE j.state = 'pending' AND j.run_at <= ?1${and} ORDER BY j.run_at, j.id LIMIT 1`;
+const NEXT_SUSPECT_SQL = nextSuspectSql();
+const NEXT_UNCHARGED_SUSPECT_SQL = nextSuspectSql(` AND NOT ${KILLED_SQL}`);
+/** Jobs by their keys (`JobKey`, bind ?1 as JSON): a row number alone may be a newer job's. */
+const jobsOfSql = (columns: string) => `SELECT ${columns} FROM json_each(?1) s CROSS JOIN _jobs j ON j.id = s.value ->> 0 AND j.job_id IS s.value ->> 1`;
+/** Jobs about to run, read again after a wait (binds: their keys, now). */
+const DUE_JOBS_OF_SQL = `${jobsOfSql("j.*")} WHERE j.state = 'pending' AND j.run_at <= ?2 ORDER BY j.run_at, j.id`;
+/** The keys of those that are still pending (bind: the keys). */
+const PENDING_KEYS_SQL = `${jobsOfSql("s.value AS k")} WHERE j.state = 'pending' ORDER BY s.key`;
 /** Thrown inside `runMutationJobs`' transaction to undo a batch and commit only its first `size` jobs. */
 class BatchCut extends Error {
   constructor(readonly size: number) {
@@ -1135,12 +1152,12 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   private drainAt = 0;
   private lastArmed: number | null | undefined = undefined;
   /**
-   * The alarm storage holds, null for none or one already spent (`alarm`): read once, at boot, then kept by every write of
+   * The alarm storage holds, null for none or one already spent (`alarm`; the boot of an alarm turn cannot tell which): read once, at boot, then kept by every write of
    * it (`writeAlarm`). `lastArmed` is what this instance armed, unknown until it does; this one is known from the boot, so
    * `armAlarm` stays synchronous when it must not lose an alarm an earlier instance set (#482).
    */
   private storedAlarm: number | null = null;
-  /** The boot found stored state and no alarm: `armUnarmed` looks for work once, at the first request. */
+  /** The boot found stored state and no alarm: `armUnarmed` looks for work once, at the first request or socket event. An alarm turn clears it: it arms by itself. */
   private unarmed = false;
   /** The alarm as it was before the arm inside the transaction now running (`armInside`). */
   private armedInside: { stored: number | null } | null = null;
@@ -1606,9 +1623,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     // Due bindings too (§6.1): the first boot of a runtime that delivers them finds rows no alarm was ever set for, and a
     // boot after a crash finds the marker.
     if (this.refused) return;
-    const all = migrated || this.getMeta("backfill") !== null;
-    if (all || this.due.active) this.armEarlier(all);
-    else if (this.spentAlarm()) this.writeAlarm(Date.now());
+    const backfill = this.getMeta("backfill") !== null;
+    if (migrated) this.armEarlier(true);
+    // No stored alarm: there is none, or it is the one that woke this instance, which the platform fires again if a kill
+    // ends its turn. An alarm written here would take that retry's place on every such boot: with a due row's time the
+    // overdue jobs would wait for it, and with `now` the kills would follow each other at once. Nothing is written: an
+    // alarm turn arms as it ends, and any other instance at its first request (`unarmed`), both from every table.
+    else if (this.storedAlarm !== null) {
+      if (backfill || this.due.active) this.armEarlier(backfill);
+      else if (this.spentAlarm()) this.writeAlarm(Date.now());
+    }
     // Cached or not: an isolate can outlive the kill that ended the platform's last retry (on Cloudflare 8 of 60 CPU kills
     // did not end it, #493). Most wakes of an idle shard are cached, so with nothing to arm this must stay cheap: 2 rows.
     this.unarmed = stored !== null && this.storedAlarm === null;
@@ -1647,8 +1671,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /**
    * The first request of an instance whose boot found no alarm: one is set if a table needs it (the platform dropped the
-   * alarm after its last retry, or a runtime before the guard was killed between a commit and its arm). Not at boot: an
-   * alarm's own boot might see none, and setting one there would restart its retries.
+   * alarm after its last retry, a runtime before the guard was killed between a commit and its arm, or this runtime is the
+   * first that delivers a due index). Not at boot: an alarm's own boot sees none either (`bootCurrent`).
    */
   private armUnarmed(): void {
     this.unarmed = false;
@@ -5508,10 +5532,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   /**
    * `dispatchedAt`: a failed send to the Queue (awaited outside the transaction). The row changes only while it is still
    * that dispatch (`dispatched`, `updated_at` unchanged): cancelled, claimed or finished meanwhile, it is left alone.
+   * `forGood` false: it keeps at least one attempt.
    */
-  private failJob(job: Record<string, unknown>, error: { code: string; message: string }, dispatchedAt?: number): void {
+  private failJob(job: Record<string, unknown>, error: { code: string; message: string }, dispatchedAt?: number, forGood = true): void {
     this.warmAll();
-    const attempts = (job.attempts as number) + 1;
+    const attempts = forGood ? (job.attempts as number) + 1 : Math.min((job.attempts as number) + 1, (job.max_attempts as number) - 1);
     const now = Date.now();
     const final = attempts >= (job.max_attempts as number);
     const args = [attempts, final ? "failed" : "pending", final ? now : now + this.backoff(attempts), `${error.code}: ${error.message}`, now, job.id as number] as const;
@@ -5566,15 +5591,121 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * The due jobs from the head of the queue, in order, while `same` holds (the head always does), until their arguments
    * pass `GROUP_BYTES`. The arguments of the others are not read: SQLite would hold them all to sort them.
    */
-  private dueRun(now: number, limit: number, same: (job: Record<string, unknown>) => boolean): Array<Record<string, unknown>> {
-    let n = 0;
+  private dueRun(now: number, limit: number, same: (job: Record<string, unknown>) => boolean, but: string | null): Array<Record<string, unknown>> {
+    return this.dueJobs(now, this.dueHead(now, limit, same, but).length, but);
+  }
+
+  /** The first `n` due jobs. `but`: without these rows (JSON; the suspects of a kill). */
+  private dueJobs(now: number, n: number, but: string | null): Array<Record<string, unknown>> {
+    if (but !== null) return this.driver.exec(NEXT_DUE_JOBS_BUT_SQL, now, n, but).rows;
+    return n === 1 ? this.driver.exec(NEXT_DUE_JOB_SQL, now).rows : this.driver.exec(NEXT_DUE_JOBS_SQL, now, n).rows;
+  }
+
+  /** `dueRun`'s jobs, without their arguments. */
+  private dueHead(now: number, limit: number, same: (job: Record<string, unknown>) => boolean, but: string | null): Array<Record<string, unknown>> {
+    const head: Array<Record<string, unknown>> = [];
     let bytes = 0;
-    for (const j of this.driver.exec(NEXT_DUE_JOB_SIZES_SQL, now, limit).rows) {
+    for (const j of (but === null ? this.driver.exec(NEXT_DUE_JOB_SIZES_SQL, now, limit) : this.driver.exec(NEXT_DUE_JOB_SIZES_BUT_SQL, now, limit, but)).rows) {
       if (!same(j) || bytes >= GROUP_BYTES) break;
       bytes += j.bytes as number;
-      n++;
+      head.push(j);
     }
-    return this.driver.exec(NEXT_DUE_JOBS_SQL, now, n).rows;
+    return head;
+  }
+
+  // ------------------------------------------------------------------ jobs whose turn is killed (#505, partial-writes.md §11)
+
+  private readonly jobKills = new JobKills({ getMeta: (k) => this.getMeta(k), setMeta: (k, v) => this.setMeta(k, v), deleteMeta: (k) => this.deleteMeta(k), inTransaction: () => this.driver.depth > 0 });
+  /** The next turn runs one suspect and nothing else. Lost with the instance: then a normal turn comes first. */
+  private suspectNext: boolean | undefined;
+  /** The action jobs this instance is running (their rows are `running`): any other `running` row past its time was lost. */
+  private readonly runningHere = new Set<number>();
+
+  /**
+   * What this alarm turn does about jobs. A marker is a turn that died while they ran: the kill is counted, durably
+   * before anything else runs, and no mutation job runs in this turn, so jobs never cost the platform's alarm more than
+   * two failures in a row. Then normal turns and turns of one suspect alternate: a suspect pays for no one else's CPU
+   * time, and the shard's other work goes on between two of them.
+   */
+  private async jobTurn(retry: boolean): Promise<JobTurn> {
+    const st = this.jobKills.read();
+    if (!st) return "normal";
+    if (st.run) {
+      this.suspectNext = !st.run.alone;
+      this.recordKill(st.run.jobs, st.run.alone);
+      await this.ctx.storage.sync();
+      return "record";
+    }
+    // A suspect cancelled since, collected, or run by an older runtime: SQLite may give its row number to a new job.
+    const suspects = this.stillPending(st.suspects);
+    if (suspects.length < st.suspects.length) this.jobKills.save({ suspects });
+    if (!suspects.length) return "normal";
+    // A retry, and no job was running: something else killed the last turn. One suspect goes first, or it might never run.
+    if (retry && this.suspectNext === undefined) this.suspectNext = true;
+    return this.suspectNext === true && !this.gatedOnCatalog() && this.nextSuspect(true) ? "suspect" : "normal";
+  }
+
+  private stillPending(keys: readonly JobKey[]): JobKey[] {
+    return this.driver.exec(PENDING_KEYS_SQL, JSON.stringify(keys)).rows.map((r) => JSON.parse(r.k as string) as JobKey);
+  }
+
+  /** What a job is about to be run under, durable before it runs: a kill then leaves a trace (§11.1). */
+  private async syncBeforeJobs(): Promise<void> {
+    const synced = this.ctx.storage.sync();
+    if (JOB_TEST_FLAG && jobKillTest.duringSync) await jobKillTest.duringSync(this.shardName ?? "");
+    await synced;
+  }
+
+  /**
+   * The jobs of a marker. Several: nobody is charged, and each runs alone from now on. One: the attempt counts, and may
+   * be its last only if the job was alone in its turn and its attempt before was a kill too (a deploy looks the same).
+   */
+  private recordKill(keys: readonly JobKey[], alone: boolean): void {
+    const now = Date.now();
+    let charged: Record<string, unknown> | null = null;
+    this.driver.transaction(() => {
+      charged = null;
+      const suspects = new Map((this.jobKills.read()?.suspects ?? []).map((k) => [k[0], k]));
+      const live = keys.flatMap(([row, jobId]) => this.driver.exec("SELECT * FROM _jobs WHERE id = ? AND job_id IS ? AND state = 'pending'", row, jobId).rows);
+      for (const job of live) suspects.set(job.id as number, jobKey(job));
+      if (keys.length === 1 && live[0]) {
+        charged = live[0];
+        this.failJob(charged, JOB_KILLED, undefined, alone && wasKilled(charged));
+      }
+      // Cancelled, failed for good, or run by an older runtime meanwhile.
+      const kept = this.stillPending([...suspects.values()]);
+      // Nobody charged: this is the only write, so a stop here has nothing to cut in half.
+      if (!charged) this.driver.guard.loneWrite();
+      this.jobKills.save({ suspects: kept });
+    });
+    this.reportKill(charged, keys.length, now);
+  }
+
+  private reportKill(charged: Record<string, unknown> | null, jobs: number, at: number): void {
+    if (charged) {
+      console.warn(`ember: ${this.shardName ?? "?"}: job ${String(charged.job_id)} (${String(charged.fn)}): ${JOB_KILLED.message}; attempt counted`);
+      this.emitAfterCommit("job", [{ fn: charged.fn as string, at, error: JOB_KILLED, rowsRead: 0, rowsWritten: 0 }]);
+    } else console.warn(`ember: ${this.shardName ?? "?"}: the shard stopped while ${jobs} job(s) ran (its CPU or memory limit, or a restart); none charged, each runs alone now`);
+  }
+
+  /** The first due suspect. `charged` false: only one that no kill was charged to yet, which may share a turn. */
+  private nextSuspect(charged: boolean): Record<string, unknown> | undefined {
+    const suspects = this.jobKills.read()?.suspects;
+    if (!suspects?.length) return undefined;
+    return this.driver.exec(charged ? NEXT_SUSPECT_SQL : NEXT_UNCHARGED_SUSPECT_SQL, Date.now(), JSON.stringify(suspects)).rows[0];
+  }
+
+  /**
+   * Runs mutation jobs under a marker: stored and durable before they run, gone in the transaction of their outcome.
+   * They are read again after the wait (one may be cancelled). Returns how many ran.
+   */
+  private async runMarkedJobs(marked: ReadonlyArray<Record<string, unknown>>, alone: boolean): Promise<number> {
+    this.jobKills.mark(marked.map(jobKey), alone);
+    await this.syncBeforeJobs();
+    const jobs = this.driver.exec(DUE_JOBS_OF_SQL, JSON.stringify(marked.map(jobKey)), Date.now()).rows;
+    if (jobs.length) return this.runFirstJobs(jobs, jobs.length);
+    this.jobKills.done([]);
+    return 0;
   }
 
   /**
@@ -5607,6 +5738,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             afterEach: (r, i) => {
               ran = i + 1;
               const job = jobs[i]!;
+              if (JOB_TEST_FLAG && jobKillTest.kill?.(job.fn as string, job.args as string)) this.ctx.abort("test: the isolate died in a job");
               if (!r.ok) return this.failJob(job, r.error);
               // A later job of this batch cancelled (it must not run), or a job scheduled to run no later than one
               // (it goes first in `(run_at, id)` order): undo the batch, commit up to this job, pick the rest again.
@@ -5625,6 +5757,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const rr = share(this.driver.rowsRead - r0, results.length);
         const ww = share(this.driver.rowsWritten - w0, results.length);
         results.forEach((r, i) => points.push({ fn: jobs[i]!.fn as string, at, error: r.ok ? null : r.error, rowsRead: rr, rowsWritten: ww, usage: r.ok ? r.usage : undefined }));
+        this.jobKills.done(jobs.slice(0, results.length));
         const v = this.recordCommit(all, []);
         return { v, changes: all };
       }));
@@ -5639,6 +5772,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       if (jobs.length > 1 && isCapError(e)) return this.runFirstJobs(jobs, Math.ceil(jobs.length / 2));
       this.driver.transaction(() => {
         for (const job of jobs) isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"));
+        this.jobKills.done(isPauseError(e) ? [] : jobs);
       });
     }
     if (points.length) this.emitAfterCommit("job", points);
@@ -5675,6 +5809,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const [r] = this.engine.runMutationBatch([{ name: job.fn as string, args: parse(job.args as string), ctx: SYSTEM }]);
         if (!r) throw new Error("engine returned no result");
         jobPoint = { fn: job.fn as string, at, error: r.ok ? null : r.error, rowsRead: this.driver.rowsRead - r0, rowsWritten: this.driver.rowsWritten - w0, usage: r.ok ? r.usage : undefined };
+        if (JOB_TEST_FLAG && jobKillTest.kill?.(job.fn as string, job.args as string)) this.ctx.abort("test: the isolate died in a job");
+        this.jobKills.done([job]);
         if (r.ok) this.limitAdvice(job.fn as string, r.usage);
         if (!r.ok) {
           this.failJob(job, r.error);
@@ -5686,7 +5822,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }));
     } catch (e) {
       this.ringPending = null;
-      this.driver.transaction(() => (isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"))));
+      this.driver.transaction(() => {
+        isPauseError(e) ? this.deferPausedJob(job, e) : this.failJob(job, errInfo(e, "internal"));
+        this.jobKills.done(isPauseError(e) ? [] : [job]);
+      });
     }
     if (jobPoint) this.emitAfterCommit("job", [jobPoint]);
     if (committed) this.applyRing();
@@ -6100,7 +6239,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const shard = this.shardName ?? "";
     const queue = route.producer as ActionQueue | undefined;
     if (this.cfg.dispatchAction || !queue || typeof queue.sendBatch !== "function") {
-      for (const job of jobs) await this.runActionJob(job, route);
+      for (const job of jobs) await this.runActionJob(job, route, false); // sent, never run here
       return;
     }
     this.warmAll();
@@ -6150,8 +6289,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
   }
 
-  /** `route`: the shard's action route for this alarm turn (computed once per turn, `routeQueue`). */
-  private async runActionJob(job: Record<string, unknown>, route: QueueRoute | undefined): Promise<void> {
+  /**
+   * `route`: the shard's action route for this alarm turn (computed once per turn, `routeQueue`). `careful`: after a sign
+   * of a kill, its `running` row is made durable before it runs in the shard (#505). Returns whether it ran here.
+   */
+  private async runActionJob(job: Record<string, unknown>, route: QueueRoute | undefined, careful: boolean): Promise<boolean> {
     const fn = job.fn as string;
     const msg: ActionJobMessage = {
       shard: this.shardName ?? "",
@@ -6186,27 +6328,58 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       }
       if (!failure) {
         this.dispatchOk();
-        return;
+        return false;
       }
       const error = errInfo(failure.error, "dispatch_failed");
       // Over the per-message limit: charged, as in `dispatchActionJobs`; any other failed dispatch is not.
       this.driver.transaction(() => (sendBytes(job) > SEND_MESSAGE_BYTES ? this.failJob(job, error, now) : this.deferDispatch([job], error, now)));
-      return;
+      return false;
     }
     if (leaseOver) console.warn(`ember: action job ${msg.jobId} (${fn}) not finished by the queue within its lease; running it in the shard`);
+    this.runningHere.add(job.id as number);
     try {
       // Mark running first so a concurrent alarm retry (or a late claim from the queue) cannot run it twice, with the
       // moment it is given back if this object dies mid-run (the alarm stays armed for it).
       const started = Date.now();
       this.driver.exec("UPDATE _jobs SET state = 'running', run_at = ?, updated_at = ? WHERE id = ?", started + RUNNING_RECOVERY_MS, started, job.id as number);
       this.jobChanged(job.job_id as string | null);
-      // Durably, before awaiting the action: if the object dies mid-run, this alarm brings the job back.
+      // If the object dies mid-run, this alarm brings the job back. Both are durable at the action's first I/O, which
+      // waits for them; an action that kills before that takes them with it, so after a sign of a kill they are first.
       this.armAlarm();
+      if (careful) {
+        await this.syncBeforeJobs();
+        // Deleted meanwhile (its row number may be another job's).
+        if (!this.driver.exec("SELECT 1 AS x FROM _jobs WHERE id = ? AND job_id IS ? AND state = 'running'", job.id as number, job.job_id as string | null).rows.length) return true;
+      }
+      if (JOB_TEST_FLAG && jobKillTest.kill?.(fn, job.args as string)) this.ctx.abort("test: the isolate died in an action");
       const out = await this.actionRunner().run(fn, msg.args, msg.shard, null, { internal: true, system: true, ...(job.job_id === null ? {} : { job: msg.jobId }) });
       if (!out.ok) throw Object.assign(new Error(out.error.message), { code: out.error.code });
       this.succeedJob(job);
     } catch (e) {
       this.driver.transaction(() => this.failJob(job, errInfo(e, "action_failed")));
+    } finally {
+      this.runningHere.delete(job.id as number);
+    }
+    // Its outcome is committed before anything else runs: undone by a later kill, the job would be counted as lost.
+    await new Promise((next) => setTimeout(next, 0));
+    return true;
+  }
+
+  /**
+   * An action job still `running` past its time. One this instance runs is given back uncounted, as it always was. Any
+   * other was lost with its instance (a limit, a restart): that counts an attempt, and only the second loss in a row
+   * may be its last (#505).
+   */
+  private giveBackLostActions(): void {
+    const now = Date.now();
+    for (const job of this.driver.exec("SELECT * FROM _jobs WHERE state = 'running' AND run_at <= ?", now).rows) {
+      if (this.runningHere.has(job.id as number)) {
+        this.driver.exec("UPDATE _jobs SET state = 'pending', run_at = ? WHERE id = ?", now, job.id as number);
+        this.jobChanged(job.job_id as string | null);
+        continue;
+      }
+      this.driver.transaction(() => this.failJob(job, JOB_KILLED, undefined, wasKilled(job)));
+      this.reportKill(job, 1, now);
     }
   }
 
@@ -6337,8 +6510,11 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     return new ActionRunner(this.cfg, this.env, raw, { ...(this.shardName ? { local: this.shardName, misnamed: !isShardId(this.env, this.ctx.id, this.shardName) } : {}), ...(this.alarmBudget ? { budget: this.alarmBudget } : {}) });
   }
 
-  override async alarm(): Promise<void> {
+  override async alarm(info?: AlarmInvocationInfo): Promise<void> {
     // Never throw: retries are counted per job, not by the platform's 6 alarm retries.
+    const started = Date.now();
+    /** The platform runs an alarm again that did not end well and left no other. */
+    const retry = (info?.retryCount ?? 0) > 0;
     // The alarm that woke us is spent: nothing is armed until this turn arms it, so no armAlarm() in it may skip
     // setAlarm because its target equals the one that just fired, nor keep that one (`storedAlarm`).
     this.lastArmed = undefined;
@@ -6350,7 +6526,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     /** The catalog registration failed in this turn (the due turn does not ask again). */
     let gateFailed = false;
     let commands: Promise<void> | undefined;
-    try {
+    /** What this turn does about jobs whose turn was killed (`jobTurn`). */
+    let kind: JobTurn | undefined;
+    turn: try {
       if (this.refused) {
         // An acceptance whose caller died before the restart: this one, retried on the new instance, starts the backfill.
         // A shard that only reads (`readOnlyStop`): the alarm that fired was theirs (jobs, leases, maintenance). It is armed
@@ -6364,26 +6542,39 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         else this.armAlarm(Date.now() + REFUSED_ALARM_MS);
         return;
       }
+      kind = await this.jobTurn(retry);
+      if (JOB_TEST_FLAG) jobKillTest.onTurn?.(this.shardName ?? "", kind, retry);
       // An app alarm is a request (§6.1): a due pull check runs first (up to `waitMs`). The live-subscription alarm's own
       // check is this one too (D-55).
       const pulling = this.pullGate();
       if (pulling) await pulling;
+      if (kind === "suspect") {
+        this.suspectNext = false;
+        const job = this.nextSuspect(true);
+        if (job) await this.runMarkedJobs([job], true);
+        break turn;
+      }
       // A crash mid-dispatch can leave action jobs 'running'; give them back to the queue.
       // (`run_at` of a running job is its start + RUNNING_RECOVERY_MS: an index range, not a scan of `updated_at`.)
-      // Dormant subscriptions run first only when one is given back (an alarm turn that writes nothing leaves them).
-      if (this.dormant.size && this.driver.exec("SELECT 1 AS x FROM _jobs WHERE state = 'running' AND run_at <= ? LIMIT 1", Date.now()).rows.length) this.warmAll();
-      for (const r of this.driver.exec("UPDATE _jobs SET state = 'pending', run_at = ? WHERE state = 'running' AND run_at <= ? RETURNING job_id", Date.now(), Date.now()).rows) {
-        this.jobChanged(r.job_id as string | null);
-      }
+      this.giveBackLostActions();
       if (this.getMeta("backfill") !== null) this.backfillTurn();
       // The shard's action route (partition), once per turn: it depends only on the env and the shard name.
       let actionRoute: QueueRoute | undefined;
       const routeActions = () => (actionRoute ??= routeQueue(this.env, "actions", this.shardName ?? ""));
       /** Mutation jobs committed in this turn of the event loop. */
       let mutated = false;
-      while (ran < MAX_JOBS_PER_ALARM) {
+      /** A turn before was killed: mutation jobs run under a marker. The suspects are left for the end. */
+      const suspects = this.jobKills.read()?.suspects;
+      const but = suspects?.length ? JSON.stringify(suspects.map(([row]) => row)) : null;
+      /** A job ran after a sign of a kill. Its row or marker is durable, its outcome only at the next `sync()`: so each job after it waits for one too, or a kill there is charged to it. */
+      let marked = false;
+      /** The one rule of when a job, mutation or action, gets its trace first (§11.1). */
+      const careful = (job: Record<string, unknown>, now: number) =>
+        // Late, by its time or by the last write of its row (`runAt` may name a time long past).
+        retry || but !== null || marked || wasKilled(job) || now - Math.max(job.run_at as number, job.updated_at as number) > LATE_JOB_MS;
+      while (kind === "normal" && ran < MAX_JOBS_PER_ALARM) {
         const now = Date.now();
-        const job = this.driver.exec(NEXT_DUE_JOB_SQL, now).rows[0];
+        const job = this.dueJobs(now, 1, but)[0];
         if (!job) break;
         if (mutated) {
           // As between two groups of `drain`: a kill in this one takes back nothing of the one before. What is due is
@@ -6396,10 +6587,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (job.kind === "action") {
           const route = this.cfg.dispatchAction ? undefined : routeActions();
           const batchable = typeof (route?.producer as ActionQueue | undefined)?.sendBatch === "function";
-          const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j)) : [job];
+          const batch = room > 1 && batchable && this.queuesAction(job) ? this.dueRun(now, Math.min(ACTION_JOB_GROUP, room), (j) => j.kind === "action" && this.queuesAction(j), but) : [job];
           ran += batch.length;
           if (batch.length > 1) await this.dispatchActionJobs(batch, route!);
-          else await this.runActionJob(job, route);
+          else {
+            const traced = careful(job, now);
+            if ((await this.runActionJob(job, route, traced)) && traced) marked = true;
+          }
         } else {
           // #207: a scheduled mutation commits through the catalog barrier too (a job enqueued by RPC, `enqueueJob`,
           // reaches a new `.e2ee()` shard without a client mutation): registered first, else every due mutation job
@@ -6412,11 +6606,21 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
             }
             continue;
           }
-          const batch = room > 1 ? this.dueRun(now, Math.min(MUTATION_JOB_GROUP, room), (j) => j.kind !== "action") : [job];
+          const limit = Math.min(MUTATION_JOB_GROUP, room);
+          const mutation = (j: Record<string, unknown>) => j.kind !== "action";
+          if (careful(job, now)) {
+            marked = true;
+            ran += await this.runMarkedJobs(this.dueHead(now, limit, mutation, but), false);
+            continue;
+          }
+          const batch = room > 1 ? this.dueRun(now, limit, mutation, but) : [job];
           ran += this.runFirstJobs(batch, batch.length);
           mutated = true;
         }
       }
+      // A kill in a later task must not bring the last marker back.
+      if (marked) await this.ctx.storage.sync();
+      if (JOB_TEST_FLAG && jobKillTest.afterJobs?.(this.shardName ?? "", kind)) this.ctx.abort("test: the isolate died in a task");
       if (this.due.active) await this.dueTurn(gateFailed);
       if (this.cfg.auth?.appSync) await this.authInboxTurn();
       // #235: started here, awaited once the turn's own work is done: an Auth DO that does not answer (10 s) delays
@@ -6438,9 +6642,22 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       // A registered shard's re-registration at its `dir_rereg_at` (catalog §4.3), even while idle.
       if (this.shardName && !this.isReplicatedSource && this.reregAt() !== null && this.reregDue()) await this.registerInCatalog(false);
       if (this.catalogMoved && this.isReplicatedSource) this.legacyDeleteDue = this.legacy.deleteBatch();
+      // The suspects no kill was charged to, one after the other, last: a kill takes back nothing of the above.
+      if (kind === "normal" && but !== null && this.gatedOnCatalog() && this.nextSuspect(true) && (gateFailed || !(await this.catalogReadyForJobs()))) this.deferMutationJobs(Date.now());
+      let tried = false;
+      while (kind === "normal" && but !== null && ran < MAX_JOBS_PER_ALARM && Date.now() - started < SUSPECTS_TURN_MS) {
+        const job = this.nextSuspect(false);
+        if (!job) break;
+        ran += await this.runMarkedJobs([job], false);
+        tried = true;
+      }
+      // The Auth commands and the alarm are still to come.
+      if (tried) await this.ctx.storage.sync();
     } catch (e) {
       console.error("ember: alarm failed", e);
     }
+    // Whatever that turn did, the suspects it left get the next one.
+    if (kind === "normal") this.suspectNext = this.jobKills.read() !== null;
     // Before the alarm is armed: what the send recorded (a backoff, an `onComplete` job) is what it is armed from.
     if (commands) await commands;
     this.alarmBudget = null;
@@ -6487,6 +6704,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     for (const item of items) this.runDueBatch(item, points);
     // Once per turn: with metrics on, the points wait for a sync of their own.
     this.emitAfterCommit("job", points);
+    // Committed before the turn's next task: a kill there would bring the marker back and charge these rows.
+    await new Promise((next) => setTimeout(next, 0));
   }
 
   /**
@@ -7393,6 +7612,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    if (this.unarmed) this.armUnarmed();
     const att = ws.deserializeAttachment() as Attachment | null;
     if (att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
@@ -7408,6 +7628,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
+    if (this.unarmed) this.armUnarmed();
     const att = ws.deserializeAttachment() as Attachment | null;
     if (att?.sid) this.dropHeld(ws, att.sid);
     if (att?.sid) this.dropSocket(att.sid);
