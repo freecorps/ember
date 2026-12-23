@@ -51,7 +51,7 @@ describe("the runtime's global-index marker", () => {
       });
     await expect(run(null)).rejects.toThrow(/declares global indexes/);
     expect(cf.calls.filter((c) => c.method !== "GET")).toEqual([]);
-    const after = await run(1).then(() => "deployed", (e: Error) => e.message);
-    expect(after).not.toMatch(/global indexes/);
+    await run(1);
+    expect(cf.calls.filter((c) => c.method === "PUT").map((c) => c.path)).toContain("/workers/scripts/ember-chat-prod");
   });
 });

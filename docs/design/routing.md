@@ -417,6 +417,11 @@ leaves only after the state it describes is durable (Cloudflare's output gate). 
 cannot be sure (the cases `.due()` lists for its own walk, due-indexes.md §6.1). It is one number per index, it only goes
 up, and it travels with the version in the var `EMBER_GIDX`, so a shard learns it from its env, at no cost.
 
+**The registry gives the numbers** (2a), in one statement: the last one plus 1, or D1's clock in seconds if that is more.
+So two deploys never get the same number, and a registry restored from a backup does not give one twice, although it has
+forgotten the last ones. A number given twice would be the worst case here: the shards that were done with it the first
+time would say so again, and a bucket that lost its data would be called complete.
+
 1. **The shard** owes a resend while its state's build is below its env's. The migration that adds the index to a shard
    writes its state row anew, whatever the shard had before: done if the table is empty, else owed.
 2. **The bucket stamps by itself.** `build` in `_ember_gidx_indexes` is the highest it has heard of, from a call or from
@@ -426,7 +431,15 @@ up, and it travels with the version in the var `EMBER_GIDX`, so a shard learns i
    `inc`, and only then deploys the version that names it. In the other order a shard could be done with the build
    before a bucket had heard of it, and a bucket that lost its data between the two would be marked ready without those
    rows. The first deploy with index buckets has nobody to announce to: there the announcement follows the deploy at
-   once. **The walk** then calls every shard of the catalog (`POST directory/arm`, 50/s), which wakes the idle ones and
+   once.
+
+   **A deploy that fails after its announcement** leaves the buckets with a higher `build` and the old `ready`. The
+   running version asks for its own build, which is still `ready`, and every source keeps counting, so its lookups stay
+   complete. The number is used up, and the next deploy that needs a build takes a new one and announces that. No number
+   is announced for two deploys, because a deploy that seems to have failed may have landed, and shards may be done with
+   that build. A deploy that needs no build announces nothing.
+
+   **The walk** then calls every shard of the catalog (`POST directory/arm`, 50/s), which wakes the idle ones and
    says when each is done, and at the end reads the catalog again for new ones. A shard is done with a build when its
    state has it **and no lane of the index is still to be opened** (2a): a source that was not heard since the build
    began becomes void. Same code, record and resume as the `.due()` walk. A lossy catalog is walked and reported, never
@@ -445,9 +458,24 @@ elsewhere (`wrangler rollback`, the Cloudflare dashboard). The next deploy detec
 If it was also undone elsewhere, with no deploy in between, shards that slept since are missing while `complete` is
 true: **run `ember index rebuild` after any rollback made outside the CLI**, as with `ember due arm`.
 
-**Removal:** when the version without the index is alone in service, the deploy tells each bucket to drop it **up to
-build B**. That is a range delete in pages, and each page checks that the bucket has heard of no later build. A bucket
-never decides this from its env, where a rollback would look the same.
+**Removal.** A deploy without the index takes a number for the removal **before it deploys**, and the registry keeps it
+with the index until the drop is over. When that version is alone in service, the CLI tells each bucket to drop the index
+**up to that number**. That is a range delete in pages, and each page checks that the bucket has heard of no later build.
+The number of the live build would not do: after a failed deploy the bucket has heard of a higher one, so it would delete
+nothing and say it is over. A bucket never decides a drop from its env, where a rollback would look the same.
+
+**Can a drop delete the entries of an index that is wanted?** (2a) Three cases, and in none is an answer wrongly
+complete: a drop first takes `ready` back, and only a new build brings it.
+
+- *A later deploy adds the index again.* Its number is higher, and it is announced before the deploy. From then on the drop
+  deletes nothing. What it had deleted is sent again, since the new build is a resend of every shard.
+- *Two deploys at once,* one that removes the index and one that has it. The one that removes checks, just before the
+  drop, that its version is still alone in service. After its own deploy each of the two reads the registry's number
+  again: if it is not the one it started from, the other has changed the index. The one that has the index then takes a
+  new number and starts a build, so a drop that came in between only costs a resend.
+- *The registry went back* (a backup). The next number is still higher than every earlier one, by the clock. If the
+  registry has forgotten a removal, the entries stay. Nobody can ask for them, since no version has the index, and if it
+  comes back, its new build makes them void or confirms them.
 
 **A lost bucket, or any doubt:** `ember index rebuild <index> --yes` starts a new build of the whole index. Like
 `reregister` (catalog.md §4.3), it deploys the running version again with the new var, which restarts every Durable
@@ -537,28 +565,30 @@ lag, and `t.directory.failNext(n)` (which exists) also covers lookups.
 6. No failure of a bucket delays or fails a mutation.
 7. With no further event but restarts, every resend that is owed ends, and `complete` becomes true.
 8. A new build alone hides nothing: an entry that is still true stays valid until the bucket has it in the new epoch.
+9. A drop that nobody takes back leaves nothing.
 
-A small exhaustive model (`packages/runtime/test/gidx-model/`, CI row `test (gidx-model)`) covers 2 to 4, 7 and 8, and 1
+A small exhaustive model (`packages/runtime/test/gidx-model/`, CI row `test (gidx-model)`) covers 2 to 4 and 7 to 9, and 1
 as far as it shows at rest: whatever stays is true. A lane's faults combine, but two sources, two buckets, two indexes
-and two pages of rows matter in different ways, so it is 29 jobs, each with one or two of these and a budget of events:
+and two pages of rows matter in different ways, so it is 32 jobs, each with one or two of these and a budget of events:
 
 - a key that moves, calls that are lost, answers that are lost, copies that arrive at any later point, restarts;
 - a restore, twice, and to before the first contact; writes lost without a new epoch, followed by new commits;
 - a second reason to resend while one is running: another build, a lane, a restore;
 - a rollback to an older build, and shards at two builds at the same version; a version without
   the index, through the CLI, and the index again while its drop goes on page by page;
+- a deploy that fails after its announcement;
 - a bucket emptied at any point, between "done" and `ready` too; `forget` and then a write.
 
 An import step is a commit to this protocol, so it has no event of its own; that a running job survives the step's new
-epoch is a test (`test/gidx.test.ts`). *Measured:* about 570,000 states and 1.5 million transitions, 36 to 97 s on a
-busy laptop with 8 processes; the runner fails above 2 minutes.
+epoch is a test (`test/gidx.test.ts`). *Measured:* about 590,000 states
+and 1.6 million transitions, 69 s in CI and 95 to 113 s on a busy laptop with 8 processes; the runner fails above 2 minutes.
 
 It catches these seeded bugs, each in a named job and by a named invariant: `ack-ignores-ver`, `mark-strict` (equal
 refused), `no-mark`, `nonce-not-checked`, `late-opening-accepted`, `opening-on-none`, `floor-before-last-page`,
 `late-more-reopens`, `page-outside-the-lane`, `ready-without-the-walk`, `boot-drops-job`, `owed-says-done`,
 `done-with-a-closed-lane`, `stamp-from-env`, `complete-ignores-open-resend`, `complete-counts-void`,
-`announce-after-the-deploy`, `ready-after-wipe`, `drop-without-build`, `job-widened-keeps-cursor` and
-`restore-known-buckets-only`.
+`announce-after-the-deploy`, `number-given-twice`, `drop-up-to-the-live-build`, `ready-after-wipe`, `drop-without-build`,
+`job-widened-keeps-cursor` and `restore-known-buckets-only`.
 
 The model is written by hand beside the code, so random histories of the real code (`packages/server/test/gidx.test.ts`)
 check the same invariants over SQLite.
