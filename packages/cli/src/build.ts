@@ -85,6 +85,23 @@ export function dueRuntimeProblem(schema: { tables?: Record<string, unknown> } |
 }
 
 /**
+ * The same for global indexes (#248, docs/design/routing.md §3): `"ember": { "globalIndexes": n }`, which the first runtime
+ * that sends rows' keys to the index buckets sets. Null: none.
+ */
+export function runtimeGlobalIndexes(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.globalIndexes;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+/** `dueRuntimeProblem`, for `{ global: true }`: on a runtime without them every lookup would fail. */
+export function globalRuntimeProblem(schema: { tables?: Record<string, unknown> } | undefined, globalIndexes: number | null | undefined): string | null {
+  if ((globalIndexes ?? 0) >= 1) return null;
+  const names = Object.entries(schema?.tables ?? {}).flatMap(([t, m]) => ((m as { global?: Array<{ index: string }> }).global ?? []).map((g) => `${t}.${g.index}`));
+  if (!names.length) return null;
+  return `schema.ts declares global indexes ({ global: true } on ${names.join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "globalIndexes" }): the directory would never learn of a row, and no lookup would work. Upgrade @freecorps/ember-runtime to a version with global indexes, or remove the option.`;
+}
+
+/**
  * Whether the bundled `@freecorps/ember-runtime` copies subscriptions (#235; its package.json
  * `"ember": { "subscriptionReplica": 1 }`): an older one's resync of an organization leaves them out, which deletes them
  * from its shard.
@@ -93,7 +110,7 @@ export function runtimeSubscriptionReplica(projectDir: string, cliRoot: string =
   return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.subscriptionReplica === 1;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown } };
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; subscriptionReplica?: unknown; globalIndexes?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -767,6 +784,8 @@ export interface WorkerBuild {
   replicasLayout?: number | null;
   /** The bundled runtime's due-index support (`runtimeDueIndexes`); null or absent: none (`dueRuntimeProblem`). */
   dueIndexes?: number | null;
+  /** The bundled runtime's global-index support (`runtimeGlobalIndexes`); null or absent: none (`globalRuntimeProblem`). */
+  globalIndexes?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
   /** `ember.shards` > 1 (#217 c6d) as the Worker's static settings embed it; absent at N = 1. */
@@ -959,6 +978,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
     replicasLayout: runtimeReplicasLayout(project.dir),
     dueIndexes: runtimeDueIndexes(project.dir),
+    globalIndexes: runtimeGlobalIndexes(project.dir),
     metafile: result.metafile,
     ...(local?.settings?.shards ? { authShards: { n: local.settings.shards, ...(local.settings.locationHint ? { locationHint: local.settings.locationHint } : {}) } } : {}),
   };

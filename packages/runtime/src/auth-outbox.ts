@@ -556,6 +556,10 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   /** At boot, subscribed: what an earlier instance left is due now. */
   const armForSessions = async (storage: DurableObjectStorage) => {
     const { sql } = dbOf(storage);
+    ensureMeta(sql);
+    // An epoch without its numbering: a start without the subscription dropped the tables (`dropSessions`).
+    const gone = readLineage(sql, SESSIONS) !== null && !sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, SESSION_SEV_TABLE).toArray().length;
+    if (gone) console.warn("ember: auth session events are on again: what happened to sessions while they were off is not sent as events; app shards ask for the sessions of the users they hold as this Auth object reaches them");
     ensureSessions(sql);
     const left = sql.exec(`SELECT 1 FROM ${SESSION_OUTBOX} LIMIT 1`).toArray().length > 0 || sql.exec(`SELECT 1 FROM ${META} WHERE key = ?`, SESSIONS.announceKey).toArray().length > 0;
     if (left || sessionsJournaled(sql)) await armAt(storage, sessionConversion.at(sql));
@@ -576,6 +580,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       rebuilt(sql, SESSIONS);
       sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key IN (?, 'session_convert')`, SESSIONS.announceKey);
     });
+    console.warn("ember: auth session events are off (no ember.replicate.events.session, or a version of @freecorps/ember-auth without them): their tables are dropped, with any event not sent yet, and what happens to sessions until they are on again is not sent either");
   };
   /** One pass (alarm): journal → queue, deliveries, and the alarm for what is left. */
   async function drainSessions(storage: DurableObjectStorage, env: Record<string, unknown>, src: SessionSource): Promise<void> {
@@ -750,12 +755,20 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     for (const name of ["constructor", "alarm", "boot", "migrate"]) names.delete(name);
     return names;
   };
-  /** The end of a call: rows it journaled wait for their conversion's time (now, or the end of its backoff). */
+  /**
+   * The end of a call: rows it journaled wait for their conversion's time (now, or the end of its backoff). Never the call's
+   * failure: what it wrote is committed (a caller told that a sign-in failed signs in twice), and the rows stay in the
+   * journal, where the next call or start finds them.
+   */
   const armForWrites = async (o: { ctx: DurableObjectState }) => {
-    const { storage } = o.ctx;
-    const { sql } = dbOf(storage);
-    if (reader?.journalPending(sql)) await armAt(storage, replicaConversion.at(sql));
-    if (sessionsReady.has(sql) && sessionsOf(o) && sessionsJournaled(sql)) await armAt(storage, sessionConversion.at(sql));
+    try {
+      const { storage } = o.ctx;
+      const { sql } = dbOf(storage);
+      if (reader?.journalPending(sql)) await armAt(storage, replicaConversion.at(sql));
+      if (sessionsReady.has(sql) && sessionsOf(o) && sessionsJournaled(sql)) await armAt(storage, sessionConversion.at(sql));
+    } catch (e) {
+      console.error("ember: auth outbox: the alarm for what a call wrote could not be set (it waits for the next call or start)", e);
+    }
   };
 
   /** The Auth class's "my alarm has work" method (`@freecorps/ember-auth`'s `OWN_ALARM`, the same registered symbol). */

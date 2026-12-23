@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { refuseAuthTodos } from "../auth-todo.ts";
 import { embeddedJwks, embeddedJwksNote } from "../auth-jwks.ts";
-import { buildWorker, dueRuntimeProblem, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
+import { buildWorker, dueRuntimeProblem, globalRuntimeProblem, runtimeVersion, type WorkerBuild, type WorkerModule } from "../build.ts";
 import { codegen } from "../codegen/index.ts";
 import { authSettings, queuePartitions, resolveDirectory, resolveEnv, SESSION_LOOKUP_SECRET_DEFAULT, workerName, workerSettings, type Project } from "../config.ts";
 import { CfClient, CloudflareApiError, resolveToken } from "./cf.ts";
@@ -373,9 +373,10 @@ async function deployOnce(project: Project, opts: DeployOptions, held: { file?: 
   const { build, hasCrons, schemaVersion } = prepared;
   // `todo()` left in ember/auth.config.ts (#238), one codegen did not reach too, before anything is written to the account.
   refuseAuthTodos(build.authTodos, build.authTodosLeft);
-  // `.due()` on a runtime that does not deliver due rows (#247): refused before anything is uploaded.
-  const dueProblem = dueRuntimeProblem(prepared.schema as { tables?: Record<string, unknown> } | undefined, build.dueIndexes);
-  if (dueProblem) throw new Error(dueProblem);
+  // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: refused before anything is uploaded.
+  const tables = prepared.schema as { tables?: Record<string, unknown> } | undefined;
+  const unsupported = dueRuntimeProblem(tables, build.dueIndexes) ?? globalRuntimeProblem(tables, build.globalIndexes);
+  if (unsupported) throw new Error(unsupported);
   // A `--prebuilt` deploy runs no codegen: the build's own copy of its auth refresh warnings (#358).
   if (opts.prebuilt) for (const w of build.authRefreshNotes ?? []) log(`warning: ${w}`);
   // External indexes: resources derived from the schema; prune when this env had (or has) some.

@@ -42,6 +42,7 @@ import { sha256Hex } from "./sha256.ts";
 import type { IndexSpec } from "./types.ts";
 import type { ComponentManifest } from "./components.ts";
 import { resolveDue, type CheckDueHandlers, type DueFieldOf, type DueHandlerCheck, type DueOptionsArg, type DuePrefixOf, type DueSpec, type PendingDue } from "./due.ts";
+import { checkGlobalIndexes, resolveGlobal, type GlobalIndexSpec, type WithGlobal } from "./global-index.ts";
 import { canonicalJson } from "./canonical-json.ts";
 
 export type GenericIndexes = Record<string, string[]>;
@@ -80,6 +81,7 @@ export class TableDefinition<
   /** @internal */ replicatedRef: { to?: string[] } | undefined;
   /** @internal */ e2eeConfig: unknown;
   /** @internal */ readonly pendingDue: PendingDue[] = [];
+  /** @internal */ readonly globalIndexes: string[] = [];
 
   constructor(
     readonly validator: V,
@@ -109,16 +111,22 @@ export class TableDefinition<
    * row on insert or patch. For an index on an optional field most documents leave out (an idempotency key, a provider
    * id). `withIndex` on it sees only the documents in it: `eq`/range bounds on present values give what a full index
    * would, but a scan without bounds (or one whose range includes `undefined`) leaves the other documents out.
+   *
+   * `{ global: true }` (docs/design/routing.md §3): the directory also gets one entry per row whose fields are all
+   * present, so an action that has the key and not the tenant can ask which shards hold it. Eventual.
    */
-  index<N extends string, const F extends [IndexPathsOf<V, Ext>, ...IndexPathsOf<V, Ext>[]]>(
+  index<N extends string, const F extends [IndexPathsOf<V, Ext>, ...IndexPathsOf<V, Ext>[]], G extends boolean = false>(
     name: N,
     fields: F,
-    options?: IndexOptions,
-  ): TableDefinition<V, Expand<Indexes & Record<N, [...F, "_creationTime"]>>, Ext> & DueIndexMethods<V, Expand<Indexes & Record<N, [...F, "_creationTime"]>>, Ext, N, [...F, "_creationTime"]> {
+    options?: IndexOptions & { global?: G },
+  ): TableDefinition<V, Expand<Indexes & Record<N, [...F, "_creationTime"]>>, WithGlobal<Ext, N, F, G>> & DueIndexMethods<V, Expand<Indexes & Record<N, [...F, "_creationTime"]>>, WithGlobal<Ext, N, F, G>, N, [...F, "_creationTime"]> {
     if (!Array.isArray(fields) || fields.length === 0) throw new Error(`Index ${name}: needs at least one field`);
     if (fields.length > 16) throw new Error(`Index ${name}: at most 16 fields`);
     const sparse = options?.sparse;
     if (sparse !== undefined && typeof sparse !== "boolean") throw new Error(`Index ${name}: sparse must be a boolean`);
+    const global = options?.global;
+    if (global !== undefined && typeof global !== "boolean") throw new Error(`Index ${name}: global must be a boolean`);
+    if (global) this.globalIndexes.push(name);
     this.dbIndexes.push({ kind: "db", name, fields: [...fields], ...(sparse ? { sparse: true as const } : {}) });
     return dueBinder(this, name) as any;
   }
@@ -284,6 +292,11 @@ export type IndexOptions = {
    * table with data rebuilds the index with a staged backfill, like any other index change.
    */
   sparse?: boolean;
+  /**
+   * Also keep one entry per row in the directory, so `ctx.directory.lookup` can find the shards that hold a key (see
+   * `TableDefinition.index`, docs/design/routing.md §3). Adding or removing it never rebuilds the index.
+   */
+  global?: boolean;
 };
 
 /** Type-level description of an aggregate (`TableInfo["ext"]["aggregates"][name]`). */
@@ -446,6 +459,11 @@ export type TableManifest = {
    * before).
    */
   due?: DueSpec[];
+  /**
+   * Global indexes (`.index(..., { global: true })`, global-index.ts, docs/design/routing.md §3): outside the index specs,
+   * as `due`. Absent without one (so those schemas hash as before).
+   */
+  global?: GlobalIndexSpec[];
 };
 export type ShardManifest = { key: Shape; locationHint?: ShardLocationHint };
 export type SchemaManifest = {
@@ -580,7 +598,10 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
       tableManifests[name] = { idPrefix, document, ...(variants ? { variants } : {}), ...(shard ? { shard } : {}), indexes, ...(replicated ? { replicated } : {}), ...(e2ee ? { e2ee } : {}) };
       const due = resolveDue(name, def.pendingDue, indexes, document, e2ee, !!def.replicatedRef);
       if (due.length) tableManifests[name]!.due = due;
+      const global = resolveGlobal(name, def.globalIndexes, indexes, e2ee, !!def.replicatedRef);
+      if (global.length) tableManifests[name]!.global = global;
     }
+    checkGlobalIndexes(tableManifests);
 
     if (options.privateSql) {
       const { tables: names, ddl } = options.privateSql;

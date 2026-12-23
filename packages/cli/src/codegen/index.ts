@@ -18,7 +18,7 @@ import type { AuthTableDescriptor } from "@freecorps/ember-auth";
 import { composeApp, e2eeClientManifest, e2eeEnvelopeValidator, e2eeFunctionProblem, e2eeQueryOverlaps, type E2eeClientManifest, envDeclarationOf, type EnvDeclaration, isAppDefinition, returnTables, isTriggersDefinition, resolveTriggers, splitFunctionName, type DashboardManifest, type E2eeManifest, type HttpRouter, type SchemaDefinition, type SchemaManifest, type TableManifest, type TypedRouteSpec } from "@freecorps/ember-server";
 import { authTodoWarning, explainAuthTodos } from "../auth-todo.ts";
 import { notMigratedWarning } from "../not-migrated.ts";
-import { authModeOf, dueRuntimeProblem, loadProjectCode, runtimeDueIndexes, type LoadedProject } from "../build.ts";
+import { authModeOf, dueRuntimeProblem, globalRuntimeProblem, loadProjectCode, runtimeDueIndexes, runtimeGlobalIndexes, type LoadedProject } from "../build.ts";
 import type { Project } from "../config.ts";
 import { discover } from "../modules.ts";
 import { aiGuidelines } from "./ai.ts";
@@ -323,9 +323,10 @@ export async function codegen(project: Project, opts: CodegenOptions = {}): Prom
   // An `.e2ee()` table (scope other than `user`) whose triggers lack the epoch guard (`E2ee.epochTriggers`, marked with
   // Symbol.for("ember.e2ee.epochGuard")): the server then ACCEPTS a write sealed under a superseded epoch (contracts.md).
   for (const w of epochGuardWarnings(manifest.schema.tables, loaded.triggers)) warnings.push(w);
-  // `.due()` on a runtime that does not deliver due rows (#247): `ember deploy` and `ember dev` refuse it.
-  const dueProblem = dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir));
-  if (dueProblem) warnings.push(dueProblem);
+  // `.due()` (#247) or `{ global: true }` (#248) on a runtime without support for it: `ember deploy` and `ember dev` refuse it.
+  for (const problem of [dueRuntimeProblem(manifest.schema, runtimeDueIndexes(project.dir)), globalRuntimeProblem(manifest.schema, runtimeGlobalIndexes(project.dir))]) {
+    if (problem) warnings.push(problem);
+  }
   for (const o of overlaps.values()) {
     const f = o.fields.map((x) => `"${x}"`).join(", ");
     warnings.push(

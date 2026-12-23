@@ -183,7 +183,11 @@ function within(rows: Record<string, unknown>[], max: number): Record<string, un
 
 /** Targets never tried since they last answered that one pass sends to: past them another pass follows at once. */
 export const DRAIN_FRESH = 300;
-/** Targets that failed before that one pass tries again: they never use up a pass, nor hold back the ones that answer. */
+/**
+ * Targets that failed before that one pass tries again, so they never use up a pass. They still hold it: a pass ends when
+ * every call has answered or timed out, so shards that hang delay the next pass, and with it the ones that answer, by the
+ * send's timeout.
+ */
 export const DRAIN_RETRIES = 100;
 /**
  * Deliveries under way at a time, and the characters of arguments they hold in memory together (one more may start below
