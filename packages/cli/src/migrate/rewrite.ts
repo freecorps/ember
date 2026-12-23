@@ -244,6 +244,8 @@ export class FileRewriter {
     this.e.insert(this.sf.text.length, `${this.sf.text.endsWith("\n") ? "" : "\n"}\n// Every shard of the isolate shares these: a write to one throws.\n${local}({ ${names} });\n`);
     this.count("module-level constants that are frozen", here.length);
     this.find(first.at, "review", "frozen-constant", `${here.map((s) => `\`${s.name}\``).join(", ")}: nothing is seen to write to ${here.length > 1 ? "them, and not every use of them" : "it, and not every use of it"} can be followed (\`${norm(first.use, 60)}\`, ${this.a.where(first.use)}). One isolate of Ember serves several shards, so ${here.length > 1 ? "they are" : "it is"} frozen as the module has loaded (\`deepFreeze\`): code that does write to an object or a list there throws, and has to make a copy of its own`);
+    for (const { at, name, caught } of here)
+      if (caught) this.find(at, "review", "frozen-constant-caught", `\`${name}\` is frozen, and \`${norm(caught, 60)}\` (${this.a.where(caught)}) is given it where a failure is caught: if something there writes to it, that throws, and this \`catch\` has it. Check that nothing there does, or give it a copy`);
   }
 
   // ------------------------------------------------------------------------------------------------- calls

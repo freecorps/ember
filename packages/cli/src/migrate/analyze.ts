@@ -155,7 +155,7 @@ const CAUGHT_TYPE = ": any";
 export const LOGICAL = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
 /** Array methods that add nothing to the array and hand it to nobody (but its callback's last parameter), with how many parameters leave it out. */
 const ARRAY_READS = new Map(Object.entries({ map: 2, flatMap: 2, forEach: 2, filter: 2, some: 2, every: 2, find: 2, findIndex: 2, findLast: 2, findLastIndex: 2, reduce: 3, reduceRight: 3, slice: 0, concat: 0, at: 0, includes: 0, indexOf: 0, lastIndexOf: 0, join: 0, entries: 0, keys: 0, values: 0, pop: 0, shift: 0 }));
-const LOGICAL_ASSIGN = new Set([ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
+export const LOGICAL_ASSIGN = new Set([ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
 const COMPARISONS = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
 /** A value that gets into an array after its initializer (`spread`: the elements of `e`), or a use of it that is not followed (`why`). */
 type ArrayEntry = { e: ts.Expression; spread: boolean; how: string } | { why: string };
@@ -3078,7 +3078,7 @@ export class Analysis {
   }
   /** The item of a value that outlives a call (module-state.ts). */
   moduleState(s: State): void {
-    this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table${s.caught ? ". (Ember would freeze it, so that a write throws, but what is thrown there is caught)" : ""}`);
+    this.find(s.at, "manual", "module-state", `\`${s.name}\` outlives a call: one isolate of Ember serves several shards, so what one tenant's call leaves there may be shared with another's. \`${norm(s.use, 60)}\` (${this.where(s.use)}) is the first use that is not known to leave it as it is. Make it inside the function, or in a module-level \`WeakMap\` keyed by \`ctx\`; keep what has to last in a table`);
   }
   /** The caches that hold values now: their types, and what asks whether an entry is there. */
   private cacheEdits(sf: ts.SourceFile, target: (n: ts.Node) => Edits | null, count: (what: string) => void): void {
