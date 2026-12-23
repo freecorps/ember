@@ -337,6 +337,59 @@ export const spines = query({ args: {}, handler: async (ctx) => (await ctx.db.qu
     expect(errors).toEqual([]);
   }, 60_000);
 
+  // In Convex a write runs the triggers of the `Triggers` that wraps its `db`, and in Ember those of all.
+  it("two `Triggers`: what one wraps and writes to a table of the other is named, and the rest does the same", async () => {
+    const desk = (n: string, by: string, table: string, row: string) => `export const ${n} = customMutation(mutation, customCtx(${by}.wrapDB))({ args: { id: v.id("docs") }, handler: async (ctx: any) => { await ctx.db.insert("${table}", ${row}); return 1; } } as any);\n`;
+    const two = (how: string) => `const triggers = new Triggers<any>();
+triggers.register("docs", async (ctx: any, change: any) => { if (change.operation === "insert") await ctx.${how}.insert("audit", { by: "saw " + change.newDoc.body }); });
+const others = new Triggers<any>();
+others.register("audit", async (_ctx: any, change: any) => { if (change.newDoc?.by === "denied" || change.newDoc?.by === "saw denied") throw new Error("denied"); });
+${desk("shelve", "triggers", "docs", '{ body: "x" }')}${desk("shelveDenied", "triggers", "docs", '{ body: "denied" }')}${desk("note", "others", "audit", '{ by: "x" }')}${desk("noteDenied", "others", "audit", '{ by: "denied" }')}`;
+    const calls = (...fns: string[]): Call[] => fns.map((fn) => ({ fn, kind: "mutation" }));
+    const said = (a: App) => a.r.findings.filter((f) => f.severity === "manual").map((f) => f.message);
+    const ALL = ["shelve", "shelveDenied", "note", "noteDenied"];
+    // Each writes to a table of its own `Triggers`, and what the trigger writes runs none.
+    const apart = await app("two-triggers", `${HEAD}${two("innerDb")}`);
+    expect(said(apart)).toEqual([]);
+    expect(holes(await compare(apart, calls(...ALL))), apart.text).toEqual({});
+    // Two that cross: a function, and a trigger. The others do the same.
+    const crossed = await app("two-triggers-crossed", `${HEAD}${two("db")}${desk("cross", "triggers", "audit", '{ by: "denied" }')}`);
+    expect(said(crossed)).toEqual([expect.stringMatching(/2 may write to a table whose trigger is of another `Triggers` .*\(`audit`\).*: (?=.*`cross` \()(?=.*the trigger on `docs` \()/)]);
+    expect(Object.keys(holes(await compare(crossed, calls(...ALL, "cross")))).sort()).toEqual(["cross", "shelveDenied"]);
+  }, 60_000);
+
+  // `names`: who the item names. `differs`: what does something else in Ember. Of a builder that refuses, nothing does.
+  const fn = (n: string, builder: string, body: string) => `export const ${n} = ${builder}({ args: { id: v.id("docs") }, handler: async (ctx: any) => { ${body} return 1; } } as any);\n`;
+  const NOTE = `const note = async (ctx: MutationCtx, by: string) => { await ctx.db.insert("audit", { by }); };\n`;
+  const SHELVE = `await ctx.db.insert("docs", { body: "x" });`;
+  const ofDocs = (does: string) => `triggers.register("docs", async (ctx: any, change: any) => { if (change.newDoc?.body === "x") ${does} });\n`;
+  const DENIES = `others.register("audit", async (_ctx: any, change: any) => { if (change.newDoc?.by === "denied") throw new Error("denied"); });\n`;
+  const inOwn = (over: string, does: string, wrap = "ctx") => `const own = customMutation(${over}, { args: {}, input: async (ctx) => { const c = ${wrap}; ${does} return { ctx: c, args: {} }; } });\n${fn("byOwn", "own", "")}`;
+  it.each<[string, string, { calls: string[]; names?: RegExp; differs?: string[]; refuses?: RegExp }]>([
+    ["a trigger that writes there through a helper", `${NOTE}${ofDocs(`await note(ctx, "denied");`)}${DENIES}${fn("one", "withA", SHELVE)}${fn("fine", "withA", `await ctx.db.insert("docs", { body: "y" });`)}`, { calls: ["one", "fine"], names: /: the trigger on `docs` \(b\.ts:\d+\)\. Decide/, differs: ["one"] }],
+    ["a function used under both", `${NOTE}${ofDocs("return;")}${DENIES}${fn("underA", "withA", `await note(ctx, "denied");`)}${fn("underB", "withB", `await note(ctx, "denied");`)}`, { calls: ["underA", "underB"], names: /: `underA` \(b\.ts:\d+\)\. Decide/, differs: ["underA"] }],
+    ["both on one table", `${ofDocs(`await ctx.innerDb.insert("audit", { by: "a" });`)}others.register("docs", async (ctx: any, change: any) => { if (change.newDoc?.body === "x") await ctx.innerDb.insert("audit", { by: "b" }); });\n${fn("byA", "withA", SHELVE)}${fn("byB", "withB", SHELVE)}`, { calls: ["byA", "byB"], names: /`docs`: more than one `Triggers` has a trigger on it/, differs: ["byA", "byB"] }],
+    ["both on one table, that a builder writes to", `${ofDocs("return;")}others.register("docs", async () => {});\n${inOwn("mutation", `await c.db.insert("docs", { body: "x" });`, "triggers.wrapDB(ctx)")}`, { calls: ["byOwn"], names: /`docs`: more than one `Triggers` has a trigger on it/, refuses: /writes, or may write, to `docs`, which has a trigger of another `Triggers`/ }],
+    ["a plain mutation that wraps itself", `${ofDocs("return;")}${DENIES}${fn("itself", "mutation", `const c = triggers.wrapDB(ctx); await c.db.insert("audit", { by: "denied" });`)}${fn("fine", "mutation", `const c = others.wrapDB(ctx); await c.db.insert("audit", { by: "fine" });`)}`, { calls: ["itself", "fine"], names: /: `itself` \(b\.ts:\d+\)\. Decide/, differs: ["itself"] }],
+    ["a helper that wraps itself", `const noteBy = async (ctx: MutationCtx, by: string) => { const c = triggers.wrapDB(ctx); await c.db.insert("audit", { by }); };\n${ofDocs("return;")}${DENIES}${fn("helped", "mutation", `await noteBy(ctx, "denied");`)}`, { calls: ["helped"], names: /: `helped` \(b\.ts:\d+\)\. Decide/, differs: ["helped"] }],
+    ["the table of an id", `const setBy = async (ctx: MutationCtx, id: Id<"audit">, by: string) => { await ctx.db.patch(id, { by }); };\nconst setBody = async (ctx: MutationCtx, id: Id<"docs">) => { await ctx.db.patch(id, { body: "y" }); };\n${ofDocs("return;")}${DENIES}${fn("byId", "withA", `const at = await ctx.db.insert("audit", { by: "x" }); await setBy(ctx, at, "denied");`)}${fn("own", "withA", `const at = await ctx.db.insert("docs", { body: "x" }); await setBody(ctx, at);`)}`, { calls: ["byId", "own"], names: /: `byId` \(b\.ts:\d+\)\. Decide/, differs: ["byId"] }],
+    ["a table that is computed", `const TABLES: string[] = ["audit"];\n${ofDocs("return;")}${DENIES}${fn("computed", "withA", `for (const t of TABLES) await ctx.db.insert(t as any, { by: "denied" } as any);`)}`, { calls: ["computed"], names: /: `computed` \(b\.ts:\d+\)\. Decide/, differs: ["computed"] }],
+    // (Asking which tables it writes to must not ask what that `wrapDB` does, which asks which tables it writes to.)
+    ["a trigger that wraps its own `ctx`", `${ofDocs(`await triggers.wrapDB(ctx).db.insert("audit", { by: "again" });`)}${DENIES}${fn("one", "withA", SHELVE)}`, { calls: ["one"], names: /./, refuses: /./ }],
+    ["a function whose builder does not wrap", `${ofDocs("return;")}${DENIES}const bare = customMutation(mutation, customCtx(async () => ({ more: 1 })));\n${fn("byBare", "bare", `await ctx.db.insert("audit", { by: "denied" });`)}`, { calls: ["byBare"], names: /without `wrapDB`.*: `byBare` \(b\.ts:\d+\)\. Decide/, differs: ["byBare"] }],
+    ["a builder that does not wrap", `${ofDocs("return;")}${DENIES}${inOwn("mutation", `await ctx.db.insert("audit", { by: "denied" });`, "{ more: 1 }")}`, { calls: ["byOwn"], refuses: /writes through a `ctx\.db` that fires no triggers in Convex/ }],
+    ["a builder over one that wraps", `${ofDocs("return;")}${DENIES}const own = customMutation(withA, { args: {}, input: async (ctx) => { await (ctx as any).db.insert("audit", { by: "denied" }); return { ctx: {}, args: {} }; } });\n${fn("byOwn", "own", "")}`, { calls: ["byOwn"], refuses: /writes, or may write, to `audit`, which has a trigger of another `Triggers`/ }],
+    ["a builder over one that wraps with the table's own", `${ofDocs("return;")}${DENIES}const own = customMutation(withB, { args: {}, input: async (ctx) => { await (ctx as any).db.insert("audit", { by: "fine" }); return { ctx: {}, args: {} }; } });\n${fn("byOwn", "own", "")}`, { calls: ["byOwn"] }],
+  ])("two `Triggers`: %s", async (name, source, { calls, names, differs = [], refuses }) => {
+    const a = await app(`two-${name.replace(/\W+/g, "-")}`, `${HEAD}import type { Id } from "./_generated/dataModel";\nconst triggers = new Triggers<any>();\nconst others = new Triggers<any>();\nconst withA = customMutation(mutation, customCtx(triggers.wrapDB));\nconst withB = customMutation(mutation, customCtx(others.wrapDB));\n${source}`);
+    const said = a.r.findings.filter((f) => f.severity === "manual");
+    expect(said.map((f) => f.code).sort(), a.text).toEqual([...(refuses ? ["custom-builder"] : []), ...(names ? ["trigger-builder"] : [])]);
+    if (names) expect(said.find((f) => f.code === "trigger-builder")!.message).toMatch(names);
+    if (refuses) expect(said.find((f) => f.code === "custom-builder")!.message).toMatch(refuses);
+    for (const x of calls) expect(a.refuses(x)).toBe(!!refuses);
+    expect(Object.keys(holes(await compare(a, calls.map((x): Call => ({ fn: x, kind: "mutation" }))))).sort()).toEqual(differs);
+  }, 60_000);
+
   it("one item for all that writes with no trigger in Convex, by name", async () => {
     const item = async (name: string, source: string, files: Record<string, string> = {}) => {
       const { r } = await app(name, `${HEAD}${source}`, files, true);
@@ -374,11 +427,12 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
     const writes = (n: string, one: string) => `export const ${n} = migrations.define({ table: "audit", ${one}: async (c: any, _d: any) => { await c.db.insert("docs", { body: "x" }); } } as any);\n`;
     expect(await item("item-component", `import { Migrations } from "@convex-dev/migrations";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${define("bare", "table", "migrateOne")}${define("quoted", '"table"', '"migrateOne"')}${define("computed", '["table"]', '["migrateOne"]')}${writes("writes", "migrateOne")}${writes("writesComputed", '["migrateOne"]')}`)).toEqual([["manual", expect.stringMatching(new RegExp(`^${["bare", "quoted", "computed", "writes", "writesComputed"].map((n) => `\`${n}\` \\(b\\.ts:\\d+\\)`).join(", ")}$`)), ""]]);
     // (One that is assigned again, or found by a key, may write.)
-    const lost = `let run = async (_c: any, _d: any): Promise<any> => undefined;\nrun = async (c) => { await c.db.insert("docs", { body: "x" }); };\nconst RUNS: Record<string, any> = { a: run };\nexport const again = migrations.define({ table: "audit", migrateOne: run } as any);\nexport const byKey = migrations.define({ table: "audit", migrateOne: RUNS[String("a")] } as any);\n`;
-    expect(await item("item-component-lost", `import { Migrations } from "@convex-dev/migrations";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${lost}`)).toEqual([["manual", expect.stringMatching(/^`again` \(b\.ts:\d+\), `byKey` \(b\.ts:\d+\)$/), ""]]);
+    const lost = `let run = async (_c: any, _d: any): Promise<any> => undefined;\nrun = async (c) => { await c.db.insert("docs", { body: "x" }); };\nconst RUNS: Record<string, any> = { a: run };\nexport const again = migrations.define({ table: "audit", migrateOne: run } as any);\nexport const byKey = migrations.define({ table: "audit", migrateOne: RUNS[String("a")] } as any);\nconst own: any = { one: run };\nexport const byAny = migrations.define({ table: "audit", migrateOne: own.one } as any);\nexport const byMember = migrations.define({ table: "audit", migrateOne: RUNS.a } as any);\nconst pool = new Workpool({} as any, {});\nexport const onDone = pool.defineOnComplete({ handler: own.one } as any);\n`;
+    expect(await item("item-component-lost", `import { Migrations } from "@convex-dev/migrations";\nimport { Workpool } from "@convex-dev/workpool";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${lost}`)).toEqual([["manual", expect.stringMatching(/^`again` \(b\.ts:\d+\), `byKey` \(b\.ts:\d+\), `byAny` \(b\.ts:\d+\), `byMember` \(b\.ts:\d+\), `onDone` \(b\.ts:\d+\)$/), ""]]);
     // In Convex a write runs the triggers of the `Triggers` it is wrapped with.
     expect(await item("item-twice", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("docs", async (ctx) => { await ctx.db.insert("audit", { by: "other" }); });\n`)).toEqual([["manual", "", "`docs`: more than one `Triggers`"]]);
-    expect(await item("item-other", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("audit", async () => {});\n`)).toEqual([["review", "", ""]]);
+    // (`docs`'s trigger writes to `audit`.)
+    expect(await item("item-other", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("audit", async () => {});\n`)).toEqual([["manual", expect.stringMatching(/^the trigger on `docs` \(b\.ts:\d+\)$/), ""]]);
     expect(await item("item-no-triggers", `export const one = mutation({ args: {}, handler: async (ctx) => { await ctx.db.insert("docs", { body: "x" }); } });\n`)).toEqual([]);
   }, 120_000);
 

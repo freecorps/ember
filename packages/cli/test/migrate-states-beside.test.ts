@@ -68,7 +68,7 @@ describe("another builder, that keeps nothing", () => {
 describe("a builder that is not called by its name", () => {
   const FN = `{ args: { id: v.id("docs") }, handler: async (ctx: any) => { put(ctx); return 1; } }`;
   const B = (use: string) => `what is defined through \`${use}\``;
-  const BY_TYPE = "may have one, by its type: write it in place, or give it a type of plain data), whose `ctx` goes where it is not followed";
+  const UNSEEN = "may have one: write what it is given in place), whose `ctx` goes where it is not followed";
   const READ = "`plainFn`, whose handler is not followed";
   it.each<[string, string, string, pre?: string, from?: string, files?: Record<string, string>]>([
     ["in a record", `const B = { m: mutation };\nexport const plainFn = B.m(${FN});`, B("m: mutation")],
@@ -84,28 +84,44 @@ describe("a builder that is not called by its name", () => {
     ["given to a package that gives it back", `const B = wrap(mutation);\nexport const plainFn = B(${FN});`, B("wrap(mutation)"), "", "wrap"],
     ["given to a package that defines with it", `export const plainFn = define(mutation, ${FN});`, "what is defined through `define(mutation, ", "", "define"],
     ["with a handler that something after it has", `const base: any = { handler: async (ctx: any) => { put(ctx); return 1; } };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: async () => 1, ...base });`, READ],
-    ["with a handler that is set again", `let run2 = async (_: any): Promise<number> => 1;\nrun2 = async (ctx: any) => { put(ctx); return 1; };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: run2 });`, READ],
     ["a function that a package runs", `export const pool = new Pool({}, { onComplete: async (ctx: any, _job) => { put(ctx); } });`, "a function given to `new Pool`", "", "Pool"],
+    ["a function that a package is called with", `onNamed("n", (c: any) => { put(c); });`, "a function given to `onNamed`", "", "onNamed"],
+    ["one that is assigned again", `let run2 = (c: any): void => { skip(c); };\nrun2 = (c: any) => { put(c); };\nonNamed("n", run2);`, "a function given to `onNamed`", "", "onNamed"],
     ["the same, in a `let`", `let options: PoolOptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
     ["in a `let` of any type", `let options: any = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool"],
     ["in a `let` that gets it later", `let options: PoolOptions;\noptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
     ["put in a constant later", `const options: any = {};\noptions.onComplete = (ctx: any) => { put(ctx); };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool"],
-    ["in a parameter", `const make = (options: PoolOptions) => new Pool({}, options);\nexport const pool = make({ onComplete: (ctx: any) => { put(ctx); } });`, BY_TYPE, "", "Pool, type PoolOptions"],
+    ["in a parameter", `const make = (options: PoolOptions) => new Pool({}, options);\nexport const pool = make({ onComplete: (ctx: any) => { put(ctx); } });`, UNSEEN, "", "Pool, type PoolOptions"],
     ["in a copy", `const options = Object.assign({}, { onComplete: (ctx: any) => { put(ctx); } } as PoolOptions);\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
     ["in a copy, in a `let`", `let options = Object.assign({}, { onComplete: (ctx: any) => { put(ctx); } } as PoolOptions);\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
-    ["in a copy of a parameter", `const make = (o: PoolOptions) => new Pool({}, Object.assign({}, o));\nexport const pool = make({ onComplete: (ctx: any) => { put(ctx); } });`, BY_TYPE, "", "Pool, type PoolOptions"],
+    ["in a copy of a parameter", `const make = (o: PoolOptions) => new Pool({}, Object.assign({}, o));\nexport const pool = make({ onComplete: (ctx: any) => { put(ctx); } });`, UNSEEN, "", "Pool, type PoolOptions"],
     ["frozen", `const o: PoolOptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, Object.freeze(o));`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
-    ["in a `Map` that is made with it", `const all = new Map<string, PoolOptions>([["a", { onComplete: (ctx: any) => { put(ctx); } }]]);\nexport const pool = new Pool({}, all.get("a")!);`, BY_TYPE, "", "Pool, type PoolOptions"],
-    ["in a `Map` that gets it", `const all = new Map<string, PoolOptions>();\nall.set("a", { onComplete: (ctx: any) => { put(ctx); } });\nexport const pool = new Pool({}, all.get("a")!);`, BY_TYPE, "", "Pool, type PoolOptions"],
-    ["in the values of a record", `const all: Record<string, PoolOptions> = { a: { onComplete: (ctx: any) => { put(ctx); } } };\nexport const pool = new Pool({}, Object.values(all)[0]!);`, BY_TYPE, "", "Pool, type PoolOptions"],
+    ["in a `Map` that is made with it", `const all = new Map<string, PoolOptions>([["a", { onComplete: (ctx: any) => { put(ctx); } }]]);\nexport const pool = new Pool({}, all.get("a")!);`, UNSEEN, "", "Pool, type PoolOptions"],
+    ["in a `Map` that gets it", `const all = new Map<string, PoolOptions>();\nall.set("a", { onComplete: (ctx: any) => { put(ctx); } });\nexport const pool = new Pool({}, all.get("a")!);`, UNSEEN, "", "Pool, type PoolOptions"],
+    ["in the values of a record", `const all: Record<string, PoolOptions> = { a: { onComplete: (ctx: any) => { put(ctx); } } };\nexport const pool = new Pool({}, Object.values(all)[0]!);`, UNSEEN, "", "Pool, type PoolOptions"],
     ["through another package", `const o: PoolOptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, defaults(o, { name: "a" }));`, "a function given to `new Pool`", `import { defaults } from "mixed";`, "Pool, type PoolOptions", MIXED],
-    ["in an object with a member that a `ctx` has too", `const make = (o: PoolOptions & { storage?: string }) => new Pool({}, o);\nexport const pool = make({ onComplete: (ctx: any) => { put(ctx); } });`, BY_TYPE, "", "Pool, type PoolOptions"],
-    ["taken out of an object", `const { options } = { options: { onComplete: (ctx: any) => { put(ctx); } } as PoolOptions };\nexport const pool = new Pool({}, options);`, BY_TYPE, "", "Pool, type PoolOptions"],
+    ["in an object with a member that a `ctx` has too", `const make = (o: PoolOptions & { storage?: string }) => new Pool({}, o);\nexport const pool = make({ onComplete: (ctx: any) => { put(ctx); } });`, UNSEEN, "", "Pool, type PoolOptions"],
+    ["taken out of an object", `const { options } = { options: { onComplete: (ctx: any) => { put(ctx); } } as PoolOptions };\nexport const pool = new Pool({}, options);`, UNSEEN, "", "Pool, type PoolOptions"],
+    ["in a parameter that declares less", `const settings = { name: "a", onComplete: (ctx: any) => { put(ctx); } };\nconst make = (o: { name: string }) => new Pool({}, o as any);\nexport const pool = make(settings);`, "a function given to `new Pool`", "", "Pool"],
+    ["in what a function returns, declared as less", `const make = (): { name: string } => ({ name: "a", onComplete: (ctx: any) => { put(ctx); } } as any);\nonHit(make());`, UNSEEN, "", "onHit"],
+    ["put there by `Object.assign`", `const options: PoolOptions = {} as any;\nObject.assign(options, { onComplete: (ctx: any) => { put(ctx); } });\nexport const pool = new Pool({}, options);`, UNSEEN, "", "Pool, type PoolOptions"],
+    ["a member of a function", `function hook(): void {}\nhook.onHit = (ctx: any) => { put(ctx); };\nonHit(hook);`, "a function given to `onHit`", "", "onHit"],
+    ["in a class", `class Desk { onHit = (ctx: any) => { put(ctx); }; }\nonHit(new Desk());`, UNSEEN, "", "onHit"],
+    ["the package's function as a value", `const hooks = [{ onHit: (ctx: any) => { put(ctx); } }];\nhooks.forEach(onHit);`, "a function given to `onHit` (it is used as a value: call it in place)", "", "onHit"],
     ["in another file", `export const pool = new Pool({}, options);\nexport function putNow(c: any): void { put(c); }`, "a function given to `new Pool`", `import { options } from "./wiring";`, "Pool, type PoolOptions", { "wiring.ts": `import type { PoolOptions } from "boxes";\nimport { putNow } from "./b";\nexport const options: PoolOptions = { onComplete: (ctx: any) => { putNow(ctx); } };\n` }],
   ])("%s", async (_, more, names, pre, from, files) => {
     const said = await named(more, "", from, files, pre);
     // (`one of two` is a use of each.)
     expect([...new Set(said!.split(/, (?=what is|`)/))].join(", ")).toContain(names);
+  }, 60_000);
+  // (Its handler has an item of its own: this is said there, and not twice.)
+  it.each([
+    ["with a handler that is set again", `let run2 = async (_: any): Promise<number> => 1;\nrun2 = async (ctx: any) => { put(ctx); return 1; };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: run2 });`],
+    ["a function that one of the app defines with", `const def = (_: string, fn: any) => mutation({ args: { id: v.id("docs") }, handler: fn });\nexport const plainFn = def("n", async (ctx: any) => { put(ctx); return 1; });`],
+  ])("%s: said in the item it has", async (_, more) => {
+    const a = await app(`beside-${++n}`, `${HEAD}${PRE}${lend(input(), `${TRIGGER}\n${INDEX}\n${PUT}`, "put(ctx);")}${more}\n`, {}, true);
+    expect(a.r.findings.filter((f) => f.code === "txn-state" && f.severity === "manual")).toEqual([]);
+    expect(a.r.findings.filter((f) => f.code === "unread-handler").map((f) => f.message)).toEqual([expect.stringContaining("and may come to a read of it: it had none, and now it has one")]);
   }, 60_000);
   it("is named once, with where to look", async () => {
     const said = async (more: string, from = "") => {

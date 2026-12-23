@@ -40,7 +40,24 @@ const TWICE = (check: string) =>
     `triggers.register("docs", async (ctx: any, change: any) => { if (isNew(change)) ctx.touched.add(change.newDoc!.body); });\ntriggers.register("audit", async (ctx: any, change: any) => { if (change.operation === "insert" && !change.newDoc!.by.startsWith("rows")) ctx.totals.n++; });\n${INDEX}\nasync function sum(ctx: MutationCtx, totals: { n: number }) { const { n } = totals; totals.n = 0; if (n) await ctx.db.insert("audit", { by: "rows " + n }); }`,
   );
 
+/** What flushes has the `ctx` that `triggers` wraps, and there is one more `Triggers`. */
+const FLUSHED = input({ made: "const touched = new Set<string>(); const c = triggers.wrapDB({ ...ctx, touched });", ctx: "c", hook: "async () => { await reindex(c, touched); }" });
+const OTHERS = `const others = new Triggers<any, any>();\n`;
+
+/** The builder's function has a name, and `more` uses it. */
+const NAMED = (more: string) => `${TRIGGER}
+${INDEX}
+async function withTouched(ctx: MutationCtx) { const touched = new Set<string>(); const wrapped = triggers.wrapDB({ ...ctx, touched }); return { ctx: wrapped, args: {}, onSuccess: async () => { await reindex(wrapped, touched); } }; }
+export const lend = customMutation(mutation, { args: {}, input: withTouched });
+export const lendFn = ${ADD("lend")};
+const put = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body: "new" }); };
+${more}
+`;
+const ALONE = (body: string) => `export const aloneFn = mutation({ args: { id: v.id("docs") }, handler: async (ctx) => { ${body} return 1; } });`;
+
 const CONVERTS: Record<string, Case> = {
+  // (Its type is no call of it.)
+  aloneType: { source: NAMED(`type Made = Awaited<ReturnType<typeof withTouched>>;\nexport const isMade = (x: Made | undefined): boolean => x !== undefined;`) },
   inline: { source: lend(input()), has: [/create: \(\) => new Set<string>\(\),\n  flush: \(ctx, state\) => reindex\(ctx, state\),\n\}\);/, "export const lend = mutation;", "ctx.txn.get(touchedState).add(change.newDoc!.body)"] },
   signed: { source: lend(input({ before: SIGNED, ctx: "triggers.wrapDB({ ...ctx, reader: 1, touched })" }), undefined, `await ctx.db.insert("audit", { by: "reader " + ctx.reader });`), has: ["({ ...ctx, reader: 1 })"] },
   held: {
@@ -166,8 +183,17 @@ const STOPS: Record<string, Case> = {
     stops: /`sum\(ctx, state\)`, or a trigger that its writes run, uses `touched` after it was flushed/,
   },
   refillsBefore: { source: LATER("", ""), stops: /`sum\(ctx, state\)`, or a trigger that its writes run, uses `touched` after it was flushed/ },
+  // In Ember a write runs the triggers of every `Triggers`, in Convex those of the one that wraps it.
+  refillsByOther: { source: lend(FLUSHED, `${TRIGGER}\n${INDEX}\n${OTHERS}others.register("audit", async (ctx: any, change: any) => { if (change.operation === "insert") ctx.touched?.add("again"); });`), stops: /`reindex\(ctx, state\)`, or a trigger that its writes run, uses `touched` while it is flushed/ },
+  refillsThroughOther: { source: lend(FLUSHED, `${TRIGGER}\n${INDEX}\n${OTHERS}others.register("audit", async (ctx: any, change: any) => { if (change.operation === "insert") await ctx.db.insert("docs", { body: "back" }); });`), stops: /`reindex\(ctx, state\)`, or a trigger that its writes run, uses `touched` while it is flushed/ },
+  firesOther: { source: lend(FLUSHED, `${TRIGGER}\n${INDEX}\n${OTHERS}others.register("audit", async (ctx: any, change: any) => { if (change.newDoc?.by === "denied") throw new Error("denied"); });`), stops: /`ctx\.db\.insert\("audit", \{ by \}\)` writes, or may write, to `audit`, which has a trigger of another `Triggers`/ },
   recordOrder: { source: RUNNING({ finish: `const finish = async (ctx: any) => { await Promise.all(Object.keys(RUNS).map((k) => (RUNS as any)[k].flush(ctx, ctx[k]))); };` }), stops: /is not a call that flushes/ },
   recordSome: { source: RUNNING({ finish: `const finish = async (ctx: any) => { for (const k of Object.keys(RUNS)) if (k !== "totals") await (RUNS as any)[k].flush(ctx, ctx[k]); };` }), stops: /is not a call that flushes/ },
+  // What calls the builder's function by itself says whether its writes are ever flushed.
+  aloneNever: { source: NAMED(ALONE(`await put((await withTouched(ctx)).ctx);`)), stops: /`withTouched\(ctx\)` \(b\.ts:\d+\) uses the function that makes it for something else than the `input` of a builder/ },
+  aloneFlushed: { source: NAMED(ALONE(`const made = await withTouched(ctx); await put(made.ctx); await made.onSuccess();`)), stops: /`withTouched\(ctx\)` \(b\.ts:\d+\) uses the function/ },
+  aloneInHelper: { source: NAMED(`export const forTest = async (ctx: MutationCtx) => { if (process.env.NEVER) throw new Error("tests only"); return (await withTouched(ctx)).ctx; };\n${ALONE("await put(await forTest(ctx));")}`), stops: /`withTouched\(ctx\)` \(b\.ts:\d+\) uses the function/ },
+  aloneByAnother: { source: NAMED(`const other = withTouched;\n${ALONE("await put((await other(ctx)).ctx);")}`), stops: /`other = withTouched` \(b\.ts:\d+\) uses the function/ },
   recordUsed: { source: `${RUNNING()}export const more = finish;\n`, stops: /uses `finish` for more/ },
 };
 

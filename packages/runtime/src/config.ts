@@ -464,11 +464,7 @@ export function identityKey(identity: Identity | null): string {
   return identity.issuer ? `${identity.issuer}|${identity.subject}` : identity.subject;
 }
 
-const SHARD_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}:[^\s]{1,190}$/;
-
-export function isValidShardName(name: string): boolean {
-  return SHARD_RE.test(name);
-}
+export { isValidShardName } from "./shard-name.ts";
 
 /** A config value for an error message (`JSON.stringify` throws on a BigInt, and gives undefined for a symbol or function). */
 function shown(x: unknown): string {

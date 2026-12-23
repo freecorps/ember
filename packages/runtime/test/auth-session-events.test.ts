@@ -327,6 +327,25 @@ describe("session events on an app shard", () => {
     expect(await sql(s.shard, `SELECT "kind", "event", "uver" FROM "_ember_auth_skips" ORDER BY rowid`)).toEqual([{ kind: "session", event: "create", uver: 1 }, { kind: "session", event: "userGone", uver: 2 }]);
   });
 
+  it("a user told gone is not told again once the tombstone is over, nor one the app never heard of", async () => {
+    const s = new Source("org:se-gone-late");
+    s.event("create", "u", "a");
+    s.deleteUser("u");
+    await s.deliver();
+    await until(() => seen(s.shard), (l) => l.length === 2);
+    // An idle shard, never pruned; then a newer epoch, which asks for everyone held.
+    await sql(s.shard, `UPDATE "_ember_auth_sev" SET "gone_at" = "gone_at" - ?`, 31 * 86_400_000);
+    Object.assign(s, { epoch: newEpoch(), why: "generation", pseq: 0, queue: [] });
+    s.gone.set("u", Date.now() - 31 * 86_400_000);
+    s.sev.set("never", 2);
+    s.resync("never", "restore");
+    await s.deliver();
+    await until(async () => s.asks.length, (n) => n === 1);
+    await s.deliver();
+    await until(() => sql(s.shard, `SELECT COUNT(*) AS n FROM "_ember_auth_resyncs"`), (r) => r[0]!.n === 2);
+    expect(await seen(s.shard)).toEqual(["create:u:a", "gone:u"]);
+  });
+
   it("a user the Auth object no longer knows is told to the app as gone; one imported again under the same id 30 days later starts over", async () => {
     const s = new Source("org:se-back");
     s.event("create", "u", "a");
@@ -807,6 +826,23 @@ describe("where nothing subscribes, and the operator's skip", () => {
     s.event("create", "u", "b");
     await s.deliver();
     expect(await sql(s.shard, `SELECT "next_at" FROM "_ember_auth_sev"`)).toEqual([{ next_at: at }]);
+  });
+
+  it("a later event of a user already due leaves since when: how late it is says that its turn was killed", async () => {
+    const s = new Source("org:se-due");
+    refuse.add("u");
+    s.event("create", "u", "a");
+    await s.deliver();
+    await until(() => sql(s.shard, `SELECT "attempts" FROM "_ember_auth_sev"`), (r) => Number(r[0]?.attempts) >= 1);
+    const row = await inDO(shardStub(s.shard), async (i, state) => {
+      const q = state.storage.sql;
+      const due = Date.now() - 60_000;
+      q.exec(`UPDATE "_ember_auth_sev" SET "next_at" = ?, "attempts" = 0`, due);
+      s.event("create", "u", "b");
+      await i.authSessionEvents(s.shard, 0, s.queue, { epoch: s.epoch, why: s.why, fn: FN });
+      return { due, at: q.exec(`SELECT "next_at" AS n FROM "_ember_auth_sev"`).one().n };
+    });
+    expect(row.at).toBe(row.due);
   });
 
   it("a request for a user's sessions is not repeated before 10 minutes; one the Auth object never answers is given up, and backs that object off", async () => {

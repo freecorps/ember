@@ -50,6 +50,8 @@ jobs:
       test_directory_model: ${{ steps.detect.outputs.test_directory_model }}
       # Its own paths too (scripts/ci-changes.mjs REPLICATED_MODEL_PATHS).
       test_replicated_model: ${{ steps.detect.outputs.test_replicated_model }}
+      # Its own paths too (scripts/ci-changes.mjs GIDX_MODEL_PATHS).
+      test_gidx_model: ${{ steps.detect.outputs.test_gidx_model }}
       # Its own paths too (scripts/ci-changes.mjs CONVEX_CORPUS_PATHS).
       test_convex_corpus: ${{ steps.detect.outputs.test_convex_corpus }}
       test_cli: ${{ steps.detect.outputs.test_cli }}
@@ -186,6 +188,20 @@ jobs:
       - uses: ./.github/actions/setup
       - run: bun run --cwd packages/runtime test:model:replicated all
 
+  # The global indexes' model check (docs/design/routing.md §4, #248): Node, every job and every seeded bug of
+  # packages/runtime/test/gidx-model/job.ts, on all of the runner's cores (held under 2 minutes). Gated on its own paths
+  # (the model, the checker and the protocol's file); required through `Check` when it runs.
+  test_gidx_model:
+    name: test (gidx-model)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test_gidx_model != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: bun run --cwd packages/runtime test:model:gidx
+
   # The Convex corpus ratchet (#246, docs/migrate-from-convex.md "Measuring the codemod on a corpus"): `ember migrate
   # convex` + `--verify` on public Convex apps pinned by full commit SHA (packages/cli/test/corpus/manifest.json,
   # tarballs checked against their SHA-256, dependencies installed with scripts disabled) and the codemod's fixture.
@@ -219,7 +235,7 @@ jobs:
           retention-days: 14
 
   test_cli:
-    name: test (cli ${{ matrix.shard }}/5)
+    name: test (cli ${{ matrix.shard }}/7)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test_cli != 'false' }}
     runs-on: ubuntu-latest
@@ -227,11 +243,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/5
+      - run: bun run --cwd packages/cli test --shard=${{ matrix.shard }}/7
 
   test_auth:
     name: test (${{ matrix.name }})
@@ -391,6 +407,7 @@ jobs:
         test_runtime,
         test_directory_model,
         test_replicated_model,
+        test_gidx_model,
         test_convex_corpus,
         test_cli,
         test_auth,

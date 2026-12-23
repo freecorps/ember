@@ -57,6 +57,11 @@ export function runtimeAuthShards(projectDir: string, cliRoot: string = CLI_ROOT
   return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.authShards === 1;
 }
 
+/** Whether the bundled `@freecorps/ember-runtime` delivers session events (#235; its package.json `"ember": { "sessionEvents": 1 }`): else the Auth DO would journal every session for nobody. */
+export function runtimeSessionEvents(projectDir: string, cliRoot: string = CLI_ROOT): boolean {
+  return packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.sessionEvents === 1;
+}
+
 /**
  * The due-index support of the `@freecorps/ember-runtime` the bundle gets (#247, docs/design/due-indexes.md §6.1): its
  * package.json `"ember": { "dueIndexes": n }`, which the first runtime that delivers due rows sets (slice 2). Null: none
@@ -79,7 +84,24 @@ export function dueRuntimeProblem(schema: { tables?: Record<string, unknown> } |
   return `schema.ts declares due indexes (.due() on ${bound.join(", ")}), but the bundled @freecorps/ember-runtime does not deliver them (its package.json has no "ember": { "dueIndexes" }): their rows would never be delivered. Upgrade @freecorps/ember-runtime to a version with due indexes, or remove the .due() calls.`;
 }
 
-type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown } };
+/**
+ * The same for global indexes (#248, docs/design/routing.md §3): `"ember": { "globalIndexes": n }`, which the first runtime
+ * that sends rows' keys to the index buckets sets. Null: none.
+ */
+export function runtimeGlobalIndexes(projectDir: string, cliRoot: string = CLI_ROOT): number | null {
+  const p = packageJsonOf("@freecorps/ember-runtime", projectDir, cliRoot)?.ember?.globalIndexes;
+  return Number.isSafeInteger(p) && (p as number) > 0 ? (p as number) : null;
+}
+
+/** `dueRuntimeProblem`, for `{ global: true }`: on a runtime without them every lookup would fail. */
+export function globalRuntimeProblem(schema: { tables?: Record<string, unknown> } | undefined, globalIndexes: number | null | undefined): string | null {
+  if ((globalIndexes ?? 0) >= 1) return null;
+  const names = Object.entries(schema?.tables ?? {}).flatMap(([t, m]) => ((m as { global?: Array<{ index: string }> }).global ?? []).map((g) => `${t}.${g.index}`));
+  if (!names.length) return null;
+  return `schema.ts declares global indexes ({ global: true } on ${names.join(", ")}), but the bundled @freecorps/ember-runtime does not keep them (its package.json has no "ember": { "globalIndexes" }): the directory would never learn of a row, and no lookup would work. Upgrade @freecorps/ember-runtime to a version with global indexes, or remove the option.`;
+}
+
+type PackageJson = { name?: string; version?: string; exports?: Record<string, unknown>; ember?: { directoryProtocol?: unknown; replicasLayout?: unknown; authShards?: unknown; dueIndexes?: unknown; sessionEvents?: unknown; globalIndexes?: unknown } };
 
 /** package.json of `name` as esbuild resolves it: the first `node_modules` copy from the project up, then from the CLI up. */
 function packageJsonOf(name: string, projectDir: string, cliRoot: string = CLI_ROOT): PackageJson | null {
@@ -236,6 +258,8 @@ export type AuthMode =
        * journal triggers). False: no hook, no triggers (+2 rows written per user write for nothing). Default true.
        */
       profileSync?: boolean;
+      /** ember/auth.config.ts subscribes to session events (`ember.replicate.events.session`, #235). */
+      sessionEvents?: boolean;
     }
   | { kind: "remote"; from: string; sessionLookup?: import("./config.ts").SessionLookupConfig }
   | null;
@@ -310,7 +334,7 @@ export function workerEntrySource(
           ...(replicate ? ["// Organization replication (PLAN §22 L3): Better Auth's org tables, read-only in each org shard (`auth:*`)."] : []),
           `const outbox = authOutbox(${outboxOpts(auth)});`,
           ...(auth.turnstile ? ["// Turnstile (ember.json auth.turnstile): checked in the Worker; secret TURNSTILE_SECRET_KEY."] : []),
-          `const auth = emberAuthLazy(() => import(${spec(files.authConfig!)}), { project: ${JSON.stringify(auth.project)}${sync(auth)}${auth.turnstile ? `, turnstile: ${JSON.stringify(auth.turnstile)}` : ""}, static: ${JSON.stringify(authStatic)} });`,
+          `const auth = emberAuthLazy(() => import(${spec(files.authConfig!)}), { project: ${JSON.stringify(auth.project)}${sync(auth)}${auth.turnstile ? `, turnstile: ${JSON.stringify(auth.turnstile)}` : ""}, static: ${JSON.stringify(authStatic)}${auth.sessionEvents ? ", sessionEvents: true" : ""} });`,
           "export const Auth = outbox.wrap(auth.Auth);",
         ]
       : auth?.kind === "remote"
@@ -751,6 +775,8 @@ export interface WorkerBuild {
   replicasLayout?: number | null;
   /** The bundled runtime's due-index support (`runtimeDueIndexes`); null or absent: none (`dueRuntimeProblem`). */
   dueIndexes?: number | null;
+  /** The bundled runtime's global-index support (`runtimeGlobalIndexes`); null or absent: none (`globalRuntimeProblem`). */
+  globalIndexes?: number | null;
   /** esbuild's metafile of the build (sizes per module and input; `ember deploy` prints the main module's). */
   metafile?: esbuild.Metafile;
   /** `ember.shards` > 1 (#217 c6d) as the Worker's static settings embed it; absent at N = 1. */
@@ -798,7 +824,7 @@ export function hasProfileSync(modules: LoadedProject["modules"]): boolean {
  * Evaluates ember/auth.config.ts in Node (as codegen does) for the settings the Worker verifies with, and checks what
  * would otherwise only fail when the Worker first loads Better Auth.
  */
-async function localAuthStatic(project: Project, files: ProjectFiles, auth: Extract<AuthMode, { kind: "local" }>, loaded?: LoadedProject): Promise<{ settings: AuthStaticSettings | null; replicate: unknown }> {
+async function localAuthStatic(project: Project, files: ProjectFiles, auth: Extract<AuthMode, { kind: "local" }>, loaded?: LoadedProject): Promise<{ settings: AuthStaticSettings | null; replicate: unknown; sessionEvents: boolean }> {
   const mod = await import("@freecorps/ember-auth");
   const { authStaticSettings, isEmberAuthConfig } = mod;
   const cfg = (loaded ?? (await loadProjectCode(project, files))).authConfig;
@@ -810,7 +836,8 @@ async function localAuthStatic(project: Project, files: ProjectFiles, auth: Extr
   const spec = "authReplicaSpec" in mod && typeof mod.authReplicaSpec === "function" ? mod.authReplicaSpec(cfg, { project: auth.project }) : null;
   // With an option missing (`ember dev`), the Worker embeds no settings of an incomplete config (its replicas' list is
   // there, which lets nobody in): it loads the file, which throws.
-  return { settings: loaded?.authTodos?.length ? null : authStaticSettings(cfg), replicate: spec };
+  const sessionEvents = "authSessionEvents" in mod && typeof mod.authSessionEvents === "function" && mod.authSessionEvents(cfg) !== null;
+  return { settings: loaded?.authTodos?.length ? null : authStaticSettings(cfg), replicate: spec, sessionEvents };
 }
 
 /**
@@ -860,6 +887,10 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
   if (auth?.kind === "local" && loaded) auth = { ...auth, profileSync: hasProfileSync(loaded.modules) };
   const todos = loaded?.authTodos ?? [];
   const local = auth?.kind === "local" && lazy ? await localAuthStatic(project, files, auth, loaded).catch((e) => explainAuthTodos(todos, () => { throw e; })) : null;
+  if (auth?.kind === "local" && local?.sessionEvents) {
+    if (!runtimeSessionEvents(project.dir)) throw new Error("auth: ember.replicate.events needs an @freecorps/ember-runtime that delivers session events (#235): update it; nothing was built");
+    auth = { ...auth, sessionEvents: true };
+  }
   // #217 c6d: N > 1 needs the object form (the build embeds N), an auth package that embeds it and a runtime that runs it.
   const asked = auth?.kind === "local" && loaded ? shardsAsked(loaded.authConfig) : 1;
   if (asked > 1 && !todos.length && (local?.settings?.shards !== asked || !runtimeAuthShards(project.dir))) {
@@ -935,6 +966,7 @@ export async function buildWorker(project: Project, opts: { outDir?: string; min
     directoryProtocol: runtimeDirectoryProtocol(project.dir),
     replicasLayout: runtimeReplicasLayout(project.dir),
     dueIndexes: runtimeDueIndexes(project.dir),
+    globalIndexes: runtimeGlobalIndexes(project.dir),
     metafile: result.metafile,
     ...(local?.settings?.shards ? { authShards: { n: local.settings.shards, ...(local.settings.locationHint ? { locationHint: local.settings.locationHint } : {}) } } : {}),
   };

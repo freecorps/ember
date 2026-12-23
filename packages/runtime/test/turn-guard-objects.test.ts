@@ -4,10 +4,11 @@
 // it. The same sweep without the guard must fail. (The Auth object itself: packages/auth/test/cut.)
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, GIDX_SWEEP_MS, type DirLayoutRecord } from "@freecorps/ember-server";
 import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig, type CronDef } from "../src/config.ts";
 import { DirBucket, DirRoot, openDirectory, type DirOccupied, type RootHost } from "../src/directory.ts";
+import { IndexBucket } from "../src/index-bucket.ts";
 import { Shard } from "../src/shard.ts";
 import { drainReplication, enqueueReplica, ensureReplicationTables, requestSnapshot } from "../src/index.ts";
 import { freshOf, rowsWrittenBy, sweepObject, type OwnTurn } from "./cut-objects.ts";
@@ -35,6 +36,12 @@ const root = (s: DurableObjectState, persisted = true, host: Partial<RootHost> =
     kinds: async () => ({ ok: true, pairs: [["shards", "org"], ["shards", "user"]] }),
     ...host,
   }) as DirRoot;
+const indexBucket = (s: DurableObjectState, persisted = true) => new IndexBucket(s.storage, { kind: "gidx", b: 3 }, persisted);
+const IX = ["00000000000000a1", "00000000000000b2"] as const;
+/** A shard's request to an index bucket: the first call of two indexes. */
+const openings = (nonce: string, was: string | null, more: boolean) => ({ ...L, b: 3, calls: IX.map((index) => ({ kind: "open" as const, shard: "org:a", index, build: 1, was, nonce, v: 1, more, pairs: ["d1", "d2"].map((id) => ({ dk: new Uint8Array(16), id, present: true })) })) });
+/** Entries to delete, and an alarm to do it. */
+const sweepArmed = (d: string) => !/rows _ember_gidx_sweep \[\[/.test(d) || !d.endsWith("alarm null");
 const ok = <T extends { ok: boolean }>(a: T): T => (expect(a).toMatchObject({ ok: true }), a);
 const report = { schemaVersion: "s1", dbSize: 4096, lastWrite: 1 };
 /** What the root owes, its alarm does: one is never there without the other. */
@@ -109,6 +116,38 @@ const turns: Record<string, OwnTurn> = {
     setup: async (_i, s) => void ok(await root(s, false).adopt({ record: REC, closed: true })),
     run: async (_i, s) => ok(await root(s).abort({ incarnation: REC.incarnation })),
     pair: owedAndArmed,
+  },
+  "an index bucket's first start": { units: ["_ember_rt_meta schema"], stub: box, run: (_i, s) => void indexBucket(s, false) },
+  "a shard's first calls to an index bucket": { units: ["_ember_gidx _ember_gidx_indexes _ember_gidx_sources _ember_rt_meta sqlite_sequence"], stub: box, setup: (_i, s) => void indexBucket(s, false), run: (_i, s) => ok(indexBucket(s).receive(openings("n1", null, false))) },
+  "an epoch that ends in an index bucket, and the sweep of what it left": {
+    units: ["_ember_gidx _ember_gidx_sources _ember_gidx_sweep alarm", "_ember_gidx _ember_gidx_sweep"],
+    stub: box,
+    setup: (_i, s) => {
+      const b = indexBucket(s, false);
+      ok(b.receive(openings("n1", null, false)));
+      s.storage.sql.exec("INSERT INTO _ember_gidx SELECT ix, dk, src, 'undone', ep FROM _ember_gidx WHERE id = 'd1'");
+    },
+    run: (_i, s) => {
+      ok(indexBucket(s).receive(openings("n2", "n1", false)));
+      // The pass waits until then.
+      const late = vi.spyOn(Date, "now").mockReturnValue(Date.now() + GIDX_SWEEP_MS);
+      try {
+        indexBucket(s).work();
+      } finally {
+        late.mockRestore();
+      }
+    },
+    pair: sweepArmed,
+  },
+  "an index removed from an index bucket": {
+    units: ["_ember_gidx_indexes alarm sqlite_sequence", "_ember_gidx alarm"],
+    stub: box,
+    setup: (_i, s) => void ok(indexBucket(s, false).receive(openings("n1", null, false))),
+    run: (_i, s) => {
+      ok(indexBucket(s).manage({ ...L, b: 3, ops: [{ op: "remove", index: IX[0], upTo: 1 }] }));
+      indexBucket(s).work();
+    },
+    pair: (d) => !/rows _ember_gidx_indexes [^\n]*\[\d+,null,/.test(d) || !d.endsWith("alarm null"),
   },
   "a cron tick": {
     units: ["_ember_cron_tick _ember_crons"],

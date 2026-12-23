@@ -114,7 +114,7 @@ describe("seeded bugs, each walked to its first failing order", () => {
       { home: 1, script: ["name", "team"], lost: 1 },
       /^I10: /,
     ],
-    ["one head for every target (a target held behind another)", { sql: (q) => q.replaceAll(`WHERE "shard" = o."shard")`, `WHERE o."shard" IS NOT NULL)`) }, { home: 1, script: ["name", "team"], lost: 1 }, /^I8 /],
+    ["one head for every target (a target held behind another)", { sql: (q) => q.replace(`WHERE x."shard" = o."shard")`, `WHERE o."shard" IS NOT NULL)`) }, { home: 1, script: ["name", "team"], lost: 1 }, /^I8 /],
   ];
   for (const [name, seed, opts, caught] of seeds) {
     it(`caught: ${name}`, async () => {

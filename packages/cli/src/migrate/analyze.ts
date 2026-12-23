@@ -821,6 +821,10 @@ export class Analysis {
     const r = n.arguments.some(ts.isSpreadElement) ? undefined : this.importOf(n.expression);
     return r?.name === name && r.module.replace(/\.js$/, "") === `convex-helpers/server/${module}`;
   }
+  /** The `Triggers` of a `triggers.wrapDB(ctx)`. In Convex a write runs the triggers of that one, and in Ember those of all. */
+  wrappedBy(n: ts.CallExpression): ts.VariableDeclaration {
+    return this.registryOf((skipOuter(n.expression) as ts.PropertyAccessExpression).expression)!;
+  }
   private readonly moving = new Map<ts.VariableDeclaration, boolean>();
   /** Whether a `Triggers` is only wrapped with, and registered on at the top level of a module, with functions written there. */
   registrationsMove(d: ts.VariableDeclaration): boolean {

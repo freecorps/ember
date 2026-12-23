@@ -201,6 +201,173 @@ describe.each([1, CMD_SHARDS])("N = %i", (N) => {
     });
   });
 
+  describe("an organization's people, once each (#585)", () => {
+    const create = (model: string, data: Data, source = X.from) => { const id = idOn(at(X.id)); return to(at(X.id), source, model, "create", [], { id, ...data }).then((a) => ({ id, a })); };
+    const invite = (email: string, more: Data = {}): Data => ({ organizationId: X.id, email, role: "member", status: "pending", expiresAt: now() + 60_000, inviterId: X.user, createdAt: now(), ...more });
+    const count = async (model: string, field: string, value: string) => (await on(at(X.id), `SELECT "id" FROM "${model}" WHERE "organizationId" = ? AND "${field}" = ?`, X.id, value)).length;
+
+    it("a user's second member row is a Conflict, whoever asks and however close; removed, they are added again", async () => {
+      const user = await userOn(2);
+      const answers = await Promise.all([X.from, MAIN, X.from].map((source) => create("member", rowsOf.member(X.id, user), source)));
+      const refused = (a: AuthCommandOut) => "error" in a;
+      expect(answers.filter(({ a }) => refused(a)).map(({ a }) => code(a))).toEqual(["Conflict", "Conflict"]);
+      expect(await count("member", "userId", user)).toBe(1);
+      const first = answers.find(({ a }) => !refused(a))!;
+      applied(await remove(X.from, "member", first.id));
+      applied((await create("member", rowsOf.member(X.id, user))).a);
+      expect(await count("member", "userId", user)).toBe(1);
+      // The same user in another organization is another member.
+      applied(await to(at(Y.id), Y.from, "member", "create", [], { id: idOn(at(Y.id)), ...rowsOf.member(Y.id, user) }));
+    });
+
+    it("nor is a row moved onto another member's, by a system source; rows doubled before this keep their other updates", async () => {
+      const user = await userOn(at(X.user));
+      const other = await create("member", rowsOf.member(X.id, user));
+      applied(other.a);
+      expect(code(await update(MAIN, "member", other.id, { userId: X.user }))).toBe("Conflict");
+      expect((await rowOf("member", other.id))!.userId).toBe(user);
+      const twin = idOn(at(X.id));
+      await on(at(X.id), `INSERT INTO "member" ("id", "organizationId", "userId", "role", "createdAt") SELECT ?, "organizationId", "userId", "role", "createdAt" FROM "member" WHERE "id" = ?`, twin, X.member);
+      applied(await update(X.from, "member", twin, { role: "admin" }));
+      applied(await update(MAIN, "member", twin, { userId: X.user, role: "member" }));
+    });
+
+    it("an address has one open invitation to an organization, in lower case as Better Auth looks it up; a closed or expired one does not count", async () => {
+      const email = `Tenant-${rnd()}@Example.test`;
+      const lower = email.toLowerCase();
+      const first = await create("invitation", invite(email));
+      applied(first.a);
+      expect((await rowOf("invitation", first.id))!.email).toBe(lower);
+      for (const [source, address] of [[X.from, lower], [MAIN, email.toUpperCase()]] as const) expect(code((await create("invitation", invite(address), source)).a)).toBe("Conflict");
+      // Closed ones, beside it and in its place.
+      const closed = await create("invitation", invite(email, { status: "canceled" }));
+      applied(closed.a);
+      expect(code(await update(X.from, "invitation", closed.id, { status: "pending" }))).toBe("Conflict");
+      applied(await update(X.from, "invitation", first.id, { status: "canceled" }));
+      applied(await update(X.from, "invitation", closed.id, { status: "pending" }));
+      await on(at(X.id), `UPDATE "invitation" SET "expiresAt" = ? WHERE "id" = ?`, new Date(now() - 1_000).toISOString(), closed.id);
+      applied((await create("invitation", invite(email))).a);
+      expect(await count("invitation", "email", lower)).toBe(3);
+      applied(await to(at(Y.id), Y.from, "invitation", "create", [], { id: idOn(at(Y.id)), ...invite(email, { organizationId: Y.id, inviterId: Y.user }) }));
+      // One that leaves its status out has the plugin's: pending.
+      const { status: _status, ...bare } = invite(`tenant-${rnd()}@example.test`);
+      applied((await create("invitation", bare)).a);
+      expect(code((await create("invitation", bare)).a)).toBe("Conflict");
+    });
+
+    /** An open invitation stored with capitals, as an app's hook or an import may leave it. */
+    const capitals = async (email = `Tenant-${rnd()}@Example.Test`) => {
+      const { id, a } = await create("invitation", invite(email));
+      applied(a);
+      await on(at(X.id), `UPDATE "invitation" SET "email" = ? WHERE "id" = ?`, email, id);
+      return { id, email };
+    };
+    const auth = N === 1 ? tenantOne : tenantFour;
+    const post = (path: string, body: Data, cookie = "") => auth.fetch(new Request(`${ORIGIN}/api/auth${path}`, { method: "POST", headers: { "content-type": "application/json", origin: ORIGIN, ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) }), env as never) as Promise<Response>;
+
+    const signedUp = async (email: string) => {
+      const up = await post("/sign-up/email", { email, password: "password-1234", name: "Synthetic" });
+      expect(up.status, await up.clone().text()).toBe(200);
+      return { user: ((await up.json()) as { user: { id: string } }).user, cookie: up.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ") };
+    };
+
+    it("an update or a delete by an address with closed and expired invitations takes the open one, which is then not accepted", async () => {
+      const email = `Tenant-${rnd()}@Example.Test`;
+      const lower = email.toLowerCase();
+      const { user, cookie } = await signedUp(email);
+      const accept = async (id: string) => (await post("/organization/accept-invitation", { invitationId: id }, cookie)).status;
+      const expire = (id: string) => on(at(X.id), `UPDATE "invitation" SET "expiresAt" = ? WHERE "id" = ?`, new Date(now() - 1_000).toISOString(), id);
+      const add = async (more?: Data) => { const { id, a } = await create("invitation", invite(lower, more)); applied(a); return id; };
+      // The older row, the open one's address as stored, and what the command names besides the address.
+      const histories: Array<[string, () => Promise<string>, () => Promise<{ id: string }>, Data]> = [
+        ["canceled, then open", () => add({ status: "canceled" }), async () => ({ id: await add() }), {}],
+        ["expired, then open", async () => { const id = await add(); await expire(id); return id; }, async () => ({ id: await add() }), {}],
+        ["expired, then open, named by its status", async () => { const id = await add(); await expire(id); return id; }, async () => ({ id: await add() }), { status: "pending" }],
+        ["canceled in lower case, then open with capitals", () => add({ status: "canceled" }), () => capitals(email), {}],
+      ];
+      for (const [name, older, newer, more] of histories) {
+        for (const op of ["update", "delete"] as const) {
+          const [old, { id }] = [await older(), await newer()];
+          const where = [...by("organizationId", X.id), ...by("email", email), ...Object.entries(more).flatMap(([f, x]) => by(f, x))];
+          applied(await to(at(X.id), X.from, "invitation", op, where, op === "update" ? { status: "canceled" } : {}));
+          expect([op === "update" ? (await rowOf("invitation", id))!.status : await rowOf("invitation", id), await accept(id)], `${op}: ${name}`).toEqual([op === "update" ? "canceled" : undefined, 400]);
+          expect(await rowOf("invitation", old), `${op}: ${name}`).toBeDefined();
+          applied(await to(at(X.id), X.from, "invitation", "deleteMany", [...by("organizationId", X.id), { field: "email", operator: "in", value: [email] }]));
+        }
+      }
+      // Two open ones from before: one command cancels one. Alone, a closed one is still found.
+      const [one, two] = [await capitals(email), await capitals(`Tenant-${rnd()}@Example.Test`)];
+      await on(at(X.id), `UPDATE "invitation" SET "email" = ? WHERE "id" = ?`, email, two.id);
+      const byAddress = [...by("organizationId", X.id), ...by("email", email)];
+      for (const id of [one.id, two.id, one.id]) applied(await to(at(X.id), X.from, "invitation", "update", byAddress, { status: "canceled" }), { id });
+      expect(await count("member", "userId", user.id)).toBe(0);
+    });
+
+    it("a deleteMany by a part of an address compares what it is given; one by what it is not spares both spellings", async () => {
+      const [kept, tag] = [await create("invitation", invite(`tenant-${rnd()}@example.test`)), `Part${rnd()}`];
+      const low = await create("invitation", invite(`${tag}@example.test`));
+      for (const { a } of [kept, low]) applied(a);
+      const many = (operator: string, value: unknown, id: string) => to(at(X.id), X.from, "invitation", "deleteMany", [...by("organizationId", X.id), ...by("id", id), { field: "email", operator, value }]);
+      for (const [operator, value] of [["starts_with", tag], ["contains", tag], ["ends_with", `${tag}@example.test`]] as const) applied(await many(operator, value, low.id), { count: 0 });
+      applied(await many("starts_with", tag.toLowerCase(), low.id), { count: 1 });
+      // Everyone but an address, written with capitals: the row a command wrote, in lower case, and one stored so.
+      const { id: big, email } = await capitals();
+      const [spared, other] = [String((await rowOf("invitation", kept.id))!.email).toUpperCase(), await create("invitation", invite(`tenant-${rnd()}@example.test`))];
+      applied(other.a);
+      for (const [operator, value] of [["ne", spared], ["not_in", [spared]]] as const) applied(await many(operator, value, kept.id), { count: 0 });
+      for (const [operator, value] of [["ne", email], ["not_in", [spared, email]]] as const) applied(await many(operator, value, big), { count: 0 });
+      applied(await many("not_in", [spared, email], other.id), { count: 1 });
+    });
+
+    it("an invitation stored with capitals is canceled by that address, and then not accepted", async () => {
+      const byAddress = (email: string) => [...by("organizationId", X.id), ...by("email", email)];
+      const cancels: Array<(email: string) => Promise<AuthCommandOut>> = [
+        (email) => to(at(X.id), X.from, "invitation", "deleteMany", byAddress(email)),
+        (email) => to(at(X.id), X.from, "invitation", "update", byAddress(email), { status: "canceled" }),
+        (email) => to(at(X.id), MAIN, "invitation", "delete", byAddress(email)),
+      ];
+      const { email } = await capitals();
+      applied(await cancels[0]!(email), { count: 1 });
+      const { user, cookie } = await signedUp(email);
+      // Better Auth's own accept, after each of them; then of an invitation that nobody canceled.
+      for (const cancel of [...cancels, undefined]) {
+        const { id } = await capitals(email);
+        if (cancel) applied(await cancel(email));
+        const accepted = await post("/organization/accept-invitation", { invitationId: id }, cookie);
+        expect([accepted.status, await count("member", "userId", user.id)], await accepted.text()).toEqual(cancel ? [400, 0] : [200, 1]);
+      }
+    });
+
+    it("an invitation stored with capitals is the same address: a second one is a Conflict, and its own updates go through", async () => {
+      const { id, email } = await capitals();
+      for (const address of [email, email.toLowerCase(), email.toUpperCase()]) expect(code((await create("invitation", invite(address))).a)).toBe("Conflict");
+      const other = await create("invitation", invite(`tenant-${rnd()}@example.test`));
+      applied(other.a);
+      expect(code(await update(MAIN, "invitation", other.id, { email }))).toBe("Conflict");
+      applied(await update(MAIN, "invitation", id, { email, role: "admin" }));
+      expect(await rowOf("invitation", id)).toMatchObject({ email: email.toLowerCase(), role: "admin" });
+      // Two of them doubled before this: each keeps its other updates.
+      for (const twin of [id, other.id]) await on(at(X.id), `UPDATE "invitation" SET "email" = ? WHERE "id" = ?`, email, twin);
+      applied(await update(X.from, "invitation", id, { role: "member" }));
+      applied(await update(X.from, "invitation", other.id, { role: "admin", email }));
+    });
+
+    it("what a hook makes of the row is what counts: its user, its address, in lower case", async () => {
+      const [user, email] = [await userOn(at(X.user)), `Tenant-${rnd()}@Example.Test`];
+      const other = await create("member", rowsOf.member(X.id, user));
+      const [open, second] = [await create("invitation", invite(email)), await create("invitation", invite(`tenant-${rnd()}@example.test`))];
+      for (const { a } of [other, open, second]) applied(a);
+      tenantHooks.on = (model, op) => (op === "delete" ? undefined : model === "member" ? { data: { userId: X.user } } : model === "invitation" ? { data: { email } } : undefined);
+      expect(code((await create("member", rowsOf.member(X.id, await userOn(at(X.user))))).a)).toBe("Conflict");
+      expect(code((await create("invitation", invite(`tenant-${rnd()}@example.test`))).a)).toBe("Conflict");
+      expect(code(await update(MAIN, "member", other.id, { role: "admin" }))).toBe("Conflict");
+      expect(code(await update(X.from, "invitation", second.id, { role: "admin" }))).toBe("Conflict");
+      applied(await remove(X.from, "invitation", open.id));
+      applied(await update(X.from, "invitation", second.id, { role: "admin" }));
+      expect((await rowOf("invitation", second.id))!.email).toBe(email.toLowerCase());
+    });
+  });
+
   describe("a team's memberships keep what Better Auth keeps beside them", () => {
     const seats = async (t: string) => Number((await rowOf("team", t))!.memberCount);
     const add = (t: string, user: string, source = X.from) => to(at(t), source, "teamMember", "create", [], { id: idOn(at(t)), teamId: t, userId: user, createdAt: now() });
