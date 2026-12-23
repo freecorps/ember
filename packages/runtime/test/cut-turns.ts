@@ -215,6 +215,16 @@ export const leasedBy = async (i: Inst, s: DurableObjectState, shard: string, jo
 /** No lease outlives its job. */
 export const noOrphanLease = (jobId: string) => (d: string) => !rowsOf(d, "_ember_due").some((r) => r.includes(jobId)) || rowsOf(d, "_jobs").some((r) => r.includes(jobId) && !r.includes("canceled") && !r.includes("success"));
 
+/** Jobs that are due, one per number, and what a marker calls them. */
+const jobsIn = async (i: Inst, s: DurableObjectState, shard: string, ns: number[]): Promise<Array<[number, string]>> => {
+  for (const n of ns) await i.enqueueJob(shard, { fn: "t:job", args: { n }, runAt: Date.now() + later, jobId: `job${n}` } as never);
+  past(s);
+  return s.storage.sql.exec("SELECT id, job_id FROM _jobs ORDER BY id").toArray().map((r) => [Number(r.id), String(r.job_id)]);
+};
+/** Each job saved its document and is over, or neither. */
+const ranOrWaits = (ns: number[]) => (d: string): boolean =>
+  ns.every((n) => rowsOf(d, "docs").filter((r) => JSON.stringify(r).includes(`job ${n}`)).length === (rowsOf(d, "_jobs").some((r) => r.includes(`job${n}`) && r.includes("pending")) ? 0 : 1));
+
 /** Runtime tables two versions old, with a job. */
 export const olderTables = (s: DurableObjectState): void => {
   const { sql } = s.storage;
@@ -308,6 +318,53 @@ export const turns: Record<string, Turn> = {
     },
     run: (i) => i.alarm(),
   },
+  // Jobs whose turn was killed (#505): the marker, what the next turn makes of it, and a suspect alone.
+  "a late group of scheduled mutations, under its marker": {
+    setup: async (i, s, shard) => {
+      await jobsIn(i, s, shard, [1, 2, 3]);
+      s.storage.sql.exec("UPDATE _jobs SET run_at = 1, updated_at = 1");
+    },
+    run: (i) => i.alarm(),
+    pair: ranOrWaits([1, 2, 3]),
+  },
+  "the record of a kill in a group": {
+    setup: async (i, s, shard) => meta(s, "jobs_inflight", JSON.stringify({ suspects: [], run: { jobs: await jobsIn(i, s, shard, [1, 2]), alone: false } })),
+    run: (i) => i.alarm(),
+    single: true,
+    keeps: true,
+  },
+  "the record of a kill of one job, its last": {
+    setup: async (i, s, shard) => {
+      await leasedBy(i, s, shard, "leaser", { fn: "t:job", args: { n: 1 }, maxAttempts: 1 });
+      s.storage.sql.exec("UPDATE _jobs SET last_error = 'JobKilled: x', run_at = 1");
+      const row = Number(s.storage.sql.exec("SELECT id FROM _jobs").one().id);
+      meta(s, "jobs_inflight", JSON.stringify({ suspects: [[row, "leaser"]], run: { jobs: [[row, "leaser"]], alone: true } }));
+    },
+    run: (i) => i.alarm(),
+    // The attempt, the marker and the lease go together.
+    pair: (d) => new Set([rowsOf(d, "_jobs").some((r) => r.includes("failed")), metaOf(d, "jobs_inflight") === null, !rowsOf(d, "_ember_due").some((r) => r.includes("leaser"))]).size === 1,
+    keeps: true,
+  },
+  "a suspect in a turn of its own": {
+    setup: async (i, s, shard) => {
+      meta(s, "jobs_inflight", JSON.stringify({ suspects: await jobsIn(i, s, shard, [1]) }));
+      s.storage.sql.exec("UPDATE _jobs SET last_error = 'JobKilled: x'");
+    },
+    run: (i) => {
+      (i as unknown as { suspectNext: boolean }).suspectNext = true;
+      return i.alarm();
+    },
+    pair: (d) => ranOrWaits([1])(d) && rowsOf(d, "docs").length === (metaOf(d, "jobs_inflight") === null ? 1 : 0),
+  },
+  "a lost action job, its last attempt": {
+    setup: async (i, s, shard) => {
+      await leasedBy(i, s, shard, "leaser", { fn: "t:act", kind: "action", maxAttempts: 1 });
+      s.storage.sql.exec("UPDATE _jobs SET state = 'running', last_error = 'JobKilled: x', run_at = 1");
+    },
+    run: (i) => i.alarm(),
+    pair: (d) => rowsOf(d, "_jobs").some((r) => r.includes("failed")) === !rowsOf(d, "_ember_due").some((r) => r.includes("leaser")),
+    keeps: true,
+  },
   "a due batch": {
     setup: async (i, _s, shard) => {
       for (const n of [1, 2, 3]) await mutate(i, shard, "t:put", { table: "sessions", doc: { at: Date.now() + later + n } });
@@ -322,6 +379,23 @@ export const turns: Record<string, Turn> = {
     },
     run: (i) => i.alarm(),
     single: true,
+  },
+  "an action job after a sign of a kill": {
+    setup: async (i, s, shard) => {
+      await i.enqueueJob(shard, { fn: "t:act", args: {}, kind: "action", runAt: Date.now() + later } as never);
+      s.storage.sql.exec("UPDATE _jobs SET run_at = 1, updated_at = 1");
+    },
+    run: (i) => i.alarm(),
+    single: true,
+  },
+  "a suspect that is gone leaves the list": {
+    setup: async (i, s, shard) => {
+      meta(s, "jobs_inflight", JSON.stringify({ suspects: [[999, "gone"], ...(await jobsIn(i, s, shard, [1]))] }));
+      s.storage.sql.exec("UPDATE _jobs SET run_at = ?", Date.now() + later);
+    },
+    run: (i) => i.alarm(),
+    single: true,
+    keeps: true,
   },
   "a cancelled job that leased a due row": {
     setup: (i, s, shard) => leasedBy(i, s, shard, "leaser", { fn: "t:job", args: { n: 1 } }),
