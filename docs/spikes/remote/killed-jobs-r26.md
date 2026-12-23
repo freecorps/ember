@@ -50,6 +50,6 @@ with its namespaces, and one D1 registry of the same prefix. No new kind of paid
 
 **`selftest`** judges 62 made-up results, each with one fault, and four ends of a run (the rules throw, the run throws): no build, no network.
 
-**Local pass** (`local`, workerd without limits): checks the harness and rules 1 and 2, nothing about the platform. The kill there is a commit that
+**Local pass** (`local`, workerd without limits): checks the harness and rules 1 and 2 (for memory they stay *not shown*), nothing about the platform. The kill there is a commit that
 SQLite refuses. It lets the turn go on until that commit, so the hook hears nothing more from an object that is already dead. An earlier local pass
 did not do so, counted the later killers of a group as started, and gave 56 starts for `eight` where a real kill gives at most 42.

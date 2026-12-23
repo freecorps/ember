@@ -35,8 +35,8 @@ export function judge(results: Record<string, Result>, local: boolean): Check[] 
   const got = (names: string[], f: (r: Result) => object) => names.flatMap((k) => (results[k] ? [{ shard: k, ...f(results[k]), error: results[k].error }] : []));
   const failed = (r: Result, w: (typeof JOBS)[string]) => r.killers!.length === w.killers && r.killers!.every((k) => k.state === "failed" && k.attempts === w.attempts && /^JobKilled: /.test(k.error ?? "")) && r.starts! <= w.starts;
   const others = (r: Result, w: (typeof JOBS)[string]) => r.good === w.good && r.goodWrong!.length === 0 && r.due!.wrong === 0;
-  /** Memory is shown only if at least one of these turns was really ended by the memory limit. */
-  const byMemory = local || MEM.some((k) => (results[k]?.outcomes?.exceededMemory ?? 0) > 0);
+  /** Memory is shown only if at least one of these turns was really ended by the memory limit: never locally. */
+  const byMemory = MEM.some((k) => (results[k]?.outcomes?.exceededMemory ?? 0) > 0);
   const mem = (x: boolean | null) => (x && !byMemory ? null : x);
   const starts = (r: Result) => ({ starts: r.starts, outcomes: r.outcomes });
   const wrong = (r: Result) => ({ wrong: r.goodWrong, due: r.due });
@@ -97,7 +97,7 @@ export async function selftest(): Promise<number> {
     return judge(r, local).flatMap((c) => (c.ok ? [] : [`${c.ok === null ? "?" : "!"}${c.q}`]));
   };
   expect("all good", judged(() => {}), []);
-  expect("local", judged((r) => ["cpu-1", "cpu-2", "cpu-3", "mem-1", "mem-2", "mem-3"].forEach((k) => delete r[k]), true), ["?3", "?4"]);
+  expect("local", judged((r) => (["cpu-1", "cpu-2", "cpu-3", "mem-1", "mem-2", "mem-3"].forEach((k) => delete r[k]), (r["mem-0"]!.outcomes = {})), true), ["?1, memory", "?2, memory", "?3", "?4"]);
   expect("together: attempts charged", judged((r) => (r.together!.goodWrong = [1, 2])), []);
   expect("together: one of 50 failed", judged((r) => (r.together!.notSucceeded = 1)), ["!4"]);
   expect("together: no kill", judged((r) => (r.together!.kills = 0)), ["?4"]);
