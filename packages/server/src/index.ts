@@ -109,6 +109,7 @@ export {
 export { defineTxnState, type DefineTxnState, type TxnState, type TxnStateOptions, type TxnStateSlot } from "./txn.ts";
 export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
+export { actionRun, syncRun, syncValue, syncValues, type SyncValue } from "./sync-value.ts";
 export * from "./channels.ts";
 export * from "./dashboard.ts";
 export * from "./http.ts";
