@@ -1119,13 +1119,13 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     saveEph: (ws, eph) => {
       const att = this.attachmentOf(ws);
       const next: Attachment = { ...att, eph };
-      // A channel never writes a row: a larger `eph` that would push the subscriptions out to `_ember_subs` (or drop the
-      // token) is refused instead.
-      if (JSON.stringify(eph).length > JSON.stringify(att.eph ?? null).length) {
-        if (!this.putAttachment(ws, next)) return false;
+      if (this.putAttachment(ws, next)) {
         this.attachments.set(next.sid, next);
         return true;
       }
+      // A channel never writes a row: a join or a state that would push the subscriptions out to `_ember_subs` (or drop
+      // the token) is refused. A leave always happens.
+      if (eph.ch.length >= (att.eph?.ch.length ?? 0)) return false;
       if (!this.saveAttachment(ws, next)) this.closeSignedOut(ws, next);
       return true;
     },
