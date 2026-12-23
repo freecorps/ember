@@ -1,0 +1,171 @@
+[2026-12-23T12:46:08.126Z] inventory, before anything is created: Worker ember-bench-505-238ba1-jobs-run with its namespaces, D1 ember-bench-505-238ba1-registry
+[2026-12-23T12:46:08.136Z] the heavy lock is held; waiting
+[2026-12-23T12:46:18.142Z] the heavy lock is held; waiting
+[2026-12-23T12:46:28.148Z] the heavy lock is held; waiting
+[2026-12-23T12:46:38.158Z] the heavy lock is held; waiting
+[2026-12-23T12:46:48.167Z] the heavy lock is held; waiting
+[2026-12-23T12:46:58.174Z] the heavy lock is held; waiting
+[2026-12-23T12:47:08.181Z] the heavy lock is held; waiting
+[2026-12-23T12:47:18.196Z] the heavy lock is held; waiting
+[2026-12-23T12:47:28.203Z] the heavy lock is held; waiting
+[2026-12-23T12:47:38.210Z] the heavy lock is held; waiting
+[2026-12-23T12:47:48.215Z] the heavy lock is held; waiting
+[2026-12-23T12:47:58.223Z] the heavy lock is held; waiting
+[2026-12-23T12:48:08.229Z] the heavy lock is held; waiting
+[2026-12-23T12:48:18.233Z] the heavy lock is held; waiting
+[2026-12-23T12:48:28.243Z] the heavy lock is held; waiting
+[2026-12-23T12:48:38.254Z] the heavy lock is held; waiting
+[2026-12-23T12:48:48.269Z] the heavy lock is held; waiting
+[2026-12-23T12:48:58.276Z] the heavy lock is held; waiting
+[2026-12-23T12:49:08.281Z] the heavy lock is held; waiting
+[2026-12-23T12:49:18.291Z] the heavy lock is held; waiting
+[2026-12-23T12:49:28.300Z] the heavy lock is held; waiting
+[2026-12-23T12:49:38.306Z] the heavy lock is held; waiting
+[2026-12-23T12:49:48.311Z] the heavy lock is held; waiting
+[2026-12-23T12:49:58.329Z] the heavy lock is held; waiting
+[2026-12-23T12:50:08.352Z] the heavy lock is held; waiting
+[2026-12-23T12:50:18.362Z] the heavy lock is held; waiting
+[2026-12-23T12:50:28.376Z] the heavy lock is held; waiting
+[2026-12-23T12:50:38.382Z] the heavy lock is held; waiting
+[2026-12-23T12:50:48.389Z] the heavy lock is held; waiting
+[2026-12-23T12:50:58.398Z] the heavy lock is held; waiting
+[2026-12-23T12:51:08.409Z] the heavy lock is held; waiting
+[2026-12-23T12:51:18.415Z] the heavy lock is held; waiting
+[2026-12-23T12:51:28.420Z] the heavy lock is held; waiting
+[2026-12-23T12:51:38.431Z] the heavy lock is held; waiting
+[2026-12-23T12:51:48.450Z] the heavy lock is held; waiting
+[2026-12-23T12:51:58.470Z] the heavy lock is held; waiting
+[2026-12-23T12:52:08.483Z] the heavy lock is held; waiting
+[2026-12-23T12:52:18.496Z] the heavy lock is held; waiting
+[2026-12-23T12:52:28.551Z] the heavy lock is held; waiting
+[2026-12-23T12:52:38.556Z] the heavy lock is held; waiting
+[2026-12-23T12:52:48.559Z] the heavy lock is held; waiting
+[2026-12-23T12:52:58.569Z] the heavy lock is held; waiting
+[2026-12-23T12:53:08.574Z] the heavy lock is held; waiting
+[2026-12-23T12:53:18.579Z] the heavy lock is held; waiting
+[2026-12-23T12:53:28.588Z] the heavy lock is held; waiting
+[2026-12-23T12:53:38.593Z] the heavy lock is held; waiting
+[2026-12-23T12:53:48.597Z] the heavy lock is held; waiting
+[2026-12-23T12:53:58.601Z] the heavy lock is held; waiting
+[2026-12-23T12:54:08.608Z] the heavy lock is held; waiting
+[2026-12-23T12:54:18.612Z] the heavy lock is held; waiting
+[2026-12-23T12:54:28.616Z] the heavy lock is held; waiting
+[2026-12-23T12:54:38.620Z] the heavy lock is held; waiting
+[2026-12-23T12:54:48.628Z] the heavy lock is held; waiting
+[2026-12-23T12:54:58.639Z] the heavy lock is held; waiting
+[2026-12-23T12:55:08.645Z] the heavy lock is held; waiting
+[2026-12-23T12:55:18.652Z] the heavy lock is held; waiting
+[2026-12-23T12:55:28.657Z] the heavy lock is held; waiting
+[2026-12-23T12:55:38.662Z] the heavy lock is held; waiting
+[2026-12-23T12:55:48.667Z] the heavy lock is held; waiting
+[2026-12-23T12:55:58.676Z] the heavy lock is held; waiting
+[2026-12-23T12:56:08.683Z] the heavy lock is held; waiting
+[2026-12-23T12:56:18.688Z] the heavy lock is held; waiting
+[2026-12-23T12:56:28.690Z] the heavy lock is held; waiting
+[2026-12-23T12:56:38.696Z] the heavy lock is held; waiting
+[2026-12-23T12:56:48.701Z] the heavy lock is held; waiting
+[2026-12-23T12:56:58.708Z] the heavy lock is held; waiting
+[2026-12-23T12:57:08.716Z] the heavy lock is held; waiting
+[2026-12-23T12:57:18.730Z] the heavy lock is held; waiting
+[2026-12-23T12:57:28.740Z] the heavy lock is held; waiting
+[2026-12-23T12:57:38.748Z] the heavy lock is held; waiting
+[2026-12-23T12:57:48.755Z] the heavy lock is held; waiting
+[2026-12-23T12:57:58.760Z] the heavy lock is held; waiting
+[2026-12-23T12:58:08.765Z] the heavy lock is held; waiting
+[2026-12-23T12:58:18.774Z] the heavy lock is held; waiting
+[2026-12-23T12:58:28.781Z] the heavy lock is held; waiting
+[2026-12-23T12:58:38.790Z] the heavy lock is held; waiting
+[2026-12-23T12:58:48.793Z] the heavy lock is held; waiting
+[2026-12-23T12:58:58.798Z] the heavy lock is held; waiting
+[2026-12-23T12:59:08.802Z] the heavy lock is held; waiting
+[2026-12-23T12:59:18.806Z] the heavy lock is held; waiting
+[2026-12-23T12:59:28.808Z] the heavy lock is held; waiting
+[2026-12-23T12:59:38.811Z] the heavy lock is held; waiting
+[2026-12-23T12:59:48.814Z] the heavy lock is held; waiting
+[2026-12-23T12:59:58.819Z] the heavy lock is held; waiting
+[2026-12-23T13:00:08.822Z] the heavy lock is held; waiting
+[2026-12-23T13:00:18.825Z] the heavy lock is held; waiting
+[2026-12-23T13:00:28.830Z] the heavy lock is held; waiting
+[2026-12-23T13:00:38.833Z] the heavy lock is held; waiting
+[2026-12-23T13:00:48.836Z] the heavy lock is held; waiting
+[2026-12-23T13:00:58.839Z] the heavy lock is held; waiting
+[2026-12-23T13:01:08.842Z] the heavy lock is held; waiting
+[2026-12-23T13:01:18.845Z] the heavy lock is held; waiting
+[2026-12-23T13:01:28.848Z] the heavy lock is held; waiting
+[2026-12-23T13:01:38.851Z] the heavy lock is held; waiting
+[2026-12-23T13:01:48.853Z] the heavy lock is held; waiting
+[2026-12-23T13:01:58.857Z] the heavy lock is held; waiting
+[2026-12-23T13:02:08.858Z] the heavy lock is held; waiting
+[2026-12-23T13:02:18.862Z] the heavy lock is held; waiting
+[2026-12-23T13:02:28.864Z] the heavy lock is held; waiting
+[2026-12-23T13:02:38.865Z] the heavy lock is held; waiting
+[2026-12-23T13:02:48.868Z] the heavy lock is held; waiting
+[2026-12-23T13:02:58.872Z] the heavy lock is held; waiting
+[2026-12-23T13:03:08.878Z] the heavy lock is held; waiting
+[2026-12-23T13:03:18.886Z] the heavy lock is held; waiting
+[2026-12-23T13:03:28.894Z] the heavy lock is held; waiting
+[2026-12-23T13:03:38.900Z] the heavy lock is held; waiting
+[2026-12-23T13:03:48.905Z] the heavy lock is held; waiting
+[2026-12-23T13:03:58.911Z] the heavy lock is held; waiting
+[2026-12-23T13:04:08.914Z] the heavy lock is held; waiting
+[2026-12-23T13:04:18.918Z] the heavy lock is held; waiting
+[2026-12-23T13:04:28.922Z] the heavy lock is held; waiting
+[2026-12-23T13:04:38.924Z] the heavy lock is held; waiting
+[2026-12-23T13:04:48.928Z] the heavy lock is held; waiting
+[2026-12-23T13:04:58.935Z] the heavy lock is held; waiting
+[2026-12-23T13:05:08.943Z] the heavy lock is held; waiting
+[2026-12-23T13:05:18.948Z] the heavy lock is held; waiting
+[2026-12-23T13:05:28.956Z] the heavy lock is held; waiting
+[2026-12-23T13:05:38.962Z] the heavy lock is held; waiting
+[2026-12-23T13:05:48.973Z] the heavy lock is held; waiting
+[2026-12-23T13:05:58.981Z] the heavy lock is held; waiting
+[2026-12-23T13:06:08.988Z] the heavy lock is held; waiting
+[2026-12-23T13:06:18.994Z] the heavy lock is held; waiting
+[2026-12-23T13:06:29.000Z] the heavy lock is held; waiting
+[2026-12-23T13:06:45.139Z]     registry: created D1 database ember-bench-505-238ba1-registry
+[2026-12-23T13:06:54.107Z]   deploy ember-bench-505-238ba1-jobs-run: create (new DO classes: Shard, System)
+[2026-12-23T13:06:54.108Z]     bundle 843.1 KiB (main module 38.7 KiB + 15 chunks) sha256 b9862a67e63f
+[2026-12-23T13:06:54.108Z]     worker settings: limits.cpu_ms 2000
+[2026-12-23T13:06:54.989Z]     instance: EMBER_INSTANCE_ID reserved in the registry and sent with this upload
+[2026-12-23T13:06:55.489Z]     directory: a new environment, born bucketed (N = 32, incarnation id8e9c6c945f649f1f6a3)
+[2026-12-23T13:06:55.938Z]     directory: re-sending EMBER_DIR_LAYOUT (buckets:32:id8e9c6c945f649f1f6a3:born), EMBER_INSTANCE_ID from the registry
+[2026-12-23T13:06:59.154Z]     uploaded ember-bench-505-238ba1-jobs-run (created Shard, System)
+[2026-12-23T13:07:00.142Z]     deployed ddd38649@100%
+[2026-12-23T13:07:01.292Z]     cron triggers: none
+[2026-12-23T13:07:04.160Z]     registry: recorded bench-505-238ba1-jobs/run
+[2026-12-23T13:07:08.158Z]   
+ember-bench-505-238ba1-jobs-run → <url>
+[2026-12-23T13:07:08.491Z]   waiting for shards to migrate (schema 3d3fd3b84329)...
+[2026-12-23T13:07:09.024Z]     status endpoint answered HTTP 500; retrying
+[2026-12-23T13:07:22.773Z]     shards ready: global:main
+[2026-12-23T13:07:26.972Z] inventory after the deploy, before any load: {"workers":["ember-bench-505-238ba1-jobs-run"],"queues":[],"buckets":[],"d1":["ember-bench-505-238ba1-registry"],"namespaces":["ember-bench-505-238ba1-jobs-run/System","ember-bench-505-238ba1-jobs-run/Shard"]}
+[2026-12-23T13:10:58.995Z] cpu-0: {"shard":"cpu-0","quietMs":60700,"overMs":141848,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5}],"starts":5,"outcomes":{"ok":12,"exceededCpu":5},"boots":{"alarm":{"null":0,"overdue":8,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":1,"wrong":0},"worst":1,"kills":5,"tries":[16473,16646,23101,23201,24125,31090,33090,59312,59357,66186,70186,119370,119416,126776,134777,134822,141800]}
+[2026-12-23T13:13:09.304Z] cpu-1: {"shard":"cpu-1","quietMs":60149,"overMs":64831,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exceededCpu":7,"ok":10},"boots":{"alarm":{"null":0,"overdue":7,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":1,"wrong":0},"worst":2,"kills":7,"tries":[0,6792,15961,16115,22358,22443,23358,30175,32176,32218,39046,43047,43080,49970,57971,58003,64786]}
+[2026-12-23T13:16:12.873Z] cpu-2: {"shard":"cpu-2","quietMs":60398,"overMs":117829,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exceededCpu":7,"ok":11},"boots":{"alarm":{"null":0,"overdue":8,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":0,"wrong":0},"worst":2,"kills":7,"tries":[0,7010,15820,16028,22641,22742,23670,30410,32410,84996,85047,91808,95809,95860,102766,110767,110817,117780]}
+[2026-12-23T13:20:58.149Z] cpu-3: {"shard":"cpu-3","quietMs":60561,"overMs":219374,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exceededCpu":7,"ok":13},"boots":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":0,"wrong":0},"worst":2,"kills":7,"tries":[2,6824,15319,15524,21771,21875,22771,29999,31999,92076,92129,99171,103171,152138,152190,158955,166955,212199,212252,219324]}
+[2026-12-23T13:24:37.397Z] mem-0: {"shard":"mem-0","quietMs":60632,"overMs":148456,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exception":7,"ok":12},"boots":{"alarm":{"null":0,"overdue":9,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":1,"wrong":0},"worst":2,"kills":7,"tries":[1,5068,12063,12251,17234,17325,18723,23778,25778,83077,83131,88000,92001,92057,97215,105215,143096,143154,148421]}
+[2026-12-23T13:29:12.725Z] mem-1: {"shard":"mem-1","quietMs":60830,"overMs":208914,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exception":7,"ok":13},"boots":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":1,"wrong":0},"worst":2,"kills":7,"tries":[0,5624,13454,13586,18683,18744,19786,25579,27579,83797,83840,88460,92460,143953,143996,148738,156738,204071,204119,208892]}
+[2026-12-23T13:33:00.655Z] mem-2: {"shard":"mem-2","quietMs":60341,"overMs":162268,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exception":7,"ok":12},"boots":{"alarm":{"null":0,"overdue":9,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":0,"wrong":0},"worst":2,"kills":7,"tries":[0,6051,13432,13599,19072,19144,20072,25927,27927,81966,82021,88408,92408,142014,142070,148088,156089,156140,162250]}
+[2026-12-23T13:37:34.024Z] mem-3: {"shard":"mem-3","quietMs":60265,"overMs":207749,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exception":7,"ok":13},"boots":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":69,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":5,"far":0,"wrong":0},"worst":2,"kills":7,"tries":[0,5257,12606,12759,17623,17690,18798,23995,25995,82353,82393,87483,91483,142536,142584,147196,155196,202760,202809,207726]}
+[2026-12-23T13:42:03.785Z] acted: {"shard":"acted","quietMs":60477,"overMs":203935,"killers":[{"n":1,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7}],"starts":7,"outcomes":{"exceededCpu":7,"ok":13},"boots":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"quick":{"state":"success","attempts":1,"starts":1},"good":20,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":0,"far":0,"wrong":0},"worst":1,"kills":6,"tries":[0,7108,15471,15567,21892,21982,22892,29875,31875,76505,76550,83731,87731,136628,136675,143654,151654,196815,196865,203880]}
+[2026-12-23T13:53:29.695Z] act: {"shard":"act","quietMs":71951,"overMs":608553,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":2,"starts":3}],"starts":3,"outcomes":{"exceededCpu":3,"ok":3},"boots":{"alarm":{"null":0,"overdue":4,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":20,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":0,"far":0,"wrong":0},"worst":0,"kills":0,"tries":[0,7242,11814,307401,308401,608553]}
+[2026-12-23T13:59:34.865Z] eight: {"shard":"eight","quietMs":60552,"overMs":299202,"killers":[{"n":0,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":7},{"n":1,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5},{"n":2,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5},{"n":3,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5},{"n":4,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5},{"n":5,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5},{"n":6,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5},{"n":7,"state":"failed","error":"JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)","attempts":5,"starts":5}],"starts":42,"outcomes":{"exceededCpu":42,"ok":74},"boots":{"alarm":{"null":0,"overdue":42,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":42,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":0,"far":0,"wrong":0},"worst":2,"kills":42,"tries":[0,6921,15434,15523,21854,21945,28560,28639,35379,35458,41730,41819,48468,48560,54854,54954,61638,61719,68035,68134,68207,69160,76129,76230,76304,83313,83402,83478,90598,90686,90772,97854,97957,98034,104861,104958,105036,112004,112104,112179,118909,118991,119067,126192,126285,126362,133591,133681,133756,140893,140974,141054,147937,148023,148099,155171,155260,155337,162310,162395,162473,169387,169478,169555,176561,176652,176730,183512,183613,183689,190824,190913,190989,198140,198221,198296,205433,205512,205589,212796,212886,212963,220076,220171,220246,227109,227199,227273,234551,234642,234717,241869,241950,242025,249017,249096,249172,255928,256021,256095,263344,263440,263515,270618,270733,270929,277746,277838,277914,284898,284980,285054,291857,291950,292026,299160]}
+[2026-12-23T14:01:24.740Z] together: {"shard":"together","quietMs":60019,"overMs":0,"killers":[],"starts":0,"outcomes":{"ok":1},"boots":{"alarm":{"null":0,"overdue":0,"ahead":0},"other":{"null":0,"overdue":0,"ahead":1}},"good":50,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":0,"far":0,"wrong":0},"worst":0,"kills":0,"tries":[0]}
+[2026-12-23T14:02:55.201Z] timed: {"shard":"timed","quietMs":60838,"overMs":24796,"killers":[],"starts":0,"outcomes":{"ok":26},"boots":{"alarm":{"null":0,"overdue":0,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"good":100,"notSucceeded":0,"open":0,"woken":0,"goodWrong":[],"due":{"rows":0,"far":0,"wrong":0},"worst":0,"kills":0,"tries":[0,250,500,750,1000,1250,1500,1750,2000,2250,2500,2750,3000,3250,3500,3750,4000,4250,4500,4750,5000,5250,5500,5750,6000,6250,6500,6750,7000,7250,7500,7750,8000,8250,8500,8750,9000,9250,9500,9750,10000,10250,10500,10750,11000,11250,11500,11750,12000,12250,12500,12750,13000,13250,13500,13750,14000,14250,14500,14750,15000,15250,15500,15750,16000,16250,16500,16750,17000,17250,17500,17750,18000,18250,18500,18750,19000,19250,19500,19750,20000,20250,20500,20750,21000,21250,21500,21750,22000,22250,22500,22750,23000,23250,23500,23750,24000,24250,24500,24750]}
+[2026-12-23T14:03:58.973Z] rows, as Cloudflare counts them (they lag by minutes): {"exceededCpuErrors":73,"exceededMemoryErrors":0,"rowsRead":118957,"rowsWritten":10262}
+[2026-12-23T14:03:58.979Z] PASS 1, CPU: every killer fails with JobKilled after 5 counted attempts, started at most 7 times (eight: 42, acted: 8) [{"shard":"cpu-0","starts":5,"outcomes":{"ok":12,"exceededCpu":5}},{"shard":"cpu-1","starts":7,"outcomes":{"exceededCpu":7,"ok":10}},{"shard":"cpu-2","starts":7,"outcomes":{"exceededCpu":7,"ok":11}},{"shard":"cpu-3","starts":7,"outcomes":{"exceededCpu":7,"ok":13}},{"shard":"eight","starts":42,"outcomes":{"exceededCpu":42,"ok":74}},{"shard":"acted","starts":7,"outcomes":{"exceededCpu":7,"ok":13}}]
+[2026-12-23T14:03:58.979Z] NOT SHOWN 1, memory: the same, and the memory limit ended at least one of these turns [{"shard":"mem-0","starts":7,"outcomes":{"exception":7,"ok":12}},{"shard":"mem-1","starts":7,"outcomes":{"exception":7,"ok":13}},{"shard":"mem-2","starts":7,"outcomes":{"exception":7,"ok":12}},{"shard":"mem-3","starts":7,"outcomes":{"exception":7,"ok":13}}]
+[2026-12-23T14:03:58.979Z] PASS 1, action: an action that kills before its first I/O fails with JobKilled after its 2 counted attempts, started at most 3 times [{"shard":"act","starts":3,"outcomes":{"exceededCpu":3,"ok":3}}]
+[2026-12-23T14:03:58.979Z] PASS 2, CPU: every other job ran once with no attempt charged, and every due row was delivered once [{"shard":"cpu-0","wrong":[],"due":{"rows":5,"far":1,"wrong":0}},{"shard":"cpu-1","wrong":[],"due":{"rows":5,"far":1,"wrong":0}},{"shard":"cpu-2","wrong":[],"due":{"rows":5,"far":0,"wrong":0}},{"shard":"cpu-3","wrong":[],"due":{"rows":5,"far":0,"wrong":0}},{"shard":"eight","wrong":[],"due":{"rows":0,"far":0,"wrong":0}},{"shard":"acted","wrong":[],"due":{"rows":0,"far":0,"wrong":0}}]
+[2026-12-23T14:03:58.979Z] NOT SHOWN 2, memory: the same [{"shard":"mem-0","wrong":[],"due":{"rows":5,"far":1,"wrong":0}},{"shard":"mem-1","wrong":[],"due":{"rows":5,"far":1,"wrong":0}},{"shard":"mem-2","wrong":[],"due":{"rows":5,"far":0,"wrong":0}},{"shard":"mem-3","wrong":[],"due":{"rows":5,"far":0,"wrong":0}}]
+[2026-12-23T14:03:58.979Z] PASS 2, action: the same [{"shard":"act","wrong":[],"due":{"rows":0,"far":0,"wrong":0}}]
+[2026-12-23T14:03:58.979Z] PASS 3: each shard ended by itself, with no request [{"shard":"cpu-0","overMs":141848,"open":0,"woken":0,"kills":5,"worst":1},{"shard":"cpu-1","overMs":64831,"open":0,"woken":0,"kills":7,"worst":2},{"shard":"cpu-2","overMs":117829,"open":0,"woken":0,"kills":7,"worst":2},{"shard":"cpu-3","overMs":219374,"open":0,"woken":0,"kills":7,"worst":2},{"shard":"eight","overMs":299202,"open":0,"woken":0,"kills":42,"worst":2},{"shard":"acted","overMs":203935,"open":0,"woken":0,"kills":6,"worst":1},{"shard":"mem-0","overMs":148456,"open":0,"woken":0,"kills":7,"worst":2},{"shard":"mem-1","overMs":208914,"open":0,"woken":0,"kills":7,"worst":2},{"shard":"mem-2","overMs":162268,"open":0,"woken":0,"kills":7,"worst":2},{"shard":"mem-3","overMs":207749,"open":0,"woken":0,"kills":7,"worst":2},{"shard":"act","overMs":608553,"open":0,"woken":0,"kills":0,"worst":0},{"shard":"together","overMs":0,"open":0,"woken":0,"kills":0,"worst":0},{"shard":"timed","overMs":24796,"open":0,"woken":0,"kills":0,"worst":0}]
+[2026-12-23T14:03:58.979Z] PASS 6: an action that ended before a killer in the same turn started once [{"shard":"acted","quick":{"state":"success","attempts":1,"starts":1}}]
+[2026-12-23T14:03:58.979Z] NOT SHOWN 4: 50 jobs that are over the limit only together: all succeed {"notSucceeded":0,"kills":0,"charged":[]}
+[2026-12-23T14:03:58.979Z] reported: what each boot read from getAlarm(): {"cpu-0":{"alarm":{"null":0,"overdue":8,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"cpu-1":{"alarm":{"null":0,"overdue":7,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"cpu-2":{"alarm":{"null":0,"overdue":8,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"cpu-3":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"mem-0":{"alarm":{"null":0,"overdue":9,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"mem-1":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"mem-2":{"alarm":{"null":0,"overdue":9,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"mem-3":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"acted":{"alarm":{"null":0,"overdue":10,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"act":{"alarm":{"null":0,"overdue":4,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"eight":{"alarm":{"null":0,"overdue":42,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}},"together":{"alarm":{"null":0,"overdue":0,"ahead":0},"other":{"null":0,"overdue":0,"ahead":1}},"timed":{"alarm":{"null":0,"overdue":0,"ahead":0},"other":{"null":0,"overdue":0,"ahead":0}}}
+[2026-12-23T14:03:58.980Z] 5, reported: a marker's sync() inside an alarm (ms): {"samples":100,"p50":23,"p95":24,"max":27}
+[2026-12-23T14:03:58.980Z] rules: 6 passed, 0 failed, 3 not shown; 0 invalid conditions
+[2026-12-23T14:04:08.779Z] teardown: before {"workers":["ember-bench-505-238ba1-jobs-run"],"queues":[],"buckets":[],"d1":["ember-bench-505-238ba1-registry"],"namespaces":["ember-bench-505-238ba1-jobs-run/System","ember-bench-505-238ba1-jobs-run/Shard"]}
+[2026-12-23T14:04:27.331Z]   destroy:   deleted worker ember-bench-505-238ba1-jobs-run
+[2026-12-23T14:04:27.332Z]   destroy:   deleted registry catalog of bench-505-238ba1-jobs/run (1 shard row)
+[2026-12-23T14:04:41.288Z] teardown verified by listing: no ember-bench-505-238ba1-* resource is left {"workers":[],"queues":[],"buckets":[],"d1":[],"namespaces":[]}
