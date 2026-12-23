@@ -18,24 +18,22 @@ const SLOTS = 10;
 const SLOT_MS = 100;
 
 /**
- * A bucket's admission control (V16): counts the calls it admitted over the last second (ten 100 ms slots) and sheds
- * a class whose limit that count reached, answering a retry delay of 1–2 s (jitter). Only admitted calls count: a shed
- * answer does no work, so a storm of shed re-registrations never pushes first registrations past the ceiling. In
- * memory: an eviction forgets the window, which only admits more for a second.
+ * Counts the calls it admitted over the last second (ten 100 ms slots) and sheds the ones that find `limit` reached,
+ * answering a retry delay of 1–2 s (jitter). Only admitted calls count: a shed answer does no work. In memory: an
+ * eviction forgets the window, which only admits more for a second.
  */
-export class Admission {
+export class RateWindow {
   private readonly slots = new Array<number>(SLOTS).fill(0);
   private slot = -Infinity;
 
   /** null: admitted (and counted); otherwise the retry delay (ms) to answer the shed caller. */
-  admit(cls: AdmitClass, now: number, random: number): number | null {
+  admit(limit: number, now: number, random: number): number | null {
     const cur = Math.floor(now / SLOT_MS);
     // A clock that went backwards (another isolate's, a test's) restarts the window: counting into slots the current
     // window no longer covers would keep a stale second's count, shedding for as long as the clock lags (Mira, #367).
     if (cur < this.slot || cur - this.slot >= SLOTS) this.slots.fill(0);
     else for (let s = this.slot + 1; s <= cur; s++) this.slots[s % SLOTS] = 0;
     this.slot = cur;
-    const limit = cls === "read" || cls === "fence" ? Infinity : ADMISSION_LIMITS[cls];
     if (this.rate() >= limit) return 1000 + Math.floor(random * 1000);
     this.slots[cur % SLOTS]!++;
     return null;
@@ -44,6 +42,22 @@ export class Admission {
   /** Calls admitted over the last second. */
   rate(): number {
     return this.slots.reduce((a, b) => a + b, 0);
+  }
+}
+
+/**
+ * A bucket's admission control (V16): one window for all its calls, and a limit per class, so a storm of shed
+ * re-registrations never pushes first registrations past the ceiling.
+ */
+export class Admission {
+  private readonly window = new RateWindow();
+
+  admit(cls: AdmitClass, now: number, random: number): number | null {
+    return this.window.admit(cls === "read" || cls === "fence" ? Infinity : ADMISSION_LIMITS[cls], now, random);
+  }
+
+  rate(): number {
+    return this.window.rate();
   }
 }
 

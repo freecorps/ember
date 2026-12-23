@@ -127,7 +127,8 @@ import { LegacyCatalog, type CopyAnswer, type CopyArgs, type LegacyStatus, type 
 import { RegistrationGate, type GateOutcome } from "./directory-gate.ts";
 import { REPORT_RETRY_MS, REPORT_SPREAD_MS, ShardReports } from "./directory-report.ts";
 import { LEGACY_SPREAD_MS, reregAfterFailure, reregAfterShed } from "./directory-recovery.ts";
-import { directoryRoleAtBoot, dirRoleName, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
+import { IndexBucket, indexBucketState, type GidxLookupArgs, type GidxManageArgs, type GidxReceiveArgs } from "./index-bucket.ts";
+import { directoryRoleAtBoot, dirRoleName, dirRoleText, dirGenOf, dirLayoutOf, dirNow, dirRandom, DIR_TEST_FLAG, dirTest, type DirBucketStatus, isBucketNumber, openDirectory, refuse, sameRole, DirBucket, DirRoot, type DirAnswer, type DirImportArgs, type DirOccupied, type DirOccupyArgs, type DirPageArgs, type DirRefusal, type DirRegisterArgs, type DirRegistered, type DirReportArgs, type DirReportAnswer, type DirReportData, type SentinelSink, type DirRole, type ForwardAck, type DirRootStatus, type DirShardRow, type DirOccupancyAnswer, type DirLossesArgs, type RootRegistry, type DirState, type DirSum, type LegacyDirectoryPage } from "./directory.ts";
 import { bucketOf, DIR_PROTOCOL, dirNeed, dueLeaseOf, dirWindowS, isDirBuckets, isDirIncarnation, negotiateDirProtocol, outsideAction, stableHash, type DirLayoutRecord, type UnavailableData } from "@freecorps/ember-server";
 import { browse, BROWSABLE_INTERNAL, type BrowseResult } from "./admin.ts";
 import {
@@ -1178,7 +1179,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * engine then); `dirDeferred`: no `ctx.id.name` and empty storage, so the first call says which role this is.
    * `notApp` is either, read on every entry point (`static` block below).
    */
-  private dir: DirBucket | DirRoot | null = null;
+  private dir: DirBucket | DirRoot | IndexBucket | null = null;
   private dirDeferred = false;
   /** This boot's re-assertion (a bucket only; tests await it through `runInDurableObject`). */
   reasserting: Promise<void> | null = null;
@@ -1348,7 +1349,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     const stored = allStoredMeta(this.ctx.storage.sql, this.driver);
     // The shard catalog's directory roles (catalog §2.1), before anything else: a bucket or the root never runs the app
     // boot (no runtime DDL, bookmark, migration or engine, I9).
-    const dir = directoryRoleAtBoot(stored, this.ctx.id.name);
+    const dir = await this.indexBucketFirst(directoryRoleAtBoot(stored, this.ctx.id.name));
     if (dir !== null) {
       this.notApp = true;
       if (dir === "deferred") this.dirDeferred = true;
@@ -1362,10 +1363,30 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
   }
 
   /**
+   * An index bucket is emptied before it takes its role when its data cannot be trusted, or when an older runtime, which
+   * does not know the name, booted the empty object as an app shard (docs/design/routing.md §3.2). Its shards send it all
+   * again. One that holds an app shard's data is left alone: null, and it refuses every directory call.
+   */
+  private async indexBucketFirst(dir: ReturnType<typeof directoryRoleAtBoot>): Promise<ReturnType<typeof directoryRoleAtBoot>> {
+    if (dir === null || dir === "deferred" || dir.role.kind !== "gidx") return dir;
+    const state = indexBucketState(this.driver, dir.persisted);
+    if (state === "ok") return dir;
+    if (state === "app") {
+      console.error(`ember: ${dirRoleName(dir.role)} holds the data of an app shard: it is left as it is, and refuses every call of a global index`);
+      return null;
+    }
+    console.error(`ember: ${dirRoleText(dir.role)} starts empty, and its shards send its entries again: ${state === "halfway" ? "a transaction of it was saved halfway" : "it had tables and no role, as a runtime without global indexes leaves it"}`);
+    await this.ctx.storage.deleteAll();
+    this.writeAlarm(null);
+    return { ...dir, persisted: false };
+  }
+
+  /**
    * A bucket's boot (slice 6a′, DD1): the generation its secret carries starts or restarts the availability watch, and
    * a running watch keeps its alarm. Nothing on a root, nor before a bump.
    */
   private async bucketBooted(): Promise<void> {
+    if (this.dir instanceof IndexBucket) await this.armDirAlarm(this.dir.nextAt());
     if (!(this.dir instanceof DirBucket)) return;
     const bucket = this.dir;
     if (DIR_TEST_FLAG && dirTest.bucketBoots) {
@@ -1410,7 +1431,8 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * re-assertion), and the root reads the secret, the registry, `global:main` (its refinement only, off every
    * first-write path) and the buckets through `host` (catalog §4.5).
    */
-  private openDir(role: DirRole, persisted: boolean): DirBucket | DirRoot {
+  private openDir(role: DirRole, persisted: boolean): DirBucket | DirRoot | IndexBucket {
+    if (role.kind === "gidx") return new IndexBucket(this.ctx.storage, role, persisted);
     const raw = this.env as unknown as Record<string, unknown>;
     const str = (v: unknown) => (typeof v === "string" && v ? v : "unknown");
     return openDirectory(this.ctx.storage, role, persisted, (a) => (rootStub(this.env) as unknown as Shard).dirOccupy(a), {
@@ -3289,9 +3311,10 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * a bucket RPC never runs on the root or an app shard, and the reverse.
    */
   private dirFor(want: { kind: "bucket"; b: number }): DirBucket | DirRefusal;
+  private dirFor(want: { kind: "gidx"; b: number }): IndexBucket | DirRefusal;
   private dirFor(want: { kind: "root" }): DirRoot | DirRefusal;
-  private dirFor(want: DirRole): DirBucket | DirRoot | DirRefusal {
-    if (want.kind === "bucket" && !isBucketNumber(want.b)) return refuse("DirectoryRole", "bucket", `not a bucket: ${String(want.b)}`);
+  private dirFor(want: DirRole): DirBucket | DirRoot | IndexBucket | DirRefusal {
+    if (want.kind !== "root" && !isBucketNumber(want.b)) return refuse("DirectoryRole", "bucket", `not a bucket: ${String(want.b)}`);
     if (this.dirDeferred && !this.appBooting && isDirectoryId(this.env, this.ctx.id, want)) {
       this.dirDeferred = false;
       this.dir = this.openDir(want, false);
@@ -3299,8 +3322,26 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     }
     const d = this.dir;
     if (!d) return refuse("DirectoryRole", "app", "a directory call reached an app shard");
-    if (!sameRole(d.role, want)) return refuse("DirectoryRole", "role", `a ${want.kind} call reached ${d.role.kind === "root" ? "the directory root" : `bucket ${d.role.b}`}`);
+    if (!sameRole(d.role, want)) return refuse("DirectoryRole", "role", `a ${want.kind} call reached ${dirRoleText(d.role)}`);
     return d;
+  }
+
+  /** Index bucket RPC (docs/design/routing.md §3.3): what a shard has for it, of every index. */
+  async gidxReceive(a: GidxReceiveArgs): Promise<ReturnType<IndexBucket["receive"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.receive(a) : d;
+  }
+
+  /** Index bucket RPC (docs/design/routing.md §3.5): the shards that claim a key. */
+  async gidxLookup(a: GidxLookupArgs): Promise<ReturnType<IndexBucket["lookup"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.lookup(a) : d;
+  }
+
+  /** Index bucket RPC (docs/design/routing.md §3.7, §3.8): builds, removals and `forget`. */
+  async gidxManage(a: GidxManageArgs): Promise<ReturnType<IndexBucket["manage"]>> {
+    const d = this.dirFor({ kind: "gidx", b: a.b });
+    return d instanceof IndexBucket ? d.manage(a) : d;
   }
 
   /** Bucket RPC `dirRegister` (catalog §5): registers `shard` (its group occupied in the root first, §4.5). */
@@ -3648,6 +3689,16 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
     if (next !== null) await this.ctx.storage.setAlarm(alarmTime(next));
   }
 
+  /** Never throws: the platform drops an alarm that failed often enough. */
+  private async indexBucketAlarm(bucket: IndexBucket): Promise<void> {
+    try {
+      bucket.work();
+    } catch (e) {
+      console.error(`ember: ${dirRoleText(bucket.role)} could not delete void entries`, e);
+      this.writeAlarm(Date.now() + 60_000);
+    }
+  }
+
   /** The app side of `notApp`: whether to run the entry point (false: an alarm on a directory object). */
   private async enterApp(name: string): Promise<boolean> {
     if (this.dir) {
@@ -3657,6 +3708,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const t0 = performance.now();
         try {
           if (this.dir instanceof DirRoot) await this.rootAlarm(this.dir);
+          else if (this.dir instanceof IndexBucket) await this.indexBucketAlarm(this.dir);
           else await this.bucketAlarm(this.dir);
         } catch (e) {
           // An alarm that throws is an error point, as a directory RPC's is (review A n3).
@@ -3666,7 +3718,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         if (metricsEnabled(this.env)) this.recordDirectory("alarm", t0, null);
         return false;
       }
-      throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached the shard catalog's ${this.dir.role.kind === "root" ? "directory root" : `bucket ${this.dir.role.b}`}`);
+      throw new EmberError<string>("DirectoryRole", `ember: an app request (${name}) reached ${this.dir.title}`);
     }
     this.appBooting ??= this.ctx.blockConcurrencyWhile(async () => {
       this.dirDeferred = false;
@@ -9482,6 +9534,9 @@ export const SHARD_ENTRY_POINTS = [
   "dirLosses",
   "restorePrepared",
   "dirCheckOccupancy",
+  "gidxReceive",
+  "gidxLookup",
+  "gidxManage",
   "dirRootEvidence",
   "registerShard",
   "dirStart",
@@ -9586,7 +9641,7 @@ const isCapError = (e: unknown): boolean => e instanceof EmberError && (e.code =
 /** `ember replicas migrate`'s pause refused the commit (`refuseIfPaused`): nothing ran, a job waits uncharged (A-M1). */
 const isPauseError = (e: unknown): e is EmberError => e instanceof EmberError && e.code === "Unavailable" && (e.data as UnavailableData | undefined)?.reason === "maintenance";
 /** The shard catalog's directory RPCs (#218): served only by a bucket or the root, refused by an app shard. */
-export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirReport", "dirReportFence", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
+export const DIR_ENTRY_POINTS = ["dirRegister", "dirImport", "dirReport", "dirReportFence", "dirPage", "dirGet", "dirKinds", "dirBucketStatus", "dirSum", "dirWipe", "dirOccupy", "dirOccupancy", "adopt", "dirOpen", "dirAbort", "dirRootStatus", "dirStartCheck", "dirLosses", "restorePrepared", "dirCheckOccupancy", "gidxReceive", "gidxLookup", "gidxManage"] as const satisfies readonly (typeof SHARD_ENTRY_POINTS)[number][];
 // Catalog §2.1: app entry points refuse on a directory object and run a deferred boot first (before the scopes wrap them).
 Shard.guardAppEntryPoints(SHARD_ENTRY_POINTS.filter((n) => !(DIR_ENTRY_POINTS as readonly string[]).includes(n)));
 Shard.recordDirectoryEntryPoints(DIR_ENTRY_POINTS);
