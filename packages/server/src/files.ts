@@ -332,6 +332,116 @@ export function collectFiles(shape: Shape, value: unknown, out: string[] = [], i
   return out;
 }
 
+const flatMembers = (s: Shape): Shape[] => (s.kind === "union" ? s.members.flatMap(flatMembers) : [s]);
+
+/**
+ * Where `collectFiles` would read text of a `text` value as a file reference if the value were read as `text | files`:
+ * the path of a position where `files` has a `v.file()` and `text` has text it does not count itself (`v.string()`,
+ * `v.id()`, `v.any()`, a literal shaped like a storage id). `""` is the value itself; undefined: nowhere. It follows
+ * `collectFiles`: a record's value is read at every key of an object, and the other way round.
+ */
+export function textReadAsFile(text: Shape, files: Shape): string | undefined {
+  if (!shapeHasFiles(files)) return undefined;
+  const ts = flatMembers(text);
+  const fs = flatMembers(files);
+  // `any` beside a `v.file()` counts the value itself already; what it holds deeper, never.
+  const counted = ts.some((s) => s.kind === "file");
+  if (ts.some((s) => s.kind === "any") && !(counted && fs.every((s) => s.kind === "file" || !shapeHasFiles(s)))) return "";
+  if (fs.some((s) => s.kind === "file") && !counted) {
+    if (ts.some((s) => s.kind === "string" || s.kind === "id" || (s.kind === "literal" && isStorageId(s.value)))) return "";
+  }
+  const deeper = (a: Shape[], b: Shape[], at: string): string | undefined => {
+    if (!a.length || !b.length) return undefined;
+    const sub = textReadAsFile({ kind: "union", members: a }, { kind: "union", members: b });
+    return sub === undefined ? undefined : `${at}${sub}`;
+  };
+  const items = (l: Shape[]) => l.flatMap((s) => (s.kind === "array" ? [s.item] : []));
+  const values = (l: Shape[]) => l.flatMap((s) => (s.kind === "record" ? [s.value] : []));
+  const at = (l: Shape[], k: string) => [...values(l), ...l.flatMap((s) => (s.kind === "object" && Object.hasOwn(s.fields, k) ? [s.fields[k]!.shape] : []))];
+  const keys = new Set([...ts, ...fs].flatMap((s) => (s.kind === "object" ? Object.keys(s.fields) : [])));
+  let found = deeper(items(ts), items(fs), "[]");
+  for (const k of keys) found ??= deeper(at(ts, k), at(fs, k), `.${k}`);
+  return found ?? deeper(values(ts), values(fs), ".*");
+}
+
+/**
+ * The file positions `collectFiles` reads in a value, as a shape without everything that never counts. `loose`: under
+ * a union, where only text shaped like a storage id counts.
+ */
+type FileReads =
+  | { kind: "file"; loose: boolean }
+  | { kind: "object"; fields: ReadonlyMap<string, FileReads> }
+  | { kind: "array" | "record"; of: FileReads }
+  | { kind: "union"; members: readonly FileReads[] };
+
+/** What `shape` reads in a value of one of the `held` types (their positions that hold no text are left out). */
+function fileReads(shape: Shape, held: readonly Shape[], loose = false): FileReads | undefined {
+  if (!held.length || !shapeHasFiles(shape)) return undefined;
+  const any = held.filter((s) => s.kind === "any");
+  const values = held.flatMap((s) => (s.kind === "record" ? flatMembers(s.value) : []));
+  switch (shape.kind) {
+    case "file":
+      return held.some((s) => s.kind === "string" || s.kind === "id" || s.kind === "file" || s.kind === "any" || (s.kind === "literal" && isStorageId(s.value))) ? { kind: "file", loose } : undefined;
+    case "array": {
+      const of = fileReads(shape.item, [...any, ...held.flatMap((s) => (s.kind === "array" ? flatMembers(s.item) : []))], loose);
+      return of && { kind: "array", of };
+    }
+    case "record": {
+      // Every value of an object too: over its fields together, as `collectFiles` reads whatever key is there.
+      const of = fileReads(shape.value, [...any, ...values, ...held.flatMap((s) => (s.kind === "object" ? Object.values(s.fields).flatMap((f) => flatMembers(f.shape)) : []))], loose);
+      return of && { kind: "record", of };
+    }
+    case "object": {
+      const fields = new Map<string, FileReads>();
+      for (const [k, f] of Object.entries(shape.fields)) {
+        const at = fileReads(f.shape, [...any, ...values, ...held.flatMap((s) => (s.kind === "object" && Object.hasOwn(s.fields, k) ? flatMembers(s.fields[k]!.shape) : []))], loose);
+        if (at) fields.set(k, at);
+      }
+      return fields.size ? { kind: "object", fields } : undefined;
+    }
+    case "union": {
+      // A union counts the most any member does, so a member that reads no more than another one adds nothing.
+      const members: FileReads[] = [];
+      for (const m of flatMembers(shape)) {
+        const r = fileReads(m, held, true);
+        if (!r || members.some((x) => readsWithin(r, x))) continue;
+        members.splice(0, members.length, ...members.filter((x) => !readsWithin(x, r)), r);
+      }
+      return members.length > 1 ? { kind: "union", members } : members[0];
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** Whether `a` counts no reference of a value that `b` does not count as often. */
+function readsWithin(a: FileReads, b: FileReads): boolean {
+  if (a.kind === "union") return a.members.every((m) => readsWithin(m, b));
+  if (b.kind === "union") return b.members.some((m) => readsWithin(a, m));
+  if (a.kind === "file") return b.kind === "file" && (a.loose || !b.loose);
+  if (a.kind === "object") return b.kind === "object" && [...a.fields].every(([k, x]) => b.fields.has(k) && readsWithin(x, b.fields.get(k)!));
+  return a.kind === b.kind && readsWithin(a.of, (b as typeof a).of);
+}
+
+/**
+ * Whether some value stored as `from` may hold other file references when it is read as `to` (`collectFiles`): the
+ * types' file positions are compared, for each member of `from`, where a value of that member can hold text. False is
+ * exact: every value counts the same. True may be a false alarm (the caller then compares the documents themselves).
+ */
+export function fileRefsMayDiffer(from: Shape, to: Shape): boolean {
+  return flatMembers(from).some((held) => {
+    const [a, b] = [fileReads(from, [held]), fileReads(to, [held])];
+    if (!a || !b) return a !== b;
+    // Text a plain `v.file()` counted is the id of a stored file, which a union counts too: `to` may be looser.
+    return !(readsWithin(b, a) && readsWithin(loosened(a), loosened(b)));
+  });
+}
+const loosened = (r: FileReads): FileReads => {
+  if (r.kind === "file") return { kind: "file", loose: true };
+  if (r.kind === "object") return { kind: "object", fields: new Map([...r.fields].map(([k, x]) => [k, loosened(x)])) };
+  return r.kind === "union" ? { kind: "union", members: r.members.map(loosened) } : { kind: r.kind, of: loosened(r.of) };
+};
+
 // ------------------------------------------------------------------------------------------------ store
 
 type Exec = (sql: string, ...params: SqlValue[]) => SqlRow[];

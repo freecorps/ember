@@ -280,6 +280,15 @@ export function returned(fn: FnNode): ts.Expression[] {
   return out;
 }
 
+/** An object literal's text with a comma after its last property: after the property itself, not after a comment that follows it. */
+function withLastComma(text: string): string {
+  const st = ts.createSourceFile("options.ts", `(${text})`, ts.ScriptTarget.Latest).statements[0];
+  const o = st && ts.isExpressionStatement(st) ? skipOuter(st.expression) : undefined;
+  if (!o || !ts.isObjectLiteralExpression(o) || !o.properties.length || o.properties.hasTrailingComma) return text;
+  const end = o.properties[o.properties.length - 1]!.end - 1;
+  return `${text.slice(0, end)},${text.slice(end)}`;
+}
+
 export class AuthConfigWriter {
   private readonly a: Analysis;
   private readonly sf: ts.SourceFile;
@@ -1035,8 +1044,7 @@ export class AuthConfigWriter {
     const settings = [...(organization ? [`replicate: { ${this.replicate(indexes)} }`] : []), ...this.ember];
     const note = organization ? "  // Better Auth's organization tables, copied read-only into each organization's shard (`auth:member`, …).\n" : "";
     const extra = settings.length ? `${note}  ember: { ${settings.join(", ")} },\n` : "";
-    const inner = body.slice(1, -1).trimEnd();
-    body = `{${inner}${inner.trim() && !/,$|\*\/$/.test(inner) ? "," : ""}\n${extra}}`;
+    body = `${withLastComma(body).slice(0, -1).trimEnd()}\n${extra}}`;
     if (!factory) out.push(`export default defineAuth(${body});`);
     else {
       const env = [...decls, body].some((t) => /(^|[^.\w$])env(?![\w$:])/.test(t)) ? "authEnv" : "env";

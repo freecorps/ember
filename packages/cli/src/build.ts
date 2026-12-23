@@ -400,6 +400,8 @@ export interface LoadedProject {
   inputs?: string[];
   /** The options `todo()` marks as missing in ember/auth.config.ts; the function form adds its own when it is called. */
   authTodos?: AuthTodo[];
+  /** The names given to `defineTxnState` as the app was evaluated, one for each call. */
+  txnStates?: string[];
 }
 
 type EvalExports = { schema: unknown; crons: unknown[]; authConfig: unknown; app: unknown; http: unknown; triggers: unknown; importConfig: unknown; modules: LoadedProject["modules"] };
@@ -443,6 +445,7 @@ export async function loadProjectCode(project: Project, files = discover(project
   };
   const defines = { cjs: { "import.meta": "__ember_import_meta", __EMBER_AUTH_TODO__: "__ember_auth_todo" }, esm: { __EMBER_AUTH_TODO__: "__ember_auth_todo" } };
   let authTodos: AuthTodo[] = [];
+  let txnStates: string[] = [];
   let cjs: string | null = null;
   let inputs: string[] = [];
   try {
@@ -477,7 +480,12 @@ export async function loadProjectCode(project: Project, files = discover(project
   const file = join(outDir, "ember-eval.cjs");
   let evaluated: { format: "cjs" | "esm"; code: string; file: string } = { format: "cjs", code: cjs ?? "", file };
   try {
-    if (cjs !== null) mod = evaluateCjs(cjs, file, authTodoRecorder(authTodos));
+    if (cjs !== null) {
+      const code = cjs;
+      const r = definedTxnStates(() => evaluateCjs(code, file, authTodoRecorder(authTodos)));
+      txnStates = r.names;
+      mod = r.value;
+    }
     else {
       const esm = await esbuild.build({ ...options, format: "esm", define: defines.esm });
       inputs = bundledInputs(esm.metafile);
@@ -514,8 +522,24 @@ export async function loadProjectCode(project: Project, files = discover(project
   } finally {
     done();
   }
-  return { files, schema: mod.schema, crons: cronList(mod.crons), authConfig: evaluatedAuth(mod.authConfig, authTodos), authTodos, app: mod.app, http: mod.http, triggers: mod.triggers, importConfig: mod.importConfig, modules: mod.modules, inputs };
+  return { files, schema: mod.schema, crons: cronList(mod.crons), authConfig: evaluatedAuth(mod.authConfig, authTodos), authTodos, txnStates, app: mod.app, http: mod.http, triggers: mod.triggers, importConfig: mod.importConfig, modules: mod.modules, inputs };
 }
+
+/**
+ * The names given to `defineTxnState` while `run` evaluates the app, exported slots or not (server txn.ts). (Only of the CommonJS
+ * evaluation, which is synchronous: one with top-level await could overlap another's.)
+ */
+function definedTxnStates<T>(run: () => T): { value: T; names: string[] } {
+  const slot = globalThis as unknown as Record<symbol, string[] | undefined>;
+  const names: string[] = [];
+  slot[DEFINED_TXN_STATES] = names;
+  try {
+    return { value: run(), names };
+  } finally {
+    delete slot[DEFINED_TXN_STATES];
+  }
+}
+const DEFINED_TXN_STATES = Symbol.for("ember.txnState.defined");
 
 let evaluating = 0;
 let outer: { env: EnvSource; frames: number } | undefined;
