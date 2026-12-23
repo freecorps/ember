@@ -111,6 +111,17 @@ export const REPLICATED_MODEL_PATHS = [
 ];
 
 /**
+ * The global indexes' model check (#248, docs/design/routing.md §4; `bun run --cwd packages/runtime test:model:gidx`):
+ * the model, the checker it shares with the catalog's, and the file whose protocol it describes.
+ */
+export const GIDX_MODEL_PATHS = [
+  /^packages\/runtime\/test\/gidx-model\//,
+  /^packages\/runtime\/test\/directory-model\/checker\.ts$/,
+  /^packages\/runtime\/package\.json$/,
+  /^packages\/server\/src\/gidx\.ts$/,
+];
+
+/**
  * The auth refresh model check (#217 b2, docs/design/auth-refresh.md §8; `bun run --cwd packages/auth test:model`)
  * runs on its own paths (the model, its config, and the Worker-side refresh protocol files it describes).
  */
@@ -269,6 +280,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_runtime: true,
     test_directory_model: true,
     test_replicated_model: true,
+    test_gidx_model: true,
     test_convex_corpus: true,
     test_cli: true,
     test_auth: true,
@@ -298,6 +310,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_runtime: false,
       test_directory_model: false,
       test_replicated_model: false,
+      test_gidx_model: false,
       test_convex_corpus: false,
       test_cli: false,
       test_auth: false,
@@ -341,6 +354,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
       test_runtime: false,
       test_directory_model: false,
       test_replicated_model: false,
+      test_gidx_model: false,
       test_convex_corpus: false,
       test_cli: false,
       test_auth: false,
@@ -398,6 +412,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
   const browserAffected = BROWSER_PACKAGES.filter(has);
   const model = normalized.some((f) => MODEL_PATHS.some((re) => re.test(f)));
   const replicatedModel = normalized.some((f) => REPLICATED_MODEL_PATHS.some((re) => re.test(f)));
+  const gidxModel = normalized.some((f) => GIDX_MODEL_PATHS.some((re) => re.test(f)));
   const convexCorpus = normalized.some((f) => CONVEX_CORPUS_PATHS.some((re) => re.test(f)));
   const authModel = normalized.some((f) => [AUTH_REFRESH_MODEL_PATHS, AUTH_MOVE_MODEL_PATHS, AUTH_LINEAGE_MODEL_PATHS].some((paths) => paths.some((re) => re.test(f))));
   const authDirectoryModel = normalized.some((f) => AUTH_DIRECTORY_MODEL_PATHS.some((re) => re.test(f)));
@@ -414,6 +429,7 @@ export function detectChanges(files, packages = readWorkspaces()) {
     test_runtime: has("@freecorps/ember-runtime"),
     test_directory_model: model,
     test_replicated_model: replicatedModel,
+    test_gidx_model: gidxModel,
     test_convex_corpus: convexCorpus,
     test_cli: has("@freecorps/ember-cli"),
     test_auth: has("@freecorps/ember-auth"),
@@ -475,6 +491,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     test_runtime: String(result.test_runtime),
     test_directory_model: String(result.test_directory_model),
     test_replicated_model: String(result.test_replicated_model),
+    test_gidx_model: String(result.test_gidx_model),
     test_convex_corpus: String(result.test_convex_corpus),
     test_cli: String(result.test_cli),
     test_auth: String(result.test_auth),
