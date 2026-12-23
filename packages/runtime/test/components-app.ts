@@ -70,6 +70,8 @@ const tallyLib = {
         },
       }),
       /** An action in the component scope: its runMutation resolves inside the component. */
+      /** A routable token of this component's own (#248): the app's `verify` refuses it. */
+      mint: c.mutation({ args: {}, handler: (ctx) => ctx.tokens.mint({ purpose: "invite", ttlMs: 60_000 }) }),
       bumpTwice: c.action({
         args: { key: v.string() },
         handler: async (ctx, { key }) => {
@@ -359,7 +361,37 @@ export const componentFunctions = {
 
 const routeErrors = defineErrors({ NoChannel: { data: v.object({ channel: v.string() }), status: 404, message: "No such channel" } });
 
+/** Module "tokens" (tokens.test.ts): routable tokens (#248) minted here and in the tally component, and read by `/t/accept`. */
+const TOKEN = { purpose: "invite", ttlMs: 60_000 };
+export const tokenFunctions = {
+  mint: mutationGeneric({ args: {}, handler: (ctx) => ctx.tokens.mint(TOKEN) }),
+  mintInTally: mutationGeneric({ args: {}, handler: (ctx: any) => ctx.runMutation(components.tally.lib.mint, {}) }),
+  mintInAction: actionGeneric({ args: {}, handler: async (ctx) => ctx.tokens.mint(TOKEN) }),
+  mintDeeper: actionGeneric({
+    args: {},
+    handler: async (ctx) => {
+      try {
+        return await ctx.runAction("tokens:mintInAction" as any, {});
+      } catch (e) {
+        return { refused: (e as { code?: string }).code };
+      }
+    },
+  }),
+};
+
 export const http = httpRouter()
+  .route({
+    path: "/t/accept",
+    method: "POST",
+    handler: httpActionGeneric(async (ctx, request) => {
+      const r = await ctx.tokens.verify(await request.text(), { purpose: "invite", kind: "tok" });
+      if (!r.ok) return Response.json(r, { status: r.reason === "expired" ? 410 : 404 });
+      await ctx.onShard(r.shard).runMutation("messages:send" as any, { channel: "t", body: r.hash });
+      return Response.json(r);
+    }),
+  })
+  .route({ path: "/t/mint", method: "POST", handler: httpActionGeneric(async (ctx) => Response.json(ctx.tokens.mint(TOKEN))) })
+  .route({ path: "/t/mint-nested", method: "POST", handler: httpActionGeneric(async (ctx) => Response.json(await ctx.runAction("tokens:mintDeeper" as any, {}))) })
   // At the tally install's mounted embed path (dashboards.test.ts): the app's route never serves tally's embed.
   .route({ path: "/tally/dashboard/shadowed", method: "GET", handler: httpActionGeneric(async () => new Response("<p>the app's page</p>", { headers: { "content-type": "text/html" } })) })
   // Typed routes (docs/design/dx.md §3.11): params, query and body validated; the value is the JSON response.

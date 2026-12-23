@@ -3,7 +3,7 @@
 // End to end with the real Auth DO and real shards: examples/files-auth-jobs/test/orgs.test.ts.
 import { env, runInDurableObject } from "cloudflare:test";
 import type { ReplicaApplyArgs, ReplicaApplyResult } from "@freecorps/ember-server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { authOutbox, authReplicaReader, drainReplication, enqueueReplica, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type SnapshotWait } from "../src/index.ts";
 import { probes, replicaSpec } from "./worker.ts";
 
@@ -351,6 +351,80 @@ describe("auth replication: subscriptions (#235)", () => {
       expect(rows(spec, "u1")).toEqual([]);
       expect(rows(spec, "gone")).toEqual([]);
       expect(rows(replicaSpec, "o1"), "not asked for").toEqual(["auth:organization/o1"]);
+    });
+  });
+});
+
+describe("auth replication: what a write leaves is sent now, not at the next alarm (#584)", () => {
+  /** The journal and the tables the reader needs, one organization per id. */
+  const tables = (sql: SqlStorage, ...orgs: string[]) => {
+    sql.exec(JOURNAL);
+    sql.exec(`CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)`);
+    sql.exec(`CREATE TABLE member (id TEXT PRIMARY KEY, organizationId TEXT, role TEXT)`);
+    for (const o of orgs) sql.exec(`INSERT INTO organization VALUES (?, 'Acme')`, o);
+    ensureReplicationTables(sql);
+  };
+
+  // `remote` and `deliver`: at N > 1, another Auth shard's write and its queue's delivery.
+  it.each(["handle", "remote", "deliver"] as const)("a write through `%s` sets the alarm of an object that has none", async (method) => {
+    const stub = replicaBox();
+    const org = `o-${crypto.randomUUID()}`;
+    await runInDurableObject(stub, async (box, state) => {
+      tables(state.storage.sql, org);
+      await box.alarm(); // the bootstrap
+      await state.storage.deleteAlarm();
+    });
+    probes.replicaDeliveries.length = 0;
+    await stub[method](org);
+    // Margin: the alarm is due now; without it none is set, and nothing else ever runs here.
+    await vi.waitFor(() => expect(probes.replicaDeliveries.map((d) => d.target)).toContain(`org:${org}`), { timeout: 10_000 });
+  });
+
+  it.each(["handle", "remote", "deliver"] as const)("a write through `%s` while the Auth class's own alarm runs keeps its wake-up", async (method) => {
+    // No clock and no alarm the platform fires: the stored alarm is a variable, so the order is always the same one. The
+    // alarm was set again just before this run started (due now), so the write finds it early enough and leaves it; the
+    // class's own alarm then reads it as the one it runs for, and sets its next one (`#armAt` in packages/auth).
+    await runInDurableObject(box(), async (_i, state) => {
+      tables(state.storage.sql, "o1", "o2");
+      let alarm: number | null = null;
+      const storage = new Proxy(state.storage, {
+        get(target, p) {
+          if (p === "getAlarm") return async () => alarm;
+          if (p === "setAlarm") return async (at: number) => void (alarm = at);
+          const v = Reflect.get(target, p, target) as unknown;
+          return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+        },
+      });
+      let write: (() => Promise<void>) | undefined;
+      const row = async (org: string) => void state.storage.sql.exec(`INSERT INTO _ember_replica_journal (model, row_id, event, org, at) VALUES ('organization', ?, 'upsert', ?, 0)`, org, org);
+      class Base {
+        readonly ctx = { storage, blockConcurrencyWhile: (f: () => Promise<unknown>) => f() };
+        readonly env = env;
+        [Symbol.for("ember.auth.ownAlarm")]() { return true; }
+        async alarm(_info?: unknown, running?: number | null) {
+          await write?.();
+          if (alarm === null || alarm === running) alarm = Date.now() + 86_400_000; // the daily audit
+        }
+        handle(org: string) { return row(org); }
+        remote(org: string) { return row(org); }
+        deliver(org: string) { return row(org); }
+      }
+      const sent: string[] = [];
+      const outbox = authOutbox({ fn: "test:noProfileSync", replicate: replicaSpec, replication: { deliver: async (_env, target, args) => (sent.push(target), { seq: (args as { rows?: Array<{ seq: number }> }).rows?.at(-1)?.seq ?? 0, applied: 1, skipped: 0 }) } });
+      const auth = new (outbox.wrap(Base as never) as unknown as new () => Base)();
+      await auth.alarm(); // the bootstrap
+      sent.length = 0;
+      const due = (alarm = Date.now());
+      write = async () => {
+        write = undefined;
+        await auth[method]("o2");
+        expect(alarm).toBe(due); // left as it is: the order under test
+      };
+      await auth.alarm();
+      expect(sent).toEqual([]);
+      expect(alarm! - Date.now()).toBeLessThan(60_000);
+      await auth.alarm();
+      expect(sent).toEqual(["org:o2"]);
     });
   });
 });

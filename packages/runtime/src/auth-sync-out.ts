@@ -55,8 +55,21 @@ export const outboxDDL = (name: string) => `CREATE TABLE IF NOT EXISTS ${name} (
   dead INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at INTEGER NOT NULL
 )`;
 
-/** At N > 1, outbox rows are read per target (`drainTargets`) and the audit selects by `(target, source, pseq)`. */
-export const SYNC_OUT_DDL = `CREATE INDEX IF NOT EXISTS "_ember_outbox_target" ON "_ember_outbox" ("shard", "seq")`;
+/**
+ * The `next_at` of a row behind another one to the same target. Only a target's first row (its head) has a due time, so
+ * the partial index `<table>_due` holds one entry per waiting target and a pass reads its own targets, never the queue.
+ * A runtime from before this one gives a row behind its own time: `drainTargets` corrects those it meets.
+ */
+export const BEHIND = Number.MAX_SAFE_INTEGER;
+/** What a queue to app shards is read by: `(target, seq)`, and the targets by due time (`drainTargets`). */
+export const queueIndexes = (table: string): string[] => [
+  `CREATE INDEX IF NOT EXISTS "${table}_target" ON "${table}" ("shard", "seq")`,
+  `CREATE INDEX IF NOT EXISTS "${table}_due" ON "${table}" ("next_at", "seq") WHERE "next_at" < ${BEHIND}`,
+];
+/** `next_at` of a new row of `table`, its target bound: 0 (due, never tried) when it is the target's only one. */
+export const newRowDue = (table: string): string => `(SELECT CASE WHEN EXISTS (SELECT 1 FROM "${table}" WHERE "shard" = ?) THEN ${BEHIND} ELSE 0 END)`;
+/** Profile sync's queue, at N > 1 only: N = 1 reads its rows in `seq` order. */
+export const SYNC_OUT_DDL = queueIndexes("_ember_outbox").join(";\n");
 
 /**
  * Records user `id`'s current state for its target (or `o.target`: the audit's), in the caller's transaction. A delete's
@@ -78,7 +91,7 @@ export function recordSync(
   } else args = { event: o.event === "delete" ? "update" : o.event, user: o.plain(r.user), key: o.key, uver: r.uver, at: o.now };
   const target = o.to ?? o.target(args.user);
   args.prev = Number(sql.exec(`SELECT MAX("pseq") AS p FROM "_ember_auth_user_sev" WHERE "target" = ? AND "source" = ? AND "kind" = 'profile'`, target, shard.self).toArray()[0]?.p ?? 0);
-  sql.exec(`INSERT INTO _ember_outbox (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, o.key, o.fn, target, args.event, JSON.stringify(args), o.now, o.now);
+  sql.exec(`INSERT INTO _ember_outbox (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ${newRowDue("_ember_outbox")}, ?)`, o.key, o.fn, target, args.event, JSON.stringify(args), target, o.now);
   const seq = Number(sql.exec(`SELECT last_insert_rowid() AS s`).toArray()[0]!.s);
   sql.exec(
     `INSERT INTO "_ember_auth_user_sev" ("userId", "target", "kind", "sev", "source", "pseq") VALUES (?, ?, 'profile', NULL, ?, ?) ON CONFLICT ("userId", "target", "kind") DO UPDATE SET "source" = excluded."source", "pseq" = excluded."pseq"`,
@@ -168,7 +181,30 @@ function within(rows: Record<string, unknown>[], max: number): Record<string, un
   return n === -1 ? rows : rows.slice(0, Math.max(1, n));
 }
 
-/** One delivery pass, every due target at once; answers when the next one is due (null: nothing queued). */
+/** Targets never tried since they last answered that one pass sends to: past them another pass follows at once. */
+export const DRAIN_FRESH = 300;
+/** Targets that failed before that one pass tries again: they never use up a pass, nor hold back the ones that answer. */
+export const DRAIN_RETRIES = 100;
+/**
+ * Deliveries under way at a time, and the characters of arguments they hold in memory together (one more may start below
+ * it). Healthy app shards are not slowed by it: each acknowledgement is a commit of its own, and that is what a pass waits
+ * for.
+ */
+export const DRAIN_IN_FLIGHT = 100;
+export const DRAIN_BYTES = 16 * 1024 * 1024;
+/** What is left waits this long after a full pass that mostly failed, before the object works on it again. */
+export const DRAIN_SPACING_MS = 1_000;
+/** When the targets a pass left may be sent to: never tried (`fresh`), or failed before (`retry`). Kept by the caller. */
+export interface DrainPace {
+  fresh: number;
+  retry: number;
+}
+
+/**
+ * One delivery pass: the due targets, at most `DRAIN_FRESH` + `DRAIN_RETRIES` of them, so many at a time.
+ * Answers when the next pass is due (null: nothing queued): at once while more are due, unless this one was full and
+ * mostly failed.
+ */
 export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   sql: StorageSql;
   /** Default: profile sync's. */
@@ -197,46 +233,77 @@ export async function drainTargets<A extends { key: string } = SyncRowArgs>(o: {
   lineage?: InboxLineage;
   /** #396: told when an answer proves the lineage over (nothing of that send is deleted; the caller mints and sends again). */
   onEnd?: (end: LineageEnd) => void;
+  /** Default: no spacing remembered from one pass to the next. */
+  pace?: DrainPace;
 }): Promise<number | null> {
-  const { sql, queue = PROFILE_QUEUE } = o;
+  const { sql, queue = PROFILE_QUEUE, pace = { fresh: 0, retry: 0 } } = o;
   const { table } = queue;
-  const headsSql = `SELECT o."shard", o."seq", o."attempts", o."next_at" FROM ${table} o WHERE o."seq" = (SELECT MIN("seq") FROM ${table} WHERE "shard" = o."shard")`;
   const now = o.now();
-  const due = sql.exec(headsSql).toArray().filter((h) => Number(h.next_at) <= now);
-  await Promise.all(
-    due.map(async (h) => {
-      const target = String(h.shard);
-      const rows = within(sql.exec(`SELECT seq, fn, args FROM ${table} WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray(), o.maxBytes ?? Infinity);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const deliveries = rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as A }));
-        const sent = o.lineage === undefined ? o.send(target, deliveries) : o.send(target, deliveries, o.lineage);
-        const answer = o.timeoutMs === undefined ? await sent : await Promise.race([sent, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
-        const a = acknowledged(rows, answer);
-        if ("why" in a) {
-          o.onEnd?.(a);
-          return;
-        }
-        const ack = a.ack;
-        if (o.counts) o.counts.delivered += rows.filter((r) => Number(r.seq) <= ack).length;
-        o.tx(() => {
-          sql.exec(`DELETE FROM ${table} WHERE shard = ? AND seq <= ?`, target, ack);
-          sql.exec(`UPDATE ${table} SET attempts = 0, next_at = 0, last_error = NULL WHERE seq = (SELECT MIN(seq) FROM ${table} WHERE shard = ?) AND (attempts > 0 OR next_at > 0)`, target);
-        });
-      } catch (e) {
-        if (o.counts) o.counts.failed++;
-        const err = e instanceof Error ? e.message : String(e);
-        const attempts = Number(h.attempts) + 1;
-        if (attempts === o.warnAfter) console.warn(`ember: auth ${queue.label} to ${target} has failed ${attempts} times (retried, never parked): ${err}`);
-        o.tx(() => sql.exec(`UPDATE ${table} SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, o.now() + o.delay(attempts), err.slice(0, 500), h.seq));
-      } finally {
-        // Undefined: no timeout was asked for (or the send threw before one started), so there is no timer to clear.
-        if (timer !== undefined) clearTimeout(timer);
+  // Due targets of one kind, by the partial index: its entries are heads, but for rows an older runtime left (corrected).
+  type Head = { seq: unknown; shard: unknown; attempts: unknown };
+  const due = (when: string, limit: number): Head[] =>
+    sql
+      .exec(`SELECT "seq", "shard", "attempts", (SELECT MIN("seq") FROM "${table}" x WHERE x."shard" = o."shard") AS "head" FROM "${table}" o WHERE "next_at" < ${BEHIND} AND ${when} ORDER BY "next_at", "seq" LIMIT ${limit}`)
+      .toArray()
+      .filter((h) => h.seq === h.head || (sql.exec(`UPDATE "${table}" SET "next_at" = ${BEHIND} WHERE "seq" = ?`, h.seq), false)) as Head[];
+  const fresh = due(`"next_at" = 0`, DRAIN_FRESH);
+  const retries = pace.retry > now ? [] : due(`"next_at" > 0 AND "next_at" <= ${Number(now)}`, DRAIN_RETRIES);
+  const failed = new Set<Head>();
+  const deliver = async (h: Head, target: string, rows: Record<string, unknown>[]) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deliveries = rows.map((r) => ({ pseq: Number(r.seq), fn: String(r.fn), args: JSON.parse(String(r.args)) as A }));
+      const sent = o.lineage === undefined ? o.send(target, deliveries) : o.send(target, deliveries, o.lineage);
+      const answer = o.timeoutMs === undefined ? await sent : await Promise.race([sent, new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`no answer within ${o.timeoutMs} ms`)), o.timeoutMs)))]);
+      const a = acknowledged(rows, answer);
+      if ("why" in a) {
+        o.onEnd?.(a);
+        return;
       }
-    }),
-  );
-  const next = sql.exec(`SELECT MIN(h.next_at) AS m FROM (${headsSql}) h`).toArray()[0]?.m;
-  return next === null || next === undefined ? null : Number(next);
+      const ack = a.ack;
+      if (o.counts) o.counts.delivered += rows.filter((r) => Number(r.seq) <= ack).length;
+      o.tx(() => {
+        sql.exec(`DELETE FROM ${table} WHERE shard = ? AND seq <= ?`, target, ack);
+        sql.exec(`UPDATE ${table} SET attempts = 0, next_at = 0, last_error = NULL WHERE seq = (SELECT MIN(seq) FROM ${table} WHERE shard = ?) AND (attempts > 0 OR next_at > 0)`, target);
+      });
+    } catch (e) {
+      failed.add(h);
+      if (o.counts) o.counts.failed++;
+      const err = e instanceof Error ? e.message : String(e);
+      const attempts = Number(h.attempts) + 1;
+      if (attempts === o.warnAfter) console.warn(`ember: auth ${queue.label} to ${target} has failed ${attempts} times (retried, never parked): ${err}`);
+      o.tx(() => sql.exec(`UPDATE ${table} SET attempts = ?, next_at = ?, last_error = ? WHERE seq = ?`, attempts, o.now() + o.delay(attempts), err.slice(0, 500), h.seq));
+    } finally {
+      // Undefined: no timeout was asked for (or the send threw before one started), so there is no timer to clear.
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  const flying = new Set<Promise<void>>();
+  let bytes = 0;
+  let broken: { error: unknown } | undefined; // the storage refused an outcome: the pass fails, once nothing is under way
+  for (const h of [...fresh, ...retries]) {
+    while (flying.size >= DRAIN_IN_FLIGHT || bytes >= DRAIN_BYTES) await Promise.race(flying);
+    if (broken) break;
+    const target = String(h.shard);
+    const rows = within(sql.exec(`SELECT seq, fn, args FROM ${table} WHERE shard = ? ORDER BY seq LIMIT ?`, target, o.batch).toArray(), o.maxBytes ?? Infinity);
+    const size = rows.reduce((n, r) => n + String(r.args).length, 0);
+    bytes += size;
+    const sent: Promise<void> = deliver(h, target, rows)
+      .catch((error: unknown) => void (broken ??= { error }))
+      .finally(() => (flying.delete(sent), (bytes -= size)));
+    flying.add(sent);
+  }
+  await Promise.all(flying);
+  if (broken) throw broken.error;
+  const spaced = (heads: Head[], limit: number) => (heads.length === limit && heads.filter((h) => failed.has(h)).length * 2 > limit ? o.now() + DRAIN_SPACING_MS : 0);
+  pace.fresh = spaced(fresh, DRAIN_FRESH);
+  if (pace.retry <= now) pace.retry = spaced(retries, DRAIN_RETRIES);
+  const left = (when: string) => sql.exec(`SELECT MIN("next_at") AS m FROM "${table}" WHERE "next_at" < ${BEHIND} AND ${when}`).toArray()[0]?.m as number | null;
+  const at = [
+    [left(`"next_at" = 0`), pace.fresh],
+    [left(`"next_at" > 0`), pace.retry],
+  ].flatMap(([m, from]) => (m === null ? [] : [Math.max(Number(m), from!)]));
+  return at.length ? Math.min(...at) : null;
 }
 
 /** Targets an announcement sends to per pass (each a bounded call, all at once). */

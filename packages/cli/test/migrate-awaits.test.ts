@@ -1,5 +1,6 @@
 // `ember migrate convex` (#238, #530): when an `await` may go (src/migrate/awaits.ts): where nothing can wait, or where
 // the value is checked when it runs. An `await` left out before a Promise makes `if (!(await allowed()))` pass for everyone.
+import ts from "typescript";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -341,4 +342,52 @@ export const see = query({ handler: async (ctx: QueryCtx, { id, kind }: { id: st
   expect(out).toContain('\n  ;(kind === "a" ? local(ctx, x) : local(ctx, id))\n');
   expect(out).toContain("\n  local(ctx, id)\n");
   expect(await onEmber({ "a.ts": out })).toBe("secret");
+});
+
+// Whatever a rewrite writes at the start of a statement, with and without semicolons the converted function has the same ones.
+it.each<[string, string]>([
+  ["a cast in `Promise.resolve`", "await Promise.resolve(id as any)"],
+  ["a choice in `Promise.resolve`", "await Promise.resolve(d ? 1 : 2)"],
+  ["a list in `Promise.all`", "await Promise.all([local(ctx, id), local(ctx, id)])"],
+  ["`Promise.all` in `Promise.all`", "await Promise.all([Promise.all([local(ctx, id)]), Promise.resolve(id as any)])"],
+  ["`Promise.all` and a member", ";(await Promise.all([local(ctx, id)])).length"],
+  ["parentheses", "await (d ? local(ctx, id) : local(ctx, id))"],
+  ["parentheses of an `await`", ";(await local(ctx, id)).valueOf()"],
+  ["two `await`s", "await (await local(ctx, id)).valueOf()"],
+  ["`.then`", "await local(ctx, id).then((x) => { seen.push(x) })"],
+  ["two `.then`s", "await local(ctx, id).then((x) => !x).then((x) => { seen.push(x) })"],
+  ["`.catch`", "await local(ctx, id).catch(() => false)"],
+  ["`.catch` that is read", "!(await local(ctx, id).catch(() => false))"],
+  ["`.finally`", "await local(ctx, id).finally(() => { seen.push(1) })"],
+  ["a function called there", "await (async () => { seen.push(await local(ctx, id)) })()"],
+  ["a list", ";[await local(ctx, id)].forEach((x) => { seen.push(x) })"],
+  ["a template", "await `${id}`"],
+  ["a sign", "await -1"],
+])("without semicolons, a statement is one of its own: %s", async (_, statement) => {
+  const code = (end: string) => `import { query, type QueryCtx } from "./_generated/server"${end}
+const local = async (ctx: QueryCtx, id: string): Promise<boolean> => !!(await ctx.db.get(id as never))${end}
+export const see = query({ handler: async (ctx: QueryCtx, { id }: { id: string }) => {
+  const seen: unknown[] = []${end}
+  const d = await ctx.db.get(id as never)${end}
+  ${statement}${end}
+  if (!d) return "denied"${end}
+  ${statement}${end}
+  const x = id${end}
+  // (after a comment)
+  ${statement}${end}
+  return x ? "secret" : "none"${end}
+} })${end}
+`;
+  const shape = (text: string): string[] => {
+    const out: string[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isStatement(n) && !ts.isBlock(n) && !ts.isEmptyStatement(n)) out.push(n.getText().replace(/\/\/.*/g, "").replace(/[;\s]/g, ""));
+      ts.forEachChild(n, visit);
+    };
+    visit(ts.createSourceFile("a.ts", text, ts.ScriptTarget.ESNext, true));
+    return out;
+  };
+  const [open, closed] = ["", ";"].map((end) => migrateFiles({ "a.ts": code(end) }).outputs["a.ts"]!);
+  expect(shape(open!)).toEqual(shape(closed!));
+  expect(ts.transpileModule(open!, { reportDiagnostics: true, compilerOptions: { target: ts.ScriptTarget.ESNext } }).diagnostics).toEqual([]);
 });

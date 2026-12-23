@@ -11,8 +11,8 @@
 // - **The audit** (`auditSessions`): a page of the users whose last row to a restored app shard is above its mark.
 
 import type { ResyncReason, SessionImage, SessionRowArgs } from "./auth-session-inbox.ts";
-import { AUDIT_PAGE, outboxDDL, type AuditCursor, type AuditPage, type OutQueue, type StorageSql } from "./auth-sync-out.ts";
-import { isValidShardName } from "./shard-name.ts";
+import { AUDIT_PAGE, newRowDue, outboxDDL, queueIndexes, type AuditCursor, type AuditPage, type OutQueue, type StorageSql } from "./auth-sync-out.ts";
+import { isKnownShard, isValidShardName } from "./shard-name.ts";
 
 /** What the Auth class answers about the app's subscription (`@freecorps/ember-auth`'s `SESSION_EVENTS`). */
 export interface SessionSource {
@@ -24,6 +24,8 @@ export interface SessionSource {
   to(session: { id: string; userId: string; createdAt: number }): string;
   /** A user's sessions, the latest to expire first, at most `limit`; null when there is no such user. */
   sessions(userId: string, limit: number): SessionImage[] | null;
+  /** The shard kinds the app declares, which the runtime adds: `to` names one of them. */
+  kinds?: ReadonlySet<string> | null;
 }
 /** The registered symbol of the Auth class's `SessionSource` method. */
 export const SESSION_EVENTS = Symbol.for("ember.auth.sessionEvents");
@@ -36,7 +38,7 @@ export const SESSION_QUEUE: OutQueue = { label: "session events", table: SESSION
 /** `sev`: the user's last number to `target`; `pseq`: the user's last row to it (the audit's order); `gone_at`: told it was deleted. */
 export const SESSION_OUT_DDL = [
   outboxDDL(SESSION_OUTBOX),
-  `CREATE INDEX IF NOT EXISTS "${SESSION_OUTBOX}_target" ON "${SESSION_OUTBOX}" ("shard", "seq")`,
+  ...queueIndexes(SESSION_OUTBOX),
   `CREATE TABLE IF NOT EXISTS "${SESSION_SEV_TABLE}" ("userId" TEXT NOT NULL, "target" TEXT NOT NULL, "sev" INTEGER NOT NULL, "pseq" INTEGER NOT NULL, "gone_at" INTEGER, PRIMARY KEY ("userId", "target")) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS "${SESSION_SEV_TABLE}_pseq" ON "${SESSION_SEV_TABLE}" ("target", "pseq")`,
   `CREATE INDEX IF NOT EXISTS "${SESSION_SEV_TABLE}_gone" ON "${SESSION_SEV_TABLE}" ("gone_at") WHERE "gone_at" IS NOT NULL`,
@@ -60,7 +62,7 @@ function push(sql: StorageSql, fn: string, target: string, userId: string, at: n
   const sev = Number(held?.sev ?? 0) + (body.kind === "sessionsResync" ? 0 : 1);
   const prev = Number(sql.exec(`SELECT MAX("pseq") AS p FROM "${SESSION_SEV_TABLE}" WHERE "target" = ?`, target).toArray()[0]?.p ?? 0);
   const args = { ...body, userId, sev, key: crypto.randomUUID(), prev, at } satisfies SessionRowArgs;
-  sql.exec(`INSERT INTO "${SESSION_OUTBOX}" (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, args.key, fn, target, body.kind, JSON.stringify(args), 0, now);
+  sql.exec(`INSERT INTO "${SESSION_OUTBOX}" (key, fn, shard, event, args, next_at, created_at) VALUES (?, ?, ?, ?, ?, ${newRowDue(SESSION_OUTBOX)}, ?)`, args.key, fn, target, body.kind, JSON.stringify(args), target, now);
   const seq = Number(sql.exec(`SELECT last_insert_rowid() AS s`).toArray()[0]!.s);
   const gone = body.kind === "userGone" || (body.kind === "sessionsResync" && body.deleted === true);
   sql.exec(
@@ -73,6 +75,8 @@ function push(sql: StorageSql, fn: string, target: string, userId: string, at: n
 function targetOf(src: SessionSource, s: SessionImage): string {
   const target: unknown = src.to({ id: s.id, userId: s.userId, createdAt: s.createdAt });
   if (typeof target !== "string" || !isValidShardName(target)) throw new Error(`ember.replicate.events.session.to answered ${JSON.stringify(target)}, which is not a shard name`);
+  // A shard of a kind nobody declared would take the event, and no client reaches it: held here, where it is told.
+  if (!isKnownShard(src.kinds ?? null, target)) throw new Error(`ember.replicate.events.session.to answered ${JSON.stringify(target)}, a shard kind the schema does not declare`);
   return target;
 }
 

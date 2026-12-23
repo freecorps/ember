@@ -1,14 +1,16 @@
 // Where a Durable Object runs (RUM, rum.ts): a small module of its own, so the Shard imports it without the RUM
 // endpoint (which the Worker loads on first use).
 
-type ColoEnv = { EMBER_COLO?: unknown; EMBER_ENV?: unknown };
+import { isLocalDev } from "./local-dev.ts";
+
+type ColoEnv = { EMBER_COLO?: unknown; EMBER_LOCAL_DEV?: unknown };
 
 const TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace";
 
 /** The colo the environment settles without a probe: `EMBER_COLO` (tests), none locally; undefined → probe. */
 function fixedColo(env: ColoEnv): string | null | undefined {
   if (typeof env.EMBER_COLO === "string") return /^[A-Z]{3}$/.test(env.EMBER_COLO) ? env.EMBER_COLO : null;
-  if (env.EMBER_ENV === "local") return null;
+  if (isLocalDev(env)) return null;
   return undefined;
 }
 

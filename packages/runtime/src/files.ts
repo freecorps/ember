@@ -11,6 +11,7 @@
 // `confirmUpload`, which is idempotent.
 
 import type { FileId } from "@freecorps/ember-values";
+import { isLocalDev } from "./local-dev.ts";
 import { readLimitedText } from "./body.ts";
 import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { isRefusedCommit } from "./turn-guard.ts";
@@ -18,6 +19,7 @@ import {
   EMPTY_SHA256,
   ORPHAN_CLAIM_MS,
   emberObjectKey,
+  equalText,
   fileMetadata,
   fileKey,
   tmpKey,
@@ -119,7 +121,10 @@ let warnedDevSecret = false;
  * generation signs; every one still bound verifies (the CLI keeps the current and the previous generation), so
  * values never have to be read back to rotate.
  */
-export function rotatedSecrets(env: Record<string, unknown>, name: string): string[] {
+export const rotatedSecrets = (env: Record<string, unknown>, name: string): string[] => secretGenerations(env, name).map(([, v]) => v);
+
+/** `rotatedSecrets` with each one's generation. */
+export function secretGenerations(env: Record<string, unknown>, name: string): Array<[number, string]> {
   const gens: Array<[number, string]> = [];
   const base = env[name];
   if (typeof base === "string" && base) gens.push([0, base]);
@@ -128,7 +133,7 @@ export function rotatedSecrets(env: Record<string, unknown>, name: string): stri
     const m = re.exec(k);
     if (m && typeof v === "string" && v) gens.push([Number(m[1]), v]);
   }
-  return gens.sort((a, b) => b[0] - a[0]).map(([, v]) => v);
+  return gens.sort((a, b) => b[0] - a[0]);
 }
 
 /**
@@ -142,7 +147,7 @@ export function fileSignerFromEnv(env: EmberEnv, basePath = ""): FileSigner | nu
   if (s3) return s3Signer(s3);
   let secret = rotatedSecrets(env, "EMBER_STORAGE_SECRET")[0];
   if (!secret) {
-    if (!warnedDevSecret && env.EMBER_ENV !== "local") console.warn("ember: EMBER_STORAGE_SECRET is not set; file download URLs use an insecure dev secret");
+    if (!warnedDevSecret && !isLocalDev(env)) console.warn("ember: EMBER_STORAGE_SECRET is not set; file download URLs use an insecure dev secret");
     warnedDevSecret = true;
     secret = DEV_STORAGE_SECRET;
   }
@@ -374,8 +379,8 @@ export async function handleStorageRequest(request: Request, url: URL, deps: Sto
     // Key rotation (`ember keys rotate --files`): URLs signed with the previous generation stay valid until they expire.
     const secrets = rotatedSecrets(deps.env, "EMBER_STORAGE_SECRET");
     if (!secrets.length) secrets.push(DEV_STORAGE_SECRET);
-    const sig = url.searchParams.get("sig");
-    if (!key || !Number.isFinite(exp) || !secrets.some((s) => sig === proxyGetSignature(s, key, exp, ct, dl))) return fail(403, "bad_signature", "invalid signature");
+    const sig = url.searchParams.get("sig") ?? "";
+    if (!key || !Number.isFinite(exp) || !secrets.some((s) => equalText(sig, proxyGetSignature(s, key, exp, ct, dl)))) return fail(403, "bad_signature", "invalid signature");
     if (exp * 1000 < Date.now()) return fail(403, "expired", "the URL has expired");
     const obj = await bucket.get(key, { range: request.headers, onlyIf: request.headers });
     if (!obj) return fail(404, "not_found", "no such file");

@@ -7,5 +7,9 @@ export const errors = defineErrors({
   FileTooLarge: { data: v.object({ max: v.number() }), message: "Files are limited to 5 MiB in this example" },
   NotUploaded: { message: "The file was not uploaded" },
   UploadNotFound: { message: "No such upload" },
+  NotAnAdmin: { message: "Only an owner or an admin of the organization can do this", status: 403 },
+  // One answer for a link that is unknown, used, revoked or expired: a stranger learns nothing from it.
+  InviteGone: { message: "This invitation link no longer works", status: 410 },
+  StillJoining: { message: "You have just joined with another link: try again in a minute", status: 409 },
   RateNotReplicated: { data: v.object({ rateId: v.string() }), message: (d: { rateId: string }) => `rate ${d.rateId} has not reached this shard yet` },
 });

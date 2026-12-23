@@ -18,11 +18,12 @@ import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSource
 import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
 import type { Shard } from "./shard.ts";
 import { shardStub, singletonStub } from "./stubs.ts";
-import { announceLineage, APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, PROFILE_QUEUE, recordSync, SYNC_OUT_DDL, type AppSyncRead, type AppSyncShard, type AuditCursor, type AuditPage, type LineageEnd, type OutQueue } from "./auth-sync-out.ts";
+import { announceLineage, ANNOUNCE_PAGE, APP_SYNC, AUDIT_PAGE, auditUsers, drainTargets, lastOutboxSeq, outboxDDL, plainUser, PROFILE_QUEUE, recordSync, SYNC_OUT_DDL, type AppSyncRead, type AppSyncShard, type AuditCursor, type AuditPage, type DrainPace, type LineageEnd, type OutQueue } from "./auth-sync-out.ts";
 import { LINEAGE_EPOCH, type InboxAnswer, type InboxLineage, type LineageWhy, type SyncRowArgs } from "./auth-inbox.ts";
 import type { ResyncReason, SessionRowArgs } from "./auth-session-inbox.ts";
 import { auditSessions, convertSessions, pruneSessions, resyncSessions, SESSION_CONVERT_PAGE, SESSION_EVENTS, SESSION_JOURNAL_TABLE, SESSION_OUT_DDL, SESSION_OUTBOX, SESSION_QUEUE, SESSION_SEV_TABLE, type SessionSource } from "./auth-session-out.ts";
 import { recordLineageEvent } from "./metrics.ts";
+import { knownShardKinds } from "./shard-name.ts";
 
 export type UserChangeEvent = "create" | "update" | "delete";
 
@@ -149,6 +150,11 @@ type AppSyncOwner = { [APP_SYNC]?: () => AppSyncShard | undefined };
 /** #235: the app's subscription to session events, as the wrapped class answers it (undefined: none). */
 type SessionOwner = { [SESSION_EVENTS]?: () => SessionSource | undefined };
 const sessionsOf = (o: object): SessionSource | undefined => (o as SessionOwner)[SESSION_EVENTS]?.();
+/** The same, to read or queue with it: `to` is held to the kinds the app declares. */
+const sessionSourceOf = (o: object): SessionSource | undefined => {
+  const src = sessionsOf(o);
+  return src && { ...src, kinds: knownShardKinds(getEmberConfig().schema.manifest) };
+};
 const owners = new WeakMap<SqlStorage, AppSyncOwner>();
 function isShardedAuth(sql: SqlStorage): boolean {
   return owners.get(sql)?.[APP_SYNC]?.() !== undefined;
@@ -171,10 +177,12 @@ interface Lane {
   announceKey: string;
   /** Per instance: the lineage checked by `outboxEpoch` (a new instance checks again). */
   lineages: WeakMap<SqlStorage, { epoch: string; why: LineageWhy }>;
+  /** Per instance: when targets left by a pass that mostly failed are sent to again. */
+  pace: WeakMap<SqlStorage, DrainPace>;
 }
-const PROFILE: Lane = { queue: PROFILE_QUEUE, epochKey: "outbox_epoch", announceKey: "outbox_announce", lineages: new WeakMap() };
+const PROFILE: Lane = { queue: PROFILE_QUEUE, epochKey: "outbox_epoch", announceKey: "outbox_announce", lineages: new WeakMap(), pace: new WeakMap() };
 /** #235: session events' own, so a restore is noticed by each queue for itself. */
-const SESSIONS: Lane = { queue: SESSION_QUEUE, epochKey: "session_epoch", announceKey: "session_announce", lineages: new WeakMap() };
+const SESSIONS: Lane = { queue: SESSION_QUEUE, epochKey: "session_epoch", announceKey: "session_announce", lineages: new WeakMap(), pace: new WeakMap() };
 /**
  * What `outbox_announce` holds: the epoch, the cursor over the targets (null: every page sent) and the targets whose call
  * failed, each with its tries and when it is next due (#396 re-check: retried until it answers). Kept until both are done.
@@ -558,8 +566,12 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
    */
   const dropSessions = (storage: DurableObjectStorage) => {
     const { sql, transaction } = dbOf(storage);
-    if (!sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)`, SESSION_SEV_TABLE, SESSION_JOURNAL_TABLE).toArray().length) return;
+    // The triggers go with their table: only the Auth class of a version that has them drops them otherwise, and with an
+    // older one (`@freecorps/ember-auth` alone rolled back) every sign-in would fail on a table that is gone.
+    const triggers = sql.exec(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE ?`, `%"${SESSION_JOURNAL_TABLE}"%`).toArray().map((t) => String(t.name));
+    if (!triggers.length && !sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)`, SESSION_SEV_TABLE, SESSION_JOURNAL_TABLE).toArray().length) return;
     transaction(() => {
+      for (const t of triggers) sql.exec(`DROP TRIGGER "${t}"`);
       for (const t of [SESSION_JOURNAL_TABLE, SESSION_OUTBOX, SESSION_SEV_TABLE]) sql.exec(`DROP TABLE IF EXISTS "${t}"`);
       rebuilt(sql, SESSIONS);
       sql.exec(`DELETE FROM ${OUTBOX_META} WHERE key IN (?, 'session_convert')`, SESSIONS.announceKey);
@@ -582,8 +594,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       // The subscriber as the app names it now, not as it did when the event was queued.
       send: (target, rows, l) => (shardStub(env as EmberEnv, manifest, target) as unknown as Shard).authSessionEvents(target, src.self, rows.map((x) => ({ ...x, fn: src.fn })), l),
     });
-    const next = sessionsJournaled(sql) ? Math.min(r.next ?? Infinity, sessionConversion.at(sql)) : r.next;
-    if (next !== null) await armAt(storage, next);
+    // The journal may hold more, or a `to` that fails: the alarm looks at it once everything has run.
+    if (r.next !== null) await armAt(storage, r.next);
   }
 
   /**
@@ -602,6 +614,8 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     const { epoch, why } = await outboxEpoch(lane, storage, env, self);
     const lineage: InboxLineage = { epoch, why, fn: o.fn };
     const ends: LineageEnd[] = [];
+    let pace = lane.pace.get(sql);
+    if (!pace) lane.pace.set(sql, (pace = { fresh: 0, retry: 0 }));
     let next = await drainTargets<A>({
       sql,
       queue: lane.queue,
@@ -613,6 +627,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       warnAfter: maxAttempts,
       send: (target, rows) => send(target, rows, lineage),
       timeoutMs: sendTimeout,
+      pace,
       counts,
       lineage,
       onEnd: (e) => ends.push(e),
@@ -627,7 +642,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       const retry = { ...announce.retry };
       const common = { sql, queue: lane.queue, source: self, lineage, send, timeoutMs: sendTimeout, onEnd: (e: LineageEnd) => ends.push(e) };
       const now = Date.now();
-      const due = Object.keys(retry).filter((t) => retry[t]!.at <= now);
+      const due = Object.keys(retry).filter((t) => retry[t]!.at <= now).slice(0, ANNOUNCE_PAGE);
       const failedDue = due.length ? (await announceLineage({ ...common, after: "", only: due })).failed : [];
       for (const t of due) {
         if (!failedDue.includes(t)) delete retry[t];
@@ -722,6 +737,26 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
     if (next !== null) await storage.setAlarm(alarmTime(next));
     return { delivered, failed, recovered };
   }
+
+  /**
+   * The methods of the Auth class whose end looks at the journals: every one it has or inherits, but for those that run
+   * before the tables are there (the constructor arms after them) and the alarm, which looks for itself.
+   */
+  const callsOf = (Auth: abstract new (...args: never[]) => object): Set<string> => {
+    const names = new Set<string>();
+    for (let proto = Auth.prototype as object | null; proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto) as object | null) {
+      for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(proto))) if (typeof d.value === "function") names.add(name);
+    }
+    for (const name of ["constructor", "alarm", "boot", "migrate"]) names.delete(name);
+    return names;
+  };
+  /** The end of a call: rows it journaled wait for their conversion's time (now, or the end of its backoff). */
+  const armForWrites = async (o: { ctx: DurableObjectState }) => {
+    const { storage } = o.ctx;
+    const { sql } = dbOf(storage);
+    if (reader?.journalPending(sql)) await armAt(storage, replicaConversion.at(sql));
+    if (sessionsReady.has(sql) && sessionsOf(o) && sessionsJournaled(sql)) await armAt(storage, sessionConversion.at(sql));
+  };
 
   /** The Auth class's "my alarm has work" method (`@freecorps/ember-auth`'s `OWN_ALARM`, the same registered symbol). */
   const OWN_ALARM = Symbol.for("ember.auth.ownAlarm");
@@ -840,14 +875,17 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           const storage = hasWork ? noticingSetAlarm(this.ctx.storage, () => (rearmed = true)) : this.ctx.storage;
           const self = this as unknown as { userForSync?: UserLoader } & AppSyncOwner;
           await drain(storage, this.env, typeof self.userForSync === "function" ? (id) => self.userForSync!(id) : undefined, self[APP_SYNC]?.());
-          const sessions = sessionsOf(this);
+          const sessions = sessionSourceOf(this);
           if (sessions) await drainSessions(storage, this.env, sessions);
           const turn = reader ? await replicate(storage, this.env) : null;
           // The Auth class's own alarm (the uniqueness directory's on Auth shards, #217 c2; none at N = 1), last: the
           // turns above may move the alarm later, and it moves it back to what it still needs.
           if (typeof own === "function") await own.call(this, info, hasWork ? (rearmed ? null : running) : undefined);
-          // That alarm's own writes may have ended sessions.
+          // What the conversion left (a longer journal, a `to` that fails), and the sessions that alarm's own writes ended.
           if (sessions && sessionsJournaled(dbOf(storage).sql)) await armAt(storage, sessionConversion.at(dbOf(storage).sql));
+          // Org data written since the replication turn ended: by that alarm (D-94's backfill), or by a request while it
+          // ran, which leaves an alarm already due as it is, and that alarm then replaces it with its own next one (#584).
+          if (reader && hasWork) await armForJournal(storage);
           // A waiting snapshot's asks (one per home, each bounded) never hold the turns above (re-check C m-1).
           await turn?.asked;
         }
@@ -946,7 +984,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         }
         /** #235: the app's subscription, or a refusal; the tables exist. */
         #sessions(): SessionSource {
-          const src = sessionsOf(this);
+          const src = sessionSourceOf(this);
           if (!src) throw new Error("auth session events: this app does not subscribe to them (ember.replicate.events.session)");
           ensureSessions(dbOf(this.ctx.storage).sql);
           return src;
@@ -1023,24 +1061,20 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             .toArray() as unknown as OutboxRow[];
         }
       }
-      // Org data or sessions a request or an Auth command (#235) wrote (journaled by the triggers in its transaction):
-      // delivered now, not at the next alarm. `remote` and `deliver`: at N > 1, another Auth shard's request.
-      for (const name of ["fetch", "handle", "api", "importAuthTables", "importUsers", "adminRevoke", "applyCommands", "remote", "deliver"]) {
-        const orig = (Auth.prototype as Record<string, unknown>)[name];
-        if (typeof orig !== "function") continue;
-        const replicated = reader !== null && name !== "remote" && name !== "deliver";
+      // A row the triggers journal (org data, #584; sessions, #235) is delivered now, not at the next alarm, whatever call
+      // wrote it. Every method of the class, not a list of those that write: two lists in a row missed one (`remote` and
+      // `deliver`, another Auth shard's request at N > 1; `lookupSession`, which deletes an expired session). A call that
+      // journaled nothing costs one seek per journal.
+      for (const name of callsOf(Auth)) {
+        if (Object.hasOwn(WithOutbox.prototype, name)) continue; // this wrap's own (`authStatus`), which writes nothing
+        const orig = (Auth.prototype as Record<string, unknown>)[name] as (...x: unknown[]) => unknown;
         Object.defineProperty(WithOutbox.prototype, name, {
           configurable: true,
           writable: true,
-          value: async function (this: Base, ...a: unknown[]) {
-            try {
-              return await (orig as (...x: unknown[]) => Promise<unknown>).apply(this, a);
-            } finally {
-              const { storage } = this.ctx;
-              const { sql } = dbOf(storage);
-              if (replicated && reader!.journalPending(sql)) await armAt(storage, replicaConversion.at(sql));
-              if (sessionsReady.has(sql) && sessionsOf(this) && sessionsJournaled(sql)) await armAt(storage, sessionConversion.at(sql));
-            }
+          value: function (this: Base, ...a: unknown[]) {
+            const r = orig.apply(this, a);
+            // A method that answers at once is the object's own helper: the call it serves looks when it ends.
+            return r instanceof Promise ? r.finally(() => armForWrites(this)) : r;
           },
         });
       }

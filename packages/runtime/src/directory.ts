@@ -1297,7 +1297,7 @@ export interface RootHost {
   layout(): DirLayout | null;
   /** The generation a root-reset loss records (§4.4: the current one, the secret's highest). */
   gen(): number;
-  /** `EMBER_ENV = "local"`: an `ember dev` state (Z2, AA4). */
+  /** An `ember dev` state (`isLocalDev`; Z2, AA4). */
   local: boolean;
   registry: RootRegistry | undefined;
   project: string;
@@ -1442,7 +1442,7 @@ export class DirRoot extends DirectoryObject {
    * The decision (§4.5), from evidence that never includes a call to `global:main` (D16, M3): (1) the caller remembers
    * another identity: reset; (2) the secret's `born` and the registry's `root_do_id` for the incarnation (one read, a
    * 2 s timeout; a missing table, column or row is none, AA4): born decides reset or new, `born` without a registry
-   * binding is new only under `EMBER_ENV = "local"` (Z2), and a registry identity is a reset in any environment; (3)
+   * binding is new only under `ember dev` (Z2), and a registry identity is a reset in any environment; (3)
    * `global:main` as the caller: new; (4) anything else: a conservative reset. Committed in one transaction with
    * `boot_check = done` (M4). Evidence that throws is rule 4's (the conservative reset is recorded, never re-run).
    *

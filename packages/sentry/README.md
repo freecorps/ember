@@ -84,6 +84,8 @@ request). The scrubber is **best effort over the notations it recognises**:
   `{&quot;__e&#50;ee&quot;:…}`) and `\u00XX` / `\xXX` escapes (`_bi\u005femail`), mixed or not: such a string comes back
   decoded (ASCII escapes only) with the secret filtered. A fourth round of encoding, a non-ASCII escape or any other
   encoding (base64, punycode, a custom one) is not decoded and passes;
+- a routable token of `ctx.tokens` (`et1_…`): `et1_[Filtered]`. It is not E2EE material, but whoever reads one can use its
+  link, and SDKs attach URLs to every event;
 - a subtree deeper than 64 levels becomes `"[Truncated]"` (never passed through unscrubbed).
 
 Every check runs in linear time (a substring pre-check of the event and of its decoded form, patterns without

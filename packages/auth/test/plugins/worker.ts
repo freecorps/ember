@@ -258,6 +258,8 @@ export const commandsTo = new Map<string, CommandsHost>();
 export const sessionsFrom = new Map<string, SessionsHost>();
 /** The rows of session events each app shard named here is sent, as they arrive. */
 export const sessionWire = new Map<string, unknown[]>();
+/** How many of them each delivery to it carried. */
+export const sessionCalls = new Map<string, number[]>();
 export class Shard extends EmberShard {
   constructor(ctx: DurableObjectState, e: ConstructorParameters<typeof EmberShard>[1]) {
     super(ctx, e);
@@ -270,6 +272,7 @@ export class Shard extends EmberShard {
   }
   override authSessionEvents(...a: Parameters<EmberShard["authSessionEvents"]>): ReturnType<EmberShard["authSessionEvents"]> {
     sessionWire.get(a[0])?.push(...a[2]);
+    sessionCalls.get(a[0])?.push(a[2].length);
     return super.authSessionEvents(...a);
   }
 }

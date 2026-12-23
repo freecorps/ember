@@ -556,12 +556,16 @@ function withReset(r: Response, reset: string | null | undefined): Response {
 /**
  * Whether the journal triggers in the database are exactly the ones `ddl` creates (same SQL text) and none it drops is
  * left: then the boot has nothing to re-create. A table rebuild (it drops its triggers), a changed column list or a
- * replication switch all show as a difference.
+ * replication switch all show as a difference. So does a table `ddl` creates and the database lacks: its triggers alone
+ * would fail every write they follow.
  */
 function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
   const want = new Map<string, string>();
   const gone = new Set<string>();
+  const tables = new Set<string>();
   for (const stmt of ddl) {
+    const table = /^CREATE TABLE IF NOT EXISTS "([^"]+)"/.exec(stmt);
+    if (table) tables.add(table[1]!);
     const created = /^CREATE TRIGGER "([^"]+)"/.exec(stmt);
     if (created) {
       want.set(created[1]!, stmt);
@@ -572,6 +576,8 @@ function triggersCurrent(sql: SqlStorage, ddl: string[]): boolean {
     if (dropped && !want.has(dropped[1]!)) gone.add(dropped[1]!);
   }
   const have = new Map(sql.exec(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger'`).toArray().map((r) => [String(r.name), String(r.sql)] as const));
+  for (const r of sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray()) tables.delete(String(r.name));
+  if (tables.size) return false;
   for (const [name, stmt] of want) if (have.get(name) !== stmt) return false;
   for (const name of gone) if (have.has(name)) return false;
   return true;
