@@ -11,7 +11,8 @@
 import type { BetterAuthOptions } from "better-auth";
 import { organization } from "better-auth/plugins";
 import { describe, expect, it, vi } from "vitest";
-import { dateMsSql, schemaDDL } from "../../src/ddl.ts";
+import { dateMsSql } from "../../src/date-sql.ts";
+import { schemaDDL } from "../../src/ddl.ts";
 import { SESSION_JOURNAL_TABLE, SESSION_USER_AGENT_MAX, sessionJournalDDL, sessionJournalDropDDL, sessionSource, type SessionImage } from "../../src/session-journal.ts";
 import { SESSION_EVENTS, type SessionEventKind } from "../../src/session-events.ts";
 import * as inbox from "../../../runtime/src/auth-session-inbox.ts";

@@ -316,12 +316,6 @@ export async function schemaFingerprint(options: BetterAuthOptions, opts?: DDLOp
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/**
- * A date (stored as ISO text) as ms since epoch, in integer arithmetic: a `julianday` product is a float, and truncates a
- * millisecond away.
- */
-export const dateMsSql = (expr: string): string => `(CAST(strftime('%s', ${expr}) AS INTEGER) * 1000 + CAST(substr(strftime('%f', ${expr}), 4, 3) AS INTEGER))`;
-
 /** Table written by the user-table triggers; read by the runtime's auth outbox (`USER_JOURNAL_TABLE`). */
 export const USER_JOURNAL_TABLE = "_ember_user_journal";
 

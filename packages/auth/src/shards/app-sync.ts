@@ -12,7 +12,8 @@
  *   after a restore selects the users with `pseq` above its restored mark (D-90). Pruned with the meta tombstone.
  */
 import { AUTH_MISROUTED, shardOf } from "../routing.ts";
-import { dateMsSql, type ColumnSpec, type SqlLike, type TableSpec } from "../ddl.ts";
+import { dateMsSql } from "../date-sql.ts";
+import type { ColumnSpec, SqlLike, TableSpec } from "../ddl.ts";
 import { eachShard } from "./admin.ts";
 
 /** The registered symbol of the Auth class's method answering its `AppSyncShard` (none at N = 1). */

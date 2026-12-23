@@ -4,7 +4,8 @@
  * place that says what leaves this object: eight fields by name, never the token.
  */
 import type { BetterAuthOptions } from "better-auth";
-import { dateMsSql, tableSpecs, type SqlLike, type TableSpec } from "./ddl.ts";
+import { dateMsSql } from "./date-sql.ts";
+import { tableSpecs, type SqlLike, type TableSpec } from "./ddl.ts";
 import type { SessionSubscription } from "./session-events.ts";
 
 /** Written by the triggers; the runtime's `SESSION_JOURNAL_TABLE` (a test holds them equal). */
