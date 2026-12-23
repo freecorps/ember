@@ -75,12 +75,12 @@ describe("performance counters (regression guard)", () => {
       row("mutation: rows written", (["select", "insert", "update", "delete", "other"] as const).reduce((a, k) => a + per(k, 2), 0));
       row("mutation: transactions", (after.transactions - before.transactions) / N);
       expect(statements).toBeGreaterThan(0);
-      // Measured: 4.175 statements (the commit's row + its ring slot; a dedup lookup now and then; the transaction guard's
-      // opening and closing, turn-guard.ts, #493: 2.175 without them), 4 rows written (2 of them the guard's), 1
+      // Measured: 3.175 statements (the commit's row + its ring slot; a dedup lookup now and then; the transaction guard's
+      // opening, which the ring slot closes, turn-guard.ts, #493: 2.175 without it), 3 rows written (1 the guard's), 1
       // transaction (the items and the commit's ring row; PR 3b: no savepoint while no item fails, there were 3 before).
-      expect(statements).toBeCloseTo(4.175, 5);
-      expect((["select", "insert", "update", "delete", "other"] as const).reduce((a, k) => a + per(k, 1), 0)).toBeCloseTo(7.95, 5); // 3.6 without the guard
-      expect(per("insert", 2) + per("update", 2) + per("delete", 2) + per("other", 2) + per("select", 2)).toBe(4);
+      expect(statements).toBeCloseTo(3.175, 5);
+      expect((["select", "insert", "update", "delete", "other"] as const).reduce((a, k) => a + per(k, 1), 0)).toBeCloseTo(6.95, 5); // 3.6 without the guard
+      expect(per("insert", 2) + per("update", 2) + per("delete", 2) + per("other", 2) + per("select", 2)).toBe(3);
       expect((after.transactions - before.transactions) / N).toBeLessThanOrEqual(1);
       w.c.close();
     }
