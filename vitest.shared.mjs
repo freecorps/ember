@@ -22,17 +22,30 @@ export const workerdSourceResolve = {
  * Longest-processing-time-first shard sequencer for Vitest `--shard=i/n`.
  * Balances heavy outlier test files across CI runners instead of splitting alphabetically;
  * every shard computes the exact same deterministic partition so each file runs once.
+ * A shard starts with its heaviest file: with two workers, one that starts last runs alone at the end.
  */
 export function weightedShardSequencer(weights, defaultSeconds = 1.5) {
   return class WeightedShardSequencer extends BaseSequencer {
-    async shard(files) {
-      const { index, count } = this.ctx.config.shard ?? { index: 1, count: 1 };
-      const weighted = files
+    /** The files with their times, the heaviest first. */
+    weighted(files) {
+      return files
         .map((spec) => {
           const key = path.relative(this.ctx.config.root, spec.moduleId).replaceAll("\\", "/");
           return { spec, key, seconds: weights[key] ?? defaultSeconds };
         })
         .sort((a, b) => b.seconds - a.seconds || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    }
+
+    /** Vitest's own order of the projects, and in each one the heaviest file first. */
+    async sort(files) {
+      const projects = [...new Set((await super.sort(files)).map((spec) => spec.project))];
+      const heaviest = this.weighted(files).map((file) => file.spec);
+      return projects.flatMap((project) => heaviest.filter((spec) => spec.project === project));
+    }
+
+    async shard(files) {
+      const { index, count } = this.ctx.config.shard ?? { index: 1, count: 1 };
+      const weighted = this.weighted(files);
 
       const loads = Array.from({ length: count }, () => 0);
       const picked = [];
