@@ -1013,6 +1013,8 @@ export class FileRewriter {
     /** Declarations to re-render: decl → kept specs. */
     const keep = new Map<ts.ImportDeclaration, Spec[]>();
     const replaced: ts.ImportDeclaration[] = [];
+    /** The new module of a declaration, and what to say of it. Written at the end, once: names of it, or all of it, may go before that. */
+    const moved = new Map<ts.ImportDeclaration, { module: string; code: string; message: string }>();
     /** Declarations standing for names whose module is gone. */
     const placeholders: string[] = [];
     const generated = (m: string, mod: string) => new RegExp(`^(\\.{1,2}/)+_generated/${mod}(\\.js)?$`).test(m);
@@ -1039,8 +1041,7 @@ export class FileRewriter {
       };
       if (m === "convex/server" || m === "convex/values") {
         if (clause?.name || (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings))) {
-          this.e.replace(d.moduleSpecifier.getStart(sf), d.moduleSpecifier.end, JSON.stringify(EMBER_SERVER));
-          this.find(d, "review", "namespace-import", `\`${this.text(d)}\`: now from ${EMBER_SERVER}; check the names it uses`);
+          moved.set(d, { module: EMBER_SERVER, code: "namespace-import", message: `\`${this.text(d)}\`: now from ${EMBER_SERVER}; check the names it uses` });
           continue;
         }
         const residual: Spec[] = [];
@@ -1091,8 +1092,7 @@ export class FileRewriter {
         continue;
       }
       if (m === "convex-test") {
-        this.e.replace(d.moduleSpecifier.getStart(sf), d.moduleSpecifier.end, '"@freecorps/ember-testing/convex-test"');
-        this.find(d, "review", "convex-test", "convex-test → @freecorps/ember-testing/convex-test (PLAN §22 L8)");
+        moved.set(d, { module: "@freecorps/ember-testing/convex-test", code: "convex-test", message: "convex-test → @freecorps/ember-testing/convex-test (PLAN §22 L8)" });
         continue;
       }
       if (m === "convex/react" || m === "convex/browser" || m === "convex/nextjs" || m.startsWith("convex/")) {
@@ -1145,13 +1145,13 @@ export class FileRewriter {
     }
     for (const spec of emptied) {
       const d = spec.parent.parent.parent;
-      if (!ts.isImportDeclaration(d) || d.importClause?.name) continue;
+      if (!ts.isImportDeclaration(d) || d.importClause?.name || replaced.includes(d)) continue;
       const rest = specsOf(d).filter((x) => x.local !== spec.name.text);
       const m = (d.moduleSpecifier as ts.StringLiteral).text;
       if (rest.length) keep.set(d, rest);
       else {
         keep.delete(d);
-        if (!replaced.includes(d)) replaced.push(d);
+        replaced.push(d);
         if (existing.get(m) === d) existing.delete(m);
       }
     }
@@ -1168,7 +1168,13 @@ export class FileRewriter {
         keep.set(d, merged);
       } else fresh.push(renderImport(m, adds));
     }
-    for (const [d, specs] of keep) this.e.replace(d.getStart(sf), d.end, renderImport((d.moduleSpecifier as ts.StringLiteral).text, specs));
+    // Each declaration is written by one of these: replaced as a whole, printed again, or only its module.
+    for (const [d, { module, code, message }] of moved) {
+      if (replaced.includes(d)) continue;
+      if (!keep.has(d)) this.e.replace(d.moduleSpecifier.getStart(sf), d.moduleSpecifier.end, JSON.stringify(module));
+      this.find(d, "review", code, message);
+    }
+    for (const [d, specs] of keep) this.e.replace(d.getStart(sf), d.end, renderImport(moved.get(d)?.module ?? (d.moduleSpecifier as ts.StringLiteral).text, specs));
     if (fresh.length) {
       const first = replaced.shift();
       if (first) this.e.replace(first.getStart(sf), first.end, fresh.join("\n"));

@@ -10,9 +10,10 @@ const CATALOG_FLAG_ON = ["test/directory-legacy.test.ts", "test/directory-report
 // build-time constant, of the `replicas` project only. That project carries the directory's test knobs too (knobs
 // only, inert unless a file sets one).
 const REPLICAS_FLAG_ON = ["test/replicated-publish-shard.test.ts", "test/replicated-pull-shard.test.ts", "test/replicated-pull.test.ts", "test/singleton-guard-pull.test.ts", "test/replicated-migrate.test.ts"];
-// The due turn's test seams (#247, src/due.ts `dueTest`: skipping step 2's `sync()`, a batch that kills the isolate): a
+// The due turn's test seams (#247, src/due.ts `dueTest`: skipping step 2's `sync()`, a batch that kills the isolate) and
+// those of jobs whose turn is killed (#505, src/killed-jobs.ts `jobKillTest`): a
 // build-time constant of the `due` project only, inert unless a test sets one.
-const DUE_FLAG_ON = ["test/due-indexes.test.ts"];
+const DUE_FLAG_ON = ["test/due-indexes.test.ts", "test/killed-jobs.test.ts"];
 // The transaction guard's test hook (#493, src/cut-test.ts): stops a turn at a write, as a kill by the memory limit does.
 // A build-time constant of the `cut` project only, inert unless a test sets a target.
 const CUT_FLAG_ON = ["test/turn-guard.test.ts", "test/accept-sweep-boots.test.ts", "test/accept-sweep-turns.test.ts", "test/accept-sweep-rollback.test.ts", ...[1, 2, 3, 4].map((n) => `test/accept-sweep-twice-${n}.test.ts`)];
