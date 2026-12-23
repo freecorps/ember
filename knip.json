@@ -47,7 +47,6 @@
         "@freecorps/ember-client",
         "@freecorps/ember-runtime",
         "@freecorps/ember-migrations",
-        "convex",
         "convex-helpers"
       ]
     },

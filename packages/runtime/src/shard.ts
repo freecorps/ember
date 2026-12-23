@@ -117,6 +117,7 @@ import {
   type Id,
   type ServerMessage,
 } from "./protocol.ts";
+import { tokenKeysOf } from "./tokens.ts";
 import { fileSignerFromEnv, r2BucketOf, ORPHAN_GRACE_MS, type FileResult, type FileRpc, type StuckCollectResult } from "./files.ts";
 import { DoSqlDriver, type SqlCounters } from "./sql-driver.ts";
 import { guardAtBoot } from "./turn-guard.ts";
@@ -152,6 +153,7 @@ import { DUE_TEST_FLAG, dueFallbackMs, DueIndexes, dueTest, type DueInspection, 
 import { JOB_KILLED, JOB_TEST_FLAG, JobKills, jobKey, jobKillTest, KILLED_NO_ROOM, KILLED_SQL, LATE_JOB_MS, SUBSCRIBER_KILLED, SubscriberKills, subscriberKilled, SUSPECTS_TURN_MS, wasKilled, type JobKey, type JobTurn, type SubscriberMark } from "./killed-jobs.ts";
 import { ADMIN_EDITS } from "./admin-data.ts";
 import { messageOf, reportFunctionError } from "./on-error.ts";
+import { isLocalDev } from "./local-dev.ts";
 import { catalogDue, metricsEnabled, recordExecution, reportShard, sampleExecution, share, usageMetrics, type CallMetrics, type ExecutionKind, type Timing } from "./metrics.ts";
 import { routeQueue, sendRouted, type QueueRoute } from "./queue-partitions.ts";
 import { parse, stableStringify, stringify } from "./wire.ts";
@@ -1417,7 +1419,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
         const g = dirGenOf(this.env);
         return Math.max(g?.all?.[0] ?? 0, ...[...(g?.b?.values() ?? [])].map((x) => x[0]));
       },
-      local: raw.EMBER_ENV === "local",
+      local: isLocalDev(raw),
       registry: raw.EMBER_REGISTRY as RootRegistry | undefined,
       project: str(raw.EMBER_PROJECT),
       env: str(raw.EMBER_ENV),
@@ -1580,6 +1582,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       now: () => Date.now(),
       random: Math.random,
       storage: this.storageOpts,
+      tokens: () => tokenKeysOf(this.env as Record<string, unknown>),
       ...(this.cfg.triggers !== undefined ? { triggers: this.cfg.triggers } : {}),
       // #235: `ctx.authCommands` routes by the app's Auth shards.
       ...(this.cfg.auth?.commands?.shards !== undefined ? { authShards: this.cfg.auth.commands.shards } : {}),
@@ -4885,7 +4888,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   /** This object's colo for a RUM socket: known → returned; else probed, then sent as `{t:"colo"}` to RUM sockets. */
   private coloFor(): string | null {
-    this.coloCache ??= new ColoCache(this.env as { EMBER_COLO?: unknown; EMBER_ENV?: unknown });
+    this.coloCache ??= new ColoCache(this.env as { EMBER_COLO?: unknown; EMBER_LOCAL_DEV?: unknown });
     return this.coloCache.get((c) => {
       for (const ws of this.ctx.getWebSockets()) {
         const att = ws.deserializeAttachment() as Attachment | null;

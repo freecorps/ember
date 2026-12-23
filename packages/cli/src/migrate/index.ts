@@ -13,11 +13,13 @@ import { BETTER_AUTH_PKG } from "./auth-config.ts";
 import { packageName, quiet } from "./auth-path.ts";
 import { BetterAuth, promotedFiles } from "./better-auth.ts";
 import { updateOneThrew } from "./component-version.ts";
+import { claimsItem, replacedClaims, unconvertedItems } from "./identity.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
+import { dbUsesItem } from "./db-uses.ts";
 import { errorText, FileError, inFile, isLeftOut, leftOutFile } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
@@ -25,6 +27,7 @@ import { renderReport } from "./report.ts";
 import { reportReservedTables } from "./reserved-tables.ts";
 import { rootReport, type RootReport } from "./roots.ts";
 import { Routes } from "./routes.ts";
+import { triggersItem } from "./trigger-writes.ts";
 import { FileRewriter, type ErrorSite, type MigrationState, type RefusedBuilder } from "./rewrite.ts";
 
 export type { Finding, Severity } from "./analyze.ts";
@@ -93,6 +96,8 @@ export interface MigrateResult {
   crons: CronReport[];
   /** The manual items grouped by root cause (roots.ts; reporting only, what `--json` writes). */
   roots: RootReport;
+  /** How much of the ceiling for reading who calls what was used (`WORK` in records.ts; past it, callers are unknown). */
+  followed: number;
 }
 
 const CODE = /\.([cm]?ts|tsx|[cm]?js|jsx)$/;
@@ -249,6 +254,9 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   const httpModule = code.filter((f) => /^http\.(ts|tsx|js|mjs)$/.test(f));
   const name = (file: string) => outside.copies.get(rel(file)) ?? rel(file);
   const a = new Analysis(program, new Set(abs.keys()), rel, name);
+  // (One that is there already: the app was converted before, and its auth ported.)
+  const ported = join(outDir, "auth.config.ts");
+  if (outDir !== src && existsSync(ported)) a.replacedClaims = new Set(replacedClaims(readFileSync(ported, "utf8")));
   a.findings.push(...outside.findings);
   // What a file that is not converted registers is not read: a write to any table may fire it.
   const registers = (f: string) => /convex-helpers\/server\/triggers|\.\s*register\s*\(/.test(start(f));
@@ -291,7 +299,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
       code: "file-not-converted",
       message:
         `the codemod failed on this file (${error}), and left all of it out. The module in its place throws as it loads, with the original in comments, so the app cannot run until you port it by hand` +
-        `${registers(f) ? "; the triggers it registers go in ember/triggers.ts" : ""}. ` +
+        `${registers(f) ? "; the triggers it registers go in ember/triggers.ts, where they run on the writes of every mutation, also of those built without `wrapDB`: check what else writes to their tables" : ""}. ` +
         `${users.length ? `${users.join(", ")} import${users.length === 1 ? "s" : ""} it: what ${users.length === 1 ? "it calls" : "they call"} there is taken as not known, and stays as it was, \`await\` included. ` : ""}` +
         "This is a fault of the codemod, not of your code: report it with the error, or change what it fails on and run the codemod again",
     });
@@ -401,7 +409,13 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
   }
   if (threw.size) throw new FileError(threw);
   lostModules();
-  inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => a.reportBlocked());
+  inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => {
+    a.reportBlocked();
+    triggersItem(a);
+    dbUsesItem(a);
+    claimsItem(a);
+    unconvertedItems(a);
+  });
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
     outputs.set(f, text);
     files.push({ file: f, status: "generated", changes });
@@ -495,6 +509,7 @@ function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): Mi
     libraries,
     crons,
     roots: rootReport(a, findings),
+    followed: a.followed,
   };
   const report = renderReport(result, options);
 

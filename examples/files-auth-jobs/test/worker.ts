@@ -11,7 +11,9 @@ import authConfig from "../ember/auth.config.ts";
 import crons from "../ember/crons.ts";
 import createEngine from "@freecorps/ember-server";
 import schema from "../ember/schema.ts";
+import http from "../ember/http.ts";
 import * as files from "../ember/files.ts";
+import * as invites from "../ember/invites.ts";
 import * as orgs from "../ember/orgs.ts";
 import * as rates from "../ember/rates.ts";
 import * as users from "../ember/users.ts";
@@ -78,9 +80,10 @@ export const clock = { skew: 0 };
 // Auth's rate limiter runs here too (#285).
 const worker = createEmberWorker({
   schema,
-  functions: { files, orgs, rates, users, testing },
+  functions: { files, invites, orgs, rates, users, testing },
   // ember/ember.config.ts: the app's dashboard screens (dashboard.test.ts).
   app,
+  http,
   crons,
   auth,
   replicas: outbox.replicas,

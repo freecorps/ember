@@ -78,6 +78,10 @@ export const send = mutation({
 - Queries and mutations: `ctx.db` (get, query with `withIndex` / `withSearchIndex` / `filter` / `paginate`, and in
   mutations insert, patch, replace, delete, increment), `ctx.auth`, `ctx.storage`, `ctx.scheduler`; mutations also
   have `ctx.sql` (private SQL tables) and `ctx.random()`.
+- `ctx.tokens`: `mint` in mutations and actions, `verify` in actions and HTTP actions. For what the app hands out (an
+  invitation, a share link, OAuth `state`): the token leads a request with no session back to the shard that minted it.
+  The row that holds its `hash` decides access and one-time use
+  ([`routing.md`](https://github.com/freecorps/ember/blob/main/docs/design/routing.md)).
 - Actions: `ctx.runQuery` / `runMutation` / `runAction`, `ctx.onShard(shard)`, `ctx.shards` (`list`, `fanOut`),
   `ctx.env`, `ctx.storage` (bytes and URLs), `ctx.images`, `ctx.browser`, vector and AI search.
 - `ctx.auth.getUserIdentity()` / `ctx.auth.require()` return an `Identity<Claims>`. With `ember/auth.config.ts`,

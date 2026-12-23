@@ -114,7 +114,7 @@ describe("the shard's colo (feature rum)", () => {
   it("probe: EMBER_COLO, none locally, else the trace's colo line (failures are unknown, never thrown)", async () => {
     expect(await probeColo({ EMBER_COLO: "GRU" })).toBe("GRU");
     expect(await probeColo({ EMBER_COLO: "nope" })).toBeNull();
-    expect(await probeColo({ EMBER_ENV: "local" }, () => Promise.reject(new Error("not called")))).toBeNull();
+    expect(await probeColo({ EMBER_LOCAL_DEV: "1" }, () => Promise.reject(new Error("not called")))).toBeNull();
     const seen: string[] = [];
     const trace = (async (u: RequestInfo | URL) => (seen.push(String(u)), new Response("fl=1\nh=www.cloudflare.com\nip=203.0.113.9\ncolo=MIA\nloc=BR\n"))) as typeof fetch;
     expect(await probeColo({}, trace)).toBe("MIA");
@@ -163,7 +163,7 @@ describe("the shard's colo (feature rum)", () => {
     expect(sync.get(onFound)).toBeNull();
     await sync.settled();
     // The environment settles it without a probe.
-    expect(new ColoCache({ EMBER_ENV: "local" }, (() => Promise.reject(new Error("not called"))) as typeof fetch).get(onFound)).toBeNull();
+    expect(new ColoCache({ EMBER_LOCAL_DEV: "1" }, (() => Promise.reject(new Error("not called"))) as typeof fetch).get(onFound)).toBeNull();
     expect(new ColoCache({ EMBER_COLO: "GRU" }).get(onFound)).toBe("GRU");
   });
 

@@ -848,6 +848,9 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           if (typeof own === "function") await own.call(this, info, hasWork ? (rearmed ? null : running) : undefined);
           // That alarm's own writes may have ended sessions.
           if (sessions && sessionsJournaled(dbOf(storage).sql)) await armAt(storage, sessionConversion.at(dbOf(storage).sql));
+          // Org data written since the replication turn ended: by that alarm (D-94's backfill), or by a request while it
+          // ran, which leaves an alarm already due as it is, and that alarm then replaces it with its own next one (#584).
+          if (reader && hasWork) await armForJournal(storage);
           // A waiting snapshot's asks (one per home, each bounded) never hold the turns above (re-check C m-1).
           await turn?.asked;
         }
@@ -1028,7 +1031,6 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       for (const name of ["fetch", "handle", "api", "importAuthTables", "importUsers", "adminRevoke", "applyCommands", "remote", "deliver"]) {
         const orig = (Auth.prototype as Record<string, unknown>)[name];
         if (typeof orig !== "function") continue;
-        const replicated = reader !== null && name !== "remote" && name !== "deliver";
         Object.defineProperty(WithOutbox.prototype, name, {
           configurable: true,
           writable: true,
@@ -1038,7 +1040,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             } finally {
               const { storage } = this.ctx;
               const { sql } = dbOf(storage);
-              if (replicated && reader!.journalPending(sql)) await armAt(storage, replicaConversion.at(sql));
+              if (reader?.journalPending(sql)) await armAt(storage, replicaConversion.at(sql));
               if (sessionsReady.has(sql) && sessionsOf(this) && sessionsJournaled(sql)) await armAt(storage, sessionConversion.at(sql));
             }
           },
