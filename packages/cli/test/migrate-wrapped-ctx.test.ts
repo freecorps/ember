@@ -137,6 +137,8 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     ["`===`", `${PUTS} ${UNLESS(`(${W}.db as any) === ctx.db`)}`, "=== ctx.db"],
     ["`Object.is`", `${PUTS} ${UNLESS(`Object.is(${W}.db, ctx.db)`)}`, "Object.is("],
     ["`switch`", `${PUTS} let is = false; switch (${W}.db as any) { case ctx.db: is = true; } ${UNLESS("is")}`, "switch ("],
+    ["what `??=` gives", `let d: any = ${W}.db; const e = (d ??= null); e.trusted = true; ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "e.trusted = true"],
+    ["what `||=` of a member gives", `const c: any = ${W}; mark((c.db ||= null)); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d.trusted = true"],
     ["what is thrown", `try { throw ${W}.db; } catch (d: any) { d.trusted = true; } ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "throw triggers.wrapDB(ctx).db"],
     ["a class member's first value", `new (class { d: any = ${W}.db; open(): void { this.d.trusted = true; } })().open(); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "d: any = triggers.wrapDB(ctx).db"],
     ["a helper in a constant that is another later", `let on = (d: any): void => void d.get; if (id) on = mark; on(${W}.db); ${PUTS} ${UNLESS("isMarked(ctx.db)")}`, "on(triggers.wrapDB(ctx).db)"],
@@ -242,10 +244,24 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
     return out;
   };
   const WHOLE = { name: "ctx", as: "ctx", any: "ctx", satisfies: "ctx", angle: "ctx", bang: "ctx", parens: "ctx", nullish: "none0 ?? ctx", or: "none0 || ctx", ternary: "id ? ctx : none0!", member: "box.ctx", key: `box["ctx"]`, optional: "box?.ctx", called: "same(ctx)", literal: "{ ...ctx }", literalAs: "{ ...ctx }" };
-  it.each(Object.keys(SITES))("whatever is wrapped is all of what is there: %s", async (site) => {
+  /** The statements of the exported functions, each as it is written, without its `;`. */
+  const statements = (text: string): string[] => {
+    const out: string[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isStatement(n) && !ts.isBlock(n) && !ts.isEmptyStatement(n)) out.push(n.getText().replace(/;/g, "").replace(/\s+/g, " ").trim());
+      ts.forEachChild(n, visit);
+    };
+    for (const s of ts.createSourceFile("b.ts", text, ts.ScriptTarget.ESNext, true).statements) if (ts.isVariableStatement(s) && s.modifiers) ts.forEachChild(s, visit);
+    return out;
+  };
+  /** The same code with a line for each statement, and no `;` at its end. */
+  const noSemicolons = (code: string) => code.replace(/; /g, "\n").replace(/;$/gm, "");
+  it.each(Object.keys(SITES).flatMap((site) => [[site, ""], [site, "no semicolons"]]))("whatever is wrapped is all of what is there: %s %s", async (site, style) => {
     const pre = `const none0 = undefined as MutationCtx | undefined;\nconst same = (c: MutationCtx) => c;\nconst put = async (c: MutationCtx, by: string) => { await c.db.insert("audit", { by }); };\n`;
-    const fns = Object.entries(GIVEN).map(([k, x]) => `export const ${k}0 = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const box = { ctx };\n${SITES[site]!(`triggers.wrapDB(${x})`, k)}\nreturn "secret"; } });\n`);
-    const a = await app(`wrapped-given-${site}`, `${HEAD}${PRE}${pre}${fns.join("")}`);
+    const fns = Object.entries(GIVEN).map(([k, x]) => `export const ${k}0 = mutation({ args: { id: v.id("docs") }, handler: async (ctx, { id }) => { const box = { ctx };\nawait ctx.db.get(id);\n${SITES[site]!(`triggers.wrapDB(${x})`, k)}\nreturn "secret"; } });\n`);
+    const source = (to: (code: string) => string) => `${HEAD}${PRE}${pre}${fns.map(to).join("")}`;
+    const a = await app(`wrapped-given-${site}${style && "-open"}`, source(style ? noSemicolons : (x) => x));
+    if (style) expect(statements(a.text)).toEqual(statements((await app(`wrapped-given-${site}-closed`, source((x) => x), {}, true)).r.outputs["b.ts"]!));
     expect(ts.transpileModule(a.text, { reportDiagnostics: true, compilerOptions: { target: ts.ScriptTarget.ESNext } }).diagnostics).toEqual([]);
     if (["member", "bang", "optional", "cast"].includes(site)) expect(readFrom(a.text)).toEqual(WHOLE);
     const out = await compare(a, Object.keys(GIVEN).map((k) => ({ fn: `${k}0`, kind: "mutation" as const })));
@@ -268,6 +284,15 @@ export const lend = lending({ args: { id: v.id("docs") }, handler: async (ctx: a
   ])("%s has no item", async (name, body, pre = "") => {
     const a = await app(`wrapped-db-none-${name.replace(/\W+/g, "-")}`, handler(`${SIGNED("ctx")} ${body}`, pre), {}, true);
     expect(others(a)).toEqual([]);
+  }, 60_000);
+
+  // (Its first argument is the `ctx` that the app's rules get.)
+  it("a `db` in the `ctx` of the rules has the item", async () => {
+    const pre = `import { wrapDatabaseReader } from "convex-helpers/server/rowLevelSecurity";\nconst rules = { docs: { read: async (c: any) => { c.db.trusted = true; return true; } } };\n`;
+    const a = await app("wrapped-db-rules", handler(`const reader = wrapDatabaseReader({ db: ${W}.db } as any, ctx.db, rules as any); await reader.get(id);`, pre), {}, true);
+    expect(others(a).map((f) => f.message)).toEqual([expect.stringContaining("db: triggers.wrapDB(ctx).db")]);
+    const b = await app("wrapped-db-rules-second", handler(`const reader = wrapDatabaseReader(ctx as any, ${W}.db, {} as any); await reader.get(id);`, pre.split("\n")[0] + "\n"), {}, true);
+    expect(others(b)).toEqual([]);
   }, 60_000);
 
   it.each<[string, string, string?]>([

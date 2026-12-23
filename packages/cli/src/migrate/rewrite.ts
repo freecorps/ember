@@ -147,11 +147,33 @@ export class FileRewriter {
     this.addImport(from, imported, type, local);
     return local;
   }
+  /**
+   * Code without semicolons: a statement that now starts with what would go on the one before it (`await f(x)` → `(x)(…)`) gets a
+   * `;`. Asked of what is written, once every edit is made, so no rewrite has to think of it. `own`: the edits of a copy.
+   */
+  private separate(within: ts.Node, own?: Edits): void {
+    const all = () => [...this.e.list, ...(own?.list ?? [])];
+    const starts = new Set(all().map((e) => e.start));
+    const visit = (n: ts.Node): void => {
+      const list = ts.isBlock(n) || ts.isSourceFile(n) || ts.isCaseOrDefaultClause(n) || ts.isModuleBlock(n) ? n.statements : undefined;
+      list?.forEach((st, i) => {
+        const at = st.getStart(this.sf);
+        const before = list[i - 1];
+        if (!before || !starts.has(at) || !ts.isExpressionStatement(st) || this.sf.text[before.end - 1] === ";") return;
+        if (all().some((e) => !e.parts && e.end > e.start && e.start <= at && e.end >= st.end)) return;
+        const text = this.e.renderWith(at, st.end, own?.list ?? []).replace(/^(\s|\/\/.*\n|\/\*[^]*?\*\/)+/, "");
+        if (/^[([`+\-/<]/.test(text)) (own ?? this.e).prepend(at, ";", all());
+      });
+      ts.forEachChild(n, visit);
+    };
+    visit(within);
+  }
   /** The synchronous copies of this file's mixed-ctx helpers (#238 item 5), each right after its original. */
   private twins(): void {
     for (const t of this.a.twins.values()) {
       const st = t.c.mixed!.stmt;
       if (st.getSourceFile() !== this.sf) continue;
+      this.separate(st, t.edits);
       const copy = this.e.renderWith(st.getStart(this.sf), st.end, t.edits.list);
       const doc = `/** \`${t.c.mixed!.name.text}\` for queries and mutations (synchronous): added by \`ember migrate convex\`, actions keep the original. Keep the two in step. */`;
       this.e.insert(st.end, `\n\n${doc}\n${copy}`);
@@ -200,6 +222,7 @@ export class FileRewriter {
     const routes = this.st.routes?.apply(this.sf, this.e, (n) => this.deleteLine(n));
     if (routes) this.count("routes on Ember's own paths left out", routes);
     this.triggerRegistrations();
+    this.separate(this.sf);
     this.twins();
     this.imports();
     if (!this.e.size) return null;

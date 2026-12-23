@@ -19,8 +19,12 @@ const METHODS = new Set(["get", "query", "insert", "patch", "replace", "delete",
 /** What any object or function has, and may give the `db` itself, or change it. (Another name is of no `db`, until it is written: that is named.) */
 const INHERITED = new Set(["then", "catch", "finally", "bind", "call", "apply", "constructor", "valueOf", "isPrototypeOf", "__proto__", "__defineGetter__", "__defineSetter__"]);
 const SAME = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken]);
-/** The modules of convex-helpers that read through the `db` they are given, and keep it for nothing else. */
-const READS = /^convex-helpers\/(validators|server\/(relationships|rowLevelSecurity|pagination|stream))(\.js)?$/;
+/** The modules of convex-helpers that read through the `db` they are given, and keep it for nothing else. (rowLevelSecurity: the second
+ * argument; the first is a `ctx`, which the app's rules get.) */
+const READS = /^convex-helpers\/(validators|server\/(relationships|pagination|stream))(\.js)?$/;
+const RULED = /^convex-helpers\/server\/rowLevelSecurity(\.js)?$/;
+/** `d ??= x`, `d ||= x`: written, and what it gives may be `d` itself. */
+const isKept = (x: ts.Node): boolean => ts.isBinaryExpression(x.parent) && x.parent.left === x && (x.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken || x.parent.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken);
 const ROOTS = ["db", "innerDb"];
 
 type Member = ts.PropertyAccessExpression | ts.ElementAccessExpression | ts.BindingElement | ts.PropertyAssignment | ts.ShorthandPropertyAssignment | ts.CallExpression | ts.SetAccessorDeclaration;
@@ -43,7 +47,7 @@ export function strayDbUses(a: Analysis): ts.Node[] {
     seen.add(name);
     if (ts.isIdentifier(name)) {
       if (a.references.exposed(name.parent)) stray.add(name);
-      for (const r of a.references.of(name.parent)) if (r !== name && !isWritten(outerOf(r)) && !ts.isTypeQueryNode(r.parent)) use(r);
+      for (const r of a.references.of(name.parent)) if (r !== name && (!isWritten(outerOf(r)) || isKept(outerOf(r))) && !ts.isTypeQueryNode(r.parent)) use(r);
       return;
     }
     for (const el of name.elements) {
@@ -79,6 +83,7 @@ export function strayDbUses(a: Analysis): ts.Node[] {
       if (INHERITED.has(name) && !(ts.isCallExpression(call) && call.expression === y && isOwnThis(a, x, call.arguments[0]))) stray.add(call);
       return;
     }
+    if (isKept(x)) return use(p as ts.Expression);
     // (`validate(v.id("books"), id, { db: ctx.db })`)
     const o = (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && outerOf(p.parent).parent;
     if (o && ts.isCallExpression(o) && READS.test(a.importOf(skipOuter(o.expression))?.module ?? "")) return;
@@ -87,7 +92,8 @@ export function strayDbUses(a: Analysis): ts.Node[] {
       if (p.expression === x) return;
       const callee = skipOuter(p.expression);
       if (ts.isPropertyAccessExpression(callee) && isOwnThis(a, skipOuter(callee.expression), x)) return;
-      return READS.test(a.importOf(callee)?.module ?? "") ? undefined : give(p, p.arguments.indexOf(x));
+      const from = a.importOf(callee)?.module ?? "";
+      return READS.test(from) || (RULED.test(from) && p.arguments[1] === x) ? undefined : give(p, p.arguments.indexOf(x));
     }
     if ((ts.isVariableDeclaration(p) || ts.isBindingElement(p) || (ts.isParameter(p) && !ts.isParameterPropertyDeclaration(p, p.parent))) && p.initializer === x) return bind(p.name);
     if (ts.isConditionalExpression(p)) return p.condition === x ? undefined : use(p);

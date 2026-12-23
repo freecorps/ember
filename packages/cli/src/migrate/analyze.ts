@@ -2200,10 +2200,7 @@ export class Analysis {
           const x = n.expression;
           if (!(ts.isCallExpression(x) && this.promiseStatic(x) === "reject" && this.rejectAnchor(x))) {
             if (!this.awaits.plain(x)) check(n, x);
-            else {
-              e.delete(n.getStart(sf), x.getStart(sf));
-              if (this.joins(n)) e.insert(n.getStart(sf), ";");
-            }
+            else e.delete(n.getStart(sf), x.getStart(sf));
           }
           count("await removed");
           // `(await f(x)).name` → `f(x).name`: the parentheses were the await's.
@@ -2293,25 +2290,6 @@ export class Analysis {
   }
   /** What is checked when it runs, by the function it is in (the outermost one). */
   private readonly checks = new Map<Candidate, ts.Node[]>();
-
-  /** Whether the statement that starts with this `await` would go on the one before it, which has no `;`, without it. */
-  private joins(n: ts.AwaitExpression): boolean {
-    if (!this.isAfterOpen(n)) return false;
-    const sf = n.getSourceFile();
-    let x: ts.Expression = n.expression;
-    while (ts.isCallExpression(x) && this.promiseStatic(x) && x.arguments[0]) x = x.arguments[0];
-    return /[([`+\-/<]/.test(sf.text[x.getStart(sf)] ?? "") || isSettle(skipOuter(n.expression));
-  }
-
-  /** Whether a statement starts with `n`, and the one before it has no `;`. */
-  private isAfterOpen(n: ts.Node): boolean {
-    const sf = n.getSourceFile();
-    let st: ts.Node = n;
-    while (st.parent && !ts.isStatement(st) && st.parent.getStart(sf) === n.getStart(sf)) st = st.parent;
-    if (!ts.isExpressionStatement(st) || !(ts.isBlock(st.parent) || ts.isSourceFile(st.parent) || ts.isCaseOrDefaultClause(st.parent) || ts.isModuleBlock(st.parent))) return false;
-    const before = st.parent.statements[st.parent.statements.indexOf(st) - 1];
-    return !!before && sf.text[before.end - 1] !== ";";
-  }
 
   /** `crypto.subtle.digest("SHA-256", d)` → `sha256(d)`, `sign("HMAC", k, d)` → `hmacSha256(k, d)`, `importKey(..., k, ...)` → `k`. */
   private cryptoEdits(n: ts.CallExpression, plan: CryptoPlan, e: Edits, imp: (module: string, imported: string) => string, count: (what: string) => void): void {
@@ -2449,12 +2427,8 @@ export class Analysis {
     const cb = this.callbackOf(h);
     const takes = !cb || paramsOf(cb).length > 0;
     const call = (arg: Array<string | [number, number]>): Array<string | [number, number]> => (ts.isIdentifier(skipOuter(h)) ? [H, "(", ...arg, ")"] : ["(", H, ")(", ...arg, ")"]);
-    // (Of `x.then(f).then(g)` only the last one starts the statement.)
-    let last: ts.Node = n;
-    while (last.parent.getStart(sf) === n.getStart(sf) && !isSettle(last.parent) && !ts.isStatement(last.parent)) last = last.parent;
-    const semi = !isSettle(last.parent) && this.isAfterOpen(n) ? [";"] : [];
     if (name === "then") {
-      e.rearrange(n.getStart(sf), n.end, [...semi, ...(takes ? call(R) : ["(", ...R, ", ", ...call([]), ")"])]);
+      e.rearrange(n.getStart(sf), n.end, takes ? call(R) : ["(", ...R, ", ", ...call([]), ")"]);
       count(".then(f) → f(x)");
       return;
     }
@@ -2467,7 +2441,7 @@ export class Analysis {
     const handler = name === "catch" && takes ? call([err]) : call([]);
     const open = name === "finally" ? "; } finally { " : takes ? `; } catch (${err}${CAUGHT_TYPE}) { ` : "; } catch { ";
     if (stmt) e.rearrange(stmt.getStart(sf), stmt.end, ["try { ", ...R, open, ...handler, "; }"]);
-    else e.rearrange(n.getStart(sf), n.end, [...semi, "(() => { try { return ", ...R, name === "finally" ? open : `${open}return `, ...handler, "; } })()"]);
+    else e.rearrange(n.getStart(sf), n.end, ["(() => { try { return ", ...R, name === "finally" ? open : `${open}return `, ...handler, "; } })()"]);
     count(`.${name}(f) → try/${name}`);
   }
 
@@ -2541,7 +2515,7 @@ export class Analysis {
     for (const call of new Set(this.thens(sf).map((x) => x.call))) {
       if (!call) continue;
       const range = [call.getStart(sf), call.end] as const;
-      e.rearrange(...range, [`${this.isAfterOpen(call) ? ";" : ""}(async () => `, range, ")()"]);
+      e.rearrange(...range, ["(async () => ", range, ")()"]);
       count("calls kept a Promise for `.then()`");
     }
   }
