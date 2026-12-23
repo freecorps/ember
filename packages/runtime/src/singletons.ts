@@ -32,6 +32,8 @@
 //   `globalThis[Symbol.for("ember.singletonStub")]` (`installSingletonHook`): `(kind, method) => void`, count only. The
 //   hook never sees the stub or the call's arguments, and cannot replace either: auth wraps its stub itself.
 
+import { setActionScope } from "@freecorps/ember-server";
+
 export type SingletonKind = "global" | "system" | "auth" | "root";
 
 /** RPCs made to each singleton Durable Object. */
@@ -50,11 +52,18 @@ interface Als<T> {
   run<R>(store: T, fn: () => R): R;
   getStore(): T | undefined;
 }
-type AlsModule = { AsyncLocalStorage?: new () => Als<Required<SingletonCounts>> };
+type AlsModule = { AsyncLocalStorage?: new <T>() => Als<T> };
 
 let als: Als<Required<SingletonCounts>> | null = null;
 /** The dynamic import of `node:async_hooks` while it is under way (`nodejs_als` without `nodejs_compat`), else null. */
 let alsLoading: Promise<void> | null = null;
+
+/** The two scopes of the runtime: these counts, and which action is running, for `syncValue` (server sync-value.ts). */
+function openScopes(Scope: new <T>() => Als<T>): void {
+  if (als) return;
+  als = new Scope();
+  setActionScope(new Scope<object | undefined>());
+}
 
 /**
  * Loads AsyncLocalStorage without a static `node:` import (a Worker without `nodejs_compat`/`nodejs_als` could not
@@ -71,7 +80,7 @@ function loadAls(): void {
     const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
     const m = proc?.getBuiltinModule?.("node:async_hooks") as AlsModule | undefined;
     if (m?.AsyncLocalStorage) {
-      als = new m.AsyncLocalStorage();
+      openScopes(m.AsyncLocalStorage);
       return;
     }
   } catch {
@@ -82,7 +91,7 @@ function loadAls(): void {
   alsLoading = import(/* @vite-ignore */ specifier)
     .then(
       (m: AlsModule) => {
-        if (!als && m.AsyncLocalStorage) als = new m.AsyncLocalStorage();
+        if (m.AsyncLocalStorage) openScopes(m.AsyncLocalStorage);
       },
       () => undefined,
     )
