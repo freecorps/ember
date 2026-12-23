@@ -85,6 +85,8 @@ export class Database {
   private given(n: ts.Node, changes: Map<Held, string>, seen: ReadonlySet<ts.Node>): void {
     const next = [...changes];
     const done = new Map<Held, string>();
+    const callsOf = new Map<FnNode, Array<{ in_: ts.Node; x?: ts.CallExpression | ts.NewExpression }>>();
+    if (next.length) for (const in_ of seen) for (const { f, x } of this.ownOf(in_).calls) callsOf.get(f)?.push({ in_, x }) ?? callsOf.set(f, [{ in_, x }]);
     for (const [d, how] of next) {
       const f = typeof d === "string" ? undefined : ts.isParameter(d) ? d.parent : isFnNode(d) ? d : undefined;
       const body = f && (f as FnNode).body;
@@ -92,7 +94,7 @@ export class Database {
       done.set(d, how);
       if (!this.isIn(n, f)) changes.delete(d);
       const to = new Map<Held, string>();
-      const calls = [...seen].flatMap((in_) => this.ownOf(in_).calls.filter((c) => c.f === f).map((c) => ({ in_, x: c.x })));
+      const calls = callsOf.get(f as FnNode) ?? [];
       if (!calls.length) to.set("any", "");
       for (const { in_, x } of calls) for (const e of x ? this.argsOf(x, f as FnNode, d) : []) e ? this.changed(e, how, to, in_, true) : to.set("any", "");
       for (const [y, as] of to) {
@@ -289,11 +291,12 @@ export class Database {
   private readonly filled = new Map<ts.Node, ReturnType<Database["fills"]>>();
   /** Whether all of it is `isOwn`. */
   private isFilledOwn(d: ts.VariableDeclaration, isOwn: (x: ts.Expression) => boolean): boolean {
-    if (this.asking.has(d)) return true;
+    if (this.asking.has(d)) return (this.isCut = true);
     this.asking.add(d);
     const { put, given } = this.fills(d);
     const ok = !given.length && put.every(isOwn);
     this.asking.delete(d);
+    this.isWhole();
     return ok;
   }
   /** `new Denied("...")`: what making one of a class of the app runs. False when it is not all seen. */
@@ -411,15 +414,21 @@ export class Database {
       this.valuesOf(d, all, (x) => this.roots(x, x, all!, isPart), isPart);
       // (Put there by a function, of what it was given: whose that is, is not known here.)
       for (const x of [...all]) if (x !== d && typeof x !== "string" && (ts.isParameter(x) || isFnNode(x)) && !this.isIn(d, ts.isParameter(x) ? x.parent : x)) all.add("any");
-      // (`a.b = b; b.a = a`: what was found on the way of the one is not all that the other holds.)
       this.busy.delete(d);
-      if (!this.busy.size) this.isCut = false;
-      else if (this.isCut) known.delete(d);
+      if (!this.isWhole()) known.delete(d);
     }
     for (const x of all) to.add(x);
   }
   private readonly busy = new Set<ts.Node>();
   private isCut = false;
+  /**
+   * Whether what was just found may be kept. `a.b = b; b.a = a`: what is found on the way of the one is not all that the
+   * other holds, and neither is what a function gives while it is asked. Only the first that was asked has it all.
+   */
+  private isWhole(): boolean {
+    if (!this.busy.size && !this.asking.size) this.isCut = false;
+    return !this.isCut;
+  }
   private readonly holding = [new Map<ts.Node, Set<Held>>(), new Map<ts.Node, Set<Held>>()] as const;
   /** What `d` may hold: what it is made of, set to, and filled with. */
   private valuesOf(d: ts.Declaration, to: Set<Held>, visit: (x: ts.Expression) => void, isPart: boolean): void {
@@ -435,16 +444,22 @@ export class Database {
     for (const { x, f, i } of given) {
       const p = f.parameters[i];
       if (!p || !f.body || p.dotDotDotToken || !ts.isIdentifier(p.name)) to.add("any");
-      else this.through(x, f, to, visit, (y, all) => this.valuesOf(p, all, y, true));
+      else this.through(x, f, p, to, visit, (y, all) => this.valuesOf(p, all, y, true));
     }
   }
-  /** What `ask` finds in the body of `f`, seen from its call `x`: for a parameter, what the call gives. */
-  private through(x: ts.CallExpression, f: FnNode, to: Set<Held>, visit: (x: ts.Expression) => void, ask: (visit: (x: ts.Expression) => void, all: Set<Held>) => void): void {
-    if (this.asking.has(f)) return; // (it calls itself: what it gives is what the first call does)
-    this.asking.add(f);
-    const all = new Set<Held>();
-    ask((y) => this.roots(y, f.body!, all), all);
-    this.asking.delete(f);
+  private readonly inside = new Map<ts.Node, ReadonlySet<Held>>();
+  /** What `ask` finds in the body of `f`, seen from its call `x`: for a parameter, what the call gives. (`of`: `f`, or its parameter that is asked for. What is found there is the same for every call.) */
+  private through(x: ts.CallExpression, f: FnNode, of: ts.Node, to: Set<Held>, visit: (x: ts.Expression) => void, ask: (visit: (x: ts.Expression) => void, all: Set<Held>) => void): void {
+    let all = this.inside.get(of);
+    if (!all) {
+      if (this.asking.has(f)) return void (this.isCut = true); // (it calls itself: what it gives is what the first call does)
+      this.asking.add(f);
+      const found = new Set<Held>();
+      ask((y) => this.roots(y, f.body!, found), found);
+      this.asking.delete(f);
+      if (this.isWhole()) this.inside.set(of, found);
+      all = found;
+    }
     for (const h of all) {
       if (typeof h === "string" || !(h === (f as ts.Node) || (ts.isParameter(h) && h.parent === f))) to.add(h);
       else for (const e of this.argsOf(x, f, h)) e ? visit(e) : to.add("any");
@@ -464,7 +479,7 @@ export class Database {
         const f = this.functionOf(x.expression);
         if (f) {
           if (!f.body || f.asteriskToken || a.declaredAs(skipOuter(x.expression)).length > 1) return void to.add("any");
-          return this.through(x, f, to, visit, (y) => a.returnsOf(f).forEach((r) => r && y(r)));
+          return this.through(x, f, f, to, visit, (y) => a.returnsOf(f).forEach((r) => r && y(r)));
         }
         // (What a package keeps, and gives.)
         const d = a.checker.getResolvedSignature(x)?.declaration;
@@ -474,7 +489,7 @@ export class Database {
           const cb = this.callback(e);
           const gives = (y: (r: ts.Expression) => void): void => (cb ? a.returnsOf(cb).forEach((r) => r && y(r)) : undefined);
           if (cb && cb === skipOuter(e)) gives(visit);
-          else if (cb?.body) this.through(x, cb, to, visit, gives);
+          else if (cb?.body) this.through(x, cb, cb, to, visit, gives);
         }
       }
       if (ts.isIdentifier(x) && !(ts.isPropertyAccessExpression(x.parent) && x.parent.name === x)) {
@@ -530,13 +545,21 @@ export class Database {
   }
   /** The object that `e` gives is changed, or (`deep`) a part of it: whose it may be, when it is not `n`'s own. */
   private changed(e: ts.Expression, how: string, to: Map<Held, string>, n: ts.Node, deep = false): void {
-    if (this.isOwn(e, n, deep)) return;
-    const all = new Set<Held>();
     const x = skipOuter(e);
-    this.roots(ts.isSpreadElement(x) ? x.expression : x, n, all, deep || !ts.isIdentifier(x));
+    const kept = this.heldBy[deep ? 1 : 0];
+    let of = kept.get(e);
+    if (!of) kept.set(e, (of = new Map()));
+    let all = of.get(n); // (asked again for each that comes to the call)
+    if (!all) {
+      const found = new Set<Held>();
+      if (!this.isOwn(e, n, deep)) this.roots(ts.isSpreadElement(x) ? x.expression : x, n, found, deep || !ts.isIdentifier(x));
+      if (this.isWhole()) of.set(n, found);
+      all = found;
+    }
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     for (const y of all) change(to, y, y === d ? how : "");
   }
+  private readonly heldBy = [new Map<ts.Node, Map<ts.Node, ReadonlySet<Held>>>(), new Map<ts.Node, Map<ts.Node, ReadonlySet<Held>>>()] as const;
   private isIn(d: ts.Node | undefined, n: ts.Node): d is ts.Declaration {
     return !!d && n.pos <= d.pos && d.end <= n.end && d.getSourceFile() === n.getSourceFile();
   }

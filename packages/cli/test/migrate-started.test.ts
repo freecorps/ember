@@ -272,6 +272,10 @@ const CASES: Record<string, Record<string, Case>> = {
     "closures, one of which asks the `Set`": { body: `const seen = new Set<string>(); let n = 0; const a = async () => { ${WAIT} seen.add("a"); }; const b = async () => { n = seen.size; }; await Promise.all([a(), b()]); if (n) return "late";` },
     "closures that push to one list": { body: `const all: string[] = []; const a = async () => { ${WAIT} all.push("a"); }; const b = async () => { all.push("b"); }; await Promise.all([a(), b()]); if (all[0] === "a") return "late";` },
     "closures that set two literals": { body: `let last = ""; const a = async () => { ${WAIT} last = "a"; }; const b = async () => { last = "b"; }; await Promise.all([a(), b()]); if (last === "b") return "late";` },
+    // (What a function gives is worked out once: what its own call gives it is still looked up for each call.)
+    "what a function gives, first of its own and then of a shared object": { pre: `const same31 = (x: { n: number }) => x;\nconst BOX31 = { n: 0 };\nasync function bump31(ctx: QueryCtx) { const mine = same31({ n: 1 }); mine.n++; ${WAIT} const box = same31(BOX31); box.n++; return mine.n; }\nasync function was31(ctx: QueryCtx) { return Number(BOX31.n); }`, body: `const was = BOX31.n; const [, n] = await Promise.all([bump31(ctx), was31(ctx)]); if (n === was) return "late";` },
+    "the same, only of its own": { converts: true, pre: `const same32 = (x: { n: number }) => x;\nconst BOX32 = { n: 0 };\nasync function bump32(ctx: QueryCtx) { const mine = same32({ n: 1 }); mine.n++; ${WAIT} return mine.n; }\nasync function was32(ctx: QueryCtx) { return Number(same32(BOX32).n); }`, body: `const [m, n] = await Promise.all([bump32(ctx), was32(ctx)]); if (m !== 2 || n !== 0) ${DENIED}` },
+    "functions that call each other, asked from both ends": { pre: `type Link33 = { n: number; next?: Link33 };\nconst END33: Link33 = { n: 0 };\nfunction even33(x: Link33): Link33 { return x.next ? odd33(x.next) : x; }\nfunction odd33(x: Link33): Link33 { return x.next ? even33(x.next) : END33; }\nasync function read33(ctx: QueryCtx) { const mine: Link33 = { n: 1 }; even33(mine).n++; return mine.n; }\nasync function bump33(ctx: QueryCtx) { ${WAIT} const mine: Link33 = { n: 1 }; odd33(mine).n++; return mine.n; }\nasync function was33(ctx: QueryCtx) { return Number(END33.n); }`, body: `await read33(ctx); const was = END33.n; const [, n] = await Promise.all([bump33(ctx), was33(ctx)]); if (n === was) return "late";` },
   },
   "a list of calls": {
     "of a `Set`": { converts: true, body: `const docs = await Promise.all([...new Set([id, id])].map((x) => ctx.db.get(x))); if (docs.length !== 1 || !(await signedIn(ctx))) ${DENIED}` },
@@ -470,6 +474,19 @@ async function readRules(ctx: QueryCtx) { ${WAIT} const rows = await ctx.db.quer
     // Nothing of the package is converted, or reported.
     expect(Object.keys(a.r.outputs).filter((f) => f.includes("shared"))).toEqual([]);
     expect(a.r.findings.filter((f) => f.file.includes("shared"))).toEqual([]);
+  });
+  // Each function calls the one before it twice: 2^17 ways down, of which each function is read once.
+  it("reads each function of a long chain once", async () => {
+    const LEVELS = 17;
+    const chain = (end: string) =>
+      `export interface Box { n: number; a?: Box; b?: Box }\nconst KEPT: Box = { n: 0 };\nexport function f0(x: Box, y: Box): Box { return ${end}; }\n` +
+      Array.from({ length: LEVELS }, (_, i) => `export function f${i + 1}(x: Box, y: Box): Box { return { n: 1, a: f${i}(x, y), b: f${i}(y, x) }; }\n`).join("");
+    const code = `import { query } from "./_generated/server";\nimport type { QueryCtx } from "./_generated/server";\nimport { f${LEVELS} as made, type Box } from "@acme/shared";
+async function one(ctx: QueryCtx, x: Box) { await ctx.db.query("docs").first(); const y = made(x, x); y.a!.n++; return y.n; }
+export const f = query({ args: {}, handler: async (ctx) => { const [p, r] = await Promise.all([one(ctx, { n: 1 }), one(ctx, { n: 2 })]); return p + r; } });\n`;
+    const of = async (name: string, end: string) => (await app(name, code, { ...SOURCE, "../shared/src/prices.ts": chain(end) })).r.findings.filter((f) => f.severity === "manual").map((f) => f.message);
+    expect(await of("started-chain-own", "{ n: x.n }")).toEqual([]);
+    expect((await of("started-chain-kept", "KEPT")).join()).toMatch(/calls `one\(ctx, \{ n: 1 \}\)` beside `one\(ctx, \{ n: 2 \}\)`/);
   });
   it("has an item where only its types are there", async () => {
     const { r } = await app("started-shared-types", `${using}${fnOf("f0", READS)}`, { "../shared/package.json": '{ "name": "@acme/shared", "type": "module", "main": "./index.js", "types": "./index.d.ts" }', "../shared/index.d.ts": TYPES, "../shared/index.js": "" }, true);
