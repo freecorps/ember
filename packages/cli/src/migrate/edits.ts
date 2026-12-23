@@ -35,6 +35,11 @@ export class Edits {
     if (this.list.some((e) => !e.parts && e.start === start && e.end === end && e.text === text && start !== end)) return;
     this.list.push({ start, end, text, seq: seq++ });
   }
+  /** Replaces `[start, end)` whatever an edit of that same range had made of it. */
+  override(start: number, end: number, text: string): void {
+    for (let i = this.list.length; i--; ) if (this.list[i]!.start === start && this.list[i]!.end === end) this.list.splice(i, 1);
+    this.replace(start, end, text);
+  }
   delete(start: number, end: number): void {
     this.replace(start, end, "");
   }
