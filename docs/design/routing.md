@@ -249,7 +249,9 @@ range reads will need the list), and neither kind of bucket can lose the other's
 - **The name decides the role.** An older runtime does not know it, and would boot the empty object as an app shard and
   create the app's tables. Such an object takes its role back and drops them, **only if no table holds a row, a file or a
   job**. Otherwise it refuses every call, and `ember index status` names it. No app shard can have the name (shard names
-  begin with a letter), but nothing is deleted on that assumption alone.
+  begin with a letter), but nothing is deleted on that assumption alone. What such a runtime writes by itself is no data:
+  its own tables (`_ember_*`) and those of a full-text index. One that holds data stays an app shard, as a catalog bucket
+  would, so every directory call is refused with `DirectoryRole` (2b).
 - **`ember deploy --gradual`** is refused when the two versions differ in index-bucket support, as for the catalog's.
 
 **In an index bucket:**
@@ -259,6 +261,7 @@ range reads will need the list), and neither kind of bucket can lose the other's
 | `_ember_gidx` | `(ix, dk, src, id)` primary key, `WITHOUT ROWID`; `ep` | once per change |
 | `_ember_gidx_sources` | `src` (`AUTOINCREMENT`, so a number never names a second tenant), `(ix, shard)` unique; `ep`, `nonce`, `ver`, `more`, `floor`, `build`; partial indexes on those with `more` and those forgotten | once per delivered batch |
 | `_ember_gidx_indexes` | `ix`, `index_id` unique (null: removed, its rows are being deleted); `inc` (random), `build`, `ready`, `secret` (its check value), `since` (§3.7) | per build |
+| `_ember_gidx_sweep` | the one sweep that is owed: its cursor, and whether more became void behind it | per sweep, and per turn of it |
 
 **In the source shard:**
 
@@ -296,7 +299,7 @@ by `EMBER_DIR_GEN`, which wakes no idle shard.
    that writes the pairs, when none is due within 30 s, and a boot that finds pairs waiting sets it. Up to 500 pairs and
    1 MiB of keys per batch, **one batch in flight per lane**, at least 200 ms between two batches of a lane, up to 8
    lanes at once. A lane that fails backs off alone, from 1 to 60 s. Nothing is ever parked: a batch cannot fail because
-   of its data.
+   of its data. A batch also ends once the rows it reads are 1 MiB: a short key may be of a row that has a long one now.
 3. **When a batch is sent**, in one synchronous step the shard reads its current version `v` and, for each pair, whether
    the row has that key **now**. The batch says the lane's `(ep, nonce)`, `v`, `present` or `absent` per pair, and `more`:
    the lane has other pairs waiting, or a resend of it is **owed or running**.
@@ -351,16 +354,16 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   `ready`.
 - **`complete`** is true only if the index is `ready` for the build asked, that build is not from before a removal
   (`since`, §3.7), the secret's check matches, no source of this index in this bucket **that still counts** (its `build`
-  is not below `ready`) has `more` set, and the bucket shed no delivery of this index in the last 90 s (below). It has
-  to be true on **every** page read. A webhook handler that finds nothing and reads `complete: false` answers 503, and
-  the provider tries again. A void source is left out because its shard may have forgotten the lane, and then nobody
-  would ever take its `more` back (an index removed and added again; 2a).
+  is not below `ready`) has `more` set, and the bucket shed or refused as `old` no delivery of this index in the last 90
+  s (below). It has to be true on **every** page read. A webhook handler that finds nothing and reads `complete: false`
+  answers 503, and the provider tries again. A void source is left out because its shard may have forgotten the lane,
+  and then nobody would ever take its `more` back (an index removed and added again; 2a).
 - **`[]` with `complete: true` means "not now", not "no such tenant":** a commit of the last seconds may still be on its
   way. How late, per index, is in `ember index status`; a failing drain also shows in that shard's `inspect`. A handler
   for which a lost event matters lets the provider retry, or runs the provider's own resync when the mailbox is added.
-- **A bucket that shed a delivery says `complete: false`** for that index until 90 s after the last one: a shard tries
-  again within 60 s, and the refused batch may be the first news of a backlog. It is kept in memory; after a restart,
-  the next shed or the next batch tells it again.
+- **A bucket that shed a delivery, or answered `old` to one, says `complete: false`** for that index until 90 s after
+  the last one: a shard tries again within 60 s, and the refused batch may be the first news of a backlog. It is kept in
+  memory; after a restart, the next shed or the next batch tells it again.
 - **Authority.** The answer crosses tenants, so `ctx.directory` works in HTTP actions and internal actions. A public
   `action()` gets `DirectoryForbidden`, also when a cron or the scheduler runs it, and has to call an internal action on
   purpose. In a component the same rule holds, and it sees only its own tables' indexes.
@@ -397,11 +400,11 @@ openings in one request. A bucket that knew the shard answers with the nonces it
 For a new build, the shard opens again the lanes it holds. After a broken history it does not do so a second time: every
 lane has been opened since, for the same build (`since`).
 
-It then goes over the table in pages of 500 rows, or 1 MiB of keys, from the alarm, in the same lanes and with the same
-versions as §3.3, and opens other lanes when a row needs them. After the last page the state takes the build **the job
-started with**, and then each lane says `more: false`. Until it does the bucket still says incomplete, so the order is
-safe. A job is never widened: what is owed since it began still differs from the state when it ends, and starts the next
-job from the first row.
+It then goes over the table in pages of 500 rows, or 1 MiB of what it reads, from the alarm, in the same lanes and with
+the same versions as §3.3, and opens other lanes when a row needs them. After the last page the state takes the build
+**the job started with**, and then each lane says `more: false`. Until it does the bucket still says incomplete, so the
+order is safe. A job is never widened: what is owed since it began still differs from the state when it ends, and starts
+the next job from the first row.
 
 | Event | What happens |
 |---|---|
@@ -530,9 +533,11 @@ built for this. (A removed index that comes back had the same limit until `since
 
 After a restore the shard's name stands in all N buckets, also where it has no row.
 
-The sweep reads the bucket's entries in key order, 1,000 rows per alarm turn, and runs only when a floor or a build
-changed. An index by source would make it cheaper and double the cost of every write; this event is rare. Cloudflare keeps
-30 days of history of a Durable Object, which Ember cannot shorten, for buckets as for shards.
+The sweep reads the bucket's entries in key order, 1,000 rows per alarm turn, and runs only when it is owed: a source
+ended an epoch that may have left entries, a build left a source behind, or a shard was forgotten. A build therefore
+costs one pass over each bucket, in reads. What becomes void behind a running pass starts another one after it. An index
+by source would make it cheaper and double the cost of every write; this event is rare. Cloudflare keeps 30 days of
+history of a Durable Object, which Ember cannot shorten, for buckets as for shards.
 
 ### 3.9 Privacy and inspection
 

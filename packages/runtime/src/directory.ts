@@ -15,9 +15,10 @@ import { isValidShardName } from "./config.ts";
 import { alarmTime } from "./alarm-time.ts";
 import { Admission, shedRecord, watchFire, watchStart, watchTouch, WATCH_PERIOD_MS, type AdmitClass, type ShedRow } from "./directory-recovery.ts";
 
-/** The root's instance name, and each bucket's (`b` decimal, unpadded). */
+/** The root's instance name, each bucket's (`b` decimal, unpadded), and each index bucket's (docs/design/routing.md §3.2). */
 export const DIR_ROOT = "_dir:root";
 export const dirName = (b: number): string => `_dir:${b}`;
+const GIDX = "_dir:gidx:";
 /** `_ember_rt_meta.rt_schema` of a directory DO: non-numeric, so pre-bucket code refuses it before any DDL (§2.1). */
 export const DIR_MARKER = "dir";
 /** The namespaces of catalog §3; slice 1 serves `shards` (the catalog) and records occupancy for any of them. */
@@ -116,9 +117,11 @@ export function dirLayoutOf(env: object): DirLayout | null {
   return p && "layout" in p ? p.layout : null;
 }
 
-export type DirRole = { kind: "bucket"; b: number } | { kind: "root" };
-/** A directory role's object name (`_dir:<b>`, `_dir:root`), for labels such as the metrics' `shard` (slice 7a′1); never a stub. */
-export const dirRoleName = (role: DirRole): string => (role.kind === "root" ? DIR_ROOT : dirName(role.b));
+export type DirRole = { kind: "bucket"; b: number } | { kind: "gidx"; b: number } | { kind: "root" };
+/** A directory role's object name (`_dir:<b>`, `_dir:gidx:<b>`, `_dir:root`), for ids and labels such as the metrics' `shard`; never a stub. */
+export const dirRoleName = (role: DirRole): string => (role.kind === "root" ? DIR_ROOT : role.kind === "gidx" ? `${GIDX}${role.b}` : dirName(role.b));
+/** The same in a message. */
+export const dirRoleText = (role: DirRole): string => (role.kind === "root" ? "the directory root" : `${role.kind === "gidx" ? "index " : ""}bucket ${role.b}`);
 /**
  * `DirectoryClosed`: a bucket refuses a registration while the root says `closed` (`migrate`'s pause, catalog §9.1
  * step 3). Retryable: the shard's gate holds its first commits and tries again; it never forwards on it.
@@ -143,21 +146,21 @@ export const refuse = (code: DirRefusalCode, reason: string, message: string): D
 export const isBucketNumber = (b: unknown): b is number => Number.isInteger(b) && (b as number) >= 0 && (b as number) < DIR_MAX_BUCKETS;
 
 /** The bucket `<prefix><b>` names (`b` decimal, unpadded, below DIR_MAX_BUCKETS), else null. */
-function bucketIn(v: string | undefined, prefix: string): DirRole | null {
+function bucketIn(v: string | undefined, prefix: string, kind: "bucket" | "gidx" = "bucket"): DirRole | null {
   const m = v === undefined || !v.startsWith(prefix) ? null : /^(0|[1-9]\d{0,3})$/.exec(v.slice(prefix.length));
   const b = m ? Number(m[1]) : NaN;
-  return isBucketNumber(b) ? { kind: "bucket", b } : null;
+  return isBucketNumber(b) ? { kind, b } : null;
 }
 
-/** The role a `_dir:` name gives (`_dir:root`, `_dir:<b>` with `b` decimal, unpadded and below 4096), else null. */
+/** The role a `_dir:` name gives (`_dir:root`, `_dir:<b>` and `_dir:gidx:<b>` with `b` decimal, unpadded and below 4096), else null. */
 export function dirRoleOfName(name: string | undefined): DirRole | null {
-  return name === DIR_ROOT ? { kind: "root" } : bucketIn(name, "_dir:");
+  return name === DIR_ROOT ? { kind: "root" } : (bucketIn(name, "_dir:") ?? bucketIn(name, GIDX, "gidx"));
 }
 
-/** `dir_role` as persisted (`bucket:<b>` or `root`). */
-const roleText = (r: DirRole): string => (r.kind === "root" ? "root" : `bucket:${r.b}`);
+/** `dir_role` as persisted (`bucket:<b>`, `gidx:<b>` or `root`). */
+const roleText = (r: DirRole): string => (r.kind === "root" ? "root" : `${r.kind}:${r.b}`);
 function roleOfText(v: string | undefined): DirRole | null {
-  return v === "root" ? { kind: "root" } : bucketIn(v, "bucket:");
+  return v === "root" ? { kind: "root" } : (bucketIn(v, "bucket:") ?? bucketIn(v, "gidx:", "gidx"));
 }
 
 export const sameRole = (a: DirRole, b: DirRole): boolean => a.kind === b.kind && (a.kind === "root" || a.b === (b as { b: number }).b);
@@ -169,6 +172,8 @@ export const sameRole = (a: DirRole, b: DirRole): boolean => a.kind === b.kind &
  *    deciding call, Y1);
  * 3. no name and empty storage → `"deferred"`: the first call says which role it is;
  * 4. otherwise null: an app shard, today's boot.
+ * An index bucket's name decides also over an app shard's tables, which an older runtime makes in the empty object
+ * (docs/design/routing.md §3.2): the caller looks at what they hold (`indexBucketState`).
  */
 export function directoryRoleAtBoot(stored: Map<string, string> | null, name: string | undefined): { role: DirRole; persisted: boolean } | "deferred" | null {
   if (stored?.get("rt_schema") === DIR_MARKER) {
@@ -176,8 +181,8 @@ export function directoryRoleAtBoot(stored: Map<string, string> | null, name: st
     if (!role) throw new Error(`ember: directory object with an unreadable dir_role (${String(stored.get("dir_role"))})`);
     return { role, persisted: true };
   }
-  if (stored?.has("rt_schema")) return null;
   const role = dirRoleOfName(name);
+  if (stored?.has("rt_schema") && role?.kind !== "gidx") return null;
   if (role) return { role, persisted: false };
   return name === undefined && stored === null ? "deferred" : null;
 }
@@ -278,15 +283,18 @@ export interface SentinelSink {
 type Row = Record<string, SqlStorageValue>;
 
 /** The SQLite of a directory DO, with its `_ember_rt_meta`. */
-abstract class DirectoryObject {
+export abstract class DirectoryObject {
   /** A transaction of it is saved whole or not at all (docs/design/partial-writes.md §4). */
-  protected readonly db: GuardedStorage<SqlStorage>;
+  readonly db: GuardedStorage<SqlStorage>;
+  /** The object in a log line or an error. */
+  readonly title: string;
   constructor(
     private readonly storage: DurableObjectStorage,
     readonly role: DirRole,
     protected persisted: boolean,
   ) {
-    this.db = guarded(storage, `the shard catalog's ${role.kind === "root" ? "directory root" : `bucket ${role.b}`}`);
+    this.title = role.kind === "root" ? "the shard catalog's directory root" : role.kind === "gidx" ? dirRoleText(role) : `the shard catalog's bucket ${role.b}`;
+    this.db = guarded(storage, this.title);
   }
 
   /** The alarm at once, in the transaction that makes its work: neither is saved without the other. */
@@ -316,6 +324,25 @@ abstract class DirectoryObject {
   protected record(): DirLayoutRecord | null {
     const v = this.meta("dir_layout");
     return v ? (JSON.parse(v) as DirLayoutRecord) : null;
+  }
+
+  /**
+   * A caller's protocol and layout (catalog §4.1, I3), checked also for a call with no row to route: a bucket outside the
+   * caller's layout holds nothing of it. The common protocol must be at or above the floor; the answer carries the
+   * bucket's own (`DIR_PROTOCOL`), and the caller uses the lower one.
+   */
+  protected refuseArgs(a: DirLayoutArgs, b: number): DirRefusal | null {
+    const who = dirRoleText(this.role);
+    if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `${who} serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
+    if (!isDirBuckets(a.n) || !isDirIncarnation(a.incarnation)) return refuse("DirectoryMismatch", "layout", "a directory call needs a valid n and incarnation");
+    if (b >= a.n) return refuse("DirectoryMismatch", "bucket", `${who} is not a bucket of a layout with n = ${a.n}`);
+    return null;
+  }
+  /** The caller's layout against the one this object holds, if any. */
+  protected refuseLayout(a: DirLayoutArgs): DirRefusal | null {
+    const mine = this.record();
+    if (!mine || sameDirLayout(mine, { layout: "buckets", n: a.n, incarnation: a.incarnation })) return null;
+    return refuse("DirectoryMismatch", "layout", `${dirRoleText(this.role)} holds n = ${mine.n}, incarnation ${mine.incarnation}; the caller sent n = ${a.n}, incarnation ${a.incarnation}`);
   }
 
   /** The first transaction (§2.1): the marker, `dir_role`, then the role's tables (and `extra`, the root's identity). */
@@ -643,26 +670,17 @@ export class DirBucket extends DirectoryObject {
     return (this.role as { b: number }).b;
   }
 
-  /**
-   * Protocol, route and layout checks shared by the writes and the page (catalog §4.1, I3). The common protocol must be
-   * at or above the floor; the answer carries the bucket's own (`DIR_PROTOCOL`), and the caller uses the lower one.
-   */
+  /** Protocol, route and layout checks shared by the writes and the page (catalog §4.1, I3). */
   private check(a: DirLayoutArgs, shards: readonly string[]): DirRefusal | null {
-    if (negotiateDirProtocol(a.p) === null) return refuse("DirectoryMismatch", "protocol", `bucket ${this.b} serves directory protocols ${DIR_PROTOCOL} and above its floor, not ${String(a.p)}`);
-    if (!isDirBuckets(a.n) || !isDirIncarnation(a.incarnation)) return refuse("DirectoryMismatch", "layout", "a directory call needs a valid n and incarnation");
-    // Checked even with no row to route (an empty import, a page): a bucket outside the caller's layout holds nothing of it.
-    if (this.b >= a.n) return refuse("DirectoryMismatch", "bucket", `bucket ${this.b} is not a bucket of a layout with n = ${a.n}`);
+    const bad = this.refuseArgs(a, this.b);
+    if (bad) return bad;
     for (const s of shards) {
       if (typeof s !== "string" || !isValidShardName(s)) return refuse("DirectoryMismatch", "shard", `not a shard name: ${JSON.stringify(s)}`);
       // `global:main` is never in the catalog (`list("global")` answers it without one; today's registerInDirectory refuses it too).
       if (s === REPLICATED_SOURCE) return refuse("DirectoryMismatch", "shard", `${REPLICATED_SOURCE} is not registered in the catalog`);
       if (bucketOf(s, a.n) !== this.b) return refuse("DirectoryMismatch", "route", `${s} belongs to bucket ${bucketOf(s, a.n)} at n = ${a.n}, not ${this.b}`);
     }
-    const mine = this.record();
-    if (mine && !sameDirLayout(mine, { layout: "buckets", n: a.n, incarnation: a.incarnation })) {
-      return refuse("DirectoryMismatch", "layout", `bucket ${this.b} holds n = ${mine.n}, incarnation ${mine.incarnation}; the caller sent n = ${a.n}, incarnation ${a.incarnation}`);
-    }
-    return null;
+    return this.refuseLayout(a);
   }
 
   /**
@@ -2362,6 +2380,6 @@ export class DirRoot extends DirectoryObject {
 export type DirOccupancyAnswer = DirAnswer<{ p: number; record: DirLayoutRecord; dirDoId: string; buckets: Array<[string, string, number]>; lossy?: true }>;
 
 /** The directory object for `role` (a bucket runs its first transaction now, a root on its first deciding call). */
-export function openDirectory(storage: DurableObjectStorage, role: DirRole, persisted: boolean, callRoot: OccupyCall, host: RootHost): DirBucket | DirRoot {
+export function openDirectory(storage: DurableObjectStorage, role: Exclude<DirRole, { kind: "gidx" }>, persisted: boolean, callRoot: OccupyCall, host: RootHost): DirBucket | DirRoot {
   return role.kind === "root" ? new DirRoot(storage, role, persisted, host) : new DirBucket(storage, role, persisted, callRoot);
 }

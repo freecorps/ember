@@ -3,7 +3,7 @@
 // packages/runtime/test/gidx-model.
 import { encodeKey } from "@freecorps/ember-values";
 import { afterEach, describe, expect, test } from "vitest";
-import { GIDX_BATCH, GIDX_BYTES, gidxBucketOf, gidxDigests, gidxKey, gidxKeyOf, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
+import { GIDX_BATCH, GIDX_BYTES, GidxBucket, gidxBucketOf, gidxDigests, gidxKey, gidxKeyOf, type Doc, type GidxCall, type GidxMessage } from "../src/index.ts";
 import { BY_K, BY_N_K, digest, INDEXES, World, type Sent, type Snapshot } from "./gidx-world.ts";
 
 let world: World | undefined;
@@ -152,6 +152,34 @@ describe("from a commit to the bucket", () => {
       expect(calls.every((c) => bytes(c) < 3 * GIDX_BYTES)).toBe(true);
       for (const i of INDEXES) expect(w.valid(i.id)).toEqual(w.truth(i.id));
     }
+  });
+
+  test("a call ends at 1 MiB of rows read: short keys of rows that have long ones now, from the outbox and from a resend's page", () => {
+    const w = open(1, 1);
+    const [s] = w.shards as [World["shards"][0]];
+    const ids = s.insert(...Array.from({ length: 12 }, (_, i) => ({ k: `k${i}`, n: 1 })));
+    const grow = (to: string) => {
+      for (const id of ids) s.run("patch", { id, f: { k: `${id}${to}`.padEnd(300_000, "x") } });
+    };
+    grow("a");
+    const first = w.send(s, BY_K, 0)!;
+    // The short keys come first or last, never all: 4 rows of 300 kB are over the limit.
+    expect([first.call.pairs.length, first.call.more]).toEqual([4, true]);
+    w.answer(first, w.receive(first));
+    w.drain();
+    expect(w.valid(BY_K)).toEqual(w.truth(BY_K));
+    for (const id of ids) s.run("patch", { id, f: { k: id } });
+    w.drain();
+    w.start(BY_K);
+    expect(s.source.resend()).toBe(true);
+    grow("b");
+    const page = w.send(s, BY_K, 0)!;
+    expect(page.call.pairs.map((p) => p.present)).toEqual([false, false, false, false]);
+    w.answer(page, w.receive(page));
+    // The rest of the page is still to be sent, and the resend goes on after it.
+    expect(s.source.resend()).toBe(false);
+    w.drain();
+    expect([w.valid(BY_K), s.source.builds().get(BY_K)]).toEqual([w.truth(BY_K), 2]);
   });
 
   test("a resend of one bucket ends its page at 1 MiB of keys read, those of other buckets included", () => {
@@ -411,6 +439,54 @@ describe("builds, removal and erasure", () => {
     World.until(() => w.bucket(0).drop(4) && left.push([count(""), count("_sources"), count("_indexes")]));
     expect(left).toEqual([[8, 6, 3], [6, 6, 3], [6, 3, 3], [6, 3, 2]]);
     expect([w.valid(BY_N_K), look(w, BY_N_K, [1, "k0"]).complete]).toEqual([w.truth(BY_N_K), true]);
+  });
+
+  test("`work` does what is owed and says when it is over: a removal, then a sweep, which starts again if more became void behind it", () => {
+    const w = open(1, 2);
+    const [s, other] = w.shards as [World["shards"][0], World["shards"][0]];
+    for (const x of w.shards) x.insert(...Array.from({ length: 4 }, (_, i) => ({ k: `k${i}`, n: 1 })));
+    w.drain();
+    w.build();
+    const { driver } = w.buckets[0]!;
+    let owed = 0;
+    const bucket = new GidxBucket(driver, () => `w${w.nonces++}`, () => owed++);
+    const count = (t: string) => Number(driver.exec(`SELECT count(*) AS n FROM ${t}`).rows[0]!.n);
+    World.until(() => w.bucket(0).work(100));
+    expect([bucket.owes(), bucket.work(3), count("_ember_gidx")]).toEqual([false, false, 16]);
+    bucket.forget(s.name);
+    expect([owed, bucket.owes(), bucket.work(3)]).toEqual([1, true, true]);
+    // Behind the pass, which has begun: another one follows, and `owed` is not called for it.
+    bucket.forget(other.name);
+    bucket.remove(BY_N_K, 9);
+    const turns = World.until(() => bucket.work(3));
+    expect([owed, turns < 20, count("_ember_gidx"), count("_ember_gidx_sources"), count("_ember_gidx_indexes")]).toEqual([2, true, 0, 0, 2]);
+    expect([bucket.owes(), count("_ember_gidx_sweep")]).toEqual([false, 0]);
+  });
+
+  test("a sweep is owed when an epoch ends that left entries, and when a build leaves a source behind", () => {
+    const w = open(1, 2);
+    const [s, idle] = w.shards as [World["shards"][0], World["shards"][0]];
+    for (const x of w.shards) x.insert({ k: "a", n: 1 });
+    w.drain();
+    const left = (x: World["shards"][0]) => Number(w.buckets[0]!.driver.exec("SELECT count(*) AS n FROM _ember_gidx e JOIN _ember_gidx_sources s ON s.src = e.src WHERE s.shard = ?", x.name).rows[0]!.n);
+    const sweep = () => {
+      const owes = w.bucket(0).owes();
+      World.until(() => w.bucket(0).work(100));
+      return owes;
+    };
+    expect(sweep()).toBe(false);
+    const before = s.snapshot();
+    s.insert({ k: "b", n: 1 });
+    w.drain();
+    s.restore(before);
+    w.drain();
+    expect([left(s), sweep(), left(s)]).toEqual([4, true, 2]);
+    // `idle` said nothing in this build, and the CLI was told it is done.
+    const { inc } = w.bucket(0).announce(BY_K, 2);
+    s.insert({ k: "c", n: 1 });
+    w.drain([s]);
+    w.bucket(0).ready(BY_K, 2, inc, "secret");
+    expect([left(idle), sweep(), left(idle)]).toEqual([2, true, 1]);
   });
 
   test("two deploys at once: a build that is numbered before a removal is not `ready` after it, and one numbered later stays", () => {

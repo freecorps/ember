@@ -79,6 +79,8 @@ The root receives at most N × groups first-contact `dirOccupy` calls per enviro
 
 ### 2.1 Roles: bucket and root
 
+*A third role, the index bucket `_dir:gidx:<b>` (`dir_role` `gidx:<b>`), belongs to #248's global indexes: docs/design/routing.md §3.2. It shares the marker, the deferred boot and the layout check, and nothing else below: it has no occupancy and never calls the root, and it empties itself where a bucket keeps what it found.*
+
 A `Shard` decides its role in `boot()`, before `bootCurrent` creates runtime tables or takes the `deploy:` bookmark:
 1. If `_ember_rt_meta.rt_schema` holds the **directory marker** (`"dir"`, a non-numeric value), it is a directory DO; its meta `dir_role` (`bucket:<b>` or `root`, written in the same first transaction) says which. Pre-bucket code reads any non-numeric `rt_schema` as `RuntimeSchemaTooNew` and refuses before any DDL (`runtimeSchemaAhead`, `shard.ts:254`), so an old pinned or rolled-back version woken by a directory DO's alarm writes nothing. It does re-arm its alarm every `REFUSED_ALARM_MS` = 5 min (`shard.ts:139,3677`): ≈ 288 requests per day per directory DO (≈ 9,500 per day for N = 32 buckets plus the root) for as long as such a version stays deployed, which the release notes state with the rollback outcomes.
 2. Else, if `ctx.id.name` is `_dir:root` or starts with `_dir:` followed by a decimal, it is that role: its first transaction writes the marker, `dir_role`, then the role's tables; the root's also writes a fresh random **DO identity** `dir_do_id` and, from slice 6b′, `boot_check = pending` (§4.5, M4). Root code before slice 6b′ writes no `boot_check`, and 6b′ code reads a marker without `boot_check` as **decided by construction** (Y2), so an upgrade does not turn every existing root into a reset; a reset of such a root before 6b′ is caught by the rule on a different `root_do_id` once its buckets re-assert the older identity (§4.5). Only the root has a `dir_do_id` (m4). **One exception to "persisted before anything else runs" (Y1):** a root whose storage is empty answers an admin read with "no root" and writes nothing; only a deciding caller (§4.5) runs its first transaction.
@@ -100,6 +102,7 @@ A **namespace** declares a table, a **route key** (bytes → bucket by C2), an *
 
 - **Point reads** (`ctx.directory.lookup` with a full key, one projection row, or `dirGet(shard)`) touch one bucket. Partial-prefix lookups and ordered reads use the merge (§6) over the group's occupied buckets.
 - **Writes from mutations go through the outbox** (D6). The mutation computes `b` synchronously and enqueues; delivery uses the replication primitive with the bucket as target. The bucket implements the target side of the wire (per-source watermark, `prev` gap → `resync`, snapshot pages) in its directory role, not through `_ember:replicaApply`, since a bucket has no app engine.
+- **#248 decided differently in some points** (docs/design/routing.md §3.2): `gidx` has buckets of its own (`_dir:gidx:<b>`), no occupancy group, a digest in the place of `encodedKey`, the source as a number, and resends that a build asks for, not `EMBER_DIR_GEN`.
 - **#248 and #249 build on this layout under the constraints of §3.1**, which this note owns because it owns the layout. Their issues decide everything else (API, debounce, lookup semantics).
 
 ### 3.1 Constraints on #248/#249

@@ -1,0 +1,276 @@
+// An index bucket in the runtime (docs/design/routing.md §3.2, §3.5 to §3.8, #248): its role, the layout on every call, an
+// object an older runtime booted, one that was saved halfway, its limits, and the alarm that deletes. The protocol itself is
+// tested in packages/server/test/gidx.test.ts and checked by the model. Nothing calls a bucket yet (slices 2b2 and 2b3).
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DIR_PROTOCOL, type GidxMessage } from "@freecorps/ember-server";
+import { dirRoleOfName, dirTest } from "../src/directory.ts";
+import { GIDX_LIMITS, GIDX_SHED_MS, type GidxOp, type GidxOpAnswer, type IndexBucket } from "../src/index-bucket.ts";
+import type { Shard } from "../src/shard.ts";
+import { singletonCallsBetween, singletonTotals } from "../src/singletons.ts";
+import { dirStub, gidxStub } from "../src/stubs.ts";
+import { shardStub } from "./helpers.ts";
+
+const N = 32;
+const L = { p: DIR_PROTOCOL, n: N, incarnation: "inc-1" };
+const IX = "00000000000000a1";
+const dk = (x: number) => new Uint8Array(16).fill(x);
+
+const stub = (b: number) => gidxStub(env as never, b);
+const onStorage = <T>(s: DurableObjectStub<Shard>, fn: (s: DurableObjectStorage, i: Shard) => T | Promise<T>): Promise<T> => runInDurableObject(s, (i: Shard, state) => fn(state.storage, i));
+const rows = (b: number, sql: string) => onStorage(stub(b), (s) => [...s.sql.exec(sql).raw()].map((r) => r.map((x) => (x instanceof ArrayBuffer ? new Uint8Array(x)[0] : x))));
+const tables = (s: DurableObjectStorage) => s.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name").toArray().map((r) => String(r.name));
+
+/** A shard's first call: it has rows `ids` with the key `key`, and nothing else to send unless `more`. */
+const opening = (shard: string, key: number, ids: string[], o: Partial<GidxMessage> = {}): GidxMessage => ({ kind: "open", shard, index: IX, build: 1, was: null, nonce: `n-${shard}`, v: 1, more: false, pairs: ids.map((id) => ({ dk: dk(key), id, present: true })), ...o }) as GidxMessage;
+const receive = async (b: number, ...calls: GidxMessage[]) => stub(b).gidxReceive({ ...L, b, calls });
+const lookup = async (b: number, key: number, build = 1) => stub(b).gidxLookup({ ...L, b, index: IX, dk: dk(key), build, check: "s" });
+const manage = async (b: number, ...ops: GidxOp[]) => stub(b).gidxManage({ ...L, b, ops });
+const incOf = (x: GidxOpAnswer): string => (x as Exclude<GidxOpAnswer, boolean>).inc;
+/** The bucket is ready for build 1. */
+async function ready(b: number, build = 1): Promise<void> {
+  const a = await manage(b, { op: "announce", index: IX, build, since: 0 });
+  if (!a.ok) throw new Error(a.message);
+  expect(await manage(b, { op: "ready", index: IX, build, inc: incOf(a.answers[0]!), check: "s" })).toMatchObject({ ok: true, answers: [true] });
+}
+/** The alarm runs by itself, as in production: until the bucket says nothing is owed. */
+const idle = (b: number) => vi.waitFor(async () => expect(await manage(b)).toEqual({ ok: true, answers: [], busy: false }), { timeout: 10_000, interval: 20 });
+/** Several steps in one turn of the object, so that no alarm runs in between. */
+const inOneTurn = <T>(b: number, fn: (bucket: IndexBucket, count: () => number, s: DurableObjectStorage) => T): Promise<T> =>
+  onStorage(stub(b), (s, i) => fn((i as unknown as { dir: IndexBucket }).dir, () => Number(s.sql.exec("SELECT COUNT(*) AS n FROM _ember_gidx").one().n), s));
+
+const JOB = "INSERT INTO _jobs (run_at, fn, args, kind, max_attempts, created_at, updated_at) VALUES (9000000000000, 'x:y', '{}', 'mutation', 1, 1, 1)";
+const quiet = () => vi.spyOn(console, "error").mockImplementation(() => undefined);
+afterEach(() => {
+  vi.restoreAllMocks();
+  dirTest.now = undefined;
+});
+
+describe("the role", () => {
+  it("comes from the name, survives a restart, and has its own tables only", async () => {
+    expect(["_dir:gidx:0", "_dir:gidx:4095", "_dir:gidx:4096", "_dir:gidx:01", "_dir:gidx:", "_dir:7"].map((n) => dirRoleOfName(n))).toEqual([{ kind: "gidx", b: 0 }, { kind: "gidx", b: 4095 }, null, null, null, { kind: "bucket", b: 7 }]);
+    expect(await receive(1, opening("org:a", 7, ["d1", "d2"]))).toEqual({ ok: true, replies: [{ ok: true, ep: 1 }] });
+    await ready(1);
+    const found = { ok: true, claimants: [{ shard: "org:a", ids: ["d1", "d2"], more: false }], cursor: null, complete: true };
+    expect(await lookup(1, 7)).toEqual(found);
+    await evictDurableObject(stub(1));
+    expect(await lookup(1, 7)).toEqual(found);
+    expect(await onStorage(stub(1), tables)).toEqual(["_ember_gidx", "_ember_gidx_indexes", "_ember_gidx_sources", "_ember_gidx_sweep", "_ember_guard", "_ember_never", "_ember_rt_meta"]);
+    expect(await rows(1, "SELECT k, v FROM _ember_rt_meta ORDER BY k")).toEqual([["dir_layout", JSON.stringify({ layout: "buckets", n: N, incarnation: "inc-1" })], ["dir_role", "gidx:1"], ["rt_schema", "dir"]]);
+  });
+
+  it("is refused to the other roles' calls and theirs to it; an app call never runs", async () => {
+    const other = { ok: false, code: "DirectoryRole", reason: "role" };
+    expect(await stub(2).dirKinds(2)).toMatchObject({ ...other, message: "a bucket call reached index bucket 2" });
+    expect(await dirStub(env as never, 2).gidxLookup({ ...L, b: 2, index: IX, dk: dk(1), build: 1, check: "s" })).toMatchObject({ ...other, message: "a gidx call reached bucket 2" });
+    expect(await stub(3).gidxManage({ ...L, b: 4, ops: [] })).toMatchObject(other);
+    expect(await shardStub("org:app").gidxManage({ ...L, b: 4, ops: [] })).toMatchObject({ ok: false, code: "DirectoryRole", reason: "app" });
+    expect(await stub(2).status("x:y").then(() => null, (e: Error) => e.message)).toMatch(/app request \(status\) reached index bucket 2/);
+  });
+
+  it("without `ctx.id.name`, the first call says which bucket it is", async () => {
+    const byId = env.SHARD.get(env.SHARD.idFromString(env.SHARD.idFromName("_dir:gidx:5").toString())) as unknown as DurableObjectStub<Shard>;
+    expect(await byId.gidxManage({ ...L, b: 5, ops: [] })).toEqual({ ok: true, answers: [], busy: false });
+    expect(await rows(5, "SELECT v FROM _ember_rt_meta WHERE k = 'dir_role'")).toEqual([["gidx:5"]]);
+  });
+
+  it("every call carries the layout: the first that writes gives it, and another one is refused and changes nothing", async () => {
+    const b = 20;
+    const bad = async (o: object) => (await stub(b).gidxReceive({ ...L, b, calls: [opening("org:x", 1, ["x"])], ...o })) as { code?: string; reason?: string };
+    expect(await bad({ p: 0 })).toMatchObject({ code: "DirectoryMismatch", reason: "protocol" });
+    expect(await bad({ incarnation: "" })).toMatchObject({ code: "DirectoryMismatch", reason: "layout" });
+    expect(await bad({ n: 16 })).toMatchObject({ code: "DirectoryMismatch", reason: "bucket" });
+    await lookup(b, 1);
+    expect(await rows(b, "SELECT * FROM _ember_rt_meta WHERE k = 'dir_layout'")).toEqual([]);
+    await receive(b, opening("org:a", 1, ["a"]));
+    for (const o of [{ n: 64 }, { incarnation: "inc-2" }]) {
+      expect(await bad(o)).toMatchObject({ code: "DirectoryMismatch", reason: "layout" });
+      expect(await stub(b).gidxLookup({ ...L, b, index: IX, dk: dk(1), build: 1, check: "s", ...o })).toMatchObject({ code: "DirectoryMismatch" });
+      expect(await stub(b).gidxManage({ ...L, b, ops: [{ op: "forget", shard: "org:a" }], ...o })).toMatchObject({ code: "DirectoryMismatch" });
+    }
+    expect(await rows(b, "SELECT shard FROM _ember_gidx_sources")).toEqual([["org:a"]]);
+  });
+
+  it("no call of it reaches a singleton", async () => {
+    const before = singletonTotals();
+    await receive(7, opening("org:a", 1, ["a"]));
+    await ready(7);
+    await lookup(7, 1);
+    expect(singletonCallsBetween(before, singletonTotals())).toEqual([]);
+  });
+});
+
+describe("an object that starts with something else in it", () => {
+  /** What a runtime that does not know the name leaves in `b`: the tables and rows of an app shard's boot, copied. */
+  async function appShard(b: number, more?: (s: DurableObjectStorage) => void): Promise<void> {
+    const made = await onStorage(shardStub("org:never-written"), (s) => ({
+      // A virtual table's own tables come with it.
+      ddl: s.sql.exec("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid").toArray().filter((r) => !/__search_\w+_(data|idx|docsize|config|content)$/.test(String(r.name))).map((r) => String(r.sql)),
+      rows: tables(s).filter((t) => t.startsWith("_ember_")).map((t) => ({ t, rows: [...s.sql.exec(`SELECT * FROM "${t}"`).raw()] })),
+    }));
+    await onStorage(stub(b), async (s) => {
+      await s.deleteAll();
+      for (const d of made.ddl) s.sql.exec(d);
+      for (const { t, rows: of } of made.rows) for (const r of of) s.sql.exec(`INSERT INTO "${t}" VALUES (${r.map(() => "?").join(", ")})`, ...r);
+      more?.(s);
+      await s.setAlarm(Date.now() + 3_600_000);
+    });
+    await evictDurableObject(stub(b));
+  }
+
+  it("an app shard's empty tables, from a runtime without global indexes: it takes its role back", async () => {
+    const log = quiet();
+    await appShard(10);
+    expect(await receive(10, opening("org:a", 1, ["a"]))).toMatchObject({ ok: true });
+    expect(await onStorage(stub(10), async (s) => [tables(s).filter((t) => !/^_ember_(gidx|guard|never|rt_meta)/.test(t)), await s.getAlarm()])).toEqual([[], null]);
+    expect(log.mock.calls.flat().join()).toContain("index bucket 10 starts empty, and its shards send its entries again: a runtime without global indexes had booted it");
+  });
+
+  it.each([
+    ["a row", "INSERT INTO optPlain (_id, _creationTime) VALUES ('o1', 1)", "optPlain"],
+    ["a job", JOB, "_jobs"],
+  ])("%s in one of them: nothing is deleted, and every call is refused", async (_what, insert, table) => {
+    const log = quiet();
+    const b = table === "_jobs" ? 11 : 12;
+    await appShard(b, (s) => void s.sql.exec(insert));
+    for (const r of [await receive(b, opening("org:a", 1, ["a"])), await lookup(b, 1), await manage(b)]) expect(r).toMatchObject({ ok: false, code: "DirectoryRole", reason: "app" });
+    expect(await rows(b, `SELECT COUNT(*) FROM ${table}`)).toEqual([[1]]);
+    expect(log.mock.calls.flat().join()).toContain(`_dir:gidx:${b} holds the data of an app shard`);
+  });
+
+  it("a transaction saved halfway: it starts empty, says so, and is not complete until a new build", async () => {
+    const log = quiet();
+    await receive(13, opening("org:a", 1, ["a"]));
+    await ready(13);
+    await onStorage(stub(13), (s) => void s.sql.exec("INSERT INTO _ember_guard (one, open) VALUES (1, 1) ON CONFLICT (one) DO UPDATE SET open = 1")).catch(() => undefined);
+    // The key's check is deferred to the transaction's end, which a kill never reaches: left here with the checks off.
+    await onStorage(stub(13), (s) => {
+      s.sql.exec("PRAGMA defer_foreign_keys = on");
+      s.sql.exec("DROP TABLE _ember_guard");
+      s.sql.exec("CREATE TABLE _ember_guard (one INTEGER PRIMARY KEY, open INTEGER)");
+      s.sql.exec("INSERT INTO _ember_guard VALUES (1, 1)");
+    });
+    await evictDurableObject(stub(13));
+    expect(await lookup(13, 1)).toEqual({ ok: true, claimants: [], cursor: null, complete: false });
+    expect(log.mock.calls.flat().join()).toContain("index bucket 13 starts empty, and its shards send its entries again: a transaction of it was saved halfway");
+    // The shard's next batch learns it, and the rest is the protocol's.
+    expect(await receive(13, { ...opening("org:a", 1, ["a"]), kind: "batch", ep: 1 } as GidxMessage)).toEqual({ ok: true, replies: [{ ok: false, why: "unknown" }] });
+  });
+});
+
+describe("the limits", () => {
+  const at = Date.UTC(2026, 0, 1);
+
+  it("lookups and deliveries are counted apart: neither takes the other's share", async () => {
+    dirTest.now = () => at;
+    const b = 14;
+    const take = async (n: number, call: () => Promise<{ ok: boolean }>) => (await Promise.all(Array.from({ length: n }, call))).filter((r) => r.ok).length;
+    expect(await take(GIDX_LIMITS.lookups + 50, () => lookup(b, 1))).toBe(GIDX_LIMITS.lookups);
+    expect(await take(GIDX_LIMITS.deliveries + 50, () => receive(b))).toBe(GIDX_LIMITS.deliveries);
+    const shed = await lookup(b, 1);
+    expect(shed).toMatchObject({ ok: false, code: "DirectoryBusy", reason: "lookups" });
+    expect((shed as { retryAfterMs: number }).retryAfterMs).toBeGreaterThanOrEqual(1000);
+    dirTest.now = () => at + 1000;
+    expect(await lookup(b, 1)).toMatchObject({ ok: true });
+    // The CLI's calls are not counted.
+    expect(await manage(b)).toMatchObject({ ok: true });
+  });
+
+  it("a shed delivery changes nothing, and its index is not complete for 90 s after the last one", async () => {
+    dirTest.now = () => at;
+    const b = 15;
+    await receive(b, opening("org:a", 1, ["a"]));
+    await ready(b);
+    expect(await lookup(b, 1)).toMatchObject({ complete: true });
+    await Promise.all(Array.from({ length: GIDX_LIMITS.deliveries }, () => receive(b)));
+    expect(await receive(b, opening("org:b", 1, ["b"], { more: true }))).toMatchObject({ ok: false, code: "DirectoryBusy", reason: "deliveries" });
+    const seen = async (ms: number) => {
+      dirTest.now = () => at + ms;
+      const r = await lookup(b, 1);
+      return r.ok && [r.claimants.map((c) => c.shard), r.complete];
+    };
+    expect([await seen(10), await seen(GIDX_SHED_MS - 1), await seen(GIDX_SHED_MS)]).toEqual([[["org:a"], false], [["org:a"], false], [["org:a"], true]]);
+  });
+
+  it("a call from a version before the index was removed is refused, and counts as a shed delivery", async () => {
+    dirTest.now = () => at;
+    const b = 21;
+    await manage(b, { op: "remove", index: IX, upTo: 2 });
+    await ready(b, 3);
+    expect(await lookup(b, 1, 3)).toMatchObject({ complete: true });
+    const other = opening("org:b", 1, ["b"], { index: "00000000000000b2" });
+    expect(await receive(b, opening("org:old", 1, ["a"], { build: 1 }), other)).toMatchObject({ replies: [{ ok: false, why: "old" }, { ok: true }] });
+    expect(await lookup(b, 1, 3)).toMatchObject({ claimants: [], complete: false });
+    dirTest.now = () => at + GIDX_SHED_MS;
+    expect(await lookup(b, 1, 3)).toMatchObject({ complete: true });
+  });
+});
+
+describe("what is void is deleted by the alarm", () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `d${String(i).padStart(5, "0")}`);
+
+  it("a forgotten shard: out of the answers at once, its entries and its name gone after the sweep's turns", async () => {
+    const b = 16;
+    await receive(b, opening("org:gone", 1, ids(1500)), opening("org:kept", 1, ["k"]));
+    await ready(b);
+    expect(await manage(b)).toMatchObject({ busy: false });
+    expect(await manage(b, { op: "forget", shard: "org:gone" }, { op: "forget", shard: "org:none" })).toEqual({ ok: true, answers: [true, false], busy: true });
+    expect(await lookup(b, 1)).toMatchObject({ claimants: [{ shard: "org:kept" }], complete: true });
+    await idle(b);
+    expect([await rows(b, "SELECT shard FROM _ember_gidx_sources"), await rows(b, "SELECT id FROM _ember_gidx")]).toEqual([[["org:kept"]], [["k"]]]);
+  });
+
+  it("a removed index: not complete from then on, and gone page by page, also over a restart that lost the alarm", async () => {
+    const b = 17;
+    await receive(b, opening("org:a", 1, ids(2200)), opening("org:a", 2, ["other"], { index: "00000000000000b2" }));
+    await ready(b);
+    const left = await inOneTurn(b, (bucket, count, s) => {
+      bucket.manage({ ...L, b, ops: [{ op: "remove", index: IX, upTo: 1 }] });
+      const r = bucket.lookup({ ...L, b, index: IX, dk: dk(1), build: 1, check: "s" });
+      const at = [r.ok && r.complete, count()];
+      bucket.work();
+      at.push(count());
+      void s.deleteAlarm();
+      return at;
+    });
+    // Out of the answers in the turn that removes it; the pages come after.
+    expect(left).toEqual([false, 2201, 1201]);
+    await evictDurableObject(stub(b));
+    await idle(b);
+    expect(await rows(b, "SELECT id FROM _ember_gidx")).toEqual([["other"]]);
+    expect(await rows(b, "SELECT index_id, since FROM _ember_gidx_indexes ORDER BY ix")).toEqual([["00000000000000b2", 0], [IX, 2]]);
+    expect(await receive(b, opening("org:a", 1, ["d00000"]))).toMatchObject({ replies: [{ ok: false, why: "old" }] });
+  });
+
+  it("a removal below a build the bucket has heard of deletes nothing; a build that comes while one is deleted has its own rows", async () => {
+    const b = 18;
+    await receive(b, opening("org:a", 1, ids(1200), { build: 5 }));
+    await ready(b, 5);
+    expect(await manage(b, { op: "remove", index: IX, upTo: 4 })).toMatchObject({ answers: [false], busy: false });
+    expect(await lookup(b, 1, 5)).toMatchObject({ complete: true });
+    await inOneTurn(b, (bucket) => {
+      bucket.manage({ ...L, b, ops: [{ op: "remove", index: IX, upTo: 6 }] });
+      bucket.work();
+      bucket.manage({ ...L, b, ops: [{ op: "announce", index: IX, build: 7, since: 7 }] });
+      bucket.receive({ ...L, b, calls: [opening("org:a", 1, ["back"], { build: 7 })] });
+    });
+    await idle(b);
+    expect([await rows(b, "SELECT id FROM _ember_gidx"), await rows(b, "SELECT build, ready, since FROM _ember_gidx_indexes")]).toEqual([[["back"]], [[7, 0, 7]]]);
+  });
+
+  it("a turn that fails is tried again in a minute", async () => {
+    const b = 19;
+    const log = quiet();
+    await receive(b, opening("org:a", 1, ["a"]));
+    await onStorage(stub(b), (s) => void s.sql.exec("CREATE TRIGGER no BEFORE DELETE ON _ember_gidx BEGIN SELECT RAISE(ABORT, 'no'); END"));
+    await manage(b, { op: "forget", shard: "org:a" });
+    const next = await vi.waitFor(async () => {
+      expect(log.mock.calls.flat().join()).toContain("index bucket 19 could not delete void entries");
+      return (await onStorage(stub(b), (s) => s.getAlarm()))!;
+    });
+    expect(next - Date.now()).toBeGreaterThan(50_000);
+    await onStorage(stub(b), (s) => (s.sql.exec("DROP TRIGGER no"), s.setAlarm(Date.now())));
+    await idle(b);
+    expect(await rows(b, "SELECT COUNT(*) FROM _ember_gidx_sources")).toEqual([[0]]);
+  });
+});
