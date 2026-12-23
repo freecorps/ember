@@ -12,6 +12,7 @@
 
 import { authReplicaSource, flattenFunctions, type ReplicaTableSpec } from "@freecorps/ember-server";
 import { guarded, GUARD_DDL } from "@freecorps/ember-server/turn-guard";
+import { alarmTime } from "./alarm-time.ts";
 import { authReplicaReader, replicaTablesOfSpec, type AuthReplicaSpec } from "./auth-replicas.ts";
 import { getEmberConfig, isValidShardName, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
 import { drainReplication, ensureReplicationTables, nextReplicationAt, replicationOutbox, replicationTargets, replicationWaits, requestSnapshot, type ReplicationOptions, type ReplicationOutbox, type ReplicationTargetRow } from "./replication.ts";
@@ -221,7 +222,7 @@ function mintLineage(storage: DurableObjectStorage, why: LineageWhy, gen: string
     sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, EPOCH_KEY, JSON.stringify({ epoch, gen, why } satisfies StoredLineage));
     sql.exec(`INSERT INTO ${OUTBOX_META} (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, ANNOUNCE_KEY, JSON.stringify({ epoch, after: "" } satisfies Announcement));
     // Inside, like a row's: the drain announces it, and an audit that sends no row (`appSyncAudit`) arms nothing itself.
-    void storage.setAlarm(Date.now());
+    void storage.setAlarm(alarmTime(Date.now()));
   });
   recordLineageEvent(env as EmberEnv, { source: self, why, epoch });
   if (why !== "first") console.warn(`ember: auth outbox: Auth shard ${self} minted a new lineage epoch ${epoch} (${why}${before ? `, after ${before}` : ""}); app shards reconcile the users they hold from it`);
@@ -458,7 +459,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
   /** Moves the alarm earlier (never later: the profile outbox may want it sooner). */
   const armAt = async (storage: DurableObjectStorage, at: number) => {
     const cur = await storage.getAlarm();
-    if (cur === null || cur > at) await storage.setAlarm(Math.max(at, Date.now()));
+    if (cur === null || cur > at) await storage.setAlarm(alarmTime(at));
   };
   /** Journal rows waiting (or a bootstrap not done): wake up when the conversion may run. */
   const armForJournal = async (storage: DurableObjectStorage) => {
@@ -570,7 +571,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
         const j = sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
         if (j && j.at !== null) next = Math.min(next ?? Infinity, (j.at as number) + grace);
       }
-      if (next !== null) await storage.setAlarm(Math.max(next, Date.now()));
+      if (next !== null) await storage.setAlarm(alarmTime(next));
       return { ...counts, recovered };
     }
     let delivered = 0;
@@ -614,7 +615,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
       const j = sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
       if (j && j.at !== null) next = Math.min(next ?? Infinity, (j.at as number) + grace);
     }
-    if (next !== null) await storage.setAlarm(Math.max(next, Date.now()));
+    if (next !== null) await storage.setAlarm(alarmTime(next));
     return { delivered, failed, recovered };
   }
 
@@ -666,7 +667,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
           );
         }
         // Inside: neither is saved without the other. Nothing at boot looks for a row whose alarm is missing.
-        armed = storage.setAlarm(now);
+        armed = storage.setAlarm(alarmTime(now));
       });
       await armed;
     },
@@ -712,7 +713,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
               }
               if (!hasJournal(dbOf(storage).sql)) return;
               const j = dbOf(storage).sql.exec(`SELECT MIN(at) AS at FROM ${USER_JOURNAL_TABLE}`).toArray()[0];
-              if (j && j.at !== null && (await storage.getAlarm()) === null) await storage.setAlarm(Math.max(Date.now(), (j.at as number) + grace));
+              if (j && j.at !== null && (await storage.getAlarm()) === null) await storage.setAlarm(alarmTime((j.at as number) + grace));
             } catch (e) {
               console.error("ember: auth outbox journal check failed", e);
             }
@@ -819,7 +820,7 @@ export function authOutbox(opts: AuthOutboxOptions = {}): AuthOutbox {
             const until = cursor?.until ?? lastOutboxSeq(sql);
             const users = auditUsers(sql, s.self, target, from, { after: cursor?.after ?? 0, until, limit: auditPage });
             const sent = users.filter((u) => recordSync(sql, s, { id: u.userId, event: "update", key: `audit:${u.userId}:${crypto.randomUUID()}`, fn, now, plain: plainUser, target: shardOf, to: target })).length;
-            if (sent) void this.ctx.storage.setAlarm(now); // with the rows, as in `onUserChange`
+            if (sent) void this.ctx.storage.setAlarm(alarmTime(now)); // with the rows, as in `onUserChange`
             return { sent, next: users.length === auditPage ? { after: users.at(-1)!.pseq, until, ...(all ? { all: true } : {}) } : null };
           });
         }

@@ -3,6 +3,7 @@
 // `backfill` from memory, and a commit whose metrics points are all sampled out does not wait for durability.
 import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
+import { alarmTime } from "../src/alarm-time.ts";
 import { setMetricsSink, type AnalyticsEngineDatasetLike } from "../src/metrics.ts";
 import type { Shard } from "../src/shard.ts";
 import { api, shardStub } from "./helpers.ts";
@@ -183,7 +184,7 @@ describe("idle shard cost", () => {
       i.setMeta("backfill", "1");
       i.armAlarm();
       expect(reads(inst)).toBe(r0 + 2);
-      expect(await state.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+      expect(await state.storage.getAlarm()).toBeLessThanOrEqual(alarmTime(Date.now()));
       i.deleteMeta("backfill");
       i.armAlarm();
       expect(reads(inst)).toBe(r0 + 3);

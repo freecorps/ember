@@ -15,6 +15,7 @@ ember migrate convex [--src convex] [--out ember | --in-place] [--dry-run] [--fo
 - `--report file.md`: writes the report to the file and prints only the summary (without the flag, the entire report goes to stdout).
 - `--json file.json`: also writes the root-cause grouping (see [The root-cause report](#the-root-cause-report)) as JSON, for scripts that track a migration.
 - `--check`: exits with code 1 while there are still **manual** items (for CI to track migration progress).
+- With or without `--check`, it exits with code 1 when the codemod failed on a file (see [A file the codemod fails on](#a-file-the-codemod-fails-on)).
 - `--verify`: after writing, runs `ember codegen` and `tsc --noEmit` on the converted directory and lists any remaining errors (only for the converted files; uses the directory's `tsconfig.json`, if present).
 
 Next: add an `ember.json` at the root with `"functionsDir"` pointing to the converted directory (`ember init` creates one), then run `ember codegen` and `tsc --noEmit`. Any leftover `await` on a value that is no longer a Promise will not break anything; the `@typescript-eslint/await-thenable` rule flags each one. A query or mutation handler that the codemod left `async` (it still awaits I/O; listed under "Needs a decision") is different: the engine refuses async handlers (`AsyncHandler`), so split it before running the migrated function.
@@ -284,6 +285,17 @@ Markdown, in English like the rest of the CLI: summary with counts (converted fu
 - **To review**: the same write for each of a list that also reads the table, or changes a row by an id that two items may have, and items that add to one list (`parallel-writes`), two calls started together that may both fail where a `catch` reads the error (`parallel-errors`), `ConvexError` without a literal code, converted middlewares, `ctx.storage.generateUploadUrl()` (in Ember it returns a ticket `{ url, headers, ... }`), identity fields that live under `claims` in Ember and were not rewritten (`tokenIdentifier` → `` `${issuer}|${subject}` ``), the three claims that moved (`identity-claims`, one for the app), `ctx.vectorSearch`, synchronous copies of helpers shared with actions (`sync-twin`), functions with values that are checked when they run (`sync-value`), references to a local component (`component-call`);
 - **"use node" files** with each file's imports (input for the L13 spike);
 - generated error codes, extracted triggers, and what changed in each file.
+
+### A file the codemod fails on
+
+A fault of the codemod (or a crash of TypeScript) while it works on one file does not stop the run. That file is left out, whole:
+
+- One manual item, `file-not-converted`, names the file and the error, and the files that import it. `--check` fails, and so does the command without it; stderr names the file too.
+- In its place is a module that throws as it loads, with the original in comments. It exports nothing, and none of its code is in another file (`errors.ts`, `triggers.ts`, `auth.config.ts`). `ember codegen` loads every module, so it refuses the app, and nothing is deployed until someone ports the file and deletes the `throw`.
+- Everything else is converted again from the start, as an app in which that file is code that is not known. No other file keeps what the first try made for it: a caller of its functions keeps its `await` and stays async (with an item of its own), a helper gets no synchronous copy for a call in it, and if it registers triggers, a write to any table counts as one that may fire a trigger. Nothing is written until a conversion got to its end.
+- Another run over the output says it again while the `throw` is there.
+
+The item is a fault to report, with the error. A fault that is not about one file (Better Auth's setup, the crons) still stops the run, and then nothing is written. The corpus scripts never leave a file out: there it is `error=migrate`.
 
 ### The root-cause report
 

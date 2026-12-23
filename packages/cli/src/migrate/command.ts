@@ -36,6 +36,7 @@ export async function migrateCommand(argv: string[]): Promise<number> {
   }
   const r = migrateConvex({
     libraries,
+    leaveOut: true,
     src: values.src ?? "convex",
     out: values.out ?? "ember",
     ...(values["in-place"] ? { inPlace: true } : {}),
@@ -55,6 +56,9 @@ export async function migrateCommand(argv: string[]): Promise<number> {
   let code = values.check && r.manual > 0 ? 1 : 0;
   if (values.check && r.manual > 0) console.error(`migrate convex --check: ${r.manual} item(s) need a decision`);
   if (values.check && r.refused.length) console.error(`migrate convex --check: ${r.refused.length} function builder(s) not converted; the ${behind(r.refused)} function(s) built with them refuse every call`);
+  // The app cannot run without them, with or without --check.
+  for (const f of r.notConverted) console.error(`migrate convex: ${f.file} was not converted, the codemod failed on it: ${f.error}`);
+  if (r.notConverted.length) code = 1;
   if (values.verify) {
     const v = await verifyMigration(r.outDir);
     if (v.codegenError) console.error(`codegen failed: ${v.codegenError}`);

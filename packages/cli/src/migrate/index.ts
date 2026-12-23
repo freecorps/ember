@@ -19,6 +19,7 @@ import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
 import { checkLibraries, type LibraryCheck } from "./deps.ts";
 import { isDiscovered, RESERVED } from "../modules.ts";
+import { errorText, FileError, inFile, isLeftOut, leftOutFile } from "./left-out.ts";
 import { declares, effectsOf, loadedFrom, mayLoadLater, packagesOf, usersOf } from "./module-effects.ts";
 import { outsideModules, rebased } from "./outside.ts";
 import { renderReport } from "./report.ts";
@@ -45,11 +46,16 @@ export interface MigrateOptions {
   dryRun?: boolean;
   /** Write into a non-empty `out`. */
   force?: boolean;
+  /**
+   * What to do when the codemod throws on a file (left-out.ts): leave it out, with a manual item and a module that refuses to
+   * load in its place (`ember migrate convex`), or throw a `FileError` that names it (default).
+   */
+  leaveOut?: boolean;
   /** The library check already made (`checkLibraries(src)`); default: made here. */
   libraries?: LibraryCheck;
 }
 
-export type FileStatus = "converted" | "copied" | "unchanged" | "skipped" | "generated";
+export type FileStatus = "converted" | "copied" | "unchanged" | "skipped" | "generated" | "failed";
 export interface FileResult {
   /** Path relative to the source root (posix). */
   file: string;
@@ -66,6 +72,8 @@ export interface MigrateResult {
   src: string;
   outDir: string;
   files: FileResult[];
+  /** The files the codemod failed on, with the error: each has a manual item, and a module that throws in its place (left-out.ts). */
+  notConverted: Array<{ file: string; error: string }>;
   findings: Finding[];
   errors: ErrorSite[];
   triggers: Array<{ module: string; name: string; table: string }>;
@@ -139,8 +147,24 @@ function compilerOptions(src: string, aliases: ts.CompilerOptions): ts.CompilerO
   return { ...base, ...parsed.options, noEmit: true, allowJs: true };
 }
 
-/** Runs the codemod (see the module comment). Throws on a bad `src`/`out`. */
+/**
+ * Runs the codemod (see the module comment). Throws on a bad `src`/`out`, and on a file it fails on unless `leaveOut`: then
+ * everything is converted again from the start without it, so nothing is kept that was made for it as a converted file.
+ */
 export function migrateConvex(options: MigrateOptions): MigrateResult {
+  const left = new Map<string, string>();
+  for (;;) {
+    try {
+      return convert(options, left);
+    } catch (e) {
+      if (!options.leaveOut || !(e instanceof FileError) || [...e.files.keys()].some((f) => left.has(f))) throw e;
+      for (const [f, error] of e.files) left.set(f, errorText(error));
+    }
+  }
+}
+
+/** One conversion, written only once it is whole. `left`: the files that are not to be converted (paths in the folder), and why. */
+function convert(options: MigrateOptions, left: ReadonlyMap<string, string>): MigrateResult {
   const src = resolve(options.src);
   if (!existsSync(src) || !statSync(src).isDirectory()) throw new Error(`${src} is not a directory (pass --src <convex dir>)`);
   const outDir = options.inPlace ? src : resolve(options.out ?? join(dirname(src), "ember"));
@@ -175,7 +199,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       skipped.set(f, "Convex auth providers: Ember's ember/auth.config.ts is Better Auth (defineAuth), not converted");
       manualConfig.add(f);
     } else if (/^convex\.config\.(ts|js)$/.test(f)) {
-      const config = readConvexAppConfig(f, readFileSync(join(src, f), "utf8"));
+      const config = inFile(() => f, () => readConvexAppConfig(f, read(f)));
       const isAuth = (m: string) => BETTER_AUTH_PKG.test(m) || !!authDirs.get(m.replace(/\.(ts|js)$/, ""))?.files.some((x) => CODE.test(x) && read(x).includes("@convex-dev/better-auth"));
       const auth = config.installed.filter((c) => isAuth(c.module));
       for (const c of config.installed) {
@@ -202,9 +226,14 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const code = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts") && !skipped.has(f) && !inComponent.has(f));
   const sibling = dirname(outDir) === dirname(src);
   const outside = outsideModules(src, code, all, sibling);
-  const abs = new Map([...code, ...outside.copies.keys()].map((f) => [join(src, f), f]));
+  const start = (f: string) => outside.texts.get(f) ?? read(f);
+  const own = [...code, ...outside.copies.keys()];
+  // (One of convex.config.ts, say: nothing is converted without it.)
+  for (const [f, error] of left) if (!own.includes(f)) throw new FileError(new Map([[f, error]]));
+  const failed = new Map([...left, ...own.flatMap((f): Array<[string, string]> => (!left.has(f) && isLeftOut(start(f)) ? [[f, "an earlier run failed on it, and it was not ported since"]] : []))]);
+  const abs = new Map(own.filter((f) => !failed.has(f)).map((f) => [join(src, f), f]));
   // (With what is not converted: its calls of the app's functions are read, callers.ts.)
-  const others = all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts")).map((f) => join(src, f)).filter((f) => !abs.has(f));
+  const others = [...new Set([...all.filter((f) => CODE.test(f) && !f.endsWith(".d.ts")), ...failed.keys()])].map((f) => join(src, f)).filter((f) => !abs.has(f));
   const compiler = compilerOptions(src, outside.options);
   const host = hostWith(new Map([...outside.texts].map(([f, text]) => [join(src, f), text])), compiler);
   const program = ts.createProgram([...abs.keys(), ...others], compiler, host);
@@ -228,7 +257,9 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const ported = join(outDir, "auth.config.ts");
   if (outDir !== src && existsSync(ported)) a.replacedClaims = new Set(replacedClaims(readFileSync(ported, "utf8")));
   a.findings.push(...outside.findings);
-  const start = (f: string) => outside.texts.get(f) ?? read(f);
+  // What a file that is not converted registers is not read: a write to any table may fire it.
+  const registers = (f: string) => /convex-helpers\/server\/triggers|\.\s*register\s*\(/.test(start(f));
+  if ([...failed.keys()].some(registers)) a.unknownTrigger();
   const taken = new Set(all.map((f) => f.replace(CODE, "")));
   /** A module name none of the app's has, as a file or as a folder: `authCompat`, `emberAuthCompat`, `emberEmberAuthCompat`… */
   const free = (name: string): string => (taken.has(name) || all.some((f) => f.startsWith(`${name}/`)) ? free(`ember${name[0]!.toUpperCase()}${name.slice(1)}`) : name);
@@ -240,7 +271,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     auth.updateThrew = updateOneThrew(src);
     auth.prepare();
   }
-  a.run();
+  inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => a.run());
   a.findings.push(...unreadNames);
   const http = loadedFrom(httpModule, sourceOf, resolveIn);
   const routes = new Routes(a, auth.routes, (sf) => http.has(rel(sf.fileName)));
@@ -254,6 +285,25 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], refused: [], wrappers: new Set(), auth, routes };
   if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
+  for (const [f, error] of failed) {
+    const from = outside.copies.get(f);
+    const text = start(f);
+    outputs.set(f, isLeftOut(text) ? text : leftOutFile(from ?? f, text, error));
+    files.push({ file: f, status: "failed", changes: {}, note: `The codemod failed on it: ${error}`, ...(from !== undefined ? { from } : {}) });
+    const users = [...abs].filter(([file, x]) => ts.preProcessFile(program.getSourceFile(file)?.text ?? "").importedFiles.some((i) => resolveIn(x, i.fileName) === f)).map(([file]) => `\`${name(file)}\``);
+    a.findings.push({
+      file: from ?? f,
+      line: 1,
+      severity: "manual",
+      code: "file-not-converted",
+      message:
+        `the codemod failed on this file (${error}), and left all of it out. The module in its place throws as it loads, with the original in comments, so the app cannot run until you port it by hand` +
+        `${registers(f) ? "; the triggers it registers go in ember/triggers.ts" : ""}. ` +
+        `${users.length ? `${users.join(", ")} import${users.length === 1 ? "s" : ""} it: what ${users.length === 1 ? "it calls" : "they call"} there is taken as not known, and stays as it was, \`await\` included. ` : ""}` +
+        "This is a fault of the codemod, not of your code: report it with the error, or change what it fails on and run the codemod again",
+    });
+    if (/better-?auth/i.test(text)) auth.config?.close(`what ${from ?? f} has of Better Auth, which was not converted`, "tables");
+  }
   const dropped: Map<ts.Node, ts.Node | undefined> = new Map();
   /**
    * Says of each copy whether the output loads it, and of every module that Convex loaded with Better Auth and Ember does
@@ -263,7 +313,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     const code = new Set(files.filter((r) => r.status !== "skipped" && CODE.test(r.file)).map((r) => r.file));
     const parsed = new Map<string, ts.SourceFile>();
     const written = (f: string): ts.SourceFile | undefined => {
-      if (!code.has(f) || !outputs.has(f)) return sourceOf(f);
+      if (!code.has(f) || !outputs.has(f) || failed.has(f)) return sourceOf(f); // (a failed one: as it will be once ported)
       const sf = parsed.get(f) ?? ts.createSourceFile(f, outputs.get(f)!, ts.ScriptTarget.ES2022, true);
       parsed.set(f, sf);
       return sf;
@@ -320,11 +370,18 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     }
   };
 
+  const threw = new Map<string, unknown>();
   for (const [file, f] of abs) {
     const sf = program.getSourceFile(file);
     if (!sf) continue;
     const rw = new FileRewriter(sf, f, st);
-    const text = rw.run();
+    let text: string | null;
+    try {
+      text = rw.run();
+    } catch (e) {
+      threw.set(f, e); // (the others are still tried, to name every one that fails)
+      continue;
+    }
     const useNode = sf.statements.some((s) => ts.isExpressionStatement(s) && ts.isStringLiteral(s.expression) && s.expression.text === "use node");
     if (useNode) {
       const imports = sf.statements.filter(ts.isImportDeclaration).map((d) => (d.moduleSpecifier as ts.StringLiteral).text);
@@ -349,11 +406,14 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     if (text !== null || moved) outputs.set(f, text ?? sf.text);
     for (const [node, kept] of rw.dropped) dropped.set(node, kept);
   }
+  if (threw.size) throw new FileError(threw);
   lostModules();
-  a.reportBlocked();
-  triggersItem(a);
-  claimsItem(a);
-  unconvertedItems(a);
+  inFile(() => a.at && rel(a.at.getSourceFile().fileName), () => {
+    a.reportBlocked();
+    triggersItem(a);
+    claimsItem(a);
+    unconvertedItems(a);
+  });
   const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
     outputs.set(f, text);
     files.push({ file: f, status: "generated", changes });
@@ -422,12 +482,35 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       const text = rebased(was, r.file, src, outDir);
       if (text === was) continue;
       outputs.set(r.file, text);
-      r.status = r.status === "generated" ? r.status : "converted";
+      r.status = r.status === "generated" || r.status === "failed" ? r.status : "converted";
       r.changes = { ...r.changes, "import paths": 1 };
     }
   }
 
   const written: string[] = [];
+  const blocked = [...a.candidates.values()].filter((c) => !a.sync.has(c.node) && !a.hidden(c) && c.blockers.some((b) => !b.why.startsWith("inside ")));
+  const converted = [...a.candidates.values()].filter((c) => a.converts(c) && c.role !== "nested");
+  const findings = a.findings.sort((x, y) => x.file.localeCompare(y.file) || x.line - y.line);
+  const result: Omit<MigrateResult, "report"> = {
+    src,
+    outDir,
+    files: files.sort((x, y) => x.file.localeCompare(y.file)),
+    notConverted: [...failed].map(([file, error]) => ({ file: outside.copies.get(file) ?? file, error })).sort((x, y) => x.file.localeCompare(y.file)),
+    findings,
+    errors,
+    triggers: st.triggers,
+    refused: st.refused,
+    sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
+    written,
+    outputs: Object.fromEntries([...outputs].sort(([x], [y]) => x.localeCompare(y))),
+    manual: a.findings.filter((x) => x.severity === "manual").length,
+    libraries,
+    crons,
+    roots: rootReport(a, findings),
+    followed: a.followed,
+  };
+  const report = renderReport(result, options);
+
   if (!options.dryRun) {
     const emit = (f: string, text: string | Buffer) => {
       const p = join(outDir, f);
@@ -447,28 +530,7 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       else if (r.status === "copied" || r.status === "unchanged") emit(r.file, readFileSync(join(src, r.file)));
     }
   }
-
-  const blocked = [...a.candidates.values()].filter((c) => !a.sync.has(c.node) && !a.hidden(c) && c.blockers.some((b) => !b.why.startsWith("inside ")));
-  const converted = [...a.candidates.values()].filter((c) => a.converts(c) && c.role !== "nested");
-  const findings = a.findings.sort((x, y) => x.file.localeCompare(y.file) || x.line - y.line);
-  const result: Omit<MigrateResult, "report"> = {
-    src,
-    outDir,
-    files: files.sort((x, y) => x.file.localeCompare(y.file)),
-    findings,
-    errors,
-    triggers: st.triggers,
-    refused: st.refused,
-    sync: { converted: converted.length, handlers: converted.filter((c) => c.role === "handler").length, helpers: converted.filter((c) => c.role !== "handler").length, blocked: blocked.length },
-    written,
-    outputs: Object.fromEntries([...outputs].sort(([x], [y]) => x.localeCompare(y))),
-    manual: a.findings.filter((x) => x.severity === "manual").length,
-    libraries,
-    crons,
-    roots: rootReport(a, findings),
-    followed: a.followed,
-  };
-  return { ...result, report: renderReport(result, options) };
+  return { ...result, report };
 }
 
 /** Convex's auth.config.ts with Better Auth's own provider alone (`getAuthConfigProvider()`, or its older literal form). */

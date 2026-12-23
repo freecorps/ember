@@ -102,4 +102,4 @@ deleted, checked by listing. Evidence: `evidence/killed-jobs-r26-238ba1.json`, `
 | began 1 ms or more after it | 8 | 32 to 56 ms later, in 8 |
 
 The late turns of one shard are 60.0 to 60.2 s apart. That turn leaves the suspect due, and arms the alarm at its `run_at`, which in the first line is the very time that is firing. The cause is read from the code of Ember and workerd, not
-isolated by an experiment: partial-writes.md §11.4. No work was lost and rule 3 holds, but the shard's scheduled work can wait that long.
+isolated by an experiment: partial-writes.md §2 and §11.4 (fixed since, #561). No work was lost and rule 3 holds, but the shard's scheduled work can wait that long.
