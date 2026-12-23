@@ -85,7 +85,7 @@ export class Database {
   private given(n: ts.Node, changes: Map<Held, string>, seen: ReadonlySet<ts.Node>): void {
     const next = [...changes];
     const done = new Map<Held, string>();
-    const callsOf = new Map<FnNode, Array<{ in_: ts.Node; x?: ts.CallExpression | ts.NewExpression }>>();
+    const callsOf = new Map<FnNode, Array<{ in_: ts.Node; x: ts.CallExpression | ts.NewExpression | undefined }>>();
     if (next.length) for (const in_ of seen) for (const { f, x } of this.ownOf(in_).calls) callsOf.get(f)?.push({ in_, x }) ?? callsOf.set(f, [{ in_, x }]);
     for (const [d, how] of next) {
       const f = typeof d === "string" ? undefined : ts.isParameter(d) ? d.parent : isFnNode(d) ? d : undefined;
