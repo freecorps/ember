@@ -129,7 +129,8 @@ describe("an encrypted org on workerd", () => {
     // Exactly: the note in clear writes its document, its `by_folder` entry, the search index's filter entry and the
     // full-text row of `text`; the sealed one the same rows minus that full-text row (the server cannot index what it
     // cannot read). Nothing else: the DEK travels inside `_e2ee.wk`.
-    expect(plainRows).toBe(4);
+    // And in both, the two rows of the transaction guard (runtime `turn-guard.ts`, #493).
+    expect(plainRows).toBe(4 + 2);
     expect(sealedRows).toBe(plainRows - 1);
     // Each write on its own adds no row to the component's tables (no per-document key, grant or keybox).
     expect(c1).toEqual(c0);
@@ -410,8 +411,9 @@ describe("an encrypted org on workerd", () => {
     expect((await counts(w.shard))["e2ee$e2ee_grants"]).toBe(before.grants + 1);
     expect((await env.EMBER_FILES.list()).objects.length).toBe(before.objects);
     expect((await sql<{ n: number }>(w.shard, `SELECT count(*) AS n FROM _files`))[0]!.n).toBe(before.files);
-    // The grant's whole cost in DO rows (the grant, its index entries, the item's grantsVersion), whatever the file's size.
-    expect(i1.rows.written - i0.rows.written).toBeLessThanOrEqual(6);
+    // The grant's whole cost in DO rows (5: the grant, its index entries, the item's grantsVersion; 2: the transaction
+    // guard, #493), whatever the file's size.
+    expect(i1.rows.written - i0.rows.written).toBe(5 + 2);
 
     const shared = await guest!.me.openShared(id, w.ana.id);
     expect(shared).toMatchObject({ title: "Contract", body: "for the guest" });

@@ -1,6 +1,6 @@
 // Fast, CPU-aware local monorepo check (`bun run check`).
 //
-// Phase 1 runs static checks (typecheck, lint:any, lint:singletons, knip, test:scripts) in parallel.
+// Phase 1 runs static checks (typecheck, lint:any, lint:singletons, lint:turn-guard, knip, test:scripts) in parallel.
 // Phase 2 runs every workspace test suite and model check with longest-processing-time-first (LPT) scheduling,
 // splitting the heaviest dedicated packages into balanced shards and capping concurrent workerd/CPU-heavy
 // processes so all local cores stay busy without Miniflare timeout storms (#330).
@@ -197,6 +197,7 @@ export function staticCheckTasks(extra: { dashboard?: boolean; expo?: boolean } 
     { label: "typecheck", cmd: "bun", args: ["run", "typecheck"], weight: 8 },
     { label: "lint:any", cmd: "bun", args: ["run", "lint:any"], weight: 4 },
     { label: "lint:singletons", cmd: "bun", args: ["run", "lint:singletons"], weight: 4 },
+    { label: "lint:turn-guard", cmd: "bun", args: ["run", "lint:turn-guard"], weight: 4 },
     { label: "knip", cmd: "bun", args: ["run", "knip"], weight: 8 },
     { label: "test:scripts", cmd: "bun", args: ["run", "test:scripts"], weight: 4 },
   ];

@@ -41,6 +41,7 @@
 
 import type { InboxMarks } from "./auth-inbox.ts";
 import { stringify } from "./wire.ts";
+import { READ_ONLY_CODES } from "./turn-guard.ts";
 
 /** Durable Object PITR history (Cloudflare): bookmarks older than this cannot be restored. */
 export const PITR_RETENTION_MS = 30 * 24 * 3_600_000;
@@ -101,8 +102,8 @@ export const NOT_SCHEDULED = /^restore_not_scheduled\b/;
 export const STILL_AHEAD = /^restore_still_ahead\b/;
 
 /**
- * Key-value marker of a restore prepared on a shard refused by RuntimeSchemaTooNew (`restorePrepare` with
- * `discardNewer`). Not in a SQL table: those belong to the newer runtime.
+ * Key-value marker of a restore prepared on a shard that only reads: refused by RuntimeSchemaTooNew (`restorePrepare`
+ * with `discardNewer`) or by PartialWrite (turn-guard.ts). Not in a SQL table: nothing is written to those.
  */
 export const AHEAD_MARKER_KEY = "ember:restore-from-ahead";
 
@@ -219,7 +220,8 @@ export async function handleRestoreRequest(
     if (/directory_unavailable/.test(msg)) return fail(503, "directory_unavailable", msg);
     // global:main while `ember shards directory migrate` runs (the root says `closed`, catalog §4.6): finish or abort it.
     if (/directory_busy/.test(msg)) return fail(409, "directory_busy", msg);
-    if ((e as { code?: unknown } | null)?.code === "RuntimeSchemaTooNew") return fail(409, "RuntimeSchemaTooNew", msg);
+    const code = (e as { code?: unknown } | null)?.code;
+    if (typeof code === "string" && READ_ONLY_CODES.includes(code)) return fail(409, code, msg);
     if (/point-in-time recovery/i.test(msg)) return fail(501, "pitr_unavailable", `${msg} (local workerd has no PITR; restore works on Cloudflare)`);
     return fail(500, "restore_failed", msg);
   }
