@@ -7,7 +7,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
-import { Analysis, type Finding } from "./analyze.ts";
+import { Analysis, keyOf, type Finding } from "./analyze.ts";
+import { compatFile, NOT_CONVERTED_FILE } from "./auth-compat.ts";
+import { BETTER_AUTH_PKG } from "./auth-config.ts";
+import { BetterAuth, promotedFiles } from "./better-auth.ts";
 import { componentFindings, findLocalComponents } from "./components.ts";
 import { classifyCrons, type CronReport } from "./crons.ts";
 import { emberConfigFile, envFindings, envReads, platformEnvFindings, readConvexAppConfig, type ConvexAppConfig } from "./env.ts";
@@ -127,10 +130,16 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   // Local components (#238 item 2): not converted, reported once each (components.ts).
   const components = findLocalComponents(src, all);
   const inComponent = new Map<string, string>();
-  for (const c of components) for (const f of c.files) inComponent.set(f, `local Convex component \`${c.name}\` (${c.config}): not converted`);
+  const read = (f: string) => readFileSync(join(src, f), "utf8");
+  const promoted = promotedFiles(components, read);
+  for (const c of components) for (const f of c.files) if (!promoted.has(f)) inComponent.set(f, `local Convex component \`${c.name}\` (${c.config}): not converted`);
   /** convex.config.ts's `defineApp({ env })`, moved into ember.config.ts (env.ts, #245). */
   let appEnv: { file: string; config: ConvexAppConfig } | null = null;
   const manualConfig = new Set<string>();
+  /** Better Auth's component (better-auth.ts): the names convex.config.ts installs it as. */
+  const authNames: string[] = [];
+  const unreadNames: Finding[] = [];
+  const authDirs = new Map(components.map((c) => [`./${c.dir}/convex.config`, c]));
   for (const f of all) {
     if (inComponent.has(f)) continue;
     if (/^auth\.config\.(ts|js)$/.test(f)) {
@@ -138,13 +147,24 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
       manualConfig.add(f);
     } else if (/^convex\.config\.(ts|js)$/.test(f)) {
       const config = readConvexAppConfig(f, readFileSync(join(src, f), "utf8"));
+      const isAuth = (m: string) => BETTER_AUTH_PKG.test(m) || !!authDirs.get(m.replace(/\.(ts|js)$/, ""))?.files.some((x) => CODE.test(x) && read(x).includes("@convex-dev/better-auth"));
+      const auth = config.installed.filter((c) => isAuth(c.module));
+      for (const c of config.installed) {
+        const local = authDirs.get(c.module.replace(/\.(ts|js)$/, ""));
+        if (c.name === null && (local || isAuth(c.module))) unreadNames.push({ file: f, line: c.line, severity: "manual", code: "convex-config", message: `the name \`${local ? local.dir : "@convex-dev/better-auth"}\` is installed as is not a literal in this file (\`app.use(…, { name })\`), so which \`components.<name>\` ${local && !isAuth(c.module) ? "is it" : "is Better Auth's component"} is not known here, and ${local && !isAuth(c.module) ? "its uses are not listed" : "only the name given to `createClient` is converted: any other use of it is left as it was"}. Write the name out and run the codemod again` });
+      }
+      // (A name that is not read is not guessed: `createClient(components.x)` may still say it.)
+      for (const c of auth) if (c.name !== null) authNames.push(c.name || (BETTER_AUTH_PKG.test(c.module) ? "betterAuth" : authDirs.get(c.module.replace(/\.(ts|js)$/, ""))!.name));
+      const uses = config.uses - auth.length;
       const hasEmberConfig = all.some((x) => /^ember\.config\.(ts|js|mts)$/.test(x));
       if (config.env !== null && !hasEmberConfig && !config.unreadEnv) appEnv = { file: f, config };
       if (config.unreadEnv) {
         // Never dropped silently (Prunae, #471): an env the codemod cannot read is moved by a person.
         skipped.set(f, "defineApp's env is not an inline object literal of named validators (a variable, a shorthand, a spread or a computed key): move it into ember/ember.config.ts's defineApp({ env }) by hand");
         manualConfig.add(f);
-      } else if (config.env === null || config.uses > 0 || hasEmberConfig) {
+      } else if (config.env === null && auth.length > 0 && uses === 0) {
+        skipped.set(f, "Better Auth's component: Ember runs Better Auth itself (ember/auth.config.ts)");
+      } else if (config.env === null || uses > 0 || hasEmberConfig) {
         skipped.set(f, `Convex components: install Ember components in ember/ember.config.ts (defineApp().use(...))${appEnv ? "; its env moved there" : ""}`);
         manualConfig.add(f);
       } else skipped.set(f, "defineApp({ env }) moved to ember.config.ts");
@@ -155,11 +175,23 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
   const program = ts.createProgram([...abs.keys()], compilerOptions(src));
   const rel = (file: string) => abs.get(file) ?? posix(relative(src, file));
   const a = new Analysis(program, new Set(abs.keys()), rel);
-  a.run();
-
   const taken = new Set(all.map((f) => f.replace(CODE, "")));
-  const errorsModule = taken.has("errors") ? (taken.has("emberErrors") ? "_emberErrors" : "emberErrors") : "errors";
-  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [] };
+  /** A module name none of the app's has, as a file or as a folder: `authCompat`, `emberAuthCompat`, `emberEmberAuthCompat`… */
+  const free = (name: string): string => (taken.has(name) || all.some((f) => f.startsWith(`${name}/`)) ? free(`ember${name[0]!.toUpperCase()}${name.slice(1)}`) : name);
+  const auth = new BetterAuth(a, all, components, authNames, read);
+  auth.compatModule = free("authCompat");
+  auth.placeholderModule = free("notConverted");
+  if (auth.active) {
+    a.auth = auth;
+    auth.prepare();
+  }
+  a.run();
+  a.findings.push(...unreadNames);
+  auth.plan();
+
+  const errorsModule = free("errors");
+  const st: MigrationState = { a, errorsModule, errors: new Map(), triggers: [], auth };
+  if (auth.unauthenticated.length) st.errors.set("Unauthenticated", { code: "Unauthenticated", raw: new Set(["Unauthenticated"]), sites: [...auth.unauthenticated] });
   const outputs = new Map<string, string>();
 
   for (const [file, f] of abs) {
@@ -178,10 +210,27 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
         message: `"use node" (Node runtime in Convex): Ember actions run in workerd with nodejs_compat (PLAN §22 L13); imports: ${imports.length ? imports.map((m) => `\`${m}\``).join(", ") : "none"}`,
       });
     }
+    if (text !== null && !text.trim() && auth.edited(sf) && !options.inPlace) {
+      files.push({ file: f, status: "skipped", changes: Object.fromEntries(rw.counts), note: "only Better Auth's setup: it is in ember/auth.config.ts now" });
+      continue;
+    }
     files.push({ file: f, status: text === null ? "unchanged" : "converted", changes: Object.fromEntries(rw.counts) });
     if (text !== null) outputs.set(f, text);
   }
   a.reportBlocked();
+  const generated = (f: string, text: string, changes: Record<string, number> = {}) => {
+    outputs.set(f, text);
+    files.push({ file: f, status: "generated", changes });
+  };
+  if (auth.config) {
+    const from = [...skipped.keys()].find((f) => /^auth\.config\.(ts|js)$/.test(f));
+    const others = from !== undefined && !onlyBetterAuth(read(from));
+    if (from) skipped.delete(from);
+    if (from && others) a.findings.push({ file: from, line: 1, severity: "manual", code: "auth-config", message: "Convex's auth providers besides Better Auth's have no counterpart in the generated ember/auth.config.ts (Better Auth's options): a caller signs in through Better Auth, so move what another provider did there (a social provider, `genericOAuth`, the `sso` plugin)" });
+    generated("auth.config.ts", auth.config.text(auth.copies, auth.indexes), { "auth options": 1, ...(auth.indexes.size ? { indexes: [...auth.indexes.values()].reduce((n, x) => n + x.size, 0) } : {}) });
+  }
+  if (auth.parts.size) generated(`${auth.compatModule}.ts`, compatFile(auth.parts, auth.copies, errorsModule), { functions: auth.parts.size });
+  if (auth.placeholders) generated(`${auth.placeholderModule}.ts`, NOT_CONVERTED_FILE);
   if (options.inPlace && existsSync(join(src, "_generated"))) {
     a.findings.push({ file: "_generated", line: 1, severity: "review", code: "generated-dir", message: "the Convex _generated/ folder is still here: delete it before `ember codegen` (Ember writes its own)" });
   }
@@ -198,10 +247,10 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     files.push({ file: "ember.config.ts", status: "generated", changes: { "env vars": appEnv.config.names.length, ...(publicEnv.length ? { publicEnv: publicEnv.length } : {}) } });
     a.findings.push(...envFindings(appEnv.config, appEnv.file, reads));
   }
-  for (const [f, note] of inComponent) files.push({ file: f, status: "skipped", changes: {}, note });
-  a.findings.push(...componentFindings(a, src, all, components));
+  for (const [f, note] of inComponent) files.push(auth.carried.has(f) ? { file: f, status: "copied", changes: {} } : { file: f, status: "skipped", changes: {}, note });
+  a.findings.push(...componentFindings(a, src, all, components, auth));
   const crons = classifyCrons(a);
-  for (const f of all) if (!abs.has(join(src, f)) && !skipped.has(f) && !inComponent.has(f)) files.push({ file: f, status: "copied", changes: {} });
+  for (const f of all) if (!abs.has(join(src, f)) && !skipped.has(f) && !inComponent.has(f) && !outputs.has(f)) files.push({ file: f, status: "copied", changes: {} });
 
   // Generated: ember/errors.ts (ConvexError codes) and ember/triggers.ts (convex-helpers triggers).
   const errors = [...st.errors.values()].sort((x, y) => (x.code === "AppError" ? 1 : y.code === "AppError" ? -1 : x.code.localeCompare(y.code)));
@@ -268,6 +317,18 @@ export function migrateConvex(options: MigrateOptions): MigrateResult {
     roots: rootReport(a, findings),
   };
   return { ...result, report: renderReport(result, options) };
+}
+
+/** Convex's auth.config.ts with Better Auth's own provider alone (`getAuthConfigProvider()`, or its older literal form). */
+function onlyBetterAuth(text: string): boolean {
+  const sf = ts.createSourceFile("auth.config.ts", text, ts.ScriptTarget.ES2022, true);
+  let list: ts.ArrayLiteralExpression | undefined;
+  const visit = (n: ts.Node): void => {
+    if (ts.isPropertyAssignment(n) && keyOf(n.name) === "providers" && ts.isArrayLiteralExpression(n.initializer)) list ??= n.initializer;
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return !!list && list.elements.every((e) => /^getAuthConfigProvider\(/.test(e.getText(sf)) || /CONVEX_SITE_URL[\s\S]*applicationID:\s*["']convex["']/.test(e.getText(sf)));
 }
 
 function errorsFile(errors: ErrorSite[]): string {

@@ -52,3 +52,9 @@ export const overview = query({
     return { id: org.id, name: org.name, slug: org.slug, members, teams, invitations };
   },
 });
+
+/** The caller's email as this organization has it (`ctx.auth.user()`), or null: signed out, or not a member. */
+export const myEmail = query({
+  shard: "org",
+  handler: (ctx) => ctx.auth.user()?.email ?? null,
+});

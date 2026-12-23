@@ -476,6 +476,8 @@ export class SchemaDefinition<Tables extends GenericTables = GenericTables, Shar
   readonly componentConfigs?: ReadonlyMap<string, unknown>;
   /** The app's private SQL tables (`SchemaOptions.privateSql`), checked. */
   readonly privateSql?: PrivateSql;
+  /** By replica table, the kind of the shards its source fills (`ReplicaTableSpec.shardKind`, `withReplicas`). */
+  readonly replicaKinds?: Readonly<Record<string, string>>;
 
   constructor(
     readonly tables: Tables,
