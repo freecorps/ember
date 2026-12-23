@@ -7,7 +7,14 @@ export { Shard } from "@freecorps/ember-runtime";
 export default createEmberWorker({
   schema: schemaV1,
   functions: functionsV1,
-  auth: { verify: (token) => (token.startsWith("good:") ? { subject: token.slice(5) } : null) },
+  auth: {
+    verify: (token) => {
+      const [kind, subject] = token.split(":");
+      // `large:<subject>:<n>`: claims that do not fit in a socket's attachment (#541).
+      if (kind === "large") return { subject: subject!, claims: { pad: "x".repeat(17_000) } };
+      return kind === "good" ? { subject: token.slice(5) } : null;
+    },
+  },
   groupCommit: { windowMs: 5, maxBatch: 100 },
   // Ephemeral channels (channels.workerd.test.ts): signed-in rooms, and one only alice may join.
   app: defineApp({

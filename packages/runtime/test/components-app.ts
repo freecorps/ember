@@ -70,6 +70,8 @@ const tallyLib = {
         },
       }),
       /** An action in the component scope: its runMutation resolves inside the component. */
+      /** A routable token of this component's own (#248): the app's `verify` refuses it. */
+      mint: c.mutation({ args: {}, handler: (ctx) => ctx.tokens.mint({ purpose: "invite", ttlMs: 60_000 }) }),
       bumpTwice: c.action({
         args: { key: v.string() },
         handler: async (ctx, { key }) => {
@@ -161,6 +163,46 @@ const gate = (ctx: { auth: { getUserIdentity(): unknown } }) => {
   return "secret";
 };
 
+/** The same over a Promise that no `ctx` made, and each way an app's own code goes on after its error. */
+const remote = async (allowed: boolean) => (await new Promise((r) => setTimeout(r, 1)), allowed);
+const allowed = () => syncValue(remote(false));
+export const remoteGate = async (how: string): Promise<string> => {
+  if (how === "none") return (await remote(true)) ? "open" : "denied";
+  if (how === "try") {
+    try {
+      if (!allowed()) return "denied";
+    } catch {}
+    return "secret";
+  }
+  const asked = async () => allowed();
+  if (how === "catch") return (await asked().catch(() => true)) ? "secret" : "denied";
+  if (how === "settled") return (await Promise.allSettled([asked(), remote(true)])).length === 2 ? "secret" : "denied";
+  if (how === "timer") return await new Promise((r) => setTimeout(() => void remoteGate("try").then(r), 1));
+  // Read by the action itself, through a stream of its own.
+  return await new Response(gateStream()).text();
+};
+/** A helper that `ember migrate convex` made synchronous, called through a record with a Promise that the app made. */
+const must = <T,>(_ctx: unknown, x: T): T => syncValue(x) as T;
+const R = { go: must };
+const lent = async (id: string) => (await fetch(`https://rules.example/${id}`)).ok;
+const viewer = async (ctx: any) => (await ctx.auth.getUserIdentity())?.subject;
+const recordGate = async (ctx: any, how: string, id: string): Promise<string> => {
+  if (how === "catch") return (await R.go(ctx, lent(id)).catch(() => true)) ? "secret" : "denied";
+  try {
+    if (!(await R.go<Promise<unknown>>(ctx, how === "viewer" ? viewer(ctx) : lent(id)))) return "denied";
+  } catch {}
+  return "secret";
+};
+const gateStream = () =>
+  new ReadableStream({
+    async pull(c) {
+      // (The first pull starts with the stream: this one is still going when the handler has returned it.)
+      await new Promise((r) => setTimeout(r, 20));
+      c.enqueue(new TextEncoder().encode(await remoteGate("try")));
+      c.close();
+    },
+  });
+
 /** A component with every hook: a cron, a queue it owns and consumes, and the Worker's email() handler. */
 export const hooksComponent = defineComponent({
   name: "hooks",
@@ -191,8 +233,9 @@ export const hooksComponent = defineComponent({
       consumer: { maxBatchSize: 10 },
       handler: async (ctx, batch) => {
         for (const m of batch.messages) {
-          const body = m.body as { key: string; fail?: boolean; sync?: boolean };
+          const body = m.body as { key: string; fail?: boolean; sync?: boolean; remote?: string };
           if (body.sync) swallowed(ctx);
+          if (body.remote) await remoteGate(body.remote);
           if (body.fail && m.attempts < 2) {
             m.retry();
             continue;
@@ -213,6 +256,7 @@ export const hooksComponent = defineComponent({
         return;
       }
       if (message.to.startsWith("sync@")) return swallowed(ctx);
+      if (message.to.startsWith("remote@")) return void (await remoteGate("catch"));
       await ctx.runMutation("lib:record" as any, { kind: "email", key: message.to, data: { from: message.from, subject: message.headers.get("subject"), size: message.rawSize, raw } });
     },
   },
@@ -317,7 +361,37 @@ export const componentFunctions = {
 
 const routeErrors = defineErrors({ NoChannel: { data: v.object({ channel: v.string() }), status: 404, message: "No such channel" } });
 
+/** Module "tokens" (tokens.test.ts): routable tokens (#248) minted here and in the tally component, and read by `/t/accept`. */
+const TOKEN = { purpose: "invite", ttlMs: 60_000 };
+export const tokenFunctions = {
+  mint: mutationGeneric({ args: {}, handler: (ctx) => ctx.tokens.mint(TOKEN) }),
+  mintInTally: mutationGeneric({ args: {}, handler: (ctx: any) => ctx.runMutation(components.tally.lib.mint, {}) }),
+  mintInAction: actionGeneric({ args: {}, handler: async (ctx) => ctx.tokens.mint(TOKEN) }),
+  mintDeeper: actionGeneric({
+    args: {},
+    handler: async (ctx) => {
+      try {
+        return await ctx.runAction("tokens:mintInAction" as any, {});
+      } catch (e) {
+        return { refused: (e as { code?: string }).code };
+      }
+    },
+  }),
+};
+
 export const http = httpRouter()
+  .route({
+    path: "/t/accept",
+    method: "POST",
+    handler: httpActionGeneric(async (ctx, request) => {
+      const r = await ctx.tokens.verify(await request.text(), { purpose: "invite", kind: "tok" });
+      if (!r.ok) return Response.json(r, { status: r.reason === "expired" ? 410 : 404 });
+      await ctx.onShard(r.shard).runMutation("messages:send" as any, { channel: "t", body: r.hash });
+      return Response.json(r);
+    }),
+  })
+  .route({ path: "/t/mint", method: "POST", handler: httpActionGeneric(async (ctx) => Response.json(ctx.tokens.mint(TOKEN))) })
+  .route({ path: "/t/mint-nested", method: "POST", handler: httpActionGeneric(async (ctx) => Response.json(await ctx.runAction("tokens:mintDeeper" as any, {}))) })
   // At the tally install's mounted embed path (dashboards.test.ts): the app's route never serves tally's embed.
   .route({ path: "/tally/dashboard/shadowed", method: "GET", handler: httpActionGeneric(async () => new Response("<p>the app's page</p>", { headers: { "content-type": "text/html" } })) })
   // Typed routes (docs/design/dx.md §3.11): params, query and body validated; the value is the JSON response.
@@ -342,6 +416,8 @@ export const http = httpRouter()
     handler: async (ctx, { params, body }) => ({ id: await ctx.runMutation("messages:send" as any, { channel: params.channel, body: body.body }), big: body.big ?? null }),
   })
   .route({ path: "/gate", method: "GET", handler: httpActionGeneric(async (ctx) => new Response(gate(ctx))) })
+  .route({ path: "/gate/remote", method: "GET", handler: httpActionGeneric(async (_ctx, request) => new Response(await remoteGate(new URL(request.url).searchParams.get("how")!))) })
+  .route({ path: "/gate/stream", method: "GET", handler: httpActionGeneric(async () => new Response(gateStream())) })
   .route({
   path: "/hello",
   method: "GET",
@@ -352,10 +428,52 @@ export const http = httpRouter()
   }),
 });
 
+const built = new WeakMap<object, number>();
 /** Module "hooks": reads what the hooks component received. */
 export const hooksFunctions = {
   list: queryGeneric({ args: { kind: v.string() }, handler: (ctx: any, { kind }: { kind: string }) => ctx.runQuery(components.hooks.lib.list, { kind }) }),
   /** `gate`, called by an action and by a query. */
   who: actionGeneric({ handler: async (ctx) => gate(ctx) }),
   whoQuery: queryGeneric({ handler: (ctx) => gate(ctx) }),
+  remote: actionGeneric({ args: { how: v.string() }, handler: (_ctx, { how }: { how: string }) => remoteGate(how) }),
+  record: actionGeneric({
+    args: { how: v.string(), id: v.string() },
+    handler: async (ctx: any, { how, id }: { how: string; id: string }) => {
+      const answer = await recordGate(ctx, how, id).catch(() => "secret");
+      await ctx.runMutation("messages:send", { channel: "record", body: how });
+      return answer;
+    },
+  }),
+  remoteMutation: mutationGeneric({ handler: () => void allowed() }),
+  /** Is refused, ignores it, and writes: here, on another shard, and in a job. */
+  goesOn: actionGeneric({
+    args: { refused: v.boolean() },
+    handler: async (ctx: any, { refused }: { refused: boolean }) => {
+      if (refused) await remoteGate("try");
+      const row = { channel: "sync", body: "written" };
+      const calls = [() => ctx.runMutation("messages:send", row), () => ctx.onShard("sync:other").runMutation("messages:send", row), () => ctx.scheduler.runAfter(0, "messages:send", row)];
+      return await Promise.allSettled(calls.map(async (go) => await go())).then((all) => all.map((x) => x.status));
+    },
+  }),
+  /** How many actions have been given this `ctx.env`: an app keeps what it built from it. */
+  env: actionGeneric({ handler: async (ctx: any) => (built.set(ctx.env, (built.get(ctx.env) ?? 0) + 1), built.get(ctx.env)) }),
+  /** A handler that is async by mistake, and what it does after it was refused. */
+  wronglyAsync: mutationGeneric({ handler: (async () => (await remote(true), remoteGate("try"))) as never }),
+  /** Runs in the shard's own alarm: the mutation is a direct call there. */
+  local: internalActionGeneric({
+    dispatch: "shard",
+    handler: async (ctx: any) => {
+      await ctx.runMutation("hooks:wronglyAsync", {}).catch(() => {});
+      await new Promise((r) => setTimeout(r, 20));
+      await ctx.runMutation("messages:send", { channel: "local", body: "after" });
+    },
+  }),
+  /** Ignores that what it calls was refused. */
+  calls: actionGeneric({
+    handler: async (ctx: any) => {
+      const codes: unknown[] = [];
+      for (const call of [() => ctx.runAction("hooks:remote", { how: "try" }), () => ctx.runMutation("hooks:remoteMutation", {})]) await call().catch((e: { code: string }) => codes.push(e.code));
+      return codes;
+    },
+  }),
 };

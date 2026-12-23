@@ -2,7 +2,7 @@
 // memo (the runtime keeps one per shard version). Identity reads of the nested call are tracked apart from the
 // outer's, its read set is the caller's too, its `authorize` runs per caller, and each caller gets its own copy.
 import { describe, expect, test } from "vitest";
-import { defineErrors, makeFunctionReference, NESTED_MEMO_MAX_BYTES, NestedQueryMemo, queryGeneric, v, type QueryCtx } from "../src/index.ts";
+import { defineErrors, fromAuth, makeFunctionReference, NESTED_MEMO_MAX_BYTES, NestedQueryMemo, queryGeneric, v, type IdentityTrack, type QueryCtx } from "../src/index.ts";
 import { fresh, withUser } from "./fixtures.ts";
 
 const query = queryGeneric;
@@ -187,5 +187,143 @@ describe("NestedQueryMemo", () => {
     expect(memo.bytes).toBeLessThanOrEqual(NESTED_MEMO_MAX_BYTES);
     expect(memo.entries.size).toBeLessThan(30);
     expect(memo.entries.size).toBeGreaterThan(0);
+  });
+});
+
+describe("claims that the queries around a nested call vouch for (#575)", () => {
+  const ref = (name: string) => makeFunctionReference<"query">(`c:${name}`);
+  const count = (ctx: QueryCtx) => ctx.db.query("messages").collect().length;
+  const code = (run: () => unknown) => {
+    try {
+      return run();
+    } catch (x) {
+      return (x as { code: string }).code;
+    }
+  };
+  const org = { org: fromAuth("org") };
+  let inner = 0;
+  const functions = {
+    "c:inner": query({ shard: org, handler: (ctx: QueryCtx) => (inner++, count(ctx)) }),
+    "c:fails": query({
+      shard: org,
+      errors: [errors.Forbidden],
+      handler: (ctx) => (count(ctx as unknown as QueryCtx), ctx.fail.Forbidden()),
+    }),
+    "c:elsewhere": query({ shard: { room: fromAuth("org") }, handler: count }),
+    "c:team": query({ shard: { org: fromAuth("team") }, handler: (ctx: QueryCtx) => ctx.runQuery(ref("plain")) }),
+    "c:plain": query({ handler: (ctx: QueryCtx) => ctx.runQuery(ref("inner")) }),
+    "c:plainFails": query({ handler: (ctx: QueryCtx) => ctx.runQuery(ref("fails")) }),
+    "c:why": query({ handler: (ctx: QueryCtx) => code(() => ctx.runQuery(ref("plainFails"))) }),
+    "c:outer": query({ shard: org, handler: (ctx: QueryCtx) => ctx.runQuery(ref("inner")) }),
+    "c:deep": query({ shard: org, handler: (ctx: QueryCtx) => ctx.runQuery(ref("plain")) }),
+    "c:deeper": query({ handler: (ctx: QueryCtx) => ctx.runQuery(ref("deep")) }),
+    "c:outerWhy": query({ shard: org, handler: (ctx: QueryCtx) => ctx.runQuery(ref("why")) }),
+    /** Two queries that declare nothing between the claim and the call. */
+    "c:plainer": query({ handler: (ctx: QueryCtx) => ctx.runQuery(ref("plain")) }),
+    "c:deepest": query({ shard: org, handler: (ctx: QueryCtx) => ctx.runQuery(ref("plainer")) }),
+    "c:asks": query({ handler: (ctx: QueryCtx) => [code(() => ctx.runQuery(ref("plainer"))), code(() => ctx.runQuery(ref("why")))] }),
+    "c:outerElsewhere": query({ shard: org, handler: (ctx: QueryCtx) => ctx.runQuery(ref("elsewhere")) }),
+    /** Two claims, one inside the other, and a query that needs both and declares none. */
+    "c:teamInner": query({ shard: { org: fromAuth("team") }, handler: count }),
+    "c:both": query({ handler: (ctx: QueryCtx) => [ctx.runQuery(ref("inner")), ctx.runQuery(ref("teamInner"))] }),
+    "c:teamBoth": query({ shard: { org: fromAuth("team") }, handler: (ctx: QueryCtx) => ctx.runQuery(ref("both")) }),
+    "c:orgTeamBoth": query({ shard: org, handler: (ctx: QueryCtx) => ctx.runQuery(ref("teamBoth")) }),
+    "c:orgBoth": query({ shard: org, handler: (ctx: QueryCtx) => ctx.runQuery(ref("both")) }),
+    "c:jti": query({ shard: { org: fromAuth("jti") }, handler: count }),
+    "c:viaJti": query({ handler: (ctx: QueryCtx) => ctx.runQuery(ref("jti")) }),
+    /** `outer` declares the claim, but it does not enclose the second call. */
+    "c:beside": query({ handler: (ctx: QueryCtx) => [code(() => ctx.runQuery(ref("outer"))), code(() => ctx.runQuery(ref("plain")))] }),
+  };
+  const setup = () => {
+    const e = fresh({ functions, shardName: () => "org:a" });
+    const author = withUser(e);
+    e.insert("messages", { channel: "a", author, body: "one", likes: 1 });
+    inner = 0;
+    const memo = new NestedQueryMemo();
+    const caller = (o?: string, team?: string) => (o === undefined ? { identity: null } : { identity: { subject: o, claims: { org: o, ...(team ? { team } : {}) } } });
+    /** As the runtime runs it: the caller's check, then the handler, which is shared when it did not read the identity. */
+    const run = (fn: string, who: ReturnType<typeof caller>, checked = true) => {
+      const identity = { read: false };
+      const gated = functions[fn as keyof typeof functions].shard !== undefined;
+      const value = code(() => {
+        if (gated && checked) e.engine.runQuery(fn, {}, who, { phase: "authorize", nested: memo });
+        return e.engine.runQuery(fn, {}, who, { identity, nested: memo, ...(gated ? { phase: "handler" as const } : {}) }).value;
+      });
+      return { value, read: identity.read };
+    };
+    return { run, memo, caller };
+  };
+
+  test("the shared handler phase needs no identity, directly or through a query that declares nothing", () => {
+    for (const [fn, value] of [["c:outer", 1], ["c:deep", 1], ["c:outerWhy", "Forbidden"]] as const) {
+      const { run, caller } = setup();
+      expect(run(fn, caller("a")), fn).toEqual({ value, read: false });
+      expect(run(fn, caller(), false), `${fn}, a shared re-run`).toEqual({ value, read: false });
+      expect(run(fn, caller("b")), fn).toEqual({ value: "WrongShard", read: false });
+      expect(run(fn, caller()), fn).toEqual({ value: "Unauthenticated", read: false });
+    }
+  });
+
+  test("a result that relied on a claim is reused only under that claim", () => {
+    const { run, memo, caller } = setup();
+    run("c:deep", caller("a"));
+    run("c:outerWhy", caller("a"));
+    expect(memo.entries.get(NestedQueryMemo.key("c:plain", {}))!.relied).toHaveLength(1);
+    // Without a claim around it, with another one, and beside a query that has it.
+    expect(run("c:plain", caller("b"))).toEqual({ value: "WrongShard", read: true });
+    expect(run("c:why", caller("b"))).toEqual({ value: "WrongShard", read: true });
+    expect(run("c:why", caller("a"))).toEqual({ value: "Forbidden", read: true });
+    expect(run("c:team", caller("b", "a"))).toEqual({ value: "WrongShard", read: true });
+    expect(run("c:beside", caller("b"))).toEqual({ value: ["WrongShard", "WrongShard"], read: true });
+    expect(run("c:beside", caller("a"))).toEqual({ value: [1, 1], read: true });
+    // Under it: from the memo, and what was relied on goes on to whoever called.
+    const { hits } = memo;
+    expect(run("c:deep", caller("a"))).toEqual({ value: 1, read: false });
+    expect(memo.hits).toBe(hits + 1);
+    expect(inner).toBe(1);
+  });
+
+  test("what a result relied on goes up the chain: from a run, from the memo, and from a call that threw", () => {
+    for (const first of ["c:deepest", "c:deep"]) {
+      const { run, caller } = setup();
+      run(first, caller("a"));
+      run("c:deepest", caller("a"));
+      run("c:outerWhy", caller("a"));
+      expect(run("c:asks", caller("b")), first).toEqual({ value: ["WrongShard", "WrongShard"], read: true });
+      expect(run("c:asks", caller("a")), first).toEqual({ value: [1, "Forbidden"], read: true });
+    }
+  });
+
+  test("a query's own claim is checked for each caller of its kept result", () => {
+    const { run, memo, caller } = setup();
+    expect(run("c:deeper", caller("a"))).toEqual({ value: 1, read: true });
+    expect(memo.entries.get(NestedQueryMemo.key("c:deep", {}))!.relied).toEqual([]);
+    expect(run("c:deeper", caller("b"))).toEqual({ value: "WrongShard", read: true });
+    expect(run("c:deeper", caller())).toEqual({ value: "Unauthenticated", read: true });
+  });
+
+  test("a result that relied on two claims needs both around it, and not only the nearest query vouches", () => {
+    const { run, memo, caller } = setup();
+    expect(run("c:orgTeamBoth", caller("a", "a")).value).toEqual([1, 1]);
+    expect(memo.entries.get(NestedQueryMemo.key("c:both", {}))!.relied).toHaveLength(2);
+    // Each caller has one of the claims, and the query it runs vouches for that one.
+    expect(run("c:orgBoth", caller("a"))).toEqual({ value: "WrongShard", read: true });
+    expect(run("c:teamBoth", caller("b", "a"))).toEqual({ value: "WrongShard", read: true });
+    expect(run("c:orgBoth", caller("a", "a"))).toEqual({ value: [1, 1], read: true });
+  });
+
+  test("the check of a claim that each token has anew is a read of the token", () => {
+    const { engine } = fresh({ functions, shardName: () => "org:a" });
+    const identity = { subject: "a", claims: { org: "a", jti: "a" } };
+    for (const [fn, token] of [["c:viaJti", true], ["c:plain", undefined]] as const) {
+      const track: IdentityTrack = { read: false };
+      engine.runQuery(fn, {}, { identity }, { identity: track, nested: new NestedQueryMemo() });
+      expect([track.read, track.token], fn).toEqual([true, token]);
+    }
+  });
+
+  test("the nested query's shard kind is still checked", () => {
+    const { run, caller } = setup();
+    expect(run("c:outerElsewhere", caller("a")).value).toBe("WrongShard");
   });
 });

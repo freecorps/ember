@@ -307,10 +307,13 @@ describe("ember migrate convex: who may call a function", () => {
       got[name] = await t.action(unsafeRef("m:act"), {}).then(String, (e: { code: string }) => e.code);
     }
     log.mockRestore();
-    expect(got).toEqual({ ...Object.fromEntries([...Object.keys(ASKS), ...Object.keys(DEFAULTS)].map((n) => [n, "AsyncHandler"])), db: "failed" });
-    // And in a query each answers as it did.
+    // (A default that is a Promise is waited for in the body, by the name of the parameter: that stays async, and answers in an
+    // action as it did, src/migrate/started.ts. One that is a function is asked there.)
+    const kept = Object.keys(DEFAULTS).filter((n) => !n.startsWith("defaultedAsks"));
+    expect(got).toEqual({ ...Object.fromEntries([...Object.keys(ASKS), ...Object.keys(DEFAULTS)].map((n) => [n, kept.includes(n) ? "denied" : "AsyncHandler"])), db: "failed" });
+    // And in a query each answers as it did, or has an item.
     const asked = await answered(a, Object.keys(DEFAULTS).map((n): Call => ({ fn: `${n}_q`, kind: "query" })));
-    for (const [n, x] of Object.entries(asked)) expect(x.converted, n).toEqual([{ value: "denied" }, { value: "secret" }]);
+    for (const [n, x] of Object.entries(asked)) expect(x.converted, n).toEqual(kept.includes(n.slice(0, -2)) ? [REFUSED, REFUSED] : [{ value: "denied" }, { value: "secret" }]);
     expect(holes(asked)).toEqual({});
     // A handler written where it is registered has a ctx that nothing else gives.
     const own = a.text.slice(a.text.indexOf("export const own"));
@@ -357,9 +360,8 @@ describe("ember migrate convex: who may call a function", () => {
     (x, c, n) => `await given${n}(${c}, { run: async (inner: any) => { await (${x})(inner); } });`,
     (x, c) => `const { run } = { run: ${x} }; await (run as any)(${c});`,
     (x, c) => `await (${x} as any).call(null, ${c});`,
+    (x, c) => `await Promise.all([${x}].map((run: any) => run(${c})));`,
   ];
-  // (In a query its `await` is lost, whoever calls: #534's.)
-  const IN_ACTIONS = [...RUNS, (x: string, c: string) => `await Promise.all([${x}].map((run: any) => run(${c})));`];
   it("random chains: an action keeps its check, a query answers the same or refuses", async () => {
     const random = seededRandom(SEED);
     const pick = <T>(xs: readonly T[]): T => xs[Math.floor(random() * xs.length)]!;
@@ -378,7 +380,7 @@ describe("ember migrate convex: who may call a function", () => {
         const outer = get;
         get = (v) => outer(w.get(v));
       }
-      const use = (c: string) => pick(c === "ctx" ? RUNS : IN_ACTIONS)(get(value), c, String(i));
+      const use = (c: string) => pick(RUNS)(get(value), c, String(i));
       text += fnOf("query", `q${i}`, use("ctx"));
       calls.push({ fn: `q${i}`, kind: "query" });
       if (random() < 0.5) {
@@ -472,7 +474,7 @@ describe("ember migrate convex: who may call a function", () => {
         const outer = get;
         get = (v) => outer(w.get(v));
       }
-      own += `${fnOf("query", `q${i}`, `await check${i}(ctx);`)}${fnOf("action", `a${i}`, pick(IN_ACTIONS)(get(value), "ctx as any", String(i)))}`;
+      own += `${fnOf("query", `q${i}`, `await check${i}(ctx);`)}${fnOf("action", `a${i}`, pick(RUNS)(get(value), "ctx as any", String(i)))}`;
       how[`a${i}`] = own;
       text += own;
       calls.push({ fn: `q${i}`, kind: "query" }, { fn: `a${i}`, kind: "action" });

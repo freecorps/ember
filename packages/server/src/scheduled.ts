@@ -19,7 +19,7 @@ export const SCHEDULED_STATE_KINDS: readonly ScheduledFunctionStateKind[] = ["pe
  * A scheduled job, close to Convex's `_scheduled_functions` document: `id` (Convex `_id`), `_creationTime`, `name`
  * (`"module:function"`), `args` (the object passed; Convex wraps it in an array), `scheduledTime`, `completedTime`
  * (terminal states only), `state`. `attempts`: runs so far (the scheduler retries failures with backoff; a job is
- * `failed` only after its last attempt).
+ * `failed` only after its last attempt). `lastError`: why its last run did not end well, while it may still run again.
  */
 export interface ScheduledFunction {
   id: string;
@@ -30,6 +30,7 @@ export interface ScheduledFunction {
   completedTime?: number;
   state: ScheduledFunctionState;
   attempts: number;
+  lastError?: string;
 }
 
 export interface ListScheduledOptions {

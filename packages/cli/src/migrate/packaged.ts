@@ -79,6 +79,13 @@ export class Packaged {
     if (on && !(ts.isIdentifier(on) && this.isNamespace(on)) && !(this.isClean(on, isCtx) && this.isOnlyCalled(on))) return false;
     return !this.given().packages.has(packageOf(d));
   }
+  /** Whether a node is a call of something that a package declares. */
+  static isCall(a: Analysis, n: ts.Node): boolean {
+    if (!ts.isCallExpression(n)) return false;
+    const callee = skipOuter(n.expression);
+    const d = ts.isIdentifier(callee) || ts.isPropertyAccessExpression(callee) ? a.declOf(ts.isPropertyAccessExpression(callee) ? callee.name : callee) : undefined;
+    return !!d && isPackaged(a, d);
+  }
   private isNamespace(e: ts.Identifier): boolean {
     return !!this.a.symbolOf(e)?.declarations?.some(ts.isNamespaceImport);
   }
@@ -200,48 +207,84 @@ export class Packaged {
     return !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) || hasOwnFn(this.a, t, this.blind) || this.mayTake(x);
   }
   /**
-   * Whether a value that the app made, and that is not seen here, may have a function that takes more than data, by a type that a package
-   * declares: `let options: HookOptions`, `(options: HookOptions) => onEvent(options)`. (Of an `any`, by what is asked for in its place.)
+   * Whether a value that is not seen here may have a function of the app: `let options: HookOptions`,
+   * `Object.freeze(options)`, `all.get("a")`. (Of an `any`, by what is asked for in its place.)
    */
   mayTake(e: ts.Expression): boolean {
     const { checker } = this.a;
     const x = skipOuter(ts.isSpreadElement(e) ? e.expression : e);
-    if (!this.isOfApp(x)) return false;
     const symbol = ts.isIdentifier(x) ? this.a.symbolOf(x) : undefined;
     const types = [checker.getTypeAtLocation(x), ...(symbol ? [checker.getTypeOfSymbol(symbol)] : [])];
     const asked = types[0]!.flags & ts.TypeFlags.Any ? checker.getContextualType(x) : undefined;
-    return [...types, ...(asked ? [asked] : [])].some((t) => this.takes(t));
+    if (asked) types.push(asked);
+    if (types.every((t) => isDataType(this.a, t))) return false;
+    const from = this.origin(x);
+    return from === "brings" || (from === "app" && types.some((t) => this.takes(t)));
   }
-  /** Whether a value is not one that a package, the language or Convex made: `new Limiter()`, `limiter.options`, `components.limiter`. */
-  private isOfApp(e: ts.Expression, depth = 0): boolean {
+  /**
+   * Whose a value is. Only what a package, the language or Convex made with nothing of the app's is theirs: `new Limiter()`,
+   * `limiter.options`, `components.limiter`. What they give back may be what they were given: it is the app's when the type that they
+   * declare for it has a type parameter (`Object.freeze`, `Object.assign`, `Map.get`, `defaults`), and `brings` a function when an argument does.
+   */
+  private origin(e: ts.Expression, depth = 0): "outside" | "app" | "brings" {
     const x = skipOuter(e);
-    if (depth > DEEP) return true;
-    if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isCallExpression(x) || ts.isNewExpression(x) || ts.isAwaitExpression(x)) return this.isOfApp(x.expression, depth + 1);
-    if (!ts.isIdentifier(x)) return true;
+    if (depth > DEEP) return "app";
+    if (ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) || ts.isAwaitExpression(x)) return this.origin(x.expression, depth + 1);
+    if (ts.isCallExpression(x) || ts.isNewExpression(x)) {
+      if (x.arguments?.some((y) => this.bringsFn(y, depth + 1))) return "brings";
+      const on = this.origin(x.expression, depth + 1);
+      return on === "outside" && this.givesBack(x) ? "app" : on;
+    }
+    if (!ts.isIdentifier(x)) return "app";
     const d = this.a.declOf(x);
-    if (!d || this.isOutside(d)) return false;
+    if (!d || this.isOutside(d)) return "outside";
     const init = this.a.constInit(x);
-    return !init || this.isOfApp(init, depth + 1);
+    return init ? this.origin(init, depth + 1) : "app";
+  }
+  /** Whether the declared type of what a call gives has a type parameter: `<T>(o: T) => Readonly<T>`, `get(key: K): V | undefined`. */
+  private givesBack(n: ts.CallExpression | ts.NewExpression): boolean {
+    const d = this.a.checker.getResolvedSignature(n)?.declaration;
+    // (`ctx.db.get(id)` gives a document.)
+    if (!d || ts.isJSDocSignature(d) || /\/node_modules\/convex\//.test(d.getSourceFile().fileName)) return false;
+    if (ts.isConstructorDeclaration(d)) return !!d.parent.typeParameters?.length;
+    const has = (t: ts.Node): boolean => (ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName) && !!this.a.symbolOf(t.typeName)?.declarations?.some(ts.isTypeParameterDeclaration)) || !!ts.forEachChild(t, has);
+    return !!d.type && has(d.type);
   }
   private readonly taking = new Map<ts.Type, boolean>();
+  /**
+   * Whether a type may have a function of the app. Asked the safe way round: it may, unless all that it holds is seen, and is data or
+   * Convex's own. (`any`, `unknown`, any function and what is too deep to read may: `Record<string, any>` holds a hook as well as a text.)
+   */
   private takes(t: ts.Type, depth = 0): boolean {
     const { checker } = this.a;
     const hit = this.taking.get(t);
-    if (hit !== undefined || depth > 3) return hit ?? false;
-    const isKnown = (d: ts.Declaration) => /\/node_modules\/convex\/|\/_generated\//.test(d.getSourceFile().fileName) || this.a.program.isSourceFileDefaultLibrary(d.getSourceFile());
+    if (hit !== undefined || depth > 3) return hit ?? true;
+    const isLanguage = (d: ts.Declaration) => this.a.program.isSourceFileDefaultLibrary(d.getSourceFile());
+    const isKnown = (d: ts.Declaration) => /\/node_modules\/convex\/|\/_generated\//.test(d.getSourceFile().fileName) || isLanguage(d);
+    const all = (ts_: readonly ts.Type[]) => ts_.some((u) => this.takes(u, depth + 1));
     const isAny = (of: ts.Type): boolean => {
       if (of.isUnionOrIntersection()) return of.types.some((u) => this.takes(u, depth));
-      if (of.flags & ts.TypeFlags.TypeParameter) return this.takes(checker.getBaseConstraintOfType(of) ?? of, depth + 1);
+      if (of.flags & ts.TypeFlags.TypeParameter) {
+        const base = checker.getBaseConstraintOfType(of);
+        return base && base !== of ? this.takes(base, depth + 1) : true;
+      }
+      // (`let options: object`, `{ meta?: any }`)
+      if (of.flags & (ts.TypeFlags.NonPrimitive | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return true;
       if (!(of.flags & ts.TypeFlags.Object)) return false;
-      if (checker.isArrayType(of) || checker.isTupleType(of)) return checker.getTypeArguments(of as ts.TypeReference).some((u) => this.takes(u, depth + 1));
-      // (An object of a class has its methods, and a `ctx` its own.)
-      if (of.symbol && of.symbol.flags & ts.SymbolFlags.Class && of.symbol.declarations?.some((d) => this.isOutside(d))) return false;
-      const members = of.getProperties();
-      if (members.some((m) => MEMBERS.includes(m.name))) return false;
-      const isTaking = ({ declaration: d, parameters }: ts.Signature) => !!d && !isKnown(d) && parameters.some((p) => !isDataType(this.a, checker.getTypeOfSymbol(p)));
+      if (checker.isArrayType(of) || checker.isTupleType(of)) return all(checker.getTypeArguments(of as ts.TypeReference));
+      const ds = of.symbol?.declarations ?? [];
+      // (`Map<string, HookOptions>`, `Promise<HookOptions>`)
+      const args = (of as ts.TypeReference).target ? checker.getTypeArguments(of as ts.TypeReference) : [];
+      // (`Record<string, any>` and `Partial<HookOptions>` are declared there too: their members say.)
+      if (ds.length && ds.every(isLanguage) && !(of.symbol.flags & ts.SymbolFlags.TypeLiteral) && of.symbol.name !== "Function" && !of.getCallSignatures().length) return all(args);
+      // (An object of a class has its methods.)
+      if (of.symbol && of.symbol.flags & ts.SymbolFlags.Class && ds.some((d) => this.isOutside(d))) return all(args);
+      const isTaking = ({ declaration: d }: ts.Signature) => !!d && !isKnown(d);
       if ([...of.getCallSignatures(), ...of.getConstructSignatures()].some(isTaking)) return true;
-      const inside = members.filter((m) => !m.declarations?.some(isKnown)).map((m) => checker.getTypeOfSymbol(m));
-      return [...inside, ...checker.getIndexInfosOfType(of).map((i) => i.type)].some((u) => this.takes(u, depth + 1));
+      // (A `ctx` has its own, whatever type the app gives them; what is beside them is asked: `{ storage?: string; onHit?: … }`.)
+      const isOwn = (m: ts.Symbol) => m.name === "db" || (MEMBERS.includes(m.name) && !!of.getProperty("db"));
+      const inside = of.getProperties().filter((m) => !m.declarations?.some(isKnown) && !isOwn(m)).map((m) => checker.getTypeOfSymbol(m));
+      return all([...inside, ...checker.getIndexInfosOfType(of).map((i) => i.type)]);
     };
     this.taking.set(t, false);
     const out = isAny(t);
@@ -278,7 +321,7 @@ export class Packaged {
       } else if (ts.isHeritageClause(n) && n.token === ts.SyntaxKind.ExtendsKeyword) add(...n.types.map((t) => t.expression));
       ts.forEachChild(n, visit);
     };
-    for (const sf of this.a.program.getSourceFiles()) if (!sf.isDeclarationFile && !isPackaged(this.a, sf) && !/\/_generated\//.test(sf.fileName)) visit(sf);
+    this.a.eachFile(visit, (sf) => !sf.isDeclarationFile && !isPackaged(this.a, sf) && !/\/_generated\//.test(sf.fileName));
     return this.registered;
   }
   /** Whether a call hands what it calls a function of the app. */

@@ -139,7 +139,7 @@ Inline object or named `const`, in the same file or imported from another conver
 | `customCtx(fn)`, `NoOp` | `.use(fn)`; the base builder |
 | `customCtxAndArgs({ args, input })` | As the object form |
 | `customMutation(customA, B)`: a wrapper on a wrapper | `a.use(B)`. Order is the same: A's `input`, then B's |
-| `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Other fields added in the same place stay. Every `return` must wrap: a mix refuses, and so does `{ ...triggers.wrapDB(ctx), ...ctx }`, whose `db` is the plain one |
+| `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Where something may keep it (a name, an argument, a list), `{ ...ctx }`: convex-helpers gives an object of its own too, so a member that is set on one of the two is not on the other. Its `db` is another object there as well, with an `insert`, a `patch`, a `replace` and a `delete` of its own; Ember has the one `ctx.db`, and a copy of it would share those four. So an app that wraps gets one manual item (`trigger-builder`) that names each use of a `db` that is not plain. Plain are: a method called on it, also through a constant; a name, or a parameter of a function of the app, whose every use is plain; and what convex-helpers only reads through (`relationships`, `rowLevelSecurity`, `pagination`, `stream`, `validators`; of `rowLevelSecurity` the second argument alone, since its rules get the first). A write to it, a comparison, and any other place it is put (a member, a setter, a list, what a function answers, a class, a package) is named there and not followed further, so this names more than it must. Not seen: a package that is given the whole `ctx`, and a `db` found by enumerating a `ctx` (`Object.values(ctx)`) or by a key that is not known, where nothing says that it is a `ctx`. Other fields added in the same place stay. Every `return` must wrap: a mix refuses, and so does `{ ...triggers.wrapDB(ctx), ...ctx }`, whose `db` is the plain one |
 | `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that hands it on refuses every write to its table |
 | `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below |
 | `{ ...ctx, touched }` in `wrapDB`, for the triggers to fill | A `defineTxnState` (§3 "Codemod mapping"). When nothing else is left of the builder, it is its base |
@@ -176,6 +176,8 @@ One trap: a trigger that reads a field the builder added (`triggers.wrapDB({ ...
 Ember's triggers also run in jobs and dashboard edits, and get a plain `TriggerCtx`. Such a trigger is converted to **throw**, not to
 read `undefined`, until it is rewritten. A value that needs nothing of the call becomes a slot
 (§3). One read from it, such as `viewer`, does not: the trigger reads it itself (`ctx.auth`), or the builder puts it in a slot by hand.
+
+The same for who is calling: a trigger gets the `auth` of the `ctx` that was wrapped, and in Ember always the one of who calls. When the app may have put another there (`ctx.auth = system`, `wrapDB({ ...ctx, auth })`, a helper whose callers are not all seen) and the trigger uses `ctx.auth`, the trigger refuses, with a manual item.
 
 ### `innerDb` writes
 
@@ -299,6 +301,9 @@ list of what is accepted, and anything else refuses.
   - A function that cannot tell a `ctx` from data does not count: `new Aggregate(components.books, { sortKey: (book) => book._creationTime })`. Whatever its parameters are declared as, it is read as if each were, or held, the
     `ctx`: it may read members by any other name, choose, calculate, and call the language's own methods and functions of the app that do no more. The value's name, a computed key, a list of members, `this`,
     `arguments`, putting anything outside itself, or a call that is not known, and it counts (`packages/cli/src/migrate/blind.ts`).
+  - What it is given and is not written in place (a parameter, what a function or another package gives back, `all.get("a")`) may have such a function, unless its type is seen
+    whole and is plain data or Convex's own. `any`, `unknown`, `object`, `Record<string, any>`, any function type and a type too deep to read may (`packages/cli/src/migrate/packaged.ts`,
+    `takes`). It refuses more than it must, and the item says what converts it: the options in place, or a type of plain data.
 - **What is not seen**: a package that breaks its own types; one that keeps the `ctx` of one call and hands it out in another; and a `ctx` that the app makes up from entries and casts
   (`Object.fromEntries([["touched", ...]]) as LoanCtx`), beside a real one.
 

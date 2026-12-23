@@ -4,7 +4,7 @@
 
 import { assertNotReserved } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isAsync, isFnNode, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, skipOuter, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
 import { quiet } from "./auth-path.ts";
 import type { Edits } from "./edits.ts";
 
@@ -71,7 +71,7 @@ function reservedRoutes(a: Analysis, isAuthPath: (path: string) => boolean): Res
     const d = e && ts.isIdentifier(skipOuter(e)) ? a.declOf(skipOuter(e)) : undefined;
     let list: ts.Expression | undefined;
     if (d && ts.isVariableDeclaration(d) && ts.isForOfStatement(d.parent.parent)) list = d.parent.parent.expression;
-    const by = d && ts.isParameter(d) && d.parent.parameters[0] === d ? d.parent.parent : undefined;
+    const by = d && ts.isParameter(d) && paramsOf(d.parent)[0] === d ? d.parent.parent : undefined;
     if (by && ts.isCallExpression(by) && ts.isPropertyAccessExpression(by.expression) && /^(forEach|map)$/.test(by.expression.name.text)) list = by.expression.expression;
     let x = list && skipOuter(list);
     if (x && ts.isIdentifier(x)) x = a.constInit(x) && skipOuter(a.constInit(x)!);

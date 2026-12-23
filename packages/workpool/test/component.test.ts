@@ -452,6 +452,159 @@ describe("workpool: crashes", () => {
     expect(stats().totals.reclaimed).toBe(2);
   });
 
+  /** As the runtime tells the pool (`jobFailed`) that the scheduler gave up on a job; the harness's own does not. */
+  const giveUp = (h: ReturnType<typeof setup>["h"], id: string, error = "JobKilled: x") => {
+    const { fn, args } = h.history.get(id)!.job;
+    h.setJob(id, { kind: "failed", error });
+    h.mutate("@aiPool/lib:jobFailed", { jobId: id, fn: fn.replace("@aiPool/", ""), args, error });
+  };
+  const jobsOf = (h: ReturnType<typeof setup>["h"], fn: string) => [...h.history.values()].filter((e) => e.job.fn === `@aiPool/${fn}`);
+
+  test("jobFailed: the failed job was an attempt of its item, under the item's retry; the next item starts at once", async () => {
+    const { h, enqueue, status, stats, done, drain } = setup();
+    const [a, b] = enqueue({ labels: ["a", "b"], poolOptions: { maxParallelism: 1, retry: { maxAttempts: 2, initialBackoffMs: 1000, base: 2 } } });
+    const [first] = jobsOf(h, "lib:run");
+    giveUp(h, first!.job.id);
+    expect(status(a!)).toMatchObject({ state: "running", attempt: 2, lastError: "JobKilled: x" });
+    giveUp(h, first!.job.id); // told twice: an older attempt
+    expect(jobsOf(h, "lib:run")).toHaveLength(2);
+    giveUp(h, jobsOf(h, "lib:run")[1]!.job.id);
+    expect(status(a!)).toEqual({ state: "finished", result: { kind: "failed", error: "JobKilled: x" } });
+    expect(status(b!)).toMatchObject({ state: "running", attempt: 1 });
+    await drain();
+    expect(done().map((d) => [d.context.label, d.result.kind])).toEqual([["a", "failed"], ["b", "success"]]);
+    expect(stats().totals).toMatchObject({ reclaimed: 0, failed: 1, succeeded: 1 });
+  });
+
+  test("jobFailed: an onComplete that ran as a job of its own leaves its error on the item", async () => {
+    const { h, enqueue, done } = setup();
+    const [, second] = enqueue({ labels: ["a", "b"], kind: "mutation" });
+    for (const j of jobsOf(h, "lib:runMutation")) giveUp(h, j.job.id);
+    const [a, b] = jobsOf(h, "lib:onComplete");
+    h.setJob(b!.job.id, { kind: "canceled" });
+    giveUp(h, b!.job.id, "JobKilled: y");
+    await h.runDue();
+    expect(a!.state.kind).toBe("success");
+    expect(done().map((d) => d.context.label)).toEqual(["a"]);
+    expect(h.query("@aiPool/lib:item", { id: second })).toMatchObject({ status: "failed", onCompleteError: "JobKilled: y" });
+  });
+
+  test("jobFailed: a lib:cancelAllNext is scheduled again with the same `before`, one reclaim interval later", async () => {
+    const { h, enqueue, stats, done, drain } = setup();
+    // The one slot is taken by a call in flight: the pump cannot cancel what is queued behind it.
+    enqueue({ labels: ["busy"], poolOptions: { maxParallelism: 1 } });
+    await h.runDue();
+    enqueue({ labels: Array.from({ length: 205 }, (_, i) => `x${i}`) });
+    expect(h.mutate("api:cancelAll")).toBe(200);
+    const [next] = jobsOf(h, "lib:cancelAllNext");
+    enqueue({ labels: ["after"] });
+    giveUp(h, next!.job.id);
+    const again = () => jobsOf(h, "lib:cancelAllNext").filter((j) => j.state.kind === "pending");
+    expect(again().map((j) => [j.job.args, j.job.runAt - h.now()])).toEqual([[next!.job.args, 1000]]);
+    await h.runDue();
+    expect(stats()).toMatchObject({ running: 1, pending: 7 });
+    h.advance(1000);
+    await h.runDue();
+    expect(stats()).toMatchObject({ running: 1, pending: 1 });
+    // Each onComplete of the rest ran in a job of its own.
+    expect(jobsOf(h, "lib:onComplete")).toHaveLength(6);
+    expect(again()).toEqual([]);
+    await drain();
+    expect(done()).toHaveLength(207);
+    expect(stats().totals).toMatchObject({ canceled: 206, succeeded: 1 });
+  });
+
+  test("an item the tick gives up on: its onComplete runs in a job of its own", async () => {
+    const { h, enqueue, status, done } = setup();
+    probe.hang.add("a");
+    const [a] = enqueue({ labels: ["a"] });
+    await h.runDue();
+    const [run] = jobsOf(h, "lib:run");
+    h.abandon(run!.job.id);
+    h.setJob(run!.job.id, { kind: "success" });
+    h.advance(1000);
+    h.mutate("@aiPool/lib:tick");
+    expect(status(a!)).toMatchObject({ state: "finished", result: { kind: "failed" } });
+    expect(done()).toEqual([]);
+    expect(jobsOf(h, "lib:onComplete")).toHaveLength(1);
+    await h.runDue();
+    expect(done()).toHaveLength(1);
+  });
+
+  test("with retentionMs 0, the item's key is taken until its deferred onComplete ran", async () => {
+    const { h, enqueue, done } = setup();
+    const keyed = () => enqueue({ labels: ["a"], poolOptions: { retentionMs: 0 }, item: { key: "k" } })[0]!;
+    const id = keyed();
+    giveUp(h, jobsOf(h, "lib:run")[0]!.job.id);
+    expect(done()).toEqual([]);
+    expect(keyed()).toBe(id);
+    await h.runDue();
+    expect(done()).toHaveLength(1);
+    expect(keyed()).not.toBe(id);
+  });
+
+  // Its `lib:onComplete` job is canceled, its notice comes without arguments, or its row is gone: no one deletes the item then.
+  const lost: Record<string, (h: ReturnType<typeof setup>["h"], id: string) => void> = {
+    "was canceled": (h, id) => h.setJob(id, { kind: "canceled" }),
+    "failed, told without its arguments": (h, id) => {
+      h.setJob(id, { kind: "failed", error: "x" });
+      h.mutate("@aiPool/lib:jobFailed", { jobId: id, fn: "lib:onComplete", args: null, error: "x" });
+    },
+    "is gone": (h, id) => h.setJob(id, null),
+  };
+  for (const [how, lose] of Object.entries(lost)) {
+    test(`with retentionMs 0, an item whose deferred onComplete's job ${how}: its key is free again, and the tick deletes it`, async () => {
+      const { h, enqueue, status, stats } = setup();
+      const ticks = () => jobsOf(h, "lib:tick").filter((j) => j.state.kind === "pending");
+      const keyed = () => enqueue({ labels: ["a"], poolOptions: { retentionMs: 0 }, item: { key: "k" } })[0]!;
+      const failed = () => {
+        const id = keyed();
+        giveUp(h, jobsOf(h, "lib:run").at(-1)!.job.id);
+        const callback = jobsOf(h, "lib:onComplete").at(-1)!.job.id;
+        // Started, so that the harness does not run it.
+        h.setJob(callback, { kind: "inProgress" });
+        return { id, callback };
+      };
+      const a = failed();
+      lose(h, a.callback);
+      const b = failed();
+      expect(b.id).not.toBe(a.id);
+      expect(status(a.id)).toBeNull();
+      // While its job runs the item stays, and so does a tick.
+      h.advance(1000);
+      await h.runDue();
+      expect(status(b.id)).toMatchObject({ state: "finished" });
+      expect(ticks()).toHaveLength(1);
+      lose(h, b.callback);
+      h.advance(1000);
+      await h.runDue();
+      expect(status(b.id)).toBeNull();
+      expect(ticks()).toEqual([]);
+      expect(stats()).toMatchObject({ running: 0, pending: 0, finished: { failed: 0 } });
+    });
+  }
+
+  test("jobFailed: a tick that failed is scheduled again", async () => {
+    const { h, enqueue } = setup();
+    enqueue({ labels: ["a"] });
+    const [tick] = jobsOf(h, "lib:tick");
+    h.advance(1000);
+    giveUp(h, tick!.job.id);
+    expect(jobsOf(h, "lib:tick").map((j) => [j.state.kind, j.job.runAt - h.now()])).toEqual([["failed", 0], ["pending", 1000]]);
+  });
+
+  test("a canceled item the pump takes from the queue: its onComplete runs once, in a job of its own", async () => {
+    const { h, enqueue, stats, done, drain } = setup();
+    enqueue({ labels: Array.from({ length: 205 }, (_, i) => `x${i}`), poolOptions: { maxParallelism: 1 } });
+    expect(h.mutate("api:cancelAll")).toBe(200);
+    expect(done()).toHaveLength(200);
+    await drain();
+    expect(new Set(done().map((d) => d.context.label)).size).toBe(205);
+    expect(done()).toHaveLength(205);
+    expect(jobsOf(h, "lib:onComplete")).toHaveLength(5);
+    expect(stats()).toMatchObject({ running: 0, pending: 0, totals: { canceled: 205 } });
+  });
+
   test("an idle pool keeps its reclaim tick once, then the one tick waits for the GC window of its oldest result", async () => {
     const { h, enqueue, drain } = setup();
     const ticks = () => h.pendingJobs().filter((j) => String(j.fn).endsWith("lib:tick"));

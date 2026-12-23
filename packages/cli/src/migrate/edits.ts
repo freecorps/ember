@@ -39,6 +39,13 @@ export class Edits {
   drop(start: number, end: number): void {
     for (let i = this.list.length; i--; ) if (this.list[i]!.start === start && this.list[i]!.end === end) this.list.splice(i, 1);
   }
+  /** Puts `text` before whatever is written at `at`, where `[at, end)` starts. */
+  prepend(at: number, text: string, all: readonly Edit[] = this.list): void {
+    // (What a rearrange writes there is its own: it goes before the outermost.)
+    const outer = all.filter((e) => e.parts && e.start === at).sort((x, y) => y.end - x.end || x.seq - y.seq)[0];
+    if (outer) outer.parts = [text, ...outer.parts!];
+    else this.list.push({ start: at, end: at, text, seq: -1 });
+  }
   delete(start: number, end: number): void {
     this.replace(start, end, "");
   }

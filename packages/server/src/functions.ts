@@ -39,6 +39,7 @@ import { checkLimits, QUERY_LIMIT_KEYS, type Limits, type MutationMeta, type Que
 import type { ActionImages, ActionStorage } from "./actionFiles.ts";
 import type { ActionBrowser } from "./actionBrowser.ts";
 import type { StorageReader, StorageWriter } from "./files.ts";
+import type { ActionTokens, TokenMinter } from "./tokens.ts";
 import type { ListScheduledOptions, ScheduledFunction, SchedulerReader } from "./scheduled.ts";
 import type { AggregateRangeOptions } from "./aggregate.ts";
 import type { FieldTypeFromPath, IndexRange, IndexRangeBuilder, QueryInitializer } from "./query.ts";
@@ -219,6 +220,11 @@ export interface MutationCtx<DM extends GenericDataModel = AnyDataModel, Claims 
   scheduler: Scheduler;
   /** Upload tickets, download URLs, metadata, delete (PLAN §7). Refcounts follow `v.file()` fields automatically. */
   storage: StorageWriter;
+  /**
+   * Routable tokens (contracts.md "Routable tokens"): `ctx.tokens.mint({ purpose, ttlMs })` makes a string that leads back
+   * to this shard with no directory. Store its `hash` in a row, which decides access. Not in a local run (offline, optimistic).
+   */
+  tokens: TokenMinter;
   /** Runs a query in this transaction (see `QueryCtx.runQuery`). */
   runQuery<F extends FunctionReference<"query", any>>(fn: F, ...args: OptionalRestArgs<F>): FunctionReturnType<F>;
   /**
@@ -360,6 +366,11 @@ export interface ActionCtx<DM extends GenericDataModel = AnyDataModel, Claims = 
   now: number;
   /** Files of this action's shard: read bytes, store new ones, URLs (PLAN §7). */
   storage: ActionStorage;
+  /**
+   * Routable tokens (contracts.md "Routable tokens"): `await ctx.tokens.verify(raw, { purpose, kind })` checks one and reads
+   * its shard with no request. `mint` as in a mutation, for this action's shard (not in an HTTP action).
+   */
+  tokens: ActionTokens;
   /** Images binding helpers (thumbnails). Throws when the Worker has no `EMBER_IMAGES` binding. */
   images: ActionImages;
   /**
@@ -675,34 +686,110 @@ export interface ComponentBuilders<DM extends GenericDataModel, Config> {
 }
 
 /**
- * `ctx.auth` of queries and mutations. With `track`, every read of the identity sets `track.read` (the engine shares a
- * query result between identities only when its run never read one). `userOf`: the row `user()` answers for a caller.
+ * The fields of an identity (at its top or in its claims) that belong to the token, not to the caller: a refresh of the
+ * same session changes them.
  */
-export function authApi(identity: Identity | null, track: { read: boolean } | undefined, userOf: (identity: Identity) => Doc | null): Auth {
-  if (track) {
-    return {
-      getUserIdentity: () => {
-        track.read = true;
-        return identity;
+export const TOKEN_FIELDS: ReadonlySet<string> = new Set(["exp", "iat", "nbf", "jti"]);
+
+/**
+ * What a query run read of its caller. `read`: it asked who the caller is (whatever it then did with the answer).
+ * `token`: it read one of `TOKEN_FIELDS`, directly or by copying or encoding the identity. `parent`: the run it is
+ * nested in, which has read what the nested one did (also a value encoded after both ended).
+ */
+export type IdentityTrack = { read: boolean; token?: boolean; parent?: IdentityTrack };
+
+export function markTokenRead(track: IdentityTrack | undefined): void {
+  for (let t = track; t && !t.token; t = t.parent) t.token = true;
+}
+
+/**
+ * A deep copy of the data a function could change in place. An instance of any other class is shared, methods and all: an
+ * action may get one from the app's `verify`, a socket keeps none (the runtime's `kept`).
+ */
+function copyOf<T>(x: T): T {
+  if (typeof x !== "object" || x === null) return x;
+  if (Array.isArray(x)) return x.map(copyOf) as T;
+  if (x instanceof Date) return new Date(x.getTime()) as T;
+  if (x instanceof Uint8Array) return Uint8Array.prototype.slice.call(x) as T; // a Node Buffer's own `slice` shares its memory
+  if (x instanceof ArrayBuffer) return x.slice(0) as T;
+  if (ArrayBuffer.isView(x)) {
+    // The other typed arrays and `DataView`: each on the bytes it covers, not the whole buffer behind it.
+    const view = x as ArrayBufferView & { length?: number };
+    const bytes = view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+    return new (x.constructor as new (b: ArrayBufferLike, at: number, n: number) => T)(bytes, 0, view.length ?? view.byteLength);
+  }
+  if (x instanceof Map) return new Map(Array.from(x, copyOf)) as T;
+  if (x instanceof Set) return new Set(Array.from(x, copyOf)) as T;
+  const proto = Object.getPrototypeOf(x) as object | null;
+  if (proto !== null && proto !== Object.prototype) return x;
+  const out = Object.create(proto) as Record<string, unknown>;
+  for (const [k, value] of Object.entries(x)) {
+    if (k === "__proto__") Object.defineProperty(out, k, { value: copyOf(value), writable: true, enumerable: true, configurable: true });
+    else out[k] = copyOf(value);
+  }
+  return out as T;
+}
+
+/**
+ * The identity as app code gets it: a copy of its own. The runtime decides by the original (who shares a result, whether
+ * a check passes) for as long as a socket lives, so a function that changed it would change the caller. Every way an
+ * identity leaves the runtime goes through here: `authApi`, an action's `ctx.auth`, a channel's `authorize`.
+ */
+export const ownIdentity = (identity: Identity): Identity => copyOf(identity);
+
+/** A copy of `o` whose token fields are accessors that call `mark` (`o` itself when it has none). */
+function watched<T extends object>(o: T, mark: () => void): T {
+  const props = Object.getOwnPropertyDescriptors(o) as Record<string, PropertyDescriptor>;
+  let found = false;
+  for (const k of TOKEN_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
+    found = true;
+    const value = (o as Record<string, unknown>)[k];
+    props[k] = {
+      enumerable: props[k]!.enumerable ?? true,
+      configurable: true,
+      get() {
+        mark();
+        return value;
       },
-      require: () => {
-        track.read = true;
-        if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
-        return identity;
-      },
-      user: () => {
-        track.read = true;
-        return identity && userOf(identity);
+      // The copy is the function's own, as writable as the object was.
+      set(this: object, v: unknown) {
+        Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true });
       },
     };
   }
+  return found ? (Object.create(Object.getPrototypeOf(o) as object | null, props) as T) : o;
+}
+
+function watchedIdentity(identity: Identity, track: IdentityTrack): Identity {
+  const mark = () => markTokenRead(track);
+  const claims = identity.claims && typeof identity.claims === "object" ? watched(identity.claims, mark) : identity.claims;
+  return watched(claims === identity.claims ? identity : ({ ...identity, claims } as Identity), mark);
+}
+
+/**
+ * `ctx.auth` of queries and mutations. With `track`, every read of the identity sets `track.read` (the engine shares a
+ * query result between identities only when its run never read one), and a read of a token field `track.token`.
+ * `userOf`: the row `user()` answers for a caller.
+ */
+export function authApi(identity: Identity | null, track: IdentityTrack | undefined, userOf: (identity: Identity) => Doc | null): Auth {
+  let seen: Identity | undefined;
+  /** The same object for the whole run. */
+  const see = (who: Identity) => (seen ??= track ? watchedIdentity(ownIdentity(who), track) : ownIdentity(who));
   return {
-    getUserIdentity: () => identity,
-    require: () => {
-      if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
-      return identity;
+    getUserIdentity: () => {
+      if (track) track.read = true;
+      return identity && see(identity);
     },
-    user: () => identity && userOf(identity),
+    require: () => {
+      if (track) track.read = true;
+      if (!identity) throw new EmberError("Unauthenticated", "Not signed in");
+      return see(identity);
+    },
+    user: () => {
+      if (track) track.read = true;
+      return identity && userOf(identity);
+    },
   };
 }
 

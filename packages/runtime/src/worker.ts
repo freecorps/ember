@@ -1,6 +1,6 @@
-import { actionRun, claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
+import { claimShardOf, componentQueueName, type AnyRegisteredFunction, type QueryCache, composeApp, cronList, flattenFunctions, type FunctionErrorKind, hookShard, matchRoute, MAX_HTTP_BODY_BYTES as SERVER_MAX_HTTP_BODY_BYTES, replicaApplyFunction, replicatedTablesOf, REPLICATED_SOURCE, resolveTriggers, withReplicas, type ComposedQueue, type InboundEmailMessage } from "@freecorps/ember-server";
 import { unverifiedJwtPayload, type ShardSpec } from "@freecorps/ember-values";
-import { ActionRunner, type ShardApi } from "./actions.ts";
+import { ActionRunner, DO_RPC_CAP_ERROR, runHandler, type ShardApi } from "./actions.ts";
 import type { AdminShardRpc } from "./admin-api.ts";
 import { ADMIN_MODULE, adminDataFunctions } from "./admin-data.ts";
 import { compactFormatOf, indexEnv, isValidShardName, resolvedCrons, setEmberConfig, type ActionJobMessage, type EmberAuthVerifyOptions, type EmberConfig, type EmberEnv, type ReplicationSourceRpc } from "./config.ts";
@@ -12,7 +12,7 @@ import { MAX_FRAME_BYTES } from "./protocol.ts";
 import { labelOf, messageOf, reportFunctionError } from "./on-error.ts";
 import { metricsEnabled, recordCall } from "./metrics.ts";
 import type { RestoreRpc } from "./restore.ts";
-import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type ShardStatus } from "./shard.ts";
+import { MAX_LEASE_BATCH, MAX_QUERY_BATCH, revokeMatchError, type ActionJobClaim, type ActionJobOutcome, type MutationOutcome, type QueryBatchItem, type RevokeMatch, type SettleAnswer, type ShardStatus } from "./shard.ts";
 import { installSingletonHook, singletonScope, singletonScopesReady } from "./singletons.ts";
 import { hasSystemBinding, shardStub, singletonStub } from "./stubs.ts";
 import type { RestoreJournalRow } from "./system.ts";
@@ -257,8 +257,9 @@ const NEVER_REVEALED = new Set(["BETTER_AUTH_SECRET"]);
 interface LeaseRpc {
   claimActionJob(shard: string, jobId: string): Promise<{ run: boolean }>;
   settleActionJob(shard: string, jobId: string, error: { code: string; message: string } | null): Promise<void>;
-  claimActionJobs(shard: string, jobIds: string[]): Promise<Array<{ run: boolean; leaseMs?: number; leaseUntil?: number }>>;
-  settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<void>;
+  claimActionJobs(shard: string, jobIds: string[]): Promise<ActionJobClaim[]>;
+  /** Nothing is answered by a shard of the runtime before #566. */
+  settleActionJobs(shard: string, outcomes: ActionJobOutcome[]): Promise<SettleAnswer | undefined>;
 }
 
 /** A queued action job's run: a system one, as the job (`#<row>` names none: a shard's old row without an id). */
@@ -266,10 +267,11 @@ const jobRun = (job: ActionJobMessage) => ({ internal: true, system: true, ...(t
 
 /**
  * One leased job on a shard of the runtime before the batch RPCs: claim, run, settle, as that runtime's consumer did.
- * A claim that fails retries the delivery; a settle that fails leaves the job to its lease (at least once).
+ * A claim that fails retries the delivery; a settle that fails leaves the job to its lease (at least once). `owner`: a
+ * new stub for each (`reportOutcomes`).
  */
 async function legacyLeasedJob(
-  owner: LeaseRpc,
+  owner: () => LeaseRpc,
   shard: string,
   msg: { ack(): void; retry(): void },
   job: ActionJobMessage,
@@ -277,7 +279,7 @@ async function legacyLeasedJob(
 ): Promise<void> {
   let claim: { run: boolean };
   try {
-    claim = await owner.claimActionJob(shard, job.jobId);
+    claim = await owner().claimActionJob(shard, job.jobId);
   } catch (e) {
     console.error(`ember: could not claim action job ${job.jobId} (${job.fn}) on ${shard}: ${(e as Error).message}`);
     msg.retry();
@@ -295,7 +297,7 @@ async function legacyLeasedJob(
   }
   if (error) console.error(`ember: action job ${job.jobId} (${job.fn}) failed: ${error.code}: ${error.message}`);
   try {
-    await owner.settleActionJob(shard, job.jobId, error);
+    await owner().settleActionJob(shard, job.jobId, error);
   } catch (e) {
     console.error(`ember: could not report action job ${job.jobId} (${job.fn}): ${(e as Error).message}`);
   }
@@ -323,17 +325,78 @@ export function leaseDeadline(c: { leaseMs: number; leaseUntil?: number | undefi
   return Math.min(Math.max(c.leaseUntil, lo), receivedAt + c.leaseMs);
 }
 
+/** The waits before each further try of a report that failed (±25 %), each on a new stub (#566). */
+export const SETTLE_TRY_WAITS_MS: readonly number[] = [250, 1_000, 3_000];
+/** No further try starts this long after its batch: a Queue consumer's invocation may take 15 minutes. */
+const SETTLE_TRIES_UNTIL_MS = 14 * 60_000;
+
+/** One claimed job's outcome on its way to its shard. `until`: when its lease ends, given only if the shard checks the claim. */
+type Settling = { o: ActionJobOutcome; fn: string; msg: { ack(): void }; until?: number | undefined };
+const jobsText = (items: readonly Settling[]) => items.map((i) => `${i.o.jobId} (${i.fn})`).join(", ");
+
+/**
+ * Whether sending a report again may help: not when the shard itself refused it (`EmberError`: read-only, half-saved),
+ * nor once this invocation's Durable Object calls are spent.
+ */
+const reportAgain = (e: unknown) => (e as { name?: unknown } | null)?.name !== "EmberError" && !messageOf(e).includes(DO_RPC_CAP_ERROR);
+
+/**
+ * Reports outcomes to their shard, each try on a new stub: one whose object was killed fails every later call, though the
+ * shard runs again (#566). A report that failed may have arrived, so it is sent again only for the jobs whose shard
+ * checks the claim (`until`), while their lease lasts and `mayTry` allows it; of an answered one, only those that the
+ * shard could not write (`failed`). An overloaded shard gets only the last try. Never throws: a job left unreported runs again when its lease runs out (at least once).
+ */
+async function reportOutcomes(owner: () => LeaseRpc, shard: string, items: Settling[], mayTry: (at: number) => boolean): Promise<void> {
+  const say = (l: readonly Settling[], why: string) => console.error(`ember: could not report ${l.length} action job(s) on ${shard} (${jobsText(l)}): ${why}`);
+  for (let tried = 0; ; ) {
+    let thrown: unknown;
+    try {
+      const r = await owner().settleActionJobs(shard, items.map((i) => i.o));
+      const stale = items.filter((i) => r?.stale.includes(i.o.jobId));
+      if (stale.length) console.warn(`ember: ${stale.length} action job outcome(s) not taken by ${shard}: the claim is over (its lease ran out${tried ? ", or an earlier try of this report arrived" : ""}): ${jobsText(stale)}`);
+      const why = new Map(r?.failed?.map((f) => [f.jobId, f]));
+      if (!why.size) return;
+      const refused = items.filter((i) => why.get(i.o.jobId)?.final);
+      if (refused.length) say(refused, why.get(refused[0]!.o.jobId)!.message);
+      items = items.filter((i) => why.has(i.o.jobId) && !refused.includes(i));
+      if (!items.length) return;
+      thrown = new Error(why.get(items[0]!.o.jobId)!.message);
+    } catch (e) {
+      thrown = e;
+    }
+    if (!tried && missingRpc(thrown, "settleActionJobs")) {
+      // A shard of the runtime before it: one RPC each, every one tried (one refused does not leave the others
+      // unreported). A released job stays `claimed` there (its lease brings it back).
+      const each = await Promise.allSettled(items.map(({ o }) => ("error" in o ? owner().settleActionJob(shard, o.jobId, o.error) : undefined)));
+      each.forEach((r, k) => {
+        if (r.status === "rejected") console.error(`ember: could not report action job ${items[k]!.o.jobId} on ${shard}: ${messageOf(r.reason)}`);
+      });
+      return;
+    }
+    const waits = SETTLE_TRY_WAITS_MS.slice(tried, (thrown as { overloaded?: unknown } | null)?.overloaded === true ? undefined : tried + 1);
+    const wait = waits.reduce((a, b) => a + b, 0) * (0.75 + Math.random() / 2);
+    const at = Date.now() + wait;
+    const again = waits.length && reportAgain(thrown) && mayTry(at) ? items.filter((i) => i.until !== undefined && at < i.until) : [];
+    const left = items.filter((i) => !again.includes(i));
+    if (left.length) say(left, messageOf(thrown));
+    if (!again.length) return;
+    items = again;
+    tried += waits.length;
+    await new Promise((r) => setTimeout(r, wait));
+  }
+}
+
 /**
  * The outcomes of one shard's claimed jobs of a Queue batch, reported together: one `settleActionJobs` once all
  * `count` ran, or the ones waiting when the first of them has waited `SETTLE_MAX_WAIT_MS`, or sooner when an outcome
  * waiting must reach the shard before its lease ends (`reportBy`: a quarter of the lease before it; an outcome
  * without one goes at once). Each message is acked once its outcome was sent, reported or not (as with one job: an
- * unreported job runs again when its lease runs out, at least once). The sends go into `settles`, which the batch
- * awaits (`flush` sends what is left).
+ * unreported job runs again when its lease runs out, at least once). The reports, with their further tries, go into
+ * `settles`, which the batch awaits at its end (`flush` sends what is left): no job waits for them.
  */
-function settleGroup(owner: LeaseRpc, shard: string, count: number, settles: Promise<void>[]) {
+function settleGroup(report: (items: Settling[]) => Promise<void>, count: number, settles: Promise<void>[]) {
   let remaining = count;
-  let pending: Array<{ o: ActionJobOutcome; msg: { ack(): void } }> = [];
+  let pending: Settling[] = [];
   let timer: ReturnType<typeof setTimeout> | null = null;
   let flushAt = Infinity;
   const flush = () => {
@@ -344,33 +407,16 @@ function settleGroup(owner: LeaseRpc, shard: string, count: number, settles: Pro
     pending = [];
     if (!items.length) return;
     settles.push(
-      (async () => {
-        const outcomes = items.map((i) => i.o);
-        try {
-          try {
-            await owner.settleActionJobs(shard, outcomes);
-          } catch (e) {
-            if (!missingRpc(e, "settleActionJobs")) throw e;
-            // A shard of the runtime before it: one RPC each, every one tried (one refused does not leave the others
-            // unreported). A released job stays `claimed` there (its lease brings it back).
-            const each = await Promise.allSettled(outcomes.map((o) => ("error" in o ? owner.settleActionJob(shard, o.jobId, o.error) : undefined)));
-            each.forEach((r, k) => {
-              if (r.status === "rejected") console.error(`ember: could not report action job ${outcomes[k]!.jobId} on ${shard}: ${(r.reason as Error)?.message ?? String(r.reason)}`);
-            });
-          }
-        } catch (e) {
-          // Not reported: the lease runs out and the shard runs the jobs again (at least once).
-          console.error(`ember: could not report ${outcomes.length} action job(s) on ${shard} (${outcomes.map((o) => o.jobId).join(", ")}): ${(e as Error).message}`);
-        }
+      report(items).then(() => {
         for (const i of items) i.msg.ack();
-      })(),
+      }),
     );
   };
   return {
     flush,
-    done(o: ActionJobOutcome, msg: { ack(): void }, reportBy?: number) {
+    done(item: Settling, reportBy?: number) {
       const now = Date.now();
-      pending.push({ o, msg });
+      pending.push(item);
       remaining--;
       const at = Math.min(flushAt, pending.length === 1 ? now + SETTLE_MAX_WAIT_MS : Infinity, reportBy ?? now);
       if (remaining === 0 || at <= now) return flush();
@@ -418,6 +464,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     componentQueues: composed.queues,
     emailHooks: composed.email,
     dashboards: composed.dashboards,
+    jobFailed: composed.jobFailed,
   };
   setEmberConfig(config);
   installSingletonHook();
@@ -1079,7 +1126,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       if (own) {
         try {
           const ctx = runner.scopedCtx(own.scope, hookShard(own.def.shard, own.config));
-          await actionRun((mine) => own.def.handler(mine(ctx) as never, batch as never));
+          await runHandler((mine) => own.def.handler(mine(ctx) as never, batch as never));
         } catch (e) {
           console.error(`ember: queue ${batch.queue} (component ${own.scope.join("/")}) failed: ${(e as Error).message}`);
           batch.retryAll();
@@ -1160,22 +1207,25 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
         l.push({ msg, job });
       }
       const settles: Promise<void>[] = [];
+      // The further tries of failed reports leave the batch's jobs their calls (half the invocation's), and itself its time.
+      const triesUntil = Date.now() + SETTLE_TRIES_UNTIL_MS;
+      const mayTry = (at: number) => at < triesUntil && runner.halfLeft;
       const settlers: Array<{ flush(): void }> = [];
       await Promise.all(
         [...byShard].map(async ([shard, all]) => {
           for (let i = 0; i < all.length; i += MAX_LEASE_BATCH) {
             const group = all.slice(i, i + MAX_LEASE_BATCH);
             // Counted: the claim and the settles are RPCs of this invocation, under the cap its actions share (catalog
-            // §6.1; R18 measured them in the 1,000).
-            const owner = runner.count(stub(env, shard) as unknown as LeaseRpc);
+            // §6.1; R18 measured them in the 1,000). A new stub for each: one whose object was killed stays broken (#566).
+            const owner = () => runner.count(stub(env, shard) as unknown as LeaseRpc);
             const sentAt = Date.now();
             // null: that job's claim failed (one RPC each, a shard of the runtime before the batch): its delivery is
             // tried again on its own, and the claims granted next to it run.
-            let claims: Array<{ run: boolean; leaseMs?: number; leaseUntil?: number } | null>;
+            let claims: Array<ActionJobClaim | null>;
             try {
               const ids = group.map((g) => g.job.jobId);
               try {
-                claims = await owner.claimActionJobs(shard, ids);
+                claims = await owner().claimActionJobs(shard, ids);
               } catch (e) {
                 if (!missingRpc(e, "claimActionJobs")) throw e;
                 // A shard of the runtime before the batch RPCs (mid-deploy): as before them, each job is claimed when
@@ -1201,7 +1251,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
               return false;
             });
             if (!run.length) continue;
-            const settler = settleGroup(owner, shard, run.length, settles);
+            const settler = settleGroup((items) => reportOutcomes(owner, shard, items, mayTry), run.length, settles);
             settlers.push(settler);
             run.forEach((g) => {
               const claim = claims[group.indexOf(g)]!;
@@ -1211,13 +1261,16 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
               // The settle must reach the shard before the lease ends: from the earliest that can be (`sentAt +
               // leaseMs`, never after the real end), so the quarter lease is all left for the settle's own transit.
               const reportBy = leaseMs !== undefined ? sentAt + leaseMs - leaseMs / 4 : undefined;
+              // The claim an outcome is of, and whether this shard checks it (then its report may be sent again).
+              const named = typeof claim.leaseUntil === "number" ? { leaseUntil: claim.leaseUntil } : {};
+              const until = claim.checked === true && "leaseUntil" in named ? deadline : undefined;
               tasks.push(async () => {
                 const { msg, job } = g;
                 // Claimed with the batch, not reached before half its lease went by (a long batch): left to the shard
                 // now rather than started this close to the end of the lease.
                 if (deadline !== undefined && Date.now() > deadline - leaseMs! / 2) {
                   console.warn(`ember: action job ${job.jobId} (${job.fn}) not started within half its lease; released to the shard`);
-                  settler.done({ jobId: job.jobId, released: true }, msg, reportBy);
+                  settler.done({ o: { jobId: job.jobId, released: true, ...named }, fn: job.fn, msg, until }, reportBy);
                   return;
                 }
                 let error: { code: string; message: string } | null;
@@ -1228,7 +1281,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
                   error = { code: "internal", message: (e as Error)?.message ?? String(e) };
                 }
                 if (error) console.error(`ember: action job ${job.jobId} (${job.fn}) failed: ${error.code}: ${error.message}`);
-                settler.done({ jobId: job.jobId, error }, msg, reportBy);
+                settler.done({ o: { jobId: job.jobId, error, ...named }, fn: job.fn, msg, until }, reportBy);
               });
             });
           }
@@ -1258,7 +1311,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
       }
       const ctx = actions(env).scopedCtx(hook.scope, hookShard(hook.def.shard, hook.config));
       try {
-        await actionRun((own) => hook.def.handler(own(ctx) as never, message));
+        await runHandler((own) => hook.def.handler(own(ctx) as never, message));
       } catch (e) {
         // Thrown out of email(): Email Routing does not accept the message (the sender's server sees a failure).
         console.error(`ember: email() for ${to} (component ${hook.scope.join("/")}) failed: ${(e as Error).message}`);

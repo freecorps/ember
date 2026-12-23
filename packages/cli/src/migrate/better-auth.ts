@@ -26,7 +26,7 @@
 import { posix } from "node:path";
 import { authCommandRoute, placedBy, type AuthAdminReadModelName, type AuthCommandModelName, type AuthCommandOp, type AuthCommandWhere } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isFnNode, isTypeOnly, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity } from "./analyze.ts";
+import { isFnNode, isTypeOnly, keyOf, norm, skipOuter, type Analysis, type AuthHooks, type FnNode, type Klass, type Severity, paramsOf } from "./analyze.ts";
 import type { CompatPart } from "./auth-compat.ts";
 import { AuthConfigWriter, BETTER_AUTH_PKG, HARMLESS, nameOf, OWNED, plainModule, resolveModule, returned, type AuthConfigResult } from "./auth-config.ts";
 import { OptionsPath, quiet, type Problem } from "./auth-path.ts";
@@ -374,7 +374,7 @@ export class BetterAuth implements AuthHooks, AuthComponent {
           this.triggers.add(fn);
           this.triggerCalls.set(fn, c.call);
           this.a.add(fn, "mutation", "trigger", `Better Auth trigger ${m.name!.getText()}.${p.name!.getText()}`);
-          const ctx = fn.parameters[0];
+          const ctx = paramsOf(fn)[0];
           if (ctx) this.a.bind(ctx.name, ["ctx"]);
         }
       }

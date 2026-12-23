@@ -154,14 +154,9 @@ function itemOf(a: Analysis, d: ts.BindingElement): ts.Expression | undefined {
   const i = d.parent.elements.indexOf(d);
   let x = skipOuter(v.initializer);
   if (ts.isAwaitExpression(x)) x = skipOuter(x.expression);
-  if (ts.isCallExpression(x) && promiseStatic(a, x) === "all" && x.arguments[0]) x = skipOuter(x.arguments[0]);
+  if (ts.isCallExpression(x) && a.promiseStatic(x) === "all" && x.arguments[0]) x = skipOuter(x.arguments[0]);
   return ts.isArrayLiteralExpression(x) && !x.elements.slice(0, i + 1).some(ts.isSpreadElement) ? x.elements[i] : undefined;
 }
-/** `Promise.all(…)` → `all`. */
-const promiseStatic = (a: Analysis, c: ts.CallExpression): string | undefined => {
-  const f = skipOuter(c.expression);
-  return ts.isPropertyAccessExpression(f) && ts.isIdentifier(f.expression) && f.expression.text === "Promise" && !a.inProjectDecl(f.expression) ? f.name.text : undefined;
-};
 /** Every function a call may run, each of the app: none of a name that is written to, nor a method that may be another's (classes.ts). */
 function calledBy(a: Analysis, callee: ts.Expression): readonly FnNode[] | undefined {
   const fns = a.callers.records.calledAt(callee);
@@ -198,8 +193,8 @@ export function claimsItem(a: Analysis): void {
 export function unconvertedItems(a: Analysis): void {
   const isBeside = (sf: ts.SourceFile) => a.rel(sf.fileName).startsWith("../") && !/\/node_modules\//.test(sf.fileName);
   const why = "What it reads of an identity besides `subject` and `issuer` is `undefined` in Ember, where the other claims are in `claims`, so a check of one may let everyone through";
-  for (const sf of a.program.getSourceFiles()) {
-    if (a.files.has(sf.fileName) || !isOwn(sf) || !isBeside(sf) || isTest(a.program, sf) || !sf.text.includes("getUserIdentity")) continue;
+  a.eachFile((sf) => {
+    if (a.files.has(sf.fileName) || !isOwn(sf) || !isBeside(sf) || isTest(a.program, sf) || !sf.text.includes("getUserIdentity")) return;
     const at: ts.Node[] = [];
     const visit = (n: ts.Node): void => {
       if (isIdentityCall(n) ? followIdentity(a, n).uses.some((u) => u.field !== "subject" && u.field !== "issuer") : isTaken(n)) at.push(n);
@@ -207,7 +202,7 @@ export function unconvertedItems(a: Analysis): void {
     };
     visit(sf);
     if (at.length) a.find(at[0]!, "manual", "outside-identity", `\`${norm(at[0]!, 60)}\` (${at.length === 1 ? "line" : "lines"} ${[...new Set(at.map((n) => a.line(n)))].join(", ")}): this module is outside the functions folder and was not converted, since it imports nothing of Convex's. ${why}. Give its \`ctx\` its type from \`_generated/server\` and run the codemod again, or port it by hand`);
-  }
+  }, () => true);
   const said = new Set<ts.Node>();
   const isCtx = (e: ts.Expression): boolean => {
     const t = a.checker.getTypeAtLocation(e);
@@ -225,7 +220,7 @@ export function unconvertedItems(a: Analysis): void {
     }
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  a.eachFile(visit);
 }
 
 /** `….getUserIdentity`, `…["getUserIdentity"]` */
@@ -354,7 +349,7 @@ function followIdentity(a: Analysis, call: ts.Node, within: (n: ts.Node) => bool
       // `console.log("read by", JSON.stringify(who))`
       const to = outerOf(p).parent;
       if (p.expression.getText() === "JSON.stringify" && ts.isCallExpression(to) && to.expression !== outerOf(p) && isConsole(a, to.expression)) return void (all = false);
-      const how = promiseStatic(a, p);
+      const how = a.promiseStatic(p);
       if ((how === "all" && key !== undefined) || how === "resolve") return on(p);
       const i = p.arguments.indexOf(x as ts.Expression);
       if (!p.arguments.slice(0, i).some(ts.isSpreadElement)) return given(p.expression, i, p, path, own);
@@ -365,7 +360,7 @@ function followIdentity(a: Analysis, call: ts.Node, within: (n: ts.Node) => bool
   const listed = (list: ts.ArrayLiteralExpression, i: string, path: Path, own: Own): void => {
     let y = outerOf(list);
     const call = y.parent;
-    if (ts.isCallExpression(call) && call.arguments[0] === y && promiseStatic(a, call) === "all") y = outerOf(call);
+    if (ts.isCallExpression(call) && call.arguments[0] === y && a.promiseStatic(call) === "all") y = outerOf(call);
     if (ts.isAwaitExpression(y.parent)) y = outerOf(y.parent);
     const v = y.parent;
     const to = ts.isVariableDeclaration(v) && v.initializer === y && ts.isArrayBindingPattern(v.name) ? v.name.elements.slice(0, Number(i) + 1) : [];
@@ -421,7 +416,7 @@ function identitiesOf(a: Analysis): Identities {
     if (isTaken(n)) uses.set(n, { node: n, taken: true });
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && sf.text.includes("getUserIdentity")) visit(sf);
+  a.eachFile(visit, (sf) => a.files.has(sf.fileName) && sf.text.includes("getUserIdentity"));
   for (const n of other) named.delete(n);
   return out;
 }
@@ -464,7 +459,7 @@ function tellsNull(a: Analysis, value: ts.Node): boolean {
       const fns = calledBy(a, p.expression);
       const i = p.arguments.indexOf(x as ts.Expression);
       // (One of the app that may be another: nothing is known of it.)
-      if (!fns) return !!a.functionOf(p.expression);
+      if (!fns) return a.mayBeOwn(p.expression);
       return fns.some((f) => {
         const param = paramsOf(f)[i];
         return !!param && (!!param.initializer || named(param.name));

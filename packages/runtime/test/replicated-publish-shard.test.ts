@@ -338,8 +338,8 @@ describe("global:main publishes under the test flag", () => {
       const p = (i as unknown as { publisher: { isBooted: boolean; running: unknown } }).publisher;
       return { booted: p.isBooted, running: p.running !== null, alarm: await s.storage.getAlarm(), now: Date.now() };
     });
-    // Its alarm is due, or it fired already: the turn runs (its end arms) or is done.
-    expect(r.booted || r.running || (r.alarm !== null && r.alarm <= r.now), JSON.stringify(r)).toBe(true);
+    // Its alarm is due (at the soonest 1 ms from now, #561), or it fired already: the turn runs (its end arms) or is done.
+    expect(r.booted || r.running || (r.alarm !== null && r.alarm <= r.now + 1), JSON.stringify(r)).toBe(true);
   });
 
   // M1 on PR #477: the first command of a shard creates its tables in the job's transaction. Rolled back, they are gone,
@@ -382,7 +382,7 @@ describe("global:main publishes under the test flag", () => {
     });
     const caps = (await (await call("/api/_ember/capabilities")).json()) as { level: number; features: string[] };
     expect(caps.level).toBe(ADMIN_API_LEVEL);
-    expect(caps.level).toBe(41); // level 41: `partial-write/accept` (#493)
+    expect(caps.level).toBe(42); // level 42: `events/skip`'s kind `session` (#235)
     expect(caps.features).toContain("replicas/publish");
   });
 });

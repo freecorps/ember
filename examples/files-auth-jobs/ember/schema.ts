@@ -15,6 +15,19 @@ export default defineSchema({
     fxRates: defineTable({ base: v.string(), quote: v.string(), rate: v.number() }).index("by_pair", ["base", "quote"]).replicated(),
     // An org's prices, in its shard, pointing at the rate they used.
     quotes: defineTable({ org: v.string(), rateId: v.id("fxRates"), amount: v.number(), converted: v.number() }).shard("org", "org"),
+    // Links to join an organization (invites.ts), in its shard. The row, not the link, says who may still join. The token
+    // itself is never stored: whoever reads this table can open no link.
+    inviteLinks: defineTable({
+      org: v.string(),
+      tokenHash: v.string(),
+      createdBy: v.string(),
+      expiresAt: v.nullable(v.number()),
+      usedBy: v.nullable(v.string()),
+      usedAt: v.nullable(v.number()),
+    })
+      .shard("org", "org")
+      .index("by_token_hash", ["tokenHash"])
+      .index("by_used_by", ["usedBy", "usedAt"]),
     uploads: defineTable({
       userId: v.string(), // the Better Auth user id (`ctx.auth.getUserIdentity().subject`)
       name: v.string(),
