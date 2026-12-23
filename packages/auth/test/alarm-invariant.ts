@@ -3,8 +3,8 @@
  * every component that has timed work on an Auth shard, and each of them arms it through the Auth class's `#armAt`
  * (the directory's `arm`): after an alarm run, the stored alarm must cover the earliest due item of all of them.
  *
- * - **Pending work** (any item below): the alarm is set, and no later than the earliest due time, or than now when that
- *   time is past (`#armAt` arms `max(at, now)`). One documented exception: D's check backs off 5 s when a home it asked
+ * - **Pending work** (any item below): the alarm is set, and no later than the earliest due time, or than 1 ms from
+ *   now when that time is past (`#armAt` arms `max(at, now + 1)`, #561). One documented exception: D's check backs off 5 s when a home it asked
  *   did not answer (`reservations.ts`, `failed`), possible only when a check was due as the run began (`checkDue`).
  * - **Nothing pending**: any alarm, or none (an empty-handed alarm is allowed).
  *
@@ -85,7 +85,7 @@ export function alarmViolation(r: AlarmReading, o: { checkBackoff?: boolean } = 
   if (r.earliest === null) return null;
   const items = r.due.map((d) => `${d.what} @${d.at - r.now}ms`).join(", ");
   if (r.alarm === null) return `no alarm, with work pending: ${items}`;
-  const bound = Math.max(r.earliest, r.now, o.checkBackoff ? r.now + CHECK_BACKOFF_MS : -Infinity);
+  const bound = Math.max(r.earliest, r.now + 1, o.checkBackoff ? r.now + CHECK_BACKOFF_MS : -Infinity);
   return r.alarm > bound ? `alarm at ${r.alarm - r.now}ms, later than the earliest due item: ${items}` : null;
 }
 

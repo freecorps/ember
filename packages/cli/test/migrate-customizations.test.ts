@@ -250,9 +250,10 @@ export const far = away({ level: "staff", args: { id: v.id("docs") }, handler: $
     expect(holes(out)).toEqual({});
     for (const { n, fn } of all) {
       const why = reasons(a.r, n);
-      // (On one that refuses.)
+      // (On one that refuses: that one's item is the reason, and it names those built through this one.)
       if (n === "overCounts") {
-        expect(out[fn]!.converted, fn).toEqual([REFUSED, REFUSED]);
+        expect([why, out[fn]!.converted], fn).toEqual([undefined, [REFUSED, REFUSED]]);
+        expect(a.r.refused.find((b) => b.builder === "counts")?.functions, fn).toContain(`b.ts:${fn}`);
         continue;
       }
       if (EXTRA[n]![3]) expect([why, out[fn]!.converted], fn).toEqual([expect.stringMatching(EXTRA[n]![3]!), [REFUSED, REFUSED]]);
@@ -372,6 +373,9 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
     const define = (n: string, table: string, one: string) => `export const ${n} = migrations.define({ ${table}: "docs", ${one}: async (_c: any, _d: any) => ({ body: "x" }) } as any);\n`;
     const writes = (n: string, one: string) => `export const ${n} = migrations.define({ table: "audit", ${one}: async (c: any, _d: any) => { await c.db.insert("docs", { body: "x" }); } } as any);\n`;
     expect(await item("item-component", `import { Migrations } from "@convex-dev/migrations";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${define("bare", "table", "migrateOne")}${define("quoted", '"table"', '"migrateOne"')}${define("computed", '["table"]', '["migrateOne"]')}${writes("writes", "migrateOne")}${writes("writesComputed", '["migrateOne"]')}`)).toEqual([["manual", expect.stringMatching(new RegExp(`^${["bare", "quoted", "computed", "writes", "writesComputed"].map((n) => `\`${n}\` \\(b\\.ts:\\d+\\)`).join(", ")}$`)), ""]]);
+    // (One that is assigned again, or found by a key, may write.)
+    const lost = `let run = async (_c: any, _d: any): Promise<any> => undefined;\nrun = async (c) => { await c.db.insert("docs", { body: "x" }); };\nconst RUNS: Record<string, any> = { a: run };\nexport const again = migrations.define({ table: "audit", migrateOne: run } as any);\nexport const byKey = migrations.define({ table: "audit", migrateOne: RUNS[String("a")] } as any);\n`;
+    expect(await item("item-component-lost", `import { Migrations } from "@convex-dev/migrations";\n${TRIGGERS}\n${wrap}const migrations = new Migrations<any>({} as any);\n${lost}`)).toEqual([["manual", expect.stringMatching(/^`again` \(b\.ts:\d+\), `byKey` \(b\.ts:\d+\)$/), ""]]);
     // In Convex a write runs the triggers of the `Triggers` it is wrapped with.
     expect(await item("item-twice", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("docs", async (ctx) => { await ctx.db.insert("audit", { by: "other" }); });\n`)).toEqual([["manual", "", "`docs`: more than one `Triggers`"]]);
     expect(await item("item-other", `${TRIGGERS}\n${wrap}const others = new Triggers<any>();\nothers.register("audit", async () => {});\n`)).toEqual([["review", "", ""]]);
@@ -423,7 +427,8 @@ export const byRefused = refused({ args: {}, handler: async (ctx: any) => { awai
     const sourceOf = (of: string) => `${HEAD}${TRIGGERS}\n${Object.entries(ways).map(([n, [run, pre]]) => `${pre ?? ""}\nexport const ${n} = mutation({ args: {}, handler: async (ctx: any) => { ${run.replaceAll("CTX", of)} } });`).join("\n")}\n`;
     const named = async (name: string, of: string) => {
       const { r } = await app(name, sourceOf(of), {}, true);
-      const f = r.findings.filter((x) => x.code === "trigger-builder");
+      // (`{ db: ctx.db }` has an item of its own: db-uses.ts.)
+      const f = r.findings.filter((x) => x.code === "trigger-builder" && !x.message.includes("is another object than"));
       return [f.map((x) => x.severity), Object.keys(ways).filter((n) => !f[0]!.message.includes(`\`${n}\` (`))] as const;
     };
     expect(await named("ways-plain", "ctx")).toEqual([["manual"], []]);
@@ -594,4 +599,40 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
     // The hooks and the triggers did run: some originals wrote, and what they wrote is compared.
     expect(converted.filter((x) => "value" in x.original[1]!).length).toBeGreaterThanOrEqual(KINDS.wraps);
   }, 180_000);
+
+  // An action calls it too, so it gets a synchronous copy: its name is written where the shorthand was.
+  it.each([
+    ["written there", "{ args: {}, input }", ""],
+    ["in `customCtxAndArgs`", "customCtxAndArgs({ args: {}, input })", ""],
+    ["held by a constant", "desk", "const desk = { args: {}, input };"],
+    ["imported", "{ args: {}, input }", `import { input } from "./checks";`],
+  ])("an `input` in shorthand that an action calls too: %s", async (name, how, pre) => {
+    const input = `export async function input(ctx: QueryCtx | ActionCtx) { ${SIGNED} return { ctx: { reader: 1 }, args: {} }; }\n`;
+    const isImported = pre.startsWith("import ");
+    const a = await app(
+      `shorthand-${name.replace(/\W+/g, "-")}`,
+      `${HEAD}${isImported ? "" : input}${pre}\nconst signed = customQuery(query, ${how});\nexport const read = signed({ args: { id: v.id("docs") }, handler: ${READ} });\nexport const act = action({ args: { id: v.id("docs") }, handler: async (ctx) => { await input(ctx); return "ok"; } });\n`,
+      isImported ? { "checks.ts": `import type { ActionCtx, QueryCtx } from "./_generated/server";\n${input}` } : {},
+    );
+    const out = await compare(a, [{ fn: "read", kind: "query" }, { fn: "act", kind: "action" }]);
+    expect(out).toEqual({
+      read: { original: [{ error: "denied" }, { value: ["secret", 1] }], converted: [{ error: "denied" }, { value: ["secret", 1] }] },
+      act: { original: [{ error: "denied" }, { value: "ok" }], converted: [{ error: "denied" }, { value: "ok" }] },
+    });
+    expect(reasons(a.r, "signed")).toBeUndefined();
+    expect(a.text).toContain(name === "held by a constant" ? "const desk = { args: {}, input: inputSync };" : "handler: (ctx) => ({ ctx: inputSync(ctx).ctx })");
+  }, 60_000);
+  it("an `input` in shorthand, in a helper that gets a synchronous copy too", async () => {
+    const a = await app(
+      "shorthand-in-copied",
+      `${HEAD}export async function input(ctx: QueryCtx | ActionCtx) { ${SIGNED} return { ctx: { reader: 1 }, args: {} }; }
+async function outer(ctx: QueryCtx | ActionCtx) { await input(ctx); const signed = customQuery(query, { args: {}, input }); return typeof signed; }
+export const read = query({ args: { id: v.id("docs") }, handler: async (ctx) => await outer(ctx) });
+export const act = action({ args: { id: v.id("docs") }, handler: async (ctx) => await outer(ctx) });
+`,
+    );
+    const same = [{ error: "denied" }, { value: "function" }];
+    expect(await compare(a, [{ fn: "read", kind: "query" }, { fn: "act", kind: "action" }])).toEqual({ read: { original: same, converted: same }, act: { original: same, converted: same } });
+    expect(a.text.match(/customQuery|handler: \(ctx\) => \(\{ ctx: inputSync\(ctx\)\.ctx \}\)/g)).toEqual(Array(2).fill("handler: (ctx) => ({ ctx: inputSync(ctx).ctx })"));
+  }, 60_000);
 });

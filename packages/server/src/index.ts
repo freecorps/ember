@@ -110,7 +110,7 @@ export {
 export { defineTxnState, type DefineTxnState, type TxnState, type TxnStateOptions, type TxnStateSlot } from "./txn.ts";
 export * from "./components.ts";
 export { deterministicSection, envDeclarationOf, moduleEnv, setEnvSource, type EnvDeclaration, type EnvSource } from "./env.ts";
-export { actionRun, syncRun, syncValue, syncValues, type SyncValue } from "./sync-value.ts";
+export { actionRun, outsideAction, setActionScope, syncRun, syncValue, syncValues, type ActionScope, type SyncValue } from "./sync-value.ts";
 export * from "./channels.ts";
 export * from "./dashboard.ts";
 export * from "./http.ts";
@@ -232,5 +232,24 @@ export {
   type SigV4Credentials,
   type SignInput,
 } from "./sigv4.ts";
+export {
+  tokenHash,
+  tokenKeys,
+  mintToken,
+  verifyToken,
+  actionTokens,
+  equalText,
+  TOKEN_PREFIX,
+  MIN_TOKEN_SECRET_BYTES,
+  MAX_TOKEN_GENERATION,
+  type ActionTokens,
+  type MintedToken,
+  type TokenKeys,
+  type TokenMinter,
+  type TokenMintOptions,
+  type TokenRefusal,
+  type TokenVerifyOptions,
+  type VerifiedToken,
+} from "./tokens.ts";
 export * from "./replica.ts";
 export * from "./cron-expr.ts";

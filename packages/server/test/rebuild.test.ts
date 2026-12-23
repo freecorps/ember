@@ -468,6 +468,48 @@ describe("the file recount", () => {
     });
   }
 
+  // A table out of the schema has no types to read it by: its files are found in its columns, in either storage.
+  const shapes: Record<string, [shape: any, value: unknown]> = {
+    "v.file()": [v.file(), file(1)],
+    optional: [v.optional(v.file()), file(1)],
+    "a file or null": [v.union(v.file(), v.null()), file(1)],
+    "a file or a string": [v.union(v.file(), v.string()), file(1)],
+    "a file or a number": [v.union(v.file(), v.number()), file(1)],
+    "a file or an object, the file": [v.union(v.file(), v.object({ a: v.file() })), file(1)],
+    "a file or an object, the object": [v.union(v.file(), v.object({ a: v.file() })), { a: file(1) }],
+    array: [v.array(v.file()), [file(1), file(1)]],
+    record: [v.record(v.file()), { k: file(1) }],
+    "deep, beside text that JSON escapes": [v.object({ a: v.array(v.object({ f: v.optional(v.file()), t: v.string() })) }), { a: [{ t: "" }, { f: file(1), t: 'é"\\\u0000' }] }],
+  };
+  for (const classic of [false, true]) {
+    for (const [name, [shape, value]] of Object.entries(shapes)) {
+      test(`a ${classic ? "classic" : "compact"} table out of the schema, its file in: ${name}`, () => {
+        const d = createNodeSqliteDriver();
+        const other = defineTable({ f: v.optional(v.file()) });
+        const open = (tables: any) => {
+          const e = createEngine({ schema: defineSchema({ tables }), driver: d, storage: { shard: () => SHARD } });
+          e.migrate();
+          return e;
+        };
+        const first = open({ docs: defineTable({ x: shape }), other });
+        addFiles(d, 2);
+        write(first, (ctx) => ctx.db.insert("docs", { x: value }));
+        write(first, (ctx) => ctx.db.insert("other", {}));
+        // An import turns the tables it is told about classic.
+        if (classic) first.importer.begin({ tables: ["docs"] });
+        const sql = String(d.exec(`SELECT sql FROM sqlite_master WHERE name = 'docs'`).rows[0]!.sql);
+        expect(/"_id" TEXT NOT NULL UNIQUE/.test(sql)).toBe(classic);
+        const want = refcounts(d);
+        expect(want[file(1)]).toBeGreaterThan(0);
+        const e = open({ other });
+        e.importer.begin({ tables: ["other"] });
+        e.importer.documents("other", e.importer.page("other", 0, 10).docs as never);
+        expect(e.importer.finish().refcounts).toBe(1);
+        expect(refcounts(d)).toEqual(want);
+      });
+    }
+  }
+
   test("counts too low, too high and right come out right, and a file that lost its last reference starts its grace period", () => {
     const d = setup();
     const want = refcounts(d);

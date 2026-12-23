@@ -33,16 +33,21 @@ import {
   type WireError,
   type FanOutResult,
   type ShardsApi,
+  ownIdentity,
+  actionTokens,
+  type ActionTokens,
 } from "@freecorps/ember-server";
 import { validate, withDefaults } from "@freecorps/ember-values";
 import { authAdminHost, type AuthAdminRun } from "./auth-admin.ts";
 import { appEnv, indexEnv, isValidShardName, type EmberConfig, type EmberEnv } from "./config.ts";
 import type { Identity } from "./engine-types.ts";
 import { actionImages, actionStorage, type FileRpc, type ImagesBindingLike } from "./files.ts";
-import { recordCall, recordExecution } from "./metrics.ts";
+import { recordCall, recordExecution, recordTokenEvent } from "./metrics.ts";
 import { reportFunctionError } from "./on-error.ts";
 import type { aiSearch, ExternalIndexRpc, SearchDeps, vectorSearch } from "./ai-indexes.ts";
 import type { JobInput, MutationOutcome } from "./shard.ts";
+import { singletonScopesReady } from "./singletons.ts";
+import { tokenKeysOf } from "./tokens.ts";
 import { stringify } from "./wire.ts";
 import { dirLayoutOf, type LegacyDirectoryPage } from "./directory.ts";
 import type { RpcBudget } from "./directory-merge.ts";
@@ -133,6 +138,16 @@ export function ephemeralJobs(config: EmberConfig): ReadonlySet<string> {
   return r.ephemeral;
 }
 
+/**
+ * `actionRun` once this isolate can tell which action is running: under `nodejs_als` alone, AsyncLocalStorage comes with a
+ * dynamic import, and metrics may be off, so no entry point waited for it.
+ */
+export async function runHandler<R>(run: Parameters<typeof actionRun<R>>[0]): Promise<R> {
+  const ready = singletonScopesReady();
+  if (ready) await ready;
+  return actionRun(run);
+}
+
 const fail = (code: string, message: string): MutationOutcome => ({ ok: false, error: { code, message } });
 const failWith = (error: WireError): MutationOutcome => ({ ok: false, error });
 
@@ -170,6 +185,8 @@ export interface RunActionOptions {
   prepared?: boolean;
   /** The id of the job that runs it (the same on each of the job's runs): `ctx.authAdmin`'s writes derive theirs from it. */
   job?: string;
+  /** An HTTP action called it, itself or through others: it has no shard of its own to mint a token for. */
+  http?: boolean;
 }
 
 /**
@@ -224,6 +241,11 @@ export class ActionRunner {
   ) {
     this.budget = o.budget ?? invocationBudget();
     this.shardApi = (shard) => (shard === o.local ? rawApi(shard) : counted(rawApi(shard), this.budget));
+  }
+
+  /** Whether more than half of this invocation's RPC budget is left. */
+  get halfLeft(): boolean {
+    return this.budget.spent < this.budget.cap / 2;
   }
 
   /** `api`'s calls counted against this invocation's RPC budget (the queue consumer's claim and settle). */
@@ -296,8 +318,8 @@ export class ActionRunner {
     try {
       const system = !!opts.system && identity === null;
       checkShard(fn, f.shard, shard, args, system ? { identity: null, system: true } : { identity });
-      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }));
-      const value = await actionRun((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
+      const ctx = this.ctx(shard, identity, scope, system, opts.run ?? (opts.job === undefined ? undefined : { job: opts.job, writes: new Map() }), opts.http);
+      const value = await runHandler((own) => f.handler({ ...own(ctx), fail: failApi(f) }, args));
       if (f.returns) {
         const r = this.validate(fn, f.returns, value, "return value");
         if (r) return r;
@@ -363,8 +385,8 @@ export class ActionRunner {
     try {
       shard = typeof route.shard === "function" ? route.shard(request) : (route.shard ?? "global:main");
       if (!isValidShardName(shard)) throw new ActionCallError("bad_shard", `Invalid shard ${JSON.stringify(shard)} for ${label}`);
-      const ctx = this.ctx(shard, identity, scope);
-      const res = await actionRun((own) => route.handler.handler(own(ctx), request));
+      const ctx = this.ctx(shard, identity, scope, false, undefined, true);
+      const res = await runHandler((own) => route.handler.handler(own(ctx), request));
       if (!(res instanceof Response)) throw new Error(`${label} did not return a Response`);
       status = res.status;
       return res;
@@ -391,28 +413,37 @@ export class ActionRunner {
     }
   }
 
-  /** `system`: a system run's ctx (no identity): its shard calls check no `fromAuth` claim. */
-  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun): ActionCtx {
+  /**
+   * `system`: a system run's ctx (no identity): its shard calls check no `fromAuth` claim. `http`: an HTTP action's, or
+   * that of an action it runs. No `ctx.tokens.mint`: the shard is only the calls' target, `global:main` by default, where
+   * no token should lead.
+   */
+  ctx(shard: string, identity: Identity | null, scope: Scope = lookup(this.config).scopes.root, system = false, run?: AuthAdminRun, http = false): ActionCtx {
     system &&= identity === null;
     const handle = this.handle(shard, identity, scope, system);
     const storage = actionStorage(this.env, shard, () => this.shardApi(shard));
+    let seen: Identity | undefined;
+    /** What the action gets: its own copy (its calls go on with `identity`), the same object for the whole run. */
+    const me = () => identity && (seen ??= ownIdentity(identity));
     const images = actionImages(this.config.files?.images ?? (this.env.EMBER_IMAGES as ImagesBindingLike | undefined), storage);
     return {
       ...handle,
       storage,
+      tokens: this.tokens(scope, http ? null : shard),
       images,
       browser: lazyBrowser(this.env as Record<string, unknown>),
       auth: {
-        getUserIdentity: async () => identity,
+        getUserIdentity: async () => me(),
         require: async () => {
-          if (!identity) throw new ActionCallError("Unauthenticated", "Not signed in");
-          return identity;
+          const who = me();
+          if (!who) throw new ActionCallError("Unauthenticated", "Not signed in");
+          return who;
         },
       },
       runAction: async (ref: unknown, args?: unknown, o?: { /** `runActionAs`, from a component. */ runKey?: string }) => {
         const { name } = this.resolve(scope, ref, "action");
         const of = scope.path.length && o?.runKey !== undefined ? { job: JSON.stringify([...scope.path, o.runKey]), writes: new Map() } : run;
-        const out = await this.run(name, args ?? {}, shard, identity, { internal: true, ...(system ? { system } : {}), ...(of ? { run: of } : {}) });
+        const out = await this.run(name, args ?? {}, shard, identity, { internal: true, ...(system ? { system } : {}), ...(of ? { run: of } : {}), ...(http ? { http } : {}) });
         if (!out.ok) throw callError(out.error);
         return out.value;
       },
@@ -440,6 +471,18 @@ export class ActionRunner {
       },
       ...(scope.path.length ? { component: { name: scope.key, config: scope.config } } : {}),
     } as unknown as ActionCtx;
+  }
+
+  /** `ctx.tokens` (#248): reads only this Worker's env, and makes no request. */
+  private tokens(scope: Scope, shard: string | null): ActionTokens {
+    return actionTokens({
+      keys: () => tokenKeysOf(this.env as Record<string, unknown>),
+      component: scope.path.join("/"),
+      shard,
+      isShard: isValidShardName,
+      now: Date.now,
+      onRefused: (why) => recordTokenEvent(this.env, why),
+    });
   }
 
   /**

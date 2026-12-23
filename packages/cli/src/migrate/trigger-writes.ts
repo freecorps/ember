@@ -11,6 +11,7 @@
 // There no type says that something is no `ctx`, and a name that may be one of several is all of them (`either`): each use is
 // one of those listed, or the first that is not is the answer.
 
+import { isBuiltin } from "node:module";
 import ts from "typescript";
 import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS, type BuilderKind } from "./apis.ts";
@@ -470,7 +471,7 @@ function follow(a: Analysis, watch: Watch): void {
         if (d) extended!.add(d);
         ts.forEachChild(n, visit);
       };
-      for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+      a.eachFile(visit);
     }
     return extended.has(c);
   };
@@ -643,8 +644,9 @@ function follow(a: Analysis, watch: Watch): void {
     seen.set(key, result);
     return result;
   };
+  const nameAt = (at: ts.Node) => `\`${a.nameOf(at)}\` (${a.where(at)})`;
   const start = (fn: FnNode, at: ts.Node, fires: boolean, keeps = none, i = 0, given = (ctx: Held): Held => ctx, puts: Added | undefined = watch.of && keeps.size ? added() : undefined, which?: readonly boolean[], by?: string): Held | undefined => {
-    name = by ?? `\`${a.nameOf(at)}\` (${a.where(at)})`;
+    name = by ?? nameAt(at);
     seen = new Map();
     tries = 0;
     reading = fn;
@@ -740,6 +742,8 @@ function follow(a: Analysis, watch: Watch): void {
     const ctx = p && (ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : undefined);
     return !!ctx && lacks(ctx);
   };
+  /** What `component` read, under the name of the function that is defined. */
+  const read = new Set<ts.Node>();
   /** `migrations.define({ table: "books", migrateOne })`: a component runs it in a mutation of its own. */
   const component = (n: ts.CallExpression): void => {
     const find = (e: ts.Expression, i: number, path: readonly string[], o?: ts.ObjectLiteralExpression): void => {
@@ -754,7 +758,10 @@ function follow(a: Analysis, watch: Watch): void {
         return;
       }
       const fn = a.functionOf(x);
-      if (!fn || !componentRuns(a, n, i, path, (y) => a.builderKind(y))) return;
+      if (!componentRuns(a, n, i, path, (y) => a.builderKind(y))) return;
+      read.add(x);
+      // (A function that is not told may write.)
+      if (!fn) return void (a.mayBeOwn(x) && watch.lost?.(nameAt(n), none, true));
       followed.add(fn);
       start(fn, n, false);
       // (What it returns is patched into the row.)
@@ -764,10 +771,13 @@ function follow(a: Analysis, watch: Watch): void {
     };
     n.arguments.forEach((x, i) => void (ts.isSpreadElement(x) || find(x, i, [])));
   };
-  /** A package that may run a function in a mutation. (Convex's own, and convex-helpers, are known: `COMPONENT_CALLBACKS`, the builders.) */
+  /**
+   * A package that may run a function in a mutation. (Convex's own, and convex-helpers, are known: `COMPONENT_CALLBACKS`, the builders. Node
+   * has no `ctx` but one that it is given, and who gives it one is named for that: `bus.emit("lent", ctx)`.)
+   */
   const runsWhat = (e: ts.Expression): boolean => {
     const from = moduleOf(e);
-    return from !== undefined && !/^(convex|convex-helpers)(\/|$)/.test(from);
+    return from !== undefined && !/^(convex|convex-helpers)(\/|$)/.test(from) && !isBuiltin(from);
   };
   /** Any package may run what it is given in a mutation of its own: `new Pool(components.pool, { onComplete: async (ctx, job) => … })`. */
   const handed = (n: ts.CallExpression | ts.NewExpression): void => {
@@ -785,7 +795,7 @@ function follow(a: Analysis, watch: Watch): void {
       const ps = paramsOf(fn).filter((p) => mayBeCtx(p));
       if (ps.length) start(fn, at, false, none, 0, (ctx) => ctx, undefined, paramsOf(fn).map((p) => ps.includes(p)), by);
     };
-    if (depth > 8) return;
+    if (depth > 8 || read.has(x)) return;
     if (ts.isObjectLiteralExpression(x)) {
       for (const p of x.properties) {
         if (ts.isMethodDeclaration(p)) run(p);
@@ -806,7 +816,7 @@ function follow(a: Analysis, watch: Watch): void {
           while ((ts.isPropertyAccessExpression(left.parent) || ts.isElementAccessExpression(left.parent)) && left.parent.expression === left) left = outerOf(left.parent);
           if (ts.isBinaryExpression(left.parent) && left.parent.left === left && ASSIGNS.has(left.parent.operatorToken.kind)) to(left.parent.right);
         }
-      } else if (!fn && packaged.mayTake(x)) watch.lost?.(by, none, true);
+      } else if (!fn && packaged.mayTake(x)) watch.lost?.(`${by} (\`${norm(x, 40)}\` may have one, by its type: write it in place, or give it a type of plain data)`, none, true);
     }
   };
   /** Whether what a package gives a parameter may be a `ctx`, or have one, by its type. */
@@ -816,12 +826,13 @@ function follow(a: Analysis, watch: Watch): void {
     const isCtx = (u: ts.Type): boolean => (u.isUnionOrIntersection() ? u.types.some(isCtx) : ["db", "runMutation", "ctx"].some((k) => !!a.checker.getPropertyOfType(u, k)));
     return isCtx(t);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName)) visit(sf);
+  a.eachFile(visit);
   if (watch.of) {
-    for (const r of a.triggerRegistrations) if (r.fn) start(r.fn, r.call, true, own);
-    for (const f of watch.of.states.flushes) start(f.fn, f.fn, true, f.fires ? own : none, f.at);
+    const { of } = watch;
+    a.each(a.triggerRegistrations, (r) => r.call, (r) => void (r.fn && start(r.fn, r.call, true, own)));
+    a.each(of.states.flushes, (f) => f.fn, (f) => start(f.fn, f.fn, true, f.fires ? own : none, f.at));
     // (One in a file that is not converted, or that no function is defined by.)
-    for (const n of watch.of.made) if (!begun.has(n)) watch.of.use(n);
+    for (const n of of.made) if (!begun.has(n)) of.use(n);
   }
   if (watch.other)
     for (const u of otherUses(a)) {
@@ -835,8 +846,8 @@ function follow(a: Analysis, watch: Watch): void {
   if (watch.from.has("host") && !watch.of) {
     const { states, flushes } = appStates(a);
     const every = new Set(states.map((s) => s.key));
-    for (const r of a.triggerRegistrations) if (r.fn) start(r.fn, r.call, true, every);
-    for (const f of flushes) start(f.fn, f.fn, true, every, f.at);
+    a.each(a.triggerRegistrations, (r) => r.call, (r) => void (r.fn && start(r.fn, r.call, true, every)));
+    a.each(flushes, (f) => f.fn, (f) => start(f.fn, f.fn, true, every, f.at));
   }
   a.followed = before;
 }

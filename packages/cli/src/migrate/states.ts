@@ -23,6 +23,7 @@
 import ts from "typescript";
 import { isAsync, isFnNode, keyOf, norm, paramsOf, skipOuter, usesArguments, type Analysis, type FnNode } from "./analyze.ts";
 import { CUSTOM_BUILDERS } from "./apis.ts";
+import { Packaged } from "./packaged.ts";
 import { readsOutside, strayUse } from "./trigger-writes.ts";
 import { constantOf, freshName, isAssigned, isTopLevel, madeWith, onlyDecl, outer, readFn, triggerFns, triggerReads, usesOf, writtenBy } from "./builders.ts";
 
@@ -63,6 +64,7 @@ const WHY = {
   check: (what: string) => `in \`onSuccess\`, \`${what}\` is a check that cannot be kept in the flush of one value: it must come after that flush, ask only about that value (a comparison with a literal, or a function that returns one), not hold for a value that nothing used, and \`throw new Error("…")\``,
   reads: (what: string, field: string) => `\`${what}\` reads ${field} of its \`ctx\`, which Convex does not give it and a builder may: a flush has the \`ctx\` of every mutation`,
   use: (what: string, where: string) => `\`${what}\` (${where}) uses a \`ctx\` that has it in a way that is neither a read that can be rewritten, nor another member's name, nor an argument of functions that are followed`,
+  packaged: (what: string, where: string) => `\`${what}\` (${where}) gives a \`ctx\` that has it to a package that may run a function of the app with it, or give it back: write what the app gives that package in place, or give it a type of plain data (no \`any\`, no \`unknown\`, no callback)`,
   hidden: "not every function built with it can be seen",
   twice: (key: string) => `\`onSuccess\` flushes \`${key}\` more than once`,
   shape: "`input` does not return one object literal, with what it keeps in the literal given to `wrapDB`",
@@ -657,7 +659,7 @@ function readStates(a: Analysis, fn: FnNode, isEmpty: boolean): Result | undefin
   if (!ts.isCallExpression(wrapped) || !a.isWrapDB(wrapped)) return undefined;
   const given = skipOuter(wrapped.arguments[0]!);
   if (!ts.isObjectLiteralExpression(given)) return undefined;
-  const registry = a.triggersOf((skipOuter(wrapped.expression) as ts.PropertyAccessExpression).expression);
+  const registry = a.registryOf((skipOuter(wrapped.expression) as ts.PropertyAccessExpression).expression);
   const reads = new Set(registry ? triggerFns(a, registry).flatMap((f) => triggerReads(a, f)).filter((x) => x !== "ctx" && x !== "innerDb") : []);
   if (!reads.size) return undefined;
 
@@ -764,7 +766,7 @@ export function statesOf(a: Analysis, fn: FnNode, isEmpty: boolean): Result | un
     }
     const made = out === all ? madeWith(a, fn) : undefined;
     const stray = made && strayUse(a, fn, all, reads, made);
-    if (stray) out = { why: WHY.use(norm(stray, 60), a.where(stray)) };
+    if (stray) out = { why: (Packaged.isCall(a, stray) ? WHY.packaged : WHY.use)(norm(stray, 60), a.where(stray)) };
     else if (out === all && !made) out = { why: WHY.hidden };
     k.by.set(fn, out);
   }
@@ -822,7 +824,7 @@ function addedKeys(a: Analysis): ReadonlyMap<FnNode, ReadonlySet<string>> {
     if (ts.isCallExpression(n) && CUSTOM_BUILDERS.has(a.importOf(n.expression)?.name ?? "")) from(n.arguments[1]);
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+  a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   return all;
 }
 
@@ -913,7 +915,7 @@ function readsOf(a: Analysis, key: string, gone: ReadonlySet<ts.Node>, input: Fn
     else if (ts.isParameter(n) && n.type && a.inProject(n) && n !== paramsOf(input)[0] && ts.isIdentifier(n.name) && a.ctxPath(n.name) && checker.getTypeAtLocation(n).getProperty(key)) out.params.push(n);
     ts.forEachChild(n, visit);
   };
-  for (const sf of a.program.getSourceFiles()) if (isWritten(sf)) visit(sf);
+  a.eachFile(visit, isWritten);
   return why ? { why } : out;
 }
 
@@ -940,7 +942,7 @@ export function keepsData(a: Analysis, key: string): boolean {
       }
       ts.forEachChild(n, visit);
     };
-    for (const sf of a.program.getSourceFiles()) if (a.files.has(sf.fileName) && !sf.isDeclarationFile) visit(sf);
+    a.eachFile(visit, (sf) => a.files.has(sf.fileName) && !sf.isDeclarationFile);
   }
   return all.get(key) ?? false;
 }

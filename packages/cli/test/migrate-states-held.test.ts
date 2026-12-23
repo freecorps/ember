@@ -4,7 +4,17 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { app, HEAD, root } from "./migrate-app.ts";
-import { ADD, BOXES, boxes, check, convertsHere, INDEX, input, K, lend, MAYBE, PRE, TRIGGER, used, type Files } from "./migrate-states-app.ts";
+import { ADD, BOXES, boxes, check, convertsHere, INDEX, input, K, lend, LOOSE, MAYBE, MIXED, PRE, reasons, TRIGGER, used, type Files } from "./migrate-states-app.ts";
+
+const HINTS = `${boxes("hit, onAny, type HookOptions")}import { hitDeep, Meter, onDeep, type DeepOptions, type MeterOptions } from "loose";\n`;
+const metered = (pre: string) => used(`meter.take(ctx, "a");`, pre);
+/** Options of a package that takes a `ctx`: as they refuse, and as the item says to write them. */
+const UNSAID: ReadonlyArray<readonly [name: string, refuses: string, converts: string]> = [
+  ["a callback that gets data", `const of = (): { rate?: number; onOver?: MeterOptions["onOver"] } => ({ rate: 1 });\nconst meter = new Meter({}, of());`, "const meter = new Meter({}, { rate: 1, onOver: (name) => { void name; } });"],
+  ["a record of `any`", "const of = (): Record<string, any> => ({ a: 1 });\nconst meter = new Meter({}, { meta: of() });", "const of = (): Record<string, number> => ({ a: 1 });\nconst meter = new Meter({}, { meta: of() });"],
+  ["the package's own options", "const of = (): MeterOptions => ({ rate: 1 });\nconst meter = new Meter({}, of());", "const of = (): { rate: number } => ({ rate: 1 });\nconst meter = new Meter({}, of());"],
+  ["a member of type `unknown`", "const of = (): { rate: number; meta: { by: unknown } } => ({ rate: 1, meta: { by: 1 } });\nconst meter = new Meter({}, of());", "const of = (): { rate: number; meta: { by: number } } => ({ rate: 1, meta: { by: 1 } });\nconst meter = new Meter({}, of());"],
+];
 
 /** `true`: it converts. */
 const CASES: Record<string, Record<string, readonly [source: string, files?: Files, imports?: string, converts?: true | undefined]>> = {
@@ -145,6 +155,46 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       ] as Array<[string, string, true?]>
     ).map(([name, pre, same]) => [name, [used(`hit(ctx, "x");`, pre.replace("OF", `{ onHit: (c) => { c[K]?.add("p"); } }`)), BOXES, boxes("hit, onHit, type HookOptions"), same] as const]),
   ),
+  // What the language or another package gives back is still what the app gave it.
+  "options with a callback, through a call": Object.fromEntries(
+    (
+      [
+        ["a copy, in a constant", "const options = Object.assign({}, OF as HookOptions);\nonHit(options);"],
+        ["a copy, in a `let`", "let options = Object.assign({}, OF as HookOptions);\nonHit(options);"],
+        ["a copy of a parameter", "const wire = (o: HookOptions): void => { onHit(Object.assign({}, o)); };\nwire(OF);"],
+        ["a copy that a `let` of any object gets later", "let options: object;\noptions = Object.assign({}, OF as HookOptions);\nonAny(options);"],
+        ["frozen", "const o: HookOptions = OF;\nonHit(Object.freeze(o));"],
+        ["frozen, of a parameter", "const wire = (o: HookOptions): void => { onHit(Object.freeze(o)); };\nwire(OF);"],
+        ["a `Map` that is made with it", "const all = new Map<string, HookOptions>([[\"a\", OF]]);\nonHit(all.get(\"a\")!);"],
+        ["a `Map` that gets it", "const all = new Map<string, HookOptions>();\nall.set(\"a\", OF);\nonHit(all.get(\"a\")!);"],
+        ["the `Map` itself", "const all = new Map<string, HookOptions>();\nall.set(\"a\", OF);\nonAll(all);"],
+        ["the values of a record", "const all: Record<string, HookOptions> = { a: OF };\nonHit(Object.values(all)[0]!);"],
+        ["the values of a parameter", "const wire = (all: Record<string, HookOptions>): void => { onHit(Object.values(all)[0]!); };\nwire({ a: OF });"],
+        ["found in a list", "const all: HookOptions[] = [OF];\nonHit(all.find((o) => !o.name)!);"],
+        ["another package's, of both", "const o: HookOptions = OF;\nonHit(defaults(o, { name: \"a\" }));"],
+        ["another package's, of a parameter", "const wire = (o: HookOptions): void => { onHit(withDefaults(o, { name: \"a\" })); };\nwire(OF);"],
+        ["another package's, by a type of its own", "onHit(named(OF));"],
+        ["an object of another package", "const held = new Holder<HookOptions>(OF);\nonHit(held.value);"],
+        ["one with a member that a `ctx` has too", "let options: StoreOptions = OF;\nonStore(options);"],
+        ["the same, in a parameter", "const wire = (o: StoreOptions): void => { onStore(o); };\nwire(OF);"],
+        ["taken out of an object", "const { options } = { options: OF as HookOptions };\nonHit(options);"],
+        ["taken out of a parameter", "const wire = ({ options }: { options: HookOptions }): void => { onHit(options); };\nwire({ options: OF });"],
+        ["of another file", "onHit(options);", undefined, { "wiring.ts": "WIRED" }],
+        ["of another file, frozen", "onHit(Object.freeze(options));", undefined, { "wiring.ts": "WIRED" }],
+        ["of a file that is not converted", "onHit(options);", undefined, { "../shared/wiring.ts": "WIRED" }],
+        ["a copy that has none", "onHit(Object.assign({}, { name: \"a\" }));", true],
+        ["a parameter that has none, frozen", "const wire = (o: { name: string }): void => { onHit(Object.freeze(o)); };\nwire({ name: \"a\" });", true],
+        ["a `Map` that has none", "const all = new Map<string, { name: string }>([[\"a\", { name: \"a\" }]]);\nonHit(all.get(\"a\")!);", true],
+        ["another package's that has none", "onHit(defaults({ name: \"a\" }, { by: 1 }));", true],
+      ] as Array<[string, string, true?, Files?]>
+    ).map(([name, pre, same, more = {}]) => {
+      const of = `{ onHit: (c) => { c[K]?.add("p"); } }`;
+      const wired = `import type { HookOptions } from "boxes";\n${K}\nexport const options: HookOptions = ${of};\n`;
+      const files = Object.fromEntries(Object.keys(more).map((f) => [f, wired]));
+      const from = Object.keys(files).map((f) => `import { options } from "./${f}";\n`).join("").replace("./../", "../").replace('.ts"', '"');
+      return [name, [used(`hit(ctx, "x");`, pre.replace("OF", of)), { ...BOXES, ...MIXED, ...files }, `${boxes("hit, onAll, onAny, onHit, onStore, type HookOptions, type StoreOptions")}import { defaults, Holder, named, withDefaults } from "mixed";\n${from}`, same] as const];
+    }),
+  ),
   "a callback of the package": Object.fromEntries(
     (
       [
@@ -181,6 +231,24 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       [used(`tree.leak(ctx, { a: 1 } as any);`.replace("leak", same ? "insert" : "leak"), `const bodyOf = (doc: any) => doc.body?.length ?? 0;\nconst put = (c: any): void => { c[K]?.add("p"); };\nconst TOOLS = new Map([["put", put]]);\nlet last: any;\nconst all: any[] = [];\nconst store: any = { inner: {} };\nconst lists: any[] = [store];\nconst RANK: Record<string, number> = { a: 1, b: 2 };\nconst ORDER = [\"x\", \"y\"] as const;\nconst OWN = { put };\nconst stores = new Map([["a", store]]);\nconst tree = new Tree({}, { sortKey: ${fn} });`).replace("{ a: 1 } as any", same ? `{ body: "x", kind: "b", _creationTime: 1 }` : `"x"`), BOXES, boxes("Tree"), same],
     ]),
   ),
+  "a function of the app in options whose type does not say": Object.fromEntries(
+    (
+      [
+        ["a record of `any`", "const wire = (o: Record<string, any>): void => { onAny(o); };\nwire(OF);"],
+        ["a record of `unknown`", "const wire = (o: Record<string, unknown>): void => { onAny(o); };\nwire(OF);"],
+        ["a member of type `any`", "const wire = (o: { name?: string; onHit: any }): void => { onAny(o); };\nwire(OF);"],
+        ["a member of type `unknown`", "const wire = (o: { onHit: unknown }): void => { onAny(o); };\nwire(OF);"],
+        ["five levels down", "const wire = (o: DeepOptions): void => { onDeep(o); };\nwire({ a: { b: { c: { d: { e: OF } } } } });", "hitDeep"],
+        ["all of them optional", "const wire = (o: Partial<HookOptions>): void => { onAny(o); };\nwire(OF);"],
+        ["a callback that says it gets a text", "const wire = (o: { onHit: (by: string) => void }): void => { onAny(o); };\nwire(OF);"],
+      ] as Array<[string, string, string?]>
+    ).map(([name, pre, by = "hit"]) => [name, [used(`${by}(ctx, "x");`, pre.replace("OF", `{ onHit: (c: any) => { c[K]?.add("p"); } }`)), { ...BOXES, ...LOOSE }, HINTS]]),
+  ),
+  // (Nothing there takes the `ctx`, but the types say no more of it than of those above.)
+  "options of plain data, by a type that does not say so": Object.fromEntries(UNSAID.map(([name, of]) => [name, [metered(of), { ...BOXES, ...LOOSE }, HINTS]])),
+  "the same, by a type that says it, or in place": Object.fromEntries(
+    [...UNSAID.map(([name, , of]) => [name, of] as const), ["options in a constant", "const o: MeterOptions = { rate: 1 };\nconst meter = new Meter({}, o);"] as const].map(([name, of]) => [name, [metered(of), { ...BOXES, ...LOOSE }, HINTS, true]]),
+  ),
   "something made from it": {
     "a getter of it": [used("put(box.mine);".replace("box", "{ c: ctx, get mine() { return (this as any).c; } }"), `const put = (c: any): void => { c[K]?.add("x"); };`)],
     "a getter, in a constant": [used("const o = { c: ctx, get mine(): any { return this.c; } }; put(o.mine);", `const put = (c: any): void => { c[K]?.add("x"); };`)],
@@ -199,6 +267,14 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
 };
 describe.each(Object.entries(CASES))("%s", (_, cases) => {
   it.each(Object.entries(cases))("%s", async (name, [source, files, imports, same]) => void expect(await convertsHere(source, files, imports), name).toBe(same ?? false), 60_000);
+});
+
+describe("options that may have a function of the app, by their type", () => {
+  it.each(UNSAID)("%s: the item says what converts it", async (name, refuses) => {
+    const a = await app(`held-unsaid-${name.replace(/\W+/g, "-")}`, `${HEAD}${HINTS}${PRE}${metered(refuses)}`, { ...BOXES, ...LOOSE }, true);
+    expect(reasons(a)).toContain('`meter.take(ctx, "a")` (b.ts:');
+    expect(reasons(a)).toContain("write what the app gives that package in place, or give it a type of plain data (no `any`, no `unknown`, no callback)");
+  }, 60_000);
 });
 
 /** A builder over it. */

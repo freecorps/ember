@@ -1,11 +1,13 @@
 // `ember import` admin endpoints (admin-api.ts, contracts.md "Importing from Convex") in workerd: batches with foreign
 // ids, the validation report, search after the import, files with their original storage ids (bytes in
 // the local R2), the verify hash, and what live subscribers see.
-import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { DocSetHash, fileKey, makeConvexId, seededRandom, storageDigestDoc } from "@freecorps/ember-server";
+import { defineSchema, defineTable, DocSetHash, fileKey, makeConvexId, makeId, seededRandom, storageDigestDoc, v } from "@freecorps/ember-server";
 import { decodeJson, encodeJson } from "@freecorps/ember-values";
-import { api, connect, hello, shardStub } from "./helpers.ts";
+import { setEmberConfig } from "../src/config.ts";
+import { api, connect, hello, shardStub, sleep } from "./helpers.ts";
+import { config } from "./worker.ts";
 
 const rnd = seededRandom(11);
 const MESSAGES = 10001;
@@ -93,6 +95,54 @@ describe("import endpoints", () => {
     // The table was compact format 3: turned classic (its by_creation_time keys computed in batches), rows kept.
     const list = await api("query", { fn: "messages:list", args: { channel: "c" }, shard });
     expect(list.body.value.map((m: { body: string }) => m.body)).toEqual(["before"]);
+  });
+
+  it("files: one that only a table out of the schema names outlives an import and the GC, and is there when the table comes back (#533)", async () => {
+    const shard = "global:import-kept";
+    const other = defineTable({ f: v.optional(v.file()) });
+    const both = defineSchema({ tables: { docs: defineTable({ file: v.file() }), other } });
+    const deploy = async (schema: unknown, running = true) => {
+      const { crons: _c, triggers: _t, ...base } = config;
+      setEmberConfig({ ...base, schema, functions: {} } as never);
+      if (running) await evictDurableObject(shardStub(shard));
+    };
+    const files = () => runInDurableObject(shardStub(shard), (_i, st) => st.storage.sql.exec("SELECT id, refcount, state FROM _files ORDER BY id").toArray());
+    const put = async (text: string) => {
+      const data = new TextEncoder().encode(text);
+      const sha256 = hex(await crypto.subtle.digest("SHA-256", data));
+      await admin(`blob?shard=${shard}&sha256=${sha256}`, { method: "PUT", body: data, headers: { "content-length": String(data.length) } });
+      return { id: makeConvexId(STORAGE, rnd), sha256, size: data.length, contentType: null, createdAt: 1 };
+    };
+    try {
+      await deploy(both, false);
+      const [kept, dropped] = [await put("kept"), await put("dropped")];
+      expect((await post("begin", { shard, tables: ["docs", "other"] })).body.ok).toBe(true);
+      await post("files", { shard, rows: [kept, dropped] });
+      const [doc, row] = [{ _id: makeId("docs", 1, rnd), _creationTime: 1, file: kept.id }, { _id: makeId("other", 1, rnd), _creationTime: 1, f: dropped.id }];
+      expect((await post("batch", { shard, table: "docs", docs: [doc] })).body.value.written).toBe(1);
+      expect((await post("batch", { shard, table: "other", docs: [row] })).body.value.written).toBe(1);
+      expect((await post("finish", { shard })).body.value.refcounts).toBe(2);
+
+      // A deploy without `docs`, whose rows stay; then an import into `other`, which lets go of its own file.
+      await deploy(defineSchema({ tables: { other } }));
+      expect((await post("begin", { shard, tables: ["other"] })).body.ok).toBe(true);
+      const { f: _f, ...bare } = row;
+      expect((await post("batch", { shard, table: "other", docs: [bare] })).body.value.written).toBe(1);
+      expect((await post("finish", { shard })).body.ok).toBe(true);
+      await sleep(1_100); // past `gcGraceMs`
+      // The GC took the file that nothing names, and only it.
+      await expect.poll(async () => (await runDurableObjectAlarm(shardStub(shard)), env.EMBER_FILES.head(fileKey(shard, dropped.sha256))), { timeout: 10_000, interval: 200 }).toBeNull();
+      expect(await (await env.EMBER_FILES.get(fileKey(shard, kept.sha256)))?.text()).toBe("kept");
+      expect(await files()).toEqual([{ id: kept.id, refcount: 1, state: "ready" }]);
+
+      await deploy(both);
+      const want = new DocSetHash();
+      want.add(doc);
+      expect(((await (await admin(`hash?shard=${shard}&table=docs`)).json()) as any).value).toMatchObject({ count: 1, sum: want.sum });
+      expect(await files()).toEqual([{ id: kept.id, refcount: 1, state: "ready" }]);
+    } finally {
+      setEmberConfig(config);
+    }
   });
 
   it("files: bytes at the content-addressed key, rows with the original storage id, refcounts recounted", async () => {

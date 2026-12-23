@@ -17,13 +17,16 @@
 //                           runAction job replays and advances, like a single action step)
 //   done / failed         → status, result, and the onComplete handle in the same transaction (and, with
 //                           `retentionMs`, a lib:expire job that deletes it later).
+// lib:jobFailed: one of these jobs used up its scheduler attempts (errors, or kills by a limit). A step's job is a failed
+// attempt of its step; a drive's ends the workflow as failed, and onComplete then runs in a job of its own
+// (lib:onComplete), so that one that always kills the shard fails alone.
 // Every scheduled job carries the step index it is for, so duplicate or stale jobs (action jobs are delivered at
 // least once) are no-ops. A drive run that continues inline writes `driving` (its job's index) in the same patch as
 // the step count; a retry of that job after a crash mid-loop resumes from the step count instead of stalling. A
 // runAction job continuing after step i runs as the drive job of index i + 1 would (`driving` = i + 1), and its
 // retry resumes the same way.
 
-import { componentBuilders, defineComponent, defineSchema, defineTable, EmberError, paginationOptsValidator, runActionAs, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type GenericId, type WithoutSystemFields } from "@freecorps/ember-server";
+import { componentBuilders, defineComponent, defineSchema, defineTable, EmberError, jobFailedArgs, paginationOptsValidator, runActionAs, unsafeRef, v, type ComponentCtx, type DataModelFromSchema, type GenericId, type WithoutSystemFields } from "@freecorps/ember-server";
 import type { JournalEntry, Outcome, RetryPolicy, StepRequest } from "./replay.ts";
 
 const status = v.union(v.literal("running"), v.literal("completed"), v.literal("failed"), v.literal("canceled"));
@@ -40,7 +43,7 @@ const schema = defineSchema({
       stepCount: v.number(),
       result: v.optional(v.any()),
       error: v.optional(v.string()),
-      /** Job of the pending action/sleep/timeout (cancelled by `cancel`). */
+      /** Job of the pending action/sleep/timeout (cancelled by `cancel`), or the `lib:runAction` that drives on inline (`driving`). */
       pendingJob: v.optional(v.string()),
       onComplete: v.optional(v.string()),
       context: v.optional(v.any()),
@@ -192,8 +195,8 @@ const backoff = (r: RetryPolicy | undefined, attempts: number) => (r?.initialBac
 
 const drive = (ctx: Ctx, id: WId, index: number) => ctx.scheduler.runAfter(0, "lib:drive", { id, index });
 
-/** Finishes a workflow (status, result, onComplete in this transaction). */
-function finish(ctx: Ctx, w: any, end: { status: "completed" | "failed" | "canceled"; result?: unknown; error?: string }) {
+/** Finishes a workflow: status, result, and onComplete in this transaction or, with `later`, in a job of its own. */
+function finish(ctx: Ctx, w: any, end: { status: "completed" | "failed" | "canceled"; result?: unknown; error?: string }, later = false) {
   const patch: Record<string, unknown> = { status: end.status, finishedAt: ctx.now, pendingJob: undefined };
   if (w.driving !== undefined) patch.driving = undefined;
   if (w.batchStart !== undefined) Object.assign(patch, { batchStart: undefined, batchPending: undefined });
@@ -202,16 +205,22 @@ function finish(ctx: Ctx, w: any, end: { status: "completed" | "failed" | "cance
   ctx.db.patch(w._id, patch);
   if (w.onComplete) {
     const outcome = end.status === "completed" ? { kind: "success", result: end.result ?? null } : end.status === "failed" ? { kind: "failed", error: end.error ?? "" } : { kind: "canceled" };
-    // A failing callback is undone (savepoint) and logged; the workflow still finishes.
-    try {
-      ctx.runMutation(w.onComplete, { workflowId: w._id, outcome, context: w.context ?? null });
-    } catch (e) {
-      console.error(`workflows: onComplete of ${w._id} failed: ${message(e)}`);
-    }
+    const args = { workflowId: w._id, outcome, context: w.context ?? null };
+    if (later) ctx.scheduler.runAfter(0, "lib:onComplete", { fn: w.onComplete, args });
+    else completed(ctx, w.onComplete, args);
   }
   const config = ctx.component.config;
   const keep = end.status === "completed" ? config?.retentionMs : config?.failedRetentionMs;
   if (keep !== undefined && Number.isFinite(keep)) ctx.scheduler.runAfter(Math.max(0, keep), "lib:expire", { id: w._id });
+}
+
+/** Runs onComplete. A failing one is undone (savepoint) and logged; the workflow is finished all the same. */
+function completed(ctx: Ctx, fn: string, args: { workflowId: string; outcome: unknown; context: unknown }) {
+  try {
+    ctx.runMutation(unsafeRef<"mutation">(fn), args);
+  } catch (e) {
+    console.error(`workflows: onComplete of ${args.workflowId} failed: ${message(e)}`);
+  }
 }
 
 type StepResult = { ok: true; value: unknown } | { ok: false; error: string };
@@ -246,9 +255,10 @@ const entryOf = (s: StepRow): JournalEntry => ({ index: s.index, kind: s.kind, n
  * Records the steps of a batch (one step, or the parallel steps of a `steps` outcome) from index `index` and executes
  * them: one insert per step (already settled when it ran here) and one patch for the workflow. Returns the journal
  * entries when every step finished in this transaction and `inline` (the index of the drive job running inline) is
- * given: the caller replays on with them, and no `lib:drive` job is scheduled.
+ * given: the caller replays on with them, and no `lib:drive` job is scheduled. `runAction`: the job of the action step
+ * whose run it is (none: a drive job's).
  */
-function execute(ctx: Ctx, w: WRow, index: number, reqs: StepRequest[], inline: number | undefined): JournalEntry[] | null {
+function execute(ctx: Ctx, w: WRow, index: number, reqs: StepRequest[], inline: number | undefined, runAction: string | undefined): JournalEntry[] | null {
   const parallel = reqs.length > 1;
   const end = index + reqs.length;
   const entries: JournalEntry[] = [];
@@ -310,13 +320,13 @@ function execute(ctx: Ctx, w: WRow, index: number, reqs: StepRequest[], inline: 
   });
   const continues = running === 0 && inline !== undefined;
   const patch: Record<string, unknown> = { stepCount: end };
+  // The job that already drives inline keeps its name there; else it is the previous step's job, already run.
   if (single !== undefined) patch.pendingJob = single;
-  else if (w.pendingJob !== undefined) patch.pendingJob = undefined; // the previous step's job, already run
+  else if (!continues || w.driving !== inline) patch.pendingJob = continues ? runAction : undefined;
   if (parallel) Object.assign(patch, { batchStart: index, batchPending: running });
   else if (w.batchStart !== undefined) Object.assign(patch, { batchStart: undefined, batchPending: undefined });
-  if (continues) {
-    if (w.driving !== inline) patch.driving = inline;
-  } else if (w.driving !== undefined) patch.driving = undefined;
+  if (continues) patch.driving = inline;
+  else if (w.driving !== undefined) patch.driving = undefined;
   ctx.db.patch(w._id, patch);
   if (running > 0) return null;
   if (continues) return entries;
@@ -344,9 +354,9 @@ function deleteJournal(ctx: Ctx, wf: WId) {
 
 /**
  * Applies the driver's outcome for step `index` (= `w.stepCount`, fenced by the caller): finish, or record and
- * execute the requested step (see `execute` for `inline` and the returned entry).
+ * execute the requested step (see `execute` for `inline`, `runAction` and the returned entry).
  */
-function advanceTo(ctx: Ctx, w: WRow, index: number, o: Outcome, inline: number | undefined): JournalEntry[] | null {
+function advanceTo(ctx: Ctx, w: WRow, index: number, o: Outcome, inline: number | undefined, runAction?: string): JournalEntry[] | null {
   if (o.type === "done") return (finish(ctx, w, { status: "completed", result: o.result ?? null }), null);
   if (o.type === "failed") return (finish(ctx, w, { status: "failed", error: o.error }), null);
   // A replay() driver always asks for step `index` (= the journal length, fenced by the caller). Anything else
@@ -358,7 +368,7 @@ function advanceTo(ctx: Ctx, w: WRow, index: number, o: Outcome, inline: number 
     return null;
   }
   if (index + reqs.length > w.maxSteps) return (finish(ctx, w, { status: "failed", error: `workflow exceeded ${w.maxSteps} steps` }), null);
-  return execute(ctx, w, index, reqs, inline);
+  return execute(ctx, w, index, reqs, inline, runAction);
 }
 
 type Loaded = { status: string; driver: string; args: unknown; stepCount: number; journal: JournalEntry[]; driving?: number };
@@ -422,11 +432,46 @@ async function driveLoaded(ctx: ActCtx, id: WId, w: Loaded, index: number): Prom
  * What a runAction job needs, in one read: the action step to run (`step`; `final` when this attempt is the last one)
  * and the run (driver, args, journal) to replay once its result is final. `resume`: the step is settled and an inline
  * run continuing after it (`driving` = the end of its batch) did not finish (a retry of the job after a crash).
+ * `attempts`: those recorded so far (a shard that a deploy has not reached yet does not say). `again`: an earlier run of this very job failed or was lost.
  */
-type ActionStep = { step: { fn: string; args: unknown; name: string; final: boolean }; run: Loaded } | { resume: number; run: Loaded };
+type ActionStep = { step: { fn: string; args: unknown; name: string; final: boolean; attempts?: number; again: boolean }; run: Loaded } | { resume: number; run: Loaded };
+
+/** The job that pending step `s` waits for. */
+const jobOf = (w: WRow, s: { job?: string }) => (w.batchStart === undefined ? w.pendingJob : s.job);
+
+/** Records an action step's result and nothing after it. A call that fails is looked into (`recordAgain`). */
+async function recordAlone(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number | undefined): Promise<void> {
+  try {
+    await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), { id, index, result });
+  } catch {
+    await recordAgain(ctx, id, index, result, attempts);
+  }
+}
+
+/** `actionDone` failed for an attempt of a step that had `attempts` before it: what it left. The result is recorded alone if it did not commit. */
+async function recordAgain(ctx: ActCtx, id: WId, index: number, result: StepResult, attempts: number | undefined): Promise<void> {
+  const now = (await ctx.runQuery(unsafeRef<"query">("lib:actionStep"), { id, index })) as ActionStep | null;
+  if (!now) return; // it committed, only its answer was lost, and nothing is left for this job
+  if ("resume" in now) return driveLoaded(ctx, id, now.run, now.resume);
+  // The failure was counted: the next attempt has a job of its own. Counted twice, when the shard cannot tell, is better
+  // than a step that nothing settles.
+  if (attempts !== undefined && now.step.attempts !== undefined && now.step.attempts !== attempts) return;
+  await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), { id, index, result });
+}
 
 function loaded(w: WRow, journal: JournalEntry[]): Loaded {
   return { status: w.status, driver: w.driver, args: w.args, stepCount: w.stepCount, journal, ...(w.driving !== undefined ? { driving: w.driving } : {}) };
+}
+
+/** A failed attempt of an action step: true when its policy has attempts left, and the next one is scheduled. */
+function retried(ctx: Ctx, w: WRow, s: DataModelFromSchema<typeof schema>["steps"]["document"], error: string): boolean {
+  const attempts = s.attempts + 1;
+  if (attempts >= (s.retry?.maxAttempts ?? 1)) return false;
+  ctx.db.patch(s._id, { attempts, error });
+  const retry = ctx.scheduler.runAfter(backoff(s.retry, attempts), "lib:runAction", { id: w._id, index: s.index });
+  if (w.batchStart === undefined) ctx.db.patch(w._id, { pendingJob: retry });
+  else ctx.db.patch(s._id, { job: retry });
+  return true;
 }
 
 const outcomeValidator = v.any();
@@ -619,6 +664,10 @@ export const functions = {
      * a crash resumes from the step count). The step and the run come from one read (`actionStep`) before the
      * action: the journal does not change while the step is pending, except for parallel siblings settling, and a
      * replay that sees one of them still running is `waiting` (then the sibling that settles last drives on).
+     *
+     * What comes after the step (the handler, a mutation step, onComplete) may be what kills the shard, and it takes the
+     * result back with it. So once that transaction failed, or an earlier run of this job was lost, the result is
+     * recorded alone and `lib:drive` goes on: it is the drive that fails then, never the action's step.
      */
     runAction: internalAction({
       args: { id: v.id("workflows"), index: v.number() },
@@ -633,9 +682,8 @@ export const functions = {
         } catch (e) {
           r = { ok: false, error: message(e) };
         }
-        const done = { id, index, result: r };
-        // A failure with attempts left: actionDone schedules the retry.
-        if (!r.ok && !s.step.final) return void (await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), done));
+        // A failure with attempts left (actionDone schedules the retry), or a job that was lost before.
+        if ((!r.ok && !s.step.final) || s.step.again) return recordAlone(ctx, id, index, r, s.step.attempts);
         const w = s.run;
         // The entry keeps its batch (`batchEnd`): replay hands journaled steps back batch by batch.
         const withResult = (e: JournalEntry): JournalEntry => {
@@ -644,12 +692,18 @@ export const functions = {
         };
         const journal = w.journal.map((e) => (e.index === index ? withResult(e) : e));
         const outcome = await replayOnce(ctx, id, w, journal, w.stepCount);
-        const args: { id: WId; index: number; result: StepResult; outcome?: Outcome; inline?: number } = { ...done };
+        const args: { id: WId; index: number; result: StepResult; outcome?: Outcome; inline?: number } = { id, index, result: r };
         if (outcome) {
           args.outcome = outcome;
           if (1 < LOCAL_STEPS) args.inline = w.stepCount;
         }
-        const entries = (await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), args)) as JournalEntry[] | null;
+        let entries: JournalEntry[] | null;
+        try {
+          entries = (await ctx.runMutation(unsafeRef<"mutation">("lib:actionDone"), args)) as JournalEntry[] | null;
+        } catch (e) {
+          console.warn(`workflows: step ${index} of ${id}: ${message(e)}; recording its result alone`);
+          return recordAgain(ctx, id, index, r, s.step.attempts);
+        }
         if (!entries) return;
         journal.push(...entries);
         await driveInline(ctx, id, w, journal, w.stepCount + entries.length, w.stepCount, 2);
@@ -671,7 +725,11 @@ export const functions = {
           return w.driving === end && w.stepCount >= end ? { resume: end, run } : null;
         }
         if (s.kind !== "action" || !inBatch(w, index)) return null;
-        return { step: { fn: s.fn!, args: s.args, name: s.name, final: s.attempts + 1 >= (s.retry?.maxAttempts ?? 1) }, run };
+        const jobId = jobOf(w, s);
+        const job = jobId === undefined ? null : ctx.scheduler.get(jobId);
+        // The step's next attempt has a job of its own, not due yet: this one recorded a failure and was lost after it.
+        if (job && job.state.kind === "pending" && job.scheduledTime > ctx.now) return null;
+        return { step: { fn: s.fn!, args: s.args, name: s.name, final: s.attempts + 1 >= (s.retry?.maxAttempts ?? 1), attempts: s.attempts, again: job?.lastError !== undefined }, run };
       },
     }),
 
@@ -690,22 +748,48 @@ export const functions = {
         if (!s || s.status !== "pending") return null; // a duplicate delivery already recorded it
         const attempts = s.attempts + 1;
         const r = result as StepResult;
-        if (!r.ok && attempts < (s.retry?.maxAttempts ?? 1)) {
-          // Not final here (the action side thought it was only if another delivery raced it: its outcome is dropped).
-          ctx.db.patch(s._id, { attempts, error: r.error });
-          const retry = ctx.scheduler.runAfter(backoff(s.retry, attempts), "lib:runAction", { id, index });
-          if (w.batchStart === undefined) ctx.db.patch(w._id, { pendingJob: retry });
-          else ctx.db.patch(s._id, { job: retry });
-          return null;
-        }
+        // Not final here (the action side thought it was only if another delivery raced it: its outcome is dropped).
+        if (!r.ok && retried(ctx, w, s, r.error)) return null;
         // The outcome counts only if it was replayed for this batch with every other step of it settled (a sibling
         // that was still running then makes the replay `waiting`: no outcome).
         if (outcome === undefined || inline !== w.stepCount || !lastPending(w)) return (settle(ctx, w, s, r, { attempts }), null);
         // The outcome was replayed with this very result (`final` only grows with attempts, so the action side's
         // final attempt is final here too). The step row and the next ones are written in this transaction.
         ctx.db.patch(s._id, settled(ctx, r, { attempts }));
-        return advanceTo(ctx, w, w.stepCount, outcome as Outcome, inline);
+        return advanceTo(ctx, w, w.stepCount, outcome as Outcome, inline, jobOf(w, s));
       },
+    }),
+
+    /** One of this component's jobs failed for good (`defineComponent({ jobFailed })`). */
+    jobFailed: internalMutation({
+      args: jobFailedArgs,
+      handler: (ctx, { jobId, fn, args, error }) => {
+        // A notice too big for a row comes without the arguments.
+        if (!args) return console.error(`workflows: job ${jobId} (${fn}) failed: ${error}`);
+        if (fn === "lib:onComplete") return console.error(`workflows: onComplete of ${(args as { args: { workflowId: string } }).args.workflowId} failed: ${error}`);
+        if (fn !== "lib:drive" && fn !== "lib:runAction" && fn !== "lib:wake") return;
+        const { id, index } = args as { id: WId; index: number };
+        const w = ctx.db.get(id);
+        if (!w || w.status !== "running") return;
+        const s = fn === "lib:drive" || !inBatch(w, index) ? null : stepAt(ctx, id, index);
+        if (s?.status === "pending") {
+          // Another job has the step now: this one scheduled its next attempt before it was lost.
+          if (jobOf(w, s) !== jobId) return;
+          if (fn === "lib:wake" || !retried(ctx, w, s, error)) settle(ctx, w, s, { ok: false, error }, { attempts: s.attempts + 1 });
+          return;
+        }
+        // The drive that was to continue the workflow, or the action's job doing so after its step: nothing else will. A
+        // sibling of the batch, or a drive, may be the one that does: then this job's end changes nothing. A drive names
+        // the step count or `driving` until the workflow waits for a step's job or event (which clears `driving`), and
+        // from then on that one drives: a drive that names neither left nothing behind.
+        if (fn === "lib:drive" ? w.driving === index || w.stepCount === index : fn === "lib:runAction" && w.driving !== undefined && w.pendingJob === jobId) finish(ctx, w, { status: "failed", error }, true);
+      },
+    }),
+
+    /** The onComplete of a workflow that a failed job ended. */
+    onComplete: internalMutation({
+      args: { fn: v.string(), args: v.object({ workflowId: v.string(), outcome: v.any(), context: v.any() }) },
+      handler: (ctx, { fn, args }) => completed(ctx, fn, args),
     }),
 
     /** A sleep is over, or a waitForEvent timed out. */
@@ -771,6 +855,7 @@ export const workflows = defineComponent({
   schema,
   functions: { ...functions, dashboard: dashboardFunctions },
   config: v.optional(v.object({ maxSteps: v.optional(v.number()), retentionMs: v.optional(v.number()), failedRetentionMs: v.optional(v.number()) })),
+  jobFailed: "lib:jobFailed",
   // The workflows' screen in the Ember Dashboard (contracts.md "Declarative screens"): per shard, where each one runs.
   dashboard: {
     label: "Workflows",

@@ -1,6 +1,5 @@
-// `ember auth events skip <userId> --kind profile [--app-shard S]` (#217 c5c, docs/design/auth-sharding.md §5.2): the
-// request it sends, the session kind refused before any request (#235, D-89), the per-shard lines (per event, review A
-// m2) and the exit status.
+// `ember auth events skip <userId> --kind profile|session [--app-shard S]` (#217 c5c, docs/design/auth-sharding.md §5.2): the
+// request it sends, the per-shard lines (per event, review A m2; `--kind session`, #235) and the exit status.
 import { describe, expect, it } from "vitest";
 import { formatSkip, skipAuthEvents, skipExitCode, type SkipResult } from "../src/auth-events.ts";
 
@@ -27,11 +26,31 @@ describe("ember auth events skip", () => {
     ]);
   });
 
-  it("refuses --kind session (#235) and any other kind before sending anything", async () => {
+  it("refuses a kind that is neither profile nor session before sending anything", async () => {
     const w = worker({ body: {} });
-    await expect(skipAuthEvents(w.target, { userId: "u1", kind: "session" })).rejects.toThrow(/#235/);
-    await expect(skipAuthEvents(w.target, { userId: "u1", kind: "sessions" })).rejects.toThrow(/expected profile/);
+    await expect(skipAuthEvents(w.target, { userId: "u1", kind: "sessions" })).rejects.toThrow(/expected profile or session/);
     expect(w.seen).toEqual([]);
+  });
+
+  it("--kind session (#235) skips the event a user is stuck on, and says what the app is left with; a session's delete and a userGone need --force", async () => {
+    const shards: SkipResult[] = [{ shard: "user:u1", skipped: 4, event: "create" }];
+    const w = worker({ body: { ok: true, value: { userId: "u1", kind: "session", shards } } });
+    expect(await skipAuthEvents(w.target, { userId: "u1", kind: "session" })).toEqual(shards);
+    expect(w.seen[0]!.body).toEqual({ userId: "u1", kind: "session" });
+    const line = (r: Partial<SkipResult>) => formatSkip("u1", [{ shard: "user:u1", ...r }], "session");
+    expect(line(shards[0]!)).toBe("user:u1: skipped the create at sev 4: the app never saw it; the user's next events arrive as usual");
+    expect(line({ skipped: 5, event: "sessionsResync" })).toMatch(/^user:u1: skipped a sessionsResync at sev 5: the app keeps the session list it had/);
+    const ended: SkipResult = { shard: "user:u1", needsForce: true, event: "delete", sev: 4 };
+    expect(line(ended)).toMatch(/not skipped: the stuck event is the end of one of u1's sessions \(sev 4\).*showing that session as live.*--force/);
+    expect(skipExitCode([ended])).toBe(1);
+    expect(line({ skipped: 4, event: "delete" })).toMatch(/skipped the delete at sev 4\. WARNING: .*may still show it as live/);
+    const gone: SkipResult = { shard: "user:u1", needsForce: true, event: "userGone", sev: 6 };
+    expect(line(gone)).toMatch(/not skipped: the stuck event is u1's userGone \(sev 6\).*--force/);
+    expect(skipExitCode([gone])).toBe(1);
+    expect(line({ skipped: 6, event: "userGone" })).toMatch(/WARNING: the app on user:u1 still holds/);
+    expect(line({ notStuck: true })).toBe("user:u1: not stuck (nothing skipped)");
+    expect(line({ error: "down" })).toBe("user:u1: error: down");
+    expect(formatSkip("u1", [], "session")).toBe("no app shard was sent a session event of u1");
   });
 
   it("refuses an answer whose shards are not results (Mira on #395)", async () => {

@@ -115,6 +115,12 @@ are all of them:
 If the transaction rolls back, `insideEnded` forgets what the arm noted: the stored alarm, the noted functions, the Auth command
 tables and every cached time.
 
+**No alarm is set earlier than 1 ms from now** (`alarmTime`, #561). The alarm that is firing is never later than now, so no arm can name its time again, neither the
+turn's own nor one by a request while the turn is open. On Cloudflare an alarm set to the very time that was firing came 26 to 60 s late in 19 of 19 cases. In 8 of 8
+turns that began 1 ms or more after their time, where the platform moves the alarm to its own now, the next one came within 56 ms (R26). Why is read from workerd's source, not
+isolated: it moves a time in the past to now "to ensure uniqueness of alarm times (which is required for correctness)", and the present millisecond is not in the past. The
+rule holds for the shard, the catalog's root and buckets, `System` and Auth. The memo that saves a write (`lastArmed`) keeps the time that was asked for, so an overdue job costs one alarm write and not one with every commit.
+
 **A past alarm is left alone at boot.** The platform is firing it or holds its retry, and that turn arms from every table. The boot
 used to move it to the next due row's time, up to 30 days away, while a job was overdue. It does not write `now` either. On
 workerd, `setAlarm` restarts the platform's count of 6 retries and its backoff, and since the alarm's own boot sees the past time
@@ -602,24 +608,19 @@ now ends with one turn of the event loop, so its batches are committed first.
 Jobs can no longer cause it (11.2, point 1). A boot that finds no alarm looks for work at the first request (#522), and a job more than 5 s late
 is then marked at once. The boot still does not arm over a past alarm, which would restart the platform's retries. **Left open:** seven kills in a row by one of Ember's own tasks (maintenance, file GC, the outbox) drop the alarm, and that shard waits for a request.
 
-**An alarm set again to the moment that just fired comes up to 60 s late (R26, open).** A suspect that was charged is due again at T. The turn at T is a normal one
-(the turns alternate), leaves it due, and `armAlarm` passes its `run_at`, T, as it is. If the turn's clock still says T, the alarm is set to the time that is
-running. On Cloudflare the next turn then came 26 to 60 s later, in 19 of 19 cases, and in 0 of 8 when the turn began 1 ms or more after T. By reading: workerd moves a time
-in the past to now "to ensure uniqueness of alarm times (which is required for correctness)", and T is not in the past. Until that alarm comes, the
-shard's other scheduled work waits too, since the next arm finds the same T and writes nothing. Requests are served. No work was lost. The arm is older than this change; the
-alternating turns are what make it common, for a shard with a job that kills. A likely fix is an alarm turn that never arms at or before the time it was woken for.
+**An alarm set again to the moment that was firing came up to 60 s late (R26, fixed by #561).** A suspect that was charged is due again at T. The turn at T is a normal
+one (the turns alternate), leaves it due, and passed its `run_at`, T, to `setAlarm`. If the turn's clock still said T, that was the time that was running, and the next
+turn came 26 to 60 s later, in 19 of 19 cases. Until then the shard's other scheduled work waited too, since the next arm found the same T and wrote nothing. No work was lost.
+Now no alarm is set earlier than 1 ms from now (§2).
 
 ### 11.5 What the app sees
 
 - **The job:** state `failed`, `JobKilled: the shard stopped while this job was running (its CPU or memory limit, or a restart)`. The platform does not say which.
 - **`ctx.scheduler`:** the same `maxAttempts` and backoff as an error. `ctx.scheduler.get` shows it, and leased due rows are released.
 - **A cron:** each run is a job of its own. The failed one does not stop the next.
-- **Workpool:** hears at its next tick (5 minutes by default), and that tick runs `onComplete` in its own transaction. If `onComplete` is
-  what kills, the tick dies too.
-- **Workflows never hear:** if `lib:drive`, `lib:runAction` or `lib:wake` fails for good, by a kill or by an ordinary error, the workflow stays `running`.
-
-The last two are older than this change and are #549: a component names one internal mutation (`jobFailed`), which the transaction that
-fails a job schedules.
+- **A component** names one internal mutation (`jobFailed`, #549), which the transaction that fails one of its jobs schedules. The workpool
+  settles the item, and a workflow gets a failed step or ends as `failed`. `onComplete` then runs in a job of its own: if it is what
+  kills, only that job fails.
 
 ### 11.6 Cost
 
@@ -633,6 +634,8 @@ fails a job schedules.
 A backlog more than 5 s late pays the second line: at most 10 groups a turn, so about 20 rows and 0.2 s per 500 jobs. No change of `RUNTIME_SCHEMA`: an older runtime ignores the row.
 
 **What it cannot tell apart:** a request that kills the shard during the marker's `sync()` looks like the job, and so does another object of the same isolate, which every kill ends too. The rule on the first kill covers one such case per job.
+
+**The auth inboxes' subscribers** (profile sync's `users.sync`, session events; #235) run under markers of the same kind since then: `SubscriberKills` in `killed-jobs.ts`, auth-commands.md §9.3. A turn that finds either kind of marker runs neither jobs nor subscribers, so 11.2's bound of two failed turns in a row holds for both together.
 
 ### 11.7 Tests, and one run on Cloudflare
 
@@ -653,7 +656,7 @@ suspect in its own turn, a suspect that is gone, a lost action job, an action af
 - **What a boot reads from `getAlarm()`:** the overdue alarm in 127 of 127 boots of an alarm turn, never null. So the fault of a null at the boot (§2) was not seen on Cloudflare. It needs a null, as `ctx.abort()` gives in workerd.
 - **After an action that ended: 7 starts, not 8.** The next turn came 7 s after the killer was due, and a job that late is a sign by itself.
 - **`sync()` in an alarm:** p50 23 ms, p95 24, max 27 (100 turns). 10,262 rows written, by Cloudflare's count about a minute after the end (it lags).
-- **Found:** an alarm up to 60 s late (11.4).
+- **Found:** an alarm up to 60 s late (11.4), fixed since (#561). The fix has not run on Cloudflare.
 - **Not shown:** the 50 jobs over the limit together ran in one turn with no kill, so neither that case nor that an alarm turn has a CPU limit of its own.
 
 **The plan, as written before the run.** Not measured until then: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an

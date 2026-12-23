@@ -47,7 +47,7 @@ export class Callers {
     this.guarded = guarded;
     this.references = a.references;
     const app = a.program.getSourceFiles().filter((sf) => a.files.has(sf.fileName) && !isTest(a.program, sf));
-    for (const sf of app) this.register(sf, guarded);
+    a.each(app, (sf) => sf, (sf) => this.register(sf, guarded));
     for (const [fn, call] of a.auth?.triggerCalls ?? []) this.registered.set(fn, new Set([call]));
     // (What an `input` returns as `onSuccess` runs where it does.)
     const isHook = (fn: FnNode, at: ts.Node, path: readonly unknown[]) => path.length === 1 && path[0] === "onSuccess" && this.inputs.has(fn) && this.registers(at, fn);
@@ -57,14 +57,14 @@ export class Callers {
       else if (ts.isClassLike(n)) this.units.add(n);
       ts.forEachChild(n, visit);
     };
-    for (const sf of app) visit(sf);
+    a.each(app, (sf) => sf, visit);
     // Greatest fixed point: all are known until a reference says otherwise.
     for (let before = -1; before !== this.unknown.size; ) {
       before = this.unknown.size;
-      for (const u of this.units) {
+      a.each(this.units, (u) => u, (u) => {
         const at = this.unknown.has(u) ? undefined : this.blame(u);
         if (at) this.unknown.set(u, at);
-      }
+      });
     }
   }
 
@@ -202,7 +202,7 @@ export class Callers {
   /** `triggers.register(table, fn)` of convex-helpers, wherever it is written: `fn` runs in the mutation that writes. */
   private registersTrigger(call: ts.CallExpression): boolean {
     const callee = skipOuter(call.expression);
-    return ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && !!this.a.triggersOf(callee.expression);
+    return ts.isPropertyAccessExpression(callee) && callee.name.text === "register" && !!this.a.registryOf(callee.expression);
   }
   /** Whether what is at `path` in an argument is a function that `call` runs in a query or a mutation. */
   private runs(call: ts.CallExpression, i: number, path: readonly unknown[]): boolean {
@@ -243,11 +243,13 @@ export class Callers {
       if (bad) return lost(bad);
       // (A field that holds no function is only data: `this.engineId`.)
       for (const m of u.members) {
-        if (!isFnNode(m) && !(ts.isPropertyDeclaration(m) && m.initializer && isFnNode(skipOuter(m.initializer)))) continue;
-        // (One that has no ctx, of a parameter or of the object, only reads data: who calls it by another class says nothing.)
-        const fn = isFnNode(m) ? m : (skipOuter((m as ts.PropertyDeclaration).initializer!) as FnNode);
-        const kin = this.hasCtx(fn) ? this.references.ofKin(m) : [];
-        const at = m.name && textOf(m.name) === undefined ? m : [...this.references.of(m), ...kin].find((r) => !this.isCall(r));
+        const f = isFnNode(m) ? m : ts.isPropertyDeclaration(m) && m.initializer ? skipOuter(m.initializer) : undefined;
+        if (!f || !isFnNode(f)) continue;
+        // (One that has no ctx, of a parameter or of the object, only reads data: who calls it by another class says nothing.
+        // `rows.filter(this.isActive)` in the class above it: another of its name goes there.)
+        const has = this.takesCtx(f) || this.hasCtx(f);
+        const uses = [...this.references.of(m).filter((r) => has || this.references.names(r, m)), ...(has ? this.references.ofKin(m) : [])];
+        const at = m.name && textOf(m.name) === undefined ? m : uses.find((r) => !this.isCall(r));
         if (at) return lost(at);
       }
       return undefined;
@@ -299,6 +301,8 @@ export class Callers {
       const called = ts.isCallExpression(outerOf(m).parent) && (outerOf(m).parent as ts.CallExpression).expression === outerOf(m);
       const own = called ? this.a.functionOf(m) : undefined;
       if (own) return this.hasCtx(own, seen);
+      // (Not told which: it may hold one. A method with no body here has it in the classes under it.)
+      if (called && this.a.mayBeOwn(m) && !(ts.isMethodDeclaration(this.a.declOf(m.name)!) && !this.a.fnOfDecl(this.a.declOf(m.name)))) return true;
       return ["auth", "db", "storage", "scheduler", "runQuery", "runMutation"].includes(m.name.text) || isCtx(checker.getTypeAtLocation(m), m, 2);
     };
     return fn.parameters.some((p) => isCtx(checker.getTypeAtLocation(p), p, 2)) || (!!fn.body && uses(fn.body));

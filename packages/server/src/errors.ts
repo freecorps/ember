@@ -31,6 +31,8 @@ export type EmberErrorCode =
   | "FileNotFound"
   | "FileInUse"
   | "StorageError"
+  /** `ctx.tokens` without `EMBER_TOKEN_SECRET`, or with one shorter than 32 bytes (#248). */
+  | "TokenSecretMissing"
   /** A query run offline (on a client replica) used something only the server has: aggregates, ctx.db.sql, files. */
   | "OfflineUnsupported"
   /** `ctx.sql` used without `defineSchema({ privateSql })`, or naming a schema table or an Ember internal. */

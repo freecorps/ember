@@ -1,6 +1,6 @@
 // An app of the tests of `ember migrate convex`, run twice, for someone signed in and for nobody: as it was written, under
 // the real `convex` and `convex-helpers` (convex-oracle.ts), and converted, in Ember's engine.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { anyApi, type GenericShards, type GenericTables, type SchemaDefinition, type TriggersDefinition } from "@freecorps/ember-server";
@@ -31,6 +31,13 @@ const PACKAGES: Record<string, string> = {
 export const secured = (ctx) => wrapDatabaseReader(ctx, ctx.db, { docs: { read: async (c) => (await c.auth.getUserIdentity()) !== null } });
 export const keep = (x) => x;\n`,
   "guards/index.d.ts": "export declare function secured<C extends { db: unknown }>(ctx: C): C[\"db\"];\nexport declare function keep(x: unknown): any;\n",
+  // `allows` is given texts; what `open` gives has the ctx, and nothing it is called with says so.
+  "rules/index.js": `export const allows = (roles, what) => roles.includes(what);
+export const open = (ctx) => ({ put(by) { void ctx.db.insert("audit", { by }); } });\n`,
+  "rules/index.d.ts": "export declare function allows(roles: string[], what: string): boolean;\nexport declare function open(ctx: unknown): { put(by: string): void };\n",
+  // An object that a package has, and changes.
+  "tally/index.js": "let n = 0;\nexport const tally = { get: () => n, set(x) { n = x; } };\n",
+  "tally/index.d.ts": "export declare const tally: { get(): number; set(x: number): void };\n",
   // A validator that is not one of Ember's (zod is not installed here).
   "zod/index.js": "export const z = { string: () => ({ _def: {}, parse: (x) => x }) };\n",
 };
@@ -58,7 +65,12 @@ export async function app(name: string, b: string, files: Record<string, string>
   for (const [path, text] of Object.entries(files)) write(`convex/${path}`, text);
   write("ember.json", JSON.stringify({ project: "builders", compatibilityDate: "2026-10-01", environments: { prod: {} } }));
   for (const [path, text] of Object.entries(PACKAGES)) write(`node_modules/${path}`, text);
-  for (const p of ["guards", "zod"]) write(`node_modules/${p}/package.json`, JSON.stringify({ name: p, version: "0.0.0", type: "module", main: "index.js", ...(p === "guards" ? { types: "index.d.ts" } : {}) }));
+  for (const p of ["guards", "rules", "tally", "zod"]) write(`node_modules/${p}/package.json`, JSON.stringify({ name: p, version: "0.0.0", type: "module", main: "index.js", ...(p !== "zod" ? { types: "index.d.ts" } : {}) }));
+  // (`../shared/...`: a package of the same repository, by a workspace link.)
+  if (files["../shared/package.json"]) {
+    mkdirSync(join(dir, "node_modules/@acme"), { recursive: true });
+    symlinkSync(join(dir, "shared"), join(dir, "node_modules/@acme/shared"), "dir");
+  }
   convexGenerated(dir);
   // The index of who calls what misses nothing that TypeScript's own finds, in any app here.
   expect(missedReferences(join(dir, "convex")).missed, `${name}: references the index misses`).toEqual([]);
@@ -140,11 +152,14 @@ export const textOf = (r: App["r"], file: string, was: string): string => {
 export const holes = (out: Awaited<ReturnType<typeof compare>>) =>
   Object.fromEntries(Object.entries(out).filter(([, x]) => x.wrote || x.converted.some((c, i) => c !== REFUSED && JSON.stringify(c) !== JSON.stringify(x.original[i]))));
 
-/** A handler that awaits a call the codemod does not know to be synchronous stays async, with an item: it runs for nobody. */
+/**
+ * A handler that awaits a call the codemod does not know to be synchronous stays async, with an item: it runs for nobody.
+ * (Nor when a check that did convert is given a Promise by it: that refuses before.)
+ */
 export const answered = async (a: App, calls: readonly Call[], subjects?: ReadonlyArray<string | undefined>) => {
   const out = await compare(a, calls, subjects);
   for (const [fn, x] of Object.entries(out))
-    if (x.converted.every((c) => "error" in c && /returned a Promise: \w+ handlers must be synchronous/.test(c.error)) && a.r.findings.some((f) => f.code === "async-handler" && f.message.includes(` ${fn} stays async`))) {
+    if (x.converted.every((c) => "error" in c && /returned a Promise: \w+ handlers must be synchronous|syncValues?\(\) was given a Promise in/.test(c.error)) && a.r.findings.some((f) => f.code === "async-handler" && f.message.includes(` ${fn} stays async`))) {
       x.converted = x.converted.map(() => REFUSED);
       delete x.wrote;
     }

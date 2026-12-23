@@ -91,7 +91,7 @@ export function Settings({ project, env }: { project: string; env: string }) {
               <strong>JWT signing key.</strong> Retires the current key and mints a new one. Nobody is signed out: tokens already issued keep verifying until they expire (5 min), and the old key stays published for 30 days.
             </p>
             <p className="muted small">
-              The files URL secret and the auth secret (which signs everyone out) rotate with <code>ember keys rotate --files</code> / <code>--auth-secret</code>: they need the account's API token. Run <code>ember keys rotate --jwt</code> later to refresh the JWKS embedded in the Worker (until then each instance fetches it once).
+              The files URL secret, the auth secret (which signs everyone out) and the key of <code>ctx.tokens</code> rotate with <code>ember keys rotate --files</code> / <code>--auth-secret</code> / <code>--tokens</code>: they need the account's API token. Run <code>ember keys rotate --jwt</code> later to refresh the JWKS embedded in the Worker (until then each instance fetches it once).
             </p>
             {authFrom ? (
               <p className="muted small">
