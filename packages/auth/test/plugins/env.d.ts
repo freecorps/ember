@@ -30,6 +30,8 @@ declare namespace Cloudflare {
     AUTH_INIT_WRITES_FOUR: DurableObjectNamespace;
     AUTH_SESSIONS_ONE: DurableObjectNamespace;
     AUTH_SESSIONS_TWO: DurableObjectNamespace;
+    AUTH_SUBS_ONE: DurableObjectNamespace;
+    AUTH_SUBS_FOUR: DurableObjectNamespace;
     SHARD: DurableObjectNamespace;
     SYSTEM: DurableObjectNamespace;
     EMBER_AUTH_SECRET: string;

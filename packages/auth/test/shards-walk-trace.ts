@@ -62,7 +62,7 @@ export const TRACE: Record<string, readonly string[]> = {
   "invitee /organization/list": ["H:session.findOne>H", "H:user.findOne>H", "H:member.findMany>H", "H:organization.findOne>joined"],
   "invitee /organization/list-user-teams": ["H:session.findOne>H", "H:user.findOne>H", "H:member.findOne>O"],
   "invitee /organization/list-user-invitations": ["H:session.findOne>H", "H:user.findOne>H", "H:invitation.findMany>scatter", "H:organization.findOne>joined"],
-  "invitee /organization/accept-invitation": ["O:session.findOne>H", "O:user.findOne>H", "O:invitation.findOne>O", "O:member.count>O", "O:organization.findOne>O", "O:invitation.incrementOne>O", "O:member.create>O", "O:session.update>H"],
+  "invitee /organization/accept-invitation": ["O:session.findOne>H", "O:user.findOne>H", "O:invitation.findOne>O", "O:member.count>O", "O:organization.findOne>O", "O:member.findOne>O", "O:invitation.incrementOne>O", "O:member.create>O", "O:session.update>H"],
   "accepted /organization/get-full-organization": ["O:session.findOne>H", "O:user.findOne>H", "O:organization.findOne>O", "O:invitation.findMany>O", "O:member.findMany>O", "O:team.findMany>O", "O:user.findMany>O", "O:user.findMany>copy", "O:member.findOne>O"],
   "accepted /organization/list-members": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy", "O:member.findMany>O", "O:member.count>O", "O:user.findMany>O", "O:user.findMany>copy"],
   "accepted /organization/has-permission": ["O:session.findOne>H", "O:user.findOne>H", "O:member.findOne>O", "O:user.findOne>copy"],
