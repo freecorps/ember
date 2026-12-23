@@ -93,7 +93,10 @@ export interface DirectoryHost {
    * delivery's transaction; false for a kind it does not know either (the pair then waits, c2-19).
    */
   apply?(msg: QueueMsg): boolean;
-  /** Their retention, in the alarm's transaction with the directory's, whether it has work now, and when it next has (null: none). */
+  /**
+   * Their retention, in the alarm's transaction with the directory's; whether it has work now (absent: it is asked to
+   * prune at every alarm); and when it next has (null: none).
+   */
   prune?(now: number): void;
   pruneDue?(now: number): boolean;
   nextPrune?(): number | null;
@@ -720,7 +723,7 @@ export function createDirectory(h: DirectoryHost) {
           }
         }
       }
-      if (directoryPruneDue(sql, now) || h.pruneDue?.(now)) {
+      if (directoryPruneDue(sql, now) || (h.pruneDue?.(now) ?? h.prune !== undefined)) {
         await h.tx(() => {
           pruneDirectory(sql, now);
           h.prune?.(now);

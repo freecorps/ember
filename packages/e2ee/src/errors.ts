@@ -399,7 +399,7 @@ export const e2eeErrors = defineErrors({
   /** Key Transparency: the witness's own storage cannot be trusted (`KT_WITNESS_STORAGE_REASONS`), so it vouches for nothing. */
   KtWitnessStorageRefused: {
     data: v.object({ reason: label }),
-    message: "e2ee: the witness's storage holds a commit saved halfway, so this witness vouches for nothing: restore the storage to before it, or start another witness",
+    message: "e2ee: witness storage saved halfway: restore it, or start another witness",
   },
 });
 
