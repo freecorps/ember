@@ -339,6 +339,10 @@ export class Analysis {
   triggersOf(table: string): Array<FnNode | undefined> {
     return this.triggers.filter((t) => t.table === table || t.table === "*" || table === "*").map((t) => t.fn);
   }
+  /** There may be triggers that the analysis does not read. */
+  unknownTrigger(): void {
+    this.triggers.push({ table: "*", fn: undefined });
+  }
   /** Whether it is known that a write to `table` fires one. */
   hasTriggers(table: string): boolean {
     return table !== "*" && this.triggers.some((t) => t.table === table);
@@ -393,6 +397,8 @@ export class Analysis {
     }
     return s?.valueDeclaration ?? s?.declarations?.[0];
   }
+  /** Where the loops over files and functions are: what throws there is a fault with that file, which can be left out (left-out.ts). */
+  at: ts.Node | undefined;
   inProject(n: ts.Node): boolean {
     return this.files.has(n.getSourceFile().fileName);
   }
@@ -783,8 +789,10 @@ export class Analysis {
         if (ts.isCallExpression(n)) this.visitCall(n);
         ts.forEachChild(n, visit);
       };
+      this.at = sf;
       visit(sf);
     }
+    this.at = undefined;
     this.callers = new Callers(this, this.actionMiddlewares);
     this.addMiddlewares();
     // 2. Helpers: a parameter typed with a ctx type.
@@ -793,6 +801,7 @@ export class Analysis {
         if (isFnNode(n) && !this.actionHandlers.has(n) && !this.auth?.owns(n)) this.visitParams(n);
         ts.forEachChild(n, visit);
       };
+      this.at = sf;
       visit(sf);
     }
     // 2b. Pure helpers: async functions without a ctx that await WebCrypto calls with a synchronous form.
@@ -801,11 +810,15 @@ export class Analysis {
         if (isFnNode(n) && this.mayBePure(n) && this.awaitsCrypto(n) && this.awaitedOnly(n)) this.add(n, "query", "helper", this.nameOf(n)).pure = true;
         ts.forEachChild(n, visit);
       };
+      this.at = sf;
       visit(sf);
     }
     // 3. Nested functions, local ctx aliases; then 4. functions awaiting candidates, to a fixed point. A mixed-ctx
     // helper makes no caller a candidate (an untyped caller may be handed an ActionCtx); a pure one makes pure callers.
-    for (const c of [...this.candidates.values()]) this.addNested(c);
+    for (const c of [...this.candidates.values()]) {
+      this.at = c.node;
+      this.addNested(c);
+    }
     for (let grew = true; grew; ) {
       grew = false;
       const anyPure = [...this.candidates.values()].some((c) => c.pure);
@@ -828,10 +841,15 @@ export class Analysis {
           }
           ts.forEachChild(n, visit);
         };
+        this.at = sf;
         visit(sf);
       }
     }
-    for (const c of this.candidates.values()) if (!c.parent) this.bindLocals(c.node);
+    for (const c of this.candidates.values()) {
+      this.at = c.node;
+      if (!c.parent) this.bindLocals(c.node);
+    }
+    this.at = undefined;
     this.settle();
     this.awaits = new Awaits(this, ownCtx(this));
     this.planTwins();
@@ -1945,6 +1963,7 @@ export class Analysis {
       changed = false;
       for (const c of this.candidates.values()) {
         if (!this.sync.has(c.node)) continue;
+        this.at = c.node;
         const b = this.blockersOf(c);
         if (b.length) {
           c.blockers = b;
@@ -2295,6 +2314,7 @@ export class Analysis {
   reportBlocked(): void {
     this.reportThen();
     for (const c of this.candidates.values()) {
+      this.at = c.node;
       if (this.sync.has(c.node)) {
         const t = this.twins.get(c.node);
         if (t) {
@@ -2329,6 +2349,7 @@ export class Analysis {
       }
       if (this.findings.length > before) this.findingOf.set(c, this.findings[this.findings.length - 1]!);
     }
+    this.at = undefined;
   }
 
   /**
