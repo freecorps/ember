@@ -1,6 +1,7 @@
 // A call is read by what it calls, however that is written: `(ctx.db.get)(id)`, `ctx.db.get!(id)`, `(ctx.db.get as any)(id)`
 // and `ctx.db.get?.(id)` convert as `ctx.db.get(id)` does, with the same items.
 
+import ts from "typescript";
 import { expect, it } from "vitest";
 import { app, HEAD } from "./migrate-app.ts";
 
@@ -50,8 +51,17 @@ const FORMS: Record<string, (callee: string) => string> = {
 };
 /** Those said once for the app, of the first place. */
 const ONCE = ["identity-claims", "trigger-builder"];
-/** Without what the forms write. */
-const bare = (s: string) => s.replace(/\?\.\(/g, "(").replace(/ as any\)/g, ")").replace(/[()!]/g, "");
+/** The code as a tree, without what the forms write: parentheses, `!`, `as any` and `?.`. */
+const bare = (code: string): string => {
+  const sf = ts.createSourceFile("a.ts", code, ts.ScriptTarget.Latest, true);
+  const tree = (n: ts.Node): string => {
+    while (ts.isParenthesizedExpression(n) || ts.isAsExpression(n) || ts.isNonNullExpression(n)) n = n.expression;
+    const parts: string[] = [];
+    ts.forEachChild(n, (x) => void (x.kind === ts.SyntaxKind.QuestionDotToken || parts.push(tree(x))));
+    return parts.length ? `${ts.SyntaxKind[n.kind]}(${parts.join(", ")})` : n.getText(sf);
+  };
+  return tree(sf);
+};
 
 it("a call converts the same in every form it can be written in", async () => {
   const files: Record<string, string> = {};
