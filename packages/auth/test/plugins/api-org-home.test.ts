@@ -1,10 +1,10 @@
 // #589: `auth.api(…)` for an organization on another Auth shard than the caller's session. Better Auth's `removeMember`,
-// `leaveOrganization` and `removeTeam` delete `teamMember` rows in a transaction and need the count, so they run on the
-// organization's home. The issue's table, with teams on, at one Auth DO and at N = 4.
-import { env, runInDurableObject } from "cloudflare:test";
+// `leaveOrganization`, `removeTeam` and `deleteOrganization` delete rows in a transaction and need the count, so they run on
+// the organization's home. The issue's table, with teams on, at one Auth DO and at N = 4.
+import { env } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AuthApiInput, AuthRpc } from "../../src/worker.ts";
-import { by, now, tenantWorld, type Data } from "./tenant-world.ts";
+import { now, tenantWorld, type Data } from "./tenant-world.ts";
 import { tenantFour, tenantOne } from "./worker.ts";
 
 afterEach(() => {
@@ -68,14 +68,24 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
     expect((await w.rowOf("session", t.session))!.activeOrganizationId).toBeNull();
   });
 
+  it("deleteOrganization: gone with its members and teams, only by its owner", async () => {
+    const t = await world(N === 1 ? 0 : 3, true);
+    expect(await api("deleteOrganization", t.memberToken, { organizationId: t.id })).toMatchObject({ ok: false, error: { status: 403 } });
+    // Better Auth does not take the active one for it.
+    expect(await api("deleteOrganization", t.ownerToken, {})).toMatchObject({ ok: false, error: { status: 400 } });
+    expect(await left(t)).toEqual([true, true, true]);
+    expect(await api("deleteOrganization", t.ownerToken, { organizationId: t.id })).toMatchObject({ ok: true });
+    expect(await left(t)).toEqual([false, false, false]);
+    expect([await w.rowOf("organization", t.id), await w.rowOf("team", t.team), await w.rowOf("member", t.ownerMember)]).toEqual([undefined, undefined, undefined]);
+  });
+
   if (N === 1) return;
 
   it("one call to the organization's shard; an endpoint that works where it is stays there", async () => {
     const t = await world(3);
     const calls: Array<[number, string]> = [];
-    const proto = Object.getPrototypeOf(tenantFour.Auth.prototype) === null ? tenantFour.Auth.prototype : tenantFour.Auth.prototype;
-    const real = proto.api;
-    vi.spyOn(proto, "api").mockImplementation(async function (this: AuthRpc & { ctx: DurableObjectState }, endpoint: string, input?: AuthApiInput, home?: number) {
+    const real = tenantFour.Auth.prototype.api;
+    vi.spyOn(tenantFour.Auth.prototype, "api").mockImplementation(async function (this: AuthRpc & { ctx: DurableObjectState }, endpoint: string, input?: AuthApiInput, home?: number) {
       calls.push([[0, 1, 2, 3].findIndex((k) => w.stub(k).id.equals(this.ctx.id)), endpoint]);
       return real.call(this as never, endpoint, input, home);
     } as never);
@@ -106,13 +116,5 @@ describe.each([1, 4])("a server-side call for an organization of another Auth sh
     await expect(api("removeMember", t.ownerToken, input.body as Data)).rejects.toThrow(/connection was lost/);
     lost.mockRestore();
     expect(await left(t)).toEqual([true, true, true]);
-    void runInDurableObject;
-    void by;
-  });
-
-  it("deleteOrganization from another shard", async () => {
-    const t = await world(3);
-    const r = await api("deleteOrganization", t.ownerToken, { organizationId: t.id });
-    expect(r).toMatchObject({ ok: true });
   });
 });

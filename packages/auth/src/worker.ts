@@ -2618,7 +2618,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
     /**
      * #589: the Auth shard that holds the organization of a server-side call Better Auth cannot run anywhere else
      * (`ORG_HOME_PATHS`), when it is not this one, the credential's; else null. The organization is the one Better Auth
-     * takes: the body's, else the session's active one. With no session of its own (an API key is answered on its shard
+     * takes: the body's, else (removing a member or a team) the session's active one. With no session of its own (an API key is answered on its shard
      * only) the call stays here.
      */
     async #orgHome(endpoint: string, input: AuthApiInput): Promise<number | null> {
@@ -2631,7 +2631,7 @@ export function emberAuth(input: EmberAuthConfig | EmberAuthFactory | BetterAuth
       const session = await this.#ownSession(new Request("https://auth.invalid/", { headers }));
       if (!session) return null;
       const named = (input.body as { organizationId?: unknown } | null | undefined)?.organizationId;
-      const org = named || (path === "/organization/leave" ? null : session.activeOrganizationId);
+      const org = named || (path === "/organization/leave" || path === "/organization/delete" ? null : session.activeOrganizationId);
       if (typeof org !== "string" || !org) return null;
       const to = shardOf(org, layout.n);
       return to === this.#shard ? null : to;
