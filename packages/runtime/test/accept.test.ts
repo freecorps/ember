@@ -8,7 +8,7 @@ import { INBOX_DDL } from "../src/auth-inbox.ts";
 import { setEmberConfig, type EmberConfig } from "../src/config.ts";
 import type { Shard } from "../src/index.ts";
 import { resyncAllTargets } from "../src/replicated.ts";
-import { accept, answers, bootAs, codeOf, copies1, deploy, fillCopies, filled, fresh, inside, INBOX, meta, mutate, stop, v1, v2 } from "./cut-turns.ts";
+import { accept, answers, bootAs, codeOf, copies1, deploy, fillCopies, filled, fresh, inside, INBOX, meta, mutate, SESSIONS, stop, v1, v2, type Inst } from "./cut-turns.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -70,6 +70,28 @@ describe("the first start with accepted data", () => {
     await restore(shard, (sql) => void INBOX_DDL.forEach((s) => sql.exec(s)));
     expect(await codeOf(shard)).toBeNull();
     expect(await docsOf(shard)).toBe(1);
+  });
+
+  it("has every table of a queue it got a delivery of, one a cut left out included, and none of the other's", async () => {
+    const lineage = { epoch: "1".repeat(32), why: "first", fn: "t:nothing" } as const;
+    const deliver: Record<string, (i: Inst, shard: string) => Promise<unknown>> = {
+      _ember_auth_inbox_hw: (i, shard) => i.authInbox(shard, 1, INBOX as never),
+      _ember_auth_resyncs: (i, shard) => i.authSessionEvents(shard, 0, SESSIONS as never, lineage),
+    };
+    const of = (shard: string) => inside(shard, (_i, s) => s.storage.sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_ember\\_auth\\_%' ESCAPE '\\' ORDER BY name").toArray().map((r) => String(r.name)));
+    for (const [gone, f] of Object.entries(deliver)) {
+      const shard = await made("queue");
+      await inside(shard, (i) => f(i, shard));
+      const whole = await of(shard);
+      expect(whole).toContain(gone);
+      await stop(shard);
+      // A skip says that it cannot be done, not that the user is fine.
+      expect(await inside(shard, (i) => Promise.all([i.authInboxSkip(shard, "u1").catch(String), i.authSessionSkip(shard, "u1").catch(String)]))).toEqual([expect.stringMatching(/refuses to run/), expect.stringMatching(/refuses to run/)]);
+      // Stopped, as a cut leaves it: nothing runs over the missing table.
+      await inside(shard, async (_i, s) => (s.storage.sql.exec(`DROP TABLE "${gone}"`), s.storage.sync()));
+      expect(await accept(shard)).toMatchObject({ ok: true });
+      expect(await of(shard)).toEqual(whole);
+    }
   });
 
   it("whose migration fails stops the shard again, and accepting once the cause is gone brings it back", async () => {
