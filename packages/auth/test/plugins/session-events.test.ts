@@ -13,6 +13,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { SESSION_JOURNAL_TABLE } from "../../src/session-journal.ts";
 import { sessionJournalDropDDL } from "../../src/session-journal.ts";
 import { shardOf } from "../../src/routing.ts";
+import { schema } from "./app.ts";
 import { ORIGIN, password, rnd, until } from "./helpers.ts";
 import { SessionsOneAuth, sessionsOne, SessionsTwoAuth, sessionsTwo, sessionWorld } from "./session-events-world.ts";
 import { sessionCalls, sessionsFrom, sessionWire, type SessionsHost } from "./worker.ts";
@@ -264,14 +265,16 @@ describe.each(HOSTS)("$name", (h) => {
     expect(await h.host.sessionEvents!.targets(env as never, u.userId)).toEqual([SHARD]);
   });
 
-  it("a `to` that fails holds the events, not the sign-in, and they come in order once it answers", async () => {
+  // At N = 2 a user's home is drawn: each Auth shard once, since a call it is asked below belongs to shard 0.
+  it.each(h.n === 1 ? [0] : [0, 1])("a `to` that fails holds the events, not the sign-in, and they come in order once it answers (Auth object %i)", async (home) => {
     let bad = true;
     sessionWorld.to = (host) => {
       if (bad) throw new Error("no such shard yet");
       return `sess:${host}`;
     };
-    const u = await signUp(h);
-    const k = homeOf(h, u.userId);
+    let u = await signUp(h);
+    while (homeOf(h, u.userId) !== home) u = await signUp(h);
+    const k = home;
     const second = await call(h, "/sign-in/email", { email: u.email, password });
     const status = () => inDO(authOf(h, k), (i) => i.authStatus!() as Promise<{ sessionEvents: { journal: number; convert: { failures: number; error: string } | null } }>);
     const s = await until(status, (x) => (x.sessionEvents.convert?.failures ?? 0) >= 2);
@@ -286,7 +289,7 @@ describe.each(HOSTS)("$name", (h) => {
       const after = JSON.parse(String(s.storage.sql.exec(key).one().value)) as { failures: number };
       // Nor does a call: it sets the alarm for the backoff's end.
       await s.storage.deleteAlarm();
-      await (i.lookupSession as unknown as (q: { token: string }) => Promise<unknown>)({ token: "none" });
+      await (i.lookupSession as unknown as (q: { token: string }) => Promise<unknown>)({ token: "none" }).catch(() => {}); // shard 1 refuses it: only its end matters
       expect(await s.storage.getAlarm()).toBeGreaterThanOrEqual(held.retryAt);
       s.storage.sql.exec(`UPDATE _ember_replication_meta SET value = ? WHERE key = 'session_convert'`, JSON.stringify({ ...held, retryAt: 0 }));
       await s.storage.setAlarm(Date.now() + 1);
@@ -298,6 +301,71 @@ describe.each(HOSTS)("$name", (h) => {
     expect(e[0]!.session!.createdAt as number).toBeLessThanOrEqual(e[1]!.session!.createdAt as number);
     expect(second.json.user.id).toBe(u.userId);
     expect((await until(status, (x) => x.sessionEvents.convert === null)).sessionEvents.journal).toBe(0);
+  });
+
+  it("a `to` that names a shard kind the app does not declare holds them too: the alarm knows the app's kinds", async ({ onTestFinished }) => {
+    // This file's app declares no kind, so any is taken.
+    const real = Object.getOwnPropertyDescriptor(schema, "manifest")!;
+    onTestFinished(() => void Object.defineProperty(schema, "manifest", real));
+    Object.defineProperty(schema, "manifest", { value: { ...schema.manifest, shards: { sess: {} } }, configurable: true, enumerable: true, writable: true });
+    sessionWorld.to = () => "undeclared:x";
+    const u = await signUp(h);
+    const status = () => inDO(authOf(h, homeOf(h, u.userId)), (i) => i.authStatus!() as Promise<{ sessionEvents: { journal: number; convert: { error: string } | null } }>);
+    expect((await until(status, (x) => x.sessionEvents.convert !== null)).sessionEvents).toMatchObject({ journal: 1, convert: { error: expect.stringMatching(/"undeclared:x", a shard kind the schema does not declare/) } });
+    sessionWorld.to = (host) => `sess:${host}`;
+    await got(SHARD, u.userId, 1);
+  });
+
+  it("an alarm that cannot be set does not fail the call that wrote: it is logged, and the next call sends the event", async () => {
+    const u = await signUp(h);
+    const k = homeOf(h, u.userId);
+    await got(SHARD, u.userId, 1);
+    await drained(h, k);
+    const swap = (fail: boolean) =>
+      inDO(authOf(h, k), async (_i, s) => {
+        const st = s.storage as unknown as Record<string, unknown>;
+        if (!fail) return void delete st.setAlarm;
+        await s.storage.deleteAlarm();
+        st.setAlarm = async () => Promise.reject(new Error("no alarm today"));
+      });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await swap(true);
+    try {
+      const second = await call(h, "/sign-in/email", { email: u.email, password });
+      expect(second.json.token).toBeTruthy();
+      expect(log.mock.calls.map((c) => String(c[0]))).toContainEqual(expect.stringMatching(/the alarm for what a call wrote could not be set/));
+    } finally {
+      await swap(false);
+    }
+    expect(await events(SHARD, u.userId)).toHaveLength(1);
+    await call(h, "/get-session", undefined, u.cookie).catch(() => {});
+    expect((await got(SHARD, u.userId, 2))[1]!.kind).toBe("create");
+  });
+
+  it("an announcement is retried at 50 app shards per pass", async () => {
+    const stub = authOf(h, 0);
+    await drained(h, 0);
+    const tried = await inDO(stub, async (i, s) => {
+      const o = i as unknown as { env: Record<string, unknown>; alarm(): Promise<void> };
+      const real = o.env;
+      const meta = (key: string) => JSON.parse(String(s.storage.sql.exec(`SELECT value FROM _ember_replication_meta WHERE key = ?`, key).one().value)) as { epoch: string };
+      let calls = 0;
+      await s.storage.deleteAlarm();
+      const retry = Object.fromEntries(Array.from({ length: 120 }, (_, n) => [`sess:owed${n}`, { tries: 1, at: 0 }]));
+      s.storage.sql.exec(`INSERT OR REPLACE INTO _ember_replication_meta (key, value) VALUES ('session_announce', ?)`, JSON.stringify({ epoch: meta("session_epoch").epoch, after: null, retry }));
+      // Each is owed one row's worth of numbering: without it there is nothing to announce to it.
+      for (const t of Object.keys(retry)) s.storage.sql.exec(`INSERT INTO "_ember_auth_session_sev" ("userId", "target", "sev", "pseq") VALUES (?, ?, 1, 1)`, `u-${t}`, t);
+      o.env = { ...real, SHARD: { idFromName: (n: string) => n, get: () => ({ authSessionEvents: async () => (calls++, Promise.reject(new Error("down"))) }) } };
+      try {
+        await o.alarm();
+        return calls;
+      } finally {
+        o.env = real;
+        s.storage.sql.exec(`DELETE FROM _ember_replication_meta WHERE key = 'session_announce'`);
+        s.storage.sql.exec(`DELETE FROM "_ember_auth_session_sev" WHERE "target" LIKE 'sess:owed%'`);
+      }
+    });
+    expect(tried).toBe(50);
   });
 
   it("refuses a call it cannot answer: another shape of arguments", async () => {
@@ -400,11 +468,14 @@ describe("one Auth DO", () => {
     // The class boots without the subscription: its own part of it is dropping the triggers (`sessionJournalDropDDL`).
     await inDO(stub, (_i, s) => { for (const q of sessionJournalDropDDL()) s.storage.sql.exec(q); });
     sessionWorld.off = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warned = () => warn.mock.calls.map((c) => String(c[0])).filter((m) => /auth session events are/.test(m)).map((m) => /are (off|on again)/.exec(m)![1]);
     // The class of this test always has the triggers' DDL; the wrap is what runs without.
     await evictDurableObject(stub);
     const tables = () => inDO(stub, (_i, s) => s.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%session%' AND name LIKE '\\_ember%' ESCAPE '\\'`).toArray().map((r) => r.name));
     expect(await tables()).toEqual([]);
     expect(await epoch()).toEqual({ rebuilt: true, after: first });
+    expect(warned()).toEqual(["off"]);
     expect(await refusal(h.host.sessionEvents!.targets(env as never, u.userId))).toMatch(/does not subscribe/);
     await inDO(stub, (_i, s) => { for (const q of sessionJournalDropDDL()) s.storage.sql.exec(q); });
     sessionWorld.off = false;
@@ -414,6 +485,9 @@ describe("one Auth DO", () => {
     expect(e[1]).toMatchObject({ kind: "sessionsResync", reason: "restore" });
     expect(e[1]!.sessions).toHaveLength(2);
     expect((await epoch()).epoch! > first).toBe(true);
+    await evictDurableObject(stub);
+    await epoch();
+    expect(warned()).toEqual(["off", "on again"]);
   });
 
   it("an Auth class without the subscription, rolled back alone, signs in: the triggers go with their table; and one left without it is put right", async () => {
