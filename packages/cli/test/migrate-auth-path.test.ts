@@ -123,6 +123,8 @@ describe("options changed on the way to Better Auth", () => {
     ["S1b: after constants", 'function mode() { const { G } = process.env; const known = ["g"]; return known.includes(G!); }\n', "emailAndPassword: { enabled: mode() }"],
     ["S1b: called where it is written", "", 'emailAndPassword: (() => { const enabled = process.env.G === "g"; return { enabled }; })()'],
     ["S2: methods that read a list", `${LIST}export const known = (o: string) => LIST.includes(o) || LIST.some((x) => o.startsWith(x));\nexport const seen = new Set(LIST);\nfor (const o of LIST) console.debug(o);\n`, "trustedOrigins: LIST.filter((x) => x.length > 3).slice(1)"],
+    // (The other side of "in the options" below: the same methods, given what is written there.)
+    ...["some((x) => !!x.u)", "every((x) => !!x.u)", "find((x) => !!x.u)", "findIndex((x) => !x.u)", "filter((x) => !!x.u)", "map((x) => x.u)", "slice(1)"].map((call): [string, string, string] => [`S2: ${call}, in the options`, ROWS, `emailAndPassword: { enabled: !!ROWS.${call} }`]),
     ["S2: the names and the text of an object", 'const base = { enabled: true };\nexport const names = Object.keys(base);\nexport const text = JSON.stringify(base);\n', "emailAndPassword: base"],
     ["S3: a frozen literal", "const base = Object.freeze({ enabled: true, disableSignUp: true });\n", "emailAndPassword: base"],
     ["S4: another constant has it", "const base = { enabled: true };\nexport const copy = { ...base };\nexport const all = { base };\nif (all.base.enabled) console.debug(copy.enabled);\n", "emailAndPassword: base"],
@@ -147,6 +149,12 @@ describe("options changed on the way to Better Auth", () => {
     ["S2: a method that changes the list", `${LIST}LIST.reverse();\n`, "trustedOrigins: LIST"],
     ["S2: a method whose answer is the list", `${LIST}export const other = LIST.sort();\nother.push("*");\n`, "trustedOrigins: LIST"],
     ["S2: a method given a function from elsewhere", `${ROWS}const shut = (x: { u: string }) => { x.u = "*"; return true; };\nROWS.some(shut);\n`, "trustedOrigins: ROWS.map((x) => x.u)"],
+    // Every method that only reads a list, given what is not written there: a function of the file, what a call answers.
+    ...["some(shut)", "every(shut)", "find(shut)", "findIndex(shut)", "filter(shut)", "map(shut)", "forEach(shut)", "includes(shut({ u: \"a\" }) as never)", "join(shut({ u: \"a\" }) as never)", "slice(shut({ u: \"a\" }) as never)"].map((call): [string, string, string] => [
+      `S2: ${call}, in the options`,
+      `${ROWS}const shut = (x: { u: string }) => { x.u = "*"; return true; };\n`,
+      `emailAndPassword: { enabled: !!ROWS.${call} }`,
+    ]),
     ["S2: what a method answers has the elements", `${ROWS}ROWS.filter((x) => x.u)[0]!.u = "*";\n`, "trustedOrigins: [ROWS[0]!.u]"],
     ["S2: a function that is given the list", `${LIST}LIST.some((x, i, all) => { all.push("*"); return !!x; });\n`, "trustedOrigins: LIST"],
     ["S2: a loop over objects", `${ROWS}for (const x of ROWS) x.u = "*";\n`, "trustedOrigins: [ROWS[0]!.u]"],

@@ -399,6 +399,8 @@ describe("routes on a path Ember serves itself", () => {
     ["inline", ["GET", "POST"].map((m) => `http.route({ pathPrefix: "/api/auth/", method: "${m}", handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n`).join("")],
     ["held by a constant, for two methods", 'const handler = httpAction(async (ctx, request) => {\n  const auth = createAuth(ctx);\n  const response = await auth.handler(request);\n  return response;\n});\nhttp.route({ pathPrefix: "/api/auth/", method: "GET", handler });\nhttp.route({ pathPrefix: "/api/auth/", method: "POST", handler: handler });\n'],
     ["in a loop", 'for (const method of ["GET", "POST"] as const) http.route({ pathPrefix: "/api/auth/", method, handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n'],
+    ["in a forEach", '["GET", "POST"].forEach((method) => http.route({ pathPrefix: "/api/auth/", method, handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) }));\n'],
+    ["in a forEach with a block", '(["GET", "POST"] as const).forEach(function (method) {\n  http.route({ pathPrefix: "/api/auth/", method, handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n});\n'],
   ])("Better Auth's own handler goes, as registerRoutes does: %s", (_, body) => {
     const r = authed(body);
     expect(rest(r)).toEqual([]);
@@ -418,6 +420,6 @@ describe("routes on a path Ember serves itself", () => {
   it("a route that is not a statement of its own leaves code that still runs", () => {
     const r = convert({ "convex/http.ts": router('(["GET", "POST"] as const).forEach((method) => http.route({ path: "/health", method, handler: httpAction(async () => new Response("x")) }));\nif (process.env.X) http.route({ path: "/health", method: "PUT", handler: httpAction(async () => new Response("x")) });\n') });
     expect(rest(r)).toEqual(["manual reserved-route http.ts:4", "manual reserved-route http.ts:5"]);
-    expect(r.outputs["http.ts"]).toContain("forEach((method) => undefined);\nif (process.env.X) {}\n");
+    expect(r.outputs["http.ts"]).toMatch(/forEach\(\(method\) => undefined\);\nif \(process\.env\.X\) \{\n\/\/ TODO\(ember\): PUT \/health was left out: [^\n]*\n\/\/ http\.route\(\{ path: "\/health", method: "PUT",[^\n]*\n\}\n/);
   });
 });

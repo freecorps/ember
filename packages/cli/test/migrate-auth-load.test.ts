@@ -142,7 +142,9 @@ describe("a module that a callback loads by itself", () => {
   it("has what it does as it loads done before, or closes", async () => {
     // (It registers a rule as it loads with Better Auth; in Ember only the callback would load it, once somebody signs up.)
     const files = { ...auth(`const { ready } = await import("./_setup"); if (ready && !allowed(user.email)) throw new Error("no");`, 'import { allowed } from "acme-rules";\nimport "./_setup";\n'), "convex/lib/_setup.ts": 'import { setAllow } from "acme-rules";\nsetAllow("@a.test");\nexport const ready = true;\n' };
-    expect((await run(files))!.converted).toSatisfy((x: unknown) => x === "closed" || (x as { evil: boolean }).evil === false);
+    const { original, converted } = (await run(files))!;
+    expect(original).toMatchObject({ good: true, evil: false });
+    expect(["closed", original]).toContainEqual(converted);
   });
 });
 

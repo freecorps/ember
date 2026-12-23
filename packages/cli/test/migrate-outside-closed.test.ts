@@ -21,8 +21,8 @@ function write(files: Files, dir = project(`o${seq++}`)): string {
 }
 const convert = (files: Files, o: Partial<MigrateOptions> = {}): MigrateResult => migrateConvex({ src: join(write(files), "convex"), dryRun: true, ...o });
 const of = (r: MigrateResult, code: string) => r.findings.filter((f) => f.code === code);
-/** The findings but the one that says a module was copied. */
-const rest = (r: MigrateResult) => r.findings.filter((f) => f.severity !== "info" && f.code !== "outside-module").map((f) => `${f.severity} ${f.code} ${f.file}:${f.line}`);
+/** The findings but the ones that say a module was copied (`review`): what a copy no longer does is `manual`, and counts. */
+const rest = (r: MigrateResult) => r.findings.filter((f) => f.severity !== "info" && !(f.severity === "review" && f.code === "outside-module")).map((f) => `${f.severity} ${f.code} ${f.file}:${f.line}`);
 const copies = (r: MigrateResult) => r.files.filter((f) => f.from && f.status !== "skipped").map((f) => `${f.from} → ${f.file}`);
 
 const SCHEMA = 'import { defineSchema, defineTable } from "convex/server";\nimport { v } from "convex/values";\nexport default defineSchema({ notes: defineTable({ title: v.string(), owner: v.string() }).index("by_owner", ["owner"]) });\n';
@@ -64,7 +64,11 @@ describe("the review of #524", () => {
     expect(of(some, "auth-routes").map((f) => f.severity)).toEqual(["manual", "info"]);
     expect(of(some, "auth-routes")[0]!.message).toMatch(/`POST \/api\/auth\/sign-in\/email`, `GET \/api\/auth\/get-session`.*`disabledPaths/);
     expect(closed(some)).toBe(true);
-    for (const body of [route("POST", 'pathPrefix: "/api/auth/"'), both((m) => route(m, 'pathPrefix: "/api/auth/sign-in/"'))]) expect(closed(routed(body)), body).toBe(true);
+    for (const body of [
+      route("POST", 'pathPrefix: "/api/auth/"'), both((m) => route(m, 'pathPrefix: "/api/auth/sign-in/"')),
+      // (Convex's router throws on a prefix without its last slash: no route of such an app ever answered.)
+      both((m) => route(m, 'pathPrefix: "/api/auth"')),
+    ]) expect(closed(routed(body)), body).toBe(true);
     // Under a `basePath` of the app's own, the same.
     expect(closed(routed(route("POST", 'path: "/auth/sign-in/email"'), AUTH.replace("betterAuth({", 'betterAuth({ basePath: "/auth",')))).toBe(true);
     // The whole of it, and what registerRoutes routes.
@@ -134,7 +138,7 @@ describe("the review of #524", () => {
   it("1. what a copy does as it loads is lost when nothing imports it: a manual item, and a todo", () => {
     const called = convert({ ...OUT, "backend/auth.ts": outer('import { closeSignUp, settings } from "../shared/settings";\n', "closeSignUp();\n", "emailAndPassword: settings") });
     expect(closed(called)).toBe(true);
-    expect(rest(called).length).toBeGreaterThan(0);
+    expect(rest(called)).toEqual(["manual outside-module ../backend/auth.ts:7", "manual auth-config ../backend/auth.ts:8"]);
     const RULES = { "shared/checks.ts": "export const checks: Array<(email: string) => void> = [];\nexport const run = (email: string) => { for (const c of checks) c(email); };\n", "shared/rules.ts": 'import { checks } from "./checks";\nchecks.push((email) => { if (!email.endsWith("@a.test")) throw new Error("no"); });\n' };
     const hooks = "emailAndPassword: { enabled: true }, databaseHooks: { user: { create: { before: async (user) => { run(user.email); } } } }";
     const imported = convert({ ...OUT, ...RULES, "backend/auth.ts": outer('import "../shared/rules";\nimport { run } from "../shared/checks";\n', "", hooks) });
@@ -212,6 +216,16 @@ describe("the review of #524", () => {
     for (const body of [
       `for (const method of ["GET", "POST"] as const) { if (process.env.OPEN) continue; ${route("POST")} }\n`,
       `const methods = process.env.OPEN ? (["GET", "POST"] as const) : [];\nfor (const method of methods) http.route({ pathPrefix: "/api/auth/", method, handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) });\n`,
+      ...[
+        '["GET", "POST"].forEach((method) => { if (process.env.OPEN) return; ROUTE; });',
+        '["GET", "POST"].forEach((method) => process.env.OPEN && ROUTE);',
+        '["GET", "POST"].forEach(async (method) => { await null; ROUTE; });',
+        '["GET", "POST"].filter(() => process.env.OPEN).forEach((method) => ROUTE);',
+        '["GET", "POST"].some((method) => ROUTE);',
+        '(process.env.OPEN ? ["GET", "POST"] : []).forEach((method) => ROUTE);',
+        'if (process.env.OPEN) ["GET", "POST"].forEach((method) => ROUTE);',
+        'export const open = () => ["GET", "POST"].forEach((method) => ROUTE);',
+      ].map((x) => `${x.replace("ROUTE", 'http.route({ pathPrefix: "/api/auth/", method: method as "GET", handler: httpAction(async (ctx, request) => createAuth(ctx).handler(request)) })')}\n`),
       `if (process.env.OPEN === "1") {\n${both(route)}}\n`,
       `try {\n${both(route)}} catch {}\n`,
       `export const open = () => {\n${both(route)}};\n`,

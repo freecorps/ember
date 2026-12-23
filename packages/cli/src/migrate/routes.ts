@@ -4,7 +4,7 @@
 
 import { assertNotReserved } from "@freecorps/ember-server";
 import ts from "typescript";
-import { isFnNode, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
+import { isAsync, isFnNode, keyOf, skipOuter, type Analysis, type FnNode } from "./analyze.ts";
 import { quiet } from "./auth-path.ts";
 import type { Edits } from "./edits.ts";
 
@@ -126,6 +126,16 @@ function reservedRoutes(a: Analysis, isAuthPath: (path: string) => boolean): Res
   return out;
 }
 
+/** The list of `list.forEach(fn)`, a statement of the file. */
+function eachOf(fn: FnNode): ts.Expression | undefined {
+  let x: ts.Node = fn;
+  while (ts.isParenthesizedExpression(x.parent)) x = x.parent;
+  const call = x.parent;
+  if (isAsync(fn) || fn.asteriskToken || !ts.isCallExpression(call) || call.arguments[0] !== x || !ts.isExpressionStatement(call.parent) || !ts.isSourceFile(call.parent.parent)) return undefined;
+  const callee = skipOuter(call.expression);
+  return ts.isPropertyAccessExpression(callee) && callee.name.text === "forEach" ? skipOuter(callee.expression) : undefined;
+}
+
 /** What a function returns when that is all it does but name its steps: `const auth = f(ctx); return auth.handler(request)`. */
 export function onlyReturns(fn: FnNode): ts.Expression | undefined {
   const awaited = (e: ts.Expression): ts.Expression => {
@@ -186,16 +196,17 @@ export class Routes {
       return init && routerOf(init, depth + 1);
     };
     const router = routerOf(by?.expression);
-    // (Or in a `for (const method of ["GET", "POST"])` over a list written there, whose body has nothing that skips one.)
-    const plainly = (st: ts.Node): boolean => {
-      const body = ts.isBlock(st.parent) ? st.parent : undefined;
-      const loop = (body ?? st).parent;
-      if (ts.isSourceFile(st.parent)) return true;
-      const list = ts.isForOfStatement(loop) && !loop.awaitModifier && loop.statement === (body ?? st) && ts.isSourceFile(loop.parent) ? skipOuter(loop.expression) : undefined;
+    // (Or in a `for (const method of ["GET", "POST"])`, or its `forEach`, over a list written there, whose body has nothing that skips one.)
+    const plainly = (call: ts.CallExpression): boolean => {
+      const st = ts.isExpressionStatement(call.parent) ? call.parent : undefined;
+      if (st && ts.isSourceFile(st.parent)) return true;
+      const body = st && ts.isBlock(st.parent) ? st.parent : undefined;
+      const loop = (body ?? st ?? call).parent;
+      const list = ts.isForOfStatement(loop) ? st && !loop.awaitModifier && ts.isSourceFile(loop.parent) && skipOuter(loop.expression) : isFnNode(loop) && eachOf(loop);
       return !!list && ts.isArrayLiteralExpression(list) && list.elements.length > 0 && list.elements.every(ts.isStringLiteralLike) && (!body || body.statements.every((x) => ts.isExpressionStatement(x) || ts.isVariableStatement(x)));
     };
     const always = (call: ts.CallExpression) =>
-      ts.isExpressionStatement(call.parent) && plainly(call.parent) && loaded(call.getSourceFile()) && !!router && routerOf(auth.registered.includes(call) ? call.arguments[0] : (skipOuter(call.expression) as ts.PropertyAccessExpression).expression) === router;
+      plainly(call) && loaded(call.getSourceFile()) && !!router && routerOf(auth.registered.includes(call) ? call.arguments[0] : (skipOuter(call.expression) as ts.PropertyAccessExpression).expression) === router;
     const sometimes = new Set([...auth.registered, ...plain.map((r) => r.call)].filter((call) => !always(call)));
     for (const call of sometimes) {
       this.closes.push(`when the app served Better Auth (${a.where(call)})`);
@@ -256,12 +267,13 @@ export class Routes {
       count++;
       const start = n.getStart(sf);
       for (const x of e.list.filter((x) => x.start >= start && x.end <= n.end)) e.list.splice(e.list.indexOf(x), 1);
+      const left = note === undefined ? "" : `// ${[note, ...n.getText(sf).split(/\r?\n/)].join("\n// ")}`;
       if (!ts.isStatement(n)) e.replace(start, n.end, "undefined");
-      else if (!ts.isBlock(n.parent) && !ts.isSourceFile(n.parent) && !ts.isCaseOrDefaultClause(n.parent)) e.replace(start, n.end, "{}");
+      else if (!ts.isBlock(n.parent) && !ts.isSourceFile(n.parent) && !ts.isCaseOrDefaultClause(n.parent)) e.replace(start, n.end, left ? `{\n${left}\n}` : "{}");
       else if (note === undefined) deleteLine(n);
       else {
         const rest = /^[^\r\n]*/.exec(sf.text.slice(n.end))![0].trim();
-        e.replace(start, n.end, `// ${[note, ...n.getText(sf).split(/\r?\n/)].join("\n// ")}${rest ? "\n" : ""}`);
+        e.replace(start, n.end, `${left}${rest ? "\n" : ""}`);
       }
     }
     return count;
