@@ -78,6 +78,8 @@ The same callback for each of a list (`Promise.all(ids.map((id) => upsert(ctx, i
 
 Two more sections convert what these three do not: a **`Promise.all` whose failure is caught** and a **cache of Promises**, both below.
 
+**A Promise that a variable holds and that is asked for before it is awaited stays manual, in any form**: `const p = id ? load(ctx, id) : null; return p ? await p : 0`, a `let` that gets one in each branch, one that goes on to the next turn of a loop. In Convex the test says whether the call was made; once synchronous it asks what the call answered, and that is often an access check. Whether the two are the same depends on every `return` of what is called, on what runs between the call and the `await`, and on every `try` around either, so there is no short proof. Test what decided whether to call instead: `return id ? await load(ctx, id) : 0`.
+
 Everything else stays:
 
 | In the Convex app | Why it stays | Write |
