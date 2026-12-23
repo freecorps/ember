@@ -5600,7 +5600,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
 
   // ------------------------------------------------------------------ jobs whose turn is killed (#505, partial-writes.md §11)
 
-  private readonly jobKills = new JobKills({ getMeta: (k) => this.getMeta(k), setMeta: (k, v) => this.setMeta(k, v), deleteMeta: (k) => this.deleteMeta(k) });
+  private readonly jobKills = new JobKills({ getMeta: (k) => this.getMeta(k), setMeta: (k, v) => this.setMeta(k, v), deleteMeta: (k) => this.deleteMeta(k), inTransaction: () => this.driver.depth > 0 });
   /** The next turn runs one suspect and nothing else. Lost with the instance: then a normal turn comes first. */
   private suspectNext: boolean | undefined;
   /** The action jobs this instance is running (their rows are `running`): any other `running` row past its time was lost. */

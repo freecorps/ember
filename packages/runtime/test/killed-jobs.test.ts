@@ -7,7 +7,7 @@ import { action, defineApp, defineSchema, defineTable, dueArgs, internalMutation
 import { setEmberConfig } from "../src/config.ts";
 import { dueTest } from "../src/due.ts";
 import { createEmberWorker, Shard } from "../src/index.ts";
-import { JOB_TEST_FLAG, jobKillTest, type JobTurn } from "../src/killed-jobs.ts";
+import { JOB_TEST_FLAG, jobKillTest, type JobKills, type JobTurn } from "../src/killed-jobs.ts";
 import { shardStub, sleep } from "./helpers.ts";
 import { config } from "./worker.ts";
 
@@ -400,6 +400,46 @@ describe.concurrent("the count of a kill", { timeout: 90_000 }, () => {
       });
       expect(job).toEqual(alone ? { state: "failed", attempts: 1 } : { state: "pending", attempts: 0 });
     }
+  });
+
+  it("what a transaction read after it saved is forgotten when it is undone", async () => {
+    const s = "kill:undone";
+    const seen = await inside(s, (i) => {
+      const x = i as unknown as { jobKills: JobKills; driver: { transaction(f: () => void): void } };
+      const st = { suspects: [[1, id(1)] as [number, string]] };
+      x.jobKills.save(st);
+      let within: unknown = "not read";
+      expect(() =>
+        x.driver.transaction(() => {
+          x.jobKills.save({ suspects: [] });
+          within = x.jobKills.read();
+          throw new Error("undone");
+        }),
+      ).toThrow("undone");
+      const after = x.jobKills.read();
+      x.jobKills.save({ suspects: [] });
+      return { within, after };
+    });
+    expect(seen).toEqual({ within: null, after: { suspects: [[1, id(1)]] } });
+  });
+
+  it("a kill that is not counted waits as long as a first failure", async () => {
+    const s = "kill:wait";
+    const waits = await inside(s, async (i, st) => {
+      const x = i as unknown as { recordKill(jobs: unknown, alone: boolean): void };
+      const out: number[] = [];
+      for (const [n, maxAttempts] of [[1, 1], [2, 5]] as const) {
+        await i.enqueueJob(s, { fn: "t:fine", args: { s, n }, runAt: Date.now() + 3_600_000, jobId: id(n), maxAttempts } as never);
+        const row = Number(st.storage.sql.exec("SELECT id FROM _jobs WHERE job_id = ?", id(n)).one().id);
+        x.recordKill([[row, id(n)]], true);
+        const j = st.storage.sql.exec("SELECT attempts, run_at - updated_at AS wait FROM _jobs WHERE id = ?", row).one();
+        expect(j.attempts).toBe(n - 1);
+        out.push(Number(j.wait));
+      }
+      return out;
+    });
+    expect(waits[0]).toBeGreaterThan(0);
+    expect(waits[0]).toBe(waits[1]);
   });
 
   it("a task that always dies does not hold the suspects back", async () => {

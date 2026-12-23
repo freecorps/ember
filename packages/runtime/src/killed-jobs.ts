@@ -47,20 +47,20 @@ interface Stored {
 const META = "jobs_inflight";
 
 export class JobKills {
-  /** False once a read found no row; every write makes it unknown again (its transaction may be undone). */
-  private maybe: boolean | undefined;
+  /** A read outside a transaction found no row, and none was written since: what one reads inside may be undone. */
+  private none = false;
 
-  constructor(private readonly host: { getMeta(k: string): string | null; setMeta(k: string, v: string): void; deleteMeta(k: string): void }) {}
+  constructor(private readonly host: { getMeta(k: string): string | null; setMeta(k: string, v: string): void; deleteMeta(k: string): void; inTransaction(): boolean }) {}
 
   read(): Stored | null {
-    if (this.maybe === false) return null;
+    if (this.none) return null;
     const v = this.host.getMeta(META);
-    this.maybe = v !== null;
+    this.none = v === null && !this.host.inTransaction();
     return v === null ? null : (JSON.parse(v) as Stored);
   }
 
   save(st: Stored): void {
-    this.maybe = undefined;
+    this.none = false;
     if (st.run || st.suspects.length) this.host.setMeta(META, JSON.stringify(st));
     else this.host.deleteMeta(META);
   }
