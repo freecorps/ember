@@ -176,7 +176,7 @@ const tail = () =>
 
 type Job = { fn: string; n: number; at: number };
 type Look = { kept: string[]; jobs: Array<{ fn: string; n: number; state: { kind: string; error?: string }; attempts: number }>; ran: number[]; wakes: Array<{ due: boolean; deliveries: number }> };
-type Result = { shard: string; quietMs?: number; overMs?: number; killers?: unknown[]; starts?: number; good?: number; goodWrong?: unknown[]; due?: unknown; kills?: number; worst?: number; tries?: number[]; error?: string };
+type Result = { shard: string; quietMs?: number; overMs?: number; killers?: unknown[]; starts?: number; good?: number; goodWrong?: unknown[]; notSucceeded?: number; open?: number; woken?: number; due?: unknown; kills?: number; worst?: number; tries?: number[]; error?: string };
 const results: Record<string, Result> = (ev.shards = {});
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 /** Runs one shard to its end without a request to it: only the tail says when it is quiet. */
@@ -195,6 +195,7 @@ async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }
     if (LOCAL) while (Date.now() < latest + 2_000 || (!(await over()) && Date.now() - at < 180_000)) await sleep(2_000);
     else while (Date.now() < latest + 20_000 || (Date.now() - (lastHeard.get(shard) ?? 0) < quiet && Date.now() - at < (o.limitMs ?? 8 * 60_000))) await sleep(1_000);
     r.quietMs = Date.now() - (lastHeard.get(shard) ?? 0);
+    const asked = Date.now();
     const seen = (await run(shard, "look", { s: shard, nonce: Math.random() })) as Look;
     heard(seen.kept, "");
     const ls = of(shard);
@@ -205,6 +206,10 @@ async function shardRun(name: string, jobs: Array<{ fn: string; after?: number }
     r.starts = ls.filter((l) => l.kind === "try" && (l.fn === "cpu" || l.fn === "mem")).length;
     const good = seen.jobs.filter((j) => !killer(j.fn));
     r.good = good.length;
+    r.notSucceeded = good.filter((j) => j.state.kind !== "success").length;
+    // What the first request found unfinished, and the jobs that started only because it woke the shard.
+    r.open = seen.jobs.filter((j) => j.state.kind !== "success" && j.state.kind !== "failed").length + seen.wakes.filter((w) => w.due).length;
+    r.woken = ls.filter((l) => l.kind === "try" && l.at >= asked).length;
     r.goodWrong = good.filter((j) => j.state.kind !== "success" || j.attempts !== 1 || seen.ran.filter((n) => n === j.n).length !== 1).slice(0, 20);
     r.due = { rows: seen.wakes.length, wrong: seen.wakes.filter((w) => w.due || w.deliveries !== 1).length };
     // Turns that set no alarm were killed; the most of them in a row.
@@ -258,13 +263,14 @@ function rules() {
   const all = Object.entries(results);
   const bad = all.filter(([k]) => /^(cpu|mem|eight)/.test(k)).map(([, r]) => r);
   const want = LOCAL ? 3 : 9;
-  const ok = (rs: Result[], n: number, f: (r: Result) => boolean) => (rs.length < n || rs.some((r) => r.error) ? null : rs.every(f));
+  // A shard whose run threw, or that was not read to its end, fails its rules: only one that never ran leaves them not shown.
+  const ok = (rs: Result[], n: number, f: (r: Result) => boolean) => (rs.some((r) => r.error || r.woken === undefined || r.worst === undefined || !f(r)) ? false : rs.length < n ? null : true);
   const killers = (r: Result) => r.killers as Array<{ state: string; error?: string; attempts: number }>;
   check("1", "every killer fails with JobKilled after 5 counted attempts, started at most 7 times (eight: 42)", ok(bad, want, (r) => killers(r).length === (r.shard === "eight" ? 8 : 1) && killers(r).every((k) => k.state === "failed" && k.attempts === 5 && /^JobKilled: /.test(k.error ?? "")) && r.starts! <= (r.shard === "eight" ? 42 : 7)), bad.map((r) => ({ shard: r.shard, starts: r.starts })));
   check("2", "every other job ran once with no attempt charged, and every due row was delivered once", ok(bad, want, (r) => r.good === (r.shard === "eight" ? 42 : 69) && r.goodWrong!.length === 0 && (r.due as { rows: number; wrong: number }).wrong === 0), bad.map((r) => ({ shard: r.shard, wrong: r.goodWrong, due: r.due })));
-  check("3", "each shard ended by itself, with no request", LOCAL ? null : ok(all.map(([, r]) => r), want + 2, (r) => Number.isFinite(r.overMs) && r.goodWrong!.length + killers(r).filter((k) => k.state !== "failed").length === 0 || r.shard === "together"), all.map(([k, r]) => ({ shard: k, overMs: r.overMs, kills: r.kills, worst: r.worst })));
+  check("3", "each shard ended by itself, with no request", LOCAL ? null : ok(all.map(([, r]) => r), want + 2, (r) => Number.isFinite(r.overMs) && r.open === 0 && r.woken === 0 && (r.shard === "together" || r.goodWrong!.length + killers(r).filter((k) => k.state !== "failed").length === 0)), all.map(([k, r]) => ({ shard: k, overMs: r.overMs, open: r.open, woken: r.woken, kills: r.kills, worst: r.worst, error: r.error })));
   const t = results.together;
-  check("4", "50 jobs that are over the limit only together: all succeed", !LOCAL && t && !t.error ? t.good === 50 && (t.goodWrong as Array<{ state: { kind: string } }>).every((j) => j.state.kind === "success") && t.kills! > 0 : null, t && { kills: t.kills, charged: t.goodWrong });
+  check("4", "50 jobs that are over the limit only together: all succeed", LOCAL || !t ? null : ok([t], 1, (r) => r.good === 50 && r.notSucceeded === 0 && r.kills! > 0), t && { error: t.error, notSucceeded: t.notSucceeded, kills: t.kills, charged: t.goodWrong });
   const waits = of(`org:timed-${RUN}`).filter((l) => l.kind === "try" && typeof l.wait === "number").map((l) => l.wait!);
   ev.sync = { samples: waits.length, p50: q(waits, 0.5), p95: q(waits, 0.95), max: q(waits, 1) };
   say("5, reported: a marker's sync() inside an alarm (ms):", ev.sync);

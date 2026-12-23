@@ -28,11 +28,13 @@ The first group holds 50 jobs, so 20 of the 70 are behind it.
 1. **A killer fails.** Every killer ends `failed` with `JobKilled` after 5 counted attempts, and starts at most 7 times (`eight`: all together at most 42).
 2. **The others run.** Every good job of these shards ends `success` with 1 attempt, and saved its row exactly once. Every due row is delivered exactly once.
 3. **The alarm is never lost.** No shard is left with work and no alarm: each ends by itself, with no request between the scheduling and the end.
-   The driver listens to the tail, and sends the first request when 60 s have passed without a line.
+   The driver listens to the tail, and sends the first request when 60 s have passed without a line. That request finds no unfinished job and no
+   row still due, and no job starts after it. This holds for all 11 shards. In `together` alone a counted attempt is allowed (rule 4).
 4. **Nobody pays for others.** In `together` all 50 succeed and none fails. An attempt may be counted.
 5. **The marker's `sync()`** in an alarm: p50, p95, no limit. Reported, with the rows written as Cloudflare counts them.
 
-A shard that is not over 8 minutes after its jobs were due (`eight`: 12) fails rules 1 to 3.
+A shard that is not over 8 minutes after its jobs were due (`eight`: 12) fails rules 1 to 3. So does a shard whose run ended in an error; if it
+could not be prepared, the run is also invalid.
 
 **Invalid:** the tail heard nothing; a shard could not be prepared. A failed rule is a result: it is reported and not run again. The run stops after 45 minutes.
 
