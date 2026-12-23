@@ -320,6 +320,16 @@ export interface AuthHooks {
   readonly converted: ReadonlySet<ts.Node>;
 }
 
+/** One function registered on each of a list of tables (`registerLoop`). */
+export interface RegisterLoop {
+  loop: ts.ForOfStatement;
+  /** The function that registers: `(table) => triggers.register(table, fn)`. */
+  make: ts.ArrowFunction | ts.FunctionDeclaration;
+  /** Its parameter. */
+  param: ts.Identifier;
+  tables: string[];
+}
+
 const OTHERS = "not only queries and mutations may call it";
 const ALWAYS_TRUE = "`ctx.auth.getUserIdentity()` is a Promise, always truthy without its `await`";
 /** `export default` on a declaration. */
@@ -337,7 +347,7 @@ export class Analysis {
   /** Candidates that end synchronous. */
   readonly sync = new Set<FnNode>();
   /** convex-helpers trigger registrations: `<triggers>.register("table", fn)`. */
-  readonly triggerRegistrations: Array<{ call: ts.CallExpression; table: string; fn: FnNode | null; registry: ts.Symbol }> = [];
+  readonly triggerRegistrations: Array<{ call: ts.CallExpression; table: string; fn: FnNode | null; registry: ts.Symbol; loop?: RegisterLoop }> = [];
   private readonly triggers: Array<{ table: string; fn: FnNode | undefined }> = [];
   /** The triggers that a write to `table` may fire (undefined: one that is not a function the analysis can see). */
   triggersOf(table: string): Array<FnNode | undefined> {
@@ -823,12 +833,61 @@ export class Analysis {
         if (!ts.isPropertyAccessExpression(p) || p.questionDotToken || writeOf(p) !== undefined) return false;
         if (p.name.text === "wrapDB") return true;
         const call = outerOf(p).parent;
-        if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== outerOf(p) || !ts.isExpressionStatement(call.parent) || !ts.isSourceFile(call.parent.parent)) return false;
+        if (p.name.text !== "register" || !ts.isCallExpression(call) || call.expression !== outerOf(p)) return false;
+        if (this.registerLoop(call)) return true;
+        if (!ts.isExpressionStatement(call.parent) || !ts.isSourceFile(call.parent.parent)) return false;
         const [table, fn] = call.arguments;
         return call.arguments.length === 2 && ts.isStringLiteralLike(table!) && isFnNode(skipOuter(fn!));
       });
     this.moving.set(d, ok);
     return ok;
+  }
+  /**
+   * The loop that registers one function on a list of tables, in this form and no other:
+   *
+   *   const TABLES = ["loans", "holds"] as const;
+   *   const watch = (table: (typeof TABLES)[number]) => triggers.register(table, async (ctx, change) => { … });
+   *   for (const table of TABLES) watch(table);
+   *
+   * Nothing else calls `watch`, or uses the list for more than such a loop.
+   */
+  registerLoop(call: ts.CallExpression): RegisterLoop | undefined {
+    const [table, fn] = call.arguments;
+    if (call.arguments.length !== 2 || !ts.isIdentifier(table!) || !isFnNode(fn!)) return undefined;
+    // `(table) => triggers.register(table, fn)`, or that as the one statement of a body.
+    const block = (ts.isExpressionStatement(call.parent) || ts.isReturnStatement(call.parent)) && ts.isBlock(call.parent.parent) && call.parent.parent.statements.length === 1 ? call.parent.parent : undefined;
+    const make = (block ?? call).parent;
+    if (!(ts.isArrowFunction(make) || ts.isFunctionDeclaration(make)) || make.body !== (block ?? call)) return undefined;
+    const [param] = make.parameters;
+    if (make.parameters.length !== 1 || !ts.isIdentifier(param!.name) || param!.initializer || param!.dotDotDotToken || param!.questionToken || make.typeParameters || ("asteriskToken" in make && make.asteriskToken)) return undefined;
+    if (make.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) || this.symbolOf(table!)?.valueDeclaration !== param || this.reassigned(param!)) return undefined;
+    const d = ts.isFunctionDeclaration(make) ? make : make.parent;
+    if (ts.isVariableDeclaration(d) ? !!d.type || !ts.isIdentifier(d.name) || !ts.isSourceFile(d.parent.parent.parent) || !(d.parent.flags & ts.NodeFlags.Const) : !ts.isSourceFile(d.parent)) return undefined;
+    const uses = this.references.of(d);
+    const run = uses[0]?.parent;
+    if (uses.length !== 1 || this.references.exposed(d) || this.overloads(make).length || !run || !ts.isCallExpression(run) || run.expression !== uses[0] || run.arguments.length !== 1 || !ts.isExpressionStatement(run.parent)) return undefined;
+    // `for (const table of TABLES) watch(table);`, at the top level.
+    const body = run.parent.parent;
+    const loop = ts.isBlock(body) && body.statements.length === 1 ? body.parent : body;
+    if (!ts.isForOfStatement(loop) || loop.awaitModifier || !ts.isSourceFile(loop.parent) || loop.getSourceFile() !== call.getSourceFile()) return undefined;
+    const each = ts.isVariableDeclarationList(loop.initializer) && loop.initializer.flags & ts.NodeFlags.Const ? loop.initializer.declarations[0] : undefined;
+    const given = run.arguments[0]!;
+    if (!each || !ts.isIdentifier(each.name) || !ts.isIdentifier(given) || this.symbolOf(given)?.valueDeclaration !== each) return undefined;
+    const tables = this.fixedTexts(loop.expression);
+    return tables?.length ? { loop, make, param: param!.name, tables } : undefined;
+  }
+  /** `["a", "b"] as const`, written there or in a constant that is only gone through by loops. */
+  private fixedTexts(e: ts.Expression): string[] | undefined {
+    const x = ts.isParenthesizedExpression(e) ? e.expression : e;
+    if (ts.isIdentifier(x)) {
+      const init = this.constInit(x);
+      const d = init && this.declOf(x);
+      const isUntouched = !!d && !this.references.exposed(d) && this.references.of(d).every((r) => ts.isForOfStatement(r.parent) && r.parent.expression === r);
+      return isUntouched && !ts.isIdentifier(init!) ? this.fixedTexts(init!) : undefined;
+    }
+    if (!ts.isAsExpression(x) || !ts.isConstTypeReference(x.type) || !ts.isArrayLiteralExpression(x.expression)) return undefined;
+    const all = x.expression.elements.map((t) => (ts.isStringLiteralLike(t) ? t.text : undefined));
+    return all.every((t) => t !== undefined) ? all : undefined;
   }
   /** Segments of a call chain on a ctx path: `ctx.db.query("t").withIndex(...).collect()` → ctx, db, query, withIndex, collect. */
   chain(e: ts.Expression): string[] | undefined {
@@ -1242,10 +1301,12 @@ export class Analysis {
       if (!init || !reg || !ts.isNewExpression(init) || this.importOf(init.expression)?.name !== "Triggers") return;
       const [t, f] = n.arguments;
       const fn = f ? this.functionOf(f) : undefined;
-      if (t && ts.isStringLiteralLike(t)) this.triggerRegistrations.push({ call: n, table: t.text, fn: fn && isFnNode(skipOuter(f!)) ? fn : null, registry: reg });
-      this.triggers.push({ table: t && ts.isStringLiteralLike(t) ? t.text : "*", fn });
+      const loop = this.registerLoop(n);
+      const tables = loop?.tables ?? (t && ts.isStringLiteralLike(t) ? [t.text] : []);
+      for (const table of tables) this.triggerRegistrations.push({ call: n, table, fn: fn && isFnNode(skipOuter(f!)) ? fn : null, registry: reg, ...(loop ? { loop } : {}) });
+      for (const table of tables.length ? tables : ["*"]) this.triggers.push({ table, fn });
       if (fn) {
-        this.add(fn, "mutation", "trigger", `trigger ${t && ts.isStringLiteralLike(t) ? t.text : "?"}`);
+        this.add(fn, "mutation", "trigger", `trigger ${tables.join(", ") || "?"}`);
         const p = paramsOf(fn)[0];
         if (p) this.bind(p.name, ["ctx"]);
       }

@@ -5,7 +5,7 @@
 import { posix } from "node:path";
 import ts from "typescript";
 import { CUSTOM_BUILDERS, EMBER_SERVER, EMBER_VALUES, IDENTITY_FIELDS, RENAME_NOTES, RENAMED, SAME_NAME, VALUES_ONLY, WEEKDAYS } from "./apis.ts";
-import { isFnNode, keyOf, norm, outerOf, paramsOf, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
+import { isFnNode, keyOf, norm, outerOf, paramsOf, type RegisterLoop, skipOuter, type Analysis, type FnNode, type Severity } from "./analyze.ts";
 import type { BetterAuth } from "./better-auth.ts";
 import { claimAdvice, claimRead, isTested, movesClaim, usesOfIdentities } from "./identity.ts";
 import { addedCtxType, appStates, asksWho, extraOf, freshName, functionsBehind, helperArgs, innerUses, isBuilder, isFactory, isHeldCtx, isHeldObject, isMadeFromItself, nesting, planBuilder, TRIGGER_CTX, triggerReads, wrapsOther, type BuilderPlan } from "./builders.ts";
@@ -974,14 +974,17 @@ export class FileRewriter {
   /** `triggers.register("table", fn)` → `export const tableTrigger = fn` (listed in the generated ember/triggers.ts). */
   private triggerRegistrations(): void {
     const sf = this.sf;
-    const regs = this.a.triggerRegistrations.filter((r) => r.call.getSourceFile() === sf);
+    // (In the order they are registered: a loop registers where it is, not where its function is written.)
+    const at = (r: { call: ts.Node; loop?: RegisterLoop }) => (r.loop?.loop ?? r.call).pos;
+    const regs = this.a.triggerRegistrations.filter((r) => r.call.getSourceFile() === sf).sort((x, y) => at(x) - at(y));
     const used = new Map<string, number>();
     const registries = new Set<ts.Symbol>();
+    const looped: string[] = [];
     for (const r of regs) {
       registries.add(r.registry);
       const stmt = r.call.parent;
       const fnExpr = r.call.arguments[1] && skipOuter(r.call.arguments[1]);
-      if (!stmt || !ts.isExpressionStatement(stmt) || stmt.parent !== sf || !r.fn || !fnExpr || !isFnNode(fnExpr)) {
+      if (!stmt || !(r.loop || (ts.isExpressionStatement(stmt) && stmt.parent === sf)) || !r.fn || !fnExpr || !isFnNode(fnExpr)) {
         this.find(r.call, "manual", "trigger", `triggers.register("${r.table}", …): not a top-level registration with an inline function; move it to ember/triggers.ts (defineTriggers) by hand`);
         continue;
       }
@@ -990,10 +993,31 @@ export class FileRewriter {
       used.set(base, k);
       const name = k === 1 ? base : `${base}${k}`;
       const nested = !nesting(this.a).not.has(r.table);
-      this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = ${nested ? "" : `${this.generatedName("trigger")}(`}`);
-      this.e.replace(fnExpr.end, stmt.end, nested ? ";" : ", { nested: false });");
+      const wrap = nested ? "" : `${this.generatedName("trigger")}(`;
+      this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
+      this.count("triggers.register → export (ember/triggers.ts)");
+      if (r.loop) {
+        const { make } = r.loop;
+        const made = this.a.nameOf(make);
+        const own = regs.filter((x) => x.call === r.call);
+        looped.push(`export const ${name} = ${wrap}${made}(${JSON.stringify(r.table)})${nested ? "" : ", { nested: false })"};`);
+        if (own.at(-1) === r) this.e.replace(r.loop.loop.getStart(sf), r.loop.loop.end, looped.splice(0).join("\n"));
+      } else {
+        this.e.replace(stmt.getStart(sf), fnExpr.getStart(sf), `export const ${name} = ${wrap}`);
+        this.e.replace(fnExpr.end, stmt.end, nested ? ";" : ", { nested: false });");
+      }
       if (!nested) this.find(r.call, "review", "trigger", `the trigger on ${r.table} became \`trigger(fn, { nested: false })\`: what the app's triggers write to ${r.table} goes through \`ctx.innerDb\`, which fires no triggers in Convex. In Ember the others of the table (\`auditTriggers\`, an \`.e2ee()\` table's guard) do see those writes`);
       const fn = fnExpr as FnNode;
+      if (r.loop) {
+        // `(table) => triggers.register(table, fn)` → `(table) => fn`: one function for all of them, edited once.
+        if (r.loop.tables[0] !== r.table || this.e.consumed(r.call.getStart(sf), fn.getStart(sf))) continue;
+        const { make } = r.loop;
+        if (make.type) this.e.replace(make.parameters.end, make.type.end, ")");
+        this.e.replace(ts.isExpressionStatement(stmt) || ts.isReturnStatement(stmt) ? stmt.getStart(sf) : r.call.getStart(sf), fn.getStart(sf), make.body === r.call ? "" : "return ");
+        this.e.replace(fn.end, r.call.end, "");
+      }
+      const tables = [...new Set(r.loop?.tables ?? [r.table])];
+      const on = tables.join(" and ");
       // In Convex a builder may add to the `ctx` of its triggers. Here they run for every write: what is not there must not pass for `undefined`.
       const reads = triggerReads(this.a, fn).filter((x) => x !== "ctx");
       const missing = reads.filter((x) => x !== "innerDb" && !appStates(this.a).states.some((s) => s.key === x));
@@ -1010,17 +1034,17 @@ export class FileRewriter {
       if ((missing.length || writes || who) && fn.body) {
         const names = missing.map((x) => `ctx.${x}`).join(", ");
         const why = [...(names ? [`it reads ${names}, which a function builder added in Convex`] : []), ...(writes ? ["it may write through ctx.innerDb, which fires no triggers"] : []), ...(who ? ["it asks who is calling, by a ctx.auth that may be another in Convex"] : [])].join(", and ");
-        const refuse = `throw new Error(${JSON.stringify(`the trigger on ${r.table} is not migrated yet: ${why}`)});`;
+        const refuse = `throw new Error(${JSON.stringify(`the trigger on ${on} is not migrated yet: ${why}`)});`;
         if (ts.isBlock(fn.body)) this.e.insert(fn.body.getStart(sf) + 1, ` ${refuse}`);
         else {
           this.e.insert(fn.body.getStart(sf), `{ ${refuse} return `);
           this.e.insert(fn.body.end, "; }");
         }
-        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${r.table} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${r.table} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${r.table} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
-        if (who) this.find(fn, "manual", "trigger", `the trigger on ${r.table} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
-        if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${r.table} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
+        if (writes) this.find(fn, "manual", "trigger", both ? `the trigger on ${on} writes to ${both} through \`ctx.innerDb\`, which fires no triggers in Convex, and ${this.a.unreadTriggers ? "one in the file that was left out may write" : "a trigger writes"} there through \`ctx.db\`, which does. In Ember that is a choice of each trigger of ${both}, not of a write, so this one refuses every write to ${on} until you decide: use \`ctx.db\` here, and put those that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")` : `the trigger on ${on} hands \`ctx.innerDb\` on, which fires no triggers in Convex. In Ember every write does, so it refuses every write to the table until you decide: use \`ctx.db\`, and put the triggers that must not run for what triggers write in \`trigger(fn, { nested: false })\` (docs/design/contracts.md "Triggers")`);
+        if (who) this.find(fn, "manual", "trigger", `the trigger on ${on} asks who is calling, and in Convex it is given the \`ctx.auth\` of what the app wraps, which may not be Convex's own (${who}). In Ember a trigger has the \`ctx.auth\` of who calls, whoever writes, so it refuses every write to the table until you decide: check who calls in the mutations, or remove the \`throw\` if the caller is right`);
+        if (missing.length) this.find(fn, "manual", "trigger", `the trigger on ${on} reads ${names}, which a function builder added to the \`ctx\` it gave \`wrapDB\`. In Ember triggers run for every write (jobs and dashboard edits too), with a \`ctx\` of their own, so it refuses every write to the table until you rewrite it: read the value in the trigger (\`ctx.auth\`), or do that work in the mutations`);
       }
-      const types = ["TriggerCtx", `Change<${JSON.stringify(r.table)}>`];
+      const types = ["TriggerCtx", `Change<${tables.map((t) => JSON.stringify(t)).join(" | ")}>`];
       paramsOf(fn).slice(0, 2).forEach((p, i) => {
         const t = types[i]!;
         if (p.type) this.e.replace(p.type.getStart(sf), p.type.end, t);
@@ -1032,8 +1056,6 @@ export class FileRewriter {
       });
       this.addImport(`${this.prefix}_generated/server`, "TriggerCtx", true);
       if (paramsOf(fn).length > 1) this.addImport(`${this.prefix}_generated/server`, "Change", true);
-      this.st.triggers.push({ module: this.rel.replace(/\.(ts|tsx|js|mjs)$/, ""), name, table: r.table });
-      this.count("triggers.register → export (ember/triggers.ts)");
     }
     // The registry itself goes once nothing else uses it.
     for (const s of registries) {

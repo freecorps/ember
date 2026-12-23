@@ -88,6 +88,7 @@ const CLI_WEIGHTS: Record<string, number> = {
   "test/migrate-libraries.test.ts": 2,
   "test/secure-url.test.ts": 2,
   "test/codegen-replicated.test.ts": 2,
+  "test/migrate-trigger-registry.test.ts": 75,
 };
 
 export default defineConfig({
