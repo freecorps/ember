@@ -534,7 +534,8 @@ const lendOf = async (ctx: MutationCtx) => { await ctx.db.insert("docs", { body:
     const N = kinds.length + 300;
     for (let i = 0; i < N; i++) {
       const kind = kinds[i];
-      // (Of these two nothing else may make the builder refuse.)
+      // (Of these two nothing else may make the builder refuse. What still differs from one to the next converts: a check of who
+      // is signed in, and an answer that has a name first.)
       const plain = kind === "unsaid" || kind === "wraps";
       const may = (p: number) => !plain && chance(p);
       const on = kind ? undefined : (next.pop() ?? (chance(0.35) ? pick(built) : undefined));
