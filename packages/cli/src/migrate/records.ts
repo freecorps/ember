@@ -11,7 +11,7 @@
 // runs (`syncValue`, analyze.ts).
 
 import ts from "typescript";
-import { isFnNode, outerOf, skipOuter, writeOf, type Analysis, type FnNode, paramsOf } from "./analyze.ts";
+import { isFnNode, outerOf, paramsOf, skipOuter, usesArguments, writeOf, type Analysis, type FnNode } from "./analyze.ts";
 import { isInNamespace, type References } from "./references.ts";
 
 /** Where a function ends: called at `at` (or given there to what calls it in place), or out of sight. */
@@ -56,10 +56,13 @@ export class Records {
   private readonly ids = new Map<ts.Node, number>();
   private written: ReadonlyMap<string, ts.Node[]> | undefined;
 
-  constructor(a: Analysis, references: References, runs: Records["runs"]) {
+  /** Whether what `fn` returns at a path goes, by its use at `at`, to what runs it in a query or a mutation: `onSuccess`. */
+  readonly isHook: (fn: FnNode, at: ts.Node, path: readonly unknown[]) => boolean;
+  constructor(a: Analysis, references: References, runs: Records["runs"], isHook: Records["isHook"] = () => false) {
     this.a = a;
     this.references = references;
     this.runs = runs;
+    this.isHook = isHook;
   }
 
   idOf(n: ts.Node): number {
@@ -85,7 +88,7 @@ export class Records {
     if (ts.isFunctionDeclaration(fn)) walk.uses(fn, []);
     else if (ts.isMethodDeclaration(fn)) {
       if (ts.isObjectLiteralExpression(fn.parent)) walk.member(fn, []);
-      else for (const r of this.references.of(fn)) walk.use(r, []);
+      else for (const r of [...this.references.of(fn), ...this.references.ofKin(fn)]) walk.use(r, []);
     } else {
       walk.follow(fn, []);
       // `async function me(ctx) { kept.f = me; … }`
@@ -147,7 +150,7 @@ export class Records {
       if (text !== undefined) out.get(text)?.push(n) ?? out.set(text, [n]);
       ts.forEachChild(n, visit);
     };
-    for (const sf of this.a.program.getSourceFiles()) if (this.a.files.has(sf.fileName)) visit(sf);
+    this.a.eachFile(visit);
     return out;
   }
 
@@ -480,6 +483,10 @@ class Walk {
     const callee = skipOuter(call.expression);
     if (i < 0 || call.arguments.slice(0, i).some(ts.isSpreadElement)) return this.lost(x);
     if (this.runs(call, i, path)) return undefined;
+    // (convex-helpers' own: `customCtxAndArgs(x)` is `x`, `customCtx(fn)` calls `fn` in an `input` of its own.)
+    const helper = i === 0 ? this.a.exportOf(callee) : undefined;
+    if (helper?.module === "convex-helpers/server/customFunctions" && helper.name === "customCtxAndArgs") return this.follow(call, path);
+    if (helper?.module === "convex-helpers/server/customFunctions" && helper.name === "customCtx" && !path.length) return this.follow(call, ["input"]);
     const of = objectStatic(call);
     if (of && i === 0) {
       if (of === "keys") return undefined;
@@ -528,7 +535,7 @@ class Walk {
       for (const e of this.r.ends(fn)) {
         const p = e.at.parent;
         if (e.call && ts.isCallExpression(p) && p.expression === e.at) this.follow(p, path);
-        else this.lost(x);
+        else if (e.call || !this.r.isHook(fn, e.at, path)) this.lost(x);
       }
     });
   }
@@ -572,7 +579,6 @@ class Walk {
 
 const isIn = (n: ts.Node, outer: ts.Node): boolean => n.getSourceFile() === outer.getSourceFile() && n.pos >= outer.pos && n.end <= outer.end;
 const isIndex = (k: Key | undefined): boolean => typeof k === "string" && /^\d+$/.test(k);
-/** The parameters a call gives something to. */
 const isLogicalWrite = (n: ts.Node): boolean => ts.isBinaryExpression(n) && [ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken].includes(n.operatorToken.kind);
 const COMPARES = new Set([ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.InKeyword, ts.SyntaxKind.InstanceOfKeyword]);
 /** A name, as text to compare. */
@@ -615,13 +621,3 @@ function thisIn(f: FnNode | ts.AccessorDeclaration): ts.Node[] {
   return out;
 }
 const isAsyncFn = (f: FnNode): boolean => !!ts.getModifiers(f)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
-export const usesArguments = (f: FnNode): boolean => {
-  let hit = false;
-  const visit = (n: ts.Node): void => {
-    if (hit || ts.isTypeNode(n)) return;
-    if (ts.isIdentifier(n) && n.text === "arguments") hit = true;
-    ts.forEachChild(n, visit);
-  };
-  if (!ts.isArrowFunction(f) && f.body) visit(f.body);
-  return hit;
-};
