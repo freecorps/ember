@@ -37,6 +37,43 @@ describe("runAll", () => {
     expect(() => runAll([async () => Promise.reject(new Error("late"))])).toThrow(/returned a Promise/);
   });
 
+  test("a Promise fails the mutation it is in, as with syncValue, also when it is caught", () => {
+    const deny = (): boolean => Promise.resolve(false) as unknown as boolean; // (typed as an answer)
+    const add = (ctx: MutationCtx, n: number) => ctx.db.insert("t", { n });
+    const quiet = (run: () => unknown) => {
+      try {
+        run();
+      } catch {
+        // goes on
+      }
+    };
+    const mutation = (list: (ctx: MutationCtx) => Array<() => unknown>) =>
+      mutationGeneric({
+        args: {},
+        handler: (ctx: MutationCtx) => {
+          quiet(() => runAll(list(ctx)));
+          add(ctx, 9);
+          return "went on";
+        },
+      });
+    const f = {
+      left: queryGeneric({ args: {}, handler: (ctx) => (ctx.db as unknown as { query(t: string): { collect(): unknown[] } }).query("t").collect().length }),
+      first: mutation((ctx) => [deny, () => add(ctx, 1)]),
+      last: mutation((ctx) => [() => add(ctx, 1), deny]),
+      afterAnError: mutation(() => [() => { throw new Error("no"); }, deny]),
+      nested: mutation((ctx) => [() => quiet(() => runAll([deny])), () => add(ctx, 1)]),
+      good: mutation((ctx) => [() => add(ctx, 1)]),
+      asked: queryGeneric({ args: {}, handler: () => { quiet(() => runAll([deny])); return "secret"; } }),
+    };
+    const e = createEngine({ schema: defineSchema({ tables: { t: defineTable({ n: v.number() }) } }), functions: { f }, driver: createNodeSqliteDriver() });
+    e.migrate();
+    for (const name of ["first", "last", "afterAnError", "nested"]) expect(() => e.runMutation(`f:${name}`, {}), name).toThrow(/runAll: a function of the list returned a Promise in mutation/);
+    expect(() => e.runQuery("f:asked", {})).toThrow(/returned a Promise in query/);
+    expect(e.runQuery("f:left", {}).value).toBe(0);
+    expect(e.runMutation("f:good", {}).value).toBe("went on");
+    expect(e.runQuery("f:left", {}).value).toBe(2);
+  });
+
   test("in a mutation: caught, the other writes stay; not caught, all of them are undone", () => {
     const drop = (ctx: MutationCtx, ids: string[]) =>
       runAll(
