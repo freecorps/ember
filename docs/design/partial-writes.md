@@ -121,9 +121,12 @@ workerd, `setAlarm` restarts the platform's count of 6 retries and its backoff, 
 too, an alarm that always kills the object fired again every 4 ms or so, without end. Only an alarm older than 5 minutes, which no
 retry can explain, is set to `now` (§9).
 
-**A boot that finds no alarm** looks for work once, at its first request or socket message. It covers rows left by a runtime from before
-this design, and an alarm the platform dropped after its last retry. Not at the boot itself: an alarm's own boot may see no alarm, and
-setting one there restarts its retries. On Cloudflare it worked in 6 of 6 (R25): a job killed on all 7 tries ran once, within 0.3 s of the
+**A boot that finds no alarm** writes none. It cannot tell whether there is none, or whether the alarm that woke the shard is just running.
+If that turn is then killed, the platform's retry brings it back, and an alarm written at the boot would take the retry's place. Until #505 the
+boot did write one for due rows and for an index backfill. With a due row 10 minutes away, an overdue job waited 10 minutes. With one due now, a job
+that kills at once was started again every 10 ms, hundreds of times. So the shard looks for work once, at its first request or socket event, and
+an alarm turn arms as it ends, both from every table. It covers rows left by a runtime from before this design, the first due index of a new
+deploy, and an alarm the platform dropped after its last retry. A boot that migrated is the exception, once: it arms from every table. On Cloudflare it worked in 6 of 6 (R25): a job killed on all 7 tries ran once, within 0.3 s of the
 next request.
 
 It looks in an isolate that has verified this shard before, too. That was left out at first to save its reads, and a kill was taken to end the isolate. On Cloudflare
@@ -535,7 +538,9 @@ synced a row, set no alarm, was killed, and was retried 6 times.
 
 1. **The turn that finds a marker runs no mutation job.** It records the kill and makes that durable, does the rest of its work, sets the alarm
    and ends. So jobs never cause more than two kills in a row (one without a marker, one with), far from the 7 that make the platform
-   drop the alarm.
+   drop the alarm. One more, still without a marker, when an action that ran in the shard ended earlier in the first of these turns: the alarm set before
+   it ran is durable by then and stands in for the platform's retry, so the next turn sees no sign. It is one however many actions ended, and
+   the platform's count starts again with that alarm.
 2. **The marker named several jobs:** nobody is charged. Those still pending become suspects.
 3. **Suspects run alone,** each with its own marker. Halving is not used: it needs up to 6 more kills, each of which restarts the shard, while
    50 markers cost 50 short waits, once.
@@ -586,6 +591,8 @@ Suspects go last in a normal turn, so other jobs, due indexes, maintenance and f
 durable before it starts. If a retry finds suspects and no marker, something else killed the last turn, and one suspect goes first that time: a
 task that always dies must not hold them back.
 
+**The boot of the next turn** must leave the platform's retry alone, or neither the pace of the kills nor the signs of 11.1 hold (§2).
+
 **Due rows** had the fault of 11.1 too: a task that died right after a due batch brought its marker back, and the rows were charged. The due turn
 now ends with one turn of the event loop, so its batches are committed first.
 
@@ -625,13 +632,14 @@ A backlog more than 5 s late pays the second line: at most 10 groups a turn, so 
 of 60, two in one group, 8 in a row; next to a due row that always kills; an alarm set again between tries; 50 jobs that only together pass the limit;
 `maxAttempts: 1`; a late backlog with no kill; a task that dies in the same turn; a cron. An action that kills before its first I/O, also after its
 queue lease ran out; next to a late job, and after an action that ended. A suspect that is gone, its row number taken by a new job. Due rows before
-a task that dies. The sweep of §8 has seven more turns: a group under its marker, the record of a kill (several jobs, and one job's last), a
+a task that dies. A shard asleep or awake, next to a due row far away, one due now, and a backfill: what is behind the killer waits for nothing, with at most 4 kills. One action or four that ended before the first kill: one start more. The sweep of §8 has seven more turns: a group under its marker, the record of a kill (several jobs, and one job's last), a
 suspect in its own turn, a suspect that is gone, a lost action job, an action after a sign.
 
 **R26, once, after the review and before the merge.** Not measured yet: that a *retry* which sets an alarm and ends well gets a new set of retries, the `sync()` in an
-alarm, that an alarm turn has a CPU limit of its own, and the whole case. The plan and the rules are in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md). One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 40 minutes, under 20,000 rows written (the run stops there), no new kind of paid resource.
+alarm, that an alarm turn has a CPU limit of its own, that one turn of the event loop commits what ran before it (11.2, 11.3: 60 of 60 on workerd locally, against
+0 of 60 without it; on Cloudflare a reading of workerd's source), and the whole case. The plan and the rules are in [`killed-jobs-r26.md`](../spikes/remote/killed-jobs-r26.md). One Worker `ember-bench-505-*`, CPU limit 2 s, synthetic data, about 45 minutes, under 20,000 rows written (the run stops there), no new kind of paid resource.
 
-- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind the group and 5 due rows; 1 shard with 8 killers in one group; 1 with an action that kills before its first I/O, 20 jobs behind it;
+- 4 shards with a CPU killer and 4 with a memory killer, each first in a group of 50, with 20 jobs behind the group and 5 due rows, half of them next to a row due a day later; 1 shard with 8 killers in one group; 1 with an action that kills before its first I/O, 20 jobs behind it; 1 with an action that ends, then a killer;
   1 shard with 50 jobs that are each well under the limit and together over it; 100 turns under a marker without a kill, timed.
-- **Passes if** every killer ends `failed` with `JobKilled` after 5 counted attempts and at most 7 kills (the shard with 8: at most 42; the action: 2 attempts, 3 kills); every other job runs exactly
-  once and none of the killers' neighbours is charged; the 50 all succeed and none fails; the due rows are delivered; no shard is left with work and no alarm. The `sync()` time is reported, with no limit.
+- **Passes if** every killer ends `failed` with `JobKilled` after 5 counted attempts and at most 7 kills (the shard with 8: at most 42; the one after an action that ended: 8, see 11.2; the action: 2 attempts, 3 kills); every other job runs exactly
+  once and none of the killers' neighbours is charged; the 50 all succeed and none fails; the due rows are delivered; the action that ended started once; no shard is left with work and no alarm. The `sync()` time is reported, with no limit.
