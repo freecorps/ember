@@ -181,9 +181,33 @@ export class Database {
       for (const d of own.sees) all.sees.add(d);
       for (const y of own.runs) seen.add(y); // (a `Set` goes on to what is added)
     }
+    const left = this.leftBy(n, seen);
+    if (left.size) {
+      const isLost = (d: Held): boolean => typeof d !== "string" && (left.has(d) || (ts.isParameter(ownerOf(d)) && left.has(ownerOf(d).parent)));
+      if ([...all.changes.keys()].some(isLost)) all.changes.set("any", "");
+      if ([...all.sees].some(isLost)) all.sees.add("any");
+    }
     this.given(n, all.changes, seen);
     this.known.set(n, all);
     return all;
+  }
+  /**
+   * The functions that one of `seen` was made in, and is called from outside of: `hit` of `const { hit } = makeHits(LOG)`,
+   * `h.hit`, `all.get(id).hit`. What such a function names of the parameters of the one that made it (`at`), or of its
+   * `this`, was given by a call that is not known here: a call of the maker in `seen` may be another.
+   */
+  private leftBy(n: ts.Node, seen: ReadonlySet<ts.Node>): ReadonlySet<ts.Node> {
+    const out = new Set<ts.Node>();
+    for (const in_ of seen)
+      for (const { f } of this.ownOf(in_).calls) {
+        for (let by = f.parent; !ts.isSourceFile(by) && !this.isIn(n, by) && !this.isIn(in_, by); by = by.parent) if (ts.isFunctionLike(by) && !out.has(by) && !this.isHandedTo(f, in_)) out.add(by);
+      }
+    return out;
+  }
+  /** `each(rows, (row) => at.push(row))`: written in the call of the function that `body` is of, which calls it while the call runs. */
+  private isHandedTo(f: ts.Node, body: ts.Node): boolean {
+    const x = outerOf(f as ts.Expression);
+    return ts.isCallExpression(x.parent) && x.parent.expression !== x && !!this.targets(x.parent.expression)?.some((g) => g.body === body);
   }
   /** What is changed of a parameter of a function in `seen` is changed of what its calls there give it. */
   private given(n: ts.Node, changes: Map<Held, string>, seen: ReadonlySet<ts.Node>): void {

@@ -22,6 +22,10 @@ interface Effect {
 }
 const box = (act: string, pre = ""): Effect => ({ pre: `${BOX}${pre}`, act, look: "box.n" });
 const log = (act: string, pre: string): Effect => ({ pre: `${LOG}${pre}`, act, look: "LOG.n" });
+/** Functions made of what they are given: `make(LOG)` has one that changes `LOG`, and one that reads it. */
+const MAKE = "function make(at: { n: number }) { return { hit: () => { at.n++; }, hits: () => at.n }; }\n";
+const HITS = "class Hits { constructor(private at: { n: number }) {} hit() { this.at.n++; } hits() { return this.at.n; } }\n";
+const reads = (look: string, pre: string): Effect => ({ pre: `${LOG}${pre}`, act: "LOG.n++;", look });
 const TRAPS = "{ get: (x: any, k) => (LOG.n++, x[k]), set: () => !!++LOG.n, has: () => !!++LOG.n, ownKeys: (x) => (LOG.n++, Reflect.ownKeys(x)) }";
 const CLIENT_TYPE = "interface Client { name: string; size: number }\n";
 const CLIENT = `${CLIENT_TYPE}const client = new Proxy<Client>({ name: "a", size: 1 }, ${TRAPS});\n`;
@@ -308,6 +312,27 @@ const EFFECTS: Record<string, Effect> = {
   "a `Proxy` by another name": log("void client.name;", `${CLIENT_TYPE}const P = Proxy;\nconst client = new P<Client>({ name: "a", size: 1 }, ${TRAPS});\n`),
   "a method of what a function makes": { pre: "function makeHits() { let n = 0; return { hit: () => { n++; }, hits() { return n; } }; }\nconst { hit, hits } = makeHits();\n", act: "hit();", look: "hits()" },
   "a method of what a function makes, of what it is given": log("hit();", "function makeHits(at: { n: number }) { return { hit: () => { at.n++; } }; }\nconst { hit } = makeHits(LOG);\n"),
+  "one of them, renamed": log("add();", `${MAKE}const { hit: add } = make(LOG);\n`),
+  "one of them that reads": reads("hits()", `${MAKE}const { hits } = make(LOG);\n`),
+  "a method of the object that a function makes": log("h.hit();", `${MAKE}const h = make(LOG);\n`),
+  "one of them that reads it": reads("h.hits()", `${MAKE}const h = make(LOG);\n`),
+  "a method of one in a record": log("all.a.hit();", `${MAKE}const all = { a: make(LOG) };\n`),
+  "a method of one in a `Map`": log('all.get("a")!.hit();', `${MAKE}const all = new Map([["a", make(LOG)]]);\n`),
+  "a method of one that a `Map` is given": log('all.get("a")!.hit();', `${MAKE}const all = new Map<string, ReturnType<typeof make>>();\nall.set("a", make(LOG));\n`),
+  "one of them that reads, in a `Map`": reads('all.get("a")!.hits()', `${MAKE}const all = new Map([["a", make(LOG)]]);\n`),
+  "a method of an instance that is given it": log("h.hit();", `${HITS}const h = new Hits(LOG);\n`),
+  "a method of an instance that is given it, in a `Map`": log('all.get("a")!.hit();', `${HITS}const all = new Map([["a", new Hits(LOG)]]);\n`),
+  "a method of an instance that a function makes": log("h.hit();", `${HITS}const makeHits = (at: { n: number }) => new Hits(at);\nconst h = makeHits(LOG);\n`),
+  "a method of what a function makes with another": log("hit();", `${MAKE}function outer(to: { n: number }) { return make(to); }\nconst { hit } = outer(LOG);\n`),
+  "a method of what is in what a function makes with another": log("o.inner.hit();", `${MAKE}function outer(to: { n: number }) { return { inner: make(to) }; }\nconst o = outer(LOG);\n`),
+  "a function made by one that a function makes": log("hit();", "const outer = (at: { n: number }) => () => ({ hit: () => { at.n++; } });\nconst { hit } = outer(LOG)();\n"),
+  "a function that a function makes": log("hit();", "const hitter = (at: { n: number }) => () => { at.n++; };\nconst hit = hitter(LOG);\n"),
+  "a method of what a function makes, by a name there": log("hit();", "function make(at: { n: number }) { const mine = at; return { hit: () => { mine.n++; } }; }\nconst { hit } = make(LOG);\n"),
+  "a method of what a function makes, of a field it is given": log("hit();", "function make({ at }: { at: { n: number } }) { return { hit: () => { at.n++; } }; }\nconst { hit } = make({ at: LOG });\n"),
+  "a method of what a function makes, of its default": reads("hits()", "function make(at = LOG) { return { hits: () => at.n }; }\nconst { hits } = make();\n"),
+  "a method of what a function makes, beside one that is made there of another": log("make({ n: 0 }).hit(); hit();", `${MAKE}const { hit } = make(LOG);\n`),
+  "a method that a function wraps": log("hit();", "function wrap(fn: () => number) { return () => fn(); }\nfunction make(at: { n: number }) { return { hit: wrap(() => at.n++) }; }\nconst { hit } = make(LOG);\n"),
+  "a method of what a method makes, of its `this`": log("hit();", "class Hitter { at = LOG; make() { return () => { this.at.n++; }; } }\nconst hit = new Hitter().make();\n"),
   // The parameter of a callback.
   "an object that the callback of a list gives": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { return xs.map((x) => x)[0]; }\n"),
   "an object that a callback keeps in a variable": box("pick([box])!.n = 5;", "function pick(xs: Box[]) { let r: Box | undefined; xs.forEach((x) => { r = x; }); return r; }\n"),
@@ -396,6 +421,8 @@ const STILL: Record<string, string> = {
   "a part of a row, by an `object`": 'const row = await ctx.db.query("docs").first(); return row ? part("notes", row) : part("tags", { label: "a" });',
   "a part of a row, printed": 'const row = await ctx.db.query("docs").first(); return row ? print(part("notes", row)) === print(part("notes", { ...row, body: "b" })) : null;',
   "a member of what a function makes": 'return inZone(5) + (isZone("a") ? 1 : 0);',
+  "a member of what a function makes, that reads what it is given": 'await ctx.db.query("docs").first(); return isNamed("a") || names.has("b");',
+  "what a callback is given to put somewhere, by a function that is given where": 'const out: string[] = []; await fill(ctx, out, await ctx.db.query("docs").collect()); return out;',
   "the entries of a record": 'await ctx.db.query("docs").first(); const out: string[] = []; for (const [k, names] of Object.entries(ROLES)) for (const name of names) out.push(k + name); for (const k in ROLES) out.push(k); return JSON.stringify({ out, roles: ROLES });',
   "a row by its id": 'const doc = await ctx.db.query("docs").first(); const same = doc && (await ctx.db.get(doc._id)); return same?.body ?? null;',
 };
@@ -423,6 +450,11 @@ function part(table: string, row: object) { const skip = SKIP[table]; if (!skip)
 function print(value: unknown) { return JSON.stringify(value).length; }
 function makeClock() { const day = 86400; const inZone = (at: number) => at % day; return { inZone, isZone(z: string) { return z.length > day; } }; }
 const { inZone, isZone } = makeClock();
+function makeNames(all: readonly string[]) { return { isNamed: (x: string) => all.includes(x), has: (x: string) => all.indexOf(x) >= 0 }; }
+const { isNamed } = makeNames(ORDER);
+const names = makeNames(ORDER);
+async function each<T>(xs: readonly T[], fn: (x: T) => Promise<void>) { for (const x of xs) await fn(x); }
+async function fill(ctx: QueryCtx, out: string[], docs: readonly { body: string }[]) { await each(docs, async (d) => { await ctx.db.query("docs").first(); out.push(d.body); }); }
 type Nested = number | Nested[];
 function sum(x: Nested): number { return typeof x === "number" ? x : x.reduce<number>((n, y) => n + sum(y), 0); }
 void v; void (null as unknown as Doc<"docs">);
