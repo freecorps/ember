@@ -296,6 +296,15 @@ export class Analysis {
   readonly sync = new Set<FnNode>();
   /** convex-helpers trigger registrations: `<triggers>.register("table", fn)`. */
   readonly triggerRegistrations: Array<{ call: ts.CallExpression; table: string; fn: FnNode | null; registry: ts.Symbol }> = [];
+  private readonly triggers: Array<{ table: string; fn: FnNode | undefined }> = [];
+  /** The triggers that a write to `table` may fire (undefined: one that is not a function the analysis can see). */
+  triggersOf(table: string): Array<FnNode | undefined> {
+    return this.triggers.filter((t) => t.table === table || t.table === "*" || table === "*").map((t) => t.fn);
+  }
+  /** Whether it is known that a write to `table` fires one. */
+  hasTriggers(table: string): boolean {
+    return table !== "*" && this.triggers.some((t) => t.table === table);
+  }
   readonly findings: Finding[] = [];
   /** The finding `reportBlocked` made for each candidate that stays async (for the root-cause report). */
   readonly findingOf = new Map<Candidate, Finding>();
@@ -448,7 +457,10 @@ export class Analysis {
   }
   /** The function a declaration declares (`function f`, `const f = () => ...`, a method), in the project. */
   fnOfDecl(d: ts.Declaration | undefined): FnNode | undefined {
-    if (!d || !this.inProject(d)) return undefined;
+    return d && this.inProject(d) ? this.bodyOf(d) : undefined;
+  }
+  /** The same, in any file of the program. */
+  bodyOf(d: ts.Declaration): FnNode | undefined {
     // An overload: the declaration with the body. Without one (`declare`, `abstract`), what runs is not seen.
     if (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) return d.body ? d : this.overloads(d).find((x) => x.body);
     if ((ts.isVariableDeclaration(d) || ts.isPropertyAssignment(d)) && d.initializer) {
@@ -996,6 +1008,7 @@ export class Analysis {
       const [t, f] = n.arguments;
       const fn = f ? this.functionOf(f) : undefined;
       if (t && ts.isStringLiteralLike(t)) this.triggerRegistrations.push({ call: n, table: t.text, fn: fn && isFnNode(skipOuter(f!)) ? fn : null, registry: reg });
+      this.triggers.push({ table: t && ts.isStringLiteralLike(t) ? t.text : "*", fn });
       if (fn) {
         this.add(fn, "mutation", "trigger", `trigger ${t && ts.isStringLiteralLike(t) ? t.text : "?"}`);
         const p = fn.parameters[0];
@@ -1522,11 +1535,12 @@ export class Analysis {
   }
   private readonly assigned = new Map<ts.VariableDeclaration, ts.Expression[] | null>();
   /** Every value a `const`/`let` in the project holds (initializer and plain `=` assignments); null when written otherwise. */
-  assignedValues(d: ts.VariableDeclaration): ts.Expression[] | null {
+  assignedValues(d: ts.VariableDeclaration, isSeen = this.inProject(d)): ts.Expression[] | null {
+    if (!isSeen) return null;
     const hit = this.assigned.get(d);
     if (hit !== undefined) return hit;
     let out: ts.Expression[] | null = null;
-    if (this.inProject(d) && ts.isIdentifier(d.name) && ts.isVariableDeclarationList(d.parent) && !ts.isForOfStatement(d.parent.parent) && !ts.isForInStatement(d.parent.parent)) {
+    if (ts.isIdentifier(d.name) && ts.isVariableDeclarationList(d.parent) && !ts.isForOfStatement(d.parent.parent) && !ts.isForInStatement(d.parent.parent)) {
       const sym = this.symbolOf(d.name);
       out = d.initializer ? [d.initializer] : [];
       if (!(d.parent.flags & ts.NodeFlags.Const) && sym) {
@@ -1647,7 +1661,7 @@ export class Analysis {
     const out: Array<{ label: string; klass: Klass }> = [];
     for (const r of this.usesOf(this.declOf(id) as ts.VariableDeclaration) ?? []) {
       const p = r.parent;
-      const call = ts.isPropertyAccessExpression(p) && p.expression === r && (p.name.text === "push" || p.name.text === "unshift") && ts.isCallExpression(p.parent) ? p.parent : undefined;
+      const call = ts.isPropertyAccessExpression(p) && p.expression === r && (p.name.text === "push" || p.name.text === "unshift") && ts.isCallExpression(p.parent) && p.parent.expression === p ? p.parent : undefined;
       const w = ts.isElementAccessExpression(p) && p.expression === r ? writeOf(p) : undefined;
       for (const x of call?.arguments ?? (w && w !== "other" ? [w] : [])) {
         const k = ts.isSpreadElement(x) ? undefined : this.classify(x, depth);
@@ -1770,6 +1784,7 @@ export class Analysis {
       // (Only once the rest is settled: a call that stays a Promise is awaited as it was.)
       if (!changed) changed = this.started.settle();
     }
+    this.started.report();
   }
 
   // ------------------------------------------------------------------------------------------- edits

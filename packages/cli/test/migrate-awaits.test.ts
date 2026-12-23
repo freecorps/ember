@@ -124,6 +124,9 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "N1: the same, given as a value": `async function settle<T>(ctx: QueryCtx, x: T, id: string) {\n  await ctx.db.get(id as never);\n  return x;\n}\n${unless("await settle(ctx, remote(id), id)")}`,
     "N1: a field of what is given": `async function pick<T>(ctx: QueryCtx, o: { v: T }, id: string) {\n  await ctx.db.get(id as never);\n  return o.v;\n}\n${unless("await pick(ctx, { v: remote(id) }, id)")}`,
     "N1: a class of a type parameter": `class Box<T> {\n  constructor(readonly v: T) {}\n  async get(ctx: QueryCtx, id: string) {\n    await ctx.db.get(id as never);\n    return this.v;\n  }\n}\n${unless("await new Box(remote(id)).get(ctx, id)")}`,
+    "a `.finally()` on what may stay a Promise": unless("await svc.allowed(id).finally(() => {})"),
+    "a `.finally()` after a `.then()`": unless("await svc.allowed(id).then((x) => x).finally(() => {})"),
+    "a `.finally()` on a name": handler('const p = svc.allowed(id);\n  if (!(await p.finally(() => {}))) return "denied";'),
     "N2: two calls in a conditional": `${FIRST}${unless('await (kind === "a" ? first(ctx, "x", id) : first(ctx, svc.allowed(id), id))')}`,
     "N2: two calls in a Promise.all": `${FIRST}${unless('(await Promise.all([first(ctx, "x", id), first(ctx, svc.allowed(id), id)]))[1]')}`,
     "N2: a call through another function": `${FIRST}async function outer<T>(ctx: QueryCtx, v: T, id: string) {\n  return await first(ctx, v, id);\n}\n${unless("await first(ctx, svc.allowed(id), id)", 'await outer(ctx, "x", id);\n  ')}`,
@@ -170,6 +173,9 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
   };
   /** Those that stay asynchronous, with an item: what waits is seen. */
   const OPEN = new Set<string>([
+    "a `.finally()` on what may stay a Promise",
+    "a `.finally()` after a `.then()`",
+    "a `.finally()` on a name",
     "an array that is pushed to",
     "an array written by index",
     "a part of an array",
@@ -245,7 +251,6 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
 
   // What is proven converts: the same answer, and nothing left to do.
   const CONVERTS: Record<string, string> = {
-    "an array pushed to with what is synchronous": handler('const ps: Promise<boolean>[] = [];\n  for (const x of ids) ps.push(local(ctx, x));\n  ps[2] = local(ctx, id);\n  if (ps.length !== 3) return "denied";\n  const ok = await Promise.all(ps);\n  if (!ok.every(Boolean)) return "denied";'),
     "a field of any value": `async function field(ctx: QueryCtx, id: string) {\n  const row: any = await ctx.db.get(id as never);\n  return row?.open;\n}\n${unless("await field(ctx, id)")}`,
     "the same, destructured, and in rows": `async function field(ctx: QueryCtx, ids: string[]) {\n  const rows = await Promise.all(ids.map((x) => ctx.db.get(x as never) as any));\n  const [first] = rows;\n  const { open } = first;\n  return rows.map((r: any) => r.open).filter(Boolean).length && open;\n}\n${unless("await field(ctx, ids)")}`,
     "a field of a document that every caller read": `type Row = { _id: string; _creationTime: number; open: any };\nasync function allowed(ctx: QueryCtx, row: Row) {\n  await ctx.db.get(row._id as never);\n  return row.open;\n}\n${unless("await allowed(ctx, row as any)", "const row = await ctx.db.get(id as never);\n  ")}`,
@@ -253,8 +258,8 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
     "JSON.parse": `async function parsed(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  return JSON.parse("true");\n}\n${unless("await parsed(ctx, id)")}`,
     "a function of a type parameter, given a value": `async function first<T>(ctx: QueryCtx, v: T, id: string) {\n  await ctx.db.get(id as never);\n  return v;\n}\n${unless("await first(ctx, id, id)")}`,
     "a function that returns nothing": `async function touch(ctx: QueryCtx, id: string) {\n  await ctx.db.get(id as never);\n  console.log(id);\n}\n${handler("await touch(ctx, id);\n  await local(ctx, id).then((x) => console.log(x));")}`,
-    "the elements of a `for await`": handler('for await (const ok of [local(ctx, id), ...[1, 2].map(() => local(ctx, id))]) if (!ok) return "denied";'),
-    "a generator": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) yield await local(ctx, x);\n  yield* [local(ctx, ids[0]!)];\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
+    "a generator": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) yield await local(ctx, x);\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
+    "a list whose `push` is only named": `const named = (..._xs: unknown[]) => {};\n${handler('const ps = [await local(ctx, id)];\n  named(ps.push, remote(id));\n  const all = await Promise.all(ps);\n  if (!all[0]) return "denied";')}`,
     "a ctx with more in it": unless("await local({ ...ctx, user: id } as QueryCtx, id)"),
     "a ctx with its own db": unless("await local({ ...ctx, db: ctx.db }, id)"),
   };
@@ -266,6 +271,21 @@ const remote = async (id: string): Promise<boolean> => (await fetch(id)).ok;
       expect(manual(r)).toEqual([]);
       expect(r.outputs["a.ts"]).not.toMatch(/\bawait\b(?!ed)[^;]*ctx/);
       expect(await onEmber({ ...app, ...r.outputs })).toBe("secret");
+    });
+
+  // It would be the same, but is none of the ways that are known to be (src/migrate/started.ts): it stays, with an item.
+  const KEPT: Record<string, string> = {
+    "an array pushed to with what is synchronous": handler('const ps: Promise<boolean>[] = [];\n  for (const x of ids) ps.push(local(ctx, x));\n  ps[2] = local(ctx, id);\n  if (ps.length !== 3) return "denied";\n  const ok = await Promise.all(ps);\n  if (!ok.every(Boolean)) return "denied";'),
+    "the elements of a `for await`": handler('for await (const ok of [local(ctx, id), ...[1, 2].map(() => local(ctx, id))]) if (!ok) return "denied";'),
+    "a generator that goes over a list": `async function* checks(ctx: QueryCtx, ids: string[]) {\n  for (const x of ids) yield await local(ctx, x);\n  yield* [local(ctx, ids[0]!)];\n}\n${handler('for await (const ok of checks(ctx, ids)) if (!ok) return "denied";')}`,
+  };
+  for (const [name, code] of Object.entries(KEPT))
+    it(`stays: ${name}`, async () => {
+      const app = files(code);
+      expect(await onConvex(app)).toBe("secret");
+      const r = migrateFiles(app);
+      expect(manual(r).filter((m) => /^async-handler .*without waiting for/.test(m))).toHaveLength(1);
+      expect(await onEmber({ ...app, ...r.outputs })).toBe("AsyncHandler");
     });
 
   it("a returned call that nobody waits on converts: Ember refuses a Promise there", () => {

@@ -307,10 +307,13 @@ describe("ember migrate convex: who may call a function", () => {
       got[name] = await t.action(unsafeRef("m:act"), {}).then(String, (e: { code: string }) => e.code);
     }
     log.mockRestore();
-    expect(got).toEqual({ ...Object.fromEntries([...Object.keys(ASKS), ...Object.keys(DEFAULTS)].map((n) => [n, "AsyncHandler"])), db: "failed" });
-    // And in a query each answers as it did.
+    // (A default that is a Promise is waited for in the body, by the name of the parameter: that stays async, and answers in an
+    // action as it did, src/migrate/started.ts. One that is a function is asked there.)
+    const kept = Object.keys(DEFAULTS).filter((n) => !n.startsWith("defaultedAsks"));
+    expect(got).toEqual({ ...Object.fromEntries([...Object.keys(ASKS), ...Object.keys(DEFAULTS)].map((n) => [n, kept.includes(n) ? "denied" : "AsyncHandler"])), db: "failed" });
+    // And in a query each answers as it did, or has an item.
     const asked = await answered(a, Object.keys(DEFAULTS).map((n): Call => ({ fn: `${n}_q`, kind: "query" })));
-    for (const [n, x] of Object.entries(asked)) expect(x.converted, n).toEqual([{ value: "denied" }, { value: "secret" }]);
+    for (const [n, x] of Object.entries(asked)) expect(x.converted, n).toEqual(kept.includes(n.slice(0, -2)) ? [REFUSED, REFUSED] : [{ value: "denied" }, { value: "secret" }]);
     expect(holes(asked)).toEqual({});
     // A handler written where it is registered has a ctx that nothing else gives.
     const own = a.text.slice(a.text.indexOf("export const own"));

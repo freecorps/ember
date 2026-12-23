@@ -54,7 +54,7 @@ export class Records {
   private readonly ended = new Map<FnNode, End[]>();
   private readonly intactly = new Map<ts.Declaration, boolean>();
   private readonly ids = new Map<ts.Node, number>();
-  private written: ReadonlySet<string> | undefined;
+  private written: ReadonlyMap<string, ts.Node[]> | undefined;
 
   constructor(a: Analysis, references: References, runs: Records["runs"]) {
     this.a = a;
@@ -107,18 +107,44 @@ export class Records {
     if (!ts.isPropertyAccessExpression(callee) || !CALLS_BACK.has(callee.name.text) || i > (callee.name.text === "then" ? 1 : 0)) return false;
     const ds = this.a.symbolOf(callee.name as ts.Identifier)?.declarations;
     // (Of what has no type, unless the app has a member of that name: `const list: any = { map(f) { kept.f = f; } }`.)
-    if (!ds?.length) return !this.ownMembers().has(callee.name.text);
+    if (!ds?.length) return !this.methodNamed(callee.name.text);
     return ds.every((d) => this.a.program.isSourceFileDefaultLibrary(d.getSourceFile()));
   }
 
+  /** The members of that name that the app writes, on any object or class. */
+  membersOf(name: string): readonly ts.Node[] {
+    return this.ownMembers().get(name) ?? [];
+  }
+  /**
+   * The first of them that an array's `map` may be taken for: a method, or what holds a function or may, that takes a
+   * function first. Not `{ text, map: number[] }`, nor `{ map: (cell: string) => cell.trim() }`: neither is given a callback.
+   */
+  methodNamed(name: string): ts.Node | undefined {
+    const { checker } = this.a;
+    const parts = (t: ts.Type): readonly ts.Type[] => (t.isUnionOrIntersection() ? t.types.flatMap(parts) : [t]);
+    const isOpen = (t: ts.Type): boolean => !!(t.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Instantiable | ts.TypeFlags.NonPrimitive)) || checker.typeToString(t) === "{}";
+    const takes = (s: ts.Signature, at: ts.Node): boolean => {
+      const p = s.parameters[0];
+      if (!p) return false;
+      const t = checker.getTypeOfSymbolAtLocation(p, at);
+      const d = p.valueDeclaration;
+      const first = d && ts.isParameter(d) && d.dotDotDotToken && checker.isArrayType(t) ? checker.getTypeArguments(t as ts.TypeReference) : [t];
+      return first.flatMap(parts).some((x) => isOpen(x) || x.getCallSignatures().length > 0 || x.symbol?.name === "Function");
+    };
+    return this.membersOf(name).find((n) => {
+      const e = ts.isPropertyAssignment(n) ? n.initializer : ts.isPropertyAccessExpression(n) ? n : ((n as ts.NamedDeclaration).name ?? n);
+      return parts(checker.getTypeAtLocation(e)).some((t) => isOpen(t) || t.symbol?.name === "Function" || t.getCallSignatures().some((s) => takes(s, e)));
+    });
+  }
   /** The members of objects and classes that the app writes. */
-  private ownMembers(): ReadonlySet<string> {
+  private ownMembers(): ReadonlyMap<string, ts.Node[]> {
     if (this.written) return this.written;
-    const out = new Set<string>();
+    const out = new Map<string, ts.Node[]>();
     this.written = out;
     const visit = (n: ts.Node): void => {
       const name = ts.isObjectLiteralElement(n) || ts.isClassElement(n) ? n.name : ts.isPropertyAccessExpression(n) && writeOf(n) !== undefined ? n.name : undefined;
-      if (name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name))) out.add(name.text);
+      const text = name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression) ? name.expression.text : undefined);
+      if (text !== undefined) out.get(text)?.push(n) ?? out.set(text, [n]);
       ts.forEachChild(n, visit);
     };
     for (const sf of this.a.program.getSourceFiles()) if (this.a.files.has(sf.fileName)) visit(sf);

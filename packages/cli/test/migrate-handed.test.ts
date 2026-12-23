@@ -27,6 +27,8 @@ R.signedIn = async function (this: any, c: any) { await this.present(c, (x: any)
 const R: any = { must };
 R.signedIn = async function (this: any, c: any) { await this.must(c, c.auth.getUserIdentity()); };`,
     direct: 'await must(ctx, (ctx as any).auth.getUserIdentity());',
+    // (Nor is a parameter.)
+    stays: true,
     ask: "await R.signedIn(C);",
   },
   "3: a parameter typed as the value": {
@@ -34,6 +36,8 @@ R.signedIn = async function (this: any, c: any) { await this.must(c, c.auth.getU
 const R: any = { must };
 R.signedIn = async function (this: any, c: any) { await this.must(c, c.auth.getUserIdentity()); };`,
     direct: 'await must(ctx, (ctx as any).auth.getUserIdentity());',
+    // (Nor is a parameter.)
+    stays: true,
     ask: "await R.signedIn(C);",
   },
   "4: a field that holds the Promise": {
@@ -50,6 +54,8 @@ R.signedIn = async function (this: any, c: any) { await this.must(c, { who: c.au
 const R: any = { same };
 R.signedIn = async function (this: any, c: any) { if (!(await this.same(c, c.auth.getUserIdentity()))) throw new Error("denied"); };`,
     direct: 'if (!(await same(ctx, (ctx as any).auth.getUserIdentity()))) throw new Error("denied");',
+    // (Nor is a parameter.)
+    stays: true,
     ask: "await R.signedIn(C);",
   },
   "5: the result of an `any` callback": {

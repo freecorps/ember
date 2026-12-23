@@ -13,6 +13,8 @@ import { rootOf } from "./own-ctx.ts";
 
 /** What a type of the language's own library is when it is no Promise. */
 const VALUES = new Set([ts.SyntaxKind.StringKeyword, ts.SyntaxKind.NumberKeyword, ts.SyntaxKind.BooleanKeyword, ts.SyntaxKind.BigIntKeyword, ts.SyntaxKind.VoidKeyword, ts.SyntaxKind.ArrayType, ts.SyntaxKind.TupleType, ts.SyntaxKind.TypePredicate, ts.SyntaxKind.LiteralType]);
+/** The functions of the language that make an array. */
+const LISTS: Record<string, readonly string[] | undefined> = { Array: ["from", "of"], Object: ["keys", "values", "entries"] };
 /** Its classes that make something else than an instance, or hand on what they are given. */
 const NOT_VALUES = new Set(["Promise", "Proxy", "Object", "Function"]);
 
@@ -170,7 +172,7 @@ export class Awaits {
   }
 
   /** An array for certain, also where its type is not known: what a query of Ember's collects, a literal, and arrays made of those. */
-  private isList(e: ts.Expression, depth = 0): boolean {
+  isList(e: ts.Expression, depth = 0): boolean {
     const a = this.a;
     let x = skipOuter(e);
     if (depth > 12) return false;
@@ -185,8 +187,10 @@ export class Awaits {
     const callee = skipOuter(x.expression);
     if (!ts.isPropertyAccessExpression(callee)) return false;
     const name = callee.name.text;
+    const of = skipOuter(callee.expression);
+    if (ts.isIdentifier(of) && LISTS[of.text]?.includes(name)) return this.isLibrary(a.declOf(of)); // (`Array.from(new Set(ids))`)
     if (name === "collect" || name === "take") return (a.isSyncCtxCall(x) && this.isOwn(x)) || (a.isQueryTerminal(x) && this.plainQuery(callee.expression));
-    return ["map", "flatMap", "filter", "slice", "concat"].includes(name) && this.isList(callee.expression, depth + 1);
+    return ["map", "flatMap", "filter", "slice", "concat", "flat", "sort", "reverse", "toSorted", "toReversed"].includes(name) && this.isList(callee.expression, depth + 1);
   }
   /** Whether `new C()` gives a `C`, which is no Promise: a class of the language's, or one seen here that returns nothing else. */
   private isInstance(c: ts.Expression, depth = 0): boolean {
