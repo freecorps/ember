@@ -3,7 +3,7 @@
 // tested in packages/server/test/gidx.test.ts and checked by the model. Nothing calls a bucket yet (slices 2b2 and 2b3).
 import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DIR_PROTOCOL, type GidxMessage } from "@freecorps/ember-server";
+import { DIR_PROTOCOL, GIDX_SWEEP_MS, type GidxMessage } from "@freecorps/ember-server";
 import { dirRoleOfName, dirTest } from "../src/directory.ts";
 import { GIDX_LIMITS, GIDX_SHED_MS, type GidxOp, type GidxOpAnswer, type IndexBucket } from "../src/index-bucket.ts";
 import type { Shard } from "../src/shard.ts";
@@ -123,7 +123,18 @@ describe("an object that starts with something else in it", () => {
     await appShard(10);
     expect(await receive(10, opening("org:a", 1, ["a"]))).toMatchObject({ ok: true });
     expect(await onStorage(stub(10), async (s) => [tables(s).filter((t) => !/^_ember_(gidx|guard|never|rt_meta)/.test(t)), await s.getAlarm()])).toEqual([[], null]);
-    expect(log.mock.calls.flat().join()).toContain("index bucket 10 starts empty, and its shards send its entries again: a runtime without global indexes had booted it");
+    expect(log.mock.calls.flat().join()).toContain("index bucket 10 starts empty, and its shards send its entries again: it had tables and no role, as a runtime without global indexes leaves it");
+  });
+
+  it("the marker of a directory object without its role: the name says it, and it starts empty", async () => {
+    const log = quiet();
+    await receive(22, opening("org:a", 1, ["a"]));
+    await onStorage(stub(22), (s) => void s.sql.exec("DELETE FROM _ember_rt_meta WHERE k = 'dir_role'"));
+    await evictDurableObject(stub(22));
+    expect(await lookup(22, 1)).toEqual({ ok: true, claimants: [], cursor: null, complete: false });
+    expect(await rows(22, "SELECT k, v FROM _ember_rt_meta ORDER BY k")).toEqual([["dir_role", "gidx:22"], ["rt_schema", "dir"]]);
+    expect(log.mock.calls.flat().join()).toContain("index bucket 22 starts empty");
+    expect(await receive(22, opening("org:a", 1, ["a"]))).toMatchObject({ ok: true });
   });
 
   it.each([
@@ -256,6 +267,45 @@ describe("what is void is deleted by the alarm", () => {
     });
     await idle(b);
     expect([await rows(b, "SELECT id FROM _ember_gidx"), await rows(b, "SELECT build, ready, since FROM _ember_gidx_indexes")]).toEqual([[["back"]], [[7, 0, 7]]]);
+  });
+
+  it("a pass that nobody asked for waits, also over a restart that lost the alarm; an operator's call begins it, and no alarm is left", async () => {
+    const b = 23;
+    const again = (n: number) => opening("org:a", 1, ["a"], { nonce: `n${n}`, was: n > 1 ? `n${n - 1}` : null } as Partial<GidxMessage>);
+    await receive(b, again(1), opening("org:gone", 1, ["g"]));
+    const alarm = () => onStorage(stub(b), (s) => s.getAlarm());
+    expect(await alarm()).toBeNull();
+    const from = Date.now();
+    await receive(b, again(2));
+    const at = (await alarm())!;
+    expect(at - GIDX_SWEEP_MS).toBeGreaterThanOrEqual(from);
+    expect(at - GIDX_SWEEP_MS).toBeLessThanOrEqual(Date.now());
+    // The CLI waits for what it asked for, and not for this one.
+    expect(await manage(b)).toMatchObject({ busy: false });
+    await receive(b, again(3));
+    expect(await alarm()).toBe(at);
+    await onStorage(stub(b), (s) => s.deleteAlarm());
+    await evictDurableObject(stub(b));
+    await manage(b);
+    expect(await alarm()).toBe(at);
+    expect(await manage(b, { op: "forget", shard: "org:gone" })).toMatchObject({ answers: [true], busy: true });
+    await idle(b);
+    await vi.waitFor(async () => expect([await rows(b, "SELECT * FROM _ember_gidx_sweep"), await alarm()]).toEqual([[], null]));
+    expect(await rows(b, "SELECT shard FROM _ember_gidx_sources")).toEqual([["org:a"]]);
+  });
+
+  it("a pass that waits does not postpone a removal that is under way", async () => {
+    const b = 24;
+    await receive(b, opening("org:a", 1, ["a"], { nonce: "n1" }), opening("org:a", 1, ids(1500), { index: "00000000000000b2" }));
+    const alarms = await inOneTurn(b, async (bucket, _count, s) => {
+      bucket.manage({ ...L, b, ops: [{ op: "remove", index: "00000000000000b2", upTo: 1 }] });
+      bucket.receive({ ...L, b, calls: [opening("org:a", 1, ["a"], { nonce: "n2", was: "n1" } as Partial<GidxMessage>)] });
+      return (await s.getAlarm())! - Date.now();
+    });
+    expect(alarms).toBeLessThan(1000);
+    await idle(b);
+    await vi.waitFor(async () => expect((await onStorage(stub(b), (s) => s.getAlarm()))! - Date.now()).toBeGreaterThan(GIDX_SWEEP_MS - 60_000));
+    expect(await rows(b, "SELECT id FROM _ember_gidx")).toEqual([["a"]]);
   });
 
   it("a turn that fails is tried again in a minute", async () => {

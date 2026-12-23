@@ -1375,9 +1375,9 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       console.error(`ember: ${dirRoleName(dir.role)} holds the data of an app shard: it is left as it is, and refuses every call of a global index`);
       return null;
     }
-    console.error(`ember: ${dirRoleText(dir.role)} starts empty, and its shards send its entries again: ${state === "halfway" ? "a transaction of it was saved halfway" : "a runtime without global indexes had booted it"}`);
+    console.error(`ember: ${dirRoleText(dir.role)} starts empty, and its shards send its entries again: ${state === "halfway" ? "a transaction of it was saved halfway" : "it had tables and no role, as a runtime without global indexes leaves it"}`);
     await this.ctx.storage.deleteAll();
-    await this.ctx.storage.deleteAlarm();
+    this.writeAlarm(null);
     return { ...dir, persisted: false };
   }
 
@@ -1386,7 +1386,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
    * a running watch keeps its alarm. Nothing on a root, nor before a bump.
    */
   private async bucketBooted(): Promise<void> {
-    if (this.dir instanceof IndexBucket && this.dir.owes()) await this.armDirAlarm(Date.now());
+    if (this.dir instanceof IndexBucket) await this.armDirAlarm(this.dir.nextAt());
     if (!(this.dir instanceof DirBucket)) return;
     const bucket = this.dir;
     if (DIR_TEST_FLAG && dirTest.bucketBoots) {
@@ -3695,7 +3695,7 @@ export class Shard extends DurableObject<EmberEnv> implements FileRpc, ExternalI
       bucket.work();
     } catch (e) {
       console.error(`ember: ${dirRoleText(bucket.role)} could not delete void entries`, e);
-      await this.ctx.storage.setAlarm(alarmTime(Date.now() + 60_000));
+      this.writeAlarm(Date.now() + 60_000);
     }
   }
 

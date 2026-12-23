@@ -167,7 +167,8 @@ export const sameRole = (a: DirRole, b: DirRole): boolean => a.kind === b.kind &
 
 /**
  * The role decided at boot (catalog §2.1), from the stored `_ember_rt_meta` (null: none) and `ctx.id.name`:
- * 1. the marker → the persisted `dir_role` (a marker without a valid one throws: nothing may run there);
+ * 1. the marker → the persisted `dir_role` (a marker without a valid one throws: nothing may run there; but
+ *    an index bucket's name decides, and it starts empty);
  * 2. no runtime tables and a `_dir:` name → that role (a bucket persists it at once, an empty root on its first
  *    deciding call, Y1);
  * 3. no name and empty storage → `"deferred"`: the first call says which role it is;
@@ -178,8 +179,11 @@ export const sameRole = (a: DirRole, b: DirRole): boolean => a.kind === b.kind &
 export function directoryRoleAtBoot(stored: Map<string, string> | null, name: string | undefined): { role: DirRole; persisted: boolean } | "deferred" | null {
   if (stored?.get("rt_schema") === DIR_MARKER) {
     const role = roleOfText(stored.get("dir_role"));
-    if (!role) throw new Error(`ember: directory object with an unreadable dir_role (${String(stored.get("dir_role"))})`);
-    return { role, persisted: true };
+    if (role) return { role, persisted: true };
+    // An index bucket can start empty, and does (`indexBucketState`); what a catalog bucket holds nobody can send again.
+    const own = dirRoleOfName(name);
+    if (own?.kind === "gidx") return { role: own, persisted: false };
+    throw new Error(`ember: directory object with an unreadable dir_role (${String(stored.get("dir_role"))})`);
   }
   const role = dirRoleOfName(name);
   if (stored?.has("rt_schema") && role?.kind !== "gidx") return null;
@@ -297,9 +301,9 @@ export abstract class DirectoryObject {
     this.db = guarded(storage, this.title);
   }
 
-  /** The alarm at once, in the transaction that makes its work: neither is saved without the other. */
-  protected arm(): void {
-    this.armedAt = alarmTime(Date.now());
+  /** The alarm at `at` (default: at once), in the transaction that makes its work: neither is saved without the other. */
+  protected arm(at = 0): void {
+    this.armedAt = alarmTime(at);
     void this.storage.setAlarm(this.armedAt);
   }
   private armedAt: number | null = null;

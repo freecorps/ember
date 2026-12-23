@@ -246,22 +246,47 @@ range reads will need the list), and neither kind of bucket can lose the other's
 
 - **Every call carries the layout** (N and the incarnation) and is refused on a mismatch, as in the catalog. Stubs come
   from a helper beside `dirStub`.
+- **The first call that writes gives the bucket its layout, and it keeps it for good.** It never empties itself on a
+  mismatch, because a late call of an older version could then erase it. So nothing may write under a layout that can
+  still be taken back: **a shard delivers nothing, and the CLI announces nothing, until the layout is `open`** (2b2, 2c).
+  Without that rule, `migrate` (incarnation i1), a delivery, `migrate --abort` and a second `migrate` (i2) would leave a
+  bucket that refuses every call for ever: the abort wipes the catalog's buckets, not these.
 - **The name decides the role.** An older runtime does not know it, and would boot the empty object as an app shard and
   create the app's tables. Such an object takes its role back and drops them, **only if no table holds a row, a file or a
   job**. Otherwise it refuses every call, and `ember index status` names it. No app shard can have the name (shard names
   begin with a letter), but nothing is deleted on that assumption alone. What such a runtime writes by itself is no data:
   its own tables (`_ember_*`) and those of a full-text index. One that holds data stays an app shard, as a catalog bucket
-  would, so every directory call is refused with `DirectoryRole` (2b).
+  would, so every directory call is refused with `DirectoryRole` (2b). The name decides also when the object has a
+  directory's marker and its stored role is gone: it starts empty, where a catalog bucket refuses to start.
 - **`ember deploy --gradual`** is refused when the two versions differ in index-bucket support, as for the catalog's.
+
+**Nothing changes the incarnation of an open layout while its buckets keep their data**, so no command that wipes index
+buckets is needed. Every path that writes it was read (2b1):
+
+| Path | What happens |
+|---|---|
+| `migrate --abort` (`directory-migrate.ts`) | the CLI refuses once the migration is open, and the root itself refuses then (`DirRoot.abort`). Before that nothing was delivered, by the rule above |
+| a second `migrate` | does nothing on a bucketed environment. If the registry forgot the layout, the root refuses `start` with another record (`DirRoot.adopt`: a layout never changes) |
+| the root loses its storage (`DirRoot.readopt`) | it adopts again the record that its caller, the secret or the registry holds, and nothing if two of them differ. The incarnation stays |
+| a recorded loss, `reregister`, `ack-loss` | the generation changes, not the incarnation |
+| a restore of a shard or of `global:main` | touches neither the root nor the secret |
+| `ember destroy`, or a Worker created again (`directory-instance.ts`) | a new incarnation, and new, empty Durable Objects: the reset needs a Worker that is gone or a `Shard` namespace that is another one. `prune --previous-instance` is the operator's word for the same |
+| the registry restored from a backup | an older row names the same incarnation, or none (above). The one exception: a backup taken **during** a migration that was then aborted and followed by another. If someone breaks the lock in that row and deploys, the Worker gets the secret of the aborted run |
+
+In that exception, as with a secret changed by hand, the environment's incarnation does not change: the Worker carries a
+wrong one. The root and the catalog's buckets hold the right one and refuse every call until the secret is repaired. An
+index bucket that nobody has written to yet would take the wrong one and keep it. So the rule above must not be satisfied
+by the Worker's own secret: a shard counts the layout as open when **a catalog bucket has accepted its registration under
+that same incarnation** (it asks the root at first contact), and the CLI when the root's answer names it and says `open`.
 
 **In an index bucket:**
 
 | Table | Row | Written |
 |---|---|---|
 | `_ember_gidx` | `(ix, dk, src, id)` primary key, `WITHOUT ROWID`; `ep` | once per change |
-| `_ember_gidx_sources` | `src` (`AUTOINCREMENT`, so a number never names a second tenant), `(ix, shard)` unique; `ep`, `nonce`, `ver`, `more`, `floor`, `build`; partial indexes on those with `more` and those forgotten | once per delivered batch |
+| `_ember_gidx_sources` | `src` (`AUTOINCREMENT`, so a number never names a second tenant), `(ix, shard)` unique; `ep`, `nonce`, `ver`, `more`, `floor`, `build`; partial indexes on those with `more` and those forgotten (whose `ver` is the first pass that sees all their entries) | once per delivered batch |
 | `_ember_gidx_indexes` | `ix`, `index_id` unique (null: removed, its rows are being deleted); `inc` (random), `build`, `ready`, `secret` (its check value), `since` (§3.7) | per build |
-| `_ember_gidx_sweep` | the one sweep that is owed: its cursor, and whether more became void behind it | per sweep, and per turn of it |
+| `_ember_gidx_sweep` | the one pass that is owed: its number, when it begins, its cursor, and whether another one follows, after the wait or at once | per pass, and per turn of it |
 
 **In the source shard:**
 
@@ -373,7 +398,8 @@ source left from earlier epochs are void. A new tenant's first contact says so a
   included, so neither takes the other's share. **A shed lookup is not retried**: it is `Unavailable`, and the isolate
   answers the same for that bucket without a call until the bucket's `retry-after` has passed. A call that fails for
   another reason is tried twice. Never an empty list. Someone who repeats one address can still exhaust the lookups of
-  1/N of the keys, not deliveries and not sign-ups. The numbers are starting values; slice 2b measures them.
+  1/N of the keys, not deliveries and not sign-ups. That holds for the counts, and not yet for the CPU: the limits have to
+  count work before 2b3 lets anything outside cause a lookup (§6). The numbers are starting values.
 
 ### 3.6 One rule for a broken history
 
@@ -534,10 +560,23 @@ built for this. (A removed index that comes back had the same limit until `since
 After a restore the shard's name stands in all N buckets, also where it has no row.
 
 The sweep reads the bucket's entries in key order, 1,000 rows per alarm turn, and runs only when it is owed: a source
-ended an epoch that may have left entries, a build left a source behind, or a shard was forgotten. A build therefore
-costs one pass over each bucket, in reads. What becomes void behind a running pass starts another one after it. An index
-by source would make it cheaper and double the cost of every write; this event is rare. Cloudflare keeps 30 days of
-history of a Durable Object, which Ember cannot shorten, for buckets as for shards.
+ended an epoch that may have left entries, a build left a source behind, or a shard was forgotten.
+
+**When a pass begins.** One that `forget` or `ready` asks for begins at once. One that a delivery makes necessary waits 5
+minutes (`GIDX_SWEEP_MS`), and so does one that follows another because deliveries left void entries behind it; `forget`,
+`ready` and a removal do not wait for it, they bring it forward. Deliveries never postpone it. This is for a new build:
+the shards open their lanes one by one, each when it wakes, and each leaves entries of its old epoch. Without the wait each
+would start a pass (a review measured 192 to 573 passes for 4,000 shards and 20,000 entries). So **a build costs, in each
+bucket, at most one pass per 5 minutes in which shards are still arriving, and one more after `ready`**, in reads: 13 to 14 passes
+when those 4,000 shards arrive one a second, for 67 minutes, and 2 when they arrive within the wait. Nothing else waits
+for a pass: void entries count in no answer, `complete` does not look at them, and `ready` does not need them gone. The
+one cost is that they stay some minutes longer. `forget` and `remove` tell the CLI that they are over when what they were
+asked to delete is gone, whatever other pass is owed.
+
+A forgotten source's row goes at the end of the first pass that began after `forget`, since that one has seen every entry
+it had, and at most 1,000 rows go per turn. An index by source would make the sweep cheaper and double the cost of every
+write; this event is rare. Cloudflare keeps 30 days of history of a Durable Object, which Ember cannot shorten, for
+buckets as for shards.
 
 ### 3.9 Privacy and inspection
 
@@ -623,7 +662,7 @@ writes at the next build's `ready`, so a rebuild has to repair them. At rest, th
 hold against the protocol is the first opening of §3.8.
 
 **Not in the model**, only in the tests of the code: the bytes of a page, the secret's check, the pages of a lookup, a sweep
-of several turns, and the deletion in pages of what was removed.
+of several turns and when it begins (in the model it may run at any time), and the deletion in pages of what was removed.
 
 An import step is a commit to this protocol, so it has no event of its own; that a running job survives the step's new
 epoch is a test (`test/gidx.test.ts`). *Measured:* about 1,080,000 states and 2.8 million transitions, 41 to 67 s on a
@@ -664,9 +703,17 @@ In workerd, with an object killed at the step, each ending in invariant 2:
 | **1a** | `packages/server/src/tokens.ts`, `ctx.tokens`, runtime secret, `emberTest`, vectors | ≈ 500 + 600 |
 | **1b** | CLI: secret at deploy, `keys rotate --tokens`; docs; invitations in `examples/files-auth-jobs` | ≈ 250 + 350 |
 | **2a** | `gidx.ts` (source and bucket, pure), the model, schema option, types, codegen. Deploys refuse the option until 2c | ≈ 900 + 1,000 |
-| **2b** | Runtime: the index buckets' role, drain, admission, `ctx.directory`, restore, import, accept; crash tests; singleton guard rows | ≈ 1,000 + 1,300 |
+| **2b** | Runtime, in three parts. **2b1**: the index buckets' role, admission, the alarm. **2b2**: the shard's side: drain, restore, import, accept; nothing is sent until the layout is open (§3.2). **2b3**: first the limits by work, below; then `ctx.directory`. Crash tests, singleton guard rows | ≈ 1,000 + 1,300 |
 | **2c** | CLI: builds, walk, `ember index status, lookup, rebuild, ready, forget`; admin endpoints; dashboard | ≈ 900 + 700 |
 | **2d** | Docs, a webhook example, the Cloudflare run, the criteria one by one | ≈ 200 + 300 |
+
+**The limits have to count work before anything outside can cause a lookup** (the first part of 2b3). 2b1 counts requests,
+and their work differs by a factor of 80. In workerd, a delivery of 500 pairs takes 8 to 12 ms of CPU, so 4 to 6 s of CPU
+per second at the limit of 500; a lookup of a key with 100 claimants or more takes 8 to 10 ms, so 3 to 4 s at the limit of
+400; a lookup that finds nothing takes 0.12 ms. A bucket has one thread. So whoever gets one key claimed in 100 tenants
+and repeats its lookup takes the deliveries' time too, which counting them apart is meant to prevent. Then: a request is
+charged by its work (about 1 per 50 pairs and 1 per 10 claimants; to be measured), and a page of claimants is read with
+one statement instead of about 300.
 
 1a and 1b do not depend on 2. The codemod's part (recognizing the nine patterns) belongs to #238 and comes after.
 

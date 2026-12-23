@@ -4,7 +4,7 @@
 // it. The same sweep without the guard must fail. (The Auth object itself: packages/auth/test/cut.)
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
+import { bucketOf, DIR_PROTOCOL, GIDX_SWEEP_MS, type DirLayoutRecord } from "@freecorps/ember-server";
 import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig, type CronDef } from "../src/config.ts";
 import { DirBucket, DirRoot, openDirectory, type DirOccupied, type RootHost } from "../src/directory.ts";
@@ -129,7 +129,13 @@ const turns: Record<string, OwnTurn> = {
     },
     run: (_i, s) => {
       ok(indexBucket(s).receive(openings("n2", "n1", false)));
-      indexBucket(s).work();
+      // The pass waits until then.
+      const late = vi.spyOn(Date, "now").mockReturnValue(Date.now() + GIDX_SWEEP_MS);
+      try {
+        indexBucket(s).work();
+      } finally {
+        late.mockRestore();
+      }
     },
     pair: sweepArmed,
   },

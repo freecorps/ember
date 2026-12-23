@@ -3,7 +3,7 @@
 // boot, the layout check on every call, the limits on the load, and the alarm that deletes what is void.
 //
 // Everything it holds can be sent again by the shards. So where a catalog bucket keeps what it finds, this one empties
-// itself: after a transaction saved halfway, and when an older runtime took the empty object for an app shard.
+// itself: after a transaction saved halfway, when an older runtime took the empty object for an app shard, and when its role is gone.
 
 import { GIDX_BUCKET_DDL, GidxBucket, q, type GidxLookup, type GidxMessage, type GidxReply, type SqlDriver, type SqlRow } from "@freecorps/ember-server";
 import { isSavedHalfway } from "@freecorps/ember-server/turn-guard";
@@ -71,12 +71,17 @@ export class IndexBucket extends DirectoryObject {
   constructor(storage: DurableObjectStorage, role: { kind: "gidx"; b: number }, persisted: boolean) {
     super(storage, role, persisted);
     this.firstTransaction(GIDX_BUCKET_DDL);
-    this.gidx = new GidxBucket(driverOf(this.db), undefined, () => this.arm());
+    this.gidx = new GidxBucket(driverOf(this.db), undefined, () => this.armNext());
   }
 
-  /** At boot: an alarm the platform gave up on. */
-  owes(): boolean {
-    return this.gidx.owes();
+  /** When the alarm has work (null: none). At boot the platform may have given up on it. */
+  nextAt(): number | null {
+    return this.gidx.nextAt();
+  }
+
+  /** The one alarm, at the earliest of what is owed: a pass that waits must not postpone a removal. */
+  private armNext(at = this.nextAt()): void {
+    if (at !== null) this.arm(at);
   }
 
   private check(a: DirLayoutArgs): DirRefusal | null {
@@ -119,7 +124,7 @@ export class IndexBucket extends DirectoryObject {
     return { ok: true, ...r, complete: r.complete && !((this.shed.get(a.index) ?? 0) > dirNow()) };
   }
 
-  /** The CLI's calls, saved together. `busy`: entries are still to be deleted, by the alarm; with no `ops` it only says that. */
+  /** The CLI's calls, saved together. `busy`: what was removed or forgotten is still being deleted, by the alarm; with no `ops` it only says that. */
   manage(a: GidxManageArgs): DirAnswer<{ answers: GidxOpAnswer[]; busy: boolean }> {
     const bad = this.check(a);
     if (bad) return bad;
@@ -132,13 +137,11 @@ export class IndexBucket extends DirectoryObject {
       return true;
     };
     const answers = a.ops.length ? this.write(a, () => a.ops.map(run)) : [];
-    return { ok: true, answers, busy: this.gidx.owes() };
+    return { ok: true, answers, busy: this.gidx.erasing() };
   }
 
-  /** The alarm: one page of what is void, and the next turn at once while there is more. */
+  /** The alarm: one page of what is void, and the next turn: at once while there is more. */
   work(): void {
-    this.db.transaction(() => {
-      if (this.gidx.work(WORK_ROWS)) this.arm();
-    });
+    this.db.transaction(() => this.armNext(this.gidx.work(WORK_ROWS)));
   }
 }
