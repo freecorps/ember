@@ -23,6 +23,8 @@ import {
   checkShard,
   composeApp,
   createEngine,
+  jobFailedNotice,
+  makeId,
   resolveReference,
   scopesOf,
   splitFunctionName,
@@ -870,8 +872,12 @@ export function emberTest(options: EmberTestOptions): EmberTest {
           jobs.sort((a, b) => a.runAt - b.runAt);
           return;
         }
-        setState(j.id, { kind: "failed", error: `${(e as { code?: string }).code ?? "Error"}: ${(e as Error)?.message ?? String(e)}` });
+        const error = `${(e as { code?: string }).code ?? "Error"}: ${(e as Error)?.message ?? String(e)}`;
+        setState(j.id, { kind: "failed", error });
         due.jobEnded(j.shard, j.id);
+        // Its component is told, as the runtime tells it (`defineComponent({ jobFailed })`).
+        const notice = jobFailedNotice(composed?.jobFailed, { jobId: j.id, fn: j.fn, error }, () => j.args);
+        if (notice) queue(j.shard, [{ id: makeId("job", now(), Math.random), ...notice, kind: "mutation", runAt: now() }], []);
         throw e;
       }
       setState(j.id, { kind: "success" });

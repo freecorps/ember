@@ -281,6 +281,8 @@ export interface EmberConfig {
   emailHooks?: import("@freecorps/ember-server").ComposedEmailHook[];
   /** Set by `createEmberWorker`: the dashboard screens of the app and its components (`GET /api/_ember/dashboards`). */
   dashboards?: import("@freecorps/ember-server").DashboardManifest[];
+  /** Set by `createEmberWorker`: which function of a component hears of its failed jobs (`defineComponent({ jobFailed })`). */
+  jobFailed?: import("@freecorps/ember-server").JobFailedHandlers;
   auth?: EmberAuthHook;
   /** Engine factory. Defaults to `createEngine` from `@freecorps/ember-server`. */
   createEngine?: CreateEngine;

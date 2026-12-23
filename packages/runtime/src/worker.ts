@@ -418,6 +418,7 @@ export function createEmberWorker(input: EmberConfig): EmberWorker {
     componentQueues: composed.queues,
     emailHooks: composed.email,
     dashboards: composed.dashboards,
+    jobFailed: composed.jobFailed,
   };
   setEmberConfig(config);
   installSingletonHook();
