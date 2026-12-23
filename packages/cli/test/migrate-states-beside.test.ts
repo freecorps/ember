@@ -84,11 +84,9 @@ describe("a builder that is not called by its name", () => {
     ["given to a package that gives it back", `const B = wrap(mutation);\nexport const plainFn = B(${FN});`, B("wrap(mutation)"), "", "wrap"],
     ["given to a package that defines with it", `export const plainFn = define(mutation, ${FN});`, "what is defined through `define(mutation, ", "", "define"],
     ["with a handler that something after it has", `const base: any = { handler: async (ctx: any) => { put(ctx); return 1; } };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: async () => 1, ...base });`, READ],
-    ["with a handler that is set again", `let run2 = async (_: any): Promise<number> => 1;\nrun2 = async (ctx: any) => { put(ctx); return 1; };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: run2 });`, READ],
     ["a function that a package runs", `export const pool = new Pool({}, { onComplete: async (ctx: any, _job) => { put(ctx); } });`, "a function given to `new Pool`", "", "Pool"],
     ["a function that a package is called with", `onNamed("n", (c: any) => { put(c); });`, "a function given to `onNamed`", "", "onNamed"],
     ["one that is assigned again", `let run2 = (c: any): void => { skip(c); };\nrun2 = (c: any) => { put(c); };\nonNamed("n", run2);`, "a function given to `onNamed`", "", "onNamed"],
-    ["a function that one of the app defines with", `const def = (_: string, fn: any) => mutation({ args: { id: v.id("docs") }, handler: fn });\nexport const plainFn = def("n", async (ctx: any) => { put(ctx); return 1; });`, ", whose handler is not followed"],
     ["the same, in a `let`", `let options: PoolOptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
     ["in a `let` of any type", `let options: any = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool"],
     ["in a `let` that gets it later", `let options: PoolOptions;\noptions = { onComplete: (ctx: any) => { put(ctx); } };\nexport const pool = new Pool({}, options);`, "a function given to `new Pool`", "", "Pool, type PoolOptions"],
@@ -115,6 +113,15 @@ describe("a builder that is not called by its name", () => {
     const said = await named(more, "", from, files, pre);
     // (`one of two` is a use of each.)
     expect([...new Set(said!.split(/, (?=what is|`)/))].join(", ")).toContain(names);
+  }, 60_000);
+  // (Its handler has an item of its own: this is said there, and not twice.)
+  it.each([
+    ["with a handler that is set again", `let run2 = async (_: any): Promise<number> => 1;\nrun2 = async (ctx: any) => { put(ctx); return 1; };\nexport const plainFn = mutation({ args: { id: v.id("docs") }, handler: run2 });`],
+    ["a function that one of the app defines with", `const def = (_: string, fn: any) => mutation({ args: { id: v.id("docs") }, handler: fn });\nexport const plainFn = def("n", async (ctx: any) => { put(ctx); return 1; });`],
+  ])("%s: said in the item it has", async (_, more) => {
+    const a = await app(`beside-${++n}`, `${HEAD}${PRE}${lend(input(), `${TRIGGER}\n${INDEX}\n${PUT}`, "put(ctx);")}${more}\n`, {}, true);
+    expect(a.r.findings.filter((f) => f.code === "txn-state" && f.severity === "manual")).toEqual([]);
+    expect(a.r.findings.filter((f) => f.code === "unread-handler").map((f) => f.message)).toEqual([expect.stringContaining("and may come to a read of it: it had none, and now it has one")]);
   }, 60_000);
   it("is named once, with where to look", async () => {
     const said = async (more: string, from = "") => {

@@ -28,7 +28,7 @@ const SAFE: ReadonlyArray<readonly [name: string, pre: string, files?: Files, im
 const BACK: Files = {
   ...BOXES,
   "../node_modules/boxes/index.js": `${BOXES["../node_modules/boxes/index.js"]}let named;
-export const onNamed = (o) => { named = o; hits.push(o); };
+export const onItem = (o) => { named = o; hits.push(o); };
 export const lastNamed = () => named;
 export const keepNamed = (o) => { hits.push(o); return o; };
 export const made = (fn) => fn();
@@ -50,7 +50,7 @@ export const registry = () => new Registry();
 export const onText = (o) => { hits.push(o); };
 `,
   "../node_modules/boxes/index.d.ts": `${BOXES["../node_modules/boxes/index.d.ts"]}export interface Named { name: string }
-export declare function onNamed(o: Named): void;
+export declare function onItem(o: Named): void;
 export declare function lastNamed(): Named;
 export declare function keepNamed(o: Named): Named;
 export declare function made<T>(fn: () => T): T;
@@ -77,7 +77,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
     "any key": [used(`markAny(ctx, "x");`), BOXES, boxes("markAny")],
     "an object to put it in": [used(`const out: any = {}; fill(ctx, out); out.c[K]?.add("x");`), BOXES, boxes("fill")],
     "an object of the package": [used(`limiter.limit(ctx, "x");`, `const use = (l: any) => { l.on((c: any) => { c[K]?.add("p"); }); };\nuse(limiter);`), BOXES, boxes("limiter")],
-    "a name, given to another package with a function": [used("meter.limit(ctx, name);", `const name = "x";\nconst meter = new Meter();\nonNamed(name, (c: any) => { c[K]?.add("p"); });`), BOXES, `${boxes("onNamed")}import { Meter } from "meters";\n`, true],
+    "a name, given to another package with a function": [used("meter.limit(ctx, name);", `const name = "x";\nconst meter = new Meter();\nonNamed(name, (c: any) => { c[K]?.add("p"); });`), BOXES, `${boxes("onItem")}import { Meter } from "meters";\n`, true],
     "an object that holds one": [used(`deps.own.limit(ctx, "x");`, `const deps = { own: new Limiter({}) };\ndeps.own.on((c: any) => { c[K]?.add("p"); });`), BOXES, boxes("Limiter")],
   },
   "options with a callback, by a type of the package": Object.fromEntries(
@@ -154,9 +154,9 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
         ["by a callback that has it", "put(made(() => o));\nonHit(o);"],
         ["by a callback that has it in a literal", "put(made(() => ({ inner: o })).inner);\nonHit(o);"],
         ["by one it made with it", "const held = new Box(o);\nput(held.get());\nonHit(o);"],
-        ["later, by another call", "onNamed(o);\nput(lastNamed());\nonHit(o);"],
+        ["later, by another call", "onItem(o);\nput(lastNamed());\nonHit(o);"],
         ["that was made in place", "put(keepNamed({ name: \"a\" }));"],
-        ["that was made in place, later", "onNamed({ name: \"a\" });\nput(lastNamed());"],
+        ["that was made in place, later", "onItem({ name: \"a\" });\nput(lastNamed());"],
         ["and nothing is put on it", "const { name } = wrap(o);\nonHit(o);\nexport const said = name + wrap(o).name;", true],
         // (By a type of its own, that what it was given has not.)
         ["with more on it", "add(o);\nObject.assign(last(), HOOK);"],
@@ -175,7 +175,7 @@ const CASES: Record<string, Record<string, readonly [source: string, files?: Fil
       [
         used(`hit(ctx, "x");`, `const HOOK = { onHit: (c: any) => { c[K]?.add("p"); } };\nconst put = (x: { onHit?: (c: any) => void }): void => { x.onHit = HOOK.onHit; };\nconst o = { name: "a" };\n${pre}`),
         BACK,
-        boxes("add, box, Box, defaults, dict, find, hit, keepNamed, last, lastNamed, limiter, made, onHit, onNamed, placed, registry, settings, use, wrap"),
+        boxes("add, box, Box, defaults, dict, find, hit, keepNamed, last, lastNamed, limiter, made, onHit, onItem, placed, registry, settings, use, wrap"),
         same,
       ],
     ]),
