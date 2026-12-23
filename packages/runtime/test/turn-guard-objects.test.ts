@@ -5,6 +5,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { bucketOf, DIR_PROTOCOL, type DirLayoutRecord } from "@freecorps/ember-server";
+import { alarmTime } from "../src/alarm-time.ts";
 import { setEmberConfig, type CronDef } from "../src/config.ts";
 import { DirBucket, DirRoot, openDirectory, type DirOccupied, type RootHost } from "../src/directory.ts";
 import { Shard } from "../src/shard.ts";
@@ -269,7 +270,7 @@ describe("the directory root's alarm", () => {
       const alarm = () => (Shard.prototype as unknown as { rootAlarm(this: object, r: DirRoot): Promise<void> }).rootAlarm.call({ ctx: s, env: {} }, r);
       await alarm();
       expect(called).toBe(1);
-      expect(await s.storage.getAlarm()).toBeLessThanOrEqual(Date.now());
+      expect(await s.storage.getAlarm()).toBeLessThanOrEqual(alarmTime(Date.now()));
       await alarm(); // nothing came in: a minute on
       expect(await s.storage.getAlarm()).toBeGreaterThan(Date.now() + 30_000);
       quiet.mockRestore();

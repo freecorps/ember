@@ -1,19 +1,13 @@
 // No alarm is set to the present millisecond, which may be the time of the alarm that is firing (#561, src/alarm-time.ts): on
 // Cloudflare one set again to its very time came 26 to 60 s late (R26). workerd shows no such delay, so these tests hold
-// the rule itself: the time given to `setAlarm` against the time of the turn. The clock stands still at `T`, some
+// the rule itself: the time given to `setAlarm` against the time of the turn (that every write goes through it: auth's
+// test/app-sync/alarm-time.test.ts, over the sources). The clock stands still at `T`, some
 // seconds ahead: storage would move a time in the past to its own now.
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { alarmTime } from "../src/alarm-time.ts";
 import type { Shard } from "../src/index.ts";
 import { shardStub } from "./helpers.ts";
-
-declare global {
-  interface ImportMeta {
-    /** Vite's. */
-    glob(pattern: string, o: { query: "?raw"; import: "default"; eager: true }): Record<string, string>;
-  }
-}
 
 /** What the tests reach of a shard, its private arms included. */
 type Inner = Pick<Shard, "alarm" | "enqueueJob"> & { setMeta(k: string, v: string): void; armAlarm(): void; writeAlarm(at: number | null): void; suspectNext: boolean; nextJobAt: number | undefined };
@@ -102,14 +96,5 @@ it("System, for a restore that is due at the turn's own time", async () => {
     await (i as unknown as { arm(): Promise<void> }).arm();
     expect(await st.storage.getAlarm()).toBe(T + 1);
     await st.storage.deleteAlarm();
-  });
-});
-
-describe("every `setAlarm` of the runtime and of Auth", () => {
-  const sources = { ...import.meta.glob("../src/**/*.ts", { query: "?raw", import: "default", eager: true }), ...import.meta.glob("../../auth/src/**/*.ts", { query: "?raw", import: "default", eager: true }) };
-  const calls = Object.entries(sources).flatMap(([file, text]) => text.split("\n").flatMap((l, n) => (/\.setAlarm\((?!\.\.\.)/.test(l) && !/^\s*(\/\/|\*)/.test(l) ? [`${file}:${n + 1}: ${l.trim()}`] : [])));
-  it("goes through the rule", () => {
-    expect(calls.length).toBeGreaterThan(12);
-    expect(calls.filter((l) => !/\.setAlarm\((alarmTime\(|time\)|this\.armedAt\)|Math\.max\(at, Date\.now\(\) \+ 1\))/.test(l))).toEqual([]);
   });
 });
