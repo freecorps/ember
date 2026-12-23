@@ -96,8 +96,8 @@ describe("ember migrate convex: the claims both have", () => {
       `${HEAD}import type { UserIdentity } from "convex/server";\n${Object.entries(READS).map(([n, [body, pre = ""]]) => `${pre}\nexport const ${n} = query({ args: { id: v.id("docs") }, handler: async (ctx) => { ${body} } });`).join("\n")}\n`,
     );
     const out = await answered(a, Object.keys(READS).map((fn) => ({ fn, kind: "query" })), [undefined, "ana", NAMELESS]);
-    // (Of nobody's identity each reads another member first: the same error.)
-    for (const x of Object.values(out)) for (const list of [x.original, x.converted]) list.forEach((o, i) => void ("error" in o && /^threw: Cannot (read properties|destructure)/.test(o.error) && (list[i] = { error: "nobody" })));
+    // (Of nobody's identity, the first subject, each reads another member first: the same error. Anyone else's stays as it is.)
+    for (const x of Object.values(out)) for (const list of [x.original, x.converted]) if ("error" in list[0]! && /^threw: Cannot (read properties|destructure)/.test(list[0].error)) list[0] = { error: "nobody" };
     const line = (n: string) => a.text.split("\n").find((l) => l.startsWith(`export const ${n} `))!;
     expect(Object.fromEntries(Object.entries(holes(out)).filter(([n]) => !DIFFERS.has(n)).map(([n, x]) => [n, [line(n), x]]))).toEqual({});
     const found = a.r.findings.filter((f) => f.code === "identity-field").map((f) => /^`(.*?)`:/.exec(f.message)![1]!);

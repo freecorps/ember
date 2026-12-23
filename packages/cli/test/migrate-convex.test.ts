@@ -316,7 +316,8 @@ export const act = action({ args: {}, handler: async (ctx) => await titleOf(ctx)
     });
     expect(r.outputs["a.ts"]).toContain('import { titleOfSync } from "./names";');
     expect(r.outputs["a.ts"]).toContain("const used = { titleOf: titleOfSync }; return Object.keys(used).join() + titleOfSync(ctx);");
-    expect(r.outputs["b.ts"] ?? "await titleOf(ctx)").toContain("await titleOf(ctx)");
+    // The action's file needs no change: it is there, with nothing done to it.
+    expect(r.files.find((f) => f.file === "b.ts")).toMatchObject({ status: "unchanged", changes: {} });
   });
 
   it("leaves helpers that do I/O or await unknown promises, and reports them", () => {
