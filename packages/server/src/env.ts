@@ -13,6 +13,7 @@
 
 import { validate, type Shape } from "@freecorps/ember-values";
 import { EmberError } from "./errors.ts";
+import { syncRun } from "./sync-value.ts";
 
 /**
  * What a module-level `env` checks reads against: the app's `defineApp({ env, publicEnv })`, as codegen prints it into
@@ -36,7 +37,7 @@ interface EnvState {
   /** Codegen evaluating the app's code (`setEnvSource(..., { placeholders: true })`): unset vars read as placeholders. */
   placeholders: boolean;
   /** The kind of the query or mutation running now (synchronously), or null; `fn` its name. */
-  section: "query" | "mutation" | null;
+  section: "query" | "authorize" | "mutation" | null;
   fn: string;
 }
 
@@ -68,15 +69,16 @@ export function setEnvSource(source: (() => Record<string, unknown>) | null, opt
 
 /**
  * Runs `run` as the synchronous body of query or mutation `fn`: a module-level `env` read inside it may only name a
- * `publicEnv` var. Nested sections (`ctx.runQuery`, `ctx.runMutation`) restore the outer one.
+ * `publicEnv` var, and a Promise that `syncValue` refused inside it fails it (sync-value.ts). Nested sections
+ * (`ctx.runQuery`, `ctx.runMutation`) restore the outer one.
  */
-export function deterministicSection<R>(kind: "query" | "mutation", fn: string, run: () => R): R {
+export function deterministicSection<R>(kind: "query" | "authorize" | "mutation", fn: string, run: () => R): R {
   const outerKind = state.section;
   const outerFn = state.fn;
   state.section = kind;
   state.fn = fn;
   try {
-    return run();
+    return syncRun(kind, fn, run);
   } finally {
     state.section = outerKind;
     state.fn = outerFn;
