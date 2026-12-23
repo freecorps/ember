@@ -95,6 +95,7 @@ describe("runLocalMutation", () => {
     expect(write(mutation((ctx) => ctx.db.insert("users", { name: 1, email: "a@x.dev", admin: false })))).toThrow(/invalid/);
     expect(write(mutation((ctx) => ctx.db.patch("users_01J0000000000000000000000", { name: "a" })))).toThrow(EmberError);
     expect(write(mutation((ctx) => ctx.storage.generateUploadUrl()))).toThrow(/not available/);
+    expect(write(mutation((ctx) => ctx.tokens.mint({ purpose: "p", ttlMs: 1 })))).toThrow(/ctx\.tokens\.mint.*not available/);
   });
 
   it("a handler that throws leaves the caller's overlay as it was", () => {

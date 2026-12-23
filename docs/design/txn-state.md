@@ -1,6 +1,6 @@
 # Transaction state, converted builders and merged streams (#240)
 
-Status: **accepted**, with the answers in §5. A1 is implemented; A2, B and C are not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
+Status: **accepted**, with the answers in §5. A1 and A2 are implemented; B and C are not. Sources: convex-helpers' source and docs, the public corpus, #240's text. "Checked" means run on `main`
 (`c556b7ab`) or read in convex-helpers' source.
 
 Many Convex apps build their own `mutation` with convex-helpers: `customMutation` for the permission check, `Triggers.wrapDB` for
@@ -66,14 +66,15 @@ key is absent: a cast, an annotation or an overload can hide a `db`.
 | Names | `customQuery`/`customMutation`/`customAction`, `customCtx`, `Triggers`: convex-helpers' own, by symbol and module, through the app's barrels. The app's own function of one of these names refuses |
 | Base | A builder of Convex, a `const` that is one, or one made from it by another builder |
 | Customization | `customCtx(fn)`, or `{ args, input: fn }` written inline |
-| The function, and those it calls with `ctx` | One visible declaration: a function expression, a `const` or a `function` with one signature, never reassigned. No rest or default parameter, no `arguments`, and no parameter that would get `extra` |
+| The function, and those it calls with `ctx` | One visible declaration: a function expression, a `const` or a `function` with one signature, never reassigned. No rest parameter, no default for `ctx` or `args`, no `arguments` |
 | `ctx` | The function's own parameter, used only for `ctx.db.get`/`query`/`normalizeId`, `ctx.auth.getUserIdentity`, `ctx.storage.getUrl`/`getMetadata`, `ctx.runQuery` (and an action's `runMutation`/`runAction`), to read a field that an earlier builder added (`ctx.user.role`), or as an argument of a function of the app held to the same rule |
 | What it returns | An object literal (for `input`, `{ ctx: {...}, args: {} }`), or a `const` that is one and is used nowhere else. Every key is written out, or comes from a spread of another such literal or of `ctx` itself. None is a member of Convex's `ctx` (`db`, `auth`, `storage`, ...) |
 | Promises | In a query or a mutation, awaited where they are made, or returned by the function that makes them. In an action, no function it reaches became synchronous: `getUserIdentity()` without its `await` is always truthy. For the same reason a function becomes synchronous only when everything that may call it runs as a query or a mutation (below); otherwise the builder refuses |
-| The identity | Whether there is one, `subject` and `issuer`, followed through constants, parameters and the functions that return it. The other claims are in Ember's `claims`, so `if (who.banned) throw` (or `"banned" in who`) would let everyone in |
+| The identity | Whether there is one, `subject` and `issuer`, followed through constants, parameters, object and array literals and the functions that return it. Where it is lost (`JSON.stringify(who)`, a function that may be another, `arguments`): refused. `email`, `name` and `emailVerified` are read under `claims`, where every Ember token has them: `who.email` becomes `who.claims?.email` when the ctx is one that Convex made (the first parameter of a registered function, through helpers whose every call passes one; never an object of the app, `{ ...ctx, auth }`), every use of the identity and of its aliases is a read by name, a presence check or an argument of the global `console`, the code does not tell `null` from `undefined`, nothing in the app writes to a member `auth` or `getUserIdentity` of any object (nor may, by a computed name or `Object.assign`), and the app's `ember.claims` is written out in place and returns none of the three. Otherwise all its claims stay, with the item. The other claims are the app's, so `if (who.banned) throw` (or `"banned" in who`) would let everyone in: refused |
 | `args` | `{ name: validator }`, a `const` that is one, or `SessionIdArg` (written out as `v.string()`) |
 | The handlers, when `args` is not empty | convex-helpers takes a builder's arguments away before the handler; in Ember they stay. So every function built with it is in sight, declares none of them, and reads its arguments by name, those not among them |
-| `customCtx(triggers.wrapDB)` | Convex's own `mutation`, when each use of that `Triggers` is `wrapDB` or a top-level `register("table", (ctx, change) => ...)` whose function converts, has no `innerDb` and reads no other claim. The report has a review item: Ember fires no trigger for a write that changes nothing |
+| `customCtx(triggers.wrapDB)` | Convex's own `mutation`, when each use of that `Triggers` is `wrapDB` or a top-level `register("table", (ctx, change) => ...)` whose function converts, only reads through `innerDb` and reads no other claim. The report has one item for the app, whatever form `wrapDB` has: it names the functions that write, or may write, to a table with a trigger without `wrapDB` (`trigger-writes.ts`), since there the trigger runs only in Ember. Manual when there is one, or when two `Triggers` have the same table; else a review item. It also says that Ember fires no trigger for a write that changes nothing |
+| A builder made from itself | `const d = e; const e = d;`, or two builders each built on the other: refused, with an item. The chain is walked without recursion, so its length has no limit |
 | What is seen | A `Triggers`, a `const` or a builder in a module that is taken whole (`import()`, `export * as`, a namespace used as a value) refuses. A file outside the functions folder is read when the app imports it |
 
 **Who may call a function** (`callers.ts`, #529). This holds for every function of the app, not only for a builder's. It becomes synchronous only
@@ -119,25 +120,27 @@ function does not use from outside, and a base that is not a name, a member or a
 `convex-helpers` over a small asynchronous `ctx`, and converted, in Ember's engine. A refusal is always right; any other difference in an answer or in what
 was written fails. The shapes include every input of the review of #521. 400 random builders are made from parts of which most are in no form above
 (aliases, reassignment, casts, overloads, wrappers, member writes, indirect calls), and what replaces `ctx.db` is convex-helpers' own `wrapDatabaseReader`,
-in a package the codemod does not convert. This is evidence, not a proof: a hole in a form that neither the shapes nor the generator has would not show.
+in a package the codemod does not convert. For A2, 220 random customizations write, fire triggers, read `extra`, return hooks or share their function with
+an action (`migrate-customizations.test.ts`), and the random builders check the three claims in nine ways. This is evidence, not a proof: a hole in a form that neither the shapes nor the generator has would not show.
 
 ### What A2 converts
 
-This is not in A1: until then each row refuses, unless A1's table has it.
+These came with A2, besides what A1's table has. The last row is B's: until then it refuses.
 
 Inline object or named `const`, in the same file or imported from another converted one; arrow, function or method `input`.
 
 | Shape | Becomes |
 | --- | --- |
-| `args`, `input` returning `{ ctx, args: {} }` | `.use({ args, handler })` returning `{ ctx }` |
+| `args`, `input` returning `{ ctx, args: {} }`, inline, named, a method, or in an object that a constant holds | `.use({ args, handler })` returning `{ ctx }` |
 | Second parameter of a `customCtx` function (`extra`) | As the third parameter of `input`, below |
-| `onSuccess` in the return | `onSuccess: (_ctx, result) => original({ ctx, args, result })`, over the ctx `input` received |
-| Third parameter (`extra`) | A factory: `withRole({ role: "admin" })({ args, handler })`. Each call site moves its extra keys there |
+| `onSuccess` in the return | `onSuccess: (_ctx, result) => original({ ctx, args, result })`, over the ctx `input` received. When it reads `args`, these are a shallow copy made before the handler runs: convex-helpers gives the handler the copy, and `onSuccess` the call's own. An object inside the arguments is the same one for both, in both |
+| Third parameter (`extra`) | A factory: `withRole({ role: "admin" })({ args, handler })`. Each call site moves its extra keys there, and a builder made from it gives it `{}`, as in convex-helpers. A call whose keys cannot be read, a builder taken as a value, or a function that writes to `extra` or hands it on whole (in convex-helpers the definitions on top of it share one `{}`), refuses |
+| A function that an action uses too | The builder takes its synchronous copy (`requireUserSync`), the action keeps the original. One with no name of its own, or in an object, refuses |
 | `customCtx(fn)`, `NoOp` | `.use(fn)`; the base builder |
 | `customCtxAndArgs({ args, input })` | As the object form |
 | `customMutation(customA, B)`: a wrapper on a wrapper | `a.use(B)`. Order is the same: A's `input`, then B's |
-| `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Other fields added in the same place stay |
-| `ctx.innerDb` reads | `ctx.db`, synchronous. `innerDb` joins the names the codemod knows as the database |
+| `triggers.wrapDB(ctx)`, as `db` or spread | `ctx`: Ember fires triggers on every write. Where something may keep it (a name, an argument, a list), `{ ...ctx }`: convex-helpers gives an object of its own too, so a member that is set on one of the two is not on the other. Its `db` is another object there as well, with an `insert`, a `patch`, a `replace` and a `delete` of its own; Ember has the one `ctx.db`, and a copy of it would share those four. So an app that wraps gets one manual item (`trigger-builder`) that names each use of a `db` that is not plain. Plain are: a method called on it, also through a constant; a name, or a parameter of a function of the app, whose every use is plain; and what convex-helpers only reads through (`relationships`, `rowLevelSecurity`, `pagination`, `stream`, `validators`; of `rowLevelSecurity` the second argument alone, since its rules get the first). A write to it, a comparison, and any other place it is put (a member, a setter, a list, what a function answers, a class, a package) is named there and not followed further, so this names more than it must. Not seen: a package that is given the whole `ctx`, and a `db` found by enumerating a `ctx` (`Object.values(ctx)`) or by a key that is not known, where nothing says that it is a `ctx`. Other fields added in the same place stay. Every `return` must wrap: a mix refuses, and so does `{ ...triggers.wrapDB(ctx), ...ctx }`, whose `db` is the plain one |
+| `ctx.innerDb` reads, in a trigger | `ctx.db`, synchronous: the two read the same. A trigger that may write through it, or hands it on, refuses every write to its table until B |
 | `ctx.innerDb` writes, in a trigger | `ctx.db`, and the flag of "`innerDb` writes" below. With B, which has the engine side |
 | `returns` | Unchanged |
 
@@ -171,6 +174,8 @@ to: in convex-helpers a write through the plain `ctx.db` fires none, in Ember ev
 One trap: a trigger that reads a field the builder added (`triggers.wrapDB({ ...ctx, viewer })`, then `ctx.viewer` in the trigger).
 Ember's triggers also run in jobs and dashboard edits, and get a plain `TriggerCtx`. Such a trigger is converted to **throw**, not to
 read `undefined`, until it is rewritten. With B, the builder puts the value in a slot and the trigger reads it from there.
+
+The same for who is calling: a trigger gets the `auth` of the `ctx` that was wrapped, and in Ember always the one of who calls. When the app may have put another there (`ctx.auth = system`, `wrapDB({ ...ctx, auth })`, a helper whose callers are not all seen) and the trigger uses `ctx.auth`, the trigger refuses, with a manual item.
 
 ### `innerDb` writes
 

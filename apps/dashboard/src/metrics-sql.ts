@@ -140,9 +140,10 @@ const lit = (s: string) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 /**
  * Points in the dataset that are not executions: RUM batches (`blob5 = 'rum'`, runtime rum.ts) and queue send events
  * (`blob5 = 'queue'`: fallbacks to partition 0 and failed sends, runtime metrics.ts `recordQueueEvent`, #219), and an
- * Auth shard outbox's lineage mints (`blob5 = 'lineage'`, `recordLineageEvent`, #396).
+ * Auth shard outbox's lineage mints (`blob5 = 'lineage'`, `recordLineageEvent`, #396), and refused routable tokens
+ * (`blob5 = 'token'`, `recordTokenEvent`, #248).
  */
-const NOT_EXECUTIONS = ["blob5 != 'rum'", "blob5 != 'queue'", "blob5 != 'lineage'"];
+const NOT_EXECUTIONS = ["blob5 != 'rum'", "blob5 != 'queue'", "blob5 != 'lineage'", "blob5 != 'token'"];
 
 /**
  * The bucketed shard catalog's directory objects (`_dir:<b>`, `_dir:root`; #218 slice 7a′1, catalog §7.1, §15 row 49)
