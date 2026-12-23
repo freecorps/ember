@@ -183,6 +183,15 @@ const REFUSED: Record<string, string> = {
   "by a method that another replaced": `const all = { n: 0, go() {} };\nall.go = function (this: any) { this.n++; };\n${q('all.go(); return [all.n, await item(ctx, id)];')}`,
   "by a method that is put there by another name": `const all: any = { n: 0, go() {} };\nconst same = all;\nsame.go = function () { this.n++; };\n${q('all.go(); return [all.n, await item(ctx, id)];')}`,
   "by a function in a list, whose `this` is the list": `const all: any[] = [];\nall.push(function () { this.n = (this.n ?? 0) + 1; });\n${q('all[0](); return [all.n, await item(ctx, id)];')}`,
+  "by a method that a class overrides": `class Count { n = 0; go() { return 0; } }\nclass More extends Count { go() { return ++this.n; } }\nconst all: Count = new More();\n${q('all.go(); return [all.n, await item(ctx, id)];')}`,
+  "by a method that another calls, and a class overrides": `class Count { n = 0; go() { return 0; } first() { return this.go(); } }\nclass More extends Count { go() { return ++this.n; } }\nconst all: Count = new More();\n${q('all.first(); return [all.n, await item(ctx, id)];')}`,
+  "by a getter that a class overrides": `class Count { n = 0; get now() { return 0; } }\nclass More extends Count { get now() { return ++this.n; } }\nconst all: Count = new More();\n${q('void all.now; return [all.n, await item(ctx, id)];')}`,
+  "by a method of an object that has the type of a class": `class Count { n = 0; go() { return 0; } }\nconst all: Count = { n: 0, go() { return ++this.n; } };\n${q('all.go(); return [all.n, await item(ctx, id)];')}`,
+  "given to a method that a class overrides": `const all = { n: 0 };\nclass Read { of(x: { n: number }) { return x.n; } }\nclass Count extends Read { of(x: { n: number }) { return ++x.n; } }\nconst read: Read = new Count();\n${q('read.of(all); return [all.n, await item(ctx, id)];')}`,
+  "by an arrow that a class has": `class Count { n = 0; go = () => ++this.n; }\nconst all = new Count();\n${q('all.go(); return [all.n, await item(ctx, id)];')}`,
+  "by an arrow that an instance made": `class Count { n = 0; make() { return { go: () => ++this.n }; } }\nconst all = new Count().make();\n${q(' return [all.go(), await item(ctx, id)];')}`,
+  "a field of what a package made": `import { Index } from "some-index";\nconst index: any = new Index();\n${q('index.defaults.by = id; return [index.defaults.by, await item(ctx, id)];')}`,
+  "put in the ctx, by another name of it": `const all: any = { n: 0 };\n${q('const c: any = ctx; (ctx as any).all = all; c.all.n++; return [all.n, await item(ctx, id)];')}`,
   "a value of the arguments": `let last = "";\n${q('const was = last; last = id; return [was, await item(ctx, id)];')}`,
 };
 const LEFT: Record<string, string> = {
@@ -220,6 +229,8 @@ const LEFT: Record<string, string> = {
   "a record of functions that is filled as the module loads": `const checks: Record<string, any> = {};\nchecks.name = (k: string) => k !== "z";\n${q('const d = await item(ctx, id); return [checks["name"](d!.name), d!.n];')}`,
   "an object with a function, given back by the function that takes it": `const tool = (x: any) => x;\nconst one: any = tool({ run: (k: string) => k + "!" });\n${q('const d = await item(ctx, id); return one.run(d!.name);')}`,
   "put in what the call makes": `const KINDS = ["a", "b"];\n${q('const d = await item(ctx, id); const mine: { kinds?: string[]; n: number } = { n: 0 }; mine.kinds = KINDS; mine.n = d!.n; return [mine.kinds.length, mine.n];')}`,
+  "put in the ctx, and in a copy of it": `const KINDS = ["a", "b"];\n${q('(ctx as any).kinds = KINDS; const mine: any = { ...ctx }; mine.more = KINDS; const d = await item(ctx, id); return [(ctx as any).kinds.length, mine.more.length, d!.n];')}`,
+  "by a method that no class overrides otherwise": `class Names { all = ["a"]; has(k: string) { return this.all.includes(k); } }\nclass More extends Names { has(k: string) { return this.all.indexOf(k) >= 0; } }\nconst names: Names = new More();\n${q('const d = await item(ctx, id); return names.has(d!.name);')}`,
   "a client of a component, given an action's ctx": `import { Index } from "some-index";\nconst index = new Index();\nexport const g = action({ args: {}, handler: async (ctx, { id }: any) => { await index.add(ctx, { id }); } });\n${q("const all = index.of(id); return [all, await item(ctx, id)];")}`,
 };
 

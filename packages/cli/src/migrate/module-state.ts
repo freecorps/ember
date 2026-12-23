@@ -63,6 +63,8 @@ export class ModuleState {
   private readonly called = new Map<FnNode, boolean>();
   /** The regular expressions of the module that remember where they were: `/x/g`. */
   private readonly sticky: ts.Node[] = [];
+  /** The functions that are members of classes and of objects, by their name. */
+  private readonly byName = new Map<string, FnNode[]>();
   constructor(a: Analysis) {
     this.a = a;
   }
@@ -87,7 +89,11 @@ export class ModuleState {
         } else if (ts.isPropertyDeclaration(n) && isStatic(n) && !fnOf(n.parent)) all.push({ d: n, f: undefined });
         else if ((ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)) && n.name && n.parent && !fnOf(n)) all.push({ d: n, f: undefined });
         else if (ts.isExportAssignment(n) && !ts.isIdentifier(skipOuter(n.expression)) && !this.isPackages(n.expression)) others.push({ at: n, name: "default", refs: this.lifted(this.a.references.of(n)) });
-        else if (ts.isRegularExpressionLiteral(n) && /[gy][a-z]*$/.test(n.text) && !fnOf(n)) this.sticky.push(n);
+        else if ((ts.isMethodDeclaration(n) || ts.isGetAccessor(n) || ts.isPropertyDeclaration(n) || ts.isPropertyAssignment(n)) && n.name) {
+          const f = ts.isPropertyDeclaration(n) || ts.isPropertyAssignment(n) ? n.initializer && skipOuter(n.initializer) : n;
+          const key = keyOf(n.name);
+          if (f && ts.isFunctionLike(f) && key !== undefined) this.byName.set(key, [...(this.byName.get(key) ?? []), f as FnNode]);
+        } else if (ts.isRegularExpressionLiteral(n) && /[gy][a-z]*$/.test(n.text) && !fnOf(n)) this.sticky.push(n);
         else if (ts.isIdentifier(n) && (n.text === "globalThis" || n.text === "self" || n.text === "global") && !(this.a.declOf(n) && this.a.inProject(this.a.declOf(n)!))) this.global(n, globals);
         ts.forEachChild(n, visit);
       };
@@ -140,7 +146,7 @@ export class ModuleState {
     const written = refs.filter((r) => isTarget(r) && !this.isAtLoad(r, home));
     const once = written.length ? this.madeOnce(d, refs) : undefined;
     if (written.length && !once) return at(outer(written[0]!).parent);
-    if (from && this.isPackages(from)) return at(refs.map((r) => this.keptBy(r, home)).find((x) => x));
+    if ((from && this.isPackages(from)) || (ts.getCombinedModifierFlags(v as ts.Declaration) & ts.ModifierFlags.Ambient && !this.isOf(refs[0] ?? (d.name as ts.Expression), "language"))) return at(refs.map((r) => this.keptBy(r, home) ?? this.writtenIn(r, home)).find((x) => x));
     if (this.isPlain(d.name as ts.Expression, "") || (from && isEnv(from))) return undefined;
     return at(this.firstOf(once ?? refs, home, d) ?? (whole.length ? whole[0]!.parent : undefined));
   }
@@ -255,7 +261,7 @@ export class ModuleState {
     if (isTarget(y)) return own || this.isAtLoad(p, h) ? undefined : void (q.use = call);
     if (ts.isCallExpression(call) && call.expression === y) return this.method(x, p, call, own, h, q);
     const d = ts.isPropertyAccessExpression(p) ? this.a.declOf(p.name) : undefined;
-    if (d && ts.isGetAccessor(d) && this.a.inProject(d)) this.follow(this.self(d as unknown as FnNode, this.isAtLoad(p, h)), p, h, q);
+    if (d && ts.isGetAccessor(d) && this.a.inProject(d)) for (const f of this.withOverrides(d as unknown as FnNode)) this.follow(this.self(f, this.isAtLoad(p, h)), p, h, q);
     this.go(p, next, h, q);
   }
   private method(x: ts.Expression, p: Member, call: ts.CallExpression, own: string, h: Home, q: Query): void {
@@ -267,7 +273,7 @@ export class ModuleState {
     const isItem = ts.isElementAccessExpression(p) && !!(this.a.checker.getTypeAtLocation(p.argumentExpression).flags & ts.TypeFlags.NumberLike);
     if (isItem || !this.isOf(x, "language")) {
       const f = ts.isPropertyAccessExpression(p) && !this.isReplaced(x, p) ? this.a.functionOf(p) : undefined;
-      if (f && !OF_FUNCTION.has(m)) return this.follow(this.self(f, isLoad), call, h, q);
+      if (f && !OF_FUNCTION.has(m)) return this.withOverrides(f).forEach((g) => this.follow(this.self(g, isLoad), call, h, q));
       return isLoad || this.isWithoutThis(x, p) ? undefined : void (q.use = call);
     }
     if (m === "test" || m === "exec") return this.isRegExp(x) && this.isSticky(x) && !isLoad ? void (q.use = call) : undefined;
@@ -325,11 +331,33 @@ export class ModuleState {
     if (f === null) return; // (a class that takes nothing)
     if (!f) return (isLoad && !this.isApps(callee)) || this.isConvex(callee) || this.isOf(x, "package") ? undefined : void (q.use = p);
     if (p.arguments!.slice(0, i).some(ts.isSpreadElement)) return void (q.use = p);
-    const z = paramsOf(f)[i] ?? paramsOf(f).at(-1);
-    if (mentions(f, (n) => ts.isIdentifier(n) && n.text === "arguments")) return void (q.use = p);
-    if (!z || (paramsOf(f)[i] !== z && !z.dotDotDotToken)) return;
-    if (ts.isConstructorDeclaration(f) && ts.getModifiers(z)?.length) return void (q.use = p); // (a field of the instance)
-    this.follow(this.param(z, z.dotDotDotToken ? inside("*", own) : own, isLoad), p, h, q);
+    for (const g of this.withOverrides(f)) {
+      const z = paramsOf(g)[i] ?? paramsOf(g).at(-1);
+      if (mentions(g, (n) => ts.isIdentifier(n) && n.text === "arguments")) return void (q.use = p);
+      if (!z || (paramsOf(g)[i] !== z && !z.dotDotDotToken)) continue;
+      if (ts.isConstructorDeclaration(g) && ts.getModifiers(z)?.length) return void (q.use = p); // (a field of the instance)
+      this.follow(this.param(z, z.dotDotDotToken ? inside("*", own) : own, isLoad), p, h, q);
+    }
+  }
+  /** A method of a class, and those of its name that what has the type of the class may have: of a class that extends it, or that looks like it. */
+  private withOverrides(f: FnNode): FnNode[] {
+    const c = this.a.checker;
+    const of = (g: ts.Node): ts.Node => (ts.isPropertyDeclaration(g.parent) || ts.isPropertyAssignment(g.parent) ? g.parent : g);
+    const m = of(f);
+    if (!ts.isClassLike(m.parent) || ts.isConstructorDeclaration(m)) return [f];
+    const typeOf = (n: ts.Node): ts.Type | undefined => {
+      if (!ts.isClassLike(n.parent)) return c.getTypeAtLocation(n.parent);
+      const s = this.a.checker.getSymbolAtLocation(n.parent.name ?? n.parent) ?? (n.parent as unknown as { symbol?: ts.Symbol }).symbol;
+      return s && (isStatic(n) ? c.getTypeOfSymbolAtLocation(s, n) : c.getDeclaredTypeOfSymbol(s));
+    };
+    const key = keyOf((m as ts.ClassElement).name!);
+    const mine = typeOf(m);
+    const others = (key === undefined ? [] : (this.byName.get(key) ?? [])).filter((g) => {
+      if (g === f) return false;
+      const t = typeOf(of(g));
+      return !t || !mine || c.isTypeAssignableTo(t, mine);
+    });
+    return [f, ...others];
   }
   /** What a function does with what it is given, and then what the call that gave it does with what comes back. */
   private follow(s: Summary, call: ts.Expression, h: Home, q: Query): void {
@@ -362,20 +390,31 @@ export class ModuleState {
   private put(to: ts.Expression, own: string, h: Home, q: Query, isIn = isMember(skipOuter(to))): void {
     let x = skipOuter(to);
     let at = own;
-    for (; isMember(x); x = skipOuter(x.expression)) at = inside(nameOf(x) ?? "*", at);
+    let depth = isMember(x) && x === skipOuter(to) && isTarget(x) ? -1 : 0;
+    for (; isMember(x); x = skipOuter(x.expression)) [at, depth] = [inside(nameOf(x) ?? "*", at), depth + 1];
     const d = ts.isIdentifier(x) ? this.a.declOf(x) : undefined;
     if (d && !fnOf(d) && ts.isVariableDeclaration(d)) return;
-    // (What it is put in has no other name only when it was made for this one.)
-    if (isIn && !(d && ts.isVariableDeclaration(d) && d.initializer && this.isFresh(d.initializer) && !this.a.references.isWritten(d))) return void (q.use = to.parent);
+    // (What it is put in has no other name only when it was made for this one, as each `ctx` is for one call.)
+    if (isIn && !d && this.isFresh(x, depth)) return; // (nor has it a name after)
+    if (isIn && d && ts.isParameter(d) && depth === 0 && this.isOwnCtx(d)) return this.names(d.name, at, h, q);
+    if (isIn && !(d && ts.isVariableDeclaration(d) && d.initializer && this.isFresh(d.initializer, depth) && !this.a.references.isWritten(d))) return void (q.use = to.parent);
     if (d && (ts.isVariableDeclaration(d) || (ts.isParameter(d) && (d.parent as FnNode) !== h.by && ts.isCallExpression(outer(d.parent as unknown as ts.Expression).parent)))) this.names(d.name, at, h, q);
     else q.use = to.parent;
   }
-  /** A list, a map or an object without methods that is made there, with nothing in it that has another name. */
-  private isFresh(e: ts.Expression): boolean {
+  /** A list, a map or an object that is made there and has no `this`, nor has what is in it, for `depth` steps, another name. */
+  private isFresh(e: ts.Expression, depth = 0): boolean {
     const x = skipOuter(e);
     if (ts.isNewExpression(x)) return this.isGlobal(x.expression) && !x.arguments?.length;
-    if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => this.isFresh(y) || this.isPlain(y, ""));
-    return ts.isObjectLiteralExpression(x) && !hasThis(x) && x.properties.every((y) => ts.isPropertyAssignment(y) && (this.isFresh(y.initializer) || this.isPlain(y.initializer, "")));
+    if (ts.isCallExpression(x)) return depth <= 0 && this.a.isWrapDB(x); // (`triggers.wrapDB(ctx)` is a copy of `ctx`)
+    const isIt = (y: ts.Expression): boolean => depth <= 0 || this.isPlain(y, "") || this.isFresh(y, depth - 1);
+    if (ts.isArrayLiteralExpression(x)) return x.elements.every((y) => isIt(y));
+    return ts.isObjectLiteralExpression(x) && !hasThis(x) && x.properties.every((y) => (ts.isSpreadAssignment(y) ? depth <= 0 : ts.isPropertyAssignment(y) ? isIt(y.initializer) : ts.isShorthandPropertyAssignment(y) && isIt(y.name)));
+  }
+  /** The `ctx` of a query, a mutation, a trigger or an action, which is made for that one call. */
+  private isOwnCtx(d: ts.ParameterDeclaration): boolean {
+    const f = d.parent as FnNode;
+    const role = this.a.candidates.get(f)?.role;
+    return isFnNode(d.parent) && paramsOf(f)[0] === d && ts.isIdentifier(d.name) && (role === "handler" || role === "trigger" || this.a.actionHandlers.has(f));
   }
   private names(n: ts.BindingName, own: string, h: Home, q: Query): void {
     if (!ts.isIdentifier(n)) {
@@ -419,7 +458,7 @@ export class ModuleState {
         if (n.kind === ts.SyntaxKind.ThisKeyword) this.go(n as ts.Expression, "", { by: f, load: isLoad ? f : undefined }, q);
         ts.forEachChild(n, visit);
       };
-      if (!ts.isArrowFunction(f)) visit(f);
+      visit(f); // (that of an arrow is the instance's it was made in)
     });
   }
   private summary(of: ts.Node, key: string, look: (q: Query) => void): Summary {
@@ -512,7 +551,7 @@ export class ModuleState {
   /** Whether no function that `x[key]` may be has a `this`: a record of functions. */
   private isWithoutThis(x: ts.Expression, p: Member): boolean {
     const all = this.parts(this.a.checker.getTypeAtLocation(p)).flatMap((t) => t.getCallSignatures().map((s) => s.declaration));
-    const has = (d: ts.Node | undefined): boolean => !d || !this.a.inProject(d as ts.Declaration) || (!ts.isArrowFunction(d) && !(isFnNode(d) && !!d.body && !mentions(d, (n) => n.kind === ts.SyntaxKind.ThisKeyword)));
+    const has = (d: ts.Node | undefined): boolean => !d || !this.a.inProject(d as ts.Declaration) || !isFnNode(d) || !d.body || hasThis(d);
     if (all.length && !all.some(has) && !this.isReplaced(x, p)) return true;
     // (Its type says nothing of them: what the literal it was declared with has, and what is put in it by its name.)
     const name = skipOuter(x);
@@ -662,6 +701,12 @@ export class ModuleState {
     const call = isMember(p) ? outer(p).parent : undefined;
     if (!isMember(p) || p.expression !== outer(r) || !call || !ts.isCallExpression(call) || call.expression !== outer(p) || !KEEPS.has(nameOf(p) ?? "") || this.isAtLoad(call, h)) return undefined;
     return call.arguments.some((y) => this.isCtx(y)) ? undefined : call;
+  }
+  /** `client.defaults.token = …` */
+  private writtenIn(r: ts.Expression, h: Home): ts.Node | undefined {
+    let p = outer(r).parent;
+    for (; isMember(p); p = outer(p).parent) if (isTarget(p)) return this.isAtLoad(p, h) ? undefined : outer(p).parent;
+    return undefined;
   }
   /** The ctx of a query or a mutation, or an action's. */
   private isCtx(e: ts.Expression): boolean {
